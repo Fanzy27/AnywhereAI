@@ -38,7 +38,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
   no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
-  plan_mode, mode_id, available_modes, commands, project_id, project_pin`
+  plan_mode, mode_id, available_modes, commands, project_id, project_pin, working_mode, background_tasks`
 
 const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
 
@@ -411,7 +411,7 @@ export class SessionStore {
     const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const r = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!r) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
-      await c.query(`UPDATE sessions SET state='archived', writes=false, turn_active=false WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE sessions SET state='archived', writes=false, turn_active=false, working_mode=NULL, background_tasks='[]'::jsonb WHERE id=$1`, [sessionId])
       await c.query(`UPDATE leases SET released_at=$2, release_reason='archived' WHERE session_id=$1 AND released_at IS NULL`, [sessionId, this.now()])
       return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
     }))
@@ -471,7 +471,16 @@ export class SessionStore {
         if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0, titled: false, metaChanged: false }
 
         // 2) assign seq + fold derived state
-        const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: [...cur.pending_requests], lastTurnReason: (cur.last_turn_reason as DerivedState['lastTurnReason']) ?? null }
+        const ds: DerivedState = {
+          turnActive: cur.turn_active,
+          turnCount: cur.turn_count,
+          pending: [...cur.pending_requests],
+          lastTurnReason: (cur.last_turn_reason as DerivedState['lastTurnReason']) ?? null,
+          workingMode: cur.working_mode ?? null,
+          backgroundTasks: Array.isArray(cur.background_tasks) ? [...cur.background_tasks] : [],
+        }
+        const prevWorkingMode = cur.working_mode ?? null
+        const prevBgJson = JSON.stringify(Array.isArray(cur.background_tasks) ? cur.background_tasks : [])
         let seq = cur.last_seq
         let nextPreview: string | null = cur.privacy === 'normal' ? (cur.last_preview ?? null) : null
         let nextPlanMode: boolean | null = cur.plan_mode ?? null
@@ -490,11 +499,24 @@ export class SessionStore {
           cols.seq.push(seq); cols.ap.push(JSON.stringify(d.agentPath)); cols.kind.push(d.kind); cols.payload.push(JSON.stringify(payload))
           cols.src.push(source ? JSON.stringify(source) : null); cols.ss.push(k ? k.stream : null); cols.sq.push(k ? k.seq : null); cols.ix.push(k ? k.index : null); cols.ra.push(d.receivedAt)
           applyEvent(ds, {
-            kind: d.kind, agentPath: d.agentPath,
+            kind: d.kind,
+            agentPath: d.agentPath,
+            receivedAt: d.receivedAt,
             requestId: (d as { requestId?: unknown }).requestId,
             reason: (d as { reason?: unknown }).reason,
             outcome: (d as { outcome?: unknown }).outcome,
             code: (d as { code?: unknown }).code,
+            mode: (d as { mode?: unknown }).mode,
+            state: (d as { state?: unknown }).state,
+            workingMode: (d as { workingMode?: unknown }).workingMode,
+            taskId: (d as { taskId?: unknown }).taskId,
+            taskType: (d as { taskType?: unknown }).taskType,
+            nativeType: (d as { nativeType?: unknown }).nativeType,
+            description: (d as { description?: unknown }).description,
+            status: (d as { status?: unknown }).status,
+            background: (d as { background?: unknown }).background,
+            persistent: (d as { persistent?: unknown }).persistent,
+            stoppable: (d as { stoppable?: unknown }).stoppable,
           })
           if (d.agentPath.length === 0) {
             if (d.kind === 'mode_changed') {
@@ -554,9 +576,13 @@ export class SessionStore {
         // (`titleSource='engine'`), and an explicit rename is `user`. Without one the title stays `default` (untitled).
         const autoTitle: string | undefined = undefined
         const nextLastTurnReason = ds.lastTurnReason ?? null
+        const nextWorkingMode = state === 'archived' ? null : (ds.workingMode ?? null)
+        const nextBgTasks = state === 'archived' ? [] : (ds.backgroundTasks ?? [])
+        const nextBgJson = JSON.stringify(nextBgTasks)
+        if (nextWorkingMode !== prevWorkingMode || nextBgJson !== prevBgJson) metaChanged = true
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
-                  last_turn_reason=$9, last_preview=$11,
+                  last_turn_reason=$9, last_preview=$11, working_mode=$18, background_tasks=$19::jsonb,
                   title=CASE WHEN $10::text IS NULL THEN title ELSE $10::text END,
                   title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END,
                   plan_mode=CASE WHEN $12::boolean THEN $13::boolean ELSE plan_mode END,
@@ -567,8 +593,10 @@ export class SessionStore {
           [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview,
             metaChanged, nextPlanMode, nextModeId, nextPermissionMode ?? null,
             nextAvailableModes !== null ? JSON.stringify(nextAvailableModes) : null,
-            nextCommands !== null ? JSON.stringify(nextCommands) : null])
+            nextCommands !== null ? JSON.stringify(nextCommands) : null,
+            nextWorkingMode, nextBgJson])
         const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
+          working_mode: nextWorkingMode, background_tasks: nextBgTasks,
           ...(metaChanged ? {
             plan_mode: nextPlanMode,
             mode_id: nextModeId,
@@ -749,7 +777,7 @@ export class SessionStore {
       const s = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!s) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       await c.query(`DELETE FROM session_events WHERE session_id=$1`, [sessionId])
-      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL, working_mode=NULL, background_tasks='[]'::jsonb WHERE id=$1`, [sessionId])
       this.textStreams.delete(sessionId)
       return s.last_seq
     }))

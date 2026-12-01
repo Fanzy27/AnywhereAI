@@ -1,5 +1,5 @@
 /** Row <-> protocol object mapping for sessions and events. Own work. */
-import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource, type AgentModeDecl, type SlashCommandDecl } from '@anywhereai/protocol'
+import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource, type AgentModeDecl, type SlashCommandDecl, type WorkingMode, type BackgroundTaskSummary } from '@anywhereai/protocol'
 
 export type TitleSource = 'default' | 'auto' | 'user' | 'engine'
 
@@ -22,6 +22,8 @@ export interface SessionRow {
   commands?: SlashCommandDecl[] | null
   project_id?: string | null
   project_pin?: 'auto' | 'manual' | 'detached'
+  working_mode?: WorkingMode | null
+  background_tasks?: BackgroundTaskSummary[] | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -46,6 +48,8 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (typeof r.mode_id === 'string' && r.mode_id !== '') m.modeId = r.mode_id
   if (Array.isArray(r.available_modes)) m.availableModes = r.available_modes
   if (Array.isArray(r.commands)) m.commands = r.commands
+  if (r.working_mode === 'monitoring') m.workingMode = 'monitoring'
+  if (Array.isArray(r.background_tasks) && r.background_tasks.length > 0) m.backgroundTasks = r.background_tasks
   return m
 }
 

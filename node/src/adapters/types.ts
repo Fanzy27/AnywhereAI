@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl, WorkingMode } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 
 export interface LocalAttachment {
@@ -78,6 +78,7 @@ export interface ImportedHistoryBatch {
   mirroredForResume?: boolean | undefined
   inProgress?: boolean | undefined
   externalState?: ExternalRunState | undefined
+  workingMode?: WorkingMode | undefined
 }
 
 export interface DetectResult {
@@ -137,6 +138,8 @@ export interface EngineSessionMeta {
   canImportHistory?: boolean | undefined
   /** Live external run state observed from the native store/transcript. */
   externalState?: ExternalRunState | undefined
+  /** Non-agent background monitoring sub-mode observed from the native transcript. */
+  workingMode?: WorkingMode | undefined
 }
 
 export interface OpenOptions {
@@ -246,6 +249,8 @@ export interface AdapterSession {
   steer?(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean>
   /** Interrupt the running turn (the only call that ever stops a turn; the node's queue never calls it implicitly). */
   cancel(): Promise<void>
+  /** Stop one live background task (monitor, shell, subagent, workflow) when supported by the runtime. */
+  stopTask?(taskId: string): Promise<boolean>
   /** Answer a pending app_request. false = unknown / already answered. */
   answer(requestId: string, input: AnswerInput): Promise<boolean>
   /** Last COMPLETED turn id of the engine thread (fork boundary `last_turn_end`), when the engine names turns. */

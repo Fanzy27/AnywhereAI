@@ -23,6 +23,7 @@ const DIR_DEFAULTS: Record<string, { label: string; purpose: string }> = {
   areas: { label: '长期领域', purpose: '持续维护的个人/工作领域文档' },
   journal: { label: '日记与复盘', purpose: '按日/周/月分片的日记与复盘（journal/YYYY/MM/YYYY-MM-DD）' },
   calendar: { label: '日程', purpose: '按月组织的日程安排（calendar/YYYY-MM）' },
+  bots: { label: 'Bot 团队与记忆', purpose: 'Bot 组织架构（bots/org）、各非总管 Bot 自维护名牌（bots/<id>/profile）与每个 Bot 专属长期记忆（bots/<id>/memory）' },
   system: { label: '系统配置', purpose: '导航、首页与规则指南（只读/受审批保护）' },
 }
 
@@ -72,6 +73,8 @@ export interface VaultOverviewOpts {
   vaultPath?: string | undefined
   compact?: boolean | undefined
   includeRevisions?: boolean | undefined
+  /** Optional rendered summary of `bots/org` + subordinate bot nameplates (injected for Chief). */
+  botTeamSummary?: string | undefined
 }
 
 export interface VaultOverview {
@@ -360,7 +363,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
 }
 
 const isUserContentDoc = (d: StructureDoc): boolean => {
-  if (isMetaDoc(d.path) || d.zone === 'system' || d.path === MEMORY_PATH) return false
+  if (isMetaDoc(d.path) || d.zone === 'system' || d.path === MEMORY_PATH || d.path.startsWith('bots/')) return false
   return true
 }
 
@@ -403,6 +406,9 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
     const snippet = s.curatedMemory.length > cap ? s.curatedMemory.slice(0, cap).trimEnd() + '…' : s.curatedMemory
     lines.push('用户长期记忆（来自 memory.md）：')
     lines.push(snippet)
+  }
+  if (opts.botTeamSummary) {
+    lines.push(opts.botTeamSummary)
   }
 
   // 1. Directory structure & purpose

@@ -18,26 +18,23 @@ export type ProjectPin = z.infer<typeof ProjectPinSchema>
 export const ProjectDocModeSchema = z.enum(['existing', 'create_template', 'none'])
 export type ProjectDocMode = z.infer<typeof ProjectDocModeSchema>
 
-/** Exact 19 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
+/** Exact 16 canonical MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
 export const PROJECT_BOT_TOOLS = [
   'project_board',
-  'project_sessions',
-  'device_tools',
+  'device_list',
   'device_call',
   'agent_list',
-  'agent_digest',
+  'session_list',
   'session_outline',
   'session_read',
   'session_grep',
   'agent_ask',
   'agent_send',
-  'session_open',
   'agent_stop',
   'proposal_create',
   'review_request',
   'inbox_request',
   'project_status_update',
-  'project_todo_add',
   'project_escalate',
 ] as const
 export type ProjectBotToolName = (typeof PROJECT_BOT_TOOLS)[number]

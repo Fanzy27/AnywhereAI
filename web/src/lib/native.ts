@@ -143,7 +143,13 @@ export function onNativeKeyboard(cb: (height: number) => void): (() => void) | n
 }
 
 export function setStatusBarDark(dark: boolean) {
-  try { void cap('StatusBar')?.setStyle({ style: dark ? 'DARK' : 'LIGHT' }) } catch { /* best effort */ }
+  try {
+    const sb = cap('StatusBar')
+    void sb?.setStyle?.({ style: dark ? 'DARK' : 'LIGHT' })
+    if (nativePlatform() === 'android') {
+      void sb?.setBackgroundColor?.({ color: dark ? '#060608' : '#ededed' })
+    }
+  } catch { /* best effort */ }
 }
 
 /* ---------------- window chrome (desktop title bar) ----------------
@@ -165,15 +171,15 @@ export const isFullscreen = (): boolean => { try { return window.aaNative?.isFul
 export const onFullscreenChange = (cb: (on: boolean) => void) => window.aaNative?.onFullscreen?.(cb) ?? (() => {})
 /** Double-clicking the drag strip maximises the window. macOS does this natively; Windows/Linux need the IPC hop. */
 export const toggleMaximize = () => { try { window.aaNative?.toggleMaximize?.() } catch { /* browser */ } }
-/** Windows/Linux paint the caption buttons themselves — tell them the colours of the current theme. */
+/** Sync desktop window backing color (all platforms) and caption buttons (Windows/Linux) with current theme. */
 export function syncTitleBarOverlay(theme: 'light' | 'dark') {
   const b = window.aaNative
-  if (!b?.setTitleBarOverlay || !b.titleBar || b.titleBar.style === 'hiddenInset') return
+  if (!b?.setTitleBarOverlay || !b.titleBar) return
   const css = getComputedStyle(document.documentElement)
   const read = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
   b.setTitleBarOverlay({
-    color: read('--bg', theme === 'dark' ? '#121315' : '#f6f5f3'),
-    symbolColor: read('--text', theme === 'dark' ? '#ecedee' : '#1f2328'),
+    color: read('--bg', theme === 'dark' ? '#15141b' : '#e9e9e9'),
+    symbolColor: read('--text', theme === 'dark' ? '#f8f8fa' : '#181818'),
     height: b.titleBar.height,
   })
 }

@@ -100,9 +100,9 @@
   box-shadow: 0 1px 2px rgba(31, 35, 40, .03);
 }
 :root[data-theme="dark"] .page.chat .cx-group {
-  background: color-mix(in srgb, var(--surface) 78%, var(--surface-2));
-  border-color: color-mix(in srgb, var(--line) 92%, transparent);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .24);
+  background: #0f0e16;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .38);
 }
 /* Nested process lists inside sub-agent bodies stay flat (no double card border) */
 .page.chat .cx-agent-body > .cx-group {
@@ -119,8 +119,8 @@
   box-shadow: none;
 }
 :root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group {
-  background: color-mix(in srgb, var(--bg) 52%, transparent);
-  border-color: color-mix(in srgb, var(--line-strong) 55%, transparent);
+  background: #0f0e16;
+  border-color: rgba(255, 255, 255, 0.085);
 }
 
 /* Individual disclosure steps inside the process card (OrcaDisclosureRow) */
@@ -385,7 +385,7 @@
   overflow: visible;
 }
 :root[data-theme="dark"] .page.chat .cx-step-body:not(.is-framed) {
-  background: var(--surface-2);
+  background: #12111a;
 }
 .page.chat .cx-step-body .cx-out {
   background: var(--surface-2);
@@ -396,7 +396,7 @@
   line-height: 1.55;
 }
 :root[data-theme="dark"] .page.chat .cx-step-body .cx-out {
-  background: var(--bg);
+  background: #09090e;
 }
 
 /* Inline Diff Viewer & Turn Diff Rollup Strip */
@@ -405,6 +405,9 @@
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
+}
+:root[data-theme="dark"] .page.chat .cx-diff {
+  background: #0c0b11;
 }
 .page.chat .cx-diff-head {
   padding: 6px 12px;
@@ -524,7 +527,7 @@
 .page.chat .chat-msg-agent .chat-text {
   font-size: 14px;
   line-height: 1.62;
-  letter-spacing: 0.008em;
+  letter-spacing: 0;
   color: var(--chat-ink, var(--text));
 }
 :root[data-theme="dark"] .page.chat .chat-msg-agent .chat-text {
@@ -595,9 +598,9 @@
   vertical-align: baseline;
 }
 :root[data-theme="dark"] .page.chat .cx-assistant-body code:not(pre code) {
-  background: var(--surface-3);
+  background: #1e1d29;
   color: var(--text);
-  border-color: var(--line);
+  border-color: rgba(255, 255, 255, 0.09);
 }
 /* Markdown tables: keep horizontal scrolling on the wrapper (never `overflow: hidden` on <table> or on
    `.md-table-wide` under touch/hybrid WebViews where `@media (hover: hover)` can falsely match). */
@@ -1027,6 +1030,173 @@
 .orca-docked-task-item.is-running {
   font-weight: 400;
   color: var(--text);
+}
+
+/* ==========================================================================
+ * 9b. Background Monitoring / Background Tasks Strip above Composer
+ * ========================================================================== */
+.orca-monitoring-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px var(--accent-soft);
+  animation: orca-monitor-pulse 2.4s ease-in-out infinite;
+}
+@keyframes orca-monitor-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.88); }
+}
+.orca-bg-strip {
+  position: relative;
+  width: 100%;
+  max-width: var(--dsh-chat-content-width, 748px);
+  margin: 0 auto 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-radius: 13px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  font-size: var(--fs-sm);
+}
+.orca-bg-strip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+}
+.orca-bg-strip-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms var(--ease);
+}
+.orca-bg-strip-toggle:disabled {
+  cursor: default;
+}
+.orca-bg-strip-toggle:not(:disabled):hover {
+  background: var(--surface-2);
+}
+.orca-bg-strip-count {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-bg-strip-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.orca-bg-task-elapsed {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.orca-bg-stop-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+.orca-bg-stop-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  color: var(--danger);
+}
+.orca-bg-stop-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.orca-bg-stop-btn.is-row {
+  height: 24px;
+  padding: 0 8px;
+}
+.orca-bg-task-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 10px 9px 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 184px;
+  overflow-y: auto;
+}
+.orca-bg-task-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.orca-bg-task-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-bg-task-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.orca-bg-task-name {
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.orca-bg-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.orca-bg-badge {
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 10.5px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .orca-monitoring-dot { animation: none; }
 }
 
 /* ==========================================================================

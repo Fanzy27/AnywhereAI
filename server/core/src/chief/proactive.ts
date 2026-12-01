@@ -166,6 +166,7 @@ function resolveCalendarLinkedDocs(ev: CalEvent, docs: Array<{ path: string; bod
 export class ProactiveScheduler {
   private timer: ReturnType<typeof setInterval> | undefined
   private busy = false
+  private stopped = false
   private readonly db: Db
   private readonly log: Log
   private readonly wakes: ChiefWakes
@@ -182,30 +183,41 @@ export class ProactiveScheduler {
 
   start(): void {
     if (this.timer !== undefined) return
+    this.stopped = false
     this.timer = setInterval(() => void this.tick().catch((err: unknown) => this.log.warn({ err: (err as Error).message }, 'proactive tick failed')), 30_000)
     this.timer.unref?.()
     void this.tick().catch(() => undefined)
   }
-  stop(): void { if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
+  stop(): void { this.stopped = true; if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
 
   /** Idempotent: dedupe keys make repeated ticks harmless. */
   async tick(): Promise<void> {
-    if (this.busy) return
+    if (this.busy || this.stopped) return
     this.busy = true
     try {
       const settings = await this.policy?.get()
+      if (this.stopped) return
       const tz = settings?.timezone ?? (await this.daily?.get())?.timezone ?? 'Asia/Shanghai'
+      if (this.stopped) return
       const now = this.now()
       const today = localParts(now, tz).date
       await this.wakes.flushQuietQueue(now)
       await this.push?.flushQuietQueue(now)
+      if (this.stopped) return
       await this.remindersTick()
+      if (this.stopped) return
       await this.todosTick(today, tz, settings)
+      if (this.stopped) return
       await this.calendarTick(tz, settings)
+      if (this.stopped) return
       await this.approvalTick(settings)
+      if (this.stopped) return
       await this.taskStallTick(settings)
+      if (this.stopped) return
       await this.rhythmsTick(today, tz, settings)
+      if (this.stopped) return
       if (this.reports) await this.reports.sweep(this.now())
+      if (this.stopped) return
       if (this.rules) { for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) await this.wakes.enqueue(a) }
     } finally { this.busy = false }
   }

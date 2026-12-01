@@ -178,13 +178,18 @@ export class ProjectsService {
 
   /**
    * Ensure every active Managed Project Bot has rows in `agent_tool_policies` for all current `PROJECT_BOT_TOOLS`
-   * (and remove retired `project_fs_*` policy rows if present).
+   * (and remove retired policy rows such as `project_fs_*`, `device_tools`, `project_sessions`, `agent_digest`,
+   * `session_open`, `project_todo_add` if present).
    * Uses `ON CONFLICT DO NOTHING` so explicit per-bot `allowed = false` overrides are preserved.
    */
   async backfillProjectBotToolPolicies(): Promise<number> {
     await this.db.query(
       `DELETE FROM agent_tool_policies
-        WHERE tool IN ('project_fs_list', 'project_fs_read')`,
+        WHERE tool IN (
+          'project_fs_list', 'project_fs_read',
+          'device_tools', 'project_sessions', 'agent_sessions', 'agent_digest',
+          'session_open', 'project_todo_add', 'task_list', 'reminder_list'
+        )`,
     )
     const res = await this.db.query<{ agent_id: string; tool: string }>(
       `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at)

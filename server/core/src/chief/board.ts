@@ -59,10 +59,10 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   const devices = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; state?: string; engine?: { runtime?: string } }[] } | null }>(
     `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`)).rows
   const sessions = (await db.query<{
-    id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; privacy: string; task_id: string | null; project_id: string | null; last_at: number; pending_requests: string[]
+    id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; working_mode: string | null; privacy: string; task_id: string | null; project_id: string | null; last_at: number; pending_requests: string[]
     live_query: string | null; live_since: number | null; brief_summary: string | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
   }>(
-    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.project_id, s.last_at, s.pending_requests, h.live_query, h.live_since, h.brief_summary,
+    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.working_mode, s.privacy, s.task_id, s.project_id, s.last_at, s.pending_requests, h.live_query, h.live_since, h.brief_summary,
             e.query_summary, e.reply_summary, e.outcome
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
@@ -144,7 +144,8 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   const line = (s: (typeof sessions)[number], density: 'full' | 'compact' | 'minimal' = 'full'): string => {
     const plainProj = s.project_id ? plainProjectsById.get(s.project_id) : undefined
     const projTag = plainProj ? ` [${truncateText(plainProj.name, 18)}]` : ''
-    const base = `${s.id}${projTag} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${s.state}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
+    const stateLabel = s.working_mode === 'monitoring' ? `${s.state}(monitoring)` : s.state
+    const base = `${s.id}${projTag} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${stateLabel}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
     if (s.privacy !== 'normal') return `${base} · [${s.privacy}]${s.task_id ? ` · task=${s.task_id}` : ''}`
     if (density === 'minimal') return `${base}${s.task_id ? ` · task=${s.task_id}` : ''}`
     const q = s.state === 'running' ? s.live_query ?? s.query_summary : s.query_summary
@@ -218,7 +219,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     text += '\n' + l; shown++
   }
   const rest = unfolded.length - shown
-  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: agent_digest(head) → session_outline → session_read` }
+  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: session_list → session_outline → session_read` }
   if (text.length > max) {
     truncated = true
     const nl = text.lastIndexOf('\n', max - 2)
@@ -293,7 +294,7 @@ export async function buildMonitorSessionContext(db: Db, opts: MonitorSessionCon
 
   const lines: string[] = []
   if (managedProjects.length > 0) {
-    lines.push('== Managed Projects (folded; inspect via project_board / project_sessions / agent_digest) ==')
+    lines.push('== Managed Projects (folded; inspect via project_board / session_list) ==')
     for (const p of managedProjects) {
       lines.push(`[${p.id}] ${truncateText(p.name, 26)} (${p.slug}) · bot=${p.bot_agent_id ?? '?'}${p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
       if (p.status_summary.trim()) {

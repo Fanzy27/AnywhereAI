@@ -2,7 +2,7 @@
   "appId": "app.anywhereai.mobile",
   "appName": "AnywhereAI",
   "webDir": "../web/dist",
-  "backgroundColor": "#f6f5f3",
+  "backgroundColor": "#ededed",
   "android": {
     "allowMixedContent": false
   },
@@ -13,7 +13,7 @@
   "plugins": {
     "SplashScreen": {
       "launchShowDuration": 0,
-      "backgroundColor": "#f6f5f3"
+      "backgroundColor": "#ededed"
     },
     "LocalNotifications": {
       "smallIcon": "ic_stat_icon",

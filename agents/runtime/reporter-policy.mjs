@@ -1,66 +1,41 @@
 // Restricted runtime enforcement for the built-in periodic report worker bot (报告员).
 // The reporter bot reads sessions/sources via its restricted `mcp__anywhere__*` tools, inspects the Vault via native
 // read tools, and may ONLY write Markdown files inside the local Vault directory (no shell/exec/browser/subagent, no
-// writes outside Vault). Three independent layers are enforced on the reporter bot's DSH agent scope:
-//   1) `tools.restrict({ allow })`: exposes ONLY native read + Vault-write file tools from global declarations,
-//      hiding bash/exec/browser/subagent/etc., while leaving the reporter's scoped `mcp__anywhere__*` tools intact;
-//   2) `setSandboxMode(session, 'workspace-write')`: confines DSH sandbox writes;
-//   3) `tools/pre-execute`: hard-denies any tool outside `REPORTER_NATIVE_TOOLS` / `REPORTER_MCP_TOOLS`, AND verifies
-//      every native write/edit/apply_patch target path resolves strictly inside `vault` (with symlink realpath check).
+// writes outside Vault). Enforced via `policy-core.mjs` + Vault realpath write validation.
 // Keep `REPORTER_MCP_TOOLS` in sync with core's `REPORTER_BOT_TOOLS` (`server/core/src/reports/runner.ts`).
-import { existsSync, realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import {
+  NATIVE_FILE_TOOLS,
+  NATIVE_READ_TOOLS,
+  NATIVE_WRITE_TOOLS,
+  attachGlobalToolRestriction,
+  attachPromptAssemblyFilter,
+  registerSessionLlmToolFilter,
+  syncContractSection,
+} from './policy-core.mjs'
 
 export const REPORTER_MCP_TOOL = 'mcp__anywhere__report_deliver'
 
 export const REPORTER_MCP_TOOLS = new Set([
-  'mcp__anywhere__agent_digest',
-  'mcp__anywhere__agent_sessions',
+  'mcp__anywhere__chief_board',
   'mcp__anywhere__agent_list',
+  'mcp__anywhere__session_list',
   'mcp__anywhere__session_outline',
   'mcp__anywhere__session_read',
   'mcp__anywhere__session_grep',
-  'mcp__anywhere__agent_transcript',
-  'mcp__anywhere__task_list',
-  'mcp__anywhere__chief_board',
   'mcp__anywhere__sources_list',
   'mcp__anywhere__source_query',
   'mcp__anywhere__source_windows_list',
   'mcp__anywhere__source_window_get',
   'mcp__anywhere__candidates_pending',
-  'mcp__anywhere__reminder_list',
+  'mcp__anywhere__reminder',
   'mcp__anywhere__report_deliver',
 ])
 
-export const REPORTER_NATIVE_READ_TOOLS = new Set([
-  'read',
-  'read_image',
-  'glob',
-  'grep',
-  'ls',
-  'list',
-  'find',
-  'search',
-  'read_file',
-  'view_file',
-])
-
-export const REPORTER_NATIVE_WRITE_TOOLS = new Set([
-  'write',
-  'edit',
-  'apply_patch',
-  'write_file',
-  'edit_file',
-  'multi_edit',
-  'replace_file_content',
-])
-
-export const REPORTER_NATIVE_TOOLS = new Set([
-  ...REPORTER_NATIVE_READ_TOOLS,
-  ...REPORTER_NATIVE_WRITE_TOOLS,
-])
+export const REPORTER_NATIVE_READ_TOOLS = NATIVE_READ_TOOLS
+export const REPORTER_NATIVE_WRITE_TOOLS = NATIVE_WRITE_TOOLS
+export const REPORTER_NATIVE_TOOLS = NATIVE_FILE_TOOLS
 
 export const REPORTER_DENY_REASON =
   '报告员仅允许使用原生文档读写工具（限 Vault 目录）与已授权的只读查询/report_deliver 工具，不能执行终端命令、操控浏览器或派发其他 Agent。'
@@ -160,133 +135,6 @@ export function validateVaultWriteCall(toolName, rawArgs, vaultRoot, baseDir) {
 }
 
 const guardedAgents = new WeakSet()
-const rootLlmFilters = new WeakMap()
-
-let markAgentLoopRequestFn
-let markAgentLoopRequestPromise
-function ensureMarkAgentLoopRequest() {
-  if (typeof markAgentLoopRequestFn === 'function') return Promise.resolve(markAgentLoopRequestFn)
-  if (markAgentLoopRequestPromise) return markAgentLoopRequestPromise
-
-  const candidates = [
-    import.meta.url,
-    process.env.AA_DSH_INSTALL_ANCHOR,
-    new URL('../../desktop/runtime/package.json', import.meta.url),
-  ]
-  for (const anchor of candidates) {
-    if (!anchor) continue
-    try {
-      if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
-      const req = createRequire(anchor)
-      const mod = req('@deepseek-ai/dsh-llm')
-      if (typeof mod?.markAgentLoopRequest === 'function') {
-        markAgentLoopRequestFn = mod.markAgentLoopRequest
-        markAgentLoopRequestPromise = Promise.resolve(markAgentLoopRequestFn)
-        return markAgentLoopRequestPromise
-      }
-    } catch {
-      // Try next anchor or async ESM fallback.
-    }
-  }
-
-  markAgentLoopRequestPromise = (async () => {
-    for (const anchor of candidates) {
-      if (!anchor) continue
-      try {
-        if (anchor === import.meta.url) {
-          const mod = await import('@deepseek-ai/dsh-llm')
-          if (typeof mod?.markAgentLoopRequest === 'function') {
-            markAgentLoopRequestFn = mod.markAgentLoopRequest
-            return markAgentLoopRequestFn
-          }
-        } else {
-          if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
-          const req = createRequire(anchor)
-          const resolved = req.resolve('@deepseek-ai/dsh-llm')
-          const mod = await import(pathToFileURL(resolved).href)
-          if (typeof mod?.markAgentLoopRequest === 'function') {
-            markAgentLoopRequestFn = mod.markAgentLoopRequest
-            return markAgentLoopRequestFn
-          }
-        }
-      } catch {
-        // Try next candidate.
-      }
-    }
-    return undefined
-  })()
-  return markAgentLoopRequestPromise
-}
-
-function registerSessionLlmToolFilter(agent, predicate) {
-  const rootCtx = agent?.ctx?.root ?? agent?.ctx
-  if (!rootCtx || typeof rootCtx.on !== 'function') return
-  ensureMarkAgentLoopRequest()
-
-  let sessionMap = rootLlmFilters.get(rootCtx)
-  if (!sessionMap) {
-    sessionMap = new Map()
-    rootLlmFilters.set(rootCtx, sessionMap)
-    rootCtx.on('llm/stream', (options, next) => {
-      const sid = options?.sessionId
-      const check = typeof sid === 'string' && sid !== '' ? sessionMap.get(sid) : undefined
-      if (!check || !Array.isArray(options?.tools)) return next()
-      const filtered = options.tools.filter((tool) => {
-        const name = tool?.name ?? tool?.function?.name
-        return check(name)
-      })
-      if (filtered.length === options.tools.length) return next()
-      const llm = (typeof rootCtx.get === 'function' ? rootCtx.get('llm') : undefined) ?? rootCtx.llm
-      if (llm && typeof llm.stream === 'function') {
-        const nextOpts = { ...options, tools: filtered }
-        if (typeof markAgentLoopRequestFn === 'function') {
-          markAgentLoopRequestFn(nextOpts)
-          return llm.stream(nextOpts)
-        }
-        return (async function* () {
-          const mark = await ensureMarkAgentLoopRequest()
-          if (typeof mark === 'function') mark(nextOpts)
-          const stream = llm.stream(nextOpts)
-          if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
-            yield* stream
-          } else {
-            await stream
-          }
-        })()
-      }
-      return next()
-    })
-  }
-
-  const keys = []
-  const sessionId = agent?.session?.id
-  if (typeof sessionId === 'string' && sessionId !== '') keys.push(sessionId)
-  if (typeof agent?.id === 'string' && agent.id !== '' && !keys.includes(agent.id)) keys.push(agent.id)
-  const addedKeys = keys.filter((k) => sessionMap.get(k) !== predicate)
-  for (const k of addedKeys) sessionMap.set(k, predicate)
-  if (addedKeys.length > 0 && typeof agent?.ctx?.effect === 'function') {
-    agent.ctx.effect(() => () => {
-      for (const k of addedKeys) {
-        if (sessionMap.get(k) === predicate) sessionMap.delete(k)
-      }
-    }, 'anywhere: reporter llm tool filter')
-  }
-}
-
-function resolveRestrictableToolNames(agent, scopedTools, globalSource) {
-  const view = typeof scopedTools?.view === 'function' ? scopedTools.view(agent) : undefined
-  if (view && view.restrictableNames && typeof view.restrictableNames[Symbol.iterator] === 'function') {
-    return [...view.restrictableNames].filter((n) => typeof n === 'string' && n !== '' && n !== 'run_code')
-  }
-  const scopedDefs = typeof scopedTools?.definitions === 'function' ? (scopedTools.definitions(agent) ?? []) : []
-  const fallbackDefs =
-    scopedDefs.length > 0
-      ? scopedDefs
-      : (globalSource && globalSource !== scopedTools && typeof globalSource.definitions === 'function'
-          ? (globalSource.definitions() ?? [])
-          : [])
-  return [...new Set(fallbackDefs.map((t) => t?.name).filter((n) => typeof n === 'string' && n !== '' && n !== 'run_code'))]
-}
 
 /**
  * Lock one reporter bot agent scope to native read + Vault-only write + its granted `mcp__anywhere__*` tools.
@@ -296,48 +144,18 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: false, guarded: false, promptOverridden: false }
   }
-  registerSessionLlmToolFilter(agent, isReporterToolAllowed)
+  registerSessionLlmToolFilter(agent, isReporterToolAllowed, 'anywhere: reporter llm tool filter')
   if (guardedAgents.has(agent)) {
-    return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden: Boolean(contractText) }
+    const promptOverridden = syncContractSection(agent, contractText, 'anywhere: reporter platform contract')
+    return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden }
   }
   guardedAgents.add(agent)
 
-  const allowedGlobal = []
-  const deniedGlobal = []
-  const scopedTools = typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : undefined
-  const globalSource = rootTools ?? scopedTools
-  if (scopedTools && typeof scopedTools.restrict === 'function') {
-    let restrictDisposer
-    let lastKey = ''
-    const applyRestriction = (recordInitial) => {
-      const candidateNames = resolveRestrictableToolNames(agent, scopedTools, globalSource)
-      const allow = candidateNames.filter((n) => REPORTER_NATIVE_TOOLS.has(n)).sort()
-      const deny = candidateNames.filter((n) => !REPORTER_NATIVE_TOOLS.has(n)).sort()
-      const key = allow.length > 0 ? `allow:${allow.join(',')}` : deny.length > 0 ? `deny:${deny.join(',')}` : ''
-      if (key === '' || key === lastKey) return
-      lastKey = key
-      if (typeof restrictDisposer === 'function') {
-        try { restrictDisposer() } catch { /* ignore */ }
-        restrictDisposer = undefined
-      }
-      if (allow.length > 0) {
-        restrictDisposer = scopedTools.restrict({ allow })
-        if (recordInitial) {
-          allowedGlobal.push(...allow)
-          deniedGlobal.push(...deny)
-        }
-      } else if (deny.length > 0) {
-        restrictDisposer = scopedTools.restrict({ deny })
-        if (recordInitial) {
-          deniedGlobal.push(...deny)
-        }
-      }
-    }
-    applyRestriction(true)
-    if (typeof agent.ctx.on === 'function') {
-      agent.ctx.on('tools/change', () => applyRestriction(false))
-    }
-  }
+  const { allowedGlobal, deniedGlobal } = attachGlobalToolRestriction(agent, {
+    rootTools,
+    isGlobalAllowed: (name) => REPORTER_NATIVE_TOOLS.has(name),
+  })
+  attachPromptAssemblyFilter(agent, { isToolAllowed: isReporterToolAllowed })
 
   let sandboxConfigured = false
   if (typeof setSandboxMode === 'function' && agent.session) {
@@ -365,18 +183,6 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
     guarded = true
   }
 
-  let promptOverridden = false
-  if (typeof contractText === 'string' && contractText !== '' && agent.ctx.systemPrompt && typeof agent.ctx.systemPrompt.section === 'function') {
-    const reg = () => agent.ctx.systemPrompt.section({
-      name: 'anywhere-platform-contract',
-      order: 640,
-      interpolate: false,
-      text: contractText,
-    })
-    if (typeof agent.ctx.effect === 'function') agent.ctx.effect(reg, 'anywhere: reporter platform contract')
-    else reg()
-    promptOverridden = true
-  }
-
+  const promptOverridden = syncContractSection(agent, contractText, 'anywhere: reporter platform contract')
   return { alreadyApplied: false, allowedGlobal, deniedGlobal, sandboxConfigured, guarded, promptOverridden }
 }

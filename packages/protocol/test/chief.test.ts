@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { LIMITS } from '../src/limits.ts'
-import { PermissionTierSchema, tierAtLeast, LedgerEntrySchema, ChiefEventSchema, AgentToolErrorSchema, AGENT_TOOL_NAMES, ChiefEventKindSchema } from '../src/chief.ts'
+import { PermissionTierSchema, tierAtLeast, LedgerEntrySchema, ChiefEventSchema, AgentToolErrorSchema, AGENT_TOOL_NAMES, CHIEF_TOOL_NAMES, CUSTOM_BOT_DEFAULT_TOOL_NAMES, ChiefEventKindSchema } from '../src/chief.ts'
 import * as protocol from '../src/index.ts'
 
 describe('limits', () => {
@@ -33,9 +33,22 @@ describe('chief surface types', () => {
     assert.equal(AgentToolErrorSchema.safeParse({ ok: true, code: 'E_X', message: 'm', retryable: false }).success, false)
     assert.equal(AgentToolErrorSchema.safeParse({ ok: false, code: 'lower', message: 'm', retryable: false }).success, false)
   })
-  test('tool names are unique and cover the design surface', () => {
+  test('tool names are unique and cover the refined design surface', () => {
     assert.equal(new Set(AGENT_TOOL_NAMES).size, AGENT_TOOL_NAMES.length)
-    for (const n of ['agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop', 'session_open', 'session_resume', 'session_archive', 'pack_list', 'pack_diff', 'pack_reset', 'todo_launch']) assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), n)
-    for (const n of ['todo_list', 'todo_mark', 'todo_unbind']) assert.ok(!(AGENT_TOOL_NAMES as readonly string[]).includes(n), `redundant tool should stay removed: ${n}`)
+    assert.equal(AGENT_TOOL_NAMES.length, 31)
+    assert.equal(CHIEF_TOOL_NAMES.length, 24)
+    assert.equal(CUSTOM_BOT_DEFAULT_TOOL_NAMES.length, 11)
+    for (const n of ['chief_board', 'project_board', 'project_dispatch', 'device_list', 'device_call', 'agent_list', 'session_list', 'session_outline', 'session_read', 'session_grep', 'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'proposal_create', 'review_request', 'inbox_request', 'project_status_update', 'project_escalate', 'candidate_resolve', 'reminder', 'pack', 'source_query']) {
+      assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), n)
+    }
+    for (const n of CHIEF_TOOL_NAMES) {
+      assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), `chief tool in AGENT_TOOL_NAMES: ${n}`)
+    }
+    for (const n of CUSTOM_BOT_DEFAULT_TOOL_NAMES) {
+      assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), `custom bot default tool in AGENT_TOOL_NAMES: ${n}`)
+    }
+    for (const n of ['todo_list', 'todo_mark', 'todo_unbind', 'browser_open', 'browser_click', 'agent_transcript', 'session_resume', 'device_tools', 'task_create', 'task_list', 'todo_launch', 'project_todo_add', 'candidate_to_todo', 'agent_sessions', 'agent_digest', 'project_sessions', 'session_open', 'reminder_list', 'pack_list']) {
+      assert.ok(!(AGENT_TOOL_NAMES as readonly string[]).includes(n), `removed/merged tool should stay absent: ${n}`)
+    }
   })
 })

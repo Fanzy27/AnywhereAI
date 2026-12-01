@@ -1,0 +1,263 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+// @ts-expect-error production runtime is plain ESM
+import { CHIEF_NATIVE_TOOLS, CHIEF_MCP_TOOLS, CUSTOM_BOT_DEFAULT_MCP_TOOLS, DS_BOT_COLLAB_TOOLS, isChiefToolAllowed, enforceChiefPolicy, isSubordinateBotToolAllowed, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from '../runtime/policy-core.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { MONITOR_MCP_TOOLS, isMonitorToolAllowed } from '../runtime/monitor-policy.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { REPORTER_MCP_TOOLS, isReporterToolAllowed } from '../runtime/reporter-policy.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { PROJECT_BOT_MCP_TOOLS, isProjectBotToolAllowed } from '../runtime/project-bot-policy.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { platformContract, projectBotContract } from '../runtime/platform-prompt.mjs'
+
+const protocolChief = await import('../../packages/protocol/src/chief.ts' as string) as {
+  CHIEF_TOOL_NAMES: readonly string[]
+  CUSTOM_BOT_DEFAULT_TOOL_NAMES: readonly string[]
+}
+
+function makeMockAgent(id: string, sessionId: string, globalToolNames: string[]) {
+  const restrictions: Array<{ allow?: string[]; deny?: string[] }> = []
+  const preExecuteHandlers: Array<(exec: any, next: () => Promise<any>) => Promise<any>> = []
+  const promptAssembleHandlers: Array<(assembly: any, ctx: any, next: () => Promise<any>) => Promise<any>> = []
+  const llmStreamListeners: Array<(opts: any, next: () => any) => any> = []
+  const promptSections: Array<{ name: string; order: number; text: string; disposed?: boolean }> = []
+
+  const rootCtx = {
+    get: (key: string) => key === 'llm'
+      ? {
+          stream: async (opts: any) => {
+            let idx = 0
+            const run = (): any => {
+              const fn = llmStreamListeners[idx++]
+              if (!fn) return { streamed: (opts.tools ?? []).map((t: any) => t.name) }
+              return fn(opts, run)
+            }
+            return run()
+          },
+        }
+      : undefined,
+    on: (event: string, fn: any) => {
+      if (event === 'llm/stream') llmStreamListeners.push(fn)
+      return () => {}
+    },
+  }
+
+  const session = { id: sessionId }
+  const agent = {
+    id,
+    session,
+    ctx: {
+      root: rootCtx,
+      get: (key: string) => key === 'tools'
+        ? {
+            definitions: () => globalToolNames.map((name) => ({ name })),
+            restrict: (filter: { allow?: string[]; deny?: string[] }) => { restrictions.push(filter); return () => {} },
+          }
+        : undefined,
+      on: (event: string, fn: any) => {
+        if (event === 'tools/pre-execute') preExecuteHandlers.push(fn)
+        if (event === 'system-prompt/assemble') promptAssembleHandlers.push(fn)
+        return () => {}
+      },
+      effect: (fn: () => void) => { fn() },
+      systemPrompt: {
+        section: (s: any) => {
+          const entry = { ...s, disposed: false }
+          promptSections.push(entry)
+          return () => { entry.disposed = true }
+        },
+      },
+    },
+  }
+
+  return {
+    agent,
+    rootCtx,
+    restrictions,
+    preExecuteHandlers,
+    promptAssembleHandlers,
+    promptSections,
+  }
+}
+
+test('resolveBrowserPluginConfig defaults to task/headless and respects AA_BROWSER_PLUGIN & AA_BROWSER_HEADLESS', () => {
+  const def = resolveBrowserPluginConfig({})
+  assert.equal(def.plugin, 'task')
+  assert.equal(def.headless, true)
+  assert.deepEqual([...def.allowedTools], ['browser_task'])
+
+  const script = resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: 'script', AA_BROWSER_HEADLESS: 'false' })
+  assert.equal(script.plugin, 'script')
+  assert.equal(script.headless, false)
+  assert.deepEqual([...script.allowedTools].sort(), ['browser_exec', 'browser_handoff', 'browser_resume'])
+
+  const off = resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: 'off', AA_BROWSER_HEADLESS: '0' })
+  assert.equal(off.plugin, null)
+  assert.equal(off.headless, false)
+  assert.equal(off.allowedTools.size, 0)
+
+  const bogus = resolveBrowserPluginConfig({ AA_BROWSER_PLUGIN: 'bogus' })
+  assert.equal(bogus.plugin, 'task')
+  assert.equal(bogus.headless, true)
+})
+
+test('enforceChiefPolicy allows Chief native tools + browser_task + 24 Hub MCP + mounted user MCP and hides DS-Bot bloat + worker tools', async () => {
+  assert.ok(CHIEF_NATIVE_TOOLS.has('bash'))
+  assert.ok(DS_BOT_COLLAB_TOOLS.has('ask_user'))
+  assert.ok(DS_BOT_COLLAB_TOOLS.has('message_bot'))
+  assert.equal(CHIEF_MCP_TOOLS.size, 24)
+  assert.deepEqual(
+    [...CHIEF_MCP_TOOLS].map((t: string) => t.replace('mcp__anywhere__', '')).sort(),
+    [...protocolChief.CHIEF_TOOL_NAMES].sort(),
+  )
+
+  assert.equal(isChiefToolAllowed('browser_task'), true)
+  assert.equal(isChiefToolAllowed('browser_task', { browserPlugin: null }), false)
+  assert.equal(isChiefToolAllowed('browser_exec', { browserPlugin: 'script' }), true)
+  assert.equal(isChiefToolAllowed('browser_exec', { browserPlugin: 'task' }), false)
+  assert.equal(isChiefToolAllowed('show_view'), false)
+  assert.equal(isChiefToolAllowed('request_secret'), false)
+  assert.equal(isChiefToolAllowed('create_bot'), false)
+  assert.equal(isChiefToolAllowed('schedule_create'), false)
+
+  for (const name of protocolChief.CHIEF_TOOL_NAMES) {
+    assert.equal(isChiefToolAllowed(`mcp__anywhere__${name}`), true, `chief MCP allowed: ${name}`)
+  }
+  for (const workerOnly of [
+    'mcp__anywhere__candidate_write',
+    'mcp__anywhere__window_skip',
+    'mcp__anywhere__report_deliver',
+    'mcp__anywhere__project_escalate',
+    'mcp__anywhere__notify_anywhere',
+    'mcp__anywhere__source_window_get',
+    'mcp__anywhere__source_windows_list',
+    'mcp__anywhere__browser_open',
+    'mcp__anywhere__task_create',
+  ]) {
+    assert.equal(isChiefToolAllowed(workerOnly), false, `chief must not allow ${workerOnly}`)
+  }
+
+  const h = makeMockAgent('ag_chief', 'sess-chief', [
+    'read', 'write', 'bash', 'web_search', 'web_fetch', 'ask_user', 'browser_task',
+    'create_bot', 'message_bot', 'show_view', 'request_secret', 'delete_bot', 'add_group_member',
+    'mcp__anywhere__chief_board', 'mcp__anywhere__report_deliver', 'mcp__github__list_prs', 'mcp__rogue__exec',
+  ])
+
+  const contractText = platformContract('/srv/vault', 'chief')
+  const res = enforceChiefPolicy({
+    agent: h.agent,
+    contractText,
+    browserPlugin: 'task',
+    isUserMcpTool: (n: string) => n === 'mcp__github__list_prs',
+  })
+  assert.equal(res.alreadyApplied, false)
+  assert.ok(res.allowedGlobal.includes('browser_task'))
+  assert.ok(res.allowedGlobal.includes('message_bot'))
+  assert.ok(res.allowedGlobal.includes('mcp__anywhere__chief_board'))
+  assert.ok(res.allowedGlobal.includes('mcp__github__list_prs'))
+  for (const hidden of ['create_bot', 'show_view', 'request_secret', 'delete_bot', 'add_group_member', 'mcp__anywhere__report_deliver', 'mcp__rogue__exec']) {
+    assert.ok(res.deniedGlobal.includes(hidden), `${hidden} must be hidden from Chief`)
+  }
+
+  // DS-Bot `bot-identity` and disallowed `tool:*` sections are stripped cleanly via 3-arg waterfall
+  const assembled = await h.promptAssembleHandlers[0]!(
+    {},
+    {},
+    async () => ({
+      sections: [
+        { name: 'bot-identity', text: 'Conflicting DS-Bot identity' },
+        { name: 'tool:show_view', text: 'Show view' },
+        { name: 'tool:browser_task', text: 'Browser task guide' },
+        { name: 'anywhere-platform-contract', text: contractText },
+      ],
+    }),
+  )
+  assert.deepEqual(assembled.sections.map((s: any) => s.name), ['tool:browser_task', 'anywhere-platform-contract'])
+
+  // llm/stream filters local ds-bot tools too (e.g. show_view / delete_bot registered locally on agent.ctx)
+  const llm = h.rootCtx.get('llm')!
+  const streamed = await llm.stream({
+    sessionId: 'sess-chief',
+    tools: [
+      { name: 'read' }, { name: 'browser_task' }, { name: 'show_view' },
+      { name: 'request_secret' }, { name: 'mcp__anywhere__chief_board' }, { name: 'mcp__anywhere__report_deliver' },
+    ],
+  })
+  assert.deepEqual(streamed.streamed, ['read', 'browser_task', 'mcp__anywhere__chief_board'])
+
+  // pre-execute guard hard-denies disallowed tools
+  const guard = h.preExecuteHandlers[0]!
+  const nextAllow = async () => ({ kind: 'allow' })
+  assert.deepEqual(await guard({ name: 'browser_task' }, nextAllow), { kind: 'allow' })
+  assert.equal((await guard({ name: 'show_view' }, nextAllow)).kind, 'deny')
+  assert.equal((await guard({ name: 'mcp__anywhere__report_deliver' }, nextAllow)).kind, 'deny')
+})
+
+test('enforceSubordinateBotPolicy locks custom subordinate bots to 11 default Hub tools (+ project_dispatch only if supervising)', async () => {
+  assert.equal(CUSTOM_BOT_DEFAULT_MCP_TOOLS.size, 11)
+  assert.deepEqual(
+    [...CUSTOM_BOT_DEFAULT_MCP_TOOLS].map((t: string) => t.replace('mcp__anywhere__', '')).sort(),
+    [...protocolChief.CUSTOM_BOT_DEFAULT_TOOL_NAMES].sort(),
+  )
+
+  for (const name of protocolChief.CUSTOM_BOT_DEFAULT_TOOL_NAMES) {
+    assert.equal(isSubordinateBotToolAllowed(`mcp__anywhere__${name}`), true, `subordinate MCP allowed: ${name}`)
+  }
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__project_dispatch', { allowProjectDispatch: false }), false)
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__project_dispatch', { allowProjectDispatch: true }), true)
+  assert.equal(isSubordinateBotToolAllowed('browser_task', { allowBrowser: false }), false)
+  assert.equal(isSubordinateBotToolAllowed('browser_task', { allowBrowser: true, browserPlugin: 'task' }), true)
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__chief_board'), false)
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__pack'), false)
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__reminder'), false)
+  assert.equal(isSubordinateBotToolAllowed('create_bot'), false)
+  assert.equal(isSubordinateBotToolAllowed('show_view'), false)
+
+  const h = makeMockAgent('ag_sub', 'sess-sub', [
+    'read', 'write', 'bash', 'message_bot', 'create_bot', 'show_view', 'browser_task',
+    'mcp__anywhere__notify_anywhere', 'mcp__anywhere__project_dispatch', 'mcp__anywhere__chief_board',
+  ])
+  const contractText = platformContract('/srv/vault', 'subordinate-bot', { botId: 'bot-1', botName: 'Research' })
+  const res = enforceSubordinateBotPolicy({
+    agent: h.agent,
+    contractText,
+    allowProjectDispatch: false,
+    allowBrowser: false,
+  })
+  assert.ok(res.allowedGlobal.includes('mcp__anywhere__notify_anywhere'))
+  assert.ok(res.deniedGlobal.includes('create_bot'))
+  assert.ok(res.deniedGlobal.includes('browser_task'))
+  assert.ok(res.deniedGlobal.includes('mcp__anywhere__project_dispatch'))
+  assert.ok(res.deniedGlobal.includes('mcp__anywhere__chief_board'))
+})
+
+test('every mcp__anywhere__* tool explicitly cited in each role prompt is permitted by that role runtime whitelist', () => {
+  const extractMcp = (text: string): string[] => {
+    const found = new Set<string>()
+    for (const m of text.matchAll(/mcp__anywhere__([a-z0-9_]+)/g)) {
+      found.add(`mcp__anywhere__${m[1]}`)
+    }
+    return [...found]
+  }
+
+  for (const tool of extractMcp(platformContract('/srv/vault', 'chief'))) {
+    assert.equal(isChiefToolAllowed(tool), true, `Chief prompt cites unauthorized tool: ${tool}`)
+  }
+  for (const tool of extractMcp(platformContract('/srv/vault', 'monitor'))) {
+    assert.equal(isMonitorToolAllowed(tool), true, `Monitor prompt cites unauthorized tool: ${tool}`)
+    assert.ok(MONITOR_MCP_TOOLS.has(tool))
+  }
+  for (const tool of extractMcp(platformContract('/srv/vault', 'reporter'))) {
+    assert.equal(isReporterToolAllowed(tool), true, `Reporter prompt cites unauthorized tool: ${tool}`)
+    assert.ok(REPORTER_MCP_TOOLS.has(tool))
+  }
+  for (const tool of extractMcp(projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha' }))) {
+    assert.equal(isProjectBotToolAllowed(tool), true, `Project Bot prompt cites unauthorized tool: ${tool}`)
+    assert.ok(PROJECT_BOT_MCP_TOOLS.has(tool))
+  }
+  for (const tool of extractMcp(platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: 'Sub' }))) {
+    assert.equal(isSubordinateBotToolAllowed(tool), true, `Subordinate Bot prompt cites unauthorized tool: ${tool}`)
+  }
+})

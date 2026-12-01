@@ -32,7 +32,7 @@ const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons d
 let win = null
 let tray = null
 let quitting = false
-let overlayTheme = { color: '#f6f5f3', symbolColor: '#1f2328' }
+let overlayTheme = { color: '#e9e9e9', symbolColor: '#181818' }
 
 // ---------- single instance ----------
 const allowMultiInstance = process.env.AA_ALLOW_MULTI_INSTANCE === '1' && Boolean(process.env.AA_SHELL_DATA)
@@ -148,14 +148,17 @@ function createTray() {
 ipcMain.on('aa:version', (e) => { e.returnValue = app.getVersion() })
 ipcMain.on('aa:is-fullscreen', (e) => { e.returnValue = !!win && !win.isDestroyed() && win.isFullScreen() })
 ipcMain.on('aa:toggle-maximize', () => { if (!win || win.isDestroyed()) return; win.isMaximized() ? win.unmaximize() : win.maximize() })
-// Windows/Linux caption buttons are painted by the OS: the page tells us the current theme's colours.
+// Sync desktop window backing color (all platforms) and Windows/Linux OS caption buttons with the page theme.
 ipcMain.on('aa:titlebar-overlay', (_e, opts) => {
-  if (MAC || !win || win.isDestroyed()) return
+  if (!win || win.isDestroyed()) return
   const color = /^#[0-9a-f]{3,8}$/i.test(String(opts?.color)) ? String(opts.color) : overlayTheme.color
   const symbolColor = /^#[0-9a-f]{3,8}$/i.test(String(opts?.symbolColor)) ? String(opts.symbolColor) : overlayTheme.symbolColor
   const height = Math.max(28, Math.min(72, Number(opts?.height) || STRIP_H))
   overlayTheme = { color, symbolColor }
-  try { win.setTitleBarOverlay({ color, symbolColor, height }); win.setBackgroundColor(color) } catch { /* older Electron */ }
+  try { win.setBackgroundColor(color) } catch { /* older Electron */ }
+  if (!MAC) {
+    try { win.setTitleBarOverlay({ color, symbolColor, height }) } catch { /* older Electron */ }
+  }
 })
 ipcMain.handle('aa:notify', (_e, title, body) => {
   if (!Notification.isSupported()) return false
@@ -182,7 +185,7 @@ require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
 for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
   ipcMain.handle('aa:setup:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:(typeof err?.code==='string'&&/^E_[A-Z_]+$/.test(err.code)?err.code:'E_SETUP_FAILED'),message:String(err?.message||'Setup failed').slice(0,240)}} } })
 }
-for (const method of ['list', 'probe', 'add', 'update', 'connect', 'disconnect', 'remove']) {
+for (const method of ['list', 'probe', 'add', 'update', 'connect', 'disconnect', 'disconnectAgent', 'remove', 'removeByDeviceId']) {
   ipcMain.handle('aa:remote:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup.remote[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:(typeof err?.code==='string'&&/^E_[A-Z_]+$/.test(err.code)?err.code:'E_REMOTE_FAILED'),message:String(err?.message||'Remote relay failed').slice(0,240)}} } })
 }
 for (const method of ['get', 'set', 'remove']) ipcMain.on('aa:secrets:' + method, (e, ...args) => { try { trusted(e); e.returnValue = {ok:true,value:setup.secretStore[method](...args)} } catch { e.returnValue = {ok:false} } })

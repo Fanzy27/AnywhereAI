@@ -36,8 +36,9 @@ import { McpProbeService } from './mcp/probe.ts'
 import { McpRelayService } from './mcp/relay.ts'
 import { McpSyncService } from './mcp/sync.ts'
 import { ProjectsService } from './projects/service.ts'
+import { BotOrgService } from './bots/org.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -172,9 +173,16 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const projects = new ProjectsService({ db, hub, cfg, log, tokenize })
   hub.projects = projects
   await projects.start()
+  const botOrg = new BotOrgService(
+    { db, hub, cfg, log, emit: timelineSink(store), tokenize, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) },
+    { autoCreate: vault !== undefined },
+  )
+  hub.botOrg = botOrg
+  await botOrg.start()
   if (vault) {
     vault.onAfterObserve = async (paths) => {
       await projects.syncFromConfigDocs(paths)
+      await botOrg.syncFromObservedDocs(paths)
     }
   }
   app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder, projects })
@@ -186,7 +194,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
-    async stop() { if (stopped) return; stopped = true; offMcpOnline(); projects.stop(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
+    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    async stop() { if (stopped) return; stopped = true; offMcpOnline(); botOrg.stop(); projects.stop(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
   }
 }

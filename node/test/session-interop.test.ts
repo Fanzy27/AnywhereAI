@@ -24,7 +24,7 @@ import {
 import { resolveAntigravityAppDataDir, getAcpAgentSpec } from '../src/adapters/acp-dialects.ts'
 import { createAcpAdapter } from '../src/adapters/acp.ts'
 import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
-import { DeviceNode } from '../src/node.ts'
+import { DeviceNode, isRelevantLocalStoreWatchFile } from '../src/node.ts'
 import { createDeviceManager } from '../src/manager.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { LIMITS, parseResult, utf8ByteLength } from '@anywhereai/protocol'
@@ -1330,6 +1330,7 @@ test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_cal
       b2.events.map((e) => [e.kind, e.source?.seq, e.source?.index]),
       [
         ['tool_call_ended', waitLastSeq, 1],
+        ['task_ended', waitLastSeq, 2],
         ['text_delta', waitLastSeq + 1, 0],
         ['turn_ended', waitLastSeq + 1, 1],
       ],
@@ -1624,6 +1625,159 @@ test('createDeviceManager.resetDiscoveryAgent clears only the target agent water
     assert.equal(after.isAgentInitialized('codex'), true)
     assert.equal(after.syncedLastAt('claude', 'c-old'), t0 - 5_000)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('isRelevantLocalStoreWatchFile ignores SQLite WAL -shm and .lock files while keeping db, wal, and jsonl', () => {
+  assert.equal(isRelevantLocalStoreWatchFile('state_5.sqlite-shm'), false)
+  assert.equal(isRelevantLocalStoreWatchFile('conversation_summaries.db-shm'), false)
+  assert.equal(isRelevantLocalStoreWatchFile('session_index.jsonl.lock'), false)
+  assert.equal(isRelevantLocalStoreWatchFile('unrelated.txt'), false)
+
+  assert.equal(isRelevantLocalStoreWatchFile('state_5.sqlite'), true)
+  assert.equal(isRelevantLocalStoreWatchFile('state_5.sqlite-wal'), true)
+  assert.equal(isRelevantLocalStoreWatchFile('conversation_summaries.db'), true)
+  assert.equal(isRelevantLocalStoreWatchFile('conversation_summaries.db-wal'), true)
+  assert.equal(isRelevantLocalStoreWatchFile('session_index.jsonl'), true)
+  assert.equal(isRelevantLocalStoreWatchFile(''), true)
+  assert.equal(isRelevantLocalStoreWatchFile(undefined), true)
+})
+
+test('DeviceNode.syncDiscovered avoids redundant cwd re-sync when session cwd equals default workspace and persists real cwd upgrades once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-better-cwd-loop-'))
+  const homeDir = join(dir, 'home')
+  const codexRoot = join(homeDir, '.codex')
+  const rolloutDir = join(codexRoot, 'sessions', '2026', '11', '24')
+  const stateDir = join(dir, 'state')
+  const workDir = join(dir, 'AnywhereAI Workspace')
+  const realProj = join(dir, 'real-proj')
+  mkdirSync(rolloutDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  mkdirSync(realProj, { recursive: true })
+
+  const engineRef = '01a20d80-57e3-7841-9c8c-2bb6bdd06c86'
+  const sid = `dev:codex:${engineRef}`
+  const t0 = Date.now() - 60_000
+  const rolloutFile = join(rolloutDir, `rollout-2026-11-24T20-20-44-${engineRef}.jsonl`)
+  writeFileSync(
+    rolloutFile,
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: new Date(t0).toISOString(), payload: { id: engineRef, cwd: workDir, timestamp: new Date(t0).toISOString() } }),
+      JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 100).toISOString(), payload: { type: 'task_started' } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 200).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Use the spawnAgent tool' }] } }),
+      JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 300).toISOString(), payload: { type: 'task_complete' } }),
+    ].join('\n') + '\n',
+  )
+
+  const { db } = await initFakeCodexStateDb(codexRoot)
+  try {
+    db.prepare(
+      `INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, first_user_message, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, 'exec', 'custom', ?, 'Use the spawnAgent tool', 'danger-full-access', 'never', 'Use the spawnAgent tool', ?, ?)`,
+    ).run(engineRef, rolloutFile, Math.floor(t0 / 1000), Math.floor((t0 + 300) / 1000), workDir, t0, t0 + 300)
+  } finally {
+    db.close()
+  }
+
+  writeFileSync(
+    join(stateDir, 'sessions.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: [{
+        id: sid,
+        agentId: 'codex',
+        cwd: workDir,
+        noProject: false,
+        engineRef,
+        title: 'Use the spawnAgent tool',
+        titleSource: 'engine',
+        writes: false,
+        permissionMode: 'full',
+        state: 'idle',
+        startedBy: 'device',
+        lastAt: t0 + 300,
+      }],
+    }),
+  )
+  writeFileSync(
+    join(stateDir, 'discovery-baseline.json'),
+    JSON.stringify({
+      version: 1,
+      installedAt: t0 - 100_000,
+      agents: { codex: { addedAt: t0 - 100_000 } },
+      ignored: {},
+      synced: { [`codex\u0000${engineRef}`]: { lastAt: t0 + 300 } },
+    }),
+  )
+
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-code-better-cwd-1')
+  const fakeCodex: AgentAdapter = {
+    kind: 'codex',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({ fork: 'none', ask: [], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: true }),
+    open: async () => { throw new Error('unused') },
+    dispose: async () => {},
+  }
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(dir, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(dir, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'CodexMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'codex', name: 'Codex', adapter: fakeCodex }],
+    discovery: { codex: codexRoot, homeDir, autoSync: true },
+    discoveryIntervalMs: 0,
+  })
+
+  try {
+    await node.link.pair('pair-code-better-cwd-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+    await new Promise((r) => setTimeout(r, 150))
+
+    // 1. Session's genuine cwd equals default workspace (`workDir`): must NOT re-sync repeatedly.
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(hub.synced.length, 0)
+
+    // 2. When SQLite later points to a genuinely more specific directory (`realProj`), sync ONCE and persist it.
+    const { DatabaseSync } = (await import('node:sqlite')) as {
+      DatabaseSync: new (path: string) => { prepare(sql: string): { run(...a: unknown[]): unknown }; close(): void }
+    }
+    const db2 = new DatabaseSync(join(codexRoot, 'state_5.sqlite'))
+    try {
+      db2.prepare(`UPDATE threads SET cwd = ? WHERE id = ?`).run(realProj, engineRef)
+    } finally {
+      db2.close()
+    }
+
+    assert.equal(await node.syncDiscovered(), 1)
+    assert.equal(hub.synced.length, 1)
+    const synced = hub.synced[0] as { sessions: Array<{ id: string; cwd?: string }> }
+    assert.equal(synced.sessions[0]?.id, sid)
+    assert.equal(synced.sessions[0]?.cwd, realProj)
+
+    const saved = JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8')) as {
+      sessions: Array<{ id: string; cwd?: string }>
+    }
+    assert.equal(saved.sessions.find((s) => s.id === sid)?.cwd, realProj)
+
+    // 3. Subsequent pass with unchanged `realProj` emits 0 RPCs.
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(hub.synced.length, 1)
+  } finally {
+    await node.stop()
+    await hub.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

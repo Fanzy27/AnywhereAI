@@ -229,6 +229,21 @@ test('Feature #11: buildSlashEntries isolates agents, scopes docs skills, dedupl
     args: 'src/',
     hasArgs: true,
   })
+  assert.deepEqual(sc.parseSlashInvocation('/ops:deploy prod'), {
+    command: 'ops:deploy',
+    args: 'prod',
+    hasArgs: true,
+  })
+  // Unix paths, dotfiles/extensions, double slashes, and non-ASCII leading slash tokens must NOT be parsed as commands
+  assert.equal(
+    sc.parseSlashInvocation('/data_train/train/dataset/agent/raw_data/trajectory_data/v1.0.2/mid-train/main_user_type/\n派一个agent去看一下'),
+    null,
+  )
+  assert.equal(sc.parseSlashInvocation('/etc/hosts'), null)
+  assert.equal(sc.parseSlashInvocation('/tmp/'), null)
+  assert.equal(sc.parseSlashInvocation('//comment'), null)
+  assert.equal(sc.parseSlashInvocation('/README.md'), null)
+  assert.equal(sc.parseSlashInvocation('/中文命令'), null)
 
   // pickNonEmptyList never lets an empty [] short-circuit fallback lists
   assert.deepEqual(sc.pickNonEmptyList([], undefined, [], [{ name: 'plan' }]), [{ name: 'plan' }])

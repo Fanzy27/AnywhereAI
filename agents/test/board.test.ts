@@ -138,7 +138,7 @@ test('formatProjectBoard renders deterministic bounded board text for bound and 
     docOverview: { path: null, exists: false },
   }, 500)
   assert.ok(Array.from(unboundText).length <= 500)
-  assert.match(unboundText, /unbound: use project_todo_add/)
+  assert.match(unboundText, /unbound: edit inbox\/tasks with @project/)
   const boundedUnbound = formatProjectBoard({
     ...sample,
     project: { ...sample.project, docPath: null },

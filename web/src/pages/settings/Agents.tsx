@@ -5,7 +5,7 @@
  *  - Local CLI & ACP scan (22+ built-in ACP agents, collapsible uninstalled list with install/login hints, + Custom ACP modal)
  *  - Session interoperability controls (auto-sync toggle + Codex Desktop ~/.codex mirror toggle with live path diagnostics)
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -18,6 +18,7 @@ import {
   type CustomAcpAgentConfig,
   type InteropPrefs,
   type ScanAgent,
+  type SshRelayStatus,
 } from '../../lib/setup'
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -35,6 +36,47 @@ import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { ModelConfiguration } from './ModelConfiguration'
 import { DigestMemoryCard } from './DigestMemoryCard'
 import { PermissionModeTable } from './PermissionModeTable'
+
+export type AgentManageRowInfo =
+  | { kindKey: string; action?: undefined }
+  | { kindKey: string; action: 'delete' }
+  | { kindKey: string; action: 'disconnect'; scope: 'local'; engine: string }
+  | { kindKey: string; action: 'disconnect'; scope: 'remote'; engine: string; relayId: string; relayName: string }
+
+export function classifyAgentManageRow(
+  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
+  ctx: {
+    localDeviceId?: string
+    monitorAgentId?: string | null
+    relays?: readonly Pick<SshRelayStatus, 'id' | 'deviceId' | 'displayName'>[]
+    rawDeviceMeta?: { transport?: string } | null
+  },
+): AgentManageRowInfo {
+  if (a.kind === 'super') return { kindKey: 'settings.agents.kind.super' }
+  if (a.kind === 'server-bot') {
+    return isBuiltinWorkerBot(a, ctx.monitorAgentId)
+      ? { kindKey: 'settings.agents.kind.serverBot' }
+      : { kindKey: 'settings.agents.kind.serverBot', action: 'delete' }
+  }
+  const engine = mcpWireAgentId(a)
+  const relay = a.deviceId ? ctx.relays?.find((r) => r.deviceId === a.deviceId) : undefined
+  const isSshRelay = Boolean(relay || ctx.rawDeviceMeta?.transport === 'ssh-relay')
+  if (relay && (a.kind === 'cli' || a.kind === 'device-bot')) {
+    return {
+      kindKey: 'settings.agents.kind.remoteCli',
+      action: 'disconnect',
+      scope: 'remote',
+      engine,
+      relayId: relay.id,
+      relayName: relay.displayName,
+    }
+  }
+  const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!ctx.localDeviceId && a.deviceId === ctx.localDeviceId && engine !== 'dsh'
+  const kindKey = isSshRelay ? 'settings.agents.kind.remoteCli' : `settings.agents.kind.${a.kind}`
+  return isLocalCli
+    ? { kindKey, action: 'disconnect', scope: 'local', engine }
+    : { kindKey }
+}
 
 export function isAgentManageRowMcpEligible(
   a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
@@ -73,7 +115,12 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const [error, setError] = useState('')
   const [manageBusy, setManageBusy] = useState(false)
   const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string } | null>(null)
-  const [disconnectTarget, setDisconnectTarget] = useState<{ name: string; engine: string } | null>(null)
+  const [disconnectTarget, setDisconnectTarget] = useState<
+    | { scope: 'local'; name: string; engine: string }
+    | { scope: 'remote'; name: string; engine: string; relayId: string; relayName: string }
+    | null
+  >(null)
+  const [relays, setRelays] = useState<SshRelayStatus[]>([])
   const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
   const [showAbsent, setShowAbsent] = useState(false)
 
@@ -106,10 +153,26 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     } catch { /* ignore */ }
   }
 
+  const refreshRelays = useCallback(async () => {
+    if (!window.aaRemote) return
+    try {
+      setRelays(await setupValue(window.aaRemote.list()))
+    } catch { /* ignore */ }
+  }, [])
+
   useEffect(() => {
     void refresh()
     void refreshInterop()
-  }, [])
+    void refreshRelays()
+  }, [refreshRelays])
+
+  const devicesSig = useMemo(
+    () => liveDevices.raw.map((d) => `${d.id}:${d.revoked ? 'r' : 'a'}:${d.online ? '1' : '0'}`).join(','),
+    [liveDevices.raw],
+  )
+  useEffect(() => {
+    void refreshRelays()
+  }, [devicesSig, refreshRelays])
 
   useEffect(() => {
     if (!window.aaSetup) return
@@ -169,14 +232,36 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const confirmDisconnect = async () => {
     const target = disconnectTarget
     if (!target || manageBusy) return
-    if (!window.aaSetup) { toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' }); return }
     setManageBusy(true)
     try {
-      await setupValue(window.aaSetup.disconnectAgent({ id: target.engine }))
-      toast(t('chat.agent.disconnected'))
-      setDisconnectTarget(null)
-      await refresh()
-      await liveAgents.refresh()
+      if (target.scope === 'remote') {
+        if (!window.aaRemote) { toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' }); return }
+        let res: SshRelayStatus | undefined
+        if (window.aaRemote.disconnectAgent) {
+          res = await setupValue(window.aaRemote.disconnectAgent({ id: target.relayId, agentId: target.engine }))
+        } else {
+          const cur = relays.find((r) => r.id === target.relayId)
+          const nextAgents = (cur?.agents ?? []).filter((id) => id !== target.engine)
+          res = await setupValue(window.aaRemote.update({ id: target.relayId, patch: { agents: nextAgents } }))
+          if (cur && (cur.state === 'online' || cur.state === 'connecting')) {
+            res = await setupValue(window.aaRemote.connect({ id: target.relayId }))
+          }
+        }
+        toast(
+          res?.state === 'online'
+            ? t('chat.agent.disconnected')
+            : t('settings.relay.agentRemovedOffline', { name: target.name, host: target.relayName }),
+        )
+        setDisconnectTarget(null)
+        await Promise.all([refreshRelays(), liveAgents.refresh(), liveDevices.refresh()])
+      } else {
+        if (!window.aaSetup) { toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' }); return }
+        await setupValue(window.aaSetup.disconnectAgent({ id: target.engine }))
+        toast(t('chat.agent.disconnected'))
+        setDisconnectTarget(null)
+        await refresh()
+        await liveAgents.refresh()
+      }
     } catch (e) {
       toast(errText(t, isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_INTERNAL')), { tone: 'danger' })
     } finally {
@@ -245,13 +330,15 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     }
   }
 
-  const manageRow = (a: (typeof liveAgents.data)[number]): { kind: string; action?: 'delete' | 'disconnect'; engine?: string } => {
-    if (a.kind === 'super') return { kind: t('settings.agents.kind.super') }
-    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), ...(isBuiltinWorkerBot(a, monitorAgentId) ? {} : { action: 'delete' as const }) }
-    const engine = a.id.split(':').pop() ?? a.id
-    const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && engine !== 'dsh'
-    return { kind: t(`settings.agents.kind.${a.kind}`), ...(isLocalCli ? { action: 'disconnect' as const, engine } : {}) }
-  }
+  const rawDeviceById = useMemo(() => new Map(liveDevices.raw.map((d) => [d.id, d])), [liveDevices.raw])
+
+  const manageRow = (a: (typeof liveAgents.data)[number]) =>
+    classifyAgentManageRow(a, {
+      localDeviceId,
+      monitorAgentId,
+      relays,
+      rawDeviceMeta: a.deviceId ? rawDeviceById.get(a.deviceId)?.meta : undefined,
+    })
 
   return (
     <div className="settings-stack">
@@ -289,7 +376,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
                 <span className="grow stack">
-                  <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
+                  <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{t(row.kindKey)}</span></span>
                   <span className="row gap-2 wrap settings-hint">
                     {isBot(a) || a.state === 'blocked'
                       ? <StatusLabel state={a.state} kind="agent" />
@@ -320,7 +407,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                 )}
                 {row.action === 'disconnect' && (
                   <Button variant="ghost" size="sm" icon={PlugZap} disabled={manageBusy}
-                    onClick={() => setDisconnectTarget({ name: a.name, engine: row.engine ?? '' })}>
+                    onClick={() => setDisconnectTarget(
+                      row.scope === 'remote'
+                        ? { scope: 'remote', name: a.name, engine: row.engine, relayId: row.relayId, relayName: row.relayName }
+                        : { scope: 'local', name: a.name, engine: row.engine },
+                    )}>
                     {t('chat.agent.disconnect')}
                   </Button>
                 )}
@@ -551,9 +642,17 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       <ConfirmDialog open={botDeleteTarget !== null} danger title={t('chat.bot.delete.title')}
         body={t('chat.bot.delete.body', { name: botDeleteTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.bot.deleting') : t('chat.bot.delete')}
         onConfirm={() => { if (!manageBusy) void confirmDeleteBot() }} onClose={() => { if (!manageBusy) setBotDeleteTarget(null) }} />
-      <ConfirmDialog open={disconnectTarget !== null} danger title={t('chat.agent.disconnect.title')}
-        body={t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.agent.disconnecting') : t('chat.agent.disconnect')}
-        onConfirm={() => { if (!manageBusy) void confirmDisconnect() }} onClose={() => { if (!manageBusy) setDisconnectTarget(null) }} />
+      <ConfirmDialog
+        open={disconnectTarget !== null}
+        danger
+        title={t(disconnectTarget?.scope === 'remote' ? 'chat.agent.disconnectRemote.title' : 'chat.agent.disconnect.title')}
+        body={disconnectTarget?.scope === 'remote'
+          ? t('chat.agent.disconnectRemote.body', { name: disconnectTarget.name, host: disconnectTarget.relayName })
+          : t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })}
+        confirmLabel={manageBusy ? t('chat.agent.disconnecting') : t('chat.agent.disconnect')}
+        onConfirm={() => { if (!manageBusy) void confirmDisconnect() }}
+        onClose={() => { if (!manageBusy) setDisconnectTarget(null) }}
+      />
       <ConfirmDialog open={customDeleteId !== null} danger title={t('settings.acp.custom.deleteTitle')}
         body={t('settings.acp.custom.deleteBody', { id: customDeleteId ?? '' })} confirmLabel={t('common.delete')}
         onConfirm={() => void confirmDeleteCustom()} onClose={() => setCustomDeleteId(null)} />
@@ -585,7 +684,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           open={remoteOpen}
           onClose={() => setRemoteOpen(false)}
           onConnected={async (info) => {
-            await Promise.all([liveDevices.refresh(), liveAgents.refresh()]).catch(() => undefined)
+            await Promise.all([refreshRelays(), liveDevices.refresh(), liveAgents.refresh()]).catch(() => undefined)
             if (liveOn && info && info.newlyAddedAgents.length > 0) {
               setImportLaunch({
                 ...(info.deviceId ? { deviceId: info.deviceId } : {}),

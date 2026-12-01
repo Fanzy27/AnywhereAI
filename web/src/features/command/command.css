@@ -23,7 +23,7 @@
 }
 
 .cmd-input-row:focus-within {
-  background: var(--surface);
+  background: var(--surface-input);
   border-color: var(--line-strong);
   box-shadow: 0 0 0 3px var(--surface-3);
 }

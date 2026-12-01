@@ -38,6 +38,7 @@ const deviceLiveSessions = new Map<string, Record<string, unknown>>()
 
 before(async () => {
   env = await makeEnv({}, { chiefNow: () => nowMs })
+  env.hub.proactive?.stop()
   const pair = await env.pairDevice('reporter-host')
   deviceId = pair.deviceId
   dev = new TestDevice(env, pair.token, 'reporter-host')

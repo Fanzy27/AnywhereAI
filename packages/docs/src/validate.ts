@@ -5,6 +5,7 @@
 import { validateWorkbench, type WbIssueCode } from './workbenchDoc.ts'
 import { validateNav, type NavIssueCode } from './navDoc.ts'
 import { validateProjectConfigDoc, type ProjectConfigIssueCode } from './projectConfig.ts'
+import { validateBotOrgDoc, type BotOrgIssueCode } from './botOrg.ts'
 export { needsApproval } from './approval.ts'
 import { validateTodos } from './mdTodos.ts'
 import { validateEvents } from './mdEvents.ts'
@@ -13,7 +14,7 @@ import { fenceClose, fenceOpen } from './mdCore.ts'
 import { guideIssue, type GuideReceipt, type WriteSource } from './guides.ts'
 import { journalPathOf, monthPathOf, parseShardPath, shardOf, weekPathOf } from './shard.ts'
 
-export type IssueCode = WbIssueCode | NavIssueCode | ProjectConfigIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
+export type IssueCode = WbIssueCode | NavIssueCode | ProjectConfigIssueCode | BotOrgIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
   | 'E_DATE_FORMAT' | 'E_TASK_FORMAT' | 'E_SECTION_MISSING' | 'E_MARK_FORMAT' | 'E_QUERY_VERB' | 'E_FENCE_UNCLOSED'
 
@@ -29,7 +30,7 @@ export interface ValidationWarning { code: WarningCode; line: number; params: Re
 export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined
   /** vault lookup for `system/nav` (E_NAV_DIR_MISSING); omitted = that check is skipped */ hasDir?: (dir: string) => boolean }
 
-export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'project-config', 'daily', 'review-week', 'review-month', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav', 'memory']
+export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'project-config', 'daily', 'review-week', 'review-month', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav', 'memory', 'bot-org', 'bot-profile', 'bot-memory']
 export const REQUIRED_KEYS = ['type', 'created']
 const DATE_KEYS = ['created', 'updated', 'date', 'due', 'deadline']
 
@@ -62,6 +63,18 @@ export const FIXED_SECTIONS: Record<string, string[][]> = {
   memory: [
     ['关于我', 'About me'],
     ['文档库全景', 'Vault atlas'],
+  ],
+  'bot-org': [
+    ['总管（根）', 'Chief (root)', '总管'],
+    ['成员与汇报关系', 'Members & reporting', '汇报关系', '成员'],
+  ],
+  'bot-profile': [
+    ['职责与定位', 'Role & scope', '职责'],
+    ['擅长与可承接的任务', 'Capabilities & tasks', '可承接的任务', '能力与范围'],
+  ],
+  'bot-memory': [
+    ['专属长期要求', 'Standing instructions', '长期要求'],
+    ['常用工作偏好与经验', 'Preferences & lessons', '工作偏好与经验', '经验与偏好'],
   ],
   system: [['规则', 'Rules']],
 }
@@ -139,6 +152,7 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     if (fm.fields.type === 'workbench') out.push(...validateWorkbench(body))
     if (fm.fields.type === 'nav') out.push(...validateNav(body, { hasDir: write?.hasDir }))
     if (fm.fields.type === 'project-config') out.push(...validateProjectConfigDoc(body))
+    if (fm.fields.type === 'bot-org') out.push(...validateBotOrgDoc(body))
     for (const k of DATE_KEYS) {
       const v = fm.fields[k]
       if (v && !isRealDate(v)) {

@@ -649,8 +649,9 @@ export function OrcaTranscript({
       if (tails.has(tNo)) continue
       if (hasNoticeByTurn.has(tNo)) continue
       const reason = meta.reason ?? 'done'
-      const durationSec = meta.endedAt > meta.startedAt
-        ? Math.max(1, Math.round((meta.endedAt - meta.startedAt) / 1000))
+      const rawMs = meta.workedMs !== undefined ? meta.workedMs : (meta.endedAt - meta.startedAt)
+      const durationSec = rawMs > 0 || meta.endedAt > meta.startedAt
+        ? Math.max(1, Math.round(rawMs / 1000))
         : undefined
       map.set(block, {
         reason,

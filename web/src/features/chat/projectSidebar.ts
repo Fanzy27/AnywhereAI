@@ -28,6 +28,7 @@ export interface ProjectSidebarGroup {
   sessions: Session[]
   totalCount: number
   runningCount: number
+  monitoringCount: number
   waitingCount: number
   pendingApprovals: number
 }
@@ -52,12 +53,14 @@ export function computeProjectCounts(
   childSessions: readonly Session[],
   filterMode: SidebarFilterMode,
   rollupSessions: readonly Session[] = childSessions,
-): { totalCount: number; runningCount: number; waitingCount: number; pendingApprovals: number } {
+): { totalCount: number; runningCount: number; monitoringCount: number; waitingCount: number; pendingApprovals: number } {
   let runningCount = 0
+  let monitoringCount = 0
   let waitingCount = 0
   let pendingApprovals = 0
   for (const s of rollupSessions) {
-    if (s.state === 'running') runningCount++
+    if (s.workingMode === 'monitoring') monitoringCount++
+    else if (s.state === 'running') runningCount++
     const p = s.pendingCount ?? 0
     if (s.state === 'waiting_user' || p > 0) {
       waitingCount++
@@ -66,11 +69,11 @@ export function computeProjectCounts(
   }
   const totalCount = childSessions.length
   if (filterMode === 'active' && project.stats) {
-    runningCount = Math.max(runningCount, project.stats.runningSessions)
+    runningCount = Math.max(runningCount, Math.max(0, project.stats.runningSessions - monitoringCount))
     waitingCount = Math.max(waitingCount, project.stats.waitingSessions)
     pendingApprovals = Math.max(pendingApprovals, project.stats.pendingApprovals)
   }
-  return { totalCount, runningCount, waitingCount, pendingApprovals }
+  return { totalCount, runningCount, monitoringCount, waitingCount, pendingApprovals }
 }
 
 export function computeProjectSidebarModel(opts: {

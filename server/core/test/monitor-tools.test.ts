@@ -316,8 +316,8 @@ test('chief session pickers ignore a monitor Bot’s worker sessions (window con
   const asked = await callTool(ADMIN, 'agent_ask', { agent, mode: 'digest', question: '最近做了什么' })
   assert.equal(asked['ok'], true, JSON.stringify(asked))
   assert.equal(asked['session_id'], 'ses_mon_main')
-  // agent_sessions (an ordinary conversation list) hides worker sessions.
-  const listed = await callTool(ADMIN, 'agent_sessions', { agent })
+  // session_list (an ordinary conversation list) hides worker sessions.
+  const listed = await callTool(ADMIN, 'session_list', { agent })
   assert.equal(listed['ok'], true, JSON.stringify(listed))
   assert.deepEqual((listed['sessions'] as { id: string }[]).map((s) => s.id), ['ses_mon_main'])
   // agent_list session counts also exclude worker conversations.
@@ -342,7 +342,7 @@ test('chief session pickers ignore a monitor Bot’s worker sessions (window con
   assert.equal(askedMain['ok'], true, JSON.stringify(askedMain))
 })
 
-test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext folding/privacy, and strict worker/system/private session guards', async () => {
+test('小毛刺 1: Monitor 11 read-only tools, buildMonitorSessionContext folding/privacy, and strict worker/system/private session guards', async () => {
   const paired = await env.pairDevice('monitor-drill-dev')
   await env.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-drill-dev', 1, [
     {
@@ -356,10 +356,10 @@ test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext foldin
   ]) as never)
   await env.http('PUT', `/api/v1/devices/${paired.deviceId}/chief-tier`, { body: { tier: 'read' } })
 
-  // Grant full 13 MONITOR_BOT_TOOLS to a fresh Monitor Bot token
-  const monAgentId = 'bot_monitor_v2_13'
+  // Grant full 11 MONITOR_BOT_TOOLS to a fresh Monitor Bot token
+  const monAgentId = 'bot_monitor_v2_11'
   const monTok = await agentToken(monAgentId)
-  assert.equal(MONITOR_BOT_TOOLS.length, 13)
+  assert.equal(MONITOR_BOT_TOOLS.length, 11)
   for (const tool of MONITOR_BOT_TOOLS) {
     await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3) ON CONFLICT DO NOTHING`, [monAgentId, tool, Date.now()])
   }
@@ -420,7 +420,7 @@ test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext foldin
 
   // Monitor progressive drilldown tools work on normal sessions & projects (by slug!)
   assert.equal((await callTool(monTok, 'project_board', { project: 'mon-ctx' }))['ok'], true)
-  assert.equal((await callTool(monTok, 'project_sessions', { project: 'mon-ctx' }))['ok'], true)
+  assert.equal((await callTool(monTok, 'session_list', { project: 'mon-ctx' }))['ok'], true)
   assert.equal((await callTool(monTok, 'session_outline', { session: 'ses_mon_child' }))['ok'], true)
   assert.equal((await callTool(monTok, 'session_read', { session: 'ses_mon_child' }))['ok'], true)
 
@@ -431,9 +431,9 @@ test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext foldin
   assert.ok(matchSids.includes('ses_mon_child'))
   assert.ok(!matchSids.includes('ses_mon_chief'), 'Monitor multi-session grep must exclude chief')
 
-  // assertMonitorCanInspectSession blocks worker=true and chief across outline/read/grep(session)/digest(session)
+  // assertMonitorCanInspectSession blocks worker=true and chief across outline/read/grep(session)/session_list(session)
   for (const blockedSid of ['ses_mon_chief', 'ses_mon_wrk']) {
-    for (const tool of ['session_outline', 'session_read', 'session_grep', 'agent_digest']) {
+    for (const tool of ['session_outline', 'session_read', 'session_grep', 'session_list']) {
       const r = await callTool(monTok, tool, tool === 'session_grep' ? { session: blockedSid, pattern: 'MON_FINDME' } : { session: blockedSid })
       assert.equal(r['ok'], false, `${tool}(${blockedSid}) must be blocked for Monitor`)
       assert.equal(r['code'], 'E_FORBIDDEN')
@@ -443,6 +443,6 @@ test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext foldin
   for (const privSid of ['ses_mon_priv', 'ses_mon_sens']) {
     assert.equal((await callTool(monTok, 'session_outline', { session: privSid }))['code'], 'E_PRIVATE')
     assert.equal((await callTool(monTok, 'session_read', { session: privSid }))['code'], 'E_PRIVATE')
-    assert.equal((await callTool(monTok, 'agent_digest', { session: privSid, detail: 'full' }))['code'], 'E_PRIVATE')
+    assert.equal((await callTool(monTok, 'session_list', { session: privSid, detail: 'full' }))['code'], 'E_PRIVATE')
   }
 })

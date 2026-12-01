@@ -18,13 +18,14 @@ const state = {
 
 test('chiefSessionsOf: main bot by name, current + open parts, excludes Project Bots, 监控员, 报告员, and workers', () => {
   assert.deepEqual(chiefSessionsOf(state, 'Chief').sort(), ['chief-2', 'chief-3'])
-  // Even if a Project Bot / Monitor / Reporter is the ONLY entry in mainBotIds, chiefSessionsOf must NOT select it!
+  // Even if a Project Bot / Monitor / Reporter / custom AnywhereAI Bot is the ONLY entry in mainBotIds, chiefSessionsOf must NOT select it!
   assert.deepEqual(chiefSessionsOf({
-    mainBotIds: ['pbot-1', 'mon-1', 'rep-1'],
+    mainBotIds: ['pbot-1', 'mon-1', 'rep-1', 'custom-1'],
     bots: {
       'pbot-1': state.bots['pbot-1'],
       'mon-1': state.bots['mon-1'],
       'rep-1': state.bots['rep-1'],
+      'custom-1': { id: 'custom-1', name: 'Researcher', role: 'AnywhereAI Bot', sessionId: 'custom-sess-1' },
     },
   }, 'Chief'), [])
   assert.deepEqual(chiefSessionsOf({ mainBotIds: ['chief-1'], bots: { 'chief-1': { id: 'chief-1', name: 'Boss' } } }, 'Chief'), ['chief-1'])

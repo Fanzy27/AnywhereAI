@@ -267,7 +267,10 @@ class CodexSession implements AdapterSession {
   lastCompletedTurnId: string | undefined
   dead = false
   readonly pending = new Map<string, (input: AnswerInput | undefined) => void>()
+  /** Live background subagent child thread IDs owned by this root session. */
   readonly tasks = new Set<string>()
+  /** In-flight foreground tool item IDs for the current turn (cleared on `turn/completed`). */
+  readonly activeCalls = new Set<string>()
   /** Tool calls already announced by `tool_call_started` (a late subscriber that only sees `item/completed` still gets one). */
   readonly announced = new Set<string>()
   /** Async `request_user_input_async` prompts already surfaced as a platform question (Codex puts them on the agentMessage item). */
@@ -560,6 +563,13 @@ class CodexSession implements AdapterSession {
   async cancel(): Promise<void> {
     if (this.turnId === undefined) return
     await this.host.peer().request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { timeout: 15_000 }).catch(() => undefined)
+  }
+
+  async stopTask(taskId: string): Promise<boolean> {
+    if (this.dead) return false
+    const ok = await this.host.stopChildThread(taskId, this.rootSession())
+    if (ok) this.tasks.delete(taskId)
+    return ok
   }
 
   async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
@@ -1084,12 +1094,13 @@ class CodexHost {
     parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: 'Subagent', input: JSON.stringify({ child: threadId }) })
     parent.emit({ kind: 'session_linked', parent: parentOwnerId, child: threadId, via: 'tool_call' })
     parent.emit({
-      kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, toolCallId: child.spawnCallId,
+      kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, stoppable: true, toolCallId: child.spawnCallId,
       ...(meta?.name !== undefined ? { description: meta.name.slice(0, 200) } : {}),
       ...(parent.model ? { model: parent.model } : {}),
       ...(parent.effort ? { effort: parent.effort } : {}),
       ...(parent.cwd ? { cwd: parent.cwd } : {}),
     })
+    root.tasks.add(threadId)
     // Replay any child frames that raced ahead of the explicit parent announcement.
     for (const f of this.takeUnrouted(threadId)) {
       if (f.method !== 'thread/started') this.onNotice(f.method, f.params)
@@ -1100,7 +1111,9 @@ class CodexHost {
   private endChild(threadId: string, status: 'completed' | 'failed' | 'stopped', remove = false): void {
     const child = this.children.get(threadId)
     if (child === undefined) return
-    const rec = child.rootSession().childCatalog.get(threadId)
+    const root = child.rootSession()
+    root.tasks.delete(threadId)
+    const rec = root.childCatalog.get(threadId)
     if (rec !== undefined) rec.status = status === 'completed' ? 'done' : status
     const owner = child.childOf ?? child
     if (!child.taskEnded) {
@@ -1114,6 +1127,20 @@ class CodexHost {
       this.children.delete(threadId)
       this.retireThread(threadId)
     }
+  }
+
+  /** Stop one live Codex subagent child thread via `turn/interrupt` and mark its task stopped. */
+  async stopChildThread(threadId: string, ownerRoot?: CodexSession): Promise<boolean> {
+    const child = this.children.get(threadId)
+    if (child === undefined || child.dead || child.taskEnded) return false
+    if (ownerRoot !== undefined && child.rootSession() !== ownerRoot) return false
+    if (this.server === undefined || this.server.exited) return false
+    await this.peer().request('turn/interrupt', {
+      threadId,
+      ...(child.turnId !== undefined ? { turnId: child.turnId } : {}),
+    }, { timeout: 10_000 }).catch(() => undefined)
+    this.endChild(threadId, 'stopped')
+    return true
   }
 
   /** Close the synthetic parent tool row once; turn/end, subAgentActivity, and thread/close can all report the child. */
@@ -1197,7 +1224,7 @@ class CodexHost {
         break
       case 'item/commandExecution/outputDelta':
       case 'item/fileChange/outputDelta':
-        if (typeof p.itemId === 'string' && t.tasks.has(p.itemId) && typeof p.delta === 'string') t.emit({ kind: 'tool_call_progress', callId: p.itemId, outputDelta: p.delta })
+        if (typeof p.itemId === 'string' && t.activeCalls.has(p.itemId) && typeof p.delta === 'string') t.emit({ kind: 'tool_call_progress', callId: p.itemId, outputDelta: p.delta })
         break
       case 'turn/plan/updated':
         if (Array.isArray(p.plan)) t.emit({ kind: 'plan', entries: p.plan.slice(0, 200).map((step: unknown) => {
@@ -1310,10 +1337,10 @@ class CodexHost {
             ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
           }
           if (!done) {
-            t.tasks.add(id)
+            t.activeCalls.add(id)
             if (!t.announced.has(id)) { t.announced.add(id); t.emit(started) }
           } else {
-            t.tasks.delete(id)
+            t.activeCalls.delete(id)
             // A late subscriber may only see `item/completed`: still give the UI a start line carrying the input.
             if (!t.announced.has(id)) { t.announced.add(id); t.emit(started) }
             t.announced.delete(id)
@@ -1357,6 +1384,7 @@ class CodexHost {
         t.scheduleIdle()
         t.content.clear()
         t.announced.clear()
+        t.activeCalls.clear()
         break
       }
       case 'thread/name/updated': {

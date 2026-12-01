@@ -46,7 +46,7 @@ test('ordinary turns maintain queryable digest without waking Chief; explicit co
     await waitFor(() => bridge.stats.eventsSeen > 0)
     await new Promise(resolve => setTimeout(resolve, 30)); await bridge.drain()
     assert.equal(messages.length, 0, 'ordinary turn/device events must never enter model inbox')
-    const passive = await mcp('agent_digest', { session: worker, detail: 'entries' })
+    const passive = await mcp('session_list', { session: worker, detail: 'entries' })
     assert.match(JSON.stringify(passive), /Unsolicited user conversation reply/, 'Chief can still query the maintained digest')
     const ordinary = (await env.http('GET', '/api/v1/chief/events?wait=false')).body.events
     assert.ok(ordinary.some((entry: { kind: string; details?: { receipt?: boolean } }) => entry.kind === 'turn_done' && entry.details?.receipt !== true), 'passive observability is retained')
@@ -66,7 +66,7 @@ test('ordinary turns maintain queryable digest without waking Chief; explicit co
     await waitFor(() => bridge.stats.eventsSeen > before)
     await new Promise(resolve => setTimeout(resolve, 30)); await bridge.drain()
     assert.equal(messages.length, 1, 'a replay with a new feed id must not reawaken the Chief')
-    const digest = await mcp('agent_digest', { session: worker, detail: 'entries' })
+    const digest = await mcp('session_list', { session: worker, detail: 'entries' })
     assert.match(JSON.stringify(digest), /Unsolicited user conversation reply/)
     assert.match(JSON.stringify(digest), /Explicit task delivery/)
   } finally { await bridge.stop(); device.close(); await env.close(); await stopShared() }
@@ -143,13 +143,13 @@ test('RC-6 + NR-7 + RC-1 chief-side: quiet-hours urgency inversion fixed, Rule.q
     )
     assert.equal(c.ok, true)
     const launchExplicit = await env.http('POST', '/api/v1/mcp', {
-      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'todo_launch', arguments: { todo_id: 'td_sealed_secret', doc_path: 'sealed/private-todos' } } },
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'agent_send', arguments: { todo_id: 'td_sealed_secret', doc_path: 'sealed/private-todos' } } },
     })
     assert.equal(launchExplicit.body.result.structuredContent.ok, false)
     assert.equal(launchExplicit.body.result.structuredContent.code, 'E_FORBIDDEN')
 
     const launchScan = await env.http('POST', '/api/v1/mcp', {
-      body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'todo_launch', arguments: { todo_id: 'td_sealed_secret' } } },
+      body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agent_send', arguments: { todo_id: 'td_sealed_secret' } } },
     })
     assert.equal(launchScan.body.result.structuredContent.ok, false)
     assert.equal(launchScan.body.result.structuredContent.code, 'E_TODO_NOT_FOUND')

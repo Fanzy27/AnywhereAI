@@ -298,7 +298,7 @@ test('task candidate wakes Anywhere; Anywhere writes the proposal; approval runs
   }])
   const secondId = second.inserted[0]?.id
   assert.ok(secondId)
-  const toTodo = await mcp(admin, { method: 'tools/call', params: { name: 'candidate_to_todo', arguments: { candidate: secondId, reason: '需要等张三，先记到待办' } } })
+  const toTodo = await mcp(admin, { method: 'tools/call', params: { name: 'candidate_resolve', arguments: { candidate: secondId, outcome: 'todo', summary: '需要等张三，先记到待办', todo: { apply: false } } } })
   const todoBody = toTodo.body.result.structuredContent
   assert.equal(todoBody.ok, true, JSON.stringify(todoBody))
   assert.equal((await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [secondId])).rows[0]?.status, 'superseded')
@@ -741,7 +741,7 @@ test('task_candidate hands off to Anywhere: context-first wake, candidate_resolv
   assert.equal(wakes.length, 3)
   assert.match(wakes[0]!.summary, /决策前必须先查文档库/)
   assert.match(wakes[0]!.summary, /candidate_resolve/)
-  assert.match(wakes[0]!.summary, /candidate_to_todo/)
+  assert.match(wakes[0]!.summary, /outcome="todo"/)
 
   // 2) Monitor bot cannot call candidate_resolve (Chief/Super Agent only)
   const [cTodoId, cExecId, cDismissId] = (submitBody.candidates as { id: string }[]).map((c) => c.id)
@@ -762,14 +762,17 @@ test('task_candidate hands off to Anywhere: context-first wake, candidate_resolv
   const toTodo = await mcp(admin, {
     method: 'tools/call',
     params: {
-      name: 'candidate_to_todo',
+      name: 'candidate_resolve',
       arguments: {
         candidate: cTodoId,
-        text: '完成 Cursor 接入调研与配置',
-        due: '2026-12-01',
-        prio: 'high',
-        reason: '已核对 Vault 文档，需要用户本人确认凭证后接入，先直接记入待办',
-        apply: true,
+        outcome: 'todo',
+        summary: '已核对 Vault 文档，需要用户本人确认凭证后接入，先直接记入待办',
+        todo: {
+          text: '完成 Cursor 接入调研与配置',
+          due: '2026-12-01',
+          prio: 'high',
+          apply: true,
+        },
       },
     },
   })
@@ -1393,10 +1396,10 @@ test('RC-2, RC-3 & RC-6: draft coercion, 1-shot worker Zod repair, passed outcom
   await assert.rejects(truncLlm.json([{ role: 'user', content: 'hi' }]), /finish_reason=length/)
 })
 
-test('RC-10 & 小毛刺 1: nudgeIdleProcessingWindows recovers unclosed windows and MONITOR_BOT_TOOLS exposes exact 13 read-only tools', async () => {
-  // Verify exact 13 MONITOR_BOT_TOOLS and strict exclusion of mutating/side-effect tools
-  assert.equal(MONITOR_BOT_TOOLS.length, 13)
-  for (const need of ['project_board', 'project_sessions', 'agent_sessions', 'agent_digest', 'session_outline', 'session_read', 'session_grep']) {
+test('RC-10 & 小毛刺 1: nudgeIdleProcessingWindows recovers unclosed windows and MONITOR_BOT_TOOLS exposes exact 11 read-only tools', async () => {
+  // Verify exact 11 MONITOR_BOT_TOOLS and strict exclusion of mutating/side-effect tools
+  assert.equal(MONITOR_BOT_TOOLS.length, 11)
+  for (const need of ['project_board', 'session_list', 'session_outline', 'session_read', 'session_grep']) {
     assert.ok((MONITOR_BOT_TOOLS as readonly string[]).includes(need), `missing monitor read tool ${need}`)
   }
   for (const forbid of ['chief_board', 'agent_list', 'agent_ask', 'agent_send', 'session_open', 'project_dispatch', 'project_todo_add', 'proposal_create', 'device_call', 'browser_open']) {

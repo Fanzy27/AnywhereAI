@@ -148,3 +148,32 @@
 }
 /* Cold visit (chunk still downloading): a calm placeholder, not a skeleton theatre — the chrome is already painted. */
 .page-cold { min-height: 100%; }
+
+/* ---------------- Unified inset rounded workspace chrome (Light macOS silver-porcelain + Dark Obsidian Frame) ---------------- */
+.app:not(.app-phone) > .topstrip {
+  background: var(--bg);
+  border-bottom-color: transparent;
+}
+.app:not(.app-phone) > .sidebar {
+  background: var(--bg);
+  border-right-color: rgba(0, 0, 0, 0.065);
+}
+.app:not(.app-phone) .main {
+  background: var(--bg);
+}
+.app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
+  background: var(--surface);
+  margin: 0 8px 8px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.075);
+}
+.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
+  margin-top: 8px;
+}
+:root[data-theme="dark"] .app:not(.app-phone) > .sidebar {
+  border-right-color: rgba(255, 255, 255, 0.055);
+}
+:root[data-theme="dark"] .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
+  border-color: rgba(255, 255, 255, 0.065);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}

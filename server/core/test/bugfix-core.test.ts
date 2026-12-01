@@ -257,16 +257,19 @@ test('devices: tools come from node.hello; durable presence is listed on the boa
   assert.equal(env.core.chief.events.since(0).events.some((e) => String(e.kind).startsWith('device_')), false)
 })
 
-test('MCP device tools: device_list / device_tools / device_call enforce the declared tier and refuse undeclared tools', async () => {
+test('MCP device tools: device_list / device_call enforce the declared tier and refuse undeclared tools', async () => {
   const list = (await env.http('POST', '/api/v1/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).body.result.tools.map((t: any) => t.name)
-  for (const name of ['device_list', 'device_tools', 'device_call']) assert.ok(list.includes(name), name)
+  for (const name of ['device_list', 'device_call']) assert.ok(list.includes(name), name)
+  assert.equal(list.includes('device_tools'), false, 'device_tools was merged into device_list')
   const dl = await mcp('device_list')
   assert.equal(dl.ok, true, JSON.stringify(dl))
   const d = dl.devices.find((x: any) => x.id === deviceId)
   assert.equal(d.online, true)
   assert.deepEqual(d.tools.map((t: any) => t.required_permission), ['read', 'act', 'act', 'never'])
-  const dt = await mcp('device_tools', { deviceId })
-  assert.equal(dt.tools.find((t: any) => t.name === 'fs.write').required_permission, 'act')
+  const single = await mcp('device_list', { device: deviceId })
+  assert.equal(single.ok, true, JSON.stringify(single))
+  assert.equal(single.devices.length, 1)
+  assert.equal(single.devices[0].tools.find((t: any) => t.name === 'fs.write').required_permission, 'act')
   toolCalls = []
   const call = await mcp('device_call', { deviceId, tool: 'fs.read', args: { path: '/tmp/w/a.md' } })
   assert.equal(call.ok, true, JSON.stringify(call))

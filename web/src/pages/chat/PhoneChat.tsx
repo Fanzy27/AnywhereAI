@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { ChevronRight, Cpu, Folder, FolderPlus, Loader2 } from 'lucide-react'
 import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
+import type { WorkingMode } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
@@ -282,7 +283,7 @@ export function PhoneChatList({
           <div className="ph-running-scroll">
             {runningItems.map((item) => {
               const sub = [
-                t('chat.s.running'),
+                item.monitoring ? t('chat.s.monitoring') : t('chat.s.running'),
                 item.isProjectBot
                   ? item.projectName
                   : [item.agent?.name.split(' · ').pop(), item.projectName || item.deviceLabel].filter(Boolean).join(' · '),
@@ -291,18 +292,20 @@ export function PhoneChatList({
                 <button
                   key={item.sessionId}
                   type="button"
-                  className="ph-running-chip"
+                  className={cx('ph-running-chip', item.monitoring && 'is-monitoring')}
                   data-running-session={item.sessionId}
                   onClick={() => onPick(item.sessionId)}
                 >
                   <span className={cx('ph-running-chip-ic', agentTone(item.agent))} aria-hidden>
                     <AgentGlyph agent={item.agent} size={15} />
-                    <span className="ph-running-chip-dot" />
+                    <span className={item.monitoring ? 'orca-monitoring-dot' : 'ph-running-chip-dot'} />
                   </span>
                   <span className="ph-running-chip-copy">
                     <b className="clamp-1">{item.title}</b>
                     <span className="clamp-1">
-                      <Loader2 size={10} className="ph-spin-ok" aria-hidden />
+                      {item.monitoring
+                        ? <span className="orca-monitoring-dot" aria-hidden />
+                        : <Loader2 size={10} className="ph-spin-ok" aria-hidden />}
                       {sub}
                     </span>
                   </span>
@@ -407,12 +410,17 @@ export function PhoneChatList({
                     <span className="ph-proj-copy">
                       <span className="ph-proj-l1">
                         <b>{p.name}</b>
-                        {hasRunning && (
+                        {hasRunning ? (
                           <span className="ph-live-pill is-running">
                             <Loader2 size={10} className="ph-spin-ok" aria-hidden />
                             {row.activeRunningCount > 1 ? t('chat.ph.runningCount', { n: row.activeRunningCount }) : t('chat.s.running')}
                           </span>
-                        )}
+                        ) : row.monitoringCount > 0 ? (
+                          <span className="ph-live-pill is-monitoring">
+                            <span className="orca-monitoring-dot" aria-hidden />
+                            {t('chat.s.monitoring')}
+                          </span>
+                        ) : null}
                         <span className="ph-proj-dev">
                           {p.deviceOnline === false
                             ? <span className="ph-proj-off-dot" aria-hidden />
@@ -440,8 +448,9 @@ export function PhoneChatList({
           const agentShort = a ? (a.name.split(' · ').pop() || a.name) : ''
           const metaLabel = [agentShort, devLabel].filter(Boolean).join(' · ')
           const waiting = s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0
-          const running = s.state === 'running'
-          const status = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : ''
+          const monitoring = s.workingMode === 'monitoring'
+          const running = s.state === 'running' && !monitoring
+          const status = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : monitoring ? t('chat.s.monitoring') : ''
           const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || '')
           return (
             <li key={s.id}>
@@ -454,8 +463,12 @@ export function PhoneChatList({
                   <span className="ph-session-l1">
                     <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
                     {status && (
-                      <span className={cx('ph-live-pill', waiting ? 'is-waiting' : 'is-running')}>
-                        {waiting ? <span className="ph-dot-terra" aria-hidden /> : <Loader2 size={10} className="ph-spin-ok" aria-hidden />}
+                      <span className={cx('ph-live-pill', waiting ? 'is-waiting' : monitoring ? 'is-monitoring' : 'is-running')}>
+                        {waiting
+                          ? <span className="ph-dot-terra" aria-hidden />
+                          : monitoring
+                            ? <span className="orca-monitoring-dot" aria-hidden />
+                            : <Loader2 size={10} className="ph-spin-ok" aria-hidden />}
                         {status}
                       </span>
                     )}
@@ -623,8 +636,9 @@ export function PhoneProjectDetail({
             {sessions.map((s) => {
               const a = resolveAgent(s.agentId)
               const waiting = s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0
-              const running = s.state === 'running'
-              const statusText = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : ''
+              const monitoring = s.workingMode === 'monitoring'
+              const running = s.state === 'running' && !monitoring
+              const statusText = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : monitoring ? t('chat.s.monitoring') : ''
               const preview = isNonNormalPrivacy(s.privacy)
                 ? t('inbox.extract.confirm.privateTitle')
                 : (previews[s.id] || a?.name || '')
@@ -636,13 +650,15 @@ export function PhoneProjectDetail({
                         ? <span className="ph-dot-terra" />
                         : running
                           ? <Loader2 size={13} className="ph-spin-ok" />
-                          : <span className="ph-dot-idle" />}
+                          : monitoring
+                            ? <span className="orca-monitoring-dot" />
+                            : <span className="ph-dot-idle" />}
                     </span>
                     <span className="ph-session-copy">
                       <span className="ph-session-l1">
                         <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
                         {statusText && (
-                          <span className={cx('ph-live-pill', waiting ? 'is-waiting' : 'is-running')}>
+                          <span className={cx('ph-live-pill', waiting ? 'is-waiting' : monitoring ? 'is-monitoring' : 'is-running')}>
                             {statusText}
                           </span>
                         )}
@@ -764,16 +780,17 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
 }
 
 /* ---------- conversation navigation bar ---------- */
-export function PhoneConvBar({ title, agent, sessionState, onBack, actions }: {
-  title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; onBack: () => void
+export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, actions }: {
+  title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode; onBack: () => void
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
   const t = useT(); const { devices, online } = useStore()
   const [sheet, setSheet] = useState(false)
   const device = agent ? (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':')) : undefined
   const offline = !online || agent?.state === 'offline' || device?.state === 'offline'
-  const isRunning = !offline && sessionState === 'running'
-  const isWaiting = !offline && !isRunning && sessionState === 'waiting_user'
+  const isWaiting = !offline && sessionState === 'waiting_user'
+  const isMonitoring = !offline && !isWaiting && workingMode === 'monitoring'
+  const isRunning = !offline && !isWaiting && !isMonitoring && sessionState === 'running'
   const sub = agent ? [agent.name, isBot(agent) ? t('chat.bot.badge') : device?.name ?? agent.deviceName].filter(Boolean).join(' · ') : ''
   return (
     <header className={cx('ph-conv-bar', isRunning && 'is-running')}>
@@ -790,6 +807,12 @@ export function PhoneConvBar({ title, agent, sessionState, onBack, actions }: {
           <span className="ph-conv-live is-waiting clamp-1" role="status">
             <span className="ph-dot-terra" aria-hidden />
             <em>{t('chat.s.waiting')}</em>
+            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+          </span>
+        ) : isMonitoring ? (
+          <span className="ph-conv-live is-monitoring clamp-1" role="status">
+            <span className="orca-monitoring-dot" aria-hidden />
+            <em>{t('chat.s.monitoring')}</em>
             {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
           </span>
         ) : sub ? (

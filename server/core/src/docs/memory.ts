@@ -33,7 +33,7 @@ export function buildVaultAtlasMarkdown(
   const maxPerDir = opts.maxPerDir ?? 25
   const maxJournals = opts.maxJournals ?? 6
 
-  const contentDocs = s.docs.filter((d) => !isMetaPath(d.path) && d.zone !== 'system' && d.path !== MEMORY_PATH)
+  const contentDocs = s.docs.filter((d) => !isMetaPath(d.path) && d.zone !== 'system' && d.path !== MEMORY_PATH && !d.path.startsWith('bots/'))
   const openTodos = s.todoDocs.reduce((acc, t) => acc + (t.openCount ?? 0), 0)
   const projectTree = buildProjectTree(contentDocs)
   const activeProjects = projectTree.filter((n) => projectStatusRank(n.doc.status) === 0).length

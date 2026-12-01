@@ -77,16 +77,16 @@ test('agent_list: online device; tier-gated (default act); fork=none', async () 
   await env.db.query(`UPDATE device_agent_tier SET tier='act' WHERE device_id=$1`, [devId])
 })
 
-test('agent_sessions: filters by agent, cwd prefix, task; privacy blocks title', async () => {
+test('session_list: filters by agent, cwd prefix, task; privacy blocks title', async () => {
   const s1 = await newSession({ cwd: '/work/pr', taskId: 'tk_p' }); await runTurn(s1, 'pr done', 'pr query')
   const s2 = await newSession({ cwd: '/work/other' }); await runTurn(s2)
-  const r = await call('agent_sessions', { agent: 'ag1', cwd: '/work/pr', task: 'tk_p' })
+  const r = await call('session_list', { agent: 'ag1', cwd: '/work/pr', task: 'tk_p' })
   assert.equal(r.ok, true); const ss = (r as any).sessions as any[]
   assert.equal(ss.length, 1); assert.equal(ss[0].id, s1); assert.equal(ss[0].task_id, 'tk_p'); assert.equal(ss[0].digest_state, 'fresh')
-  const all = (await call('agent_sessions', { agent: 'ag1' })) as any
+  const all = (await call('session_list', { agent: 'ag1' })) as any
   assert.ok(all.sessions.some((x: any) => x.id === s2))
   const priv = await newSession({ privacy: 'private', title: 'secret title' })
-  const pr = (await call('agent_sessions', { agent: 'ag1', limit: 50 })) as any
+  const pr = (await call('session_list', { agent: 'ag1', limit: 50 })) as any
   const pv = pr.sessions.find((x: any) => x.id === priv); assert.equal(pv.title, ''); assert.equal(pv.rolling_summary, null)
 })
 
@@ -199,23 +199,22 @@ test('dispatch completion delivers once to requester timeline and recovers after
   assert.equal((await env.db.query(`SELECT count(*)::int n FROM message_ledger WHERE request_id='receipt-test-1' AND kind='answered'`)).rows[0]?.n,1)
 })
 
-test('task_create -> task_update -> task_accept (with evidence) -> done; task_update cannot set done directly', async () => {
-  const cr = await call('task_create', { title: 'Train model on dataset B', goal: 'achieve ≥80% accuracy', done_when: ['accuracy >= 80%'], agent: 'ag1' })
-  assert.equal(cr.ok, true)
-  const tk = (cr as any).task as any; assert.equal(tk.state, 'queued')
-  const up = await call('task_update', { task: tk.id, state: 'running', progress: 0.5 })
-  assert.equal(up.ok, true); assert.equal((up as any).task.state, 'running')
-  // cannot go to done via task_update
-  const noDone = await call('task_update', { task: tk.id, state: 'done' })
-  assert.equal(noDone.ok, false); assert.equal((noDone as any).code, 'E_FORBIDDEN')
-  // task_accept with evidence
+test('TasksService lifecycle (create -> update -> accept with evidence -> done; legacy task_* MCP tools removed)', async () => {
+  for (const removed of ['task_create', 'task_update', 'task_list', 'task_accept']) {
+    const res = await call(removed, {})
+    assert.equal(res.ok, false)
+    assert.equal((res as any).code, 'E_UNSUPPORTED_METHOD', `${removed} must stay removed from MCP`)
+  }
+  const tk = await env.core.chief.tasks.create('chief', { title: 'Train model on dataset B', goal: 'achieve ≥80% accuracy', doneWhen: ['accuracy >= 80%'], agentId: 'ag1', origin: 'chief' })
+  assert.equal(tk.state, 'queued')
+  const up = await env.core.chief.tasks.update(tk.id, { state: 'running', progress: 0.5 })
+  assert.equal(up.task.state, 'running')
+  await assert.rejects(() => env.core.chief.tasks.update(tk.id, { state: 'done' as any }))
   const sid = await newSession({ taskId: tk.id }); await runTurn(sid, 'accuracy is 83%', 'run evaluation')
   const eid = (await env.db.query(`SELECT id FROM session_digest_entry WHERE session_id=$1 ORDER BY turn DESC LIMIT 1`, [sid])).rows[0]!.id
-  const acc = await call('task_accept', { task: tk.id, evidence: [eid, 'Manual check passed'], result: 'accuracy 83%' })
-  assert.ok(events().since(0).events.some(e => e.kind === 'task_done' && e.taskId === tk.id), 'accept wakes Chief through real event feed')
-  assert.equal(acc.ok, true); assert.equal((acc as any).task.state, 'done'); assert.equal((acc as any).from_state, 'review', 'the session finished a turn, so the running task moved to review by itself')
-  // E_TODO_CLOSED on a done task
-  const cl = await call('task_update', { task: tk.id, state: 'cancelled' }); assert.equal(cl.ok, false); assert.equal((cl as any).code, 'E_TODO_CLOSED')
+  const acc = await env.core.chief.tasks.accept(tk.id, [eid, 'Manual check passed'], 'accuracy 83%')
+  assert.equal(acc.task.state, 'done'); assert.equal(acc.from, 'review', 'the session finished a turn, so the running task moved to review by itself')
+  await assert.rejects(() => env.core.chief.tasks.update(tk.id, { state: 'cancelled' }))
 })
 
 // ── Chief wake-up events ───────────────────────────────────────────────────────────────────────────────────
@@ -226,8 +225,7 @@ test('turn_done event emitted after a turn, carries reply_summary; agent_stuck f
   const ev1 = events().since(before).events.find((e) => e.kind === 'turn_done' && e.sessionId === sid)
   assert.ok(ev1); assert.ok(ev1!.replySummary); assert.ok((ev1!.replySummary as string).includes('the result is here'))
   // task_review: a running task transitions when its session finishes a turn
-  const cr2 = await call('task_create', { title: 'T2' })
-  const tk2 = (cr2 as any).task
+  const tk2 = await env.core.chief.tasks.create('chief', { title: 'T2', origin: 'chief' })
   const sid2 = await newSession({ taskId: tk2.id }); await env.core.chief.tasks.update(tk2.id, { state: 'running' })
   const before2 = events().lastId
   await runTurn(sid2, 'done')

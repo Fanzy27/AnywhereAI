@@ -13,6 +13,7 @@ export interface PhoneProjectRow {
   sessions: Session[]
   childCount: number
   runningCount: number
+  monitoringCount: number
   /** True when the project's managed Keeper Bot session/agent is currently running. */
   botRunning: boolean
   /** True when the project's managed Keeper Bot session is waiting on the user. */
@@ -33,6 +34,7 @@ export interface PhoneRunningItem {
   projectName?: string
   deviceLabel?: string
   isProjectBot: boolean
+  monitoring?: boolean
 }
 
 export interface PhoneChatListModel {
@@ -100,7 +102,7 @@ export function collectPhoneRunningSessions(opts: {
   }
 
   const running = sessions
-    .filter((s) => s.state === 'running')
+    .filter((s) => s.state === 'running' || s.workingMode === 'monitoring')
     .slice()
     .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
 
@@ -127,6 +129,7 @@ export function collectPhoneRunningSessions(opts: {
       projectName: ownerProj?.name,
       deviceLabel: deviceLabel || undefined,
       isProjectBot: Boolean(botProj),
+      ...(s.workingMode === 'monitoring' ? { monitoring: true } : {}),
     })
   }
   return out
@@ -175,6 +178,7 @@ export function computePhoneChatListModel(opts: {
       sessions: g.sessions,
       childCount: g.totalCount,
       runningCount: g.runningCount,
+      monitoringCount: g.monitoringCount,
       botRunning,
       botWaiting,
       activeRunningCount,

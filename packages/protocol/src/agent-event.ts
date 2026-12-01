@@ -17,6 +17,7 @@ import { ApprovalOptionSchema, AppQuestionSchema, PlanEntrySchema, AppRequestKin
 import { FailureClassSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
 import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
+import { WorkingModeSchema, TurnTriggerSchema, TurnYieldModeSchema } from './background-tasks.ts'
 
 export const ToolKindSchema = z.enum(['read', 'edit', 'run', 'search', 'web', 'other'])
 export type ToolKind = z.infer<typeof ToolKindSchema>
@@ -43,7 +44,8 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
     origin: looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() }).optional(),
   }),
   ev('message', { id: Id, role: z.enum(['user', 'agent']), text: LongText, agentId: Id.optional(), from: z.enum(['you', 'chief']).optional(), result: z.boolean().optional(), card: Json.optional(), executedOn: Json.optional() }),
-  ev('turn.start', { turn: z.number().int() }),
+  ev('turn.start', { turn: z.number().int(), trigger: TurnTriggerSchema.optional() }),
+  ev('turn.yield', { turn: z.number().int(), mode: TurnYieldModeSchema, activeTasks: z.number().int().min(0).optional() }),
   ev('turn.end', {
     turn: z.number().int(), reason: z.enum(['done', 'cancelled', 'error', 'overflow']), error: ShortText.optional(),
     failure: looseObject({ class: FailureClassSchema, status: z.number().int().optional(), resetsAt: z.string().optional(), credential: z.enum(['missing', 'rejected']).optional() }).optional(),
@@ -71,18 +73,18 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   ev('request.cancel', { requestId: Id }),
   ev('usage', { used: z.number().optional(), window: z.number().optional(), tokens: looseObject({ input: z.number(), output: z.number() }).optional() }),
   ev('compaction', { status: z.enum(['started', 'done', 'aborted', 'cancelled', 'failed']) }),
-  ev('state', { state: z.enum(['running', 'waiting_user', 'idle']) }),
+  ev('state', { state: z.enum(['running', 'waiting_user', 'idle']), workingMode: WorkingModeSchema.optional() }),
   ev('result', { messageId: Id, on: z.boolean() }),
   // ── additions ──
   ev('agent.link', { parent: Id, child: Id, via: z.literal('tool_call') }),
-  ev('task.start', { taskId: Id, taskType: z.string(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
-  ev('task.update', { taskId: Id, status: z.string().optional(), description: z.string().optional(), error: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
+  ev('task.start', { taskId: Id, taskType: z.string(), nativeType: z.string().max(100).optional(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), persistent: z.boolean().optional(), stoppable: z.boolean().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
+  ev('task.update', { taskId: Id, status: z.string().optional(), background: z.boolean().optional(), nativeType: z.string().max(100).optional(), persistent: z.boolean().optional(), stoppable: z.boolean().optional(), description: z.string().optional(), error: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
   ev('task.end', { taskId: Id, status: z.enum(['completed', 'failed', 'stopped']), summary: z.string().optional() }),
   ev('input.state', { inputId: Id.optional(), requestId: Id.optional(), state: z.enum(['queued', 'handled', 'dropped', 'withdrawn']), reason: z.string().optional(), failure: FailureClassSchema.optional() }),
   ev('retry', { attempt: z.number().int(), maxAttempts: z.number().int().optional(), delayMs: z.number().optional(), reason: z.string().optional() }),
   ev('info', { model: z.string().optional(), effort: z.string().optional(), serviceTier: z.string().optional(), goal: z.record(z.string(), Json).nullable().optional() }),
   ev('notice', { tone: z.enum(['info', 'warn', 'error', 'stopped', 'overflow']), code: z.string().optional(), text: z.string().optional() }),
-  ev('session.state', { state: SessionStateSchema }),
+  ev('session.state', { state: SessionStateSchema, workingMode: WorkingModeSchema.optional() }),
   ev('commands.updated', { commands: z.array(SlashCommandDeclSchema).max(500), modes: z.array(AgentModeDeclSchema).max(64).optional() }),
   ev('mode.changed', { planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(), permissionMode: z.enum(['read', 'write', 'full']).optional(), reason: ShortText.optional() }),
   ev('command.result', { command: z.string().min(1).max(200), args: z.string().max(100_000).optional(), ok: z.boolean(), output: LongText.optional(), error: ShortText.optional(), planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional() }),

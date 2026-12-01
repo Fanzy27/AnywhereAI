@@ -13,7 +13,7 @@ import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, nodeHello, TestDevice, openSse, waitFor, type Env } from './helpers.ts'
 import { PROJECT_BOT_TOOLS } from '@anywhereai/protocol'
-import { requiredGuides } from '@anywhereai/docs'
+import { parseTodos, requiredGuides } from '@anywhereai/docs'
 import { commit } from '../src/docs/commit.ts'
 import { markGuideRead } from '../src/docs/guides.ts'
 import { AnywhereBridge, type AgentLike, type BridgeHost } from '../../../agents/src/bridge.ts'
@@ -769,21 +769,36 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(provBeta.status, 200)
       const betaBotToken = provBeta.body.token as string
 
-      // 1) Create an open todo in Alpha and another in Beta via project_todo_add
-      const addAlpha = await mcpCall(env, alphaBotToken, 'project_todo_add', {
-        text: '完成登录限流改造并补全测试',
-        notes: '给登录接口补每分钟限流并跑回归。',
-        acceptance: ['单 IP 超限时明确提示', '全部单测通过'],
+      // 1) Create an open todo in Alpha and another in Beta via native Vault document commit (the canonical workflow)
+      const alphaTodoDoc = alpha.docPath as string
+      const alphaDocInit = await env.http('GET', `/api/v1/docs/${alphaTodoDoc}`)
+      assert.equal(alphaDocInit.status, 200)
+      const alphaWithTodo = String(alphaDocInit.body.doc.body).replace(
+        /(## 待办\s*\n)/,
+        '$1- [ ] 完成登录限流改造并补全测试 <!-- todo:td_alpha_e2e_1 -->\n',
+      )
+      const commitAlphaTodo = await env.http('POST', '/api/v1/docs/commit', {
+        body: { session: 'ui', lang: 'zh', description: 'add alpha todo', writes: [{ path: alphaTodoDoc, body: alphaWithTodo, base_revision: alphaDocInit.body.doc.revision }] },
       })
-      assert.equal(addAlpha.ok, true, JSON.stringify(addAlpha))
-      const alphaTodoId = addAlpha.todo_id as string
-      const alphaTodoDoc = addAlpha.doc_path as string
+      assert.equal(commitAlphaTodo.status, 200, JSON.stringify(commitAlphaTodo.body))
+      const alphaDocAfterAdd = await env.http('GET', `/api/v1/docs/${alphaTodoDoc}`)
+      const alphaTodoId = parseTodos(alphaTodoDoc, alphaDocAfterAdd.body.doc.body).find((t) => t.text.includes('完成登录限流改造'))?.id ?? ''
+      assert.ok(alphaTodoId, 'expected auto-assigned todo id in Alpha doc')
 
-      const addBeta = await mcpCall(env, betaBotToken, 'project_todo_add', {
-        text: 'Beta 独立待办',
+      const betaTodoDoc = beta.docPath as string
+      const betaDocInit = await env.http('GET', `/api/v1/docs/${betaTodoDoc}`)
+      assert.equal(betaDocInit.status, 200)
+      const betaWithTodo = String(betaDocInit.body.doc.body).replace(
+        /(## 待办\s*\n)/,
+        '$1- [ ] Beta 独立待办 <!-- todo:td_beta_e2e_1 -->\n',
+      )
+      const commitBetaTodo = await env.http('POST', '/api/v1/docs/commit', {
+        body: { session: 'ui', lang: 'zh', description: 'add beta todo', writes: [{ path: betaTodoDoc, body: betaWithTodo, base_revision: betaDocInit.body.doc.revision }] },
       })
-      assert.equal(addBeta.ok, true, JSON.stringify(addBeta))
-      const betaTodoId = addBeta.todo_id as string
+      assert.equal(commitBetaTodo.status, 200, JSON.stringify(commitBetaTodo.body))
+      const betaDocAfterAdd = await env.http('GET', `/api/v1/docs/${betaTodoDoc}`)
+      const betaTodoId = parseTodos(betaTodoDoc, betaDocAfterAdd.body.doc.body).find((t) => t.text.includes('Beta 独立待办'))?.id ?? ''
+      assert.ok(betaTodoId, 'expected auto-assigned todo id in Beta doc')
 
       // 2) Verify hard rule: agent CANNOT directly check off `- [x]` OR set `state=done` on the open todo!
       const docBefore = await env.http('GET', `/api/v1/docs/${alphaTodoDoc}`)

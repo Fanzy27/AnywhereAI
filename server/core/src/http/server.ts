@@ -70,7 +70,8 @@ const SessionAskBody = z.object({
   maxReplyChars: z.number().int().min(100).max(20_000).optional(),
   forkPoint: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
 })
-const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const StopBody = z.object({ dropQueue: z.boolean().default(false), stopBackgroundTasks: z.boolean().optional(), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const TaskStopParam = z.object({ id: Id, taskId: Id })
 const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
 const AgentStopQuery = z.object({ deviceId: Id.optional() })
 const AgentStopBody = z.object({ deviceId: Id.optional(), dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
@@ -1054,7 +1055,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const b = parse(StopBody, req.body ?? {})
     await hub.auth.audit(p, 'session.stop', 'session', id, {})
-    return hub.stopSession(id, b.dropQueue, b.reason)
+    return hub.stopSession(id, b.dropQueue, b.reason, b.stopBackgroundTasks)
+  })
+  app.post('/api/v1/sessions/:id/tasks/:taskId/stop', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id, taskId } = parse(TaskStopParam, req.params)
+    await hub.auth.audit(p, 'session.task.stop', 'session', id, { taskId })
+    return hub.stopSessionTask(id, taskId)
   })
   app.post('/api/v1/sessions/:id/archive', async (req) => {
     const p = await clientAuth(req, 'write')

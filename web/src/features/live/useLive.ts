@@ -172,7 +172,7 @@ export async function patchAgentPreferences(
   }
   return null
 }
-function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
+export function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
   if (!visibleSession(meta)) return false
   const key = `live:${hk}:sessions`
   const cur = snapshot<SessionMeta[]>(key)
@@ -183,8 +183,12 @@ function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
   const merged: SessionMeta = {
     ...prev,
     ...meta,
+    workingMode: meta.workingMode,
+    backgroundTasks: meta.backgroundTasks,
     ...((prev.lastReadAt ?? 0) > (meta.lastReadAt ?? 0) ? { lastReadAt: prev.lastReadAt } : {}),
   }
+  if (merged.workingMode === undefined) delete merged.workingMode
+  if (merged.backgroundTasks === undefined) delete merged.backgroundTasks
   const next = cur.value.slice()
   next[idx] = merged
   put(key, next)
@@ -393,7 +397,8 @@ export interface LiveSession {
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
   steerQueued: (inputId: string) => Promise<{ steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean } | void>
-  stop: (dropQueue?: boolean) => Promise<void>
+  stop: (dropQueue?: boolean, stopBackgroundTasks?: boolean) => Promise<void>
+  stopTask: (taskId: string) => Promise<{ stopped: boolean }>
   archive: () => Promise<void>
   retry: () => void
   /** Pending requests the snapshot reported (minus those resolved by later events): for clients that joined after the request was raised. */
@@ -581,7 +586,19 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     }
     return r
   }, [hk, id])
-  const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
+  const stop = useCallback(async (dropQueue = false, stopBackgroundTasks?: boolean) => {
+    if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, {
+      dropQueue,
+      ...(stopBackgroundTasks !== undefined ? { stopBackgroundTasks } : {}),
+    })
+  }, [id])
+  const stopTask = useCallback(async (taskId: string): Promise<{ stopped: boolean }> => {
+    if (!id) return { stopped: false }
+    return hubClient.post<{ stopped: boolean }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/stop`,
+      {},
+    )
+  }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
 
   /** Refetch the snapshot (realigned view) and report whether `requestId` is still pending on the hub. */
@@ -624,7 +641,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,
     loadOlder,
-    send, ask, withdrawQueued, editQueued, steerQueued, stop, archive, retry, answers,
+    send, ask, withdrawQueued, editQueued, steerQueued, stop, stopTask, archive, retry, answers,
   }
 }
 export type { ConnState }

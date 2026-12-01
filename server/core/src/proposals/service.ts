@@ -283,7 +283,7 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
         `项目：${proj.name} (${proj.id})｜绑定设备：${proj.device_id}｜工作目录：${proj.root_path}`,
         `目标：${row.goal}`,
         `${row.message}${doneLines}${noteBlock}`,
-        `路由提示：如需在本设备执行会话中落地，请在调用 agent_send / session_open 时传入 task="${taskId}" 并保持 reply_to="bot"。`,
+        `路由提示：如需在本设备执行会话中落地，请在调用 agent_send 时传入 task="${taskId}" 并保持 reply_to="bot"。`,
       ].join('\n')
       const cmid = `proposal:${row.id}`
       const inputId = '00000000-0000-4000-8000-' + createHash('sha256').update(cmid).digest('hex').slice(0, 12)

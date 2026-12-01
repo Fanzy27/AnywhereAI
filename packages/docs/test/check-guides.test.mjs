@@ -33,10 +33,10 @@ for (const lang of ['zh', 'en']) {
   need(lang, GUIDE_PATHS.calendar, 'event by values', EVENT_BYS)
   need(lang, GUIDE_PATHS.calendar, 'event tags', EVENT_TAGS.map((t) => '@' + t))
   need(lang, GUIDE_PATHS.calendar, 'event machine keys', EVENT_META_KEYS)
-  need(lang, GUIDE_PATHS.root, 'structure rules', ['system/nav', 'E_GUIDE_UNREAD', 'doc_move', 'doc_create', 'E_SHARD_PATH', 'shard:', '/docs-structure', '/customize-docs', ...Object.values(JOURNAL_SHARDS)])
+  need(lang, GUIDE_PATHS.root, 'structure rules', ['system/nav', 'E_GUIDE_UNREAD', 'E_MOVE_OWNER_SPLIT', 'E_SHARD_PATH', 'shard:', '/docs-structure', '/customize-docs', ...Object.values(JOURNAL_SHARDS)])
   need(lang, GUIDE_PATHS.root, 'approval + undo sections', [lang === 'zh' ? '哪些动作要用户批准' : 'What needs the user', lang === 'zh' ? '撤销' : 'Undo', lang === 'zh' ? '分片' : 'Sharding', lang === 'zh' ? '所有者规则' : 'owner rule'])
-  need(lang, GUIDE_PATHS.journal, 'journal shard patterns', [...Object.values(JOURNAL_SHARDS), 'E_SHARD_PATH', 'doc_create', 'E_DOC_EXISTS', ...FIXED_SECTIONS.daily.map((v) => lang === 'zh' ? v[0] : v[1])])
-  need(lang, GUIDE_PATHS.projects, 'projects owner rule + required sections', ['doc_move', 'E_MOVE_OWNER_SPLIT', 'projects/<', ...FIXED_SECTIONS.project.map((v) => lang === 'zh' ? v[0] : v[1])])
+  need(lang, GUIDE_PATHS.journal, 'journal shard patterns', [...Object.values(JOURNAL_SHARDS), 'E_SHARD_PATH', 'E_DOC_EXISTS', ...FIXED_SECTIONS.daily.map((v) => lang === 'zh' ? v[0] : v[1])])
+  need(lang, GUIDE_PATHS.projects, 'projects owner rule + required sections', ['E_MOVE_OWNER_SPLIT', 'projects/<', ...FIXED_SECTIONS.project.map((v) => lang === 'zh' ? v[0] : v[1])])
   // Every non-internal type in FIXED_SECTIONS must have every required heading documented in root AGENTS.md so guides never drift from validate.ts
   for (const [docType, reqSections] of Object.entries(FIXED_SECTIONS)) {
     if (docType === 'system') continue

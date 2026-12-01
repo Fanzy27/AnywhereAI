@@ -31,7 +31,7 @@
 /* Chat additions. Tokens only; reuses chat.css classes (.chat-line, .chat-box, .chat-msg). */
 .cx-scroll-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cx-scroll-wrap > .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; }
-.cx-jump { position: absolute; left: 50%; bottom: var(--s3); transform: translateX(-50%); display: inline-flex; align-items: center; gap: var(--s1); padding: var(--s1) var(--s3); border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: var(--fs-sm); box-shadow: var(--shadow-1, 0 2px 8px rgb(0 0 0 / 0.12)); cursor: pointer; }
+.cx-jump { position: absolute; left: 50%; bottom: var(--s3); transform: translateX(-50%); display: inline-flex; align-items: center; gap: var(--s1); padding: var(--s1) var(--s3); border-radius: 999px; border: 1px solid var(--border); background: var(--surface-float); color: var(--text); font-size: var(--fs-sm); box-shadow: var(--shadow-1, 0 2px 8px rgb(0 0 0 / 0.12)); cursor: pointer; }
 .cx-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; }
 .cx-group, .cx-step { display: flex; flex-direction: column; gap: 2px; }
 .cx-step-btn { width: 100%; text-align: left; }
@@ -115,8 +115,8 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   max-width: 740px;
 }
 :root[data-theme="dark"] .cx-slash {
-  background: color-mix(in srgb, var(--surface) 92%, #000000);
-  border-color: rgba(255, 255, 255, 0.12);
+  background: var(--surface-float);
+  border-color: var(--line-strong);
 }
 .cx-slash::-webkit-scrollbar { width: 6px; }
 .cx-slash::-webkit-scrollbar-track { background: transparent; }
@@ -206,7 +206,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.cx-dock { border: 1px solid var(--border); border-radius: var(--r3, 12px); background: var(--surface); padding: var(--s3) var(--s4); margin: 0 var(--s4) var(--s3); display: flex; flex-direction: column; gap: var(--s3); }
+.cx-dock { border: 1px solid var(--border); border-radius: var(--r3, 12px); background: var(--surface-card); padding: var(--s3) var(--s4); margin: 0 var(--s4) var(--s3); display: flex; flex-direction: column; gap: var(--s3); }
 .cx-dock-head { display: flex; align-items: center; gap: var(--s2); }
 .cx-dock-note { margin: 0; color: var(--text-muted, inherit); font-size: var(--fs-sm); }
 .cx-dock-actions { display: flex; gap: var(--s2); flex-wrap: wrap; }
@@ -229,9 +229,9 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   transition: border-color 160ms var(--ease, ease), box-shadow 160ms var(--ease, ease);
 }
 :root[data-theme="dark"] .cx-queue-card {
-  background: var(--surface-2, #18181b);
-  border-color: color-mix(in srgb, var(--text) 14%, transparent);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, .32);
+  background: var(--surface-card);
+  border-color: var(--line-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .48);
 }
 .cx-queue-head {
   width: 100%;
@@ -359,24 +359,24 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   position:relative;
   z-index:4;
   overflow:visible;
-  border:1px solid var(--line-strong)!important;
+  border:1px solid var(--line)!important;
   border-radius:14px!important;
-  background:var(--surface,#fff)!important;
-  box-shadow:0 2px 10px rgba(28,28,26,.04)!important;
+  background:var(--surface-input,#fff)!important;
+  box-shadow:0 2px 12px rgba(0,0,0,.045),0 1px 2px rgba(0,0,0,.025)!important;
   transition:border-color 160ms var(--ease,ease),box-shadow 160ms var(--ease,ease);
 }
 .cx-composer .chat-box:not(.ph-field):has(.chat-input:focus){
-  border-color:color-mix(in srgb,var(--text) 34%,transparent)!important;
-  box-shadow:0 4px 16px rgba(28,28,26,.07)!important;
+  border-color:rgba(0,0,0,.18)!important;
+  box-shadow:0 4px 18px rgba(0,0,0,.07)!important;
 }
 :root[data-theme="dark"] .cx-composer .chat-box:not(.ph-field){
-  background:var(--surface-2,#21211e)!important;
-  border-color:var(--line-strong)!important;
-  box-shadow:0 4px 16px rgba(0,0,0,.32)!important;
+  background:var(--surface-input,#1d1c24)!important;
+  border-color:rgba(255,255,255,.115)!important;
+  box-shadow:0 8px 28px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.025)!important;
 }
 :root[data-theme="dark"] .cx-composer .chat-box:not(.ph-field):has(.chat-input:focus){
-  border-color:color-mix(in srgb,var(--text) 34%,transparent)!important;
-  box-shadow:0 6px 22px rgba(0,0,0,.42)!important;
+  border-color:rgba(255,255,255,.22)!important;
+  box-shadow:0 10px 32px rgba(0,0,0,.64),0 0 0 1px color-mix(in srgb,var(--accent) 28%,transparent)!important;
 }
 .cx-composer .chat-input{min-height:28px!important;padding:9px 13px 2px!important;font-size:14px!important;line-height:1.48;background:transparent;}
 .cx-composer .chat-input::placeholder{color:var(--text-3,#8e8e88);}
@@ -385,6 +385,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .cx-composer .chat-box-row>.icon-btn:not(.chat-submit):hover{color:var(--text)!important;background:var(--surface-3);}
 .cx-composer .chat-box-row>.chat-submit{width:26px!important;height:26px!important;border-radius:50%!important;background:var(--surface-3)!important;color:var(--text-3)!important;flex:none;}
 .cx-composer .chat-box-row>.chat-submit.is-ready{background:var(--accent,#1c1c1a)!important;color:var(--on-accent,#fff)!important;}
+.cx-composer .chat-box-row>.chat-submit.is-ready:hover:not(:disabled){background:var(--accent-hover,var(--accent))!important;}
 .cx-composer .chat-box-row>.chat-submit.is-stop{background:color-mix(in srgb,var(--danger,#e5534b) 14%,var(--surface-3))!important;color:var(--danger,#e5534b)!important;}
 .cx-composer .chat-box-row>.chat-submit.is-stop:hover{background:color-mix(in srgb,var(--danger,#e5534b) 22%,var(--surface-3))!important;}
 .cx-composer .chat-submit svg{width:14px!important;height:14px!important;stroke-width:2;}
@@ -465,11 +466,11 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   animation:cx-mp-in 120ms cubic-bezier(.16,1,.3,1);
 }
 :root[data-theme="dark"] .cx-mp-card{
-  background:var(--surface-2);
+  background:var(--surface-float);
   box-shadow:
-    0 0 0 1px color-mix(in srgb,var(--text) 9%,transparent),
-    0 16px 40px color-mix(in srgb,var(--ink) 48%,transparent),
-    0 2px 8px color-mix(in srgb,var(--ink) 28%,transparent);
+    0 0 0 1px var(--line-strong),
+    0 16px 40px rgba(0,0,0,.68),
+    0 2px 8px rgba(0,0,0,.42);
 }
 @keyframes cx-mp-in{from{opacity:0;transform:translateY(4px) scale(.985)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.cx-mp-card,.cx-mp-submenu{animation:none}}
@@ -551,11 +552,11 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .cx-mp-submenu.is-right::before{left:-10px;}
 .cx-mp-submenu.is-left::before{right:-10px;}
 :root[data-theme="dark"] .cx-mp-submenu{
-  background:var(--surface-2);
+  background:var(--surface-float);
   box-shadow:
-    0 0 0 1px color-mix(in srgb,var(--text) 9%,transparent),
-    0 16px 42px color-mix(in srgb,var(--ink) 52%,transparent),
-    0 2px 8px color-mix(in srgb,var(--ink) 30%,transparent);
+    0 0 0 1px var(--line-strong),
+    0 16px 42px rgba(0,0,0,.72),
+    0 2px 8px rgba(0,0,0,.45);
 }
 @keyframes cx-mp-sub-in{from{opacity:0;transform:translateX(-4px) scale(.985)}to{opacity:1;transform:none}}
 @keyframes cx-mp-sub-in-left{from{opacity:0;transform:translateX(4px) scale(.985)}to{opacity:1;transform:none}}
@@ -989,7 +990,9 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 }
 .chat-state-idle { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--text) 26%, transparent); }
 .chat-state-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--unread, #79aee8); }
+.chat-state-monitoring { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); animation: orca-monitor-pulse 2.4s ease-in-out infinite; }
 .chat-session-state.is-running { color: var(--dsw-alias-label-secondary, var(--text-2)); }
+.chat-session-state.is-monitoring { color: var(--accent); }
 .chat-session-state.is-interrupted { color: var(--danger, #b8322b); }
 .chat-session-item .chat-session-time {
   flex: none; align-self: center; padding-top: 0; font-size: 11px; font-variant-numeric: tabular-nums;
@@ -1064,7 +1067,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-conv.is-hidden-by-inspector { display: none; }
 .page.chat .cx-inspector.orca-sidebar-expanded { flex: 1 1 auto; width: auto; min-width: 0; border-left: 0; }
 .chat-resizer { flex: none; width: 7px; margin: 0 -3px; position: relative; z-index: 5; cursor: col-resize; touch-action: none; background: transparent; }
-.chat-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background .12s ease; }
+.chat-resizer::after { content: ''; position: absolute; top: 10px; bottom: 18px; left: 3px; width: 1px; background: transparent; transition: background .12s ease; }
 .chat-resizer:hover::after, .chat-resizer.is-dragging::after { background: var(--accent, var(--dsw-alias-brand-primary)); }
 .chat-resizer:focus-visible { outline: 2px solid var(--accent, var(--dsw-alias-brand-primary)); outline-offset: -2px; border-radius: 3px; }
 body.is-pane-resizing { cursor: col-resize; user-select: none; }
@@ -1476,11 +1479,11 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   animation: cx-mp-in 120ms cubic-bezier(.16, 1, .3, 1);
 }
 :root[data-theme="dark"] .cx-mode-menu {
-  background: var(--surface-2);
+  background: var(--surface-float);
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--text) 9%, transparent),
-    0 16px 40px color-mix(in srgb, var(--ink) 48%, transparent),
-    0 2px 8px color-mix(in srgb, var(--ink) 28%, transparent);
+    0 0 0 1px var(--line-strong),
+    0 16px 40px rgba(0, 0, 0, .68),
+    0 2px 8px rgba(0, 0, 0, .42);
 }
 .cx-mode-opt {
   display: flex;

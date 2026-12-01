@@ -179,7 +179,7 @@ export function findSeqGaps(events: readonly SessionEvent[]): SeqGap[] {
 const ROOT_TURN_OPENER_KINDS = new Set(['user_message', 'turn_started', 'turn_active'])
 const ROOT_MID_TURN_KINDS = new Set([
   'text_delta', 'text_end', 'reasoning', 'tool_call_started', 'tool_call_input_delta',
-  'tool_call_input', 'tool_call_progress', 'tool_call_ended', 'turn_ended',
+  'tool_call_input', 'tool_call_progress', 'tool_call_ended', 'turn_yielded', 'turn_ended',
 ])
 
 /** True when a window begins in the middle of a root turn (before its `turn_started` / `user_message`) or holds only subagent events. */
@@ -644,6 +644,12 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.tl = null
       entry.folder = null
       entry.transcript = EMPTY_TRANSCRIPT
+      if (entry.meta) {
+        const nextMeta = { ...entry.meta }
+        delete nextMeta.workingMode
+        delete nextMeta.backgroundTasks
+        entry.meta = nextMeta
+      }
       entry.lastSeq = 0
       entry.beforeSeq = null
       entry.hasMoreBefore = false

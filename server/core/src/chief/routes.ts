@@ -14,8 +14,8 @@ import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
-import { MONITOR_BOT_TOOLS } from '../extract/worker.ts'
-import { REPORTER_BOT_TOOLS } from '../reports/runner.ts'
+import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
+import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
 import {
   getSessionConfirmationRow,
   listSessionConfirmations,
@@ -327,6 +327,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     })
     const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
     await hub.auth.audit(p, 'monitor.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...MONITOR_BOT_TOOLS] })
+    await hub.botOrg?.ensureBot({ id: b.agentId, name: MONITOR_BOT_NAME, kind: 'monitor' }).catch(() => undefined)
     return { agentId: b.agentId, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
   })
   // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
@@ -345,6 +346,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     })
     const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
     await hub.auth.audit(p, 'reporter.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...REPORTER_BOT_TOOLS] })
+    await hub.botOrg?.ensureBot({ id: b.agentId, name: REPORTER_BOT_NAME, kind: 'reporter' }).catch(() => undefined)
     return { agentId: b.agentId, token: issued.token, tools: [...REPORTER_BOT_TOOLS] }
   })
   // ── Project Bot self-provisioning (Chief runtime boots a Managed Project's Bot with project-scoped token & 14 tools) ──
@@ -752,10 +754,33 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return b
   })
 
+  app.get('/api/v1/chief/bot-org', async (req) => {
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/bot-org')
+    if (p.kind === 'token' && p.agentId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot read chief bot-org endpoint')
+    }
+    if (!hub.botOrg) {
+      return {
+        orgDocPath: 'bots/org',
+        guidePath: 'bots/AGENTS.md',
+        chief: { id: 'chief', name: 'Anywhere', memoryPath: 'bots/chief/memory' },
+        members: [],
+      }
+    }
+    return hub.botOrg.getOrgSnapshot()
+  })
+
   app.get('/api/v1/chief/vault-overview', async (req, reply) => {
     const p = await chiefAuth(req)
     assertNotProjectBot(p, 'chief/vault-overview')
-    const v = await buildVaultOverview(hub.db, { maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS, vaultPath: hub.cfg.AA_VAULT, compact: true })
+    const botTeamSummary = await hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
+    const v = await buildVaultOverview(hub.db, {
+      maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS,
+      vaultPath: hub.cfg.AA_VAULT,
+      compact: true,
+      ...(botTeamSummary ? { botTeamSummary } : {}),
+    })
     const etag = `"${v.hash}"`
     void reply.header('etag', etag)
     const inm = req.headers['if-none-match']

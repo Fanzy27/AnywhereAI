@@ -461,19 +461,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const phoneMq = window.matchMedia('(max-width: 719px)')
     const apply = () => {
-      const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      const dark = theme === 'dark' || (theme === 'system' && mq.matches)
       document.documentElement.dataset.theme = dark ? 'dark' : 'light'
       applyAccent(accent)
       setStatusBarDark(dark)
       const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-      if (themeMeta) themeMeta.content = dark ? '#141414' : '#f5f5f5'
+      if (themeMeta) {
+        if (!dark) themeMeta.content = phoneMq.matches ? '#ededed' : '#e9e9e9'
+        else themeMeta.content = phoneMq.matches ? '#060608' : '#15141b'
+      }
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     }
     apply()
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', apply)
-    return () => mq.removeEventListener('change', apply)
+    phoneMq.addEventListener('change', apply)
+    return () => {
+      mq.removeEventListener('change', apply)
+      phoneMq.removeEventListener('change', apply)
+    }
   }, [theme, accent, lang])
 
   // Deep-link / `?connect=` connection code handoff (browser URL query/hash + Capacitor `appUrlOpen`).

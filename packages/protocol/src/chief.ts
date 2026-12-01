@@ -67,13 +67,60 @@ export const AgentToolErrorSchema = looseObject({
 })
 export type AgentToolError = z.infer<typeof AgentToolErrorSchema>
 
-/** Tool names exposed on the core MCP endpoint (`/api/v1/mcp`). */
+/** Canonical Hub MCP tool whitelist for the built-in Super Agent (Chief / Anywhere). */
+export const CHIEF_TOOL_NAMES = [
+  'chief_board',
+  'project_board',
+  'agent_list',
+  'session_list',
+  'session_outline',
+  'session_read',
+  'session_grep',
+  'agent_ask',
+  'agent_send',
+  'agent_stop',
+  'session_archive',
+  'project_dispatch',
+  'review_request',
+  'inbox_request',
+  'proposal_create',
+  'device_list',
+  'device_call',
+  'project_status_update',
+  'sources_list',
+  'source_query',
+  'candidates_pending',
+  'candidate_resolve',
+  'reminder',
+  'pack',
+] as const
+export type ChiefToolName = (typeof CHIEF_TOOL_NAMES)[number]
+
+/** Default Hub MCP tool whitelist for user-created custom subordinate Bots (`project_dispatch` granted conditionally via bots/org.md). */
+export const CUSTOM_BOT_DEFAULT_TOOL_NAMES = [
+  'agent_list',
+  'session_list',
+  'session_outline',
+  'session_read',
+  'session_grep',
+  'agent_ask',
+  'agent_send',
+  'review_request',
+  'inbox_request',
+  'proposal_create',
+  'notify_anywhere',
+] as const
+export type CustomBotDefaultToolName = (typeof CUSTOM_BOT_DEFAULT_TOOL_NAMES)[number]
+
+/** All canonical tool names registered on the core MCP endpoint (`/api/v1/mcp`). */
 export const AGENT_TOOL_NAMES = [
-  'agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop',
-  'session_outline', 'session_read', 'session_grep',
-  'session_open', 'session_resume', 'session_archive', 'task_create', 'task_update', 'task_list', 'task_accept', 'chief_board',
-  'device_list', 'device_tools', 'device_call', 'report_deliver',
-  'pack_list', 'pack_diff', 'pack_reset',
-  'todo_launch',
+  ...CHIEF_TOOL_NAMES,
+  'project_escalate',
+  'notify_anywhere',
+  'report_deliver',
+  'source_windows_list',
+  'source_window_get',
+  'candidate_write',
+  'window_skip',
 ] as const
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number]

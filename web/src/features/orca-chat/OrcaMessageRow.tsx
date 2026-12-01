@@ -46,35 +46,50 @@ export const TurnHeader = memo(function TurnHeader({
 }) {
   const t = useT()
   const running = meta.endedAt === undefined
-  const liveElapsed = useElapsedSeconds(meta.startedAt, running)
+  const monitoring = running && meta.monitoring === true
+  const isMonitorUpdate = meta.trigger === 'task_notification'
+  const effectiveStartAt = meta.activeSince !== undefined
+    ? meta.activeSince - (meta.workedMs ?? 0)
+    : meta.startedAt
+  const liveElapsed = useElapsedSeconds(effectiveStartAt, running && !monitoring)
+  const settledMs = meta.workedMs !== undefined
+    ? meta.workedMs
+    : (meta.endedAt ?? meta.startedAt) - meta.startedAt
   const elapsed = running
-    ? liveElapsed
-    : Math.max(1, Math.round(((meta.endedAt ?? meta.startedAt) - meta.startedAt) / 1000))
+    ? (monitoring ? Math.max(1, Math.round((meta.workedMs ?? 0) / 1000)) : liveElapsed)
+    : Math.max(1, Math.round(settledMs / 1000))
   const duration = elapsed >= 60
     ? t('cx.turn.duration.minutes', { m: Math.floor(elapsed / 60), s: elapsed % 60 })
     : t('cx.turn.duration.seconds', { s: elapsed })
-  const label = running
-    ? t('cx.turn.workingWithDuration', { duration })
-    : meta.reason === 'cancelled'
-      ? t('chat.stoppedMark')
-      : meta.reason === 'error'
-        ? t('cx.turn.failed')
-        : t('cx.turn.completed', { duration })
+  const label = monitoring
+    ? (meta.yieldMode === 'background_agent' ? t('cx.turn.waitingBgAgent') : t('cx.turn.monitoring'))
+    : running
+      ? (isMonitorUpdate ? t('cx.turn.monitorUpdateWorking', { duration }) : t('cx.turn.workingWithDuration', { duration }))
+      : meta.reason === 'cancelled'
+        ? t('chat.stoppedMark')
+        : meta.reason === 'error'
+          ? t('cx.turn.failed')
+          : isMonitorUpdate
+            ? t('cx.turn.monitorUpdateDone', { duration })
+            : t('cx.turn.completed', { duration })
 
   return (
     <button
       type="button"
-      className={cx('cx-turn-header', running && 'is-running')}
+      className={cx('cx-turn-header', running && 'is-running', monitoring && 'is-monitoring')}
       data-turn={turn}
       data-turn-process=""
-      data-turn-running={running || undefined}
+      data-turn-running={(running && !monitoring) || undefined}
+      data-turn-monitoring={monitoring || undefined}
       disabled={!foldable}
       aria-expanded={foldable ? open : undefined}
-      aria-busy={running || undefined}
+      aria-busy={(running && !monitoring) || undefined}
       onClick={onToggle}
     >
       <span className="cx-turn-label">
-        {running ? (
+        {monitoring ? (
+          <span className="orca-monitoring-dot" aria-hidden />
+        ) : running ? (
           <StateDot state="ongoing" />
         ) : (
           <span
@@ -90,7 +105,19 @@ export const TurnHeader = memo(function TurnHeader({
       {foldable && <ChevronDown size={14} className={open ? 'is-open' : ''} />}
     </button>
   )
-}, (a, b) => a.turn === b.turn && a.foldable === b.foldable && a.open === b.open && a.meta.startedAt === b.meta.startedAt && a.meta.endedAt === b.meta.endedAt && a.meta.reason === b.meta.reason)
+}, (a, b) =>
+  a.turn === b.turn
+  && a.foldable === b.foldable
+  && a.open === b.open
+  && a.meta.startedAt === b.meta.startedAt
+  && a.meta.endedAt === b.meta.endedAt
+  && a.meta.reason === b.meta.reason
+  && a.meta.monitoring === b.meta.monitoring
+  && a.meta.yieldMode === b.meta.yieldMode
+  && a.meta.trigger === b.meta.trigger
+  && a.meta.workedMs === b.meta.workedMs
+  && a.meta.activeSince === b.meta.activeSince
+)
 
 /** Centered stamp between bubbles, the way a chat history splits a long pause. */
 export const ChatTimeDivider = memo(function ChatTimeDivider({ at }: { at: number }) {

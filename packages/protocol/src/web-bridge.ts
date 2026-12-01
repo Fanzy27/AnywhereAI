@@ -13,6 +13,7 @@
  */
 import type { SessionEvent, SessionEventDraft, ApprovalOption } from './events.ts'
 import type { AgentEvent, ToolKind } from './agent-event.ts'
+import type { TurnTrigger, WorkingMode } from './background-tasks.ts'
 export type { SlashCommandDecl, AgentModeDecl, CommandSource, CommandScope } from './commands.ts'
 export type { AgentEvent } from './agent-event.ts'
 import { failureInfoOf } from './failure.ts'
@@ -83,6 +84,7 @@ export interface AgentEventProjector {
 
 export function createAgentEventProjector(): AgentEventProjector {
   let turn = 0, running = false, counter = 0
+  let workingMode: WorkingMode | undefined
   const lanes = new Map<string, Lane>()
   const streamed = new Map<string, string>()      // tool input fragments (delta accumulation)
   const outputs = new Map<string, string>()       // tool output preview (outputDelta accumulation)
@@ -99,21 +101,31 @@ export function createAgentEventProjector(): AgentEventProjector {
     const out: AgentEvent[] = []
     const L = lane(path)
     const endText = (): void => { if (L.text) { out.push({ t: 'text.end', id: L.text.id, ...base }); L.text = undefined } }
-    const settle = (): void => { out.push({ t: 'state', state: pending.size ? 'waiting_user' : running ? 'running' : 'idle', ...base }) }
-    const startTurn = (n?: number, explicit = false): void => {
+    const settle = (): void => {
+      const state = pending.size ? 'waiting_user' : running ? 'running' : 'idle'
+      out.push({ t: 'state', state, ...(state === 'running' && workingMode ? { workingMode } : {}), ...base })
+    }
+    const startTurn = (n?: number, explicit = false, trigger?: TurnTrigger): void => {
       if (running) {
-        // `turn_active` is a mid-turn heartbeat and must not double-start; an explicit `turn_started` while
-        // `running === true` indicates a prior `turn_ended` was missing (e.g. crash/gap), so cleanly close the
-        // stale turn before opening the new one instead of dropping `turn_started` and merging hours-apart turns.
-        if (!explicit) return
+        // `turn_active` is a mid-turn heartbeat or background wakeup resume: never double-start,
+        // but if we were yielded in `monitoring`, transition back to active foreground running so
+        // the UI resumes the foreground clock and clears the passive monitoring indicator.
+        if (!explicit) {
+          if (workingMode !== undefined) {
+            workingMode = undefined
+            settle()
+          }
+          return
+        }
         for (const l of lanes.values()) { if (l.text) { out.push({ t: 'text.end', id: l.text.id, ...base }); l.text = undefined } }
         out.push({ t: 'turn.end', turn, reason: 'done', ...base })
         running = false
+        workingMode = undefined
         lanes.clear()
       }
       turn = n !== undefined && n > turn ? n : turn + 1
-      running = true; lanes.clear()
-      out.push({ t: 'turn.start', turn, ...base }, { t: 'state', state: 'running', ...base })
+      running = true; workingMode = undefined; lanes.clear()
+      out.push({ t: 'turn.start', turn, ...(trigger ? { trigger } : {}), ...base }, { t: 'state', state: 'running', ...base })
     }
 
     switch (e.kind) {
@@ -128,8 +140,21 @@ export function createAgentEventProjector(): AgentEventProjector {
         out.push({ t: 'user', id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`, text: e.input, from, ...(e.origin ? { origin: e.origin } : {}), ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}), ...base })
         break
       }
-      case 'turn_started': if (root) startTurn(e.turn, true); break
+      case 'turn_started': if (root) startTurn(e.turn, true, e.trigger); break
       case 'turn_active': if (root) startTurn(undefined, false); break
+      case 'turn_yielded': {
+        if (!root) break
+        for (const l of lanes.values()) { if (l.text) { out.push({ t: 'text.end', id: l.text.id, ...base }); l.text = undefined }; l.thought = undefined }
+        if (!running) {
+          turn = turn + 1
+          running = true
+          out.push({ t: 'turn.start', turn, ...base })
+        }
+        workingMode = e.mode === 'monitoring' ? 'monitoring' : undefined
+        out.push({ t: 'turn.yield', turn, mode: e.mode, ...(e.activeTasks !== undefined ? { activeTasks: e.activeTasks } : {}), ...base })
+        settle()
+        break
+      }
       case 'turn_ended': {
         if (!root) break
         for (const l of lanes.values()) { if (l.text) { out.push({ t: 'text.end', id: l.text.id, ...base }); l.text = undefined } }
@@ -149,6 +174,7 @@ export function createAgentEventProjector(): AgentEventProjector {
           ...base,
         })
         for (const id of pending.keys()) if (!persistent.has(id)) pending.delete(id)
+        workingMode = undefined
         out.push({ t: 'state', state: pending.size ? 'waiting_user' : 'idle', ...base })
         running = false; lanes.clear()
         break
@@ -219,8 +245,8 @@ export function createAgentEventProjector(): AgentEventProjector {
         break
       }
       case 'session_linked': out.push({ t: 'agent.link', parent: e.parent, child: e.child, via: e.via, ...base }); break
-      case 'task_started': out.push({ t: 'task.start', taskId: e.taskId, taskType: e.taskType, ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.description ? { description: e.description } : {}), ...(e.toolCallId ? { toolCallId: laneId(path, e.toolCallId) } : {}), ...(e.childSessionId ? { childSessionId: e.childSessionId } : {}), ...(e.background !== undefined ? { background: e.background } : {}), ...base }); break
-      case 'task_updated': out.push({ t: 'task.update', taskId: e.taskId, ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.status ? { status: e.status } : {}), ...(e.description ? { description: e.description } : {}), ...(e.error ? { error: e.error } : {}), ...base }); break
+      case 'task_started': out.push({ t: 'task.start', taskId: e.taskId, taskType: e.taskType, ...(e.nativeType ? { nativeType: e.nativeType } : {}), ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.description ? { description: e.description } : {}), ...(e.toolCallId ? { toolCallId: laneId(path, e.toolCallId) } : {}), ...(e.childSessionId ? { childSessionId: e.childSessionId } : {}), ...(e.background !== undefined ? { background: e.background } : {}), ...(e.persistent !== undefined ? { persistent: e.persistent } : {}), ...(e.stoppable !== undefined ? { stoppable: e.stoppable } : {}), ...base }); break
+      case 'task_updated': out.push({ t: 'task.update', taskId: e.taskId, ...(e.nativeType ? { nativeType: e.nativeType } : {}), ...(e.background !== undefined ? { background: e.background } : {}), ...(e.persistent !== undefined ? { persistent: e.persistent } : {}), ...(e.stoppable !== undefined ? { stoppable: e.stoppable } : {}), ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.status ? { status: e.status } : {}), ...(e.description ? { description: e.description } : {}), ...(e.error ? { error: e.error } : {}), ...base }); break
       case 'task_ended': out.push({ t: 'task.end', taskId: e.taskId, status: e.status, ...(e.summary ? { summary: e.summary } : {}), ...base }); break
       case 'compaction_started': out.push({ t: 'compaction', status: 'started', ...base }); break
       case 'compaction_ended': out.push({ t: 'compaction', status: e.outcome === 'completed' ? 'done' : e.outcome, ...base }); break
@@ -276,10 +302,17 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'control_rejected': out.push({ t: 'notice', tone: 'error', code: e.code, text: e.reason, ...base }); break
       case 'released': out.push({ t: 'notice', tone: 'info', code: 'released', text: e.reason, ...base }); break
       case 'exited': {
+        workingMode = undefined
         if (root && running) { out.push({ t: 'turn.end', turn, reason: e.code === 0 ? 'done' : 'error', ...(e.code === 0 ? {} : { error: e.reason ?? `exit ${String(e.code)}`, failure: { class: 'runtime_exited' as const } }), ...base }); running = false; pending.clear() }
         out.push({ t: 'state', state: 'idle', ...base }); break
       }
-      case 'state_changed': out.push(e.state === 'queued' || e.state === 'archived' ? { t: 'session.state', state: e.state, ...base } : { t: 'state', state: e.state, ...base }); break
+      case 'state_changed': {
+        if (root) workingMode = e.workingMode
+        out.push(e.state === 'queued' || e.state === 'archived'
+          ? { t: 'session.state', state: e.state, ...(e.workingMode ? { workingMode: e.workingMode } : {}), ...base }
+          : { t: 'state', state: e.state, ...(e.workingMode ? { workingMode: e.workingMode } : {}), ...base })
+        break
+      }
       case 'plan': out.push({ t: 'plan', entries: e.entries, ...base }); break
       case 'message': out.push({ t: 'message', id: e.id, role: e.role, text: e.text, ...(e.agentId ? { agentId: e.agentId } : {}), ...(e.from ? { from: e.from } : {}), ...(e.result !== undefined ? { result: e.result } : {}), ...(e.card !== undefined ? { card: e.card } : {}), ...(e.executedOn !== undefined ? { executedOn: e.executedOn } : {}), ...base }); break
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
@@ -314,7 +347,8 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'doc.write': return one({ kind: 'doc_written', path: a.path, revision: a.revision, changesetId: a.changesetId, change: a.change, ...(a.session ? { session: a.session } : {}) })
     case 'user': return one({ kind: 'user_message', input: a.text, inputId: a.id, evidence: 'conversation', ...(a.origin ? { origin: a.origin } : {}), ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}), ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}) })
     case 'message': return one({ kind: 'message', id: a.id, role: a.role, text: a.text, ...(a.agentId ? { agentId: a.agentId } : {}), ...(a.from ? { from: a.from } : {}), ...(a.result !== undefined ? { result: a.result } : {}), ...(a.card !== undefined ? { card: a.card } : {}), ...(a.executedOn !== undefined ? { executedOn: a.executedOn } : {}) })
-    case 'turn.start': return one({ kind: 'turn_started', turn: a.turn })
+    case 'turn.start': return one({ kind: 'turn_started', turn: a.turn, ...(a.trigger ? { trigger: a.trigger } : {}) })
+    case 'turn.yield': return one({ kind: 'turn_yielded', mode: a.mode, ...(a.activeTasks !== undefined ? { activeTasks: a.activeTasks } : {}) })
     case 'turn.end': {
       const outcome = a.reason === 'done' ? { kind: 'completed' } : a.reason === 'cancelled' ? { kind: 'aborted' }
         : { kind: 'failed', failure: a.failure?.class ?? (a.reason === 'overflow' ? 'input_too_large' : 'unknown'), reason: a.error ?? '', ...(a.failure?.status !== undefined ? { status: a.failure.status } : {}), ...(a.failure?.resetsAt ? { resetsAt: a.failure.resetsAt } : {}), ...(a.failure?.credential ? { credential: a.failure.credential } : {}) }
@@ -348,12 +382,12 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'request.cancel': return one({ kind: 'app_request_cancelled', requestId: a.requestId })
     case 'usage': return one({ kind: 'usage', usage: { context: { tokens: a.used ?? null, contextWindow: a.window ?? null, percent: null }, ...(a.tokens ? { tokens: a.tokens } : {}) } })
     case 'compaction': return a.status === 'started' ? one({ kind: 'compaction_started' }) : one({ kind: 'compaction_ended', outcome: a.status === 'done' ? 'completed' : a.status === 'cancelled' ? 'aborted' : a.status })
-    case 'state': return one({ kind: 'state_changed', state: a.state })
-    case 'session.state': return one({ kind: 'state_changed', state: a.state })
+    case 'state': return one({ kind: 'state_changed', state: a.state, ...(a.workingMode ? { workingMode: a.workingMode } : {}) })
+    case 'session.state': return one({ kind: 'state_changed', state: a.state, ...(a.workingMode ? { workingMode: a.workingMode } : {}) })
     case 'result': return one({ kind: 'result_marked', messageId: a.messageId, on: a.on })
     case 'agent.link': return one({ kind: 'session_linked', parent: a.parent, child: a.child, via: a.via })
-    case 'task.start': return one({ kind: 'task_started', taskId: a.taskId, taskType: a.taskType, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.description ? { description: a.description } : {}), ...(a.toolCallId ? { toolCallId: a.toolCallId } : {}), ...(a.childSessionId ? { childSessionId: a.childSessionId } : {}), ...(a.background !== undefined ? { background: a.background } : {}) })
-    case 'task.update': return one({ kind: 'task_updated', taskId: a.taskId, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.status ? { status: a.status } : {}), ...(a.description ? { description: a.description } : {}), ...(a.error ? { error: a.error } : {}) })
+    case 'task.start': return one({ kind: 'task_started', taskId: a.taskId, taskType: a.taskType, ...(a.nativeType ? { nativeType: a.nativeType } : {}), ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.description ? { description: a.description } : {}), ...(a.toolCallId ? { toolCallId: a.toolCallId } : {}), ...(a.childSessionId ? { childSessionId: a.childSessionId } : {}), ...(a.background !== undefined ? { background: a.background } : {}), ...(a.persistent !== undefined ? { persistent: a.persistent } : {}), ...(a.stoppable !== undefined ? { stoppable: a.stoppable } : {}) })
+    case 'task.update': return one({ kind: 'task_updated', taskId: a.taskId, ...(a.nativeType ? { nativeType: a.nativeType } : {}), ...(a.background !== undefined ? { background: a.background } : {}), ...(a.persistent !== undefined ? { persistent: a.persistent } : {}), ...(a.stoppable !== undefined ? { stoppable: a.stoppable } : {}), ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.status ? { status: a.status } : {}), ...(a.description ? { description: a.description } : {}), ...(a.error ? { error: a.error } : {}) })
     case 'task.end': return one({ kind: 'task_ended', taskId: a.taskId, status: a.status, ...(a.summary ? { summary: a.summary } : {}) })
     case 'input.state': return a.state === 'queued' && a.inputId ? one({ kind: 'input_queued', inputId: a.inputId })
       : a.state === 'handled' && a.requestId ? one({ kind: 'input_handled', requestId: a.requestId, ...(a.inputId ? { inputId: a.inputId } : {}) })

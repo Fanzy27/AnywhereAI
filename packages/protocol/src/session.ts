@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { looseObject, Id, EpochMs, Seq } from './common.ts'
 import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
 import { ProjectPinSchema } from './project.ts'
+import { WorkingModeSchema, BackgroundTaskSummarySchema } from './background-tasks.ts'
 
 /** Closed state machine (version.ts rule 4): unknown values are rejected. */
 export const SessionStateSchema = z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived'])
@@ -71,5 +72,9 @@ export const SessionMetaSchema = looseObject({
   projectId: Id.nullable().optional(),
   /** How `projectId` is maintained (`auto` | `manual` | `detached`). */
   projectPin: ProjectPinSchema.optional(),
+  /** Sub-mode while live background tasks keep a session active (`monitoring` = non-agent background tasks / monitors). */
+  workingMode: WorkingModeSchema.optional(),
+  /** Active background tasks (monitors, shells, subagents, workflows) currently tracked for this session. */
+  backgroundTasks: z.array(BackgroundTaskSummarySchema).max(64).optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

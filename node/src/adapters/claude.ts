@@ -27,6 +27,13 @@ import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/owner
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, PermissionTier } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
+import {
+  detectBackgroundToolLaunch,
+  detectBackgroundTaskStopCall,
+  extractBackgroundTaskIdFromResult,
+  parseTaskNotificationXml,
+  type BackgroundToolHint,
+} from './background-helpers.ts'
 
 /** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
 function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
@@ -228,7 +235,16 @@ class ClaudeSession implements AdapterSession {
   private idWaiters: Array<(id: string | undefined) => void> = []
   private dead = false
   private running = false
-  private tasks = new Set<string>()
+  /** Active foreground tool calls (separated from background `tasks` so `activeTasks()` tracks real tasks). */
+  private readonly activeCalls = new Set<string>()
+  private readonly tasks = new Set<string>()
+  private readonly fgTasks = new Set<string>()
+  private readonly toolNamesByCallId = new Map<string, string>()
+  private readonly streamedToolInput = new Map<string, string>()
+  private readonly pendingBgTools = new Map<string, BackgroundToolHint>()
+  private readonly pendingStopTools = new Map<string, string>()
+  private readonly toolUseToTaskId = new Map<string, string>()
+  private readonly pendingStopRequests = new Map<string, (ok: boolean) => void>()
   private pending = new Map<string, AnswerFn>()
   private idleTimer: NodeJS.Timeout | undefined
   private started: Promise<void> | undefined
@@ -329,7 +345,7 @@ class ClaudeSession implements AdapterSession {
   }
   state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
   canSteer(): boolean { return this.running && !this.dead }
-  activeTasks(): number { return this.tasks.size }
+  activeTasks(): number { return this.tasks.size + this.fgTasks.size }
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
@@ -494,6 +510,12 @@ class ClaudeSession implements AdapterSession {
     if (ev.type === 'control_response') {
       const r = ev.response as { subtype?: unknown; request_id?: unknown; response?: Record<string, unknown>; error?: unknown; error_code?: unknown } | undefined
       const rid = typeof r?.request_id === 'string' ? r.request_id : ''
+      const stopResolver = this.pendingStopRequests.get(rid)
+      if (stopResolver !== undefined) {
+        this.pendingStopRequests.delete(rid)
+        stopResolver(r?.subtype !== 'error')
+        return
+      }
       if (this.pendingContextRequests.delete(rid)) {
         if (r?.subtype === 'success' && r.response && typeof r.response === 'object') {
           const total = typeof r.response['totalTokens'] === 'number' && Number.isFinite(r.response['totalTokens']) ? Math.round(r.response['totalTokens']) : undefined
@@ -578,10 +600,20 @@ class ClaudeSession implements AdapterSession {
           const taskId = ev.task_id
           const classified = classifyClaudeTaskFrame(ev)
           if (classified.suppressed) { this.excludedTaskIds.add(taskId); break }
-          this.tasks.add(taskId)
           const toolUseId = typeof ev.tool_use_id === 'string' && ev.tool_use_id !== '' ? ev.tool_use_id : undefined
+          const toolHint = toolUseId ? this.pendingBgTools.get(toolUseId) : undefined
+          if (toolUseId) {
+            const prevFallbackId = this.toolUseToTaskId.get(toolUseId)
+            if (prevFallbackId && prevFallbackId !== taskId) {
+              if (this.tasks.delete(prevFallbackId) || this.fgTasks.delete(prevFallbackId)) {
+                this.emitter.emit({ kind: 'task_ended', taskId: prevFallbackId, status: 'stopped' }, path)
+              }
+            }
+            this.toolUseToTaskId.set(toolUseId, taskId)
+            this.pendingBgTools.delete(toolUseId)
+          }
           const rawDescription = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
-          const description = rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined
+          const description = (rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined) ?? toolHint?.description
           const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
           if (classified.isSubagent && childId !== undefined) {
             const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
@@ -595,6 +627,19 @@ class ClaudeSession implements AdapterSession {
             })
             this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: childId, via: 'tool_call' }, path)
           }
+          const isBg =
+            ev.background === true
+            || ev.is_backgrounded === true
+            || classified.nativeType === 'monitor'
+            || classified.taskType === 'workflow'
+            || toolHint !== undefined
+          if (isBg) {
+            this.fgTasks.delete(taskId)
+            this.tasks.add(taskId)
+          } else {
+            this.fgTasks.add(taskId)
+          }
+          const persistent = ev.persistent === true || toolHint?.persistent === true
           this.emitter.emit({
             kind: 'task_started',
             taskId,
@@ -603,7 +648,9 @@ class ClaudeSession implements AdapterSession {
             ...(description !== undefined ? { description } : {}),
             ...(toolUseId !== undefined ? { toolCallId: toolUseId } : {}),
             ...(childId !== undefined ? { childSessionId: childId } : {}),
-            background: ev.background === true || ev.is_backgrounded === true,
+            background: isBg,
+            ...(persistent ? { persistent: true } : {}),
+            stoppable: true,
           }, path)
         } else if (ev.subtype === 'task_progress' && typeof ev.task_id === 'string') {
           const taskId = ev.task_id
@@ -616,12 +663,102 @@ class ClaudeSession implements AdapterSession {
             status: 'running',
             ...(description !== undefined ? { description } : {}),
           }, path)
+        } else if (ev.subtype === 'task_updated' && typeof ev.task_id === 'string') {
+          const taskId = ev.task_id
+          if (this.excludedTaskIds.has(taskId)) break
+          const patch = (ev.patch && typeof ev.patch === 'object' && !Array.isArray(ev.patch) ? ev.patch : ev) as Record<string, unknown>
+          const rawStatus = typeof patch['status'] === 'string' ? patch['status'].toLowerCase() : undefined
+          const isBg = patch['is_backgrounded'] === true || patch['background'] === true
+          const description = typeof patch['description'] === 'string' && patch['description'].trim() !== '' ? clampChars(patch['description'].trim(), 2_000) : undefined
+          if (rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'stopped' || rawStatus === 'killed' || rawStatus === 'cancelled' || rawStatus === 'canceled' || rawStatus === 'done' || rawStatus === 'error') {
+            this.tasks.delete(taskId)
+            this.fgTasks.delete(taskId)
+            const finalStatus = rawStatus === 'completed' || rawStatus === 'done' ? 'completed' : rawStatus === 'failed' || rawStatus === 'error' ? 'failed' : 'stopped'
+            const childId = this.taskToChildId.get(taskId)
+            if (childId !== undefined) {
+              const rec = this.subagentCatalog.get(childId)
+              if (rec !== undefined) rec.status = finalStatus === 'completed' ? 'done' : finalStatus
+            }
+            this.emitter.emit({
+              kind: 'task_ended',
+              taskId,
+              status: finalStatus,
+              ...(typeof patch['error'] === 'string' ? { summary: patch['error'] } : {}),
+            }, path)
+          } else {
+            if (isBg) {
+              this.fgTasks.delete(taskId)
+              this.tasks.add(taskId)
+            }
+            this.emitter.emit({
+              kind: 'task_updated',
+              taskId,
+              ...(rawStatus === 'running' || rawStatus === 'pending' || rawStatus === 'paused' ? { status: rawStatus } : {}),
+              ...(isBg ? { background: true, stoppable: true } : {}),
+              ...(description !== undefined ? { description } : {}),
+            }, path)
+          }
+        } else if (ev.subtype === 'background_tasks_changed') {
+          const rawList = Array.isArray(ev.tasks) ? ev.tasks : []
+          const seenLive = new Set<string>()
+          for (const rawItem of rawList) {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+            const item = rawItem as Record<string, unknown>
+            const taskId = typeof item['task_id'] === 'string' ? item['task_id'] : typeof item['id'] === 'string' ? item['id'] : undefined
+            if (!taskId || this.excludedTaskIds.has(taskId)) continue
+            const rawStatus = typeof item['status'] === 'string' ? item['status'].toLowerCase() : 'running'
+            if (rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'stopped' || rawStatus === 'killed' || rawStatus === 'cancelled' || rawStatus === 'canceled') {
+              if (this.tasks.delete(taskId)) {
+                const finalStatus = rawStatus === 'completed' ? 'completed' : rawStatus === 'failed' ? 'failed' : 'stopped'
+                this.emitter.emit({ kind: 'task_ended', taskId, status: finalStatus }, path)
+              }
+              continue
+            }
+            seenLive.add(taskId)
+            if (!this.tasks.has(taskId)) {
+              this.fgTasks.delete(taskId)
+              this.tasks.add(taskId)
+              const classified = classifyClaudeTaskFrame(item)
+              const desc = typeof item['description'] === 'string' && item['description'].trim() !== '' ? clampChars(item['description'].trim(), 2_000) : undefined
+              this.emitter.emit({
+                kind: 'task_started',
+                taskId,
+                taskType: classified.taskType,
+                ...(classified.nativeType ? { nativeType: clampChars(classified.nativeType, 100) } : {}),
+                ...(desc ? { description: desc } : {}),
+                background: true,
+                ...(item['persistent'] === true ? { persistent: true } : {}),
+                stoppable: true,
+              }, path)
+            }
+          }
+          for (const prevId of [...this.tasks]) {
+            if (!seenLive.has(prevId)) {
+              this.tasks.delete(prevId)
+              this.emitter.emit({ kind: 'task_ended', taskId: prevId, status: 'completed' }, path)
+            }
+          }
         } else if (ev.subtype === 'task_notification' && typeof ev.task_id === 'string') {
           const taskId = ev.task_id
-          if (this.excludedTaskIds.delete(taskId)) break
+          const rawSt = typeof ev.status === 'string' ? ev.status.toLowerCase() : ''
+          if (this.excludedTaskIds.has(taskId)) {
+            if (rawSt !== 'running' && rawSt !== 'in_progress' && rawSt !== 'event' && rawSt !== 'update') {
+              this.excludedTaskIds.delete(taskId)
+            }
+            break
+          }
+          if (rawSt === 'running' || rawSt === 'in_progress' || rawSt === 'event' || rawSt === 'update') {
+            this.emitter.emit({
+              kind: 'task_updated',
+              taskId,
+              status: 'running',
+              ...(typeof ev.summary === 'string' && ev.summary.trim() !== '' ? { description: clampChars(ev.summary.trim(), 2_000) } : {}),
+            }, path)
+            break
+          }
           this.tasks.delete(taskId)
-          const st = ev.status
-          const finalStatus = st === 'completed' ? 'completed' : st === 'stopped' ? 'stopped' : 'failed'
+          this.fgTasks.delete(taskId)
+          const finalStatus = rawSt === 'completed' || rawSt === 'done' ? 'completed' : rawSt === 'stopped' || rawSt === 'killed' || rawSt === 'cancelled' || rawSt === 'canceled' ? 'stopped' : 'failed'
           const childId = this.taskToChildId.get(taskId)
           if (childId !== undefined) {
             const rec = this.subagentCatalog.get(childId)
@@ -657,25 +794,127 @@ class ClaudeSession implements AdapterSession {
         }
         for (const body of this.content.project(ev, path)) {
           if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
-            this.tasks.add(body.callId)
+            this.activeCalls.add(body.callId)
             this.toolParents.set(body.callId, path)
+            const toolName = String(body.toolName ?? body.tool ?? '')
+            if (toolName) {
+              if (this.toolNamesByCallId.size >= 512) this.toolNamesByCallId.delete(this.toolNamesByCallId.keys().next().value!)
+              this.toolNamesByCallId.set(body.callId, toolName)
+            }
+            const hint = detectBackgroundToolLaunch(body.callId, toolName, body.input)
+            if (hint) {
+              if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
+              this.pendingBgTools.set(body.callId, hint)
+            }
+            const stopTarget = detectBackgroundTaskStopCall(toolName, body.input)
+            if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
+          } else if (body.kind === 'tool_call_input_delta' && typeof body.callId === 'string' && typeof body.delta === 'string') {
+            const prevBuf = this.streamedToolInput.get(body.callId) ?? ''
+            if (prevBuf.length < 65_536) {
+              const nextBuf = prevBuf + body.delta
+              this.streamedToolInput.set(body.callId, nextBuf)
+              const trimmed = nextBuf.trim()
+              if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                const prevHint = this.pendingBgTools.get(body.callId)
+                const toolName = prevHint?.tool ?? this.toolNamesByCallId.get(body.callId) ?? ''
+                if (toolName) {
+                  const refined = detectBackgroundToolLaunch(body.callId, toolName, trimmed)
+                  if (refined) {
+                    if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
+                    this.pendingBgTools.set(body.callId, refined)
+                  }
+                  const stopTarget = detectBackgroundTaskStopCall(toolName, trimmed)
+                  if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
+                }
+              }
+            }
+          } else if (body.kind === 'tool_call_input' && typeof body.callId === 'string') {
+            this.streamedToolInput.delete(body.callId)
+            const prevHint = this.pendingBgTools.get(body.callId)
+            const toolName = prevHint?.tool ?? this.toolNamesByCallId.get(body.callId) ?? ''
+            if (toolName) {
+              const refined = detectBackgroundToolLaunch(body.callId, toolName, body.input)
+              if (refined) {
+                if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
+                this.pendingBgTools.set(body.callId, refined)
+              }
+              const stopTarget = detectBackgroundTaskStopCall(toolName, body.input)
+              if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
+            }
           }
           this.emitter.emit(body, path)
         }
         break
       }
       case 'user': {
-        const content = (ev.message as { content?: unknown } | undefined)?.content
-        if (!Array.isArray(content)) break
+        const rawContent = (ev.message as { content?: unknown } | undefined)?.content
+        const content = Array.isArray(rawContent) ? rawContent : []
+        const textParts: string[] = []
+        if (typeof rawContent === 'string' && rawContent) textParts.push(rawContent)
         for (const raw of content) {
+          if (!raw || typeof raw !== 'object') continue
           const b = raw as Record<string, unknown>
+          if (b.type === 'text' && typeof b.text === 'string') {
+            textParts.push(b.text)
+            continue
+          }
           if (b.type !== 'tool_result') continue
           const callId = String(b.tool_use_id ?? '')
-          this.tasks.delete(callId)
+          this.activeCalls.delete(callId)
+          this.toolNamesByCallId.delete(callId)
+          this.streamedToolInput.delete(callId)
           const c = b.content
           const rawText = typeof c === 'string' ? c : JSON.stringify(c ?? '')
           const bounded = boundText(rawText, DEFAULT_TOOL_OUTPUT_MAX_BYTES)
           this.emitter.emit({ kind: 'tool_call_ended', callId, content: [{ type: 'text', text: bounded.text }], result: b.is_error === true ? 'failed' : 'ok' }, path)
+          const bgHint = this.pendingBgTools.get(callId)
+          if (b.is_error === true) {
+            this.pendingBgTools.delete(callId)
+          } else if (bgHint && !this.toolUseToTaskId.has(callId)) {
+            const parsedTaskId = extractBackgroundTaskIdFromResult(c, rawText)
+            if (parsedTaskId && !this.tasks.has(parsedTaskId)) {
+              this.tasks.add(parsedTaskId)
+              this.toolUseToTaskId.set(callId, parsedTaskId)
+              this.emitter.emit({
+                kind: 'task_started',
+                taskId: parsedTaskId,
+                taskType: bgHint.taskType,
+                ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
+                ...(bgHint.description ? { description: bgHint.description } : {}),
+                toolCallId: callId,
+                background: true,
+                ...(bgHint.persistent ? { persistent: true } : {}),
+                stoppable: true,
+              }, path)
+            }
+          }
+          const stopTarget = this.pendingStopTools.get(callId)
+          this.pendingStopTools.delete(callId)
+          if (stopTarget && b.is_error !== true && (this.tasks.delete(stopTarget) || this.fgTasks.delete(stopTarget))) {
+            this.emitter.emit({ kind: 'task_ended', taskId: stopTarget, status: 'stopped' }, path)
+          }
+        }
+        if (textParts.length > 0) {
+          const xmlNotif = parseTaskNotificationXml(textParts.join('\n'))
+          if (xmlNotif && !this.excludedTaskIds.has(xmlNotif.taskId)) {
+            if (xmlNotif.status === 'completed' || xmlNotif.status === 'failed' || xmlNotif.status === 'stopped') {
+              if (this.tasks.delete(xmlNotif.taskId) || this.fgTasks.delete(xmlNotif.taskId)) {
+                this.emitter.emit({
+                  kind: 'task_ended',
+                  taskId: xmlNotif.taskId,
+                  status: xmlNotif.status,
+                  ...(xmlNotif.summary ? { summary: xmlNotif.summary } : {}),
+                }, path)
+              }
+            } else {
+              this.emitter.emit({
+                kind: 'task_updated',
+                taskId: xmlNotif.taskId,
+                status: 'running',
+                ...(xmlNotif.summary ? { description: xmlNotif.summary } : {}),
+              }, path)
+            }
+          }
         }
         break
       }
@@ -736,6 +975,9 @@ class ClaudeSession implements AdapterSession {
         this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()
+        this.toolNamesByCallId.clear()
+        this.streamedToolInput.clear()
+        this.fgTasks.clear()
         break
       }
       default: break
@@ -955,6 +1197,27 @@ class ClaudeSession implements AdapterSession {
     return Promise.resolve()
   }
 
+  /** Stop one live background task (monitor, background bash, background agent) via Claude CLI stream-json `stop_task`. */
+  async stopTask(taskId: string): Promise<boolean> {
+    if (this.dead || !this.child?.stdin?.writable) return false
+    const reqId = `stop-${randomUUID()}`
+    const ok = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingStopRequests.delete(reqId)) resolve(false)
+      }, 5_000)
+      timer.unref()
+      this.pendingStopRequests.set(reqId, (accepted) => {
+        clearTimeout(timer)
+        resolve(accepted)
+      })
+      this.send({ type: 'control_request', request_id: reqId, request: { subtype: 'stop_task', task_id: taskId } })
+    })
+    if (ok && (this.tasks.delete(taskId) || this.fgTasks.delete(taskId))) {
+      this.emitter.emit({ kind: 'task_ended', taskId, status: 'stopped' })
+    }
+    return ok
+  }
+
   async answer(requestId: string, input: AnswerInput): Promise<boolean> {
     const fn = this.pending.get(requestId)
     if (fn === undefined) return Promise.resolve(false)
@@ -1002,7 +1265,16 @@ class ClaudeSession implements AdapterSession {
       this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
       fn(false, false)
     }
+    for (const resolveStop of this.pendingStopRequests.values()) resolveStop(false)
+    this.pendingStopRequests.clear()
     this.pending.clear()
+    this.tasks.clear()
+    this.fgTasks.clear()
+    this.toolNamesByCallId.clear()
+    this.streamedToolInput.clear()
+    this.pendingBgTools.clear()
+    this.pendingStopTools.clear()
+    this.toolUseToTaskId.clear()
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }

@@ -29,6 +29,7 @@
     "./allFiles": { "types": "./dist/allFiles.d.ts", "default": "./dist/allFiles.js" },
     "./validate": { "types": "./dist/validate.d.ts", "default": "./dist/validate.js" },
     "./projectConfig": { "types": "./dist/projectConfig.d.ts", "default": "./dist/projectConfig.js" },
+    "./botOrg": { "types": "./dist/botOrg.d.ts", "default": "./dist/botOrg.js" },
     "./docSchemas": { "types": "./dist/docSchemas.d.ts", "default": "./dist/docSchemas.js" },
     "./presets": { "types": "./dist/presets.d.ts", "default": "./dist/presets.js" },
     "./obsidian": { "types": "./dist/obsidian.d.ts", "default": "./dist/obsidian.js" },

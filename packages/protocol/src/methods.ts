@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { looseObject, Id, Seq, EpochMs, Json, JsonObject, LongText } from './common.ts'
 import { NodeHelloSchema } from './node-hello.ts'
 import { SessionMetaSchema } from './session.ts'
+import { WorkingModeSchema } from './background-tasks.ts'
 import { SessionEventDraftSchema } from './events.ts'
 import {
   SessionQueueStateSchema, DeliverParamsSchema, DeliverResultSchema, WithdrawParamsSchema, WithdrawResultSchema,
@@ -117,6 +118,8 @@ export const ExternalSessionItemSchema = looseObject({
   canImportHistory: z.boolean().optional(),
   /** Live external run state observed from the native store/transcript. */
   externalState: z.enum(['idle', 'running', 'waiting_user']).optional(),
+  /** Non-agent background monitoring sub-mode observed from the native transcript. */
+  workingMode: WorkingModeSchema.optional(),
 })
 export type ExternalSessionItem = z.infer<typeof ExternalSessionItemSchema>
 
@@ -160,10 +163,16 @@ export const SessionImportHistoryResultSchema = looseObject({
   inProgress: z.boolean().optional(),
   /** Live external run state observed from the native store/transcript. */
   externalState: z.enum(['idle', 'running', 'waiting_user']).optional(),
+  /** Non-agent background monitoring sub-mode observed from the native transcript. */
+  workingMode: WorkingModeSchema.optional(),
 })
 
-export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() })
+export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), stopBackgroundTasks: z.boolean().optional(), reason: z.string().max(500).optional() })
 export const SessionStopResultSchema = looseObject({ stopped: z.boolean(), droppedInputs: z.number().int().min(0) })
+
+/** Stop one live background task (monitor, shell, subagent, workflow) inside a running/monitoring session. */
+export const SessionStopTaskParamsSchema = looseObject({ sessionId: Id, taskId: Id })
+export const SessionStopTaskResultSchema = looseObject({ stopped: z.boolean(), supported: z.boolean().optional() })
 
 export const SessionArchiveParamsSchema = looseObject({ sessionId: Id })
 export const SessionArchiveResultSchema = looseObject({ archived: z.boolean() })
@@ -228,6 +237,10 @@ export const SessionStatusReportSchema = looseObject({
   engineRef: z.string().max(500).optional(),
   /** True when the on-disk native transcript exists and may carry newer events to pull via `node.session.import_history`. */
   hasExternalTranscript: z.boolean().optional(),
+  /** Active monitoring sub-mode (`monitoring` when waiting on non-agent background tasks). */
+  workingMode: WorkingModeSchema.optional(),
+  /** Number of live background tasks currently held by the runtime or adapter. */
+  activeTasks: z.number().int().min(0).optional(),
 })
 export type SessionStatusReport = z.infer<typeof SessionStatusReportSchema>
 
@@ -375,6 +388,7 @@ export const METHODS = {
   'node.session.queue_steer': m('hub_to_device', QueueSteerParamsSchema, QueueSteerResultSchema, 'device', true),
   'node.session.answer': m('hub_to_device', SessionAnswerParamsSchema, SessionAnswerResultSchema, 'device', true),
   'node.session.stop': m('hub_to_device', SessionStopParamsSchema, SessionStopResultSchema, 'device', true),
+  'node.session.stop_task': m('hub_to_device', SessionStopTaskParamsSchema, SessionStopTaskResultSchema, 'device', true),
   'node.session.archive': m('hub_to_device', SessionArchiveParamsSchema, SessionArchiveResultSchema, 'device', true),
   'node.session.fork': m('hub_to_device', SessionForkParamsSchema, SessionForkResultSchema, 'device', true),
   'node.session.ask': m('hub_to_device', SessionAskParamsSchema, SessionAskResultSchema, 'device', false),

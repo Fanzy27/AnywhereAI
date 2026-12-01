@@ -14,7 +14,7 @@ function loadIsAgentLoopRequest() {
   return req('@deepseek-ai/dsh-llm').isAgentLoopRequest as (req: unknown) => boolean
 }
 
-test('isMonitorToolAllowed permits native read-only file tools and exact 13 read-only/candidate mcp__anywhere__* tools only', () => {
+test('isMonitorToolAllowed permits native read-only file tools and exact 11 read-only/candidate mcp__anywhere__* tools only', () => {
   assert.equal(MONITOR_MCP_TOOL, 'mcp__anywhere__source_window_get')
   const expectedMcpTools = [
     'mcp__anywhere__source_window_get',
@@ -24,14 +24,12 @@ test('isMonitorToolAllowed permits native read-only file tools and exact 13 read
     'mcp__anywhere__window_skip',
     'mcp__anywhere__notify_anywhere',
     'mcp__anywhere__project_board',
-    'mcp__anywhere__project_sessions',
-    'mcp__anywhere__agent_sessions',
-    'mcp__anywhere__agent_digest',
+    'mcp__anywhere__session_list',
     'mcp__anywhere__session_outline',
     'mcp__anywhere__session_read',
     'mcp__anywhere__session_grep',
   ]
-  assert.equal(MONITOR_MCP_TOOLS.size, 13)
+  assert.equal(MONITOR_MCP_TOOLS.size, 11)
   assert.deepEqual([...MONITOR_MCP_TOOLS].sort(), [...expectedMcpTools].sort())
 
   for (const ok of ['read', 'read_image', 'glob', 'grep', ...expectedMcpTools]) {
@@ -39,8 +37,10 @@ test('isMonitorToolAllowed permits native read-only file tools and exact 13 read
   }
   for (const blocked of [
     'write', 'edit', 'apply_patch', 'str_replace_editor', 'bash', 'shell', 'web_fetch', 'subagent', 'create_bot', 'message_bot',
+    'browser_task',
     'mcp__anywhere__chief_board', 'mcp__anywhere__agent_list', 'mcp__anywhere__agent_ask',
     'mcp__anywhere__agent_send', 'mcp__anywhere__agent_stop', 'mcp__anywhere__session_open',
+    'mcp__anywhere__project_sessions', 'mcp__anywhere__agent_sessions', 'mcp__anywhere__agent_digest',
     'mcp__anywhere__project_dispatch', 'mcp__anywhere__project_todo_add', 'mcp__anywhere__project_status_update',
     'mcp__anywhere__project_escalate', 'mcp__anywhere__task_create', 'mcp__anywhere__proposal_create',
     'mcp__anywhere__device_call', 'mcp__other__tool', '',
@@ -126,9 +126,7 @@ test('enforceMonitorReadOnly applies all four layers: tool allowlist, read-only 
   assert.deepEqual(await guard({ name: 'mcp__anywhere__source_window_get' }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await guard({ name: 'mcp__anywhere__candidate_write' }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await guard({ name: 'mcp__anywhere__project_board' }, nextAllow), { kind: 'allow' })
-  assert.deepEqual(await guard({ name: 'mcp__anywhere__project_sessions' }, nextAllow), { kind: 'allow' })
-  assert.deepEqual(await guard({ name: 'mcp__anywhere__agent_sessions' }, nextAllow), { kind: 'allow' })
-  assert.deepEqual(await guard({ name: 'mcp__anywhere__agent_digest' }, nextAllow), { kind: 'allow' })
+  assert.deepEqual(await guard({ name: 'mcp__anywhere__session_list' }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await guard({ name: 'mcp__anywhere__session_outline' }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await guard({ name: 'mcp__anywhere__session_read' }, nextAllow), { kind: 'allow' })
   assert.deepEqual(await guard({ name: 'mcp__anywhere__session_grep' }, nextAllow), { kind: 'allow' })

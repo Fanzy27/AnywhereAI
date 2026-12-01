@@ -51,7 +51,7 @@ async function seedSessionWithDigest(opts: {
      VALUES ($1,$2,$3,$4,$5,'/work/anywhereai',$6,true,'normal',false,$7,'chief',1,$8,$8)`,
     [opts.id, deviceId, opts.agentId, projectId, opts.title, opts.state, opts.privacy ?? 'normal', opts.lastAt],
   )
-  await env.hub.digest.push(deviceId, {
+  await env.hub.digest!.push(deviceId, {
     entries: [{
       sessionId: opts.id,
       turn: 1,
@@ -122,7 +122,10 @@ before(async () => {
     deviceId,
     rootPath: '/work/anywhereai',
     defaultAgentId: 'claude',
+    defaultPermission: 'full',
     autonomyMode: 'auto_low_risk',
+    enableBot: false,
+    collectExisting: true,
   }, { kind: 'admin' })
   projectId = created.project.id
   botSessionId = 'ses_pbot_anywhere'
@@ -214,9 +217,9 @@ test('extractSearchKeywords parses filenames, code symbols, and Chinese domain t
   assert.ok(!kws.includes('帮我'))
 })
 
-test('different-topic same-chain task matches historical sessions via project_sessions(query) & agent_digest(topic) without leaking private sessions', async () => {
+test('different-topic same-chain task matches historical sessions via session_list(query) & session_list(topic) without leaking private sessions', async () => {
   // New task has a DIFFERENT topic ("给日历提醒唤醒加指数退避和跳过统计"), sharing the same wakes.ts / deferForQuiet chain.
-  const searchRes = await callMcp(botToken, 'project_sessions', {
+  const searchRes = await callMcp(botToken, 'session_list', {
     query: '日历提醒唤醒 wakes.ts deferForQuiet',
     include_archived: true,
     limit: 5,
@@ -241,10 +244,10 @@ test('different-topic same-chain task matches historical sessions via project_se
   assert.ok(archivedHit.files_touched.includes('server/core/src/chief/routes.ts'))
   assert.ok(typeof searchRes.reusable_context === 'string' && searchRes.reusable_context.includes('ses_daily_quiet'))
 
-  // agent_digest(topic="wakes.ts") also finds ses_daily_quiet via files_touched indexing
-  const digestHit = await callMcp(botToken, 'agent_digest', { topic: 'wakes.ts' })
+  // session_list(topic="wakes.ts") also finds ses_daily_quiet via files_touched indexing
+  const digestHit = await callMcp(botToken, 'session_list', { topic: 'wakes.ts' })
   const dIds = digestHit.items.map((it: any) => it.head.session_id)
-  assert.ok(dIds.includes('ses_daily_quiet'), `agent_digest(topic="wakes.ts") should match by files_touched, got ${JSON.stringify(dIds)}`)
+  assert.ok(dIds.includes('ses_daily_quiet'), `session_list(topic="wakes.ts") should match by files_touched, got ${JSON.stringify(dIds)}`)
   assert.ok(!dIds.includes('ses_private_wakes'))
 })
 
@@ -274,10 +277,8 @@ test('project_dispatch surfaces different-topic same-chain exploration summaries
   const tools = env.core.chief.router.list()
   const sendDesc = tools.find((t) => t.name === 'agent_send')?.description ?? ''
   const dispDesc = tools.find((t) => t.name === 'project_dispatch')?.description ?? ''
-  assert.match(sendDesc, /do NOT prescribe implementation steps, analysis methodology, or output file lists/)
-  assert.match(sendDesc, /let the executing agent decide how to execute/)
-  assert.match(dispDesc, /do NOT invent detailed acceptance criteria \(`done_when`\), implementation steps, analysis methodology, or output file lists/)
-  assert.match(dispDesc, /let the executing agent decide how to execute/)
+  assert.match(sendDesc, /never prescribe implementation steps/)
+  assert.match(dispDesc, /leave `done_when` empty unless explicitly stated/)
 })
 
 test('Project Bot prefers continuing suitable session; when opening a new session, dispatch context carries exploration summaries without duplication', async () => {

@@ -288,15 +288,20 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       const listed = await mcpList(env, botToken)
       assert.deepEqual([...listed].sort(), [...PROJECT_BOT_TOOLS].sort())
 
-      // Calling non-whitelisted tools as Project Bot returns E_FORBIDDEN
-      for (const forbiddenTool of ['task_create', 'device_list', 'chief_board', 'project_dispatch', 'browser_open', 'session_archive', 'sources_list', 'todo_launch']) {
+      // Calling non-whitelisted existing tools as Project Bot returns E_FORBIDDEN; removed tools return E_UNSUPPORTED_METHOD
+      for (const forbiddenTool of ['chief_board', 'project_dispatch', 'session_archive', 'sources_list', 'reminder', 'pack', 'candidate_resolve']) {
         const out = await mcpCall(env, botToken, forbiddenTool, {})
         assert.equal(out.ok, false, forbiddenTool)
         assert.equal(out.code, 'E_FORBIDDEN', `${forbiddenTool} expected E_FORBIDDEN, got ${JSON.stringify(out)}`)
       }
+      for (const removedTool of ['task_create', 'browser_open', 'todo_launch', 'project_todo_add', 'device_tools']) {
+        const out = await mcpCall(env, botToken, removedTool, {})
+        assert.equal(out.ok, false, removedTool)
+        assert.equal(out.code, 'E_UNSUPPORTED_METHOD', `${removedTool} expected E_UNSUPPORTED_METHOD, got ${JSON.stringify(out)}`)
+      }
 
-      // Non-project-bot (Monitor Bot) still returns E_TOOL_NOT_DECLARED for undeclared tools
-      const monCall = await mcpCall(env, monProv.body.token, 'task_create', { title: 'x' })
+      // Non-project-bot (Monitor Bot) still returns E_TOOL_NOT_DECLARED for undeclared existing tools
+      const monCall = await mcpCall(env, monProv.body.token, 'chief_board', {})
       assert.equal(monCall.ok, false)
       assert.equal(monCall.code, 'E_TOOL_NOT_DECLARED')
 
@@ -315,23 +320,23 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal((await mcpCall(env, botToken, 'agent_list', { device: p2.deviceId })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_list', { project: prj2Id })).code, 'E_FORBIDDEN')
 
-      // project_board & project_sessions locked to prj1
+      // project_board & session_list locked to prj1
       const pBoard = await mcpCall(env, botToken, 'project_board', {})
       assert.equal(pBoard.ok, true)
       assert.equal(pBoard.board.project.id, prj1Id)
       assert.equal((await mcpCall(env, botToken, 'project_board', { project: prj2Id })).code, 'E_FORBIDDEN')
-      const pSess = await mcpCall(env, botToken, 'project_sessions', {})
+      const pSess = await mcpCall(env, botToken, 'session_list', {})
       assert.equal(pSess.ok, true)
       assert.deepEqual(pSess.sessions.map((x: any) => x.id), ['ses_p1_user'])
-      assert.equal((await mcpCall(env, botToken, 'project_sessions', { project: prj2Id })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'session_list', { project: prj2Id })).code, 'E_FORBIDDEN')
 
       // Read/grep isolation across projects/devices/cwds
       assert.equal((await mcpCall(env, botToken, 'session_outline', { session: 'ses_p2_other' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'session_outline', { session: 'ses_standalone' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'session_read', { session: 'ses_p2_other' })).code, 'E_FORBIDDEN')
-      assert.equal((await mcpCall(env, botToken, 'agent_digest', { session: 'ses_p2_other' })).code, 'E_FORBIDDEN')
-      assert.equal((await mcpCall(env, botToken, 'agent_digest', { device: p2.deviceId })).code, 'E_FORBIDDEN')
-      assert.equal((await mcpCall(env, botToken, 'agent_digest', { cwd: '/Users/alice/other' })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'session_list', { session: 'ses_p2_other' })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'session_list', { device: p2.deviceId, detail: 'head' })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'session_list', { cwd: '/Users/alice/other' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'session_grep', { pattern: 'Beta', device: p2.deviceId })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'session_grep', { pattern: 'Beta', session: 'ses_p2_other' })).code, 'E_FORBIDDEN')
 
@@ -341,8 +346,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal((await mcpCall(env, botToken, 'session_grep', { pattern: 'Beta' })).matches.length, 0)
 
       // Write isolation: cross-device, cross-project, out-of-root cwd -> E_FORBIDDEN
-      assert.equal((await mcpCall(env, botToken, 'session_open', { agent: 'codex2', device: p2.deviceId })).code, 'E_FORBIDDEN')
-      assert.equal((await mcpCall(env, botToken, 'session_open', { agent: 'claude', cwd: '/Users/alice/other' })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'agent_send', { open_only: true, agent: 'codex2', device: p2.deviceId })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken, 'agent_send', { open_only: true, agent: 'claude', cwd: '/Users/alice/other' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_send', { session: 'ses_p2_other', message: 'hi', request_id: 'r_cross_1' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_send', { session: 'ses_standalone', message: 'hi', request_id: 'r_cross_2' })).code, 'E_FORBIDDEN')
       assert.equal((await mcpCall(env, botToken, 'agent_send', { agent: 'claude', cwd: '/Users/alice/work/alpha2', message: 'hi', request_id: 'r_cross_3' })).code, 'E_FORBIDDEN')
@@ -360,7 +365,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Offline bound device -> E_DEVICE_OFFLINE
       dev1.close()
       await waitFor(() => !env.hub.isOnline(p1.deviceId))
-      const offOpen = await mcpCall(env, botToken, 'session_open', { agent: 'claude', request_id: 'off_open_1' })
+      const offOpen = await mcpCall(env, botToken, 'agent_send', { open_only: true, agent: 'claude', request_id: 'off_open_1' })
       assert.equal(offOpen.ok, false)
       assert.equal(offOpen.code, 'E_DEVICE_OFFLINE')
 
@@ -370,8 +375,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
     }
   })
 
-  test('project_todo_add: bound detail doc + revert, unbound inbox/tasks @project + marker roundtrip, strict schema, agent_access, unlimited daily adds & duplicate-submit protection', async () => {
-    let nowMs = Date.UTC(2026, 10, 29, 10, 0, 0) // 18:00 Asia/Shanghai
+  test('retired project_todo_add stays removed; native project & inbox/tasks todo writes keep marker roundtrip and deterministic IDs', async () => {
+    const nowMs = Date.UTC(2026, 10, 29, 10, 0, 0)
     const env = await makeEnv({}, { chiefNow: () => nowMs, docNow: () => nowMs })
     try {
       let botSeq = 0
@@ -382,8 +387,6 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       await dev1.connect()
 
       const chiefToken = await pairChiefToken(env)
-
-      // 1) Bound project
       const cBound = await env.http('POST', '/api/v1/projects', {
         body: { deviceId: p1.deviceId, rootPath: '/work/bound-app', name: 'Bound App', slug: 'bound-app', enableBot: true, docMode: 'create_template' },
       })
@@ -395,227 +398,30 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       })
       const boundToken = provBound.body.token as string
 
-      // Tool schema metadata must no longer advertise a 20/day/project cap
+      // 1) project_todo_add is no longer exposed in tools/list and fails with E_UNSUPPORTED_METHOD
       const boundToolsRes = await env.http('POST', '/api/v1/mcp', {
         token: boundToken,
         body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
       })
       assert.equal(boundToolsRes.status, 200)
-      const todoToolMeta = (boundToolsRes.body?.result?.tools ?? []).find((t: any) => t.name === 'project_todo_add')
-      assert.ok(todoToolMeta)
-      assert.equal(String(todoToolMeta.description ?? '').includes('20/day'), false)
+      assert.equal((boundToolsRes.body?.result?.tools ?? []).some((t: any) => t.name === 'project_todo_add'), false)
+      const removedCall = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Legacy call' })
+      assert.equal(removedCall.ok, false)
+      assert.equal(removedCall.code, 'E_UNSUPPORTED_METHOD')
 
-      // Strict schema rejects edit/delete fields
-      const badEdit = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Hack', todo_id: 'td_1', done: true })
-      assert.equal(badEdit.ok, false)
-      assert.equal(badEdit.code, 'E_VALIDATION')
-
-      const addBound = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Add streaming metrics',
-        due: '2026-12-05',
-        prio: 'high',
-        notes: 'Track latency p95 across workers.',
-        acceptance: ['p95 metric exported'],
-        request_id: 'todo_b_1',
+      // 2) Native Vault commit of a plain `- [ ]` todo line auto-assigns a deterministic todo ID and preserves markers
+      const docInit = (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc
+      const withTodo = String(docInit.body).replace(/(## 待办\s*\n)/, `$1- [ ] Add streaming metrics @prio(high) <!-- from:project-bot:${prjBound.id} -->\n`)
+      const commitRes = await env.http('POST', '/api/v1/docs/commit', {
+        body: { session: 'ui', lang: 'zh', description: 'native todo', writes: [{ path: 'projects/bound-app', body: withTodo, base_revision: docInit.revision }] },
       })
-      assert.equal(addBound.ok, true, JSON.stringify(addBound))
-      assert.equal(addBound.doc_path, 'projects/bound-app')
-      assert.ok(addBound.changeset_id)
-      assert.ok(String(addBound.detail_doc).startsWith('projects/bound-app/'))
-      assert.equal(addBound.remaining_today, undefined)
-
-      // Duplicate submission with the same request_id + same params replays cleanly without writing a second todo
-      const replayBound = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Add streaming metrics',
-        due: '2026-12-05',
-        prio: 'high',
-        notes: 'Track latency p95 across workers.',
-        acceptance: ['p95 metric exported'],
-        request_id: 'todo_b_1',
-      })
-      assert.equal(replayBound.ok, true, JSON.stringify(replayBound))
-      assert.equal(replayBound.replayed, true)
-      assert.equal(replayBound.todo_id, addBound.todo_id)
-      assert.equal(replayBound.detail_doc, addBound.detail_doc)
-
-      // Reusing the same request_id with different params is rejected with E_CONFLICT
-      const conflictBound = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Different title with reused key',
-        request_id: 'todo_b_1',
-      })
-      assert.equal(conflictBound.ok, false)
-      assert.equal(conflictBound.code, 'E_CONFLICT')
-
-      const boundDocRes = await env.http('GET', '/api/v1/docs/projects/bound-app')
-      assert.equal(boundDocRes.status, 200)
-      assert.ok(boundDocRes.body.doc.body.includes('第一项具体任务'), 'existing todo untouched')
-      assert.ok(boundDocRes.body.doc.body.includes('```query\ntasks project=self\n```'), 'query block preserved')
-      const parsedBound = parseTodos('projects/bound-app', boundDocRes.body.doc.body, { defaultProject: 'bound-app' })
-      assert.equal(parsedBound.filter((t) => t.text === 'Add streaming metrics').length, 1, 'replayed request must not write two copies')
-      const addedItem = parsedBound.find((t) => t.id === addBound.todo_id)
-      assert.ok(addedItem)
-      assert.equal(addedItem.text, 'Add streaming metrics')
-      assert.equal(addedItem.detailDoc, addBound.detail_doc)
-
-      // Revert changeset cleanly restores document
-      const revRes = await env.http('POST', `/api/v1/docs/revert/${addBound.changeset_id}`)
-      assert.equal(revRes.status, 200)
-      const afterRev = await env.http('GET', '/api/v1/docs/projects/bound-app')
-      assert.equal(afterRev.body.doc.body.includes('Add streaming metrics'), false)
-
-      // Duplicate submission WITHOUT request_id: sequential & concurrent retries do not write two copies
-      const noReq1 = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Dedupe without request id',
-        prio: 'medium',
-        notes: 'Ensure double-submit without request_id writes once.',
-      })
-      assert.equal(noReq1.ok, true, JSON.stringify(noReq1))
-      assert.equal(noReq1.replayed, undefined)
-      const noReq2 = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Dedupe without request id',
-        prio: 'medium',
-        notes: 'Ensure double-submit without request_id writes once.',
-      })
-      assert.equal(noReq2.ok, true, JSON.stringify(noReq2))
-      assert.equal(noReq2.replayed, true)
-      assert.equal(noReq2.todo_id, noReq1.todo_id)
-      assert.equal(noReq2.detail_doc, noReq1.detail_doc)
-      const boundAfterNoReq = parseTodos(
-        'projects/bound-app',
-        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
-        { defaultProject: 'bound-app' },
-      )
-      assert.equal(boundAfterNoReq.filter((t) => t.text === 'Dedupe without request id').length, 1)
-
-      // Reverting a no-request_id todo allows re-adding the same payload immediately
-      const revNoReq = await env.http('POST', `/api/v1/docs/revert/${noReq1.changeset_id}`)
-      assert.equal(revNoReq.status, 200)
-      const noReqAfterRev = await mcpCall(env, boundToken, 'project_todo_add', {
-        text: 'Dedupe without request id',
-        prio: 'medium',
-        notes: 'Ensure double-submit without request_id writes once.',
-      })
-      assert.equal(noReqAfterRev.ok, true, JSON.stringify(noReqAfterRev))
-      assert.equal(noReqAfterRev.replayed, undefined)
-      assert.notEqual(noReqAfterRev.todo_id, noReq1.todo_id)
-
-      // Concurrent duplicate submission without request_id is serialized and writes only once
-      const [concA, concB] = await Promise.all([
-        mcpCall(env, boundToken, 'project_todo_add', { text: 'Concurrent retry guard', prio: 'high' }),
-        mcpCall(env, boundToken, 'project_todo_add', { text: 'Concurrent retry guard', prio: 'high' }),
-      ])
-      assert.equal(concA.ok, true, JSON.stringify(concA))
-      assert.equal(concB.ok, true, JSON.stringify(concB))
-      assert.equal(concA.todo_id, concB.todo_id)
-      assert.equal([concA.replayed === true, concB.replayed === true].filter(Boolean).length, 1)
-      const boundAfterConc = parseTodos(
-        'projects/bound-app',
-        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
-        { defaultProject: 'bound-app' },
-      )
-      assert.equal(boundAfterConc.filter((t) => t.text === 'Concurrent retry guard').length, 1)
-
-      // Explicit distinct request_ids can still create separate todos even with the same text
-      const explicit1 = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Repeated check', request_id: 'todo_exp_1' })
-      const explicit2 = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Repeated check', request_id: 'todo_exp_2' })
-      assert.equal(explicit1.ok, true)
-      assert.equal(explicit2.ok, true)
-      assert.notEqual(explicit1.todo_id, explicit2.todo_id)
-
-      // Bound project can exceed 20 todos in the same day with zero E_BUDGET rejection
-      for (let i = 1; i <= 22; i++) {
-        const r = await mcpCall(env, boundToken, 'project_todo_add', { text: `Bound batch todo ${i}`, request_id: `todo_b_batch_${i}` })
-        assert.equal(r.ok, true, `bound item ${i} failed: ${JSON.stringify(r)}`)
-        assert.equal(r.remaining_today, undefined)
-      }
-      const boundAfterBatch = parseTodos(
-        'projects/bound-app',
-        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
-        { defaultProject: 'bound-app' },
-      )
-      assert.equal(boundAfterBatch.filter((t) => t.text.startsWith('Bound batch todo ')).length, 22)
-
-      // 2) Unbound project (doc_path === null) -> inbox/tasks with @project(<slug>) & <!-- from:project-bot:<prjId> -->
-      const cUnbound = await env.http('POST', '/api/v1/projects', {
-        body: { deviceId: p1.deviceId, rootPath: '/work/unbound-app', name: 'Unbound App', slug: 'unbound-app', enableBot: true, docMode: 'none' },
-      })
-      assert.equal(cUnbound.status, 201)
-      const prjUnbound = cUnbound.body.project
-      assert.equal(prjUnbound.docPath, null)
-      const provUnbound = await env.http('POST', '/api/v1/chief/project-bot', {
-        token: chiefToken,
-        body: { agentId: prjUnbound.botAgentId, projectId: prjUnbound.id },
-      })
-      const unboundToken = provUnbound.body.token as string
-
-      // Cross-project forbidden
-      assert.equal((await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Wrong', project_id: prjBound.id })).code, 'E_FORBIDDEN')
-
-      const addUnbound = await mcpCall(env, unboundToken, 'project_todo_add', {
-        text: 'Audit unbound backlog',
-        prio: 'medium',
-        notes: 'Preserve unbound notes and acceptance criteria in inbox/tasks detail doc',
-        acceptance: ['All backlog items triaged'],
-        links: ['knowledge/runbook', 'sealed/secret-doc'],
-        request_id: 'todo_u_1',
-      })
-      assert.equal(addUnbound.ok, true, JSON.stringify(addUnbound))
-      assert.equal(addUnbound.doc_path, 'inbox/tasks')
-      assert.equal(addUnbound.remaining_today, undefined)
-      assert.ok(
-        typeof addUnbound.detail_doc === 'string' &&
-          addUnbound.detail_doc.startsWith('inbox/tasks/') &&
-          !addUnbound.detail_doc.endsWith('/x') &&
-          addUnbound.detail_doc.includes('audit-unbound-backlog'),
-        `expected inbox/tasks/<slug> detail_doc (not /x), got ${String(addUnbound.detail_doc)}`,
-      )
-      const unboundDetailRes = await env.http('GET', `/api/v1/docs/${addUnbound.detail_doc}`)
-      assert.equal(unboundDetailRes.status, 200)
-      assert.ok(unboundDetailRes.body.doc.body.includes('Preserve unbound notes and acceptance criteria'))
-      assert.ok(unboundDetailRes.body.doc.body.includes('All backlog items triaged'))
-      assert.ok(unboundDetailRes.body.doc.body.includes('knowledge/runbook'))
-      assert.ok(!unboundDetailRes.body.doc.body.includes('sealed/secret-doc'), 'sealed/ links must be stripped')
-
-      const inboxDoc = await env.http('GET', '/api/v1/docs/inbox/tasks')
-      assert.equal(inboxDoc.status, 200)
-      const bodyUnbound = inboxDoc.body.doc.body as string
-      assert.ok(bodyUnbound.includes(`@project(unbound-app)`))
-      assert.ok(bodyUnbound.includes(`<!-- from:project-bot:${prjUnbound.id} -->`))
-      const parsedInbox = parseTodos('inbox/tasks', bodyUnbound)
-      const unboundItem = parsedInbox.find((t) => t.id === addUnbound.todo_id)
-      assert.ok(unboundItem)
-      assert.equal(unboundItem.text, 'Audit unbound backlog')
-      assert.equal(unboundItem.project, 'unbound-app')
-      assert.equal(unboundItem.by, 'agent')
-
-      // applyTodoPatch preserves <!-- from:project-bot:... -->
-      const patchedInbox = applyTodoPatch(bodyUnbound, unboundItem.id, { done: true, state: 'done' }, { docPath: 'inbox/tasks' })
-      assert.ok(patchedInbox.includes(`<!-- from:project-bot:${prjUnbound.id} -->`))
-
-      // agent_access !== 'open' blocks project_todo_add
-      await env.db.query(`UPDATE documents SET agent_access = 'read' WHERE path = 'inbox/tasks'`)
-      const blockedAccess = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Blocked' })
-      assert.equal(blockedAccess.ok, false)
-      assert.equal(blockedAccess.code, 'E_FORBIDDEN')
-      await env.db.query(`UPDATE documents SET agent_access = 'open' WHERE path = 'inbox/tasks'`)
-
-      // Same project can add >20 todos in the same day with no daily budget limit (already added 1 -> add 24 more = 25 total)
-      for (let i = 2; i <= 25; i++) {
-        const r = await mcpCall(env, unboundToken, 'project_todo_add', { text: `Batch todo ${i}`, request_id: `todo_cap_${i}` })
-        assert.equal(r.ok, true, `item ${i} failed: ${JSON.stringify(r)}`)
-        assert.equal(r.remaining_today, undefined)
-      }
-      const inboxAfter25 = parseTodos('inbox/tasks', (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc.body)
-      assert.equal(inboxAfter25.filter((t) => t.project === 'unbound-app').length, 25)
-
-      // Advancing past dedupe window (>60s) lets an identical no-request_id submission create a fresh todo
-      const timed1 = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Windowed item' })
-      assert.equal(timed1.ok, true)
-      nowMs += 61_000
-      const timed2 = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Windowed item' })
-      assert.equal(timed2.ok, true)
-      assert.equal(timed2.replayed, undefined)
-      assert.notEqual(timed2.todo_id, timed1.todo_id)
+      assert.equal(commitRes.status, 200, JSON.stringify(commitRes.body))
+      const afterDoc = (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc
+      const parsed = parseTodos('projects/bound-app', afterDoc.body, { defaultProject: 'bound-app' })
+      const added = parsed.find((t) => t.text === 'Add streaming metrics')
+      assert.ok(added && (added.id.startsWith('td_') || added.id.startsWith('md_')), `expected deterministic todo id, got ${JSON.stringify(added)}`)
+      const patched = applyTodoPatch(afterDoc.body, added!.id, { done: true, state: 'done' }, { docPath: 'projects/bound-app' })
+      assert.ok(patched.includes(`<!-- from:project-bot:${prjBound.id} -->`))
 
       dev1.close()
     } finally {
@@ -764,7 +570,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
 
       // 7) Min privilege intersection: autonomy_mode='ask_all' OR device tier='read' blocks act
       await env.http('PATCH', `/api/v1/projects/${prj.id}`, { body: { autonomyMode: 'ask_all' } })
-      const askAllBlocked = await mcpCall(env, botToken1, 'session_open', { agent: 'claude', request_id: 'ask_blk_1' })
+      const askAllBlocked = await mcpCall(env, botToken1, 'agent_send', { open_only: true, agent: 'claude', request_id: 'ask_blk_1' })
       assert.equal(askAllBlocked.ok, false)
       assert.equal(askAllBlocked.code, 'E_FORBIDDEN')
       await env.http('PATCH', `/api/v1/projects/${prj.id}`, { body: { autonomyMode: 'auto_low_risk' } })
@@ -776,8 +582,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       await env.http('PUT', `/api/v1/devices/${p1.deviceId}/agents/claude/chief-tier`, { body: { tier: 'act' } })
 
       // 8) Max 1 auto-retry cap on consecutive failed dispatches (2 failures -> 3rd blocked with E_BUDGET)
-      const tkRes = await mcpCall(env, chiefToken, 'task_create', { title: 'Retry capped task' })
-      const taskId = tkRes.task.id as string
+      const tkObj = await env.core.chief.tasks.create('chief', { title: 'Retry capped task', origin: 'chief' })
+      const taskId = tkObj.id
       const f1 = await mcpCall(env, botToken1, 'agent_send', { session: childSid, task: taskId, message: 'attempt 1', request_id: 'ret_1' })
       assert.equal(f1.ok, true)
       await appendTurn(dev1, childSid, 'attempt 1', 'failed 1', { inputId: f1.input_id, outcome: 'failed' })
@@ -864,34 +670,34 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       const tiny = await buildChiefBoard(env.db, { maxChars: 300, now: nowMs })
       assert.ok(tiny.chars <= 300)
 
-      // 2) agent_sessions & agent_digest folding + drill-down
+      // 2) session_list folding + drill-down
       const chiefToken = await pairChiefToken(env)
-      const agSessFolded = await mcpCall(env, chiefToken, 'agent_sessions', { agent: 'claude', device: p1.deviceId })
+      const agSessFolded = await mcpCall(env, chiefToken, 'session_list', { agent: 'claude', device: p1.deviceId })
       assert.equal(agSessFolded.ok, true)
       assert.ok(!agSessFolded.sessions.some((s: any) => s.id.startsWith('ses_m_')), 'managed children folded out by default')
       assert.ok(agSessFolded.sessions.some((s: any) => s.id === 'ses_p_1'), 'plain project unfolded')
       assert.ok(agSessFolded.folded_projects.some((fp: any) => fp.project_id === managed.id && fp.child_count === 4))
 
-      const agSessExpanded = await mcpCall(env, chiefToken, 'agent_sessions', { agent: 'claude', device: p1.deviceId, project: managed.id })
+      const agSessExpanded = await mcpCall(env, chiefToken, 'session_list', { agent: 'claude', device: p1.deviceId, project: managed.id })
       assert.equal(agSessExpanded.sessions.length, 4)
 
-      const agDigFolded = await mcpCall(env, chiefToken, 'agent_digest', { device: p1.deviceId })
+      const agDigFolded = await mcpCall(env, chiefToken, 'session_list', { device: p1.deviceId })
       assert.ok(!agDigFolded.items.some((it: any) => it.head.session_id.startsWith('ses_m_')))
       assert.ok(agDigFolded.items.some((it: any) => it.head.session_id === 'ses_p_1'))
       assert.ok(agDigFolded.folded_projects.some((fp: any) => fp.project_id === managed.id && fp.child_count === 4))
 
-      const agDigExpanded = await mcpCall(env, chiefToken, 'agent_digest', { device: p1.deviceId, include_project_children: true })
+      const agDigExpanded = await mcpCall(env, chiefToken, 'session_list', { device: p1.deviceId, include_project_children: true })
       assert.ok(agDigExpanded.items.some((it: any) => it.head.session_id === 'ses_m_1'))
 
-      // topic / cwd filtered agent_digest skips folding and does not attach unrelated folded_projects
-      const agDigTopic = await mcpCall(env, chiefToken, 'agent_digest', { device: p1.deviceId, topic: 'Query m1' })
+      // topic / cwd filtered session_list skips folding and does not attach unrelated folded_projects
+      const agDigTopic = await mcpCall(env, chiefToken, 'session_list', { device: p1.deviceId, topic: 'Query m1' })
       assert.equal(agDigTopic.ok, true)
-      assert.equal(agDigTopic.folded_projects, undefined, 'topic-filtered agent_digest must not attach folded_projects')
+      assert.equal(agDigTopic.folded_projects, undefined, 'topic-filtered session_list must not attach folded_projects')
       assert.ok(agDigTopic.items.some((it: any) => it.head.session_id === 'ses_m_1'))
 
-      const agDigCwd = await mcpCall(env, chiefToken, 'agent_digest', { device: p1.deviceId, cwd: '/Users/dev/plain-proj' })
+      const agDigCwd = await mcpCall(env, chiefToken, 'session_list', { device: p1.deviceId, cwd: '/Users/dev/plain-proj' })
       assert.equal(agDigCwd.ok, true)
-      assert.equal(agDigCwd.folded_projects, undefined, 'cwd-filtered agent_digest must not attach folded_projects')
+      assert.equal(agDigCwd.folded_projects, undefined, 'cwd-filtered session_list must not attach folded_projects')
       assert.ok(agDigCwd.items.some((it: any) => it.head.session_id === 'ses_p_1'))
 
       // 3) Reporter loadCompressedSessionBriefing & loadProjectSummaryBlock & prompts
@@ -1244,9 +1050,9 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(sendWithChildFrom.ok, true, JSON.stringify(sendWithChildFrom))
       assert.equal(sendWithChildFrom.dispatch_depth, 2, 'botSessionDepth=1 must floor dispatch_depth at 2')
 
-      // 3) Cross-project task binding guard in agent_send and session_open
-      const tkP2 = await mcpCall(env, chiefToken, 'task_create', { title: 'Project 2 Task' })
-      const p2TaskId = tkP2.task.id as string
+      // 3) Cross-project task binding guard in agent_send (normal & open_only)
+      const tkP2 = await env.core.chief.tasks.create('chief', { title: 'Project 2 Task', origin: 'chief' })
+      const p2TaskId = tkP2.id
       await env.core.chief.tasks.bindSession(p2TaskId, 'ses_rem_p2')
 
       const sendForeignTask = await mcpCall(env, botToken1, 'agent_send', {
@@ -1258,7 +1064,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(sendForeignTask.ok, false)
       assert.equal(sendForeignTask.code, 'E_FORBIDDEN')
 
-      const openForeignTask = await mcpCall(env, botToken1, 'session_open', {
+      const openForeignTask = await mcpCall(env, botToken1, 'agent_send', {
+        open_only: true,
         agent: 'claude',
         task: p2TaskId,
         request_id: 'rem_task_hijack_2',
@@ -1266,9 +1073,9 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(openForeignTask.ok, false)
       assert.equal(openForeignTask.code, 'E_FORBIDDEN')
 
-      // 4) device_agent_tier = 'none' blocks project_sessions and project_board for Project Bot & Chief
+      // 4) device_agent_tier = 'none' blocks session_list and project_board for Project Bot & Chief
       await env.http('PUT', `/api/v1/devices/${p1.deviceId}/chief-tier`, { body: { tier: 'none' } })
-      const botProjSessNone = await mcpCall(env, botToken1, 'project_sessions', {})
+      const botProjSessNone = await mcpCall(env, botToken1, 'session_list', {})
       assert.equal(botProjSessNone.ok, false)
       assert.equal(botProjSessNone.code, 'E_FORBIDDEN')
 
@@ -1276,7 +1083,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(botProjBoardNone.ok, false)
       assert.equal(botProjBoardNone.code, 'E_FORBIDDEN')
 
-      const chiefProjSessNone = await mcpCall(env, chiefToken, 'project_sessions', { project: prj1.id })
+      const chiefProjSessNone = await mcpCall(env, chiefToken, 'session_list', { project: prj1.id })
       assert.equal(chiefProjSessNone.ok, false)
       assert.equal(chiefProjSessNone.code, 'E_FORBIDDEN')
 
@@ -1284,14 +1091,14 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(chiefProjBoardNone.ok, false)
       assert.equal(chiefProjBoardNone.code, 'E_FORBIDDEN')
 
-      // Per-agent 'none' override filters that agent's sessions from project_sessions
+      // Per-agent 'none' override filters that agent's sessions from session_list
       await env.http('PUT', `/api/v1/devices/${p1.deviceId}/chief-tier`, { body: { tier: 'act' } })
       await env.http('PUT', `/api/v1/devices/${p1.deviceId}/agents/codex/chief-tier`, { body: { tier: 'none' } })
-      const filteredProjSess = await mcpCall(env, botToken1, 'project_sessions', {})
+      const filteredProjSess = await mcpCall(env, botToken1, 'session_list', {})
       assert.equal(filteredProjSess.ok, true)
       assert.ok(!filteredProjSess.sessions.some((s: any) => s.agent_id === 'codex'), 'agent with tier=none must be excluded')
       assert.ok(filteredProjSess.sessions.some((s: any) => s.agent_id === 'claude'))
-      assert.equal((await mcpCall(env, botToken1, 'project_sessions', { agent: 'codex' })).code, 'E_FORBIDDEN')
+      assert.equal((await mcpCall(env, botToken1, 'session_list', { agent: 'codex' })).code, 'E_FORBIDDEN')
 
       dev1.close()
       dev2.close()
@@ -1365,8 +1172,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
         m1Params,
       )
 
-      // Fix 1: agent_sessions with 210 in M1, 5 in M2, 3 plain, 2 standalone (limit=20)
-      const agSess = await mcpCall(env, chiefToken, 'agent_sessions', { agent: 'claude', device: p1.deviceId, limit: 20 })
+      // Fix 1: session_list(agent) with 210 in M1, 5 in M2, 3 plain, 2 standalone (limit=20)
+      const agSess = await mcpCall(env, chiefToken, 'session_list', { agent: 'claude', device: p1.deviceId, limit: 20 })
       assert.equal(agSess.ok, true, JSON.stringify(agSess))
       assert.equal(agSess.sessions.length, 5, 'all 3 plain + 2 standalone sessions must be returned')
       const fpM1 = agSess.folded_projects.find((f: any) => f.project_id === m1.id)
@@ -1374,21 +1181,21 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(fpM1?.child_count, 210, 'M1 child_count must not be truncated at 60/200')
       assert.equal(fpM2?.child_count, 5, 'M2 must not be starved by M1')
 
-      // Fix 2: agent_digest({ limit: 2 }) with newer bot_session_id turns
+      // Fix 2: session_list({ limit: 2 }) with newer bot_session_id turns
       await appendTurn(dev1, m1.botSessionId, 'Bot turn M1', 'Bot reply M1', { at: now + 10_000 })
       await appendTurn(dev1, m2.botSessionId, 'Bot turn M2', 'Bot reply M2', { at: now + 11_000 })
       await env.core.chief.digest.idle()
 
-      const agDig = await mcpCall(env, chiefToken, 'agent_digest', { device: p1.deviceId, limit: 2 })
+      const agDig = await mcpCall(env, chiefToken, 'session_list', { device: p1.deviceId, limit: 2 })
       assert.equal(agDig.ok, true, JSON.stringify(agDig))
-      assert.equal(agDig.items.length, 2, 'bot sessions must not consume agent_digest limit slots')
+      assert.equal(agDig.items.length, 2, 'bot sessions must not consume session_list limit slots')
       assert.ok(agDig.items.every((it: any) => it.head.session_id !== m1.botSessionId && it.head.session_id !== m2.botSessionId))
 
-      // Fix 4: agent_sessions & agent_digest with non-existent project -> E_NOT_FOUND
-      const ghostSess = await mcpCall(env, chiefToken, 'agent_sessions', { agent: 'claude', project: 'prj_ghost' })
+      // Fix 4: session_list with non-existent project -> E_NOT_FOUND
+      const ghostSess = await mcpCall(env, chiefToken, 'session_list', { agent: 'claude', project: 'prj_ghost' })
       assert.equal(ghostSess.ok, false)
       assert.equal(ghostSess.code, 'E_NOT_FOUND')
-      const ghostDig = await mcpCall(env, chiefToken, 'agent_digest', { project: 'prj_ghost' })
+      const ghostDig = await mcpCall(env, chiefToken, 'session_list', { project: 'prj_ghost', detail: 'head' })
       assert.equal(ghostDig.ok, false)
       assert.equal(ghostDig.code, 'E_NOT_FOUND')
 
@@ -1481,7 +1288,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(cInboxDoc.status, 200, JSON.stringify(cInboxDoc.body))
 
       // Cross-device rejected
-      const tlCrossDev = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlCrossDev = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
         doc_path: 'projects/m1proj',
         agent: 'claude',
@@ -1491,7 +1298,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(tlCrossDev.ok, false)
       assert.equal(tlCrossDev.code, 'E_FORBIDDEN')
 
-      const tlTagCrossDev = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlTagCrossDev = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_tag',
         doc_path: 'inbox/tasks',
         agent: 'claude',
@@ -1501,7 +1308,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(tlTagCrossDev.code, 'E_FORBIDDEN')
 
       // Out-of-root cwd rejected
-      const tlBadCwd = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlBadCwd = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
         doc_path: 'projects/m1proj',
         agent: 'claude',
@@ -1511,8 +1318,8 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(tlBadCwd.ok, false)
       assert.equal(tlBadCwd.code, 'E_FORBIDDEN')
 
-      // Managed Project todo_launch without bypass_project_bot_reason is blocked with E_FORBIDDEN
-      const tlManagedBlocked = await mcpCall(env, chiefToken, 'todo_launch', {
+      // Managed Project todo launch without bypass_project_bot_reason is blocked with E_FORBIDDEN
+      const tlManagedBlocked = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
         doc_path: 'projects/m1proj',
         agent: 'claude',
@@ -1525,7 +1332,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.match(String(tlManagedBlocked.message), /project_dispatch/)
 
       // Valid bound launch with explicit user-named executor exemption succeeds, attaches projectId, and records audit_log exemption
-      const tlOkProj = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlOkProj = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_proj',
         doc_path: 'projects/m1proj',
         agent: 'claude',
@@ -1579,7 +1386,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       })
       assert.equal(cInboxExtra.status, 200, JSON.stringify(cInboxExtra.body))
 
-      const tlByName = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlByName = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_name',
         doc_path: 'inbox/tasks',
         request_id: 'r3_tl_by_name',
@@ -1590,7 +1397,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(sesByName.deviceId, p1.deviceId)
       assert.equal(sesByName.cwd, '/work/r3-unbound-name')
 
-      const tlByCwd = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlByCwd = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_cwd',
         doc_path: 'inbox/tasks',
         request_id: 'r3_tl_by_cwd',
@@ -1604,7 +1411,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // Offline bound device -> E_DEVICE_OFFLINE
       dev1.close()
       await waitFor(() => !env.hub.isOnline(p1.deviceId))
-      const tlOffline = await mcpCall(env, chiefToken, 'todo_launch', {
+      const tlOffline = await mcpCall(env, chiefToken, 'agent_send', {
         todo_id: 'td_r3_tag',
         doc_path: 'inbox/tasks',
         agent: 'claude',
@@ -1661,25 +1468,24 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       // 1) NR-11: Project Bot passes own slug on all scoped tools -> ok; foreign slug/id -> E_FORBIDDEN
       for (const [tool, args] of [
         ['project_board', { project: 'alpha-app' }],
-        ['project_sessions', { project: 'alpha-app' }],
+        ['session_list', { project: 'alpha-app' }],
         ['project_status_update', { project: 'alpha-app', status_summary: 'Updated via slug' }],
-        ['project_todo_add', { project: 'alpha-app', text: 'Todo via slug', request_id: 'r4_slug_todo' }],
         ['agent_list', { project: 'alpha-app', include_models: false }],
-        ['agent_digest', { project: 'alpha-app' }],
+        ['session_list', { project: 'alpha-app', detail: 'head' }],
         ['session_grep', { project: 'alpha-app', pattern: 'NEEDLE_2' }],
         ['proposal_create', { title: 'Slug prop', message: 'Run fix', done_when: ['ok'], target: { mode: 'new', project: 'alpha-app', agent: 'claude' } }],
       ] as Array<[string, Record<string, unknown>]>) {
         const res = await mcpCall(env, botToken1, tool, args)
         assert.equal(res.ok, true, `${tool} with own slug failed: ${JSON.stringify(res)}`)
       }
-      // Chief can also query agent_sessions by project slug
-      const chiefSlugSessions = await mcpCall(env, chiefToken, 'agent_sessions', { agent: 'claude', project: 'alpha-app' })
+      // Chief can also query session_list by project slug
+      const chiefSlugSessions = await mcpCall(env, chiefToken, 'session_list', { agent: 'claude', project: 'alpha-app' })
       assert.equal(chiefSlugSessions.ok, true, JSON.stringify(chiefSlugSessions))
       assert.ok(chiefSlugSessions.sessions.some((s: any) => s.id === 'ses_r4_norm'))
       for (const [tool, args] of [
         ['project_board', { project: 'beta-app' }],
-        ['project_sessions', { project: 'beta-app' }],
-        ['agent_digest', { project: 'beta-app' }],
+        ['session_list', { project: 'beta-app' }],
+        ['session_list', { project: 'beta-app', detail: 'head' }],
         ['session_grep', { project: 'beta-app', pattern: 'NEEDLE' }],
         ['proposal_create', { title: 'Cross', message: 'Run', done_when: ['ok'], target: { mode: 'new', project: 'beta-app', agent: 'claude' } }],
       ] as Array<[string, Record<string, unknown>]>) {
@@ -1688,7 +1494,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
         assert.equal(res.code, 'E_FORBIDDEN')
       }
 
-      // 2) Item 3A: project_board rollingSummary (normal only), agent_digest multi-session default='head' & sensitive E_PRIVATE, session_read defaults (6000c, tail=2), session_grep(project=slug)
+      // 2) Item 3A: project_board rollingSummary (normal only), session_list multi-session default='head' & sensitive E_PRIVATE, session_read defaults (6000c, tail=2), session_grep(project=slug)
       const pb = await mcpCall(env, chiefToken, 'project_board', { project: 'alpha-app' })
       assert.equal(pb.ok, true, JSON.stringify(pb))
       const normBoardSess = pb.board.sessions.find((s: any) => s.id === 'ses_r4_norm')
@@ -1696,13 +1502,13 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.ok(typeof normBoardSess?.rolling_summary === 'string' && normBoardSess.rolling_summary.length > 0 && normBoardSess.rolling_summary.length <= 120)
       assert.equal(sensBoardSess?.rolling_summary, undefined, 'sensitive session must not expose rollingSummary on project_board')
 
-      const digHeadDefault = await mcpCall(env, chiefToken, 'agent_digest', { project: 'alpha-app' })
+      const digHeadDefault = await mcpCall(env, chiefToken, 'session_list', { project: 'alpha-app', detail: 'entries' })
       assert.equal(digHeadDefault.ok, true)
       const normDigItem = digHeadDefault.items.find((it: any) => it.head.session_id === 'ses_r4_norm')
       assert.ok(normDigItem)
-      assert.deepEqual(normDigItem.entries, [], 'multi-session agent_digest without detail must default to head (0 entries)')
+      assert.deepEqual(normDigItem.entries, [], 'multi-session session_list must downgrade to head (0 entries)')
 
-      const digSensFull = await mcpCall(env, chiefToken, 'agent_digest', { session: 'ses_r4_sens', detail: 'full' })
+      const digSensFull = await mcpCall(env, chiefToken, 'session_list', { session: 'ses_r4_sens', detail: 'full' })
       assert.equal(digSensFull.ok, false)
       assert.equal(digSensFull.code, 'E_PRIVATE', 'sensitive session must reject detail=full with E_PRIVATE')
 
@@ -1770,27 +1576,22 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(blockedNewCwd.ok, false)
       assert.equal(blockedNewCwd.code, 'E_FORBIDDEN')
 
-      const blockedOpen = await mcpCall(env, chiefToken, 'session_open', { agent: 'claude', device: p1.deviceId, cwd: '/work/r4-alpha/sub', request_id: 'r4_open_blocked' })
+      const blockedOpen = await mcpCall(env, chiefToken, 'agent_send', { open_only: true, agent: 'claude', device: p1.deviceId, cwd: '/work/r4-alpha/sub', request_id: 'r4_open_blocked' })
       assert.equal(blockedOpen.ok, false)
       assert.equal(blockedOpen.code, 'E_FORBIDDEN')
       assert.equal(dev1Hooks.sends.length, sendsBeforeBlock, 'blocked bypasses must deliver 0 messages')
 
-      // Chief must forward Managed Project todo creation to Project Bot instead of calling project_todo_add / candidate_to_todo directly
-      const blockedChiefTodo = await mcpCall(env, chiefToken, 'project_todo_add', { project: 'alpha-app', text: 'Chief direct todo', request_id: 'r4_chief_todo_blocked' })
-      assert.equal(blockedChiefTodo.ok, false)
-      assert.equal(blockedChiefTodo.code, 'E_FORBIDDEN')
-      assert.match(String(blockedChiefTodo.message), /project_dispatch/)
-
+      // Chief must forward Managed Project todo creation to Project Bot instead of calling candidate_resolve(outcome='todo', todo={...}) directly
       await env.db.query(
         `INSERT INTO candidates(id, source_id, kind, title, confidence, evidence, payload, status, created_at) VALUES
          ('cnd_r4_todo_gate', $1, 'task', 'Add Alpha retry', 0.9, '[{"sourceId":"s","externalId":"e3","quote":"add retry"}]'::jsonb, '{"goal":"add retry","project":"alpha-app"}'::jsonb, 'pending', $2)`,
         [sid, now],
       )
-      const blockedCandToTodo = await mcpCall(env, chiefToken, 'candidate_to_todo', {
+      const blockedCandToTodo = await mcpCall(env, chiefToken, 'candidate_resolve', {
         candidate: 'cnd_r4_todo_gate',
-        project: 'alpha-app',
-        text: 'Add Alpha retry',
-        apply: true,
+        outcome: 'todo',
+        summary: 'Try adding todo directly',
+        todo: { project: 'alpha-app', text: 'Add Alpha retry', apply: true },
       })
       assert.equal(blockedCandToTodo.ok, false)
       assert.equal(blockedCandToTodo.code, 'E_FORBIDDEN')
@@ -1835,8 +1636,9 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(bypassLedger?.details?.managed_project_bypass?.project_id, prj1.id)
       assert.match(String(bypassLedger?.details?.managed_project_bypass?.reason), /ses_r4_norm/)
 
-      // Explicit exemption on session_open also works and records audit_log exemption
-      const exemptOpen = await mcpCall(env, chiefToken, 'session_open', {
+      // Explicit exemption on agent_send(open_only=true) also works and records audit_log exemption
+      const exemptOpen = await mcpCall(env, chiefToken, 'agent_send', {
+        open_only: true,
         agent: 'claude',
         device: p1.deviceId,
         cwd: '/work/r4-alpha/sub',
@@ -1847,18 +1649,17 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(exemptOpen.exemption?.recorded, true)
 
       // Same-task double-dispatch protection: project_dispatch(task) blocks concurrent direct agent_send(task)
-      const ddTask = await mcpCall(env, chiefToken, 'task_create', { title: 'No double dispatch', goal: 'Single route only' })
-      assert.equal(ddTask.ok, true, JSON.stringify(ddTask))
+      const ddTaskObj = await env.core.chief.tasks.create('chief', { title: 'No double dispatch', goal: 'Single route only', origin: 'chief' })
       const pdTask = await mcpCall(env, chiefToken, 'project_dispatch', {
         project: 'alpha-app',
         goal: 'Handle single-route task',
-        task: ddTask.task.id,
+        task: ddTaskObj.id,
         request_id: 'r4_dd_pd',
       })
       assert.equal(pdTask.ok, true, JSON.stringify(pdTask))
       const ddSend = await mcpCall(env, chiefToken, 'agent_send', {
         session: 'ses_r4_norm',
-        task: ddTask.task.id,
+        task: ddTaskObj.id,
         message: 'duplicate direct dispatch',
         bypass_project_bot_reason: 'User mentioned claude earlier',
         request_id: 'r4_dd_direct',
@@ -2046,11 +1847,12 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(prov.status, 200)
       const botToken = prov.body.token as string
 
-      // 2) device_tools omits device -> defaults to bound project device
-      const dt = await mcpCall(env, botToken, 'device_tools', {})
+      // 2) device_list omits device -> returns bound project device (and host device) with declared tools
+      const dt = await mcpCall(env, botToken, 'device_list', {})
       assert.equal(dt.ok, true, JSON.stringify(dt))
-      assert.equal(dt.device.id, pProj.deviceId)
-      assert.deepEqual(dt.tools.map((t: any) => t.name).sort(), ['fs.list', 'fs.read', 'fs.write'])
+      const projDevEntry = (dt.devices as any[]).find((d) => d.id === pProj.deviceId)
+      assert.ok(projDevEntry, JSON.stringify(dt))
+      assert.deepEqual(projDevEntry.tools.map((t: any) => t.name).sort(), ['fs.list', 'fs.read', 'fs.write'])
 
       // 3) device_call omits device -> full read & write anywhere on bound project device (including outside root_path)
       const listRes = await mcpCall(env, botToken, 'device_call', { tool: 'fs.list', args: { path: '/etc' } })
@@ -2064,26 +1866,26 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(writeRes.result.bytes, 5)
       assert.equal(projToolCalls.length, 3)
 
-      // 4) Project Bot can also call device_tools / device_call on its host device (botDeviceId)
+      // 4) Project Bot can also call device_list / device_call on its host device (botDeviceId)
       const hostRead = await mcpCall(env, botToken, 'device_call', { device: pHost.deviceId, tool: 'fs.read', args: { path: '/var/log/app.log' } })
       assert.equal(hostRead.ok, true, JSON.stringify(hostRead))
       assert.equal(hostRead.device.id, pHost.deviceId)
       assert.equal(hostToolCalls.length, 1)
 
       // 5) Unrelated 3rd device is still blocked with E_FORBIDDEN
-      const thirdTools = await mcpCall(env, botToken, 'device_tools', { device: pOther.deviceId })
+      const thirdTools = await mcpCall(env, botToken, 'device_list', { device: pOther.deviceId })
       assert.equal(thirdTools.ok, false)
       assert.equal(thirdTools.code, 'E_FORBIDDEN')
       const thirdCall = await mcpCall(env, botToken, 'device_call', { device: pOther.deviceId, tool: 'fs.list', args: { path: '/tmp' } })
       assert.equal(thirdCall.ok, false)
       assert.equal(thirdCall.code, 'E_FORBIDDEN')
 
-      // Chief still requires explicit device argument
-      const chiefNoDev = await mcpCall(env, chiefToken, 'device_tools', {})
-      assert.equal(chiefNoDev.ok, false)
-      assert.equal(chiefNoDev.code, 'E_VALIDATION')
+      // Chief device_list without device lists all authorized devices
+      const chiefList = await mcpCall(env, chiefToken, 'device_list', {})
+      assert.equal(chiefList.ok, true)
+      assert.ok((chiefList.devices as any[]).length >= 2)
 
-      // 6) Device tier enforcement (same as Chief): read blocks fs.write, none blocks all
+      // 6) Device tier enforcement (same as Chief): read blocks fs.write, none hides device & blocks device_call
       await env.db.query(
         `INSERT INTO device_agent_tier(device_id, tier, updated_at) VALUES ($1, 'read', $2)
          ON CONFLICT (device_id) DO UPDATE SET tier='read', updated_at=$2`,
@@ -2094,22 +1896,25 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(writeBlocked.ok, false)
       assert.equal(writeBlocked.code, 'E_FORBIDDEN')
       await env.db.query(`UPDATE device_agent_tier SET tier='none' WHERE device_id=$1`, [pProj.deviceId])
-      assert.equal((await mcpCall(env, botToken, 'device_tools', {})).code, 'E_FORBIDDEN')
+      const noneList = await mcpCall(env, botToken, 'device_list', {})
+      assert.equal(noneList.ok, true)
+      assert.equal((noneList.devices as any[]).some((d) => d.id === pProj.deviceId), false, 'tier=none device hidden from device_list')
+      assert.equal((await mcpCall(env, botToken, 'device_call', { tool: 'fs.read', args: { path: '/work/fs-demo/README.md' } })).code, 'E_FORBIDDEN')
       await env.db.query(`UPDATE device_agent_tier SET tier='act' WHERE device_id=$1`, [pProj.deviceId])
 
-      // 7) backfillProjectBotToolPolicies removes retired project_fs_* rows and inserts missing device_tools/device_call without overwriting allowed=false
-      await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1, 'project_fs_list', true, $2)`, [prj.botAgentId, Date.now()])
-      await env.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1 AND tool = 'device_tools'`, [prj.botAgentId])
+      // 7) backfillProjectBotToolPolicies removes retired rows and inserts missing device_list/device_call without overwriting allowed=false
+      await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1, 'project_fs_list', true, $2), ($1, 'device_tools', true, $2)`, [prj.botAgentId, Date.now()])
+      await env.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1 AND tool = 'device_list'`, [prj.botAgentId])
       await env.db.query(`UPDATE agent_tool_policies SET allowed = false WHERE agent_id = $1 AND tool = 'device_call'`, [prj.botAgentId])
       const backfilled = await env.core.projects.backfillProjectBotToolPolicies()
       assert.equal(backfilled, 1)
       const polCheck = (await env.db.query<{ tool: string; allowed: boolean }>(
-        `SELECT tool, allowed FROM agent_tool_policies WHERE agent_id = $1 AND tool IN ('device_tools', 'device_call', 'project_fs_list') ORDER BY tool`,
+        `SELECT tool, allowed FROM agent_tool_policies WHERE agent_id = $1 AND tool IN ('device_list', 'device_tools', 'device_call', 'project_fs_list') ORDER BY tool`,
         [prj.botAgentId],
       )).rows
       assert.deepEqual(polCheck, [
         { tool: 'device_call', allowed: false },
-        { tool: 'device_tools', allowed: true },
+        { tool: 'device_list', allowed: true },
       ])
 
       // 8) Offline bound device maps cleanly to E_DEVICE_OFFLINE

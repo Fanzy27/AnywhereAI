@@ -176,7 +176,16 @@ export class AnywhereBridge {
     if (!this.locator.isChief(agent.id)) {
       if (input.step !== 1) return []
       const proj = await this.resolveProjectForSession(agent.id, input.signal)
-      if (proj === undefined) return []
+      if (proj === undefined) {
+        // Custom subordinate `server-bot` sessions (not Chief, not Project Bot, not built-in Monitor/Reporter)
+        // still receive `[当前时间]` so relative dates work accurately, while never receiving Chief's board/vault.
+        const owningBot = this.locator.agentIdForSession?.(agent.id)
+        if (owningBot !== undefined && this.locator.isBuiltInWorkerSession?.(agent.id) !== true && this.config.injectTime) {
+          const zone = await this.timeZone.zone(input.signal)
+          return zone !== undefined ? [this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND)] : []
+        }
+        return []
+      }
       const out: unknown[] = []
       const [zone, projBoardDecision] = await Promise.all([
         this.config.injectTime ? this.timeZone.zone(input.signal) : Promise.resolve(undefined),
@@ -470,7 +479,7 @@ export class AnywhereBridge {
         } else {
           const reason = target === ''
             ? 'no Chief session could take the wake'
-            : `no live session for project bot ${target}`
+            : `no live session for bot ${target}`
           for (const w of group) await this.hub.ackWake(w.id, false, reason, this.abort?.signal)
           this.stats.wakesDropped += group.length
           this.log.warn(`anywhere-bridge: ${group.length} wakes due for ${target || 'chief'} but ${reason}`)

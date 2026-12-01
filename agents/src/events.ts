@@ -67,7 +67,7 @@ const clip = (text: string): string => (text.length > MAX_EVENT_CHARS ? `${text.
 export function formatWake(events: HubEvent[]): string {
   const head = events.length === 1 ? '[Anywhere hub event]' : `[Anywhere hub events x${events.length}]`
   const lines = events.map((event) => `- ${event.type}: ${event.text}`)
-  return `${head}\n${lines.join('\n')}\nCheck with agent_digest / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.`
+  return `${head}\n${lines.join('\n')}\nCheck with session_list / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.`
 }
 
 /** Batches events inside a short window, dedupes by id, and hands one message to `deliver`. */

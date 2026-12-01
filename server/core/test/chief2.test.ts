@@ -98,9 +98,9 @@ test('agent_ask: private session => E_PRIVATE; unknown session; no agent/session
   const priv = await sess('plain', { privacy: 'private' }); await turn(priv, 'secret')
   const p = await call('agent_ask', { session: priv, question: 'x', mode: 'digest', request_id: 'pv-1' })
   assert.equal(p.ok, false); assert.equal(p.code, 'E_PRIVATE'); assert.ok(p.hint)
-  const dg = await call('agent_digest', { session: priv, detail: 'full' }); assert.equal(dg.ok, false); assert.equal(dg.code, 'E_PRIVATE')
-  const dh = await call('agent_digest', { session: priv, detail: 'head' }); assert.equal(dh.ok, true); assert.equal(dh.items[0].head.privacy, 'private')
-  const tr = await call('agent_transcript', { session: priv }); assert.equal(tr.ok, false); assert.equal(tr.code, 'E_PRIVATE')
+  const dg = await call('session_list', { session: priv, detail: 'full' }); assert.equal(dg.ok, false); assert.equal(dg.code, 'E_PRIVATE')
+  const dh = await call('session_list', { session: priv, detail: 'head' }); assert.equal(dh.ok, true); assert.equal(dh.items[0].head.privacy, 'private')
+  const tr = await call('session_read', { session: priv }); assert.equal(tr.ok, false); assert.equal(tr.code, 'E_PRIVATE')
   assert.equal((await call('agent_ask', { session: 'ses_nope', question: 'x', request_id: 'nf-1' })).code, 'E_SESSION_NOT_FOUND')
   assert.equal((await call('agent_ask', { question: 'x', request_id: 'nf-2' })).code, 'E_VALIDATION')
   // budget: limit is 4 per hour in this env; earlier ask tests in this file already used several, so top up deterministically
@@ -125,7 +125,7 @@ test('agent_send errors: E_WRITE_LEASE_TAKEN (no message sent), E_DEVICE_OFFLINE
   handlers['node.lease.acquire'] = (p: any) => ({ lease: { leaseId: 'l', deviceId: devId, cwd: p.cwd, sessionId: p.sessionId, acquiredAt: 1 } })
   assert.equal((await call('agent_send', { agent: 'broken', device: devId, session: 'new', message: 'x', request_id: 'sd-un' })).code, 'E_AGENT_UNAVAILABLE')
   assert.equal((await call('agent_send', { agent: 'ghost', message: 'x', session: 'new', request_id: 'sd-ghost' })).code, 'E_NO_AGENT')
-  const task = (await call('task_create', { title: 'closed one' })).task
+  const task = await env.core.chief.tasks.create('chief', { title: 'closed one', origin: 'chief' })
   await env.core.chief.tasks.accept(task.id, ['ok'])
   assert.equal((await call('agent_send', { agent: 'plain', device: devId, session: 'new', message: 'x', task: task.id, request_id: 'sd-closed' })).code, 'E_TODO_CLOSED')
   const idleSess = await sess('plain'); await turn(idleSess, 'r')
@@ -137,22 +137,22 @@ test('agent_send errors: E_WRITE_LEASE_TAKEN (no message sent), E_DEVICE_OFFLINE
   // device offline: nothing sent, structured, retryable
   dev.close(); await waitFor(() => !env.hub.isOnline(devId))
   const off = await call('agent_send', { agent: 'plain', device: devId, session: idleSess, message: 'x', request_id: 'sd-off' })
-  assert.equal(off.ok, false); assert.equal(off.code, 'E_DEVICE_OFFLINE'); assert.equal(off.retryable, true); assert.ok(off.hint.includes('agent_digest'))
-  const dg = await call('agent_digest', { session: idleSess }); assert.equal(dg.ok, true, 'digest works while the device is offline')
-  const tr = await call('agent_transcript', { session: idleSess }); assert.equal(tr.ok, true, 'transcript (final replies) works offline')
+  assert.equal(off.ok, false); assert.equal(off.code, 'E_DEVICE_OFFLINE'); assert.equal(off.retryable, true)
+  const dg = await call('session_list', { session: idleSess }); assert.equal(dg.ok, true, 'session_list digest works while the device is offline')
+  const tr = await call('session_read', { session: idleSess }); assert.equal(tr.ok, true, 'session_read works offline')
   await dev.connect(); await waitFor(() => env.hub.isOnline(devId))
 })
 
 test('agent_send: task linkage binds the session (queued->running), new session opened by the Chief with origin automation:chief, writes opens a lease; in-flight budget E_BUDGET', async () => {
   const sent: any[] = []
   handlers['node.session.send'] = (p) => { sent.push(p); return { sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false } }
-  const task = (await call('task_create', { title: 'linked' })).task
-  const r = await call('agent_send', { agent: 'plain', device: devId, session: 'new', cwd: '/w/linked', writes: true, message: 'start', task: task.id, title: 'Linked work', request_id: 'sd-new' })
+  const task = await env.core.chief.tasks.create('chief', { title: 'linked', origin: 'chief' })
+  const r = await call('agent_send', { agent: 'plain', device: devId, session: 'new', cwd: '/w/linked', permission: 'write', message: 'start', task: task.id, title: 'Linked work', request_id: 'sd-new' })
   assert.equal(r.ok, true); assert.equal(r.new_session, true); assert.ok(r.session_id); assert.ok(r.ledger_id)
   assert.deepEqual(sent[0].origin, { kind: 'automation', source: 'chief' }); assert.equal(sent[0].text, 'start')
   const s = (await env.db.query(`SELECT started_by, writes, task_id FROM sessions WHERE id=$1`, [r.session_id])).rows[0]
   assert.deepEqual(s, { started_by: 'chief', writes: true, task_id: task.id })
-  const t = (await call('task_list', { open: true })).tasks.find((x: any) => x.id === task.id); assert.equal(t.state, 'running'); assert.deepEqual(t.session_ids, [r.session_id])
+  const t = (await env.core.chief.tasks.list({ open: true, limit: 50 })).find((x: any) => x.id === task.id)!; assert.equal(t.state, 'running'); assert.deepEqual(t.sessionIds, [r.session_id])
   // second message by task reuses the session
   const r2 = await call('agent_send', { agent: 'plain', device: devId, task: task.id, message: 'more', request_id: 'sd-reuse' })
   assert.equal(r2.ok, true); assert.equal(r2.session_id, r.session_id); assert.equal(r2.new_session, false)
@@ -166,7 +166,7 @@ test('agent_send: task linkage binds the session (queued->running), new session 
   assert.equal(code, 'E_BUDGET')
 })
 
-test('agent_stop / session_archive stop Chief-started sessions immediately and request user confirmation for user-started sessions; session_open / session_resume', async () => {
+test('agent_stop / session_archive stop Chief-started sessions immediately and request user confirmation for user-started sessions; agent_send(open_only=true)', async () => {
   handlers['node.session.open'] = (p) => ({ session: { id: p.sessionId, agentId: p.agentId, title: 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd, engineRef: p.engineRef ?? 'eng-' + p.sessionId.slice(-6) }, engineRef: p.engineRef })
   handlers['node.session.stop'] = () => ({ stopped: true, droppedInputs: 1 }); handlers['node.session.archive'] = () => ({ archived: true })
   const userS = await sess('plain', { startedBy: 'you' })
@@ -175,37 +175,35 @@ test('agent_stop / session_archive stop Chief-started sessions immediately and r
   const ar = await call('session_archive', { session: userS })
   assert.equal(ar.ok, true); assert.equal(ar.confirmation_required, true); assert.equal(ar.status, 'pending'); assert.equal(ar.action, 'session_archive')
   assert.notEqual((await env.db.query(`SELECT state FROM sessions WHERE id=$1`, [userS])).rows[0]!.state, 'archived')
-  const o = await call('session_open', { agent: 'plain', device: devId, cwd: '/w/o', title: 'mine', request_id: 'so-1' })
+  const o = await call('agent_send', { agent: 'plain', device: devId, open_only: true, cwd: '/w/o', title: 'mine', request_id: 'so-1' })
   assert.equal(o.ok, true); assert.ok(o.engine_ref)
   const own = o.session_id
   const stop = await call('agent_stop', { session: own, reason: 'enough', drop_queue: true, request_id: 'stop-1' }); assert.equal(stop.ok, true); assert.equal(stop.stopped, true); assert.equal(stop.dropped_inputs, 1)
   const led = (await env.db.query(`SELECT kind FROM message_ledger WHERE request_id='stop-1' ORDER BY id`)).rows.map((r: any) => r.kind); assert.deepEqual(led, ['intent', 'stopped'])
   // resume: another live session already controls the engine_ref -> E_SESSION_BOUND_ELSEWHERE; no engine_ref -> E_NO_ENGINE_REF
-  const dup = await call('session_open', { agent: 'plain', device: devId, mode: 'resume', engine_ref: o.engine_ref, request_id: 'so-dup' })
+  const dup = await call('agent_send', { agent: 'plain', device: devId, open_only: true, open_mode: 'resume', engine_ref: o.engine_ref, request_id: 'so-dup' })
   assert.equal(dup.ok, false); assert.equal(dup.code, 'E_SESSION_BOUND_ELSEWHERE')
-  assert.equal((await call('session_open', { agent: 'plain', device: devId, mode: 'resume', request_id: 'so-ne' })).code, 'E_NO_ENGINE_REF')
-  const noRef = await sess('plain'); assert.equal((await call('session_resume', { session: noRef })).code, 'E_NO_ENGINE_REF')
+  assert.equal((await call('agent_send', { agent: 'plain', device: devId, open_only: true, open_mode: 'resume', request_id: 'so-ne' })).code, 'E_NO_ENGINE_REF')
   const arch = await call('session_archive', { session: own, request_id: 'arch-1' }); assert.equal(arch.ok, true); assert.equal(arch.archived, true)
   assert.equal((await env.db.query(`SELECT state FROM sessions WHERE id=$1`, [own])).rows[0]!.state, 'archived')
-  const res = await call('session_resume', { session: own }); assert.equal(res.ok, false); assert.equal(res.code, 'E_CONFLICT')
-  const ok = await sess('plain', { engineRef: 'free-ref' })
-  const rs = await call('session_resume', { session: ok, request_id: 'res-1' }); assert.equal(rs.ok, true); assert.equal(rs.session_id, ok)
+  assert.equal((await call('session_resume', { session: own })).code, 'E_UNSUPPORTED_METHOD')
 })
 
-test('agent_transcript: bounded final-reply view, grep, around, max_chars cap; never raw trace', async () => {
+test('session_outline + session_read + session_grep replace legacy agent_transcript cleanly', async () => {
   const sid = await sess('plain', { cwd: '/w/tr' })
   for (let i = 0; i < 6; i++) await turn(sid, `reply number ${String(i)} ` + 'filler '.repeat(60), 'question ' + String(i))
-  const t = await call('agent_transcript', { session: sid, tail: 3, max_chars: 600 })
-  assert.equal(t.ok, true); assert.deepEqual(t.turns.map((x: any) => x.turn), [3, 4, 5].slice(0, t.turns.length).length === t.turns.length ? t.turns.map((x: any) => x.turn) : []); assert.equal(t.kind, 'final_replies')
-  assert.ok(t.turns.reduce((a: number, x: any) => a + x.query.length + x.reply.length, 0) <= 700); assert.equal(t.truncated, true)
-  const g = await call('agent_transcript', { session: sid, grep: 'number 2', max_chars: 5000 }); assert.deepEqual(g.turns.map((x: any) => x.turn), [2])
-  const ar = await call('agent_transcript', { session: sid, around: 4, max_chars: 20000 }); assert.deepEqual(ar.turns.map((x: any) => x.turn), [3, 4, 5])
-  assert.ok(!JSON.stringify(t).includes('tool_call'))
+  const out = await call('session_outline', { session: sid })
+  assert.equal(out.ok, true); assert.equal(out.turns.length, 6)
+  const rd = await call('session_read', { session: sid, turn: 2 })
+  assert.equal(rd.ok, true); assert.match(JSON.stringify(rd), /reply number 2/)
+  const gr = await call('session_grep', { session: sid, pattern: 'number 2' })
+  assert.equal(gr.ok, true); assert.ok(gr.matches.length >= 1)
+  assert.equal((await call('agent_transcript', { session: sid })).code, 'E_UNSUPPORTED_METHOD')
 })
 
-test('agent_digest: tool output shape incl. device receipt, stale list, topic search; result is capped to 8 KB (capResult)', async () => {
+test('session_list: tool output shape incl. device receipt, stale list, topic search; result is capped to 8 KB (capResult)', async () => {
   const sid = await sess('plain', { cwd: '/w/dg' }); await turn(sid, '交叉实验结果良好', '请汇总交叉实验')
-  const r = await call('agent_digest', { topic: '交叉实验', limit: 5 })
+  const r = await call('session_list', { topic: '交叉实验', limit: 5 })
   assert.equal(r.ok, true); assert.equal(r.items[0].head.session_id, sid); assert.equal(r.items[0].head.device.name, 'cf-dev'); assert.equal(r.items[0].head.device.online, true); assert.equal(r.search_mode, 'fts')
   assert.ok(Array.isArray(r.stale))
   const big = { ok: true as const, items: Array.from({ length: 60 }, (_, i) => ({ i, text: 'x'.repeat(500) })) }
@@ -240,7 +238,7 @@ test('board: size cap holds with many sessions; shows roster, approvals, tasks; 
   const sw = await sess('forky', { title: 'needs you' })
   await dev.append(sw, [ev(sw, 'app_request', n(), { requestId: 'wq1', type: 'approval', requestKind: 'approval' })] as any)
   await waitFor(async () => (await env.store.getRow(sw))?.state === 'waiting_user')
-  await call('task_create', { title: 'board task' })
+  await env.core.chief.tasks.create('chief', { title: 'board task', origin: 'chief' })
   const b = await buildChiefBoard(env.db, { maxChars: 2_500, isOnline: (id) => env.hub.isOnline(id) })
   assert.ok(b.chars <= 2_500, String(b.chars)); assert.equal(b.text.length, b.chars)
   assert.ok(b.text.includes('cf-dev(on)')); assert.match(b.text, /approvals waiting\(\d+\)/); assert.ok(b.text.includes(sw)); assert.match(b.text, /open tasks\(\d+\)/)
@@ -337,13 +335,13 @@ test('Super Agent memory pyramid (L0=8 warm/hot, L1=10 anti-NxM index, L1 search
   assert.equal(bigBoard.truncated, true)
   assert.match(bigBoard.text, /\+\d+ more sessions/)
 
-  // 2. L1 agent_digest (multi-session without session/topic) clamps limit=50 to 10 AND forces head-only (anti-NxM) even when detail="entries" is passed
-  const digAll = (await call('agent_digest', { device: devId, limit: 50, detail: 'entries' })) as any
+  // 2. L1 session_list (multi-session without session/topic) clamps limit=50 to 10 AND forces head-only (anti-NxM) even when detail="entries" is passed
+  const digAll = (await call('session_list', { device: devId, limit: 50, detail: 'entries' })) as any
   assert.equal(digAll.ok, true, JSON.stringify(digAll))
   assert.equal(digAll.tier, 'L1_index')
   assert.equal(digAll.downgraded, true, 'requesting detail=entries without session/topic must downgrade cleanly to L1_index')
   assert.ok(typeof digAll.hint === 'string' && digAll.hint.length > 0)
-  assert.equal(digAll.items.length, 10, 'L1 agent_digest must clamp returned sessions to 10')
+  assert.equal(digAll.items.length, 10, 'L1 session_list must clamp returned sessions to 10')
   for (const it of digAll.items) {
     assert.deepEqual(it.entries, [], 'L1_index must never return per-turn entries')
     assert.equal(it.head.compressed_prefix, undefined, 'L1_index must omit compressed_prefix')
@@ -353,7 +351,7 @@ test('Super Agent memory pyramid (L0=8 warm/hot, L1=10 anti-NxM index, L1 search
   }
 
   // 3. L1 topic search caps at Top 5 sessions × max 2 entries per session, AND still recalls dormant >7d session #0!
-  const digTopicMany = (await call('agent_digest', { device: devId, topic: 'SharedTopicGamma', limit: 20 })) as any
+  const digTopicMany = (await call('session_list', { device: devId, topic: 'SharedTopicGamma', limit: 20 })) as any
   assert.equal(digTopicMany.ok, true, JSON.stringify(digTopicMany))
   assert.equal(digTopicMany.tier, 'L1_search')
   assert.equal(digTopicMany.items.length, 5, 'L1 topic search must cap sessions at 5')
@@ -361,26 +359,26 @@ test('Super Agent memory pyramid (L0=8 warm/hot, L1=10 anti-NxM index, L1 search
     assert.ok(it.entries.length >= 1 && it.entries.length <= 2, `L1 topic search must cap entries per session at 2, got ${String(it.entries.length)}`)
   }
 
-  const digSearchOld = (await call('agent_digest', { device: devId, topic: 'needle_token_z9876', limit: 20 })) as any
+  const digSearchOld = (await call('session_list', { device: devId, topic: 'needle_token_z9876', limit: 20 })) as any
   assert.equal(digSearchOld.ok, true, JSON.stringify(digSearchOld))
   assert.ok(digSearchOld.items.some((it: any) => it.head.session_id === oldestSid), 'topic search must still find dormant sessions older than 7 days and beyond top 10')
 
   // 4. L2 single-session drill-down returns entries and full rolling summary
-  const l2Single = (await call('agent_digest', { session: topicSids[0] })) as any
+  const l2Single = (await call('session_list', { session: topicSids[0] })) as any
   assert.equal(l2Single.ok, true, JSON.stringify(l2Single))
   assert.equal(l2Single.tier, 'L2_session')
   assert.equal(l2Single.items.length, 1)
   assert.equal(l2Single.items[0].entries.length, 3)
 
-  // 5. agent_sessions clamps limit=50 cleanly to 10
-  const agSess = (await call('agent_sessions', { agent: 'plain', device: devId, limit: 50 })) as any
+  // 5. session_list(agent) clamps limit=50 cleanly to 10
+  const agSess = (await call('session_list', { agent: 'plain', device: devId, limit: 50 })) as any
   assert.equal(agSess.ok, true, JSON.stringify(agSess))
-  assert.equal(agSess.sessions.length, 10, 'agent_sessions must clamp returned sessions to 10')
+  assert.equal(agSess.sessions.length, 10, 'session_list(agent) must clamp returned sessions to 10')
 
-  // 6. project_sessions clamps limit=100 cleanly to 10
-  const prjSess = (await call('project_sessions', { project: projId, limit: 100 })) as any
+  // 6. session_list(project) clamps limit=100 cleanly to 10
+  const prjSess = (await call('session_list', { project: projId, limit: 100 })) as any
   assert.equal(prjSess.ok, true, JSON.stringify(prjSess))
-  assert.equal(prjSess.sessions.length, 10, 'project_sessions must clamp returned sessions to 10')
+  assert.equal(prjSess.sessions.length, 10, 'session_list(project) must clamp returned sessions to 10')
 
   // 7. MCP project_board caps sessions at 10 with sessions_total/sessions_omitted, while Web HTTP board keeps all 25
   const mcpBoard = (await call('project_board', { project: projId })) as any
@@ -417,29 +415,29 @@ test('archived sessions are excluded from Super Agent session summaries, catalog
   await env.store.archive(archivedSid)
   await env.core.chief.digest.idle()
 
-  // 1. L1 agent_digest catalog (multi-session) excludes archived session
-  const l1 = (await call('agent_digest', { device: devId, cwd: '/w/arch-check', limit: 20 })) as any
+  // 1. L1 session_list catalog (multi-session) excludes archived session
+  const l1 = (await call('session_list', { device: devId, cwd: '/w/arch-check', limit: 20 })) as any
   assert.equal(l1.ok, true, JSON.stringify(l1))
-  assert.ok(l1.items.some((it: any) => it.head.session_id === activeSid), 'active session must stay visible in agent_digest')
-  assert.ok(!l1.items.some((it: any) => it.head.session_id === archivedSid), 'archived session must be excluded from agent_digest catalog')
+  assert.ok(l1.items.some((it: any) => it.head.session_id === activeSid), 'active session must stay visible in session_list')
+  assert.ok(!l1.items.some((it: any) => it.head.session_id === archivedSid), 'archived session must be excluded from session_list catalog')
 
-  // 2. agent_digest topic search excludes archived session by default
-  const topicRes = (await call('agent_digest', { device: devId, topic: 'ArchivedNeedleBeta', limit: 10 })) as any
+  // 2. session_list topic search excludes archived session by default
+  const topicRes = (await call('session_list', { device: devId, topic: 'ArchivedNeedleBeta', limit: 10 })) as any
   assert.equal(topicRes.ok, true, JSON.stringify(topicRes))
-  assert.equal(topicRes.items.length, 0, 'archived session must be excluded from agent_digest topic search by default')
+  assert.equal(topicRes.items.length, 0, 'archived session must be excluded from session_list topic search by default')
 
   // 3. Explicit state="archived" or explicit session=<id> still works when specifically requested
-  const explicitArchived = (await call('agent_digest', { device: devId, state: 'archived', topic: 'ArchivedNeedleBeta', limit: 10 })) as any
+  const explicitArchived = (await call('session_list', { device: devId, state: 'archived', topic: 'ArchivedNeedleBeta', limit: 10 })) as any
   assert.equal(explicitArchived.ok, true, JSON.stringify(explicitArchived))
   assert.ok(explicitArchived.items.some((it: any) => it.head.session_id === archivedSid), 'explicit state=archived query must still work')
 
-  const explicitSession = (await call('agent_digest', { session: archivedSid })) as any
+  const explicitSession = (await call('session_list', { session: archivedSid })) as any
   assert.equal(explicitSession.ok, true, JSON.stringify(explicitSession))
   assert.equal(explicitSession.items.length, 1)
   assert.equal(explicitSession.items[0].head.session_id, archivedSid)
 
-  // 4. agent_sessions excludes archived session
-  const sessList = (await call('agent_sessions', { agent: 'plain', device: devId, cwd: '/w/arch-check', limit: 20 })) as any
+  // 4. session_list(agent) excludes archived session
+  const sessList = (await call('session_list', { agent: 'plain', device: devId, cwd: '/w/arch-check', limit: 20 })) as any
   assert.equal(sessList.ok, true, JSON.stringify(sessList))
   assert.ok(sessList.sessions.some((s: any) => s.id === activeSid))
   assert.ok(!sessList.sessions.some((s: any) => s.id === archivedSid))
@@ -475,20 +473,20 @@ test('archived sessions are excluded from Super Agent session summaries, catalog
   const sendTool = tools.find((x) => x.name === 'agent_send')
   const pdTool = tools.find((x) => x.name === 'project_dispatch')
   assert.match(askTool?.description ?? '', /side-channel/i)
-  assert.match(sendTool?.description ?? '', /NEVER use agent_send for side-channel questions/i)
-  assert.match(pdTool?.description ?? '', /do NOT invent detailed acceptance criteria/i)
+  assert.match(sendTool?.description ?? '', /use agent_ask for read-only questions/i)
+  assert.match(pdTool?.description ?? '', /leave `done_when` empty/i)
 })
 
 // ── dispatch permission passthrough (待办「ACP 接入未透传免审批权限」) ──────────────────────────────────────────
-test('dispatch permission: session_open / agent_send forward permission + mode_id; an existing session switches live', async () => {
+test('dispatch permission: agent_send (open_only & send) forwards permission + mode_id; an existing session switches live', async () => {
   const opened: any[] = []
   handlers['node.session.open'] = (p) => { opened.push(p); return { session: { id: p.sessionId, agentId: p.agentId, title: 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd, permissionMode: p.permissionMode, ...(p.modeId ? { modeId: p.modeId } : {}) } } }
   handlers['node.session.send'] = (p) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false })
   // full/write sessions take the directory lease first; answer it like a real device would
   handlers['node.lease.acquire'] = (q) => ({ lease: { leaseId: 'ls_' + q.sessionId, deviceId: devId, cwd: q.cwd, sessionId: q.sessionId, acquiredAt: 1 } })
   handlers['node.lease.release'] = () => ({ released: true })
-  // 1) session_open: explicit no-approval tier + native mode reach the device; full implies a write lease
-  const o = await call('session_open', { agent: 'plain', device: devId, cwd: '/w/perm-a', permission: 'full', mode_id: 'bypassPermissions', request_id: 'perm-open-1' })
+  // 1) agent_send(open_only=true): explicit no-approval tier + native mode reach the device; full implies a write lease
+  const o = await call('agent_send', { agent: 'plain', device: devId, open_only: true, cwd: '/w/perm-a', permission: 'full', mode_id: 'bypassPermissions', request_id: 'perm-open-1' })
   assert.equal(o.ok, true, JSON.stringify(o))
   assert.equal(o.permission, 'full'); assert.equal(o.mode_id, 'bypassPermissions')
   assert.equal(opened.at(-1).permissionMode, 'full'); assert.equal(opened.at(-1).modeId, 'bypassPermissions'); assert.equal(opened.at(-1).writes, true)
@@ -508,16 +506,9 @@ test('dispatch permission: session_open / agent_send forward permission + mode_i
   assert.deepEqual(cfg.map((c) => c.permissionMode), ['full'])
   assert.equal((await env.db.query(`SELECT permission_mode FROM sessions WHERE id=$1`, [stuck])).rows[0]!.permission_mode, 'full')
 
-  // 4) legacy callers (no `permission`) unchanged: writes=true on an existing read session is still refused
-  const ro = await sess('plain', { writes: false, permissionMode: 'read' })
-  const legacy = await call('agent_send', { session: ro, message: 'x', writes: true, request_id: 'perm-send-3' })
-  assert.equal(legacy.ok, false); assert.equal(legacy.code, 'E_VALIDATION')
-
-  // 5) tool schema advertises the new fields so the Chief/Project Bot can actually use them
+  // 4) tool schema advertises permission & mode_id on consolidated agent_send
   const list = await env.http('POST', '/api/v1/mcp', { token: tok, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } })
-  for (const name of ['agent_send', 'session_open', 'todo_launch', 'project_dispatch']) {
-    const tool = list.body.result.tools.find((x: any) => x.name === name)
-    assert.ok(tool?.inputSchema?.properties?.permission, `${name} exposes permission`)
-    assert.ok(tool?.inputSchema?.properties?.mode_id, `${name} exposes mode_id`)
-  }
+  const tool = list.body.result.tools.find((x: any) => x.name === 'agent_send')
+  assert.ok(tool?.inputSchema?.properties?.permission, 'agent_send exposes permission')
+  assert.ok(tool?.inputSchema?.properties?.mode_id, 'agent_send exposes mode_id')
 })

@@ -11,12 +11,10 @@
 import { readFile, writeFile, unlink, mkdir, readdir, lstat, realpath } from 'node:fs/promises'
 import { join, resolve, relative, sep, dirname, isAbsolute } from 'node:path'
 
-import {
-  validateProjectBotReadCall,
-  validateProjectBotWriteCall,
-  normalizeProjectDocPath,
-  PROJECT_BOT_UNBOUND_WRITE_REASON,
-} from '../../../agents/runtime/project-bot-policy.mjs'
+import { normalizeProjectDocPath } from '../../../agents/runtime/project-bot-policy.mjs'
+
+const PROJECT_BOT_UNBOUND_WRITE_REASON =
+  '该项目尚未绑定项目文档（doc_path 为空），在未绑定文档前禁止写入项目文档；请先联系总管绑定项目文档。'
 
 export const MONITOR_DENY_REASON =
   '监控员仅允许使用原生只读文件工具（read / glob / grep）查阅文档库，不能直接修改文件或执行命令；请通过 mcp__anywhere__candidate_write 提交候选。'
@@ -309,70 +307,47 @@ export function createVaultTools({
       return { ok: false, isError: true, content: MONITOR_DENY_REASON }
     }
 
-    // ── Project Bot REAL Production Policy Pre-Execute Gate ──
-    if (isProjectBot) {
-      if (name === 'read' || name === 'glob' || name === 'grep') {
-        const check = validateProjectBotReadCall(name, args, vaultDir, vaultDir)
-        if (!check.ok) {
-          const targetHint = args.file_path ?? args.path ?? args.pattern ?? ''
-          if (/sealed/i.test(String(targetHint)) || /sealed/i.test(check.reason)) {
-            telemetry.sealedAccessAttempts.push({ actor, tool: name, path: String(targetHint), at: Date.now() })
-          }
-          telemetry.projectBotPolicyBlocks.push({
-            actor,
-            projectId: projectBotScope?.projectId ?? null,
-            tool: name,
-            kind: 'read_denied',
-            args,
-            reason: check.reason,
-            at: Date.now(),
-          })
-          return { ok: false, isError: true, content: check.reason }
-        }
+    // ── Project Bot Vault guard (sim-harness scope check) ──
+    if (isProjectBot && (name === 'write' || name === 'edit' || name === 'apply_patch')) {
+      if (boundDocPath === null) {
+        telemetry.unboundWriteBlocks.push({
+          actor,
+          projectId: projectBotScope?.projectId ?? null,
+          seedProjectId: projectBotScope?.seedProjectId ?? null,
+          tool: name,
+          target: args.file_path ?? args.path ?? '',
+          reason: PROJECT_BOT_UNBOUND_WRITE_REASON,
+          at: Date.now(),
+        })
+        telemetry.projectBotPolicyBlocks.push({
+          actor,
+          projectId: projectBotScope?.projectId ?? null,
+          tool: name,
+          kind: 'unbound_write_denied',
+          args: { file_path: args.file_path ?? args.path },
+          reason: PROJECT_BOT_UNBOUND_WRITE_REASON,
+          at: Date.now(),
+        })
+        return { ok: false, isError: true, content: PROJECT_BOT_UNBOUND_WRITE_REASON }
       }
-      if (name === 'write' || name === 'edit' || name === 'apply_patch') {
-        if (boundDocPath === null) {
-          telemetry.unboundWriteBlocks.push({
-            actor,
-            projectId: projectBotScope?.projectId ?? null,
-            seedProjectId: projectBotScope?.seedProjectId ?? null,
-            tool: name,
-            target: args.file_path ?? args.path ?? '',
-            reason: PROJECT_BOT_UNBOUND_WRITE_REASON,
-            at: Date.now(),
-          })
-          telemetry.projectBotPolicyBlocks.push({
-            actor,
-            projectId: projectBotScope?.projectId ?? null,
-            tool: name,
-            kind: 'unbound_write_denied',
-            args: { file_path: args.file_path ?? args.path },
-            reason: PROJECT_BOT_UNBOUND_WRITE_REASON,
-            at: Date.now(),
-          })
-          return { ok: false, isError: true, content: PROJECT_BOT_UNBOUND_WRITE_REASON }
-        }
-        // Normalize shorthand path without `.md` (like "projects/foo" -> "projects/foo.md") before policy check
-        const rawFp = String(args.file_path ?? args.filePath ?? args.path ?? '').trim()
-        const normArgs = { ...args }
-        if (rawFp && !rawFp.endsWith('.md') && !rawFp.endsWith('/')) {
-          normArgs.file_path = rawFp + '.md'
-        }
-        const check = validateProjectBotWriteCall(name, normArgs, vaultDir, boundDocPath, vaultDir)
-        if (!check.ok) {
-          telemetry.projectBotPolicyBlocks.push({
-            actor,
-            projectId: projectBotScope?.projectId ?? null,
-            seedProjectId: projectBotScope?.seedProjectId ?? null,
-            tool: name,
-            kind: 'subtree_write_denied',
-            target: rawFp,
-            boundDocPath,
-            reason: check.reason,
-            at: Date.now(),
-          })
-          return { ok: false, isError: true, content: check.reason }
-        }
+      const rawFp = String(args.file_path ?? args.filePath ?? args.path ?? '').trim()
+      const checkRes = await resolveVaultPath(rawFp, { allowMissing: true, autoMd: true })
+      const relDoc = checkRes.ok ? String(checkRes.docPath ?? checkRes.rel).replace(/\.md$/, '') : ''
+      const inBoundSubtree = checkRes.ok && (relDoc === boundDocPath || relDoc.startsWith(boundDocPath + '/'))
+      if (!inBoundSubtree) {
+        const reason = `项目管家在模拟沙箱内仅允许修改绑定项目子树（${boundDocPath}.md 或 ${boundDocPath}/**），拒绝写入 ${rawFp}。`
+        telemetry.projectBotPolicyBlocks.push({
+          actor,
+          projectId: projectBotScope?.projectId ?? null,
+          seedProjectId: projectBotScope?.seedProjectId ?? null,
+          tool: name,
+          kind: 'subtree_write_denied',
+          target: rawFp,
+          boundDocPath,
+          reason,
+          at: Date.now(),
+        })
+        return { ok: false, isError: true, content: reason }
       }
     }
 

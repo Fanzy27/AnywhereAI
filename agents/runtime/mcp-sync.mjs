@@ -215,6 +215,7 @@ export function createHostMcpSyncController({
       if (!bot || !agent?.ctx) return Promise.resolve()
       const agentId = (bot.id === chief?.id || bot.name === CHIEF_BOT_NAME) ? 'chief' : bot.id
       if (typeof agentId !== 'string' || agentId === '') return Promise.resolve()
+      if (latestSync === null && isEligible(agentId, bot)) return Promise.resolve()
       return enqueue(async () => {
         if (!isEligible(agentId, bot)) {
           await bridge.unmountAgent(agentId)

@@ -135,13 +135,13 @@ test('agent_list publishes the device catalogue; session_open / agent_send refus
   assert.deepEqual(a.models.models[0].efforts, ['low', 'high'])
   assert.equal((await mcp('agent_list', { include_models: false })).agents[0].models, undefined)
 
-  const bad = await mcp('session_open', { agent: 'agent-1', model: 'nope' })
+  const bad = await mcp('agent_send', { agent: 'agent-1', open_only: true, model: 'nope' })
   assert.equal(bad.ok, false); assert.equal(bad.code, 'E_VALIDATION')
-  const badEffort = await mcp('session_open', { agent: 'agent-1', model: 'fast', effort: 'turbo' })
+  const badEffort = await mcp('agent_send', { agent: 'agent-1', open_only: true, model: 'fast', effort: 'turbo' })
   assert.equal(badEffort.ok, false); assert.equal(badEffort.code, 'E_VALIDATION')
 
   opens.length = 0
-  const ok = await mcp('session_open', { agent: 'agent-1', model: 'fast', effort: 'high' })
+  const ok = await mcp('agent_send', { agent: 'agent-1', open_only: true, model: 'fast', effort: 'high' })
   assert.equal(ok.ok, true, JSON.stringify(ok))
   assert.equal(opens[0].model, 'fast'); assert.equal(opens[0].effort, 'high')
 

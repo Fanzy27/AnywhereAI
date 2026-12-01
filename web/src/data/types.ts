@@ -1,5 +1,5 @@
 // Shared domain types. Mirrors the platform design (v1.3): devices, agents, tasks, proposals, documents.
-import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, SlashCommandDecl } from '../lib/api/protocol'
+import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, SlashCommandDecl, WorkingMode } from '../lib/api/protocol'
 
 export type Platform = 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'
 export type DeviceState = 'online' | 'intermittent' | 'offline'
@@ -165,6 +165,10 @@ export interface Session {
   modeId?: string
   availableModes?: AgentModeDecl[]
   commands?: SlashCommandDecl[]
+  /** Sub-mode while running (or with persistent background monitors): foreground yielded to background tasks. */
+  workingMode?: WorkingMode
+  /** Currently live background tasks (monitors, background shells, workflows, background subagents). */
+  backgroundTasks?: BackgroundTaskSummary[]
 }
 
 export interface ChatMsg {

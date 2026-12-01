@@ -6,7 +6,7 @@ import { SessionMetaSchema } from '../src/session.ts'
 const env = { sessionId: 'sess-1', agentPath: [] as string[], seq: 5, receivedAt: 1_700_000_000_000 }
 /** One minimal valid body per kind: adding a kind without a fixture fails the coverage test below. */
 const BODIES: Record<string, object> = {
-  user_message: { input: 'hi', evidence: 'conversation' }, turn_started: {}, turn_active: {}, turn_ended: { outcome: { kind: 'completed' } },
+  user_message: { input: 'hi', evidence: 'conversation' }, turn_started: {}, turn_active: {}, turn_yielded: { mode: 'monitoring', activeTasks: 1 }, turn_ended: { outcome: { kind: 'completed' } },
   input_queued: { inputId: 'i1' }, input_handled: { requestId: 'r1' }, input_dropped: { reason: 'turn_interrupted' }, input_withdrawn: { requestId: 'r', inputId: 'i' },
   control_rejected: { requestId: 'r', action: 'prompt', code: 'busy', reason: 'x' },
   text_delta: { text: 'a' }, reasoning: { content: { kind: 'redacted' } }, tool_call_started: { callId: 'c', tool: 'Bash' }, tool_call_input: { callId: 'c', input: '{}' },

@@ -15,6 +15,7 @@ import { looseObject, Id, Seq, EpochMs, AgentPath, Json, LongText, ShortText } f
 import { FailureClassSchema, TurnOutcomeSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
 import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
+import { WorkingModeSchema, TurnTriggerSchema, TurnYieldModeSchema } from './background-tasks.ts'
 
 // ── pieces ────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const InputOriginSchema = looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() })
@@ -92,8 +93,10 @@ export const EVENT_BODY_SCHEMAS = [
       mediaType: z.string().max(100).optional(), size: z.number().min(0).optional(), ref: z.string().max(2_000).optional(),
     })).max(50).optional(),
   }),
-  looseObject({ kind: k('turn_started'), requestId: Id.optional(), input: LongText.optional(), /** hub-assigned turn number */ turn: z.number().int().min(0).optional() }),
+  looseObject({ kind: k('turn_started'), requestId: Id.optional(), input: LongText.optional(), /** hub-assigned turn number */ turn: z.number().int().min(0).optional(), trigger: TurnTriggerSchema.optional() }),
   looseObject({ kind: k('turn_active'), inputId: Id.optional() }),
+  /** Foreground model call finished while finite background work / monitors remain active — logical turn stays open. */
+  looseObject({ kind: k('turn_yielded'), mode: TurnYieldModeSchema, activeTasks: z.number().int().min(0).optional() }),
   looseObject({ kind: k('turn_ended'), outcome: TurnOutcomeSchema, inputId: Id.optional(), inputIds: z.array(Id).max(100).optional(), turn: z.number().int().min(0).optional() }),
   looseObject({ kind: k('input_queued'), inputId: Id }),
   looseObject({ kind: k('input_handled'), requestId: Id, inputId: Id.optional() }),
@@ -127,9 +130,10 @@ export const EVENT_BODY_SCHEMAS = [
   looseObject({
     kind: k('task_started'), taskId: Id, taskType: TaskTypeSchema, nativeType: z.string().max(100).optional(), description: ShortText.optional(),
     toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), ambient: z.boolean().optional(),
+    persistent: z.boolean().optional(), stoppable: z.boolean().optional(),
     model: z.string().max(200).optional(), effort: z.string().max(60).optional(), cwd: z.string().max(4096).optional(),
   }),
-  looseObject({ kind: k('task_updated'), taskId: Id, status: TaskStatusSchema.optional(), background: z.boolean().optional(), description: ShortText.optional(), error: ShortText.optional(), model: z.string().max(200).optional(), effort: z.string().max(60).optional(), cwd: z.string().max(4096).optional() }),
+  looseObject({ kind: k('task_updated'), taskId: Id, status: TaskStatusSchema.optional(), background: z.boolean().optional(), nativeType: z.string().max(100).optional(), persistent: z.boolean().optional(), stoppable: z.boolean().optional(), description: ShortText.optional(), error: ShortText.optional(), model: z.string().max(200).optional(), effort: z.string().max(60).optional(), cwd: z.string().max(4096).optional() }),
   looseObject({ kind: k('task_ended'), taskId: Id, status: z.enum(['completed', 'failed', 'stopped']), summary: LongText.optional(), outputFile: z.string().max(4_096).optional() }),
   // compaction / retry / meta
   looseObject({ kind: k('compaction_started'), compactionId: Id.optional(), trigger: z.string().max(100).optional() }),
@@ -186,7 +190,7 @@ export const EVENT_BODY_SCHEMAS = [
     kind: k('doc_written'), path: z.string().min(1).max(512), revision: z.number().int().min(1), changesetId: Id,
     change: z.enum(['create', 'update', 'delete', 'revert']), session: Id.optional(),
   }),
-  looseObject({ kind: k('state_changed'), state: SessionStateSchema }),
+  looseObject({ kind: k('state_changed'), state: SessionStateSchema, workingMode: WorkingModeSchema.optional() }),
   looseObject({ kind: k('plan'), entries: z.array(PlanEntrySchema).max(200) }),
   /** hub: a complete message (legacy ChatMsg rows, Chief cards). */
   looseObject({

@@ -2,14 +2,14 @@
 
 /* ---------- page frame ---------- */
 .app-phone .page-slot[data-page="chat"] { overflow: hidden; }
-.app-phone .page.chat.chat-phone { position: relative; height: 100%; display: block !important; overflow: hidden; background: var(--bg); }
+.app-phone .page.chat.chat-phone { position: relative; height: 100%; display: block !important; overflow: hidden; background: var(--ph-canvas); }
 
 /* ---------- list ---------- */
 .app-phone .ph-chat-list { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding-bottom: 24px; }
 .app-phone .ph-chat-list::-webkit-scrollbar { display: none; }
 .app-phone .chat-in-view .ph-chat-list { transform: translate3d(calc(-28% * (1 - var(--ph-push-progress, 0))), 0, 0); }
 /* large-title row with the "new" button (no separate bar above it); stays pinned under the status bar */
-.ph-list-head { position: sticky; top: 0; z-index: 3; display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; padding: var(--safe-top) 8px 0 0; background: var(--bg); }
+.ph-list-head { position: sticky; top: 0; z-index: 3; display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; padding: var(--safe-top) 8px 0 0; background: var(--ph-canvas); }
 .ph-list-head .phone-large-title { flex: 1; min-width: 0; padding-top: 10px; }
 .ph-list-head .ph-list-new { margin-bottom: 6px; }
 .ph-list-new:disabled { opacity: .4; }
@@ -31,7 +31,7 @@
 .ph-avatar.is-waiting::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 1.5px solid var(--terra); }
 .ph-avatar.is-running::after { content: ""; position: absolute; inset: -3.5px; border-radius: 50%; border: 2px solid var(--ok); }
 .ph-avatar.is-running::before { content: ""; position: absolute; inset: -3.5px; border-radius: 50%; border: 2px solid var(--ok); animation: ph-live-ring 1.8s cubic-bezier(.2, .7, .2, 1) infinite; pointer-events: none; }
-.ph-presence { position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--bg); background: var(--ok); }
+.ph-presence { position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--ph-canvas); background: var(--ok); }
 .ph-presence.is-busy { background: var(--terra); } .ph-presence.is-off { background: var(--line-strong); }
 .ph-presence.is-running { background: var(--ok); box-shadow: 0 0 0 2px var(--ok-soft); }
 .ph-agent-name { max-width: 66px; font-size: 11px; line-height: 1.25; font-weight: 400; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -59,11 +59,11 @@
 .tone-cat-coral  { background: #f7eeee; color: #1c1f26; border: 1px solid rgba(200, 106, 99, 0.18); }
 .tone-cat-moss   { background: #eff4ed; color: #1c1f26; border: 1px solid rgba(91, 135, 84, 0.18); }
 .tone-add { background: var(--surface-3); color: var(--text-2); border: 1px dashed var(--line-strong); }
-:root[data-theme="dark"] .tone-chief { background: #262522; color: #f2ede3; border-color: rgba(242, 237, 227, 0.16); }
-:root[data-theme="dark"] .tone-claude { background: rgba(217, 119, 87, 0.16); color: #e89074; border-color: rgba(217, 119, 87, 0.24); }
-:root[data-theme="dark"] .tone-codex { background: #2a2c30; color: #e2e4e8; border-color: rgba(255, 255, 255, 0.12); }
+:root[data-theme="dark"] .tone-chief { background: #201f2b; color: #f5f4f8; border-color: rgba(255, 255, 255, 0.14); }
+:root[data-theme="dark"] .tone-claude { background: rgba(224, 131, 100, 0.16); color: #ef9b7f; border-color: rgba(224, 131, 100, 0.24); }
+:root[data-theme="dark"] .tone-codex { background: #201f2b; color: #e8e7ef; border-color: rgba(255, 255, 255, 0.12); }
 :root[data-theme="dark"] .tone-dsh { background: rgba(96, 130, 255, 0.16); color: #9db4ff; border-color: rgba(96, 130, 255, 0.22); }
-:root[data-theme="dark"] .tone-cursor { background: #282a30; color: #eceef2; border-color: rgba(255, 255, 255, 0.14); }
+:root[data-theme="dark"] .tone-cursor { background: #201f2b; color: #f0eff5; border-color: rgba(255, 255, 255, 0.14); }
 :root[data-theme="dark"] .tone-google { background: rgba(114, 152, 232, 0.16); color: #a7c2fa; border-color: rgba(114, 152, 232, 0.22); }
 :root[data-theme="dark"] .tone-codebuddy { background: rgba(56, 128, 255, 0.16); color: #8cb8ff; border-color: rgba(56, 128, 255, 0.22); }
 :root[data-theme="dark"] .tone-teal { background: rgba(102, 163, 184, 0.16); color: #93c7d8; border-color: rgba(102, 163, 184, 0.22); }
@@ -99,10 +99,10 @@
 .ph-session-preview em.is-waiting { color: var(--warn); }
 .ph-session-preview em.is-running { color: var(--accent); }
 .ph-unread { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--unread); }
-.ph-none { padding: 40px 20px; text-align: center; color: var(--ph-gray); font-size: 15px; background: var(--bg); }
+.ph-none { padding: 40px 20px; text-align: center; color: var(--ph-gray); font-size: 15px; background: var(--ph-canvas); }
 
 /* ---------- pushed conversation ---------- */
-.app-phone .ph-push { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; min-height: 0; background: var(--bg); box-shadow: -10px 0 30px rgba(20, 22, 26, .10); will-change: transform; }
+.app-phone .ph-push { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; min-height: 0; background: var(--ph-canvas); box-shadow: -10px 0 30px rgba(20, 22, 26, .10); will-change: transform; }
 .app-phone .ph-push.is-entering { animation: ph-push-in .38s var(--ph-ease) both; }
 @keyframes ph-push-in { from { transform: translate3d(100%, 0, 0); } to { transform: none; } }
 .app-phone .ph-push.is-dragging { user-select: none; -webkit-user-select: none; }
@@ -120,25 +120,27 @@
 
 /* ---------- action sheet (portal, phone only — airy McpAddModal-matched surface) ---------- */
 .ph-action-layer { position: fixed; inset: 0; z-index: 90; display: flex; align-items: flex-end; justify-content: center; padding: 0 12px calc(12px + var(--safe-bottom)); background: color-mix(in srgb, var(--ink) 28%, transparent); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); animation: ph-fade .2s ease both; }
-:root[data-theme="dark"] .ph-action-layer { background: rgba(0, 0, 0, .54); }
+:root[data-theme="dark"] .ph-action-layer { background: rgba(0, 0, 0, .66); }
 .ph-action-sheet { width: min(100%, 420px); display: flex; flex-direction: column; gap: 8px; animation: ph-sheet-up .32s var(--ph-ease) both; }
-.ph-action-group { display: flex; flex-direction: column; border-radius: 18px; overflow: hidden; background: var(--surface); box-shadow: 0 12px 36px rgba(10, 10, 10, .14), 0 0 0 .5px var(--ph-hair); }
+.ph-action-group { display: flex; flex-direction: column; border-radius: 18px; overflow: hidden; background: var(--surface-float); box-shadow: 0 12px 36px rgba(10, 10, 10, .14), 0 0 0 .5px var(--ph-hair); }
 .ph-action-title { padding: 12px 16px; text-align: center; font-size: 12.5px; color: var(--text-3); border-bottom: .5px solid var(--ph-sep); }
 .ph-action { min-height: 52px; font-size: 16px; font-weight: 400; color: var(--text); background: none; }
 .ph-action + .ph-action { border-top: .5px solid var(--ph-sep); }
 .ph-action:active { background: var(--surface-2); }
 .ph-action.is-danger { color: var(--danger); }
-.ph-action-cancel { border-radius: 18px; font-weight: 500; color: var(--text-2); background: var(--surface); box-shadow: 0 8px 24px rgba(10, 10, 10, .10), 0 0 0 .5px var(--ph-hair); }
+.ph-action-cancel { border-radius: 18px; font-weight: 500; color: var(--text-2); background: var(--surface-float); box-shadow: 0 8px 24px rgba(10, 10, 10, .10), 0 0 0 .5px var(--ph-hair); }
 @keyframes ph-fade { from { opacity: 0; } }
 @keyframes ph-sheet-up { from { transform: translate3d(0, 100%, 0); } }
 
-/* ---------- conversation body (Alabaster Atelier: open white canvas + warm stone user bubble) ---------- */
+/* ---------- conversation body (Alabaster Atelier light / Obsidian pitch-black dark) ---------- */
 .app-phone .ph-push .chat-conv { display: flex; flex-direction: column; background: var(--surface); }
 .app-phone .ph-push .chat-scroll { padding: 14px 14px 18px !important; }
-.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15.5px; line-height: 1.62; color: var(--text); }
-.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font-size: 15.5px; line-height: 1.48; }
+.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15.5px; line-height: 1.62; color: var(--chat-ink, var(--text)); }
+.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid transparent; color: var(--text); font-size: 15.5px; line-height: 1.48; }
+:root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .chat-you,
+:root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .cx-user-bubble { background: #171620; border-color: rgba(255, 255, 255, .09); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .chat-you a, .app-phone .page.chat .chat-msg-you .cx-user-bubble a { color: inherit; text-decoration: underline; }
-.app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip { background: var(--surface); border-color: var(--line); color: var(--text); }
+.app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip { background: var(--surface-card); border-color: var(--line); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip.is-image { max-width: min(220px, 100%); }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip.is-image img { max-height: 200px; }
 .app-phone .page.chat .chat-msg-you .chat-you code { background: var(--surface-3); color: var(--text); }
@@ -146,7 +148,7 @@
 .app-phone .page.chat .cx-actions { gap: 0; }
 .app-phone .page.chat .cx-actions button { min-width: 44px !important; min-height: 44px !important; }
 /* the todo strip under the bar: one calm line */
-.app-phone .ph-push .cx-todos { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 8px 14px; background: var(--bg); border-bottom: .5px solid var(--ph-sep); }
+.app-phone .ph-push .cx-todos { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 8px 14px; background: var(--ph-canvas); border-bottom: .5px solid var(--ph-sep); }
 .app-phone .ph-push .cx-todo { width: 100%; margin: 0; display: flex; align-items: center; gap: 6px; }
 .app-phone .ph-push .cx-todo [class*="tl-chip"], .app-phone .ph-push .cx-todo .tl-start { display: none; }
 .app-phone .ph-push .cx-todo-text { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 400; color: var(--text); min-height: 36px; }
@@ -164,8 +166,9 @@
 .ph-round { flex: none; width: 44px; height: 44px; margin-bottom: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--text-2); background: var(--ph-cell); border: .5px solid var(--ph-hair); }
 .ph-round:active { transform: scale(.94); }
 .ph-round:disabled, .ph-round[aria-disabled="true"] { opacity: .45; }
-.app-phone .ph-composer .ph-field.chat-box { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 44px; padding: 0 !important; border-radius: 22px !important; background: var(--ph-cell) !important; border: .5px solid var(--ph-hair) !important; box-shadow: none !important; }
-.app-phone .ph-composer .ph-field.chat-box:focus-within { border-color: color-mix(in srgb, var(--accent) 40%, var(--ph-hair)) !important; }
+.app-phone .ph-composer .ph-field.chat-box { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 44px; padding: 0 !important; border-radius: 22px !important; background: var(--ph-field) !important; border: .5px solid var(--ph-hair) !important; box-shadow: 0 2px 8px rgba(0, 0, 0, .04) !important; }
+:root[data-theme="dark"] .app-phone .ph-composer .ph-field.chat-box { border-color: rgba(255, 255, 255, .115) !important; box-shadow: 0 4px 18px rgba(0, 0, 0, .45) !important; }
+.app-phone .ph-composer .ph-field.chat-box:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--ph-hair)) !important; }
 .ph-field-row { display: flex; align-items: flex-end; }
 .app-phone .ph-composer .chat-input { flex: 1; min-width: 0; min-height: 44px !important; max-height: 132px !important; padding: 11px 4px 11px 16px !important; font-size: 16px !important; line-height: 1.38 !important; background: none !important; border: 0 !important; resize: none; }
 .ph-send { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--on-accent); }
@@ -261,7 +264,10 @@
    white bubble nested inside it); cards inside the turn sit on the page colour so they still read as cards. */
 .app-phone .ph-push .cx-bot-turn { max-width: 100%; padding: 2px 0; border-radius: 0; background: transparent !important; border: 0; box-shadow: none; }
 .app-phone .page.chat .cx-bot-turn .chat-msg-agent .chat-text, .app-phone .page.chat .cx-bot-turn .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
-.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-group, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--bg); box-shadow: none; }
+.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-group, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
+:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .pc,
+:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .cx-group,
+:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); }
 .app-phone .ph-push .cx-bot-turn:has(.pc) { width: 100%; max-width: 100%; }
 .app-phone .ph-push .cx-bot-turn .chat-proposal, .app-phone .ph-push .cx-bot-turn .pc { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-left: 0; margin-right: 0; }
 .app-phone .ph-push .cx-bot-turn .pc-actions { flex-wrap: wrap; }
@@ -325,7 +331,8 @@
   transition: background .16s var(--ph-ease), color .16s var(--ph-ease);
 }
 .ph-seg-btn span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ph-seg-btn.is-active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-card); }
+.ph-seg-btn.is-active { background: var(--surface-card); color: var(--text); box-shadow: var(--shadow-card); }
+:root[data-theme="dark"] .ph-seg-btn.is-active { background: var(--surface-3); color: var(--text); box-shadow: none; }
 
 .ph-section-h { margin: 12px 18px 4px; font-size: 12px; font-weight: 500; color: var(--ph-gray); }
 .ph-proj-err { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 16px; padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; color: var(--danger); }
@@ -359,10 +366,15 @@
 .ph-proj-empty strong { color: var(--text); font-size: 15px; }
 
 /* Level 2 pushed project detail */
-.ph-proj-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.ph-proj-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--ph-canvas); }
 .ph-proj-bar { min-height: calc(48px + var(--safe-top)); height: auto; }
 .ph-proj-bar .phone-back { min-height: var(--tap); display: inline-flex; align-items: center; }
 .ph-proj-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+/* The body is the scroll container, so its children must keep their natural height. As flex items they default to
+   `flex-shrink: 1`, and the session list / Keeper card carry `overflow: hidden` (rounded corners), which drops their
+   automatic min-height to 0: the column then squeezed them to fit the screen, clipped the rows below the fold and left
+   the body with nothing to scroll. */
+.ph-proj-body > * { flex-shrink: 0; }
 .ph-proj-bot-card {
   min-width: 0; overflow: hidden;
   padding: 14px; border-radius: 16px; background: var(--ph-cell); border: 1px solid var(--line);
@@ -390,6 +402,9 @@
 .ph-proj-dock {
   flex: none; padding: 12px 16px calc(12px + var(--safe-bottom));
   background: var(--surface); border-top: .5px solid var(--ph-hair);
+}
+:root[data-theme="dark"] .ph-proj-dock {
+  background: var(--bg);
 }
 .ph-proj-dock.is-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .ph-proj-dock-btn { min-height: var(--tap); min-width: 0; }
@@ -545,6 +560,10 @@
   background: var(--ok-soft);
   color: var(--ok);
 }
+.ph-live-pill.is-monitoring {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .ph-live-pill.is-waiting {
   background: var(--terra-soft);
   color: var(--terra-ink);
@@ -563,7 +582,7 @@
   height: 10px;
   border-radius: 50%;
   background: var(--ok);
-  border: 2px solid var(--surface);
+  border: 2px solid var(--ph-cell);
 }
 .ph-live-corner::after {
   content: "";

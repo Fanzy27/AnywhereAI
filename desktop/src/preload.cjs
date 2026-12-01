@@ -66,7 +66,7 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','provisionServer','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])))
-contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','remove'].map(method => [method, input => call('aa:remote:' + method, input)])))
+contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 const secretCall = (method, ...args) => { const r = ipcRenderer.sendSync('aa:secrets:' + method, ...args); if (!r?.ok) throw new Error('E_SECURE_STORAGE_UNAVAILABLE'); return r.value }
 contextBridge.exposeInMainWorld('aaSecrets', {get:key=>secretCall('get',key),set:(key,value)=>secretCall('set',key,value),remove:key=>secretCall('remove',key)})
 

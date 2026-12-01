@@ -59,6 +59,13 @@
   border-color: var(--line);
   color: var(--text);
 }
+:root[data-theme="dark"] .sources-sidebar {
+  background: var(--surface-card);
+}
+:root[data-theme="dark"] .sources-connection.active {
+  background: var(--surface-3);
+  border-color: var(--line-strong);
+}
 .sources-connection span {
   display: flex;
   min-width: 0;

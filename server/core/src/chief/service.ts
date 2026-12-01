@@ -237,7 +237,7 @@ export class ChiefService {
               s.project_id, p.bot_agent_id, p.bot_session_id
          FROM sessions s
          LEFT JOIN projects p ON p.id = s.project_id AND p.status <> 'archived'
-        WHERE s.state='running' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false AND s.last_at < $1
+        WHERE s.state='running' AND COALESCE(s.working_mode, '') <> 'monitoring' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false AND s.last_at < $1
         LIMIT 200`, [cutoff])).rows
     let n = 0
     for (const r of rows) {

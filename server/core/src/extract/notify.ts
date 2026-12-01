@@ -26,7 +26,7 @@ export function emitTaskCandidate(
   events: ChiefEvents | undefined,
   candidate: Candidate,
   sourceName?: string,
-  opts?: { dedupeKey?: string },
+  opts?: { dedupeKey?: string; targetAgentId?: string | null },
 ): void {
   if (events === undefined) return
   const payload = (candidate.payload ?? {}) as { goal?: unknown; urgency?: unknown; project?: unknown }
@@ -41,8 +41,8 @@ export function emitTaskCandidate(
     `监控员提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
     '请调用 candidates_pending 一次看完当前所有待处理候选与证据（若该候选已处理或列表为空，简短带过勿重复展开；必要时用 source_query 补看前后消息）；',
     '【决策前必须先查文档库与托管项目】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档，核实是否与用户相关、已有进度及是否重复；',
-    '若归属看板中的托管项目（Managed Projects），一律调用 project_dispatch(project, goal, context, candidate=候选id, request_id) 转发给项目管家判断、加待办与路由（只转发原始诉求与线索，切勿自行编造验收条件、代加托管项目待办、直改其项目文档或绕过管家调用 agent_send；高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})）；',
-    '非托管/个人事项再决定：加入待办（candidate_to_todo(text=≤25字简短标题, notes=具体要求, done_when=[...], apply=true)，不要把长要求塞进标题或把分析过程写进详情；或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
+    '若归属看板中的托管项目（Managed Projects），一律调用 project_dispatch(project, goal, context, candidates=[候选id], request_id) 转发给项目管家判断、加待办与路由（只转发原始诉求与线索，切勿自行编造验收条件、代加托管项目待办、直改其项目文档或绕过管家调用 agent_send；高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})）；',
+    '非托管/个人事项再决定：加入待办（直接原生写待办+详情页后调 candidate_resolve(outcome="todo", doc_path=...)，或调 candidate_resolve(candidate, outcome="todo", summary=..., todo={text:≤25字短标题, notes:具体要求, done_when:[...], apply:true})）、自己安全可逆地直接执行（完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
   ].join('').slice(0, 1_000)
   events.emit({
     kind: 'task_candidate',
@@ -56,6 +56,7 @@ export function emitTaskCandidate(
       urgency,
       ...(project !== undefined ? { project } : {}),
       ...(opts?.dedupeKey ? { handoffDedupeKey: opts.dedupeKey } : {}),
+      ...(opts?.targetAgentId ? { targetAgentId: opts.targetAgentId } : {}),
       text: `${candidate.title}${goalText ? ' ' + goalText : ''}`.slice(0, 500),
     },
   })
@@ -91,6 +92,7 @@ export async function maybeEmitPendingPatchHandoff(
     sourceName?: string | undefined
     hasTaskCandidate: boolean
     pendingPatches: PendingPatchHandoffCandidate[]
+    targetAgentId?: string | null | undefined
   },
 ): Promise<boolean> {
   if (events === undefined || opts.hasTaskCandidate || opts.pendingPatches.length === 0) return false
@@ -170,6 +172,7 @@ export async function maybeEmitPendingPatchHandoff(
       confidence: top.cand.confidence,
       urgency: 'normal',
       ...(top.managed !== undefined ? { project: top.managed.id } : {}),
+      ...(opts.targetAgentId ? { targetAgentId: opts.targetAgentId } : {}),
       handoffDedupeKey: `doc_patch_handoff:${opts.windowId}`,
       text: top.cand.title.slice(0, 500),
     },

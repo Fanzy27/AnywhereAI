@@ -206,8 +206,8 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       // 4. MCP tools/list for Project Bot injects live project defaults & HIGHEST PRIORITY routing_hint
       const botTools = await mcpListFull(env, botToken)
       const sendTool = botTools.find((t) => t.name === 'agent_send')!
-      const openTool = botTools.find((t) => t.name === 'session_open')!
-      assert.ok(sendTool && openTool)
+      assert.ok(sendTool)
+      assert.equal(botTools.find((t) => t.name === 'session_open'), undefined, 'session_open merged into agent_send(open_only=true)')
       assert.ok(sendTool.description.includes('HIGHEST PRIORITY routing_hint'))
       assert.ok(sendTool.description.includes('所有项目调研和开发必须优先派给 Antigravity。'))
       assert.equal(sendTool.inputSchema.properties.agent.default, 'acp-antigravity')
@@ -216,16 +216,14 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(sendTool.inputSchema.properties.model.default, 'gemini-3-pro')
       assert.equal(sendTool.inputSchema.properties.effort.default, 'high')
       assert.equal(sendTool.inputSchema.properties.cwd.default, '/work/demo-repo')
-      assert.equal(openTool.inputSchema.properties.agent.default, 'acp-antigravity')
-      assert.equal(openTool.inputSchema.properties.permission.default, 'full')
-      assert.ok(!(openTool.inputSchema.required ?? []).includes('agent'), 'session_open.agent should be optional so project default applies')
+      assert.ok(!(sendTool.inputSchema.required ?? []).includes('agent'), 'agent_send.agent should be optional so project default applies')
 
       // Chief tools/list defaults permission to 'full'
       const chiefTools = await mcpListFull(env, chiefToken)
       const chiefSend = chiefTools.find((t) => t.name === 'agent_send')!
       assert.equal(chiefSend.inputSchema.properties.permission.default, 'full')
 
-      // 5. Project Bot calls agent_send & session_open OMITTING agent/permission/writes/mode_id/model/effort
+      // 5. Project Bot calls agent_send (and open_only=true) OMITTING agent/permission/writes/mode_id/model/effort
       //    Must inherit Antigravity + full + turbo + gemini-3-pro + high (NEVER degrade to writes=false or Claude)
       const execOpens = () => opens.filter((o) => o.agentId !== prj.botAgentId)
       const sendOut = await mcpCall(env, botToken, 'agent_send', {
@@ -241,7 +239,8 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(execOpens()[0].model, 'gemini-3-pro')
       assert.equal(execOpens()[0].effort, 'high')
 
-      const openOut = await mcpCall(env, botToken, 'session_open', {
+      const openOut = await mcpCall(env, botToken, 'agent_send', {
+        open_only: true,
         title: 'Second session',
         request_id: 'req-pbot-open-1',
       })
@@ -265,13 +264,14 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(execOpens().at(-1).modeId, 'turbo', 'legacy writes:true on agent_send must keep project default_mode turbo')
       assert.equal(execOpens().at(-1).writes, true)
 
-      const legacyOpen = await mcpCall(env, botToken, 'session_open', {
+      const legacyOpen = await mcpCall(env, botToken, 'agent_send', {
+        open_only: true,
         title: 'Legacy writes true open',
         writes: true,
         request_id: 'req-pbot-legacy-writes-open',
       })
       assert.equal(legacyOpen.ok, true, JSON.stringify(legacyOpen))
-      assert.equal(execOpens().at(-1).permissionMode, 'full', 'legacy writes:true on session_open must inherit project full default')
+      assert.equal(execOpens().at(-1).permissionMode, 'full', 'legacy writes:true on open_only must inherit project full default')
       assert.equal(execOpens().at(-1).modeId, 'turbo')
 
       // Direct REST openSession with legacy `writes: true` inside a `full`-default project must also preserve `full`
@@ -283,7 +283,8 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(execOpens().at(-1).modeId, 'turbo')
 
       // Explicit `writes: false` still forces read-only, and explicit `permission: 'write'` still selects write
-      const explicitRo = await mcpCall(env, botToken, 'session_open', {
+      const explicitRo = await mcpCall(env, botToken, 'agent_send', {
+        open_only: true,
         title: 'Explicit read-only',
         writes: false,
         request_id: 'req-pbot-explicit-ro',
@@ -292,7 +293,8 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(execOpens().at(-1).permissionMode, 'read')
       assert.equal(execOpens().at(-1).writes, false)
 
-      const explicitWrite = await mcpCall(env, botToken, 'session_open', {
+      const explicitWrite = await mcpCall(env, botToken, 'agent_send', {
+        open_only: true,
         title: 'Explicit write tier',
         permission: 'write',
         request_id: 'req-pbot-explicit-write',

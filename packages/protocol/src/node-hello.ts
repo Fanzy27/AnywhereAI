@@ -6,6 +6,7 @@
  */
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, JsonObject, Seq } from './common.ts'
+import { WorkingModeSchema } from './background-tasks.ts'
 
 export const PlatformSchema = z.enum(['macos', 'windows', 'linux', 'android', 'ios', 'web'])
 export const DeviceStateSchema = z.enum(['online', 'intermittent', 'offline'])
@@ -122,6 +123,8 @@ export type PathsPolicy = z.infer<typeof PathsPolicySchema>
 export const LiveSessionReportSchema = looseObject({
   sessionId: Id,
   state: z.enum(['running', 'waiting_user']),
+  workingMode: WorkingModeSchema.optional(),
+  activeTasks: z.number().int().min(0).optional(),
   engineRef: z.string().max(500).optional(),
   startedBy: z.enum(['you', 'chief', 'device']).optional(),
   pendingRequests: z.number().int().min(0).optional(),

@@ -11,6 +11,7 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  BackgroundTaskTracker,
   boundText,
   canonicalizeToolStart,
   compactDiffToHunks,
@@ -25,6 +26,13 @@ import {
 import { clip, isObj, readJsonlWindow, readPossiblyZstText, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession } from './types.ts'
 import type { ExternalRunState, ImportedHistoryBatch } from '../adapters/types.ts'
+import {
+  detectBackgroundToolLaunch,
+  detectBackgroundTaskStopCall,
+  extractBackgroundTaskIdFromResult,
+  parseTaskNotificationXml,
+  type BackgroundToolHint,
+} from '../adapters/background-helpers.ts'
 
 const MAX_IMPORT_FILE_BYTES = 24 * 1024 * 1024 // 24 MiB safety ceiling per transcript
 const MAX_IMPORT_LONG_TEXT = 180_000
@@ -35,11 +43,12 @@ const MAX_IMPORT_DIFF_SIDE = 48_000
 const MAX_IMPORT_DIFF_TOTAL = 160_000
 const MAX_IMPORT_DIFF_FILES = 200
 const MAX_IMPORT_PAGE_BYTES = 700_000
-const CLAUDE_SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted']
+const CLAUDE_SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', '<task-notification', 'Caveat:', '[Request interrupted']
 const CODEX_NOISE_PREFIXES = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
 
 /** Recency ceilings guarding against crashed/abandoned external processes without terminal markers (Orca pattern). */
 export const TRANSCRIPT_RUNNING_RECENCY_MS = 5 * 60_000
+export const BG_MONITORING_RECENCY_MS = 30 * 60_000
 export const CODEX_TASK_RUNNING_RECENCY_MS = 10 * 60_000
 export const ANTIGRAVITY_DB_RUNNING_RECENCY_MS = 15 * 60_000
 export const CLAUDE_TERMINAL_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'stop_sequence', 'refusal'])
@@ -91,7 +100,7 @@ export function hasOpenRootTurn(events: readonly SessionEventDraft[]): boolean {
   let open = false
   for (const ev of events) {
     if (Array.isArray(ev.agentPath) && ev.agentPath.length > 0) continue
-    if (ev.kind === 'turn_started') open = true
+    if (ev.kind === 'turn_started' || ev.kind === 'turn_yielded') open = true
     else if (ev.kind === 'turn_ended') open = false
   }
   return open
@@ -397,6 +406,11 @@ export function finalizeImportedEvents(
     if (isRoot && ev.kind === 'turn_started') {
       if (openTurn) continue
       openTurn = true
+      pushReal(ev)
+      continue
+    }
+    if (isRoot && ev.kind === 'turn_yielded') {
+      if (!openTurn) openTurn = true
       pushReal(ev)
       continue
     }
@@ -803,6 +817,11 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   let lastAt: number | undefined
   let openTurn = false
   let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
+  let yieldedMonitoring = false
+  const bgTracker = new BackgroundTaskTracker()
+  const pendingBgTools = new Map<string, BackgroundToolHint>()
+  const toolUseToTaskId = new Map<string, string>()
+  const pendingStopTools = new Map<string, string>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -822,6 +841,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
     try { rec = JSON.parse(trimmed) } catch { continue }
     if (!isObj(rec)) continue
     if (rec['isSidechain'] === true) continue
+    if (rec['isMeta'] === true || rec['isSynthetic'] === true || rec['isCompactSummary'] === true) continue
 
     const type = str(rec['type'])
     cwd ??= str(rec['cwd'])
@@ -840,7 +860,102 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
       continue
     }
     if (type === 'api-request') {
-      if (openTurn) turnLifecycle = 'working'
+      if (openTurn) {
+        turnLifecycle = 'working'
+        yieldedMonitoring = false
+      }
+      continue
+    }
+    if (type === 'system') {
+      const sub = str(rec['subtype'])
+      if (sub === 'task_started' && str(rec['task_id'])) {
+        const taskId = str(rec['task_id'])!
+        const rawType = str(rec['task_type'])
+        const toolUseId = str(rec['tool_use_id'])
+        const hint = toolUseId ? pendingBgTools.get(toolUseId) : undefined
+        if (toolUseId) {
+          pendingBgTools.delete(toolUseId)
+          const prevFallbackId = toolUseToTaskId.get(toolUseId)
+          if (prevFallbackId && prevFallbackId !== taskId && bgTracker.has(prevFallbackId)) {
+            const retireEv = { kind: 'task_ended', taskId: prevFallbackId, status: 'stopped' as const }
+            bgTracker.apply({ ...retireEv, receivedAt: at })
+            emit(retireEv, at)
+          }
+          toolUseToTaskId.set(toolUseId, taskId)
+        }
+        const taskType = rawType === 'monitor' || rawType === 'tool'
+          ? 'tool'
+          : rawType === 'workflow' || rawType === 'local_workflow'
+            ? 'workflow'
+            : rawType === 'local_bash' || rawType === 'bash' || rawType === 'shell' || rawType === 'background_shell'
+              ? 'shell'
+              : rawType && rawType.includes('agent')
+                ? 'agent'
+                : (hint?.taskType ?? 'other')
+        const isBg = rec['background'] === true || rec['is_backgrounded'] === true || rawType === 'monitor' || taskType === 'workflow' || hint !== undefined
+        const persistent = rec['persistent'] === true || hint?.persistent === true
+        const desc = str(rec['description']) ?? hint?.description
+        const ev = {
+          kind: 'task_started',
+          taskId,
+          taskType,
+          ...(rawType ? { nativeType: rawType.slice(0, 100) } : hint?.nativeType ? { nativeType: hint.nativeType } : {}),
+          ...(desc ? { description: desc.slice(0, 2_000) } : {}),
+          ...(toolUseId ? { toolCallId: toolUseId } : {}),
+          background: isBg,
+          ...(persistent ? { persistent: true } : {}),
+        }
+        bgTracker.apply({ ...ev, receivedAt: at })
+        emit(ev, at)
+      } else if (sub === 'task_notification' && str(rec['task_id'])) {
+        const taskId = str(rec['task_id'])!
+        const st = str(rec['status'])?.toLowerCase()
+        if (st === 'running' || st === 'in_progress' || st === 'event' || st === 'update') {
+          const desc = str(rec['description']) ?? str(rec['summary'])
+          const ev = {
+            kind: 'task_updated',
+            taskId,
+            status: 'running',
+            ...(desc ? { description: desc } : {}),
+          }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        } else {
+          const finalStatus = st === 'completed' || st === 'done'
+            ? 'completed'
+            : st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled'
+              ? 'stopped'
+              : 'failed'
+          const ev = { kind: 'task_ended', taskId, status: finalStatus, ...(str(rec['summary']) ? { summary: str(rec['summary']) } : {}) }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        }
+      } else if (sub === 'task_updated' && str(rec['task_id'])) {
+        const taskId = str(rec['task_id'])!
+        const st = str(rec['status'])?.toLowerCase()
+        if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
+          const finalStatus = st === 'completed' || st === 'done'
+            ? 'completed'
+            : st === 'failed' || st === 'error'
+              ? 'failed'
+              : 'stopped'
+          const ev = { kind: 'task_ended', taskId, status: finalStatus, ...(str(rec['summary']) ? { summary: str(rec['summary']) } : {}) }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        } else {
+          const desc = str(rec['description']) ?? str(rec['summary'])
+          const ev = {
+            kind: 'task_updated',
+            taskId,
+            ...(st ? { status: st } : {}),
+            ...(desc ? { description: desc } : {}),
+            ...(rec['background'] === true || rec['is_backgrounded'] === true ? { background: true } : {}),
+            ...(rec['persistent'] === true ? { persistent: true } : {}),
+          }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        }
+      }
       continue
     }
 
@@ -872,15 +987,67 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           result: tr['is_error'] === true ? 'failed' : 'ok',
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
         }, at)
+        const bgHint = pendingBgTools.get(callId)
+        if (tr['is_error'] === true) {
+          pendingBgTools.delete(callId)
+        } else if (bgHint) {
+          const parsedTid = extractBackgroundTaskIdFromResult(tr['content'], rawOut)
+          if (parsedTid && !bgTracker.has(parsedTid) && !toolUseToTaskId.has(callId)) {
+            toolUseToTaskId.set(callId, parsedTid)
+            const ev = {
+              kind: 'task_started',
+              taskId: parsedTid,
+              taskType: bgHint.taskType,
+              ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
+              ...(bgHint.description ? { description: bgHint.description } : {}),
+              toolCallId: callId,
+              background: true,
+              ...(bgHint.persistent ? { persistent: true } : {}),
+            }
+            bgTracker.apply({ ...ev, receivedAt: at })
+            emit(ev, at)
+          }
+        }
+        const stopTarget = pendingStopTools.get(callId)
+        pendingStopTools.delete(callId)
+        if (stopTarget && tr['is_error'] !== true && bgTracker.has(stopTarget)) {
+          const ev = { kind: 'task_ended', taskId: stopTarget, status: 'stopped' as const }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        }
         turnLifecycle = 'working'
+        yieldedMonitoring = false
       }
       const userText = textParts.join('\n').trim()
       if (userText.startsWith('[Request interrupted')) {
         if (openTurn) {
-          emit({ kind: 'turn_ended', outcome: { kind: 'interrupted' } }, at)
+          emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } }, at)
           openTurn = false
         }
         turnLifecycle = 'interrupted'
+        yieldedMonitoring = false
+        continue
+      }
+      const taskNotif = parseTaskNotificationXml(userText)
+      if (taskNotif) {
+        if (taskNotif.status === 'completed' || taskNotif.status === 'failed' || taskNotif.status === 'stopped') {
+          const ev = {
+            kind: 'task_ended',
+            taskId: taskNotif.taskId,
+            status: taskNotif.status,
+            ...(taskNotif.summary ? { summary: taskNotif.summary } : {}),
+          }
+          bgTracker.apply({ ...ev, receivedAt: at })
+          emit(ev, at)
+        }
+        if (openTurn) {
+          emit({ kind: 'turn_active' }, at)
+        } else {
+          emit({ kind: 'turn_started', trigger: 'task_notification' }, at)
+          openTurn = true
+        }
+        turnLifecycle = 'working'
+        yieldedMonitoring = false
         continue
       }
       if (
@@ -891,9 +1058,10 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
       ) {
         firstUser ??= userText
         emit({ kind: 'user_message', input: userText, evidence: 'conversation' }, at)
-        emit({ kind: 'turn_started' }, at)
+        emit({ kind: 'turn_started', trigger: 'user' }, at)
         openTurn = true
         turnLifecycle = 'working'
+        yieldedMonitoring = false
       }
       continue
     }
@@ -924,6 +1092,10 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
             const callId = String(block['id'] ?? `tu-${seq}`)
             const toolName = String(block['name'] ?? 'tool')
             const inputObj = block['input']
+            const bgHint = detectBackgroundToolLaunch(callId, toolName, inputObj)
+            if (bgHint) pendingBgTools.set(callId, bgHint)
+            const stopTarget = detectBackgroundTaskStopCall(toolName, inputObj)
+            if (stopTarget) pendingStopTools.set(callId, stopTarget)
             const canon = canonicalizeToolStart(toolName, inputObj)
             const inputStr = inputObj !== undefined && inputObj !== null ? JSON.stringify(inputObj) : undefined
             emit({
@@ -962,16 +1134,26 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
         }
       }
       const cls = classifyClaudeAssistantLifecycle(msg)
-      if (cls !== undefined) turnLifecycle = cls
+      if (cls === 'completed' && bgTracker.hasFiniteBackgroundWork()) {
+        const yieldMode = bgTracker.finiteLiveness() === 'working' ? 'background_agent' : 'monitoring'
+        emit({ kind: 'turn_yielded', mode: yieldMode, activeTasks: bgTracker.finiteBackgroundCount() }, at)
+        yieldedMonitoring = yieldMode === 'monitoring'
+        turnLifecycle = 'working'
+      } else if (cls !== undefined) {
+        yieldedMonitoring = false
+        turnLifecycle = cls
+      }
     }
   }
 
   const now = opts.now ?? Date.now()
   const fileMtimeMs = opts.fileMtimeMs ?? safeStatMtimeMs(file)
-  const isRecent = isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
+  const hasBgMonitor = bgTracker.hasFiniteBackgroundWork()
+  const recencyWindow = hasBgMonitor ? BG_MONITORING_RECENCY_MS : TRANSCRIPT_RUNNING_RECENCY_MS
+  const isRecent = isFreshExternalActivity(now, recencyWindow, fileMtimeMs, lastAt)
   const keepOpen = opts.externalState === 'running'
     || opts.externalState === 'waiting_user'
-    || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
+    || (opts.externalState === undefined && (turnLifecycle === 'working' || hasBgMonitor) && openTurn && isRecent)
 
   const abnormalEof = !keepOpen && openTurn && turnLifecycle === 'working' && !isRecent
   const finalized = finalizeImportedEvents(events, {
@@ -985,6 +1167,9 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   const externalState: ExternalRunState = inProgress
     ? (opts.externalState === 'waiting_user' ? 'waiting_user' : 'running')
     : 'idle'
+  const workingMode = inProgress && yieldedMonitoring && bgTracker.finiteLiveness() === 'monitoring'
+    ? ('monitoring' as const)
+    : undefined
   const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
@@ -996,6 +1181,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
     ...(lastAt !== undefined ? { lastAt } : {}),
     inProgress,
     externalState,
+    ...(workingMode ? { workingMode } : {}),
     ...paged,
   }
 }
@@ -1490,6 +1676,11 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
             ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
             ...(diffs.length > 0 ? { diff: diffs } : {}),
           }, at)
+          emitAttached({
+            kind: 'task_ended',
+            taskId: tid,
+            status: failed ? 'failed' : 'completed',
+          }, at)
         }
       }
       continue
@@ -1571,6 +1762,15 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
           // will attach `tool_call_ended` at `(lastRealSeq, index: 1..k)` without shifting `nextRealSeq`.
           openBgTasks.set(bgIds[0]!, { callId: pending.callId, toolName: pending.toolName, argsObj: pending.argsObj })
           emit({
+            kind: 'task_started',
+            taskId: bgIds[0]!,
+            taskType: 'shell',
+            nativeType: 'background_shell',
+            description: pending.toolName,
+            toolCallId: pending.callId,
+            background: true,
+          }, at)
+          emit({
             kind: 'tool_call_progress',
             callId: pending.callId,
             ...(bounded ? { output: bounded } : {}),
@@ -1602,7 +1802,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
         now,
       })
     : undefined
-  const recentTranscript = isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
+  const recentTranscript = isFreshExternalActivity(now, openBgTasks.size > 0 ? BG_MONITORING_RECENCY_MS : TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
   const newTurnAfterDb = lastUserAt !== undefined && summaryMeta?.lastAt !== undefined && lastUserAt > summaryMeta.lastAt + 1_000
   const transcriptActiveNow = (transcriptWorking || pendingCalls.length > 0 || openBgTasks.size > 0) && openTurn && recentTranscript
   const resolvedState: ExternalRunState = opts.externalState
@@ -1651,6 +1851,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   const effectiveLastAt = Math.max(lastAt ?? 0, summaryMeta?.lastAt ?? 0) || undefined
+  const workingMode = inProgress && openBgTasks.size > 0 && hasFinalReplyAfterTools ? ('monitoring' as const) : undefined
   return {
     ...(finalTitle ? { title: finalTitle } : {}),
     ...(normCwd ? { cwd: normCwd } : {}),
@@ -1659,6 +1860,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     ...(effectiveLastAt !== undefined ? { lastAt: effectiveLastAt } : {}),
     inProgress,
     externalState,
+    ...(workingMode ? { workingMode } : {}),
     ...paged,
   }
 }

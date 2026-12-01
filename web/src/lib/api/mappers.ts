@@ -7,7 +7,7 @@ import type {
   ProjectAutonomyMode, ProjectBoard, ProjectPermission, ProjectPin, ProjectStats, ProjectStatus, ProjectStatusMeta, ProjectView,
   Session, Task, TaskState, Tier,
 } from '../../data/types'
-import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, DeliveryMode, SessionMeta, SlashCommandDecl } from './protocol'
+import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode, SessionMeta, SlashCommandDecl, WorkingMode } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
@@ -23,6 +23,7 @@ const iso = (ms: number | undefined): string => new Date(ms ?? 0).toISOString()
 export interface HubDeviceMeta {
   transport?: string
   sshHost?: string
+  sshUser?: string
   relayedBy?: string
   remoteHostname?: string
   remoteHome?: string
@@ -34,7 +35,7 @@ export interface HubDevice { id: string; name: string; platform: string; created
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
-export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastReadAt?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin }
+export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastReadAt?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin; workingMode?: WorkingMode; backgroundTasks?: BackgroundTaskSummary[] }
 export type MappedSession = Session & SessionExtras
 
 /** Declared tools as the UI `Device` can hold them (`{name, tier}`); unknown/blank entries are dropped. */
@@ -160,6 +161,8 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.modeId ? { modeId: s.modeId } : {}),
     ...(Array.isArray(s.availableModes) ? { availableModes: s.availableModes } : {}),
     ...(Array.isArray(s.commands) ? { commands: s.commands } : {}),
+    ...(s.workingMode ? { workingMode: s.workingMode } : {}),
+    ...(Array.isArray(s.backgroundTasks) && s.backgroundTasks.length > 0 ? { backgroundTasks: s.backgroundTasks } : {}),
   }
 }
 

@@ -73,6 +73,7 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   task_done: { priority: 50, wake: false },
   acceptance_decided: { priority: 90, wake: true },
   project_escalation: { priority: 70, wake: true },
+  bot_notice: { priority: 70, wake: true },
   reminder_due: { priority: 80, wake: true },
   todo_due: { priority: 75, wake: true },
   calendar_soon: { priority: 70, wake: true },

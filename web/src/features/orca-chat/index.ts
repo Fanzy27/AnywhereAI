@@ -1,6 +1,7 @@
 export { OrcaTranscript } from './OrcaTranscript'
 export type { OrcaTranscriptProps } from './OrcaTranscript'
 export { OrcaDockedTaskList } from './OrcaDockedTaskList'
+export { OrcaBackgroundTasksStrip } from './OrcaBackgroundTasksStrip'
 export { OrcaJumpToLatest } from './OrcaJumpToLatest'
 export { OrcaMessageRail } from './OrcaMessageRail'
 export type { RailTurnItem } from './OrcaMessageRail'

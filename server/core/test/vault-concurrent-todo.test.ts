@@ -261,15 +261,77 @@ async function setupProjectE2e(): Promise<E2eHarness> {
   }
 }
 
-test('E2E: interleaved native edit (local replace + full save) overlapping two consecutive project_todo_add calls preserves BOTH todos, detail docs, and file edit in DB and disk', async () => {
+async function commitServerTodo(
+  h: E2eHarness,
+  opts: { text: string; prio?: string; notes?: string },
+): Promise<{ ok: boolean; todo_id?: string; revision?: number; detail_doc?: string; code?: string; details?: any }> {
+  const slug = `todo-${randomUUID().slice(0, 8)}`
+  const todoId = `td_${slug.slice(-8)}`
+  const detailPath = `projects/anywhereai/${slug}`
+  const prioTag = opts.prio ? ` @prio(${opts.prio})` : ''
+  const detailBody = [
+    '---',
+    'type: note',
+    'created: 2026-12-01',
+    '---',
+    `# ${opts.text}`,
+    '',
+    '## 背景与说明',
+    opts.notes ?? opts.text,
+    '',
+    '## 关联文档',
+    '- [[projects/anywhereai]]',
+    '',
+  ].join('\n')
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const cur = (await h.env.http('GET', '/api/v1/docs/projects/anywhereai')).body.doc
+    const body = String(cur.body)
+    const sectionIdx = body.indexOf('## 待办')
+    const nextSec = sectionIdx >= 0 ? body.indexOf('\n## ', sectionIdx + 5) : -1
+    const todoLine = `- [ ] ${opts.text} [[${detailPath}|详情]]${prioTag} <!-- todo:${todoId} by=agent -->`
+    const updated = nextSec >= 0
+      ? body.slice(0, nextSec).trimEnd() + '\n' + todoLine + '\n\n' + body.slice(nextSec + 1)
+      : body.trimEnd() + '\n' + todoLine + '\n'
+    const res = await h.env.http('POST', '/api/v1/docs/commit', {
+      body: {
+        session: 'ui',
+        lang: 'zh',
+        description: `server todo (${slug})`,
+        writes: [
+          { path: detailPath, body: detailBody, base_revision: 0 },
+          { path: 'projects/anywhereai', body: updated, base_revision: cur.revision },
+        ],
+      },
+    })
+    if (res.status === 200 && res.body.ok) {
+      await (h.env.core.vault as any).syncFromDbOnce()
+      const after = (await h.env.http('GET', '/api/v1/docs/projects/anywhereai')).body.doc
+      const parsed = parseTodos('projects/anywhereai', after.body, { defaultProject: 'anywhereai' })
+      const added = parsed.find((t) => t.text.includes(opts.text))
+      return { ok: true, todo_id: added?.id, revision: after.revision, detail_doc: detailPath }
+    }
+    if (res.body?.code !== 'E_CONFLICT') {
+      return { ok: false, code: res.body?.code ?? 'E_CONFLICT', details: res.body }
+    }
+  }
+  return { ok: false, code: 'E_CONFLICT' }
+}
+
+test('E2E: interleaved native edit (local replace + full save) overlapping two consecutive server-side todo commits preserves BOTH todos, detail docs, and file edit in DB and disk', async () => {
   const h = await setupProjectE2e()
   try {
+    // Verify retired project_todo_add MCP tool is removed
+    const retired = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', { text: 'retired' })
+    assert.equal(retired.ok, false)
+    assert.equal(retired.code, 'E_UNSUPPORTED_METHOD')
+
     let todo1: any
     let todo2: any
 
     // Simulate the exact field race:
     // 1. Native `edit` reads rev 1 (PROJECT_DOC) into memory and prepares its local replacement.
-    // 2. BEFORE `edit` writes back and observes, TWO `project_todo_add` calls commit consecutive
+    // 2. BEFORE `edit` writes back and observes, TWO server-side todo commits bump consecutive
     //    revisions (rev 2 and rev 3) with companion detail docs (projects/anywhereai/todo-*.md).
     // 3. `edit` writes its stale whole-file replacement back to disk and fires tools/post-execute.
     const editDecision = await h.nativeEdit(
@@ -278,22 +340,18 @@ test('E2E: interleaved native edit (local replace + full save) overlapping two c
       '基线状态：文件工具已完成局部替换保存。',
       {
         beforeWriteHook: async () => {
-          todo1 = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
+          todo1 = await commitServerTodo(h, {
             text: '修复并发覆盖导致待办行丢失（1）',
             prio: 'high',
             notes: '复现并验证 rev+1 与详情文档同步落盘。',
-            acceptance: ['DB 与磁盘均保留该待办行'],
-            request_id: 'e2e_todo_1',
           })
           assert.equal(todo1.ok, true, JSON.stringify(todo1))
           assert.ok(todo1.detail_doc)
 
-          todo2 = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
+          todo2 = await commitServerTodo(h, {
             text: '修复并发覆盖导致待办行丢失（2）',
             prio: 'medium',
             notes: '连续两次追加，验证修订号连续递增且不丢失。',
-            acceptance: ['连续两条待办均保留'],
-            request_id: 'e2e_todo_2',
           })
           assert.equal(todo2.ok, true, JSON.stringify(todo2))
           assert.equal(todo2.revision, todo1.revision + 1, 'two consecutive todo appends produce consecutive revisions')
@@ -336,17 +394,16 @@ test('E2E: interleaved native edit (local replace + full save) overlapping two c
   }
 })
 
-test('E2E: stale whole-file write after read + project_todo_add merges cleanly instead of clobbering the appended todo', async () => {
+test('E2E: stale whole-file write after read + server todo commit merges cleanly instead of clobbering the appended todo', async () => {
   const h = await setupProjectE2e()
   try {
     // 1. Agent reads projects/anywhereai.md (records lastSeen)
     const seenV1 = await h.nativeRead(h.docFile)
 
-    // 2. project_todo_add appends a new todo (bumps DB + disk)
-    const added = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
+    // 2. Server-side commit appends a new todo (bumps DB + disk)
+    const added = await commitServerTodo(h, {
       text: '补充整篇保存防覆盖测试',
       notes: '防止旧内容整篇写回把刚加的待办挤掉。',
-      request_id: 'e2e_stale_write_todo',
     })
     assert.equal(added.ok, true, JSON.stringify(added))
 
@@ -362,14 +419,14 @@ test('E2E: stale whole-file write after read + project_todo_add merges cleanly i
     const diskBody = await readFile(h.docFile, 'utf8')
     assert.equal(diskBody, dbBody)
     assert.ok(dbBody.includes('补充日志（基于旧内容整篇保存）'), 'whole-file write edit preserved')
-    assert.ok(dbBody.includes(added.todo_id), 'project_todo_add line preserved across stale whole-file write')
+    assert.ok(dbBody.includes(added.todo_id), 'server todo line preserved across stale whole-file write')
     assert.deepEqual(h.env.core.vault!.diagnostics(), [])
   } finally {
     await h.cleanup()
   }
 })
 
-test('E2E: reverse race (disk edited BEFORE project_todo_add commits, before observe arrives) + concurrent todo-section appends preserve both sides', async () => {
+test('E2E: reverse race (disk edited BEFORE server todo commits, before observe arrives) + concurrent todo-section appends preserve both sides', async () => {
   const h = await setupProjectE2e()
   try {
     const baseBody = await readFile(h.docFile, 'utf8')
@@ -382,19 +439,18 @@ test('E2E: reverse race (disk edited BEFORE project_todo_add commits, before obs
       )
     await writeFile(h.docFile, diskEdited, 'utf8')
 
-    // Now project_todo_add commits on Core while disk has the uncommitted edit!
-    const added = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
+    // Now server-side todo commits on Core while disk has the uncommitted edit!
+    const added = await commitServerTodo(h, {
       text: '反向竞态工具待办',
       notes: '验证 syncFromDbOnce 三方合并落盘且返回前确认磁盘存在。',
-      request_id: 'e2e_reverse_race',
     })
     assert.equal(added.ok, true, JSON.stringify(added))
 
-    // Immediately after project_todo_add returns ok:true, BOTH the uncommitted disk edit AND the new todo MUST be on disk!
+    // Immediately after syncFromDbOnce completes, BOTH the uncommitted disk edit AND the new todo MUST be on disk!
     const diskRightAfterTodo = await readFile(h.docFile, 'utf8')
     assert.ok(diskRightAfterTodo.includes('基线状态：先落盘的本地编辑。'), 'uncommitted file edit preserved on disk')
     assert.ok(diskRightAfterTodo.includes('- [ ] 文件工具追加的待办'), 'file-added todo preserved on disk')
-    assert.ok(diskRightAfterTodo.includes(added.todo_id), 'tool-added todo confirmed on disk before ok:true')
+    assert.ok(diskRightAfterTodo.includes(added.todo_id!), 'tool-added todo confirmed on disk')
 
     // Now the delayed observe for the file edit arrives at Core
     const obs = await h.dev.rpc('core.vault.observe', {
@@ -409,14 +465,14 @@ test('E2E: reverse race (disk edited BEFORE project_todo_add commits, before obs
     assert.equal(finalDisk, finalDb)
     assert.ok(finalDb.includes('基线状态：先落盘的本地编辑。'))
     assert.ok(finalDb.includes('- [ ] 文件工具追加的待办'))
-    assert.ok(finalDb.includes(added.todo_id))
+    assert.ok(finalDb.includes(added.todo_id!))
     assert.deepEqual(h.env.core.vault!.diagnostics(), [])
   } finally {
     await h.cleanup()
   }
 })
 
-test('E2E: simultaneous Promise.all stress (interleaved file edits + project_todo_add) loses zero writes across 5 rounds', async () => {
+test('E2E: simultaneous Promise.all stress (interleaved file edits + server todo commits) loses zero writes across 5 rounds', async () => {
   const h = await setupProjectE2e()
   try {
     const addedTodoIds: string[] = []
@@ -424,16 +480,15 @@ test('E2E: simultaneous Promise.all stress (interleaved file edits + project_tod
       const prevStatus = i === 1 ? '基线状态：等待排查。' : `基线状态：第 ${i - 1} 轮编辑。`
       const nextStatus = `基线状态：第 ${i} 轮编辑。`
       const [todoRes, editRes] = await Promise.all([
-        mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
+        commitServerTodo(h, {
           text: `并发压测待办 #${i}`,
           notes: `第 ${i} 轮并发验证`,
-          request_id: `e2e_parallel_${i}`,
         }),
         h.nativeEdit(h.docFile, prevStatus, nextStatus),
       ])
       assert.equal(todoRes.ok, true, `round ${i} todo failed: ${JSON.stringify(todoRes)}`)
       assert.equal(editRes.kind, 'allow', `round ${i} edit failed: ${JSON.stringify(editRes)}`)
-      addedTodoIds.push(todoRes.todo_id)
+      addedTodoIds.push(todoRes.todo_id!)
     }
 
     const finalDb = (await h.env.http('GET', '/api/v1/docs/projects/anywhereai')).body.doc.body
@@ -450,7 +505,7 @@ test('E2E: simultaneous Promise.all stress (interleaved file edits + project_tod
   }
 })
 
-test('E2E: true overlapping conflict never overwrites DB, and project_todo_add refuses ok:true + reverts orphan detail doc when disk cannot mirror', async () => {
+test('E2E: true overlapping conflict never overwrites DB and never clobbers unmergeable local disk rewrite', async () => {
   const h = await setupProjectE2e()
   try {
     // Part A: overlapping observe() on the exact same line must reject with E_CONFLICT instead of clobbering DB
@@ -479,8 +534,7 @@ test('E2E: true overlapping conflict never overwrites DB, and project_todo_add r
     const dbStillUi = (await h.env.http('GET', '/api/v1/docs/projects/anywhereai')).body.doc.body
     assert.ok(dbStillUi.includes('基线状态：UI 修改版本。'), 'overlapping edit must NOT overwrite DB')
 
-    // Part B: unmergeable local disk rewrite removes the ## 待办 section so syncFromDbOnce cannot merge ->
-    // project_todo_add MUST fail (never return ok:true) AND revert its changeset so no orphan detail doc remains!
+    // Part B: unmergeable local disk rewrite stays preserved untouched during syncFromDbOnce
     const unmergeableDisk = [
       '---',
       'type: project',
@@ -496,26 +550,8 @@ test('E2E: true overlapping conflict never overwrites DB, and project_todo_add r
       '',
     ].join('\n')
     await writeFile(h.docFile, unmergeableDisk, 'utf8')
-
-    const failedTodo = await mcpCall(h.env, h.projectBotToken, 'project_todo_add', {
-      text: '磁盘不可合并时绝不能误报成功',
-      notes: '此详情文档应随回滚一起清理，不留孤儿文件。',
-      request_id: 'e2e_unmergeable_guard',
-    })
-    assert.equal(failedTodo.ok, false, `must not report ok:true when disk cannot confirm todo: ${JSON.stringify(failedTodo)}`)
-    assert.equal(failedTodo.code, 'E_CONFLICT')
-    assert.equal(failedTodo.details?.diskVerified, false)
-    assert.equal(failedTodo.details?.reverted, true)
-
-    // External conflicting disk edit stays preserved untouched (never silently clobbered)
+    await (h.env.core.vault as any).syncFromDbOnce()
     assert.equal(await readFile(h.docFile, 'utf8'), unmergeableDisk)
-    // No orphan detail doc left behind in DB
-    const detailList = (await h.env.http('GET', '/api/v1/docs?prefix=projects/anywhereai/')).body.docs as any[]
-    assert.equal(
-      detailList.filter((d) => String(d.path).startsWith('projects/anywhereai/todo-')).length,
-      0,
-      'rolled-back todo must not leave orphan detail docs',
-    )
   } finally {
     await h.cleanup()
   }

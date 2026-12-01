@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchProjectBots, isProjectBot, makeCreateBot, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, isLegacyChiefInstructions, isProjectBot, makeCreateBot, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -637,6 +637,101 @@ test('makeCreateBot forwards projectMeta to buildProjectBotInstructions and ensu
   assert.equal(calls[0]!.payload.brief, PROJECT_BOT_BRIEF)
   assert.equal(calls[0]!.payload.instructions, '项目管家指令(Demo App -> projects/demo-app)\n\n职责：项目管家')
   assert.deepEqual(mounted, [{ botId: 'pbot-99', meta: projectMeta }])
+})
+
+test('makeCreateBot uses buildSubordinateBotInstructions for custom bots (never leaking Chief instructions)', async () => {
+  const calls: Array<{ endpoint: string; payload: any }> = []
+  const api = async (endpoint: string, payload: any = {}) => {
+    calls.push({ endpoint, payload })
+    return { id: 'bot-sub-1', name: payload.name, role: payload.role, brief: payload.brief, sessionId: 'sess-sub-1' }
+  }
+  const createBot = makeCreateBot({
+    api,
+    ensureBotTools: async () => {},
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: '你是 AnywhereAI 的个人助理 Anywhere（系统内部角色名 Chief）',
+    buildSubordinateBotInstructions: (input: any) => `下级专项 Bot(${input?.name ?? ''})`,
+    workDir: '/tmp/workspace',
+  })
+  await createBot({ name: '文献助理', role: '文献检索', instructions: '回答请简短' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.payload.instructions, '下级专项 Bot(文献助理)\n\n职责：文献检索\n\n回答请简短')
+  assert.equal(isLegacyChiefInstructions(calls[0]!.payload.instructions), false)
+})
+
+test('reconcileSubordinateBotInstructions heals legacy Chief instructions while preserving user instructions', () => {
+  const legacy = '你是 AnywhereAI 的个人助理 Anywhere（系统内部角色名 Chief），文档库位于 "/vault"。\n\n职责：论文阅读\n\n只用中文回复。'
+  const subBase = '你是 AnywhereAI 平台中的下级专项 Bot「论文助手」（你不是总管：平台中仅内置默认 Bot Anywhere 才是总管）。'
+  assert.equal(isLegacyChiefInstructions(legacy), true)
+  const healed = reconcileSubordinateBotInstructions(legacy, subBase, { role: '论文阅读' })
+  assert.equal(healed.changed, true)
+  assert.equal(isLegacyChiefInstructions(healed.instructions), false)
+  assert.ok(healed.instructions.includes(subBase))
+  assert.ok(healed.instructions.includes('职责：论文阅读'))
+  assert.ok(healed.instructions.includes('只用中文回复。'))
+  // Idempotent on second pass
+  const again = reconcileSubordinateBotInstructions(healed.instructions, subBase, { role: '论文阅读' })
+  assert.equal(again.changed, false)
+})
+
+test('applyBotContractSection scopes contract per agent, skips identical text, and cleanly replaces on org update', () => {
+  const sections: Array<{ name: string; text: string; disposed: boolean }> = []
+  const makeAgent = () => ({
+    ctx: {
+      systemPrompt: {
+        section(spec: { name: string; text: string }) {
+          const entry = { name: spec.name, text: spec.text, disposed: false }
+          sections.push(entry)
+          return () => { entry.disposed = true }
+        },
+      },
+      effect(fn: () => () => void) { return fn() },
+    },
+  })
+  const chiefAgent = makeAgent()
+  const subAgent = makeAgent()
+
+  const r1 = applyBotContractSection({ agent: chiefAgent, contractText: 'CHIEF_CONTRACT' })
+  assert.deepEqual(r1, { applied: true, unchanged: false })
+  const r2 = applyBotContractSection({ agent: chiefAgent, contractText: 'CHIEF_CONTRACT' })
+  assert.deepEqual(r2, { applied: true, unchanged: true })
+  assert.equal(sections.length, 1)
+
+  const s1 = applyBotContractSection({ agent: subAgent, contractText: 'SUB_CONTRACT_V1' })
+  assert.deepEqual(s1, { applied: true, unchanged: false })
+  assert.equal(sections.length, 2)
+  assert.equal(sections[0]!.disposed, false)
+  assert.equal(sections[1]!.disposed, false)
+
+  // Updating subAgent disposes ONLY subAgent's old section and leaves chiefAgent untouched
+  const s2 = applyBotContractSection({ agent: subAgent, contractText: 'SUB_CONTRACT_V2' })
+  assert.deepEqual(s2, { applied: true, unchanged: false })
+  assert.equal(sections[0]!.disposed, false)
+  assert.equal(sections[1]!.disposed, true)
+  assert.equal(sections[2]!.disposed, false)
+  assert.equal(sections[2]!.text, 'SUB_CONTRACT_V2')
+})
+
+test('fetchBotOrg fetches GET /api/v1/chief/bot-org and degrades cleanly on failure', async () => {
+  const seen: string[] = []
+  const ok = await fetchBotOrg({
+    hubUrl: 'http://hub.local/',
+    chiefToken: 'tok-chief',
+    fetchImpl: (async (url: string) => {
+      seen.push(url)
+      return new Response(JSON.stringify({ orgDocPath: 'bots/org', chief: { id: 'chief', name: 'Anywhere', memoryPath: 'bots/chief/memory' }, members: [] }), { status: 200 })
+    }) as any,
+  })
+  assert.deepEqual(seen, ['http://hub.local/api/v1/chief/bot-org'])
+  assert.equal(ok?.orgDocPath, 'bots/org')
+  const fail = await fetchBotOrg({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'tok-chief',
+    fetchImpl: (async () => new Response('err', { status: 500 })) as any,
+  })
+  assert.equal(fail, undefined)
 })
 
 

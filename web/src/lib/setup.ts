@@ -128,10 +128,12 @@ export interface RemoteBridge {
   list(): Promise<SetupResult<SshRelayStatus[]>>
   probe(input: { host: string; displayName?: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string }): Promise<SetupResult<RemoteHostProbeResult>>
   add(input: { displayName?: string; host: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string; agents?: string[]; replaceAgents?: boolean; autoConnect?: boolean; lastProbe?: SshRelayStatus['lastProbe'] }): Promise<SetupResult<SshRelayStatus>>
-  update(input: { id: string; patch: Partial<Pick<SshRelayStatus, 'displayName' | 'user' | 'port' | 'identityFile' | 'agents' | 'autoConnect'>> }): Promise<SetupResult<SshRelayStatus>>
+  update(input: { id: string; patch: Partial<Pick<SshRelayStatus, 'displayName' | 'user' | 'identityFile' | 'agents' | 'autoConnect' | 'lastProbe'>> & { port?: number | null } }): Promise<SetupResult<SshRelayStatus>>
   connect(input: { id: string }): Promise<SetupResult<SshRelayStatus>>
   disconnect(input: { id: string }): Promise<SetupResult<SshRelayStatus | undefined>>
+  disconnectAgent?(input: { id: string; agentId: string }): Promise<SetupResult<SshRelayStatus>>
   remove(input: { id: string }): Promise<SetupResult<{ removed: boolean }>>
+  removeByDeviceId?(input: { deviceId: string }): Promise<SetupResult<{ removed: boolean; id?: string }>>
 }
 declare global { interface Window { aaSetup?: SetupBridge; aaRemote?: RemoteBridge } }
 export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> { const r = await p; if (!r.ok) throw new Error(r.error.code ?? 'E_SETUP_FAILED'); return r.value }

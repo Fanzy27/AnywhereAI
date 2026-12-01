@@ -9,6 +9,28 @@ export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendan
 
 const VALID_ATT_KINDS = new Set(['image', 'file', 'paste'])
 
+// Coalesce concurrent `state` snapshot IPC calls across all DSH adapters sharing one HostChannel
+// (Chief + every server-bot eager-resuming on boot).
+const inFlightStateByChannel = new WeakMap()
+
+function isChannelExitError(error) {
+  const code = error && typeof error === 'object' ? error.code : undefined
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return code === 'E_CHIEF_HOST_EXIT' || message === 'E_CHIEF_HOST_EXIT'
+}
+
+function requestSharedState(channel) {
+  const existing = inFlightStateByChannel.get(channel)
+  if (existing) return existing
+  const pending = Promise.resolve().then(() => channel.request('state'))
+  inFlightStateByChannel.set(channel, pending)
+  const cleanup = () => {
+    if (inFlightStateByChannel.get(channel) === pending) inFlightStateByChannel.delete(channel)
+  }
+  pending.then(cleanup, cleanup)
+  return pending
+}
+
 function stripAttachments(attachments) {
   if (!Array.isArray(attachments) || attachments.length === 0) return undefined
   const out = []
@@ -484,11 +506,33 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         // (the node treats a missing method as an unsupported engine, so both are optional there).
         async listSubagents(){const r=await channel.request('subagents.list',{platformSessionId:s.sessionId});return{supported:r?.supported!==false,subagents:Array.isArray(r?.subagents)?r.subagents:[]}},
         async promptSubagent(input){const r=await channel.request('subagents.prompt',{platformSessionId:s.sessionId,childSessionId:input.childId,text:input.text,delivery:input.delivery,...(typeof input.requestId==='string'?{requestId:input.requestId}:{})});return r&&typeof r==='object'?r:{}},
-        async close(){await channel.request('stop',{platformSessionId:s.sessionId});s.closed=true;sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)},
+        async close(){s.closed=true;try{await channel.request('stop',{platformSessionId:s.sessionId})}finally{sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)}},
       })
       // Opens that predated binding are replayed after listener registration by
       // one explicit native snapshot, without inventing a pending request.
-      s.snapshot=async()=>{const state=await channel.request('state');for(const r of pendingFromState(state))if(routes.get(r.sessionId)?.sessionId===s.sessionId)routeMessage({type:'request-open',id:r.sessionId,request:r.body})}
+      s.snapshot=async()=>{
+        const state=await requestSharedState(channel)
+        if(s.closed)return
+        for(const r of pendingFromState(state))if(routes.get(r.sessionId)?.sessionId===s.sessionId)routeMessage({type:'request-open',id:r.sessionId,request:r.body})
+      }
+      const syncPendingSnapshot=async()=>{
+        try{
+          await s.snapshot()
+        }catch(firstError){
+          if(s.closed||channel.dead===true||isChannelExitError(firstError))return
+          await new Promise(resolve=>{const timer=setTimeout(resolve,200);timer.unref?.()})
+          if(s.closed||channel.dead===true)return
+          try{
+            await s.snapshot()
+          }catch(error){
+            if(s.closed||channel.dead===true||isChannelExitError(error))return
+            const causeCode=error&&typeof error==='object'&&typeof error.code==='string'?error.code:undefined
+            const reason=error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)
+            console.error(JSON.stringify({level:'warn',code:'E_DSH_PENDING_SYNC',sessionId:s.sessionId,...(causeCode?{causeCode}:{}),reason}))
+            emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'})
+          }
+        }
+      }
       const onEvent=s.onEvent;s.onEvent=cb=>{
         const off=onEvent(cb)
         if(!s.observing){
@@ -499,7 +543,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
             emitModeChange(typeof held?.planMode==='boolean'?held.planMode:undefined,initModeId)
           }
         }
-        void s.snapshot().catch(()=>emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'}))
+        void syncPendingSnapshot()
         return off
       }
       return s
@@ -531,7 +575,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       return r??{}
     },
-    async dispose(){off();await channel.dispose()},
+    async dispose(){off();for(const s of sessions.values())s.closed=true;await channel.dispose()},
     routeMessage,
     setVaultObserver(callback){observeVault=callback},
   }

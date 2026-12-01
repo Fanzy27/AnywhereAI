@@ -345,19 +345,21 @@ test('analytics tracks full monitor task funnel, proposals (defer->approve->gate
     }, adminPrincipal)
     assert.equal(res2.ok, true)
 
-    // Super Agent converts Task 3 directly to todo (apply=true)
-    const res3 = await env.core.chief.router.call('candidate_to_todo', {
+    // Super Agent converts Task 3 directly to todo (apply=true) via candidate_resolve(outcome='todo', todo={...})
+    const res3 = await env.core.chief.router.call('candidate_resolve', {
       candidate: byTitle('任务3-直接转待办'),
-      reason: '需要用户本人周五前提交，直接写入待办',
-      apply: true,
+      outcome: 'todo',
+      summary: '需要用户本人周五前提交，直接写入待办',
+      todo: { apply: true },
     }, adminPrincipal)
     assert.equal(res3.ok, true)
 
     // Super Agent converts Task 4 to pending todo approval card (apply=false), then user rejects that derived todo card!
-    const res4 = await env.core.chief.router.call('candidate_to_todo', {
+    const res4 = await env.core.chief.router.call('candidate_resolve', {
       candidate: byTitle('任务4-转待办审批卡'),
-      reason: '先让用户确认是否加待办',
-      apply: false,
+      outcome: 'todo',
+      summary: '先让用户确认是否加待办',
+      todo: { apply: false },
     }, adminPrincipal)
     assert.equal(res4.ok, true)
     const derivedTodoId = (res4 as { ok: true; todoCandidate: { id: string } }).todoCandidate.id

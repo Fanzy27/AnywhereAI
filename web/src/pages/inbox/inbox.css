@@ -3,7 +3,18 @@
    Desktop: 2-column Rapid Triage Split-Pane (warm paper left queue + pure white review canvas).
    Zero rainbow category pills; only genuinely blocking items display a single 5.5px terracotta dot.
    ========================================================================== */
-.inbox-split { display: flex; flex-direction: row; height: 100%; min-height: 0; overflow: hidden; background: var(--surface); }
+.inbox-split { display: flex; flex-direction: row; height: 100%; min-height: 0; overflow: hidden; background: var(--bg); }
+.inbox-split > .inbox-rail { border-right: 0; }
+.inbox-split > .inbox-stage {
+  background: var(--surface);
+  margin: 0 8px 8px 0;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.075);
+}
+:root[data-theme="dark"] .inbox-split > .inbox-stage {
+  border-color: rgba(255, 255, 255, 0.065);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
 
 /* Left warm alabaster triage rail (sleek 256px width matching Alabaster Atelier preview) */
 .inbox-rail {
@@ -23,8 +34,8 @@
   white-space: nowrap; flex: 1 0 auto; transition: background var(--t-micro), color var(--t-micro);
 }
 .inbox-tab:hover { color: var(--text); }
-.inbox-tab.is-active { background: var(--surface); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px rgba(10, 10, 10, .06); }
-:root[data-theme="dark"] .inbox-tab.is-active { background: var(--surface-2); box-shadow: none; }
+.inbox-tab.is-active { background: var(--surface-card); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
+:root[data-theme="dark"] .inbox-tab.is-active { background: var(--surface-card); color: var(--text); box-shadow: none; }
 .inbox-tab-n { font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 .inbox-rail-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 6px 12px; display: flex; flex-direction: column; gap: 2px; }

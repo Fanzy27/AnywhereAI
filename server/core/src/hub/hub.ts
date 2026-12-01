@@ -225,6 +225,8 @@ export class Hub {
     syncFromDb?(paths?: string[]): Promise<void>
     readMirrored?(path: string): Promise<{ body: string | null; issue?: { path: string; code: string; issues?: unknown; message?: string } }>
   } | undefined
+  /** File-based Bot org hierarchy, self-maintained nameplates & per-bot long-term memory; set by boot. */
+  botOrg: import('../bots/org.ts').BotOrgService | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */
   reminders: import('../reminders/service.ts').Reminders | undefined
   /** Daily journal automation settings/prompt (2026-11-24). */
@@ -389,10 +391,14 @@ export class Hub {
 
   kick(deviceId: string, reason: 'revoked' | 'device_removed'): void {
     const l = this.links.get(deviceId)
-    if (!l) return
-    l.notify('node.auth.revoked', { reason })
-    // give the notification a moment to flush, then close
-    setTimeout(() => l.close(CLOSE.revoked, 'token revoked'), 50).unref()
+    if (l) {
+      l.notify('node.auth.revoked', { reason })
+      // give the notification a moment to flush, then close
+      setTimeout(() => l.close(CLOSE.revoked, 'token revoked'), 50).unref()
+    }
+    if (!this.shuttingDown) {
+      this.fanout.publishGlobal({ type: 'device_presence', deviceId, online: false, at: Date.now() })
+    }
   }
 
   /**
@@ -432,6 +438,9 @@ export class Hub {
       if (nextIds.join('\0') !== prevEligibleKey) {
         void this.mcpSync.syncDevice(deviceId).catch(() => undefined)
       }
+    }
+    if (this.botOrg && node.agents.some((a) => a.kind === 'server-bot')) {
+      void this.botOrg.reconcileFromRuntime({ createIfMissing: this.vault !== undefined }).catch(() => undefined)
     }
     return r.rows[0].node_rev
   }
@@ -1484,7 +1493,7 @@ export class Hub {
       }
       const isRoot = !Array.isArray(ev.agentPath) || ev.agentPath.length === 0
       if (!isRoot) continue
-      if (ev.kind === 'turn_started') {
+      if (ev.kind === 'turn_started' || ev.kind === 'turn_yielded') {
         openTurn = true
       } else if (ev.kind === 'turn_ended') {
         openCallMap.clear()
@@ -1987,7 +1996,7 @@ export class Hub {
       if (!page.hasMore) {
         truncated = firstPage.truncated && !firstPage.hasMore
         reachedEof = true
-        inProgress = page.inProgress === true
+        inProgress = page.inProgress === true || page.workingMode === 'monitoring'
         break
       }
       // Flush only completed turns (up through the latest root `turn_ended`).
@@ -2230,24 +2239,37 @@ export class Hub {
     let dbTurnActive = s.turn_active === true
 
     const MID_TURN_KINDS = new Set([
-      'reasoning', 'text_delta', 'text_end',
+      'reasoning', 'text_delta', 'text_end', 'turn_yielded',
       'tool_call_started', 'tool_call_input', 'tool_call_input_delta', 'tool_call_progress', 'tool_call_ended',
     ])
     const maybePrependReopenTurn = async (batch: SessionEventDraft[]): Promise<SessionEventDraft[]> => {
       if (checkedLeadingReopen || batch.length === 0) return batch
-      let firstMidEv: SessionEventDraft | undefined
-      for (const ev of batch) {
+      let firstMidIdx = -1
+      for (let idx = 0; idx < batch.length; idx++) {
+        const ev = batch[idx]!
         if (Array.isArray(ev.agentPath) && ev.agentPath.length > 0) continue
+        // Already-imported range: on every page request the device re-delivers synthetic closing events attached to
+        // `afterSourceSeq` (`seq <= initialMaxSourceSeq, index > 0`, see node `paginateDrafts`). They are stored
+        // duplicates, not a new transcript continuation, so skip them before checking whether the turn continued.
+        if (
+          initialMaxSourceSeq !== undefined
+          && ev.source?.streamId === importStream
+          && typeof ev.source.seq === 'number'
+          && ev.source.seq <= initialMaxSourceSeq
+        ) {
+          continue
+        }
         if (ev.kind === 'user_message' || ev.kind === 'turn_started' || ev.kind === 'turn_active') {
           checkedLeadingReopen = true
           return batch
         }
         if (MID_TURN_KINDS.has(ev.kind)) {
-          firstMidEv = ev
+          firstMidIdx = idx
           break
         }
       }
-      if (!firstMidEv) return batch
+      if (firstMidIdx < 0) return batch
+      const firstMidEv = batch[firstMidIdx]!
       checkedLeadingReopen = true
       if (dbTurnActive || initialMaxSourceSeq === undefined) return batch
       // Postgres closed the previous turn prematurely (e.g. during a tool wait or app restart), and the
@@ -2274,7 +2296,7 @@ export class Hub {
         receivedAt: firstMidEv.receivedAt,
         source: { streamId: importStream, seq: initialMaxSourceSeq, index: nextIdx },
       } as unknown as SessionEventDraft
-      return [reopenEv, ...batch]
+      return [...batch.slice(0, firstMidIdx), reopenEv, ...batch.slice(firstMidIdx)]
     }
 
     for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
@@ -2305,7 +2327,7 @@ export class Hub {
       if (!page.hasMore) {
         truncated = page.truncated
         reachedEof = true
-        inProgress = page.inProgress === true
+        inProgress = page.inProgress === true || page.workingMode === 'monitoring'
         break
       }
       // Flush only up through the latest completed root `turn_ended` while more pages remain.
@@ -2554,8 +2576,15 @@ export class Hub {
     reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted',
     opts: { skipSessionIds?: ReadonlySet<string> } = {},
   ): Promise<number> {
-    const rows = (await this.db.query<{ id: string; started_by: string; engine_ref: string | null; pending_requests: string[]; last_at: number }>(
-      `SELECT id, started_by, engine_ref, pending_requests, last_at FROM sessions WHERE device_id=$1 AND state IN ('running','waiting_user')`, [deviceId])).rows
+    const rows = (await this.db.query<{
+      id: string; started_by: string; engine_ref: string | null; state: string; working_mode: string | null; background_tasks: Array<{ taskId: string }> | null; pending_requests: string[]; last_at: number
+    }>(
+      `SELECT id, started_by, engine_ref, state, working_mode, background_tasks, pending_requests, last_at
+         FROM sessions
+        WHERE device_id=$1
+          AND (state IN ('running','waiting_user') OR working_mode IS NOT NULL OR jsonb_array_length(background_tasks) > 0)`,
+      [deviceId],
+    )).rows
     let finalized = 0
     for (const row of rows) {
       if (opts.skipSessionIds?.has(row.id)) continue
@@ -2564,27 +2593,46 @@ export class Hub {
       if (reason === 'runtime_restarted' && row.started_by === 'device' && row.engine_ref) {
         if (await this.hasOnlyImportEvents(row.id, row.engine_ref)) continue
       }
-      const open = await this.inspectOpenRootTurn(row.id, Number(row.last_at) || Date.now()).catch(() => ({
-        openCalls: [] as Array<{ callId: string; startedAt: number }>,
-        hasReplyAfterLastTool: false,
-        lastEventAt: Number(row.last_at) || Date.now(),
-      }))
+      const isTurnRunning = row.state === 'running' || row.state === 'waiting_user'
+      const bgTasks = Array.isArray(row.background_tasks) ? row.background_tasks : []
+      const open = isTurnRunning
+        ? await this.inspectOpenRootTurn(row.id, Number(row.last_at) || Date.now()).catch(() => ({
+            openCalls: [] as Array<{ callId: string; startedAt: number }>,
+            hasReplyAfterLastTool: false,
+            lastEventAt: Number(row.last_at) || Date.now(),
+          }))
+        : { openCalls: [] as Array<{ callId: string; startedAt: number }>, hasReplyAfterLastTool: false, lastEventAt: Number(row.last_at) || Date.now() }
       // Anchor synthetic interruption timestamps to the last real activity of the open turn rather than wall-clock
       // `Date.now()`, so an overnight disconnect/restart never inflates turn duration to hours.
       const endedAt = open.lastEventAt > 0 ? open.lastEventAt : (Number(row.last_at) || Date.now())
       const drafts: SessionEventDraft[] = [
-        ...open.openCalls.map((c) => ({
+        ...bgTasks.map((t) => ({
           sessionId: row.id,
           agentPath: [],
-          kind: 'tool_call_ended' as const,
-          callId: c.callId,
-          result: 'failed' as const,
-          receivedAt: Math.max(endedAt, c.startedAt),
+          kind: 'task_ended' as const,
+          taskId: t.taskId,
+          status: 'stopped' as const,
+          receivedAt: endedAt,
         })),
-        { sessionId: row.id, agentPath: [], kind: 'turn_ended', outcome: { kind: 'aborted' }, receivedAt: endedAt },
-        ...row.pending_requests.map((requestId) => ({ sessionId: row.id, agentPath: [], kind: 'app_request_cancelled' as const, requestId, receivedAt: endedAt })),
-        { sessionId: row.id, agentPath: [], kind: 'notice', tone: 'warn' as const, code: reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE', receivedAt: endedAt },
       ] as SessionEventDraft[]
+      if (isTurnRunning) {
+        drafts.push(
+          ...open.openCalls.map((c) => ({
+            sessionId: row.id,
+            agentPath: [],
+            kind: 'tool_call_ended' as const,
+            callId: c.callId,
+            result: 'failed' as const,
+            receivedAt: Math.max(endedAt, c.startedAt),
+          })),
+          { sessionId: row.id, agentPath: [], kind: 'turn_ended', outcome: { kind: 'aborted' }, receivedAt: endedAt },
+          ...row.pending_requests.map((requestId) => ({ sessionId: row.id, agentPath: [], kind: 'app_request_cancelled' as const, requestId, receivedAt: endedAt })),
+          { sessionId: row.id, agentPath: [], kind: 'notice', tone: 'warn' as const, code: reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE', receivedAt: endedAt },
+        )
+      } else if (bgTasks.length === 0 && row.working_mode) {
+        drafts.push({ sessionId: row.id, agentPath: [], kind: 'state_changed', state: 'idle', receivedAt: endedAt } as SessionEventDraft)
+      }
+      if (drafts.length === 0) continue
       try {
         await this.store.append(null, row.id, drafts)
         finalized++
@@ -2611,8 +2659,15 @@ export class Hub {
     if (existing) return existing
     const run = (async (): Promise<boolean> => {
       const row = await this.store.getRow(sessionId)
-      if (!row || (row.state !== 'running' && row.state !== 'waiting_user')) return false
-      if (status.state === 'running' || status.state === 'waiting_user' || status.state === 'flushing') {
+      const hasStaleBg = (row?.working_mode ?? null) !== null || (Array.isArray(row?.background_tasks) && row.background_tasks.length > 0)
+      if (!row || (row.state !== 'running' && row.state !== 'waiting_user' && !hasStaleBg)) return false
+      if (
+        status.state === 'running'
+        || status.state === 'waiting_user'
+        || status.state === 'flushing'
+        || status.workingMode === 'monitoring'
+        || (typeof status.activeTasks === 'number' && status.activeTasks > 0)
+      ) {
         if (status.source === 'external' && row.started_by === 'device' && row.engine_ref && deviceId) {
           this.enqueueExternalAutoImport(row.id, deviceId)
         }
@@ -2632,36 +2687,45 @@ export class Hub {
           this.log.warn({ sessionId: row.id, deviceId, err: err instanceof Error ? err.message : String(err) }, 'external session sync during reconciliation failed')
         })
         const afterSync = await this.store.getRow(row.id)
-        if (!afterSync || (afterSync.state !== 'running' && afterSync.state !== 'waiting_user')) {
+        const afterSyncBg = (afterSync?.working_mode ?? null) !== null || (Array.isArray(afterSync?.background_tasks) && afterSync.background_tasks.length > 0)
+        if (!afterSync || (afterSync.state !== 'running' && afterSync.state !== 'waiting_user' && !afterSyncBg)) {
           this.log.info({ sessionId: row.id, deviceId, trigger, source: status.source }, 'reconciled external running session via transcript sync')
           return true
         }
         // Still running/waiting after sync (e.g. transcript file pruned/missing or import failed): heal with explicit outcome.
-        const outcome = status.outcome === 'failed' ? 'failed' : status.outcome === 'completed' ? 'completed' : 'aborted'
-        await this.healOpenImportTurnIfNeeded(deviceId, row.id, `import:${row.engine_ref}`, {
-          outcome,
-          ...(status.reason ? { reason: status.reason } : {}),
-          ...(status.replyText ? { replyText: status.replyText } : {}),
-          ...(status.endedAt !== undefined ? { endedAt: status.endedAt } : {}),
-        }).catch(() => undefined)
-        const afterHeal = await this.store.getRow(row.id)
-        if (!afterHeal || (afterHeal.state !== 'running' && afterHeal.state !== 'waiting_user')) {
-          if (this.digest?.extractImportedSession) {
-            await this.digest.extractImportedSession(row.id).catch(() => undefined)
+        if (afterSync.state === 'running' || afterSync.state === 'waiting_user') {
+          const outcome = status.outcome === 'failed' ? 'failed' : status.outcome === 'completed' ? 'completed' : 'aborted'
+          await this.healOpenImportTurnIfNeeded(deviceId, row.id, `import:${row.engine_ref}`, {
+            outcome,
+            ...(status.reason ? { reason: status.reason } : {}),
+            ...(status.replyText ? { replyText: status.replyText } : {}),
+            ...(status.endedAt !== undefined ? { endedAt: status.endedAt } : {}),
+          }).catch(() => undefined)
+          const afterHeal = await this.store.getRow(row.id)
+          const afterHealBg = (afterHeal?.working_mode ?? null) !== null || (Array.isArray(afterHeal?.background_tasks) && afterHeal.background_tasks.length > 0)
+          if (!afterHeal || (afterHeal.state !== 'running' && afterHeal.state !== 'waiting_user' && !afterHealBg)) {
+            if (this.digest?.extractImportedSession) {
+              await this.digest.extractImportedSession(row.id).catch(() => undefined)
+            }
+            this.log.info({ sessionId: row.id, deviceId, trigger, outcome }, 'reconciled wedged external session via synthetic import closure')
+            return true
           }
-          this.log.info({ sessionId: row.id, deviceId, trigger, outcome }, 'reconciled wedged external session via synthetic import closure')
-          return true
         }
       }
 
       // 2. Re-read fresh row right before writing Hub-originated terminal events (guard against races with live append).
       const fresh = await this.store.getRow(sessionId)
-      if (!fresh || (fresh.state !== 'running' && fresh.state !== 'waiting_user')) return false
-      const open = await this.inspectOpenRootTurn(fresh.id, Number(fresh.last_at) || Date.now()).catch(() => ({
-        openCalls: [] as Array<{ callId: string; startedAt: number }>,
-        hasReplyAfterLastTool: false,
-        lastEventAt: Number(fresh.last_at) || Date.now(),
-      }))
+      if (!fresh) return false
+      const isTurnRunning = fresh.state === 'running' || fresh.state === 'waiting_user'
+      const bgTasks = Array.isArray(fresh.background_tasks) ? fresh.background_tasks : []
+      if (!isTurnRunning && !fresh.working_mode && bgTasks.length === 0) return false
+      const open = isTurnRunning
+        ? await this.inspectOpenRootTurn(fresh.id, Number(fresh.last_at) || Date.now()).catch(() => ({
+            openCalls: [] as Array<{ callId: string; startedAt: number }>,
+            hasReplyAfterLastTool: false,
+            lastEventAt: Number(fresh.last_at) || Date.now(),
+          }))
+        : { openCalls: [] as Array<{ callId: string; startedAt: number }>, hasReplyAfterLastTool: false, lastEventAt: Number(fresh.last_at) || Date.now() }
 
       const isNormalComplete = status.outcome === 'completed'
       // Prefer the device's authoritative turn end time (from native transcript or digest); if unavailable
@@ -2671,58 +2735,78 @@ export class Hub {
         ? Math.max(status.endedAt, open.lastEventAt)
         : (open.lastEventAt > 0 ? open.lastEventAt : (Number(fresh.last_at) || Date.now()))
       const drafts: SessionEventDraft[] = []
-      for (const oc of open.openCalls) {
+      for (const task of bgTasks) {
         drafts.push({
           sessionId: fresh.id,
           agentPath: [],
-          kind: 'tool_call_ended',
-          callId: oc.callId,
-          result: isNormalComplete ? 'ok' : 'failed',
-          receivedAt: Math.max(endedAt, oc.startedAt),
-        } as SessionEventDraft)
-      }
-      if (isNormalComplete && !open.hasReplyAfterLastTool && status.replyText && status.replyText.trim() !== '') {
-        drafts.push({
-          sessionId: fresh.id,
-          agentPath: [],
-          kind: 'text_delta',
-          text: status.replyText.trim(),
+          kind: 'task_ended',
+          taskId: task.taskId,
+          status: isNormalComplete ? 'completed' : 'stopped',
           receivedAt: endedAt,
         } as SessionEventDraft)
       }
-      drafts.push({
-        sessionId: fresh.id,
-        agentPath: [],
-        kind: 'turn_ended',
-        outcome: isNormalComplete
-          ? { kind: 'completed' }
-          : status.outcome === 'failed'
-            ? { kind: 'failed', failure: 'runtime_exited', reason: status.reason ?? 'device runtime exited unexpectedly' }
-            : { kind: 'aborted' },
-        receivedAt: endedAt,
-      } as SessionEventDraft)
-      for (const requestId of fresh.pending_requests) {
+      if (isTurnRunning) {
+        for (const oc of open.openCalls) {
+          drafts.push({
+            sessionId: fresh.id,
+            agentPath: [],
+            kind: 'tool_call_ended',
+            callId: oc.callId,
+            result: isNormalComplete ? 'ok' : 'failed',
+            receivedAt: Math.max(endedAt, oc.startedAt),
+          } as SessionEventDraft)
+        }
+        if (isNormalComplete && !open.hasReplyAfterLastTool && status.replyText && status.replyText.trim() !== '') {
+          drafts.push({
+            sessionId: fresh.id,
+            agentPath: [],
+            kind: 'text_delta',
+            text: status.replyText.trim(),
+            receivedAt: endedAt,
+          } as SessionEventDraft)
+        }
         drafts.push({
           sessionId: fresh.id,
           agentPath: [],
-          kind: 'app_request_cancelled',
-          requestId,
+          kind: 'turn_ended',
+          outcome: isNormalComplete
+            ? { kind: 'completed' }
+            : status.outcome === 'failed'
+              ? { kind: 'failed', failure: 'runtime_exited', reason: status.reason ?? 'device runtime exited unexpectedly' }
+              : { kind: 'aborted' },
           receivedAt: endedAt,
         } as SessionEventDraft)
-      }
-      if (!isNormalComplete) {
-        const noticeCode = status.reason === 'device_offline_stale'
-          ? 'E_DEVICE_OFFLINE'
-          : status.outcome === 'failed'
-            ? 'E_RUNTIME_EXITED'
-            : 'E_SESSION_RECONCILED'
+        for (const requestId of fresh.pending_requests) {
+          drafts.push({
+            sessionId: fresh.id,
+            agentPath: [],
+            kind: 'app_request_cancelled',
+            requestId,
+            receivedAt: endedAt,
+          } as SessionEventDraft)
+        }
+        if (!isNormalComplete) {
+          const noticeCode = status.reason === 'device_offline_stale'
+            ? 'E_DEVICE_OFFLINE'
+            : status.outcome === 'failed'
+              ? 'E_RUNTIME_EXITED'
+              : 'E_SESSION_RECONCILED'
+          drafts.push({
+            sessionId: fresh.id,
+            agentPath: [],
+            kind: 'notice',
+            tone: 'warn',
+            code: noticeCode,
+            ...(status.reason ? { text: status.reason } : {}),
+            receivedAt: endedAt,
+          } as SessionEventDraft)
+        }
+      } else if (bgTasks.length === 0 && fresh.working_mode) {
         drafts.push({
           sessionId: fresh.id,
           agentPath: [],
-          kind: 'notice',
-          tone: 'warn',
-          code: noticeCode,
-          ...(status.reason ? { text: status.reason } : {}),
+          kind: 'state_changed',
+          state: 'idle',
           receivedAt: endedAt,
         } as SessionEventDraft)
       }
@@ -2767,7 +2851,8 @@ export class Hub {
     }>(
       `SELECT id, agent_id, engine_ref, cwd, started_by, turn_count, last_at, state
          FROM sessions
-        WHERE device_id=$1 AND state IN ('running','waiting_user')
+        WHERE device_id=$1
+          AND (state IN ('running','waiting_user') OR working_mode IS NOT NULL OR jsonb_array_length(background_tasks) > 0)
         ORDER BY last_at DESC
         LIMIT 200`,
       [deviceId],
@@ -3211,6 +3296,18 @@ export class Hub {
     if (opts?.onBeforeOpen) {
       await opts.onBeforeOpen({ agent: created.agent, deviceId })
     }
+    if (this.botOrg) {
+      await this.botOrg.ensureBot({
+        id: created.agent.id,
+        name: params.name,
+        kind: params.projectMeta ? 'project-bot' : 'custom',
+        ...(params.role ? { role: params.role } : {}),
+        ...(params.projectMeta?.slug ? { projectSlug: params.projectMeta.slug } : {}),
+        ...(params.projectMeta?.name ? { projectName: params.projectMeta.name } : {}),
+      }).catch((err: unknown) => {
+        this.log.warn({ agentId: created.agent.id, err: err instanceof Error ? err.message : String(err) }, 'botOrg.ensureBot failed')
+      })
+    }
     // `engineRef` = the Bot id: the runtime binds this platform session to that exact Bot (never creates another one).
     const { session } = await this.openSession({ deviceId, agentId: created.agent.id, engineRef: created.agent.id, mode: 'new', title: params.name, startedBy: 'you', writes: false, permissionMode: 'read' })
     return { agent: created.agent, session }
@@ -3273,6 +3370,11 @@ export class Hub {
     }
     await this.mcp?.cleanupAgentBindings(params.agentId)
     await this.saveNodeHello(deviceId, { ...hello!, agents: hello!.agents.filter((a) => a.id !== params.agentId), revision: Math.max(hello!.revision + 1, 1) }, { force: true })
+    if (this.botOrg) {
+      await this.botOrg.removeBot(params.agentId).catch((err: unknown) => {
+        this.log.warn({ agentId: params.agentId, err: err instanceof Error ? err.message : String(err) }, 'botOrg.removeBot failed')
+      })
+    }
     return { deleted: true }
   }
 
@@ -3353,10 +3455,15 @@ export class Hub {
   }
 
   /** Stop the session's turn on the device; a write session also gives up its directory lease (device first, then the hub mirror). */
-  async stopSession(sessionId: string, dropQueue: boolean, reason?: string): Promise<ResultOf<'node.session.stop'>> {
+  async stopSession(sessionId: string, dropQueue: boolean, reason?: string, stopBackgroundTasks?: boolean): Promise<ResultOf<'node.session.stop'>> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    const r = await this.callDevice(s.device_id, 'node.session.stop', { sessionId, dropQueue, ...(reason ? { reason } : {}) })
+    const r = await this.callDevice(s.device_id, 'node.session.stop', {
+      sessionId,
+      dropQueue,
+      ...(stopBackgroundTasks !== undefined ? { stopBackgroundTasks } : {}),
+      ...(reason ? { reason } : {}),
+    })
     if (s.writes) {
       if (await this.releaseOnDevice(s.device_id, sessionId, 'session_ended')) await this.store.releaseWrites(sessionId, 'session_ended')
     }
@@ -3369,6 +3476,22 @@ export class Hub {
       payload: { dropQueue, reason: reason ?? null, stopped: r.stopped },
     })
     return r
+  }
+
+  /** Stop one specific live background task (monitor, shell, subagent, workflow) inside a session on its device. */
+  async stopSessionTask(sessionId: string, taskId: string): Promise<ResultOf<'node.session.stop_task'>> {
+    const s = await this.store.require(sessionId)
+    if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    try {
+      return await this.callDevice(s.device_id, 'node.session.stop_task', { sessionId, taskId }, 15_000)
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === 'E_UNSUPPORTED_METHOD') {
+        return { stopped: false, supported: false }
+      }
+      throw err
+    }
   }
 
   /** Emergency stop across all active normal sessions and active tasks. */

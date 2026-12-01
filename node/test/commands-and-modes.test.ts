@@ -1888,3 +1888,101 @@ test('DeviceNode: in-place configure({ modeId, planMode: false }) persists permi
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('node.session.command skips command_result transcript event when adapter returns handled: false', async () => {
+  const root = tmp('aa-cmd-unhandled-')
+  const stateDir = join(root, 'state')
+  const homeDir = join(root, 'home')
+  const workspace = join(root, 'ws')
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(workspace, { recursive: true })
+  const hub = await FakeHub.start()
+
+  let emitter: DraftEmitter | undefined
+  const fakeAdapter: AgentAdapter = {
+    kind: 'super',
+    capabilities: () => ({
+      fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false },
+      withdraw: false, discover: false, commands: true, skills: false, planMode: true, compact: false,
+    }),
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    async open(opts) {
+      emitter = new DraftEmitter(opts.sessionId)
+      return {
+        sessionId: opts.sessionId,
+        engineRef: () => 'eng-unhandled-1',
+        whenEngineRef: async () => 'eng-unhandled-1',
+        state: () => 'idle',
+        canSteer: () => false,
+        pendingRequests: () => 0,
+        activeTasks: () => 0,
+        onEvent: (fn) => emitter!.onEvent(fn),
+        prompt: async () => undefined,
+        executeCommand: async ({ command }) => {
+          if (command === 'known_fail') return { ok: false, handled: true, error: 'Invalid argument' }
+          return { ok: false, handled: false, error: `Unknown command: /${command}` }
+        },
+        cancel: async () => undefined,
+        answer: async () => true,
+        close: async () => undefined,
+      }
+    },
+    dispose: async () => undefined,
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'h'), vault: join(root, 'v'), workspace } }),
+    device: { name: 'CmdUnhandledTest', platform: 'linux', os: {}, app: { name: 'n', version: '1' } },
+    agents: [{ id: 'chief', name: 'Anywhere', kind: 'super', adapter: fakeAdapter }],
+    backoff: { baseMs: 20, capMs: 80 },
+  })
+  try {
+    hub.pairCodes.add('code-cmd-unhandled')
+    await node.link.pair('code-cmd-unhandled')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1)
+
+    await hub.call('node.session.open', {
+      sessionId: 'S-CMD-UNHANDLED',
+      agentId: 'chief',
+      mode: 'new',
+      cwd: workspace,
+      writes: true,
+    })
+
+    // Unhandled command returns { ok: false, handled: false } so web can fall back to send(),
+    // and MUST NOT emit a red `command_result` card into the session transcript.
+    const unhandled = await hub.call('node.session.command', {
+      sessionId: 'S-CMD-UNHANDLED',
+      command: 'data_train/train/path',
+    })
+    assert.equal(unhandled.ok, false)
+    assert.equal(unhandled.handled, false)
+    assert.match(unhandled.error ?? '', /Unknown command/)
+    await new Promise((r) => setTimeout(r, 40))
+    const eventsAfterUnhandled = hub.eventsOf('S-CMD-UNHANDLED').filter((e) => e.draft.kind === 'command_result')
+    assert.equal(eventsAfterUnhandled.length, 0, 'handled:false must not pollute transcript with command_result')
+
+    // Genuine handled failure still emits a command_result event.
+    const handledFail = await hub.call('node.session.command', {
+      sessionId: 'S-CMD-UNHANDLED',
+      command: 'known_fail',
+    })
+    assert.equal(handledFail.ok, false)
+    assert.equal(handledFail.handled, true)
+    await waitFor(() => hub.eventsOf('S-CMD-UNHANDLED').some((e) => e.draft.kind === 'command_result'))
+    const cmdEv = hub.eventsOf('S-CMD-UNHANDLED').find((e) => e.draft.kind === 'command_result')!
+    assert.equal((cmdEv.draft as { ok?: boolean }).ok, false)
+    assert.equal((cmdEv.draft as { error?: string }).error, 'Invalid argument')
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

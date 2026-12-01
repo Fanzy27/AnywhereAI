@@ -36,10 +36,10 @@ export class McpServer {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
           return { jsonrpc: '2.0', id: id ?? null, result: { protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: this.info,
-            instructions: 'Hub tools. Both the Super Agent and the Monitor Bot inspect the local Vault with native file tools (Monitor Bot is strictly read-only); there are no doc_* or vault_* MCP tools. The Super Agent sees agent_*/session_*/task_*/device_*/sources_* plus candidates_pending/candidate_to_todo/candidate_resolve/proposal_create/review_request/notify_anywhere; a bound Bot only sees its granted policy tools. Errors are {ok:false, code, retryable, hint}.' } }
+            instructions: 'AnywhereAI Hub MCP tools (strict per-role whitelists). Vault Markdown documents, org config (bots/org.md), memories, and todos are accessed via native file tools; there are no doc_* or vault_* MCP tools. Each role sees only its authorized subset via tools/list (Chief: 24 coordination/device/inbox/source/reminder/pack tools; Custom Bots: 11 collab tools; Project Bots: 16 project-scoped tools; Monitor: 11 read/candidate tools; Reporter: 13 read/delivery tools). Errors are {ok:false, code, retryable, hint}.' } }
         }
         case 'ping': return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
-        case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: (await this.router.listFor(who)).map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }
+        case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: (await this.router.listFor(who, meta)).map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }
         case 'tools/call': {
           const q = z.object({ name: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()).optional() }).safeParse(params)
           if (!q.success) return isNotification ? undefined : err(id, -32602, 'Invalid params', { issues: q.error.issues.map((i) => i.message) })

@@ -13,6 +13,14 @@
  *  - Native permission approval (`session/request_permission`), permission-tier enforcement, structured question forms
  *    (`elicitation/create` / `session/request_form`), full history import via `session/load`, and read-only fork `askSide`.
  */
+import {
+  detectBackgroundToolLaunch,
+  detectBackgroundTaskStopCall,
+  detectBackgroundTaskPollCall,
+  extractBackgroundTaskIdFromResult,
+  extractTerminalStatusFromPollResult,
+  type BackgroundToolHint,
+} from './background-helpers.ts'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -492,6 +500,13 @@ class AcpSession implements AdapterSession {
   readAutoApprovedNoticed = false
   fullModeWarned = false
   readonly calls = new Set<string>()
+  readonly toolNamesByCallId = new Map<string, string>()
+  /** Live background tasks observed across ANY ACP dialect (Monitor, run_in_background, async shell, subagent, native task updates). */
+  readonly bgTasks = new Set<string>()
+  readonly toolCallToTaskId = new Map<string, string>()
+  readonly pendingBgTools = new Map<string, BackgroundToolHint>()
+  readonly pendingStopTools = new Map<string, string>()
+  readonly pendingPollTools = new Map<string, string>()
   model: string | undefined
   effort: string | undefined
   config: ConfigOption[] = []
@@ -512,7 +527,7 @@ class AcpSession implements AdapterSession {
   whenEngineRef(): Promise<string | undefined> { return Promise.resolve(this.acpId) }
   state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
   canSteer(): boolean { return false }
-  activeTasks(): number { return this.calls.size }
+  activeTasks(): number { return this.bgTasks.size }
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
@@ -529,6 +544,11 @@ class AcpSession implements AdapterSession {
       (r) => {
         if (!this.running || this.turnEpoch !== myEpoch) return
         this.running = false
+        this.calls.clear()
+        this.toolNamesByCallId.clear()
+        this.pendingBgTools.clear()
+        this.pendingStopTools.clear()
+        this.pendingPollTools.clear()
         const stop = (r as { stopReason?: string } | undefined)?.stopReason
         const tailText = this.turnTailText
         this.turnTailText = ''
@@ -547,6 +567,11 @@ class AcpSession implements AdapterSession {
       (e: unknown) => {
         if (!this.running || this.turnEpoch !== myEpoch) return
         this.running = false
+        this.calls.clear()
+        this.toolNamesByCallId.clear()
+        this.pendingBgTools.clear()
+        this.pendingStopTools.clear()
+        this.pendingPollTools.clear()
         this.turnTailText = ''
         const reason = e instanceof Error ? e.message : String(e)
         this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: classifyFailure(reason), reason } })
@@ -658,6 +683,10 @@ class AcpSession implements AdapterSession {
     }
     this.pending.clear()
     this.calls.clear()
+    this.bgTasks.clear()
+    this.pendingBgTools.clear()
+    this.pendingStopTools.clear()
+    this.pendingPollTools.clear()
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
@@ -864,6 +893,10 @@ class AcpHost {
         }
         s.pending.clear()
         s.calls.clear()
+        s.bgTasks.clear()
+        s.pendingBgTools.clear()
+        s.pendingStopTools.clear()
+        s.pendingPollTools.clear()
         if (wasRunning) {
           s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'runtime_exited', reason: error.message } })
         }
@@ -1772,6 +1805,49 @@ class AcpHost {
     }
   }
 
+  private handleAcpToolBackgroundSettlement(
+    s: AcpSession,
+    callId: string,
+    failed: boolean,
+    rawOutput: unknown,
+    mergedOutput?: string,
+  ): void {
+    s.toolNamesByCallId.delete(callId)
+    const bgHint = s.pendingBgTools.get(callId)
+    if (failed) {
+      s.pendingBgTools.delete(callId)
+    } else if (bgHint && !s.toolCallToTaskId.has(callId)) {
+      const taskId = extractBackgroundTaskIdFromResult(rawOutput, mergedOutput)
+      if (taskId && !s.bgTasks.has(taskId)) {
+        s.bgTasks.add(taskId)
+        s.toolCallToTaskId.set(callId, taskId)
+        s.emitter.emit({
+          kind: 'task_started',
+          taskId,
+          taskType: bgHint.taskType,
+          ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
+          ...(bgHint.description ? { description: bgHint.description } : {}),
+          toolCallId: callId,
+          background: true,
+          ...(bgHint.persistent ? { persistent: true } : {}),
+        })
+      }
+    }
+    const stopTarget = s.pendingStopTools.get(callId)
+    s.pendingStopTools.delete(callId)
+    if (stopTarget && !failed && s.bgTasks.delete(stopTarget)) {
+      s.emitter.emit({ kind: 'task_ended', taskId: stopTarget, status: 'stopped' })
+    }
+    const pollTarget = s.pendingPollTools.get(callId)
+    s.pendingPollTools.delete(callId)
+    if (pollTarget && s.bgTasks.has(pollTarget)) {
+      const terminal = extractTerminalStatusFromPollResult(rawOutput, mergedOutput)
+      if (terminal && s.bgTasks.delete(pollTarget)) {
+        s.emitter.emit({ kind: 'task_ended', taskId: pollTarget, status: terminal })
+      }
+    }
+  }
+
   private onNotice(method: string, p: Record<string, unknown> | undefined): void {
     if (method !== 'session/update' || p === undefined) return
     const sid = typeof p['sessionId'] === 'string' ? p['sessionId'] : undefined
@@ -1839,6 +1915,14 @@ class AcpHost {
         s.turnTailText = ''
         const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
         s.calls.add(tc.callId)
+        const startToolName = tc.toolName ?? tc.tool
+        if (startToolName) s.toolNamesByCallId.set(tc.callId, startToolName)
+        const bgHint = detectBackgroundToolLaunch(tc.callId, startToolName, u['rawInput'] ?? tc.input)
+        if (bgHint) s.pendingBgTools.set(tc.callId, bgHint)
+        const stopTarget = detectBackgroundTaskStopCall(startToolName, u['rawInput'] ?? tc.input)
+        if (stopTarget) s.pendingStopTools.set(tc.callId, stopTarget)
+        const pollTarget = detectBackgroundTaskPollCall(startToolName, u['rawInput'] ?? tc.input)
+        if (pollTarget) s.pendingPollTools.set(tc.callId, pollTarget)
         s.emitter.emit({
           kind: 'tool_call_started',
           callId: tc.callId,
@@ -1850,10 +1934,12 @@ class AcpHost {
           ...(tc.server ? { server: tc.server } : {}),
           ...(tc.toolName ? { toolName: tc.toolName } : {}),
         })
-        if (u['status'] === 'completed' || u['status'] === 'failed') {
+        if (isTerminalAcpToolStatus(u['status'])) {
           s.calls.delete(tc.callId)
           const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
           s.emitter.emit(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw) as never)
+          const rawOutText = typeof u['rawOutput'] === 'string' ? u['rawOutput'] : undefined
+          this.handleAcpToolBackgroundSettlement(s, tc.callId, acpToolResultOf(u['status']) === 'failed', u['rawOutput'] ?? u, dialectNorm.text ?? rawOutText)
         }
         break
       }
@@ -1863,6 +1949,13 @@ class AcpHost {
         const raw = u['rawInput']
         if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)) {
           s.emitter.emit({ kind: 'tool_call_input', callId: id, input: boundText(JSON.stringify(raw), 32_768).text })
+          const toolHintName = String(s.toolNamesByCallId.get(id) ?? s.pendingBgTools.get(id)?.tool ?? u['title'] ?? u['kind'] ?? '')
+          const refined = detectBackgroundToolLaunch(id, toolHintName, raw)
+          if (refined) s.pendingBgTools.set(id, refined)
+          const stopTarget = detectBackgroundTaskStopCall(toolHintName, raw)
+          if (stopTarget) s.pendingStopTools.set(id, stopTarget)
+          const pollTarget = detectBackgroundTaskPollCall(toolHintName, raw)
+          if (pollTarget) s.pendingPollTools.set(id, pollTarget)
         }
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
         const diffs: DiffFile[] = []
@@ -1881,10 +1974,11 @@ class AcpHost {
           contentText = parts.join('\n')
         }
         const mergedOutput = contentText || dialectNorm.text || ''
-        if (mergedOutput && u['status'] !== 'completed' && u['status'] !== 'failed') {
+        const terminal = isTerminalAcpToolStatus(u['status'])
+        if (mergedOutput && !terminal) {
           s.emitter.emit({ kind: 'tool_call_progress', callId: id, output: boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES).text })
         }
-        if (u['status'] === 'completed' || u['status'] === 'failed') {
+        if (terminal) {
           s.calls.delete(id)
           if (diffs.length === 0 && raw !== undefined && raw !== null) {
             const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit').slice(0, 200), raw)
@@ -1892,14 +1986,82 @@ class AcpHost {
           }
           const bounded = mergedOutput ? boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
           const compactedDiffs = compactAndBoundAcpDiffs(diffs)
+          const result = acpToolResultOf(u['status'])
           s.emitter.emit({
             kind: 'tool_call_ended',
             callId: id,
-            result: u['status'] === 'failed' ? 'failed' : 'ok',
+            result,
             ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
             ...(compactedDiffs.length > 0 ? { diff: compactedDiffs } : {}),
             ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
           })
+          const rawOutText = typeof u['rawOutput'] === 'string' ? u['rawOutput'] : undefined
+          this.handleAcpToolBackgroundSettlement(s, id, result === 'failed', u['rawOutput'] ?? u, mergedOutput || rawOutText)
+        }
+        break
+      }
+      case 'task_started': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          const toolCallId = typeof u['toolCallId'] === 'string' ? u['toolCallId'] : typeof u['tool_use_id'] === 'string' ? u['tool_use_id'] : undefined
+          const toolHint = toolCallId ? s.pendingBgTools.get(toolCallId) : undefined
+          if (toolCallId) {
+            const prevFallback = s.toolCallToTaskId.get(toolCallId)
+            if (prevFallback && prevFallback !== taskId && s.bgTasks.delete(prevFallback)) {
+              s.emitter.emit({ kind: 'task_ended', taskId: prevFallback, status: 'stopped' })
+            }
+            s.toolCallToTaskId.set(toolCallId, taskId)
+            s.pendingBgTools.delete(toolCallId)
+          }
+          const isBg = u['background'] !== false
+          if (isBg) s.bgTasks.add(taskId)
+          const rawType = typeof u['taskType'] === 'string' ? u['taskType'] : typeof u['task_type'] === 'string' ? u['task_type'] : (toolHint?.taskType ?? 'other')
+          const taskType = rawType === 'agent' || rawType === 'shell' || rawType === 'tool' || rawType === 'workflow' ? rawType : 'other'
+          const desc = typeof u['description'] === 'string' ? u['description'].slice(0, 2_000) : toolHint?.description
+          const nativeType = typeof u['nativeType'] === 'string' ? u['nativeType'].slice(0, 100) : toolHint?.nativeType
+          const persistent = u['persistent'] === true || toolHint?.persistent === true
+          s.emitter.emit({
+            kind: 'task_started',
+            taskId,
+            taskType,
+            ...(nativeType ? { nativeType } : {}),
+            ...(desc ? { description: desc } : {}),
+            ...(toolCallId ? { toolCallId } : {}),
+            background: isBg,
+            ...(persistent ? { persistent: true } : {}),
+          })
+        }
+        break
+      }
+      case 'task_updated': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          const st = typeof u['status'] === 'string' ? u['status'].toLowerCase() : undefined
+          if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
+            s.bgTasks.delete(taskId)
+            const finalStatus = st === 'completed' || st === 'done' ? 'completed' : st === 'failed' || st === 'error' ? 'failed' : 'stopped'
+            const endSummary = typeof u['summary'] === 'string' ? u['summary'].slice(0, 16_384) : typeof u['description'] === 'string' ? u['description'].slice(0, 16_384) : undefined
+            s.emitter.emit({ kind: 'task_ended', taskId, status: finalStatus, ...(endSummary ? { summary: endSummary } : {}) })
+          } else {
+            if (u['background'] === true) s.bgTasks.add(taskId)
+            const desc = typeof u['description'] === 'string' ? u['description'].slice(0, 2_000) : typeof u['summary'] === 'string' ? u['summary'].slice(0, 2_000) : undefined
+            s.emitter.emit({
+              kind: 'task_updated',
+              taskId,
+              ...(st === 'running' || st === 'pending' || st === 'paused' ? { status: st } : {}),
+              ...(u['background'] === true ? { background: true } : {}),
+              ...(desc ? { description: desc } : {}),
+            })
+          }
+        }
+        break
+      }
+      case 'task_ended': {
+        const taskId = typeof u['taskId'] === 'string' ? u['taskId'] : typeof u['task_id'] === 'string' ? u['task_id'] : undefined
+        if (taskId) {
+          s.bgTasks.delete(taskId)
+          const st = u['status'] === 'failed' ? 'failed' : u['status'] === 'stopped' ? 'stopped' : 'completed'
+          s.emitter.emit({ kind: 'task_ended', taskId, status: st, ...(typeof u['summary'] === 'string' ? { summary: u['summary'].slice(0, 4_000) } : {}) })
         }
         break
       }

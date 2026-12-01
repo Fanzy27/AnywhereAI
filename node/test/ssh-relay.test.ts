@@ -763,3 +763,213 @@ test('SshRelayManager resets per-agent discovery baseline when removing agents v
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('SshRelayManager.disconnectAgent removes remote agents live without silently re-enabling unselected CLIs', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-DISC-1')
+  try {
+    const stateDir = join(env.base, 'relay-disc-state')
+    const mgr = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-DISC-1',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    const added = mgr.add({ displayName: 'dev-box-alice', host: 'dev-box-alice', user: 'alice', agents: ['claude', 'opencode'], autoConnect: true })
+    const c1 = await mgr.connect(added.id)
+    assert.equal(c1.state, 'online')
+    await waitFor(() => hub.hellos.length >= 1, 5_000, 'initial hello')
+    const firstNode = hub.hellos[0]!['node'] as { meta?: Record<string, unknown>; agents: Array<{ id: string }> }
+    assert.equal(firstNode.meta?.['sshUser'], 'alice')
+    assert.deepEqual(firstNode.agents.map((a) => a.id).sort(), ['claude', 'opencode'])
+
+    // 1. Disconnect `opencode` while online -> reconnects on the SAME deviceId with ONLY `claude`
+    const afterOne = await mgr.disconnectAgent(added.id, 'opencode')
+    assert.equal(afterOne.state, 'online')
+    assert.equal(afterOne.deviceId, c1.deviceId)
+    assert.deepEqual(afterOne.agents, ['claude'])
+    await waitFor(() => hub.hellos.length >= 2, 5_000, 'second hello after disconnectAgent')
+    const secondAgents = ((hub.hellos[hub.hellos.length - 1]!['node'] as { agents: Array<{ id: string }> }).agents).map((a) => a.id)
+    assert.deepEqual(secondAgents, ['claude'])
+
+    // 2. Disconnect the LAST agent (`claude`) -> must declare 0 agents (NEVER fall back to all installed CLIs!)
+    const afterLast = await mgr.disconnectAgent(added.id, 'claude')
+    assert.equal(afterLast.state, 'online')
+    assert.equal(afterLast.deviceId, c1.deviceId)
+    assert.deepEqual(afterLast.agents, [])
+    await waitFor(() => hub.hellos.length >= 3, 5_000, 'third hello with empty agents')
+    const thirdAgents = ((hub.hellos[hub.hellos.length - 1]!['node'] as { agents: Array<{ id: string }> }).agents).map((a) => a.id)
+    assert.deepEqual(thirdAgents, [])
+
+    await mgr.stopAll()
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SshRelayManager permanently removes profile on Hub revocation (online, offline/boot, removeByDeviceId) and never resurrects on restart', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-REV-1')
+  hub.pairCodes.add('PAIR-REV-2')
+  hub.pairCodes.add('PAIR-REV-3')
+  let pairCount = 0
+  try {
+    const stateDir = join(env.base, 'relay-revoke-state')
+    const makeMgr = (extra: { getRevokedDeviceIds?: () => Promise<ReadonlySet<string>> } = {}) =>
+      new SshRelayManager({
+        stateDir,
+        appVersion: '0.1.0-test',
+        getHubUrl: () => hub.url,
+        getLocalDeviceId: () => 'dev_local_mac',
+        requestPairingCode: async () => {
+          pairCount++
+          return `PAIR-REV-${String(pairCount)}`
+        },
+        sshBinary: env.fakeSsh,
+        disableControlMaster: true,
+        ...extra,
+      })
+
+    // ── Case 1: Online revocation (`node.auth.revoked`) ──
+    const mgr1 = makeMgr()
+    const rootRelay = mgr1.add({ displayName: 'remote-box', host: 'remote-box', user: 'root', agents: ['claude'], autoConnect: true })
+    const c1 = await mgr1.connect(rootRelay.id)
+    assert.equal(c1.state, 'online')
+    assert.equal(pairCount, 1)
+    await waitFor(() => hub.hellos.length >= 1, 5_000, 'hello 1')
+
+    // Simulate Hub revoking this device (e.g. from mobile/web or Settings > Devices)
+    hub.tokens.clear()
+    hub.push('node.auth.revoked', { reason: 'revoked' })
+    await waitFor(() => mgr1.list().length === 0, 5_000, 'profile removed on node.auth.revoked')
+
+    // Simulate desktop restart + connectAuto(): must NOT resurrect or re-pair!
+    const mgr1Restart = makeMgr()
+    assert.equal(mgr1Restart.list().length, 0)
+    await mgr1Restart.connectAuto()
+    assert.equal(mgr1Restart.list().length, 0)
+    assert.equal(pairCount, 1, 'revoked relay must never re-pair after restart')
+
+    // ── Case 2: Offline revocation detected on restart via `E_TOKEN_REVOKED` ──
+    const mgr2 = makeMgr()
+    const r2 = mgr2.add({ displayName: 'remote-box', host: 'remote-box', user: 'root', agents: ['claude'], autoConnect: true })
+    const c2 = await mgr2.connect(r2.id)
+    assert.equal(c2.state, 'online')
+    assert.equal(pairCount, 2)
+    await mgr2.stopAll()
+
+    // Revoke token on Hub while desktop is offline
+    hub.tokens.clear()
+
+    // Desktop restarts without getRevokedDeviceIds -> core.hello gets E_TOKEN_REVOKED -> profile purged!
+    const mgr2Restart = makeMgr()
+    await mgr2Restart.connectAuto()
+    assert.equal(mgr2Restart.list().length, 0, 'profile must be purged when core.hello returns E_TOKEN_REVOKED')
+    assert.equal(pairCount, 2)
+
+    // Second restart must also stay clean
+    const mgr2SecondRestart = makeMgr()
+    await mgr2SecondRestart.connectAuto()
+    assert.equal(mgr2SecondRestart.list().length, 0)
+    assert.equal(pairCount, 2)
+
+    // ── Case 3: Offline revocation pre-purged via `getRevokedDeviceIds` + legacy missing-token guard ──
+    const mgr3 = makeMgr()
+    const r3 = mgr3.add({ displayName: 'remote-box', host: 'remote-box', user: 'root', agents: ['claude'], autoConnect: true })
+    const c3 = await mgr3.connect(r3.id)
+    assert.equal(c3.state, 'online')
+    assert.equal(pairCount, 3)
+    const dev3Id = c3.deviceId!
+    await mgr3.stopAll()
+
+    // 3a. Pre-purged by getRevokedDeviceIds (no SSH/WS traffic, no re-pair)
+    const mgr3Restart = makeMgr({ getRevokedDeviceIds: async () => new Set([dev3Id]) })
+    await mgr3Restart.connectAuto()
+    assert.equal(mgr3Restart.list().length, 0)
+    assert.equal(pairCount, 3)
+
+    // 3b. Legacy crash/upgrade state: ssh-relays.json has deviceId set, token was already wiped -> connectAuto refuses to re-pair
+    writeFileSync(
+      join(stateDir, 'ssh-relays.json'),
+      JSON.stringify({
+        version: 1,
+        relays: [
+          { id: 'ssh_legacy1', displayName: 'remote-box', host: 'remote-box', user: 'root', agents: ['claude'], autoConnect: true, deviceId: 'dev_wiped_old' },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+    const mgrLegacy = makeMgr()
+    await mgrLegacy.connectAuto()
+    assert.equal(pairCount, 3, 'legacy wiped-token profile must NOT silently re-pair on connectAuto')
+    assert.equal(mgrLegacy.list()[0]?.autoConnect, false)
+
+    // ── Case 4: `removeByDeviceId` removes local profile cleanly ──
+    const removedRes = await mgrLegacy.removeByDeviceId('dev_wiped_old')
+    assert.equal(removedRes.removed, true)
+    assert.equal(mgrLegacy.list().length, 0)
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SshRelayManager keeps distinct SSH users separate and coalesces concurrent connectAuto calls', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-CONC-1')
+  hub.pairCodes.add('PAIR-CONC-2')
+  let pairCount = 0
+  try {
+    const stateDir = join(env.base, 'relay-conc-state')
+    const mgr = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => {
+        pairCount++
+        return `PAIR-CONC-${String(pairCount)}`
+      },
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    // Same hostname without `home` yet, different explicit users -> MUST remain two separate profiles
+    const rRoot = mgr.add({
+      displayName: 'remote-box',
+      host: 'remote-box',
+      user: 'root',
+      agents: ['claude'],
+      autoConnect: true,
+      lastProbe: { at: Date.now(), hostname: 'shared-box', platform: 'linux', agents: [] },
+    })
+    const rUser = mgr.add({
+      displayName: 'remote-box-alice',
+      host: 'remote-box-alice',
+      user: 'alice',
+      agents: ['claude'],
+      autoConnect: true,
+      lastProbe: { at: Date.now(), hostname: 'shared-box', platform: 'linux', agents: [] },
+    })
+    assert.notEqual(rRoot.id, rUser.id)
+    assert.equal(mgr.list().length, 2)
+
+    // Fire two concurrent connectAuto() calls (mirrors main.cjs + renderer aaSetup.status() race)
+    await Promise.all([mgr.connectAuto(), mgr.connectAuto()])
+    assert.equal(pairCount, 2, 'concurrent connectAuto() must coalesce and pair each profile exactly once')
+    assert.equal(mgr.list().filter((r) => r.state === 'online').length, 2)
+
+    await mgr.stopAll()
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

@@ -270,7 +270,7 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     await openSeed('ses_codex_run', 'codex', project1.id, 'chief', '/work/alpha')
     await openSeed('ses_other_proj', 'antigravity', project2.id, 'chief', '/work/beta')
 
-    // 2) MCP callers (agent_list, project_board, project_sessions) see exact delivery capabilities
+    // 2) MCP callers (agent_list, project_board, session_list) see exact delivery capabilities
     const listed = await mcpCall(env, botToken, 'agent_list', { include_models: false })
     const agyListed = (listed.agents as any[]).find((x) => x.id === 'antigravity')
     const claudeListed = (listed.agents as any[]).find((x) => x.id === 'claude')
@@ -284,7 +284,7 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     assert.deepEqual(boardAgents.find((x) => x.id === 'antigravity').delivery_modes, ['queue', 'ask'])
     assert.deepEqual(boardAgents.find((x) => x.id === 'claude').delivery_modes, ['interrupt', 'queue', 'ask'])
 
-    const pSessions = await mcpCall(env, botToken, 'project_sessions', {})
+    const pSessions = await mcpCall(env, botToken, 'session_list', {})
     const agySessRow = (pSessions.sessions as any[]).find((x) => x.id === 'ses_agy_chief')
     const claudeSessRow = (pSessions.sessions as any[]).find((x) => x.id === 'ses_claude_run')
     assert.equal(agySessRow.can_interrupt, false)

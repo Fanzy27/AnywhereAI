@@ -894,3 +894,101 @@ test('multi-adapter HostChannel does not let Chief hijack Project Bot vault-obse
   await chiefAdapter.dispose()
   await projectBotAdapter.dispose()
 })
+
+test('snapshot coalesces concurrent state requests across adapters, retries once on transient failure, and suppresses E_DSH_PENDING_SYNC during shutdown', async () => {
+  // 1) Coalescing across multiple adapters sharing one channel + transient retry recovery
+  let stateCalls = 0
+  let resolveFirstState: (() => void) | undefined
+  const sharedChannel = {
+    ready: Promise.resolve({}),
+    dead: false,
+    onMessage() { return () => {} },
+    async request(method: string, params: any) {
+      if (method === 'open') return { engineRef: 'native:' + (params.botId ?? 'chief') }
+      if (method === 'state') {
+        stateCalls++
+        if (stateCalls === 1) {
+          await new Promise<void>((r) => { resolveFirstState = r })
+          throw Object.assign(new Error('transient hiccup'), { code: 'E_CHIEF_TIMEOUT' })
+        }
+        await new Promise((r) => setTimeout(r, 15))
+        return {
+          questions: {
+            'native:chief': { id: 'q-recovered', question: 'Proceed?', options: [{ label: 'Yes' }] },
+          },
+          work: { approvals: [] },
+        }
+      }
+      return true
+    },
+    async dispose() {},
+  }
+  const chief = createDshAdapter({ channel: sharedChannel, DraftEmitter, role: 'chief' })
+  const bot = createDshAdapter({ channel: sharedChannel, DraftEmitter, role: 'chief', fixedBotId: 'bot-1' })
+  const sChief = await chief.open({ sessionId: 'ses-chief', cwd: '/tmp/v' })
+  const sBot = await bot.open({ sessionId: 'ses-bot', cwd: '/tmp/v' })
+  const chiefEvents: SessionEventDraft[] = []
+  const botEvents: SessionEventDraft[] = []
+  sChief.onEvent((e: SessionEventDraft) => chiefEvents.push(e))
+  sBot.onEvent((e: SessionEventDraft) => botEvents.push(e))
+
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(stateCalls, 1, 'concurrent snapshots across Chief and server-bot adapters must coalesce into 1 state IPC')
+  resolveFirstState!()
+  await new Promise((r) => setTimeout(r, 300))
+
+  assert.equal(stateCalls, 2, 'coalesced retry fires once after transient failure')
+  assert.equal(chiefEvents.some((e) => e.kind === 'notice' && (e as any).code === 'E_DSH_PENDING_SYNC'), false)
+  assert.equal(botEvents.some((e) => e.kind === 'notice' && (e as any).code === 'E_DSH_PENDING_SYNC'), false)
+  assert.equal(chiefEvents.some((e) => e.kind === 'app_request' && (e as any).requestId === 'q-recovered'), true)
+  await chief.dispose()
+  await bot.dispose()
+
+  // 2) Shutdown / E_CHIEF_HOST_EXIT must NOT emit E_DSH_PENDING_SYNC
+  const exitChannel = {
+    ready: Promise.resolve({}),
+    dead: false,
+    onMessage() { return () => {} },
+    async request(method: string) {
+      if (method === 'open') return { engineRef: 'native:exit' }
+      if (method === 'state') {
+        exitChannel.dead = true
+        throw Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })
+      }
+      return true
+    },
+    async dispose() {},
+  }
+  const exitAdapter = createDshAdapter({ channel: exitChannel, DraftEmitter, role: 'chief' })
+  const sExit = await exitAdapter.open({ sessionId: 'ses-exit', cwd: '/tmp/v' })
+  const exitEvents: SessionEventDraft[] = []
+  sExit.onEvent((e: SessionEventDraft) => exitEvents.push(e))
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(exitEvents.some((e) => e.kind === 'notice' && (e as any).code === 'E_DSH_PENDING_SYNC'), false)
+  await exitAdapter.dispose()
+
+  // 3) Genuine persistent failure on an open live channel emits E_DSH_PENDING_SYNC after retry
+  let persistentCalls = 0
+  const brokenChannel = {
+    ready: Promise.resolve({}),
+    dead: false,
+    onMessage() { return () => {} },
+    async request(method: string) {
+      if (method === 'open') return { engineRef: 'native:broken' }
+      if (method === 'state') {
+        persistentCalls++
+        throw Object.assign(new Error('DS-Bot state unreachable'), { code: 'E_CHIEF_COMMAND_FAILED' })
+      }
+      return true
+    },
+    async dispose() {},
+  }
+  const brokenAdapter = createDshAdapter({ channel: brokenChannel, DraftEmitter, role: 'chief' })
+  const sBroken = await brokenAdapter.open({ sessionId: 'ses-broken', cwd: '/tmp/v' })
+  const brokenEvents: SessionEventDraft[] = []
+  sBroken.onEvent((e: SessionEventDraft) => brokenEvents.push(e))
+  await new Promise((r) => setTimeout(r, 320))
+  assert.equal(persistentCalls, 2)
+  assert.equal(brokenEvents.filter((e) => e.kind === 'notice' && (e as any).code === 'E_DSH_PENDING_SYNC').length, 1)
+  await brokenAdapter.dispose()
+})

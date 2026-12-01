@@ -277,7 +277,7 @@ test('wakeTick: ?targetAgentId=* routes Chief wakes to Chief and Project Bot wak
       { id: 101, ok: true },
       { id: 102, ok: true },
       { id: 103, ok: true },
-      { id: 104, ok: false, error: 'no live session for project bot ag_pbot_offline' },
+      { id: 104, ok: false, error: 'no live session for bot ag_pbot_offline' },
     ])
     assert.equal(bridge.stats.wakesDelivered, 3)
     assert.equal(bridge.stats.wakesDropped, 1)
@@ -287,7 +287,7 @@ test('wakeTick: ?targetAgentId=* routes Chief wakes to Chief and Project Bot wak
     hub.enqueueWake({ id: 105, kind: 'turn_done', text: 'Throw wake', targetAgentId: 'ag_pbot_1' })
     await (bridge as unknown as { wakeTick(): Promise<void> }).wakeTick()
     assert.equal(chief.followups.length, 1)
-    assert.deepEqual(hub.seen.wakeAcks.at(-1), { id: 105, ok: false, error: 'no live session for project bot ag_pbot_1' })
+    assert.deepEqual(hub.seen.wakeAcks.at(-1), { id: 105, ok: false, error: 'no live session for bot ag_pbot_1' })
   } finally { await hub.close() }
 })
 
@@ -440,6 +440,42 @@ test('busy-session safety net: queue-mode wakes defer with defer=true, SSE wakes
     assert.equal(dailyCalls, 1)
     assert.equal(chief.followups.length, 3)
     assert.match((chief.followups[2] as { text: string }).text, /Daily journal prompt/)
+  } finally {
+    await hub.close()
+  }
+})
+
+test('custom subordinate Bot: never gets Chief board/vault overview, receives [当前时间] on step 1, and built-in worker stays silent', async () => {
+  const hub = await startFakeHub()
+  try {
+    const { host, add } = fakeHost()
+    const chief = add('chief-sess')
+    const customBot = add('custom-bot-sess')
+    const monitorBot = add('monitor-bot-sess')
+    const locator = new StaticChiefLocator([chief.id], {
+      botSessions: {
+        ag_custom: [customBot.id],
+        ag_monitor: [monitorBot.id],
+      },
+      workerBotAgentIds: ['ag_monitor'],
+    })
+    const bridge = new AnywhereBridge({
+      config: resolveConfig({ hubUrl: hub.url, token: hub.token, wakeOnEvents: false, injectTime: true, userTimezone: 'Asia/Shanghai' }, {})!,
+      host,
+      locator,
+    })
+
+    const subStep1 = await bridge.onPreStep({ agent: customBot, turn: 1, step: 1, signal: new AbortController().signal }) as Array<{ kind?: string; text: string }>
+    assert.equal(subStep1.length, 1)
+    assert.equal(subStep1[0]!.kind, 'anywhere-time')
+    assert.match(subStep1[0]!.text, /^\[当前时间\]/)
+    assert.equal(hub.seen.boardFetches, 0, 'custom subordinate Bot must never fetch Chief board')
+
+    const subStep2 = await bridge.onPreStep({ agent: customBot, turn: 1, step: 2, signal: new AbortController().signal })
+    assert.deepEqual(subStep2, [])
+
+    const monStep1 = await bridge.onPreStep({ agent: monitorBot, turn: 1, step: 1, signal: new AbortController().signal })
+    assert.deepEqual(monStep1, [], 'built-in worker session does not inject [当前时间]')
   } finally {
     await hub.close()
   }

@@ -135,10 +135,10 @@ test('session_outline, session_read (20k char_offset paging + call_id tool I/O),
   assert.match(callRes.tool_call.output, /UNIQUE_TOOL_STDOUT_TOKEN_9981/)
   assert.deepEqual(callRes.tool_call.diff_paths, ['src/reconcile.ts'])
 
-  // 4) upgraded agent_transcript preserves >400-char queries without the old 400-char cutoff
+  // 4) legacy agent_transcript tool stays removed (replaced by session_outline + session_read)
   const tr: any = await env.core.chief.router.call('agent_transcript', { session: sid, max_chars: 18_000 }, admin)
-  assert.equal(tr.ok, true, JSON.stringify(tr))
-  assert.ok(tr.turns[0].query.length > 600, `expected >600-char query, got ${tr.turns[0].query.length}`)
+  assert.equal(tr.ok, false)
+  assert.equal(tr.code, 'E_UNSUPPORTED_METHOD')
 })
 
 test('session_grep searches messages, tool outputs, files, safe regex, and excludes private & worker sessions', async () => {

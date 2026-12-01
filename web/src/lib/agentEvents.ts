@@ -8,7 +8,7 @@
  * `foldEvents(events)` remains pure and delegates to `TranscriptFolder`.
  */
 import type { ChatMsg } from '../data/types'
-import type { AgentModeDecl, SlashCommandDecl } from './api/protocol'
+import type { AgentModeDecl, BackgroundTaskSummary, SlashCommandDecl, TurnTrigger, TurnYieldMode, WorkingMode } from './api/protocol'
 import { classifyTool, deriveDiffs, deriveTodos, formatAgentName, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics.ts'
 
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
@@ -35,7 +35,8 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t:'doc.write'; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; /** writer label: `agent:<device>` / `vault-files` = observer mirror (hidden), anything else = explicit receipt */ session?:string }
   | { t: 'user'; id: string; text: string; from?: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; origin?: { kind: 'user' | 'automation'; source?: string } }
   | { t: 'message'; id: string; role: 'user' | 'agent'; text: string; agentId?: string; from?: 'you' | 'chief' | 'project_bot'; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn'] }
-  | { t: 'turn.start'; turn: number }
+  | { t: 'turn.start'; turn: number; trigger?: TurnTrigger }
+  | { t: 'turn.yield'; turn: number; mode: TurnYieldMode; activeTasks?: number }
   | { t: 'turn.end'; turn: number; reason: 'done' | 'cancelled' | 'error' | 'overflow'; error?: string }
   | { t: 'text.delta'; id: string; text: string }
   | { t: 'text.end'; id: string }
@@ -53,13 +54,13 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'retry'; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string }
   | { t: 'info'; model?: string; effort?: string; serviceTier?: string; goal?: Record<string, unknown> | null }
   | { t: 'input.state'; inputId?: string; requestId?: string; state: 'queued' | 'handled' | 'dropped' | 'withdrawn'; reason?: string }
-  | { t: 'state'; state: 'running' | 'waiting_user' | 'idle' }
+  | { t: 'state'; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode }
   /** Not a turn state: the hub/device parked the session (queued = waiting for the device, archived = closed). */
-  | { t: 'session.state'; state: 'queued' | 'archived' }
+  | { t: 'session.state'; state: 'queued' | 'archived'; workingMode?: WorkingMode }
   | { t: 'result'; messageId: string; on: boolean }
   | { t: 'agent.link'; parent: string; child: string; via: string }
-  | { t: 'task.start'; taskId: string; taskType?: string; description?: string; toolCallId?: string; childSessionId?: string; background?: boolean; model?: string; effort?: string; cwd?: string }
-  | { t: 'task.update'; taskId: string; status?: string; description?: string; error?: string; model?: string; effort?: string; cwd?: string }
+  | { t: 'task.start'; taskId: string; taskType?: string; nativeType?: string; description?: string; toolCallId?: string; childSessionId?: string; background?: boolean; persistent?: boolean; stoppable?: boolean; model?: string; effort?: string; cwd?: string }
+  | { t: 'task.update'; taskId: string; nativeType?: string; status?: string; description?: string; error?: string; background?: boolean; persistent?: boolean; stoppable?: boolean; model?: string; effort?: string; cwd?: string }
   | { t: 'task.end'; taskId: string; status: 'completed' | 'failed' | 'stopped'; summary?: string }
   | { t: 'request.cancel'; requestId: string }
   | { t: 'commands.updated'; commands: SlashCommandDecl[]; modes?: AgentModeDecl[] }
@@ -116,12 +117,33 @@ export type ApprovalNode = Extract<TNode, { k: 'approval' }>
 export type QuestionNode = Extract<TNode, { k: 'question' }>
 export type ToolNode = Extract<TNode, { k: 'tool' }>
 
+export interface TurnMeta {
+  startedAt: number
+  endedAt?: number
+  reason?: 'done' | 'cancelled' | 'error' | 'overflow'
+  tokens?: number
+  /** Foreground yielded while waiting on live background tasks (monitor / shell / workflow / subagent). */
+  monitoring?: boolean
+  /** Yield mode when `monitoring` is true. */
+  yieldMode?: TurnYieldMode
+  /** What initiated this turn (`task_notification` = standalone persistent monitor wakeup). */
+  trigger?: TurnTrigger
+  /** Cumulative active foreground working ms (excludes silent monitoring wait periods). */
+  workedMs?: number
+  /** Epoch ms when the current active foreground burst started (absent when paused in monitoring or ended). */
+  activeSince?: number
+}
+
 export interface Transcript {
   nodes: TNode[]
   /** Root turn chrome. Native lifecycle times, never inferred from render time. */
-  turns: Record<number, { startedAt: number; endedAt?: number; reason?: 'done' | 'cancelled' | 'error' | 'overflow'; tokens?: number }>
+  turns: Record<number, TurnMeta>
   /** Derived from `state` events when present, otherwise from turn.start/end + pending approvals/questions. */
   state: 'idle' | 'running' | 'waiting_user'
+  /** Sub-mode while running or when persistent background monitors remain alive. */
+  workingMode?: WorkingMode
+  /** Currently live background tasks (monitors, background shells, workflows, background subagents). */
+  backgroundTasks?: BackgroundTaskSummary[]
   turn: number
   usage?: { used: number; window?: number }
   pendingApproval?: ApprovalNode
@@ -151,7 +173,7 @@ export const QUIET_RUNTIME_NOTICE_CODES: ReadonlySet<string> = new Set(['E_DSH_U
  * The assistant node that owns a turn's footer (token count, time, "mark as result") — i.e. the turn's FINAL answer.
  */
 export function finalAnswerIds(nodes: TNode[], turns: Transcript['turns'] = {}): Map<number, string> {
-  const finished = (turn: number): boolean => { const m = turns[turn]; return m === undefined || m.endedAt !== undefined }
+  const finished = (turn: number): boolean => { const m = turns[turn]; return m === undefined || m.endedAt !== undefined || m.monitoring === true }
   const turnAt: number[] = []
   let current = 0
   for (const n of nodes) {
@@ -177,7 +199,70 @@ const laneKey = (p: readonly string[]): string => p.join('/')
 /** Call id (as it appears in the parent lane) of the tool that spawned the sub-agent at `path`. Mirrors protocol `laneId`. */
 export const parentCallIdOf = (path: readonly string[]): string => (path.length <= 1 ? path[0] ?? '' : `${laneKey(path.slice(0, -1))}#${path[path.length - 1]}`)
 
-interface TaskInfo { taskId: string; taskType?: string; parentPath?: string[]; description?: string; toolCallId?: string; childSessionId?: string; status?: string; ended?: 'completed' | 'failed' | 'stopped'; summary?: string; at?:number; background?:boolean; model?: string; effort?: string; cwd?: string }
+interface TaskInfo {
+  taskId: string
+  taskType?: string
+  nativeType?: string
+  parentPath?: string[]
+  description?: string
+  toolCallId?: string
+  childSessionId?: string
+  status?: string
+  ended?: 'completed' | 'failed' | 'stopped'
+  summary?: string
+  at?: number
+  background?: boolean
+  persistent?: boolean
+  stoppable?: boolean
+  model?: string
+  effort?: string
+  cwd?: string
+}
+
+const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+  'completed', 'failed', 'stopped', 'cancelled', 'canceled', 'done', 'error', 'killed',
+])
+
+function isActiveBackgroundTask(t: TaskInfo): boolean {
+  if (t.ended) return false
+  if (t.status && TERMINAL_TASK_STATUSES.has(t.status.toLowerCase())) return false
+  if (t.background === false) return false
+  return Boolean(
+    t.background === true
+    || t.persistent === true
+    || t.nativeType === 'monitor'
+    || t.nativeType === 'workflow'
+    || t.nativeType === 'local_workflow'
+    || t.nativeType === 'local_bash'
+    || t.nativeType === 'background_shell'
+    || t.taskType === 'monitor'
+    || t.taskType === 'workflow',
+  )
+}
+
+const NORM_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'running', 'paused', 'completed', 'failed', 'stopped'])
+
+function toBackgroundTaskSummary(t: TaskInfo): BackgroundTaskSummary {
+  const normType: BackgroundTaskSummary['taskType'] =
+    t.taskType === 'agent' || t.taskType === 'shell' || t.taskType === 'tool' || t.taskType === 'workflow' || t.taskType === 'other'
+      ? t.taskType
+      : 'tool'
+  const normNative = t.nativeType ?? (t.taskType === 'monitor' || t.taskType === 'workflow' ? t.taskType : undefined)
+  const rawStatus = t.status?.toLowerCase()
+  const normStatus = rawStatus && NORM_TASK_STATUSES.has(rawStatus)
+    ? (rawStatus as BackgroundTaskSummary['status'])
+    : undefined
+  return {
+    taskId: t.taskId,
+    taskType: normType,
+    ...(normNative ? { nativeType: normNative } : {}),
+    ...(t.description ? { description: t.description } : {}),
+    ...(normStatus ? { status: normStatus } : {}),
+    ...(t.at !== undefined ? { startedAt: t.at } : {}),
+    ...(t.persistent !== undefined ? { persistent: t.persistent } : {}),
+    ...(t.stoppable !== undefined ? { stoppable: t.stoppable } : {}),
+  }
+}
 
 function nameOfAgent(path: readonly string[], parent: ToolNode | undefined, task: TaskInfo | undefined): string {
   if (task?.description) return formatAgentName(task.description) ?? task.description
@@ -221,9 +306,19 @@ class FlatFolder {
   private orphanStartedAt: number | undefined
   private running = false
   private explicit: Transcript['state'] | undefined
+  private workingMode: WorkingMode | undefined
   private usage: Transcript['usage']
   private lastAt = 0
   private cached: Transcript | null = EMPTY_TRANSCRIPT
+
+  private resumeForegroundWork(turnNo: number, at: number): void {
+    if (this.workingMode === 'monitoring') this.workingMode = undefined
+    const cur = this.turns[turnNo]
+    if (cur && cur.endedAt === undefined && cur.monitoring) {
+      this.turns[turnNo] = { ...cur, monitoring: false, activeSince: at }
+      this.turnsDirty = true
+    }
+  }
 
   private nextFreeTurn(): number {
     this.maxTurn = Math.max(this.maxTurn, this.turn) + 1
@@ -364,21 +459,65 @@ class FlatFolder {
         this.orphanStartedAt = undefined
         this.running = true
         this.explicit = undefined
-        this.turns[this.turn] = { startedAt: ev.at }
+        this.workingMode = undefined
+        this.turns[this.turn] = {
+          startedAt: ev.at,
+          ...(ev.trigger ? { trigger: ev.trigger } : {}),
+          workedMs: 0,
+          activeSince: ev.at,
+        }
         this.turnsDirty = true
         break
+      case 'turn.yield': {
+        const tNo = this.turnOpen ? this.turn : this.activeTurnForContent(ev.at)
+        this.turn = tNo
+        this.turnOpen = true
+        this.running = true
+        this.workingMode = ev.mode === 'monitoring' ? 'monitoring' : undefined
+        // Close streaming prose/thought lanes while keeping background tools open.
+        if (this.activeAssistants.size > 0) {
+          for (const idx of this.activeAssistants) {
+            const n = this.nodes[idx]
+            if (n && n.k === 'assistant' && n.streaming) this.nodes[idx] = { ...n, streaming: false }
+          }
+          this.activeAssistants.clear()
+        }
+        this.endThoughts(ev.at)
+        const cur = this.turns[tNo] ?? { startedAt: ev.at, workedMs: 0 }
+        const burst = cur.activeSince !== undefined ? Math.max(0, ev.at - cur.activeSince) : 0
+        this.turns[tNo] = {
+          ...cur,
+          monitoring: true,
+          yieldMode: ev.mode,
+          workedMs: (cur.workedMs ?? 0) + burst,
+          activeSince: undefined,
+        }
+        this.turnsDirty = true
+        break
+      }
       case 'turn.end': {
+        let target: number
         if (this.turnOpen) {
-          this.turns[this.turn] = { ...(this.turns[this.turn] ?? { startedAt: ev.at }), endedAt: ev.at, reason: ev.reason }
+          target = this.turn
         } else if (this.orphanTurn !== undefined) {
-          this.turns[this.orphanTurn] = { startedAt: this.orphanStartedAt ?? ev.at, endedAt: ev.at, reason: ev.reason }
+          target = this.orphanTurn
           this.turn = this.orphanTurn
         } else {
           // Orphaned `turn.end` with no matching `turn.start`: never overwrite an already-closed earlier turn!
-          const target = this.turns[ev.turn]?.endedAt === undefined ? ev.turn : this.nextFreeTurn()
+          target = this.turns[ev.turn]?.endedAt === undefined ? ev.turn : this.nextFreeTurn()
           if (target > this.maxTurn) this.maxTurn = target
           this.turn = target
-          this.turns[target] = { startedAt: this.turns[target]?.startedAt ?? ev.at, endedAt: ev.at, reason: ev.reason }
+        }
+        const prev = this.turns[target] ?? { startedAt: this.orphanStartedAt ?? ev.at }
+        const burst = prev.activeSince !== undefined ? Math.max(0, ev.at - prev.activeSince) : 0
+        const workedMs = prev.workedMs !== undefined ? prev.workedMs + burst : undefined
+        this.turns[target] = {
+          ...prev,
+          endedAt: ev.at,
+          reason: ev.reason,
+          monitoring: false,
+          activeSince: undefined,
+          ...(workedMs !== undefined ? { workedMs } : {}),
         }
         this.turnOpen = false
         this.orphanTurn = undefined
@@ -386,6 +525,7 @@ class FlatFolder {
         this.turnsDirty = true
         this.running = false
         this.explicit = undefined
+        this.workingMode = undefined
         this.closeStreams(ev.at, ev.reason === 'cancelled')
         if (this.pendingApprovals.size > 0) {
           for (const idx of this.pendingApprovals) {
@@ -411,6 +551,7 @@ class FlatFolder {
       case 'text.delta': {
         this.endThoughts(ev.at)
         const tNo = this.activeTurnForContent(ev.at)
+        this.resumeForegroundWork(tNo, ev.at)
         const idx = this.assistantIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
@@ -430,6 +571,7 @@ class FlatFolder {
       }
       case 'thought.delta': {
         const tNo = this.activeTurnForContent(ev.at)
+        this.resumeForegroundWork(tNo, ev.at)
         const idx = this.thoughtIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'thought' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
@@ -438,6 +580,7 @@ class FlatFolder {
       case 'tool.start': {
         this.endThoughts(ev.at)
         const tNo = this.activeTurnForContent(ev.at)
+        this.resumeForegroundWork(tNo, ev.at)
         const idx = this.put({
           k: 'tool', id: ev.callId, name: ev.name, kind: ev.kind, title: ev.title,
           ...(ev.server ? { server: ev.server } : {}),
@@ -562,7 +705,7 @@ class FlatFolder {
         break
       case 'session.state':
         this.put({ k: 'session', id: `session_${ev.state}_${this.stableSuffix(ev)}`, state: ev.state, at: ev.at })
-        if (ev.state === 'archived') { this.explicit = 'idle'; this.closeStreams(ev.at, false) }
+        if (ev.state === 'archived') { this.explicit = 'idle'; this.workingMode = undefined; this.closeStreams(ev.at, false) }
         break
       case 'agent.link':
       case 'task.start':
@@ -587,6 +730,10 @@ class FlatFolder {
         break
       case 'state':
         this.explicit = ev.state
+        this.workingMode = ev.workingMode
+        if (ev.state === 'running' && ev.workingMode !== 'monitoring') {
+          this.resumeForegroundWork(this.turn, ev.at)
+        }
         break
       case 'result': {
         const idx = this.getIdx('assistant', ev.messageId) ?? this.nativeAssistants.get(ev.messageId)
@@ -635,6 +782,7 @@ class FlatFolder {
       nodes: this.nodes.slice(),
       turns: this.turnsSnap,
       state,
+      ...(this.workingMode ? { workingMode: this.workingMode } : {}),
       turn: this.turn,
       usage: this.usage,
       pendingApproval,
@@ -663,6 +811,11 @@ export class TranscriptFolder {
 
   push(ev: AgentEvent): void {
     this.cached = null
+    if (ev.t === 'session.state' && ev.state === 'archived') {
+      for (const [id, t] of this.tasks) {
+        if (!t.ended) this.tasks.set(id, { ...t, ended: 'stopped' })
+      }
+    }
     const path = ev.agentPath
     const isTaskOrLink = ev.t === 'task.start' || ev.t === 'task.update' || ev.t === 'task.end' || ev.t === 'agent.link'
     if (isTaskOrLink || (path && path.length > 0)) {
@@ -676,9 +829,12 @@ export class TranscriptFolder {
           ...this.tasks.get(ev.taskId),
           taskId: ev.taskId,
           ...(ev.taskType ? { taskType: ev.taskType } : {}),
+          ...(ev.nativeType ? { nativeType: ev.nativeType } : {}),
           ...(parentPath && parentPath.length > 0 ? { parentPath } : {}),
           at: ev.at,
           background: ev.background,
+          ...(ev.persistent !== undefined ? { persistent: ev.persistent } : {}),
+          ...(ev.stoppable !== undefined ? { stoppable: ev.stoppable } : {}),
           ...(ev.model ? { model: ev.model } : {}),
           ...(ev.effort ? { effort: ev.effort } : {}),
           ...(ev.cwd ? { cwd: ev.cwd } : {}),
@@ -689,17 +845,23 @@ export class TranscriptFolder {
         return
       }
       if (ev.t === 'task.update') {
-        const c = this.tasks.get(ev.taskId)
-        if (c) {
-          this.tasks.set(ev.taskId, {
-            ...c,
-            ...(ev.model ? { model: ev.model } : {}),
-            ...(ev.effort ? { effort: ev.effort } : {}),
-            ...(ev.cwd ? { cwd: ev.cwd } : {}),
-            ...(ev.status ? { status: ev.status } : {}),
-            ...(ev.description ? { description: ev.description } : {}),
-          })
-        }
+        const c = this.tasks.get(ev.taskId) ?? { taskId: ev.taskId, at: ev.at }
+        const term = ev.status && TERMINAL_TASK_STATUSES.has(ev.status.toLowerCase())
+          ? (ev.status.toLowerCase() === 'failed' || ev.status.toLowerCase() === 'error' ? 'failed' : ev.status.toLowerCase() === 'completed' || ev.status.toLowerCase() === 'done' ? 'completed' : 'stopped')
+          : undefined
+        this.tasks.set(ev.taskId, {
+          ...c,
+          ...(ev.nativeType ? { nativeType: ev.nativeType } : {}),
+          ...(ev.background !== undefined ? { background: ev.background } : {}),
+          ...(ev.persistent !== undefined ? { persistent: ev.persistent } : {}),
+          ...(ev.stoppable !== undefined ? { stoppable: ev.stoppable } : {}),
+          ...(ev.model ? { model: ev.model } : {}),
+          ...(ev.effort ? { effort: ev.effort } : {}),
+          ...(ev.cwd ? { cwd: ev.cwd } : {}),
+          ...(ev.status ? { status: ev.status } : {}),
+          ...(term ? { ended: term } : {}),
+          ...(ev.description ? { description: ev.description } : {}),
+        })
         return
       }
       if (ev.t === 'task.end') {
@@ -738,6 +900,26 @@ export class TranscriptFolder {
       return rootSnap
     }
 
+    const backgroundTasks: BackgroundTaskSummary[] = []
+    for (const task of this.tasks.values()) {
+      if (isActiveBackgroundTask(task)) backgroundTasks.push(toBackgroundTaskSummary(task))
+    }
+    backgroundTasks.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
+    const hasPersistentMonitor = backgroundTasks.some((b) => b.persistent === true)
+    const effectiveWorkingMode: WorkingMode | undefined =
+      rootSnap.state === 'idle'
+        ? (hasPersistentMonitor ? 'monitoring' : undefined)
+        : (rootSnap.workingMode === 'monitoring' ? 'monitoring' : undefined)
+
+    const attachBg = (snap: Transcript): Transcript => {
+      const next: Transcript = { ...snap }
+      if (effectiveWorkingMode) next.workingMode = effectiveWorkingMode
+      else delete next.workingMode
+      if (backgroundTasks.length > 0) next.backgroundTasks = backgroundTasks
+      else delete next.backgroundTasks
+      return next
+    }
+
     const rootRunning = rootSnap.state !== 'idle'
     const isAgentTask = (t: TaskInfo): boolean => t.taskType === undefined || t.taskType === 'agent'
     const taskFor = (path: string[], parentCallId: string): TaskInfo | undefined => {
@@ -756,8 +938,8 @@ export class TranscriptFolder {
       }
     }
     if (lanesList.length === 0) {
-      this.cached = rootSnap
-      return rootSnap
+      this.cached = attachBg(rootSnap)
+      return this.cached
     }
 
     const byKey = new Map(lanesList.map((l) => [laneKey(l.path), l]))
@@ -844,7 +1026,7 @@ export class TranscriptFolder {
 
     const mergedNodes = rootSnap.nodes.slice()
     for (const l of topLevel) insert(mergedNodes, build(l, mergedNodes))
-    this.cached = { ...rootSnap, nodes: mergedNodes }
+    this.cached = attachBg({ ...rootSnap, nodes: mergedNodes })
     return this.cached
   }
 }

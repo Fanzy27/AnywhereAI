@@ -338,40 +338,40 @@ test('Contract B1: calendar_soon enriches wake payload & text with linked projec
   assert.ok(!calNotif!.body.includes('projects/alpha'), 'notification body must not leak raw file path')
 })
 
-test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slimmed MCP surface & commit() agent-todo-done guard', async () => {
-  // 0. Slimmed MCP surface: keep pack_* and todo_launch; remove redundant todo_list/todo_mark/todo_unbind
+test('Contract B2 & B3: pack(list|diff|reset) + undo, agent_send(todo_id), slimmed MCP surface & commit() agent-todo-done guard', async () => {
+  // 0. Slimmed MCP surface: keep consolidated pack & agent_send; remove redundant pack_*, todo_launch, todo_list/mark/unbind
   const listRes = await env.http('POST', '/api/v1/mcp', {
     token: chiefAgentToken,
     body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
   })
   assert.equal(listRes.status, 200)
   const toolNames = new Set((listRes.body.result.tools as Array<{ name: string }>).map((x) => x.name))
-  for (const keep of ['pack_list', 'pack_diff', 'pack_reset', 'todo_launch']) {
+  for (const keep of ['pack', 'agent_send', 'reminder', 'session_list']) {
     assert.ok(toolNames.has(keep), `expected MCP tool ${keep}`)
   }
-  for (const dropped of ['todo_list', 'todo_mark', 'todo_unbind']) {
-    assert.ok(!toolNames.has(dropped), `redundant MCP tool ${dropped} should not be exposed`)
+  for (const dropped of ['pack_list', 'pack_diff', 'pack_reset', 'todo_launch', 'todo_list', 'todo_mark', 'todo_unbind', 'browser_open', 'candidate_write']) {
+    assert.ok(!toolNames.has(dropped), `removed/worker-only MCP tool ${dropped} should not be exposed to Chief`)
   }
 
-  // 1. Starter pack tools
-  const plist = await mcpCall('pack_list', { lang: 'zh' })
+  // 1. Starter pack tools (consolidated `pack`)
+  const plist = await mcpCall('pack', { action: 'list', lang: 'zh' })
   assert.equal(plist.ok, true)
   assert.equal(plist.packs.length, 4)
 
-  const badPack = await mcpCall('pack_diff', { pack: 'nonexistent', lang: 'zh' })
+  const badPack = await mcpCall('pack', { action: 'diff', pack: 'nonexistent', lang: 'zh' })
   assert.equal(badPack.ok, false)
   assert.equal(badPack.code, 'E_PACK_UNKNOWN')
 
-  const badScope = await mcpCall('pack_reset', { scope: 'home', pack: 'developer', confirm: false, lang: 'zh' })
+  const badScope = await mcpCall('pack', { action: 'reset', scope: 'home', pack: 'developer', confirm: false, lang: 'zh' })
   assert.equal(badScope.ok, false)
   assert.equal(badScope.code, 'E_PACK_SCOPE')
 
-  const dry = await mcpCall('pack_reset', { scope: 'all-pack-docs', pack: 'researcher', confirm: false, lang: 'zh' })
+  const dry = await mcpCall('pack', { action: 'reset', scope: 'all-pack-docs', pack: 'researcher', confirm: false, lang: 'zh' })
   assert.equal(dry.ok, true)
   assert.equal(dry.dry_run, true)
   assert.ok(dry.writes.length > 0)
 
-  const applied = await mcpCall('pack_reset', { scope: 'all-pack-docs', pack: 'researcher', confirm: true, lang: 'zh', request_id: 'pack-res-1' })
+  const applied = await mcpCall('pack', { action: 'reset', scope: 'all-pack-docs', pack: 'researcher', confirm: true, lang: 'zh', request_id: 'pack-res-1' })
   assert.equal(applied.ok, true)
   assert.ok(applied.undo_id)
   assert.ok(applied.written.includes('system/home'))
@@ -380,17 +380,17 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   assert.ok(applied.written.includes('life/health'))
   assert.ok(applied.written.includes('life/routines'))
 
-  const diffAfter = await mcpCall('pack_diff', { pack: 'researcher', lang: 'zh' })
+  const diffAfter = await mcpCall('pack', { action: 'diff', pack: 'researcher', lang: 'zh' })
   assert.ok(diffAfter.entries.every((e: any) => e.status === 'same'))
-  const plistAfter = await mcpCall('pack_list', { lang: 'zh' })
+  const plistAfter = await mcpCall('pack', { action: 'list', lang: 'zh' })
   assert.equal(plistAfter.current, 'researcher')
 
-  // Undo pack_reset via changeset revert
+  // Undo pack reset via changeset revert
   const rev = await env.http('POST', `/api/v1/docs/revert/${applied.undo_id}`, { body: { session: 'ui' } })
   assert.equal(rev.status, 200)
 
   // Verify scope="missing" on an existing pre-life library with customized system/home + system/nav
-  const applied2 = await mcpCall('pack_reset', { scope: 'all-pack-docs', pack: 'researcher', confirm: true, lang: 'zh', request_id: 'pack-res-2' })
+  const applied2 = await mcpCall('pack', { action: 'reset', scope: 'all-pack-docs', pack: 'researcher', confirm: true, lang: 'zh', request_id: 'pack-res-2' })
   assert.equal(applied2.ok, true)
   await env.core.db.query(`DELETE FROM documents WHERE path LIKE 'life/%'`)
   const navBefore = (await env.http('GET', '/api/v1/docs/system/nav')).body.doc
@@ -400,7 +400,7 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   const customHome = String(homeBefore.body).trimEnd() + '\n\n<!-- custom home marker -->\n'
   await env.core.db.query(`UPDATE documents SET body=$1 WHERE path='system/home'`, [customHome])
 
-  const missingFill = await mcpCall('pack_reset', { scope: 'missing', confirm: true, lang: 'zh', request_id: 'pack-fill-missing-1' })
+  const missingFill = await mcpCall('pack', { action: 'reset', scope: 'missing', confirm: true, lang: 'zh', request_id: 'pack-fill-missing-1' })
   assert.equal(missingFill.ok, true)
   assert.deepEqual(
     [...missingFill.written].sort(),
@@ -479,7 +479,7 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   assert.equal(allowReady.ok, true, JSON.stringify(allowReady))
 
   // Sensitive todo cannot launch on server-bot
-  const sensLaunch = await mcpCall('todo_launch', { todo_id: 'td_sec1', agent: 'bot-s', device: devId })
+  const sensLaunch = await mcpCall('agent_send', { todo_id: 'td_sec1', agent: 'bot-s', device: devId })
   assert.equal(sensLaunch.ok, false)
   assert.equal(sensLaunch.code, 'E_FORBIDDEN')
 
@@ -493,13 +493,13 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   }
   handlers['node.session.send'] = (p) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false })
 
-  const launched = await mcpCall('todo_launch', { todo_id: 'td_int1', agent: 'agent-a', device: devId, cwd: '/w/todo', request_id: 'tl-1' })
+  const launched = await mcpCall('agent_send', { todo_id: 'td_int1', agent: 'agent-a', device: devId, cwd: '/w/todo', request_id: 'tl-1' })
   assert.equal(launched.ok, true, JSON.stringify(launched))
   assert.equal(launched.session_id, openedTodoSess)
   assert.ok(launched.task_id)
 
   // Double launch refused with E_ALREADY_LAUNCHED
-  const relaunch = await mcpCall('todo_launch', { todo_id: 'td_int1', agent: 'agent-a', device: devId, cwd: '/w/todo', request_id: 'tl-2' })
+  const relaunch = await mcpCall('agent_send', { todo_id: 'td_int1', agent: 'agent-a', device: devId, cwd: '/w/todo', request_id: 'tl-2' })
   assert.equal(relaunch.ok, false)
   assert.equal(relaunch.code, 'E_ALREADY_LAUNCHED')
 
@@ -613,7 +613,7 @@ test('Regression: PUT /sources/:id/policy dailyCap=0 and dailyCap=1 genuinely ca
       patch: { op: 'append', text: '- Cap note 0' },
       why: 'test cap=0',
     }],
-  })
+  }, env.cfg.AA_ADMIN_TOKEN as string)
   assert.equal(cw1.accepted, 1)
   assert.equal(cw1.auto_applied, 0, 'dailyCap=0 must block auto-apply')
   const candZero = await getCandidate(env.db, cw1.candidates[0].id)
@@ -664,7 +664,7 @@ test('Regression: PUT /sources/:id/policy dailyCap=0 and dailyCap=1 genuinely ca
         why: 'second blocked by cap=1',
       },
     ],
-  })
+  }, env.cfg.AA_ADMIN_TOKEN as string)
   assert.equal(cw2.accepted, 2)
   assert.equal(cw2.auto_applied, 1, 'dailyCap=1 must allow only 1 auto-apply per day')
   const c1A = await getCandidate(env.db, cw2.candidates[0].id)

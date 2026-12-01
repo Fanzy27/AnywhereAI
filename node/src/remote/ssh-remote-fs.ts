@@ -606,7 +606,7 @@ host = sys.argv[2]
 enabled = set(x for x in sys.argv[3].split(',') if x)
 limit_per = 120
 now_ms = int(time.time() * 1000)
-noise_claude = ('<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted')
+noise_claude = ('<command-name>', '<local-command-', '<system-reminder>', '<task-notification', 'Caveat:', '[Request interrupted')
 noise_codex = ('<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions')
 claude_terminal_stops = {'end_turn', 'max_tokens', 'stop_sequence', 'refusal'}
 

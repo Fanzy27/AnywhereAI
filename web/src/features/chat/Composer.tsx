@@ -166,10 +166,10 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   )
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
-  busy: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
+  busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean }) => void
   onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
@@ -200,7 +200,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   supportsPlan?: boolean
   includeDocsSkills?: boolean
   onTogglePlan?: (next: boolean) => void
-  onExecuteCommand?: (command: string, args: string, attachments: UserAttachment[]) => void | Promise<void>
+  onExecuteCommand?: (command: string, args: string, attachments: UserAttachment[], rawText?: string) => void | Promise<void>
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -667,6 +667,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         const lower = inv.command.toLowerCase()
         const matched = commands?.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
         const isSkillCmd = matched?.source === 'skill' || ((includeDocsSkills ?? !runtime) && SKILLS.some((s) => s.id === lower))
+        const isBuiltinCmd = lower === 'stop' || (lower === 'new' && allowNew) || lower === 'compact' || lower === 'plan'
         if (lower === 'stop') { set({ text: '' }); onCommand('stop'); return }
         if (lower === 'new' && allowNew) { set({ text: '' }); onCommand('new'); return }
         if (lower === 'compact' || matched?.modeAction === 'compact') {
@@ -675,11 +676,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             return
           }
           set({ text: '' })
-          if (runtime && onExecuteCommand) void onExecuteCommand(matched?.name ?? inv.command, inv.args, [])
+          if (runtime && onExecuteCommand) void onExecuteCommand(matched?.name ?? inv.command, inv.args, [], v)
           else onCommand('compact')
           return
         }
-        if (!isSkillCmd) {
+        // Unrecognized multi-line prompts (e.g. a pasted single-segment path `/tmp\n...`) or unrecognized
+        // `/word` messages carrying attachments are sent as normal user messages instead of slash commands.
+        const treatAsPlainMessage = !matched && !isBuiltinCmd && (/[\r\n]/.test(v) || attachments.length > 0)
+        if (!isSkillCmd && !treatAsPlainMessage) {
           if (onExecuteCommand) {
             const canAttach = matched?.acceptsAttachments === true && attachments.length > 0
             if (canAttach && (hasUploading || hasUploadError)) return
@@ -690,7 +694,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             } else {
               set({ text: '' })
             }
-            void onExecuteCommand(matched?.name ?? inv.command, inv.args, passed)
+            void onExecuteCommand(matched?.name ?? inv.command, inv.args, passed, v)
             return
           }
           if (!runtime && lower === 'plan') {
@@ -1071,7 +1075,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
                 <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
               </button>
-              {busy && !canSend && !hasUploading && !hasUploadError && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
+              {(busy || monitoring) && !canSend && !hasUploading && !hasUploadError && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
                 : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
                 : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
                 : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
@@ -1163,7 +1167,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           <span className="grow" />
           {!runtime && SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
           {desktopPopover}
-          {busy && <IconButton className="chat-submit is-stop" icon={Square} label={t('chat.stop')} onClick={onStop} />}
+          {(busy || monitoring) && <IconButton className="chat-submit is-stop" icon={Square} label={t('chat.stop')} onClick={onStop} />}
           {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? t('cx.queue.addHint') : t('chat.enterHint')} />}
         </div>
       </div>

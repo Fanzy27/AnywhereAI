@@ -9,7 +9,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildChiefBoard } from '../src/chief/board.ts'
-import { makeEnv, stopShared, TestDevice, nodeHello, type Env } from './helpers.ts'
+import { ADMIN, makeEnv, openSse, sleep, stopShared, TestDevice, nodeHello, type Env } from './helpers.ts'
 
 let env: Env
 let dev: TestDevice
@@ -1422,5 +1422,121 @@ test('legacy imported project sessions can be detached or archived (including wh
   } finally {
     if (prevDiscover) dev.handlers.set('node.session.discover', prevDiscover)
     else dev.handlers.delete('node.session.discover')
+  }
+})
+
+test('syncExternalSession on unchanged mid-tool-call codex rollout never reopens closed turns or flaps running/idle', async () => {
+  const ref = 'codex-midtool-reopen-1'
+  const sid = `dev:codex:${ref}`
+  const streamId = `import:${ref}`
+  const t0 = Date.now() - 120_000
+  let stage: 'initial' | 'continued' = 'initial'
+
+  const prevImport = dev.handlers.get('node.session.import_history')
+  dev.handlers.set('node.session.import_history', (p: any) => {
+    const allEvents: Array<Record<string, any>> = [
+      { kind: 'user_message', input: 'Use the spawnAgent tool', evidence: 'conversation', sessionId: p.sessionId, agentPath: [], receivedAt: t0, source: { streamId, seq: 1, index: 0 } },
+      { kind: 'turn_started', sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 10, source: { streamId, seq: 2, index: 0 } },
+      { kind: 'tool_call_started', callId: 'call_wait_1', tool: 'wait_agent', toolKind: 'other', sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 20, source: { streamId, seq: 3, index: 0 } },
+      // Synthetic EOF closures attached to seq 3 (index > 0), re-returned whenever afterSourceSeq === 3
+      { kind: 'tool_call_ended', callId: 'call_wait_1', result: 'ok', sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 20, source: { streamId, seq: 3, index: 1 } },
+      { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 20, source: { streamId, seq: 3, index: 2 } },
+      ...(stage === 'continued'
+        ? [
+            { kind: 'text_delta', text: 'Finished after wait', sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 5_000, source: { streamId, seq: 4, index: 0 } },
+            { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: p.sessionId, agentPath: [], receivedAt: t0 + 5_100, source: { streamId, seq: 5, index: 0 } },
+          ]
+        : []),
+    ]
+    const after = typeof p.afterSourceSeq === 'number' ? p.afterSourceSeq : -1
+    const filtered = allEvents.filter((e) => e.source.seq > after || (after >= 0 && e.source.seq === after && e.source.index > 0))
+    const nextSourceSeq = filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after)
+    return {
+      title: 'Mid-tool-call Codex rollout',
+      cwd: '/tmp/midtool-ws',
+      events: filtered,
+      nextSourceSeq,
+      hasMore: false,
+      truncated: false,
+      inProgress: false,
+      externalState: 'idle',
+    }
+  })
+
+  const sse = await openSse(`${env.base}/api/v1/client/events`, ADMIN)
+  try {
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'codex',
+      complete: false,
+      sessions: [{
+        id: sid,
+        agentId: 'codex',
+        deviceId: devId,
+        title: 'Mid-tool-call Codex rollout',
+        titleSource: 'engine',
+        cwd: '/tmp/midtool-ws',
+        engineRef: ref,
+        state: 'idle',
+        startedBy: 'device',
+        writes: false,
+        createdAt: t0,
+        lastAt: t0 + 20,
+      }],
+    })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && ((await env.core.store.getRow(sid))?.last_seq ?? 0) < 5) {
+      await sleep(30)
+    }
+    const rowAfterInitial = await env.core.store.getRow(sid)
+    assert.equal(rowAfterInitial?.state, 'idle')
+    assert.equal(rowAfterInitial?.turn_count, 1)
+    const seqAfterInitial = rowAfterInitial!.last_seq
+    const lastAtAfterInitial = rowAfterInitial!.last_at
+
+    await sleep(80)
+    const sseIdxStart = sse.msgs.length
+
+    for (let i = 0; i < 3; i++) {
+      const r = await env.core.hub.syncExternalSession(sid)
+      assert.equal(r.importedEvents, 0, `re-sync #${i + 1} of unchanged rollout must import 0 events`)
+    }
+    const snapRes = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`, { query: { limit: 500 } })
+    assert.equal(snapRes.status, 200)
+    await sleep(80)
+
+    const rowAfterResyncs = await env.core.store.getRow(sid)
+    assert.equal(rowAfterResyncs?.state, 'idle')
+    assert.equal(rowAfterResyncs?.turn_count, 1)
+    assert.equal(rowAfterResyncs?.last_seq, seqAfterInitial)
+    assert.equal(rowAfterResyncs?.last_at, lastAtAfterInitial)
+
+    const newSseForSid = sse.msgs.slice(sseIdxStart).filter((m: any) =>
+      (m.type === 'meta' && m.session?.id === sid)
+      || (m.type === 'event' && m.event?.sessionId === sid),
+    )
+    assert.equal(
+      newSseForSid.some((m: any) => m.type === 'meta' && m.session?.state === 'running'),
+      false,
+      'must not emit SSE meta running frames on unchanged re-sync',
+    )
+    assert.equal(
+      newSseForSid.some((m: any) => m.type === 'event' && (m.event?.kind === 'turn_started' || m.event?.kind === 'turn_ended')),
+      false,
+      'must not emit SSE turn_started/turn_ended on unchanged re-sync',
+    )
+
+    // Genuine continuation past seq 3 must still reopen and import cleanly
+    stage = 'continued'
+    const cont = await env.core.hub.syncExternalSession(sid)
+    assert.equal(cont.importedEvents, 3, 'reopen turn_started + text_delta + turn_ended')
+    const rowAfterCont = await env.core.store.getRow(sid)
+    assert.equal(rowAfterCont?.state, 'idle')
+    assert.equal(rowAfterCont?.turn_count, 2)
+    const snap = await env.core.store.snapshot(sid)
+    assert.ok(snap.events.some((e: any) => e.kind === 'text_delta' && e.text === 'Finished after wait'))
+  } finally {
+    sse.abort()
+    if (prevImport) dev.handlers.set('node.session.import_history', prevImport)
+    else dev.handlers.delete('node.session.import_history')
   }
 })

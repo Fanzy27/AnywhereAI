@@ -18,18 +18,23 @@ function loadIsAgentLoopRequest() {
   return req('@deepseek-ai/dsh-llm').isAgentLoopRequest as (req: unknown) => boolean
 }
 
-test('isReporterToolAllowed allows native read/write tools and authorized reporter MCP tools only', () => {
+test('isReporterToolAllowed allows native read/write tools and exact 13 authorized reporter MCP tools only', () => {
   assert.equal(REPORTER_MCP_TOOL, 'mcp__anywhere__report_deliver')
+  assert.equal(REPORTER_MCP_TOOLS.size, 13)
   for (const ok of [
     'read', 'glob', 'grep', 'write', 'edit', 'apply_patch',
-    'mcp__anywhere__agent_digest', 'mcp__anywhere__session_outline', 'mcp__anywhere__session_read',
-    'mcp__anywhere__session_grep', 'mcp__anywhere__report_deliver', 'mcp__anywhere__task_list',
+    'mcp__anywhere__chief_board', 'mcp__anywhere__agent_list',
+    'mcp__anywhere__session_list', 'mcp__anywhere__session_outline', 'mcp__anywhere__session_read',
+    'mcp__anywhere__session_grep', 'mcp__anywhere__sources_list', 'mcp__anywhere__source_query',
+    'mcp__anywhere__source_windows_list', 'mcp__anywhere__source_window_get',
+    'mcp__anywhere__candidates_pending', 'mcp__anywhere__reminder', 'mcp__anywhere__report_deliver',
   ]) {
     assert.equal(isReporterToolAllowed(ok), true, `${ok} should be allowed`)
   }
   for (const blocked of [
-    'bash', 'shell', 'web_fetch', 'subagent', 'message_bot', 'create_bot',
-    'mcp__anywhere__agent_send', 'mcp__anywhere__task_create', 'mcp__anywhere__device_call',
+    'bash', 'shell', 'web_fetch', 'subagent', 'message_bot', 'create_bot', 'browser_task',
+    'mcp__anywhere__agent_send', 'mcp__anywhere__agent_digest', 'mcp__anywhere__task_list',
+    'mcp__anywhere__task_create', 'mcp__anywhere__device_call',
     'mcp__anywhere__browser_open', 'mcp__other__tool', '',
   ]) {
     assert.equal(isReporterToolAllowed(blocked), false, `${blocked} must be blocked`)

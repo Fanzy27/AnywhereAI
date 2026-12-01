@@ -1341,6 +1341,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         if (!base || !tok) return;
         await request(base, `/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {}, tok).catch(() => undefined);
       },
+      getRevokedDeviceIds: async () => {
+        load();
+        const base = target || data.target;
+        const tok = data.adminToken || data.clientToken;
+        if (!base || !tok) return new Set();
+        try {
+          const res = await request(base, "/api/v1/devices", null, tok);
+          const list = Array.isArray(res?.devices) ? res.devices : [];
+          return new Set(list.filter((d) => d && d.revoked === true && typeof d.id === "string").map((d) => d.id));
+        } catch {
+          return new Set();
+        }
+      },
       createTokenStore: (relayId) => ({
         load: () => {
           load();
@@ -1369,7 +1382,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     update: async (input) => (await getRelayManager()).update(input?.id, input?.patch ?? input),
     connect: async (input) => (await getRelayManager()).connect(input?.id ?? input),
     disconnect: async (input) => (await getRelayManager()).disconnect(input?.id ?? input),
+    disconnectAgent: async (input) => (await getRelayManager()).disconnectAgent(input?.id, input?.agentId),
     remove: async (input) => (await getRelayManager()).remove(input?.id ?? input),
+    removeByDeviceId: async (input) => (await getRelayManager()).removeByDeviceId(input?.deviceId ?? input),
   };
   async function openAssistant(input) {
     load();

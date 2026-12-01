@@ -14,6 +14,8 @@ export interface ChiefLocator {
   agentIdForSession?(sessionId: string): string | undefined
   /** True when `sessionId` belongs to a Managed Project Bot (never treated as Chief). */
   isProjectBotSession?(sessionId: string): boolean
+  /** True when `sessionId` belongs to a built-in worker Bot (监控员 / 报告员). */
+  isBuiltInWorkerSession?(sessionId: string): boolean
 }
 
 export interface BotRecord {
@@ -65,7 +67,7 @@ function collectBotSessions(key: string, bot: BotRecord): string[] {
   return [...ids]
 }
 
-/** Pure extraction of Chief sessions, excluding Project Bots, 监控员, and 报告员. */
+/** Pure extraction of Chief sessions, excluding Project Bots, 监控员, 报告员, and custom subordinate Bots. */
 export function chiefSessionsOf(state: StateFile, chiefName: string, knownProjectBotIds?: ReadonlySet<string>): string[] {
   const bots = state.bots !== null && typeof state.bots === 'object' ? Object.entries(state.bots as Record<string, BotRecord>) : []
   const mainIds = Array.isArray(state.mainBotIds) ? state.mainBotIds.filter((id): id is string => typeof id === 'string') : []
@@ -74,6 +76,8 @@ export function chiefSessionsOf(state: StateFile, chiefName: string, knownProjec
     if (!mainIds.includes(botId)) return false
     if (isProjectBotRecord(bot, knownProjectBotIds)) return false
     if (isBuiltInWorkerBotRecord(bot)) return false
+    // User-created custom Bots always carry `role: 'AnywhereAI Bot'`; never mistake one for the built-in Chief.
+    if (bot.role === 'AnywhereAI Bot' && bot.name !== chiefName) return false
     return true
   })
   const chosen = mains.find(([, bot]) => bot.name === chiefName) ?? mains[0]
@@ -98,6 +102,7 @@ interface ParsedTeamState {
   agentToSessions: Map<string, string[]>
   sessionToAgent: Map<string, string>
   projectBotSessions: Set<string>
+  workerBotSessions: Set<string>
 }
 
 function parseTeamState(state: StateFile, chiefName: string): ParsedTeamState {
@@ -105,6 +110,7 @@ function parseTeamState(state: StateFile, chiefName: string): ParsedTeamState {
   const agentToSessions = new Map<string, string[]>()
   const sessionToAgent = new Map<string, string>()
   const projectBotSessions = new Set<string>()
+  const workerBotSessions = new Set<string>()
   const bots = state.bots !== null && typeof state.bots === 'object' ? Object.entries(state.bots as Record<string, BotRecord>) : []
   for (const [key, bot] of bots) {
     if (bot === null || typeof bot !== 'object') continue
@@ -112,12 +118,14 @@ function parseTeamState(state: StateFile, chiefName: string): ParsedTeamState {
     const sids = collectBotSessions(key, bot)
     agentToSessions.set(botId, sids)
     const isProj = isProjectBotRecord(bot)
+    const isWorker = isBuiltInWorkerBotRecord(bot)
     for (const sid of sids) {
       sessionToAgent.set(sid, botId)
       if (isProj) projectBotSessions.add(sid)
+      if (isWorker) workerBotSessions.add(sid)
     }
   }
-  return { chiefIds, agentToSessions, sessionToAgent, projectBotSessions }
+  return { chiefIds, agentToSessions, sessionToAgent, projectBotSessions, workerBotSessions }
 }
 
 /** Reads state.json on demand, re-parsing only when mtime/size changed. Never writes. */
@@ -130,6 +138,7 @@ export class StateJsonLocator implements ChiefLocator {
     agentToSessions: new Map(),
     sessionToAgent: new Map(),
     projectBotSessions: new Set(),
+    workerBotSessions: new Set(),
   }
 
   constructor(path: string, chiefName: string) {
@@ -170,11 +179,16 @@ export class StateJsonLocator implements ChiefLocator {
   isProjectBotSession(sessionId: string): boolean {
     return this.refresh().projectBotSessions.has(sessionId)
   }
+
+  isBuiltInWorkerSession(sessionId: string): boolean {
+    return this.refresh().workerBotSessions.has(sessionId)
+  }
 }
 
 export interface StaticLocatorOptions {
   botSessions?: Record<string, Iterable<string>>
   projectBotAgentIds?: Iterable<string>
+  workerBotAgentIds?: Iterable<string>
 }
 
 /** Fixed list, for tests and for hosts that know the Chief's and Bots' sessions another way. */
@@ -183,18 +197,22 @@ export class StaticChiefLocator implements ChiefLocator {
   private readonly agentToSessions = new Map<string, string[]>()
   private readonly sessionToAgent = new Map<string, string>()
   private readonly projectBotSessions = new Set<string>()
+  private readonly workerBotSessions = new Set<string>()
 
   constructor(ids: Iterable<string>, options: StaticLocatorOptions = {}) {
     this.ids = new Set(ids)
     const projAgents = new Set(options.projectBotAgentIds ?? [])
+    const workerAgents = new Set(options.workerBotAgentIds ?? [])
     if (options.botSessions !== undefined) {
       for (const [agentId, sids] of Object.entries(options.botSessions)) {
         const list = [...sids]
         this.agentToSessions.set(agentId, list)
         const isProj = projAgents.has(agentId)
+        const isWorker = workerAgents.has(agentId)
         for (const sid of list) {
           this.sessionToAgent.set(sid, agentId)
           if (isProj) this.projectBotSessions.add(sid)
+          if (isWorker) this.workerBotSessions.add(sid)
         }
       }
     }
@@ -205,4 +223,5 @@ export class StaticChiefLocator implements ChiefLocator {
   botSessionIds(agentId: string): string[] { return this.agentToSessions.get(agentId) ?? [] }
   agentIdForSession(sessionId: string): string | undefined { return this.sessionToAgent.get(sessionId) }
   isProjectBotSession(sessionId: string): boolean { return this.projectBotSessions.has(sessionId) }
+  isBuiltInWorkerSession(sessionId: string): boolean { return this.workerBotSessions.has(sessionId) }
 }

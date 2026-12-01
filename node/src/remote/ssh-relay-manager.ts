@@ -64,6 +64,8 @@ export interface SshRelayManagerOptions {
   requestPairingCode: (deviceName: string) => Promise<string>
   /** Optional callback to revoke an orphaned/removed relayed device on the Hub (`POST /api/v1/devices/:id/revoke`). */
   revokeDevice?: (deviceId: string) => Promise<void>
+  /** Optional callback returning deviceIds currently marked revoked on the Hub (prevents auto-resurrection after offline revoke). */
+  getRevokedDeviceIds?: () => Promise<ReadonlySet<string>>
   /** Optional custom ACP agent definitions available on the desktop. */
   getCustomAcpSpecs?: () => readonly CustomAcpAgentConfig[]
   /** Whether auto-sync of discovered external sessions is enabled for relayed remote hosts. */
@@ -95,6 +97,9 @@ function sameSshRelayTarget(
   a: Pick<SshRelayProfile, 'host' | 'user' | 'port' | 'lastProbe'>,
   b: Pick<SshRelayProfile, 'host' | 'user' | 'port' | 'lastProbe'>,
 ): boolean {
+  const au = a.user?.trim()
+  const bu = b.user?.trim()
+  if (au && bu && au !== bu) return false
   const aHost = a.lastProbe?.hostname?.trim().toLowerCase()
   const bHost = b.lastProbe?.hostname?.trim().toLowerCase()
   const aHome = a.lastProbe?.home?.trim()
@@ -104,9 +109,6 @@ function sameSshRelayTarget(
   }
   if (a.host.trim().toLowerCase() !== b.host.trim().toLowerCase()) return false
   if ((a.port ?? 22) !== (b.port ?? 22)) return false
-  const au = a.user?.trim()
-  const bu = b.user?.trim()
-  if (au && bu && au !== bu) return false
   return true
 }
 
@@ -116,6 +118,10 @@ export class SshRelayManager {
   private readonly controlDir: string
   private profiles: SshRelayProfile[] = []
   private readonly active = new Map<string, ActiveRelay>()
+  private readonly connecting = new Map<string, Promise<SshRelayStatus>>()
+  private readonly connectGen = new Map<string, number>()
+  private readonly revoking = new Map<string, Promise<void>>()
+  private connectAutoInFlight: Promise<void> | undefined
 
   constructor(opts: SshRelayManagerOptions) {
     this.o = opts
@@ -123,6 +129,12 @@ export class SshRelayManager {
     this.configFile = join(opts.stateDir, 'ssh-relays.json')
     this.controlDir = join(opts.stateDir, 'ssh-ctl')
     this.loadProfiles()
+  }
+
+  private bumpGen(id: string): number {
+    const next = (this.connectGen.get(id) ?? 0) + 1
+    this.connectGen.set(id, next)
+    return next
   }
 
   private loadProfiles(): void {
@@ -172,13 +184,17 @@ export class SshRelayManager {
     return this.profiles.map((p) => {
       const act = this.active.get(p.id)
       const linkState = act?.node.link.state()
-      const state: SshRelayStatus['state'] = !act
-        ? 'disconnected'
-        : linkState === 'online'
+      const state: SshRelayStatus['state'] = act
+        ? linkState === 'online'
           ? 'online'
-          : act.state === 'error'
-            ? 'error'
-            : 'connecting'
+          : linkState === 'stopped' || linkState === 'revoked'
+            ? 'disconnected'
+            : act.state === 'error'
+              ? 'error'
+              : 'connecting'
+        : this.connecting.has(p.id)
+          ? 'connecting'
+          : 'disconnected'
       const savedCreds = this.tokenStoreFor(p.id).load()
       return {
         ...p,
@@ -235,8 +251,11 @@ export class SshRelayManager {
     const probedDefaults = Array.isArray(input.lastProbe?.agents)
       ? input.lastProbe.agents.filter((a) => a.installed).map((a) => a.id)
       : []
-    const requestedAgents = Array.isArray(input.agents) && input.agents.length > 0
-      ? [...new Set(input.agents)]
+    const explicitAgents = Array.isArray(input.agents)
+      ? [...new Set(input.agents.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean))]
+      : undefined
+    const requestedAgents = explicitAgents !== undefined && (explicitAgents.length > 0 || input.replaceAgents === true)
+      ? explicitAgents
       : probedDefaults.length > 0
         ? [...new Set(probedDefaults)]
         : ['claude', 'codex']
@@ -287,20 +306,34 @@ export class SshRelayManager {
     return this.list().find((x) => x.id === id)!
   }
 
-  update(id: string, patch: Partial<Pick<SshRelayProfile, 'displayName' | 'user' | 'port' | 'identityFile' | 'sshConfigPath' | 'agents' | 'autoConnect'>>): SshRelayStatus {
+  update(
+    id: string,
+    patch: Partial<Pick<SshRelayProfile, 'displayName' | 'user' | 'identityFile' | 'sshConfigPath' | 'agents' | 'autoConnect' | 'lastProbe'>> & {
+      port?: number | null | undefined
+    },
+  ): SshRelayStatus {
     const idx = this.profiles.findIndex((p) => p.id === id)
     if (idx < 0) throw Object.assign(new Error(`Unknown SSH relay: ${id}`), { code: 'E_NOT_FOUND' })
     const cur = this.profiles[idx]!
+    const nextPort = patch.port === null ? undefined : patch.port !== undefined ? patch.port : cur.port
+    const nextUser = patch.user !== undefined ? (patch.user.trim() || undefined) : cur.user
+    const nextIdentity = patch.identityFile !== undefined ? (patch.identityFile.trim() || undefined) : cur.identityFile
+    const nextSshConfig = patch.sshConfigPath !== undefined ? (patch.sshConfigPath.trim() || undefined) : cur.sshConfigPath
     const next: SshRelayProfile = {
       ...cur,
       ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() || cur.host } : {}),
-      ...(patch.user !== undefined ? { user: patch.user || undefined } : {}),
-      ...(patch.port !== undefined ? { port: patch.port } : {}),
-      ...(patch.identityFile !== undefined ? { identityFile: patch.identityFile || undefined } : {}),
-      ...(patch.sshConfigPath !== undefined ? { sshConfigPath: patch.sshConfigPath || undefined } : {}),
-      ...(patch.agents !== undefined ? { agents: [...new Set(patch.agents)] } : {}),
+      ...(patch.agents !== undefined ? { agents: [...new Set(patch.agents.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean))] } : {}),
       ...(patch.autoConnect !== undefined ? { autoConnect: patch.autoConnect } : {}),
+      ...(patch.lastProbe !== undefined ? { lastProbe: patch.lastProbe } : {}),
     }
+    if (nextUser !== undefined) next.user = nextUser
+    else delete next.user
+    if (nextPort !== undefined) next.port = nextPort
+    else delete next.port
+    if (nextIdentity !== undefined) next.identityFile = nextIdentity
+    else delete next.identityFile
+    if (nextSshConfig !== undefined) next.sshConfigPath = nextSshConfig
+    else delete next.sshConfigPath
     validateSshTarget(this.toTarget(next))
     const removedAgents = cur.agents.filter((aid) => !next.agents.includes(aid))
     this.profiles[idx] = next
@@ -309,7 +342,71 @@ export class SshRelayManager {
     return this.list().find((x) => x.id === id)!
   }
 
+  private async stopActive(id: string): Promise<void> {
+    const act = this.active.get(id)
+    if (act) {
+      this.active.delete(id)
+      await act.node.stop().catch(() => undefined)
+      await act.transport.closeControlMaster().catch(() => undefined)
+    }
+  }
+
+  private async purgeProfileLocal(profileId: string, reason: string, expectedEntry?: ActiveRelay): Promise<void> {
+    const existing = this.revoking.get(profileId)
+    if (existing) return existing
+    const curAct = this.active.get(profileId)
+    if (expectedEntry && curAct && curAct !== expectedEntry) return
+    const task = (async () => {
+      this.bumpGen(profileId)
+      if (curAct) {
+        this.active.delete(profileId)
+        await curAct.node.stop().catch(() => undefined)
+        await curAct.transport.closeControlMaster().catch(() => undefined)
+      } else if (expectedEntry) {
+        await expectedEntry.node.stop().catch(() => undefined)
+        await expectedEntry.transport.closeControlMaster().catch(() => undefined)
+      }
+      const idx = this.profiles.findIndex((p) => p.id === profileId)
+      const removed = idx >= 0 ? this.profiles.splice(idx, 1)[0] : undefined
+      if (removed) {
+        this.saveProfiles()
+      }
+      try { this.tokenStoreFor(profileId).clear() } catch { /* ignore */ }
+      try { rmSync(join(this.o.stateDir, 'hosts', profileId), { recursive: true, force: true }) } catch { /* ignore */ }
+      this.o.log?.('info', 'removed SSH relay profile after Hub device revocation', {
+        id: profileId,
+        reason,
+        host: removed?.host,
+        deviceId: removed?.deviceId,
+      })
+    })().finally(() => {
+      if (this.revoking.get(profileId) === task) this.revoking.delete(profileId)
+    })
+    this.revoking.set(profileId, task)
+    return task
+  }
+
   async connect(id: string): Promise<SshRelayStatus> {
+    const gen = this.bumpGen(id)
+    const prev = this.connecting.get(id)
+    const task = (async (): Promise<SshRelayStatus> => {
+      if (prev) {
+        await prev.catch(() => undefined)
+      }
+      return this.connectInternal(id, gen)
+    })()
+    this.connecting.set(id, task)
+    try {
+      return await task
+    } finally {
+      if (this.connecting.get(id) === task) {
+        this.connecting.delete(id)
+      }
+    }
+  }
+
+  private async connectInternal(id: string, gen: number): Promise<SshRelayStatus> {
+    const isStale = () => this.connectGen.get(id) !== gen || !this.profiles.some((p) => p.id === id)
     const profile = this.profiles.find((p) => p.id === id)
     if (!profile) throw Object.assign(new Error(`Unknown SSH relay: ${id}`), { code: 'E_NOT_FOUND' })
     const hubUrl = this.o.getHubUrl()
@@ -318,11 +415,18 @@ export class SshRelayManager {
     }
 
     // Disconnect any previous instance cleanly first
-    await this.disconnect(id)
+    await this.stopActive(id)
+    if (isStale()) {
+      return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+    }
 
     const transport = new SshTransport(this.toTarget(profile))
     const customSpecs = this.o.getCustomAcpSpecs?.() ?? []
     const probed = await transport.probeHost(customSpecs)
+    if (isStale()) {
+      await transport.closeControlMaster().catch(() => undefined)
+      return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+    }
     if (!probed.ok || !probed.home) {
       throw Object.assign(new Error(probed.error || `Could not reach SSH host ${profile.host}`), { code: 'E_UNREACHABLE' })
     }
@@ -350,8 +454,8 @@ export class SshRelayManager {
     }
 
     const installedIds = new Set(probed.agents.filter((a) => a.installed).map((a) => a.id))
-    const selectedIds = profile.agents.filter((aid) => installedIds.has(aid))
-    const effectiveIds = selectedIds.length > 0 ? selectedIds : [...installedIds]
+    // Strictly honor the user's selected agents: never silently re-enable unselected installed agents.
+    const effectiveIds = profile.agents.filter((aid) => installedIds.has(aid))
 
     const agentEntries: AgentEntry[] = effectiveIds.flatMap((aid): AgentEntry[] => {
       try {
@@ -379,6 +483,8 @@ export class SshRelayManager {
       shellData: { path: `${remoteHome}/.anywhereai`, source: 'default' as const },
     }
     const relayedBy = this.o.getLocalDeviceId()
+    let revokedDuringConnect = false
+    let entry!: ActiveRelay
     const node = new DeviceNode({
       hubUrl,
       stateDir: hostStateDir,
@@ -401,14 +507,25 @@ export class SshRelayManager {
       nodeMeta: {
         transport: 'ssh-relay',
         sshHost: profile.host,
+        ...(profile.user ? { sshUser: profile.user } : {}),
         ...(probed.hostname ? { remoteHostname: probed.hostname } : {}),
         remoteHome,
         ...(relayedBy ? { relayedBy } : {}),
       },
+      onRevoked: () => {
+        revokedDuringConnect = true
+        void this.purgeProfileLocal(profile.id, 'node_auth_revoked', entry)
+      },
       ...(this.o.log ? { log: this.o.log } : {}),
     })
 
-    const entry: ActiveRelay = { profileId: profile.id, transport, node, state: 'connecting' }
+    if (isStale()) {
+      await node.stop().catch(() => undefined)
+      await transport.closeControlMaster().catch(() => undefined)
+      return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+    }
+
+    entry = { profileId: profile.id, transport, node, state: 'connecting' }
     this.active.set(profile.id, entry)
 
     try {
@@ -416,7 +533,21 @@ export class SshRelayManager {
       const creds = store.load()
       if (!creds || creds.hubUrl !== hubUrl) {
         const code = await this.o.requestPairingCode(profile.displayName)
+        if (isStale()) {
+          if (this.active.get(profile.id) === entry) this.active.delete(profile.id)
+          await node.stop().catch(() => undefined)
+          await transport.closeControlMaster().catch(() => undefined)
+          return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+        }
         const paired = await node.link.pair(code)
+        if (isStale()) {
+          if (this.active.get(profile.id) === entry) this.active.delete(profile.id)
+          await node.stop().catch(() => undefined)
+          await transport.closeControlMaster().catch(() => undefined)
+          try { store.clear() } catch { /* ignore */ }
+          if (this.o.revokeDevice) await this.o.revokeDevice(paired.deviceId).catch(() => undefined)
+          return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
+        }
         profile.deviceId = paired.deviceId
         this.saveProfiles()
       } else {
@@ -426,34 +557,68 @@ export class SshRelayManager {
       await node.start()
       // Wait briefly for the WebSocket handshake + core.hello so callers see honest 'online' immediately.
       const onlineDeadline = Date.now() + 5_000
-      while (node.link.state() !== 'online' && node.link.state() !== 'revoked' && Date.now() < onlineDeadline) {
+      while (!revokedDuringConnect && !isStale() && node.link.state() !== 'online' && node.link.state() !== 'revoked' && Date.now() < onlineDeadline) {
         await new Promise((r) => setTimeout(r, 25))
+      }
+      if (revokedDuringConnect || node.link.state() === 'revoked') {
+        await this.purgeProfileLocal(profile.id, 'revoked_during_connect', entry)
+        throw Object.assign(new Error(`Remote relay device "${profile.displayName}" was revoked`), { code: 'E_TOKEN_REVOKED' })
+      }
+      if (isStale()) {
+        if (this.active.get(profile.id) === entry) this.active.delete(profile.id)
+        await node.stop().catch(() => undefined)
+        await transport.closeControlMaster().catch(() => undefined)
+        return this.list().find((x) => x.id === id) ?? { ...profile, state: 'disconnected' }
       }
       entry.state = node.link.state() === 'online' ? 'online' : 'connecting'
     } catch (err) {
-      entry.state = 'error'
-      entry.error = err instanceof Error ? err.message : String(err)
-      await node.stop().catch(() => undefined)
-      await transport.closeControlMaster().catch(() => undefined)
-      this.active.delete(profile.id)
+      if ((err as { code?: unknown } | null)?.code !== 'E_TOKEN_REVOKED') {
+        entry.state = 'error'
+        entry.error = err instanceof Error ? err.message : String(err)
+        await node.stop().catch(() => undefined)
+        await transport.closeControlMaster().catch(() => undefined)
+        if (this.active.get(profile.id) === entry) this.active.delete(profile.id)
+      }
       throw err
     }
 
     return this.list().find((x) => x.id === id)!
   }
 
-  async disconnect(id: string): Promise<SshRelayStatus | undefined> {
-    const act = this.active.get(id)
-    if (act) {
-      this.active.delete(id)
-      await act.node.stop().catch(() => undefined)
-      await act.transport.closeControlMaster().catch(() => undefined)
+  /**
+   * Remove a single agent from a relayed SSH host, reset its discovery watermark,
+   * and immediately reconnect if the relay is active so the Hub drops the agent from `node.hello`.
+   */
+  async disconnectAgent(id: string, agentId: string): Promise<SshRelayStatus> {
+    const cleanAgentId = typeof agentId === 'string' ? agentId.trim() : ''
+    if (!cleanAgentId) throw Object.assign(new Error('Invalid agentId'), { code: 'E_VALIDATION' })
+    const profile = this.profiles.find((p) => p.id === id)
+    if (!profile) throw Object.assign(new Error(`Unknown SSH relay: ${id}`), { code: 'E_NOT_FOUND' })
+    const wasActive = this.active.has(id) || this.connecting.has(id)
+    const hasAgent = profile.agents.includes(cleanAgentId)
+    if (!hasAgent && !wasActive) {
+      throw Object.assign(new Error(`Agent "${cleanAgentId}" is not connected on SSH relay "${id}"`), { code: 'E_NOT_CONNECTED' })
     }
+    if (hasAgent) {
+      this.update(id, { agents: profile.agents.filter((aid) => aid !== cleanAgentId) })
+    } else {
+      this.resetRelayDiscoveryAgents(id, [cleanAgentId])
+    }
+    if (wasActive) {
+      return this.connect(id)
+    }
+    return this.list().find((x) => x.id === id)!
+  }
+
+  async disconnect(id: string): Promise<SshRelayStatus | undefined> {
+    this.bumpGen(id)
+    await this.stopActive(id)
     return this.list().find((x) => x.id === id)
   }
 
   async remove(id: string): Promise<{ removed: boolean }> {
-    await this.disconnect(id)
+    this.bumpGen(id)
+    await this.stopActive(id)
     const idx = this.profiles.findIndex((p) => p.id === id)
     if (idx < 0) return { removed: false }
     const [removedProfile] = this.profiles.splice(idx, 1)
@@ -466,6 +631,23 @@ export class SshRelayManager {
       await this.o.revokeDevice(deviceId).catch(() => undefined)
     }
     return { removed: true }
+  }
+
+  /** Remove any local SSH relay profile(s) bound to a Hub `deviceId` (e.g. when revoked from Settings > Devices). */
+  async removeByDeviceId(deviceId: string): Promise<{ removed: boolean; id?: string }> {
+    const cleanId = typeof deviceId === 'string' ? deviceId.trim() : ''
+    if (!cleanId) return { removed: false }
+    const matches = this.profiles.filter((p) => {
+      const storedId = this.tokenStoreFor(p.id).load()?.deviceId
+      return p.deviceId === cleanId || storedId === cleanId
+    })
+    if (matches.length === 0) return { removed: false }
+    let removedAny = false
+    for (const m of matches) {
+      const res = await this.remove(m.id)
+      if (res.removed) removedAny = true
+    }
+    return removedAny ? { removed: true, id: matches[0]!.id } : { removed: false }
   }
 
   /**
@@ -524,19 +706,56 @@ export class SshRelayManager {
 
   /** Connect all profiles marked `autoConnect: true` in the background (errors logged, never fatal). */
   async connectAuto(): Promise<void> {
-    await this.consolidateDuplicates().catch(() => undefined)
-    const toStart = this.profiles.filter((p) => p.autoConnect && !this.active.has(p.id))
-    await Promise.allSettled(
-      toStart.map((p) =>
-        this.connect(p.id).catch((err) => {
-          this.o.log?.('warn', 'auto-connect SSH relay failed', { id: p.id, host: p.host, error: err instanceof Error ? err.message : String(err) })
-        }),
-      ),
-    )
+    if (this.connectAutoInFlight) return this.connectAutoInFlight
+    const task = (async () => {
+      await this.consolidateDuplicates().catch(() => undefined)
+      const revokedIds = this.o.getRevokedDeviceIds
+        ? await this.o.getRevokedDeviceIds().catch(() => new Set<string>())
+        : new Set<string>()
+      if (revokedIds.size > 0) {
+        const toPurge = this.profiles.filter((p) => {
+          const devId = p.deviceId ?? this.tokenStoreFor(p.id).load()?.deviceId
+          return Boolean(devId && revokedIds.has(devId))
+        })
+        for (const p of toPurge) {
+          await this.purgeProfileLocal(p.id, 'revoked_on_hub_before_boot')
+        }
+      }
+      const toStart: SshRelayProfile[] = []
+      let disabledAny = false
+      for (const p of [...this.profiles]) {
+        if (!p.autoConnect || this.active.has(p.id) || this.connecting.has(p.id)) continue
+        const creds = this.tokenStoreFor(p.id).load()
+        // Never silently re-pair a previously paired relay whose token was wiped (e.g. revoked on an older version).
+        if (p.deviceId && !creds) {
+          p.autoConnect = false
+          disabledAny = true
+          this.o.log?.('warn', 'skipping auto-connect for SSH relay with missing token (previously paired/revoked)', {
+            id: p.id,
+            host: p.host,
+            deviceId: p.deviceId,
+          })
+          continue
+        }
+        toStart.push(p)
+      }
+      if (disabledAny) this.saveProfiles()
+      await Promise.allSettled(
+        toStart.map((p) =>
+          this.connect(p.id).catch((err) => {
+            this.o.log?.('warn', 'auto-connect SSH relay failed', { id: p.id, host: p.host, error: err instanceof Error ? err.message : String(err) })
+          }),
+        ),
+      )
+    })().finally(() => {
+      if (this.connectAutoInFlight === task) this.connectAutoInFlight = undefined
+    })
+    this.connectAutoInFlight = task
+    return task
   }
 
   async stopAll(): Promise<void> {
-    const ids = [...this.active.keys()]
+    const ids = [...new Set([...this.active.keys(), ...this.connecting.keys()])]
     await Promise.all(ids.map((id) => this.disconnect(id)))
   }
 }

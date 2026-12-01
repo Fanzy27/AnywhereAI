@@ -246,6 +246,45 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
       en: 'Top half (About me / Current focus / Preferences & glossary) is co-maintained by human and agent for durable background and domain acronyms; bottom Vault atlas markers are auto-refreshed by the system—never hand-edit inside the markers',
     },
   },
+  {
+    type: 'bot-org',
+    role: 'meta',
+    pathPattern: 'bots/org',
+    frontmatter: { required: ['type', 'created'], recommended: ['updated', 'root', 'summary'] },
+    requiredSections: req('bot-org'),
+    optionalSections: [],
+    purpose: { zh: 'Bot 组织架构与汇报关系配置（内置总管 chief 为唯一根）', en: 'File-based Bot organization & reporting hierarchy (built-in chief is sole root)' },
+    cognitiveRule: {
+      zh: '定义各 Bot 谁给谁汇报（默认全部汇报给 chief）；用户与 Bot 可直接用原生文件工具修改 reports_to，系统自动校验环路与根节点',
+      en: 'Defines who reports to whom (all non-Chief bots report to chief by default); editable via native file tools with cycle and root validation',
+    },
+  },
+  {
+    type: 'bot-profile',
+    role: 'meta',
+    pathPattern: 'bots/<bot_id>/profile',
+    frontmatter: { required: ['type', 'created'], recommended: ['bot_id', 'bot_name', 'kind', 'updated', 'summary'] },
+    requiredSections: req('bot-profile'),
+    optionalSections: [{ zh: '协作边界与说明', en: 'Collaboration notes' }],
+    purpose: { zh: '非总管 Bot 的自维护名牌（职责、擅长与可承接任务）', en: 'Self-maintained nameplate for every non-Chief bot (role, strengths, delegatable tasks)' },
+    cognitiveRule: {
+      zh: '除总管外每个 Bot 各有一张名牌并由自己维护，让自身明确边界，也让总管和上级准确派发任务',
+      en: 'Every non-Chief bot maintains its own nameplate so both the bot and Chief/supervisors know what tasks belong to it',
+    },
+  },
+  {
+    type: 'bot-memory',
+    role: 'meta',
+    pathPattern: 'bots/<bot_id>/memory',
+    frontmatter: { required: ['type', 'created'], recommended: ['bot_id', 'bot_name', 'updated', 'summary'] },
+    requiredSections: req('bot-memory'),
+    optionalSections: [],
+    purpose: { zh: '单个 Bot 专属长期记忆（每个 Bot 含总管各一份）', en: 'Dedicated long-term memory for an individual bot (including bots/chief/memory)' },
+    cognitiveRule: {
+      zh: '存放针对单个 Bot 的长期非共性要求、输出约束与专属经验；全局共性背景与术语仍放根目录 memory.md',
+      en: 'Stores long-term bot-specific standing instructions and lessons; keep shared user background and glossary in root memory.md',
+    },
+  },
 ] as const
 
 const ROLE_BY_TYPE = new Map<string, DocRole>([

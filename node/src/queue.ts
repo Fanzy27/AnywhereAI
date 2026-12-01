@@ -90,11 +90,17 @@ export class SessionQueue {
     entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string },
     session: AdapterSession,
     prepare?: AttachmentPreparer,
+    opts?: { isTurnHeld?: () => boolean },
   ): Promise<DeliverDecision> {
     const inputId = entry.inputId ?? randomUUID()
     const when = entry.when
     const idle = session.state() === 'idle'
-    if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle' || when === 'interrupt')) {
+    const turnHeld = opts?.isTurnHeld?.() === true
+    // Immediate (`now` / `interrupt`) prompts fire whenever the foreground model is idle — including during
+    // background monitoring so the user can always chat with the agent immediately!
+    // Deferred (`after_turn` / `when_idle`) prompts wait until a held monitored turn finishes.
+    const canPromptNow = idle && (when === 'now' || when === 'interrupt' || (!turnHeld && (when === 'after_turn' || when === 'when_idle')))
+    if (canPromptNow) {
       const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
       await session.prompt(inputId, entry.text, entry.origin, local)
       return {
@@ -157,13 +163,15 @@ export class SessionQueue {
   }
 
   /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
-  async flush(session: AdapterSession, prepare?: AttachmentPreparer): Promise<number> {
+  async flush(session: AdapterSession, prepare?: AttachmentPreparer, opts?: { isTurnHeld?: () => boolean }): Promise<number> {
     let count = 0
     while (session.state() === 'idle') {
       const next = this.peek()
       if (next === undefined) break
+      if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
       const local = next.attachments?.length && prepare ? await prepare(next.attachments) : undefined
       if (session.state() !== 'idle') break
+      if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
       this.drain()
       await session.prompt(next.inputId, next.text, next.origin, local)
       count++

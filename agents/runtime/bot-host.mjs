@@ -122,6 +122,110 @@ export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needs
 
 const inFlightBotMounts = new WeakMap()
 const mountedBotForks = new WeakMap()
+const appliedBotContracts = new WeakMap()
+
+/**
+ * Register or update the `anywhere-platform-contract` system-prompt section strictly on one Bot's
+ * own `agent.ctx` (never on root `ctx`), so Chief's contract can NEVER leak into subordinate Bots.
+ * Idempotent when `contractText` is unchanged; cleanly disposes and re-registers on org/config edits.
+ */
+export function applyBotContractSection({ agent, contractText, label = 'anywhere: platform contract' } = {}) {
+  if (!agent?.ctx?.systemPrompt || typeof agent.ctx.systemPrompt.section !== 'function') {
+    return { applied: false, unchanged: false }
+  }
+  if (typeof contractText !== 'string' || contractText === '') {
+    return { applied: false, unchanged: false }
+  }
+  const prev = appliedBotContracts.get(agent)
+  if (prev && prev.text === contractText) {
+    return { applied: true, unchanged: true }
+  }
+  if (typeof prev?.dispose === 'function') {
+    try { prev.dispose() } catch { /* ignore */ }
+  }
+  let sectionDispose
+  const reg = () => {
+    sectionDispose = agent.ctx.systemPrompt.section({
+      name: 'anywhere-platform-contract',
+      order: 640,
+      interpolate: false,
+      text: contractText,
+    })
+    return sectionDispose
+  }
+  const effectDispose = typeof agent.ctx.effect === 'function'
+    ? agent.ctx.effect(reg, label)
+    : reg()
+  const dispose = () => {
+    if (typeof effectDispose === 'function') effectDispose()
+    else if (typeof sectionDispose === 'function') sectionDispose()
+  }
+  appliedBotContracts.set(agent, { text: contractText, dispose })
+  return { applied: true, unchanged: false }
+}
+
+const LEGACY_CHIEF_INSTRUCTION_RE = /个人助理\s*Anywhere（系统内部角色名\s*Chief）|系统内部角色名\s*Chief|你是\s*AnywhereAI\s*的\s*个人助理\s*Anywhere/
+
+/** True when a persisted Bot's `instructions` string contains leaked Chief role instructions. */
+export function isLegacyChiefInstructions(text) {
+  return typeof text === 'string' && LEGACY_CHIEF_INSTRUCTION_RE.test(text)
+}
+
+/**
+ * Repair a custom subordinate Bot's persisted DS-Bot `instructions`:
+ * - Strips any previously leaked Chief instructions paragraph (and any earlier generated subordinate base paragraph
+ *   when the bot's base instructions are refreshed),
+ * - Preserves the user's `职责：...` line and any custom instructions written by the user,
+ * - Prepends the accurate `subordinateBaseInstructions`.
+ */
+export function reconcileSubordinateBotInstructions(existingInstructions, subordinateBaseInstructions, { role } = {}) {
+  const existing = typeof existingInstructions === 'string' ? existingInstructions.trim() : ''
+  const base = typeof subordinateBaseInstructions === 'string' ? subordinateBaseInstructions.trim() : ''
+  if (!base) return { changed: false, instructions: existing }
+  const hasLeak = isLegacyChiefInstructions(existing)
+  const hasBase = existing.includes(base)
+  if (!hasLeak && hasBase) return { changed: false, instructions: existing }
+  if (!hasLeak && existing !== '' && existing.includes('你不是总管：平台中仅内置默认 Bot Anywhere')) {
+    return { changed: false, instructions: existing }
+  }
+  const paragraphs = existing
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .filter((p) => {
+      if (LEGACY_CHIEF_INSTRUCTION_RE.test(p)) return false
+      if (/^你是\s*AnywhereAI\s*平台中的下级专项\s*Bot/.test(p)) return false
+      if (/^你是\s*AnywhereAI\s*的\s*设备\s*DSH\s*Agent/.test(p)) return false
+      return true
+    })
+  const roleLine = typeof role === 'string' && role.trim() !== '' ? `职责：${role.trim()}` : ''
+  const hasRoleLine = roleLine !== '' && paragraphs.some((p) => p.includes(roleLine))
+  const next = joinInstructions(base, hasRoleLine ? undefined : roleLine, ...paragraphs)
+  return { changed: next !== existing, instructions: next }
+}
+
+/**
+ * Fetch the live Bot organization snapshot (`GET /api/v1/chief/bot-org`) from Core.
+ * Best-effort: returns `undefined` on network/404/parse errors so the host degrades cleanly.
+ */
+export async function fetchBotOrg({ hubUrl, chiefToken, fetchImpl = fetch } = {}) {
+  if (typeof hubUrl !== 'string' || hubUrl === '' || typeof chiefToken !== 'string' || chiefToken === '') {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/bot-org`, {
+      method: 'GET',
+      headers: { authorization: 'Bearer ' + chiefToken },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    if (!out || typeof out !== 'object' || !Array.isArray(out.members)) return undefined
+    return out
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * Mount the platform MCP server on one Bot's agent scope (idempotent: an agent that already publishes
@@ -199,16 +303,34 @@ function parseDshBotError(reason) {
  * its agent scope, then the host state is refreshed so every device sees the new Bot. Returns the
  * identity the device node needs to declare its `server-bot` agent.
  */
-export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, projectBotInstructions, buildProjectBotInstructions, projectWorkDir, workDir }) {
+export function makeCreateBot({
+  api,
+  ensureBotTools: mountTools,
+  refresh,
+  provider,
+  defaultModel,
+  platformInstructions,
+  subordinateBotInstructions,
+  buildSubordinateBotInstructions,
+  projectBotInstructions,
+  buildProjectBotInstructions,
+  projectWorkDir,
+  workDir,
+}) {
   return async function createBot(input = {}) {
     const isProjBot = input.role === PROJECT_BOT_BRIEF || input.role === PROJECT_BOT_ROLE || Boolean(input.projectMeta?.projectId)
     const projectMeta = input.projectMeta && typeof input.projectMeta === 'object' ? input.projectMeta : undefined
     const computedProjectInstructions = isProjBot && typeof buildProjectBotInstructions === 'function'
       ? buildProjectBotInstructions(projectMeta)
       : projectBotInstructions
+    const computedSubordinateInstructions = !isProjBot && typeof buildSubordinateBotInstructions === 'function'
+      ? buildSubordinateBotInstructions(input)
+      : subordinateBotInstructions
     const effectiveInstructions = isProjBot && typeof computedProjectInstructions === 'string' && computedProjectInstructions !== ''
       ? computedProjectInstructions
-      : platformInstructions
+      : (typeof computedSubordinateInstructions === 'string' && computedSubordinateInstructions !== ''
+          ? computedSubordinateInstructions
+          : platformInstructions)
     const effectiveWorkDir = isProjBot && typeof projectWorkDir === 'string' && projectWorkDir !== ''
       ? projectWorkDir
       : workDir
@@ -337,12 +459,24 @@ export async function ensureMonitorBot({
       platformInstructions: monitorInstructions,
       workDir,
     }))
-  } else if (typeof defaultModel === 'string' && defaultModel !== '') {
-    const fallbackModel = modelRef(provider, defaultModel)
-    const currentModel = typeof bot.model === 'string' ? bot.model : ''
-    if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
-      await api('update-bot', { id: bot.id, model: fallbackModel })
-      bot.model = fallbackModel
+  } else {
+    const patch = {}
+    if (typeof defaultModel === 'string' && defaultModel !== '') {
+      const fallbackModel = modelRef(provider, defaultModel)
+      const currentModel = typeof bot.model === 'string' ? bot.model : ''
+      if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
+        patch.model = fallbackModel
+      }
+    }
+    const desiredInstructions = typeof monitorInstructions === 'string' && monitorInstructions.trim() !== ''
+      ? joinInstructions(monitorInstructions, `职责：${MONITOR_BOT_BRIEF}`)
+      : ''
+    if (desiredInstructions !== '' && bot.instructions !== desiredInstructions) {
+      patch.instructions = desiredInstructions
+    }
+    if (Object.keys(patch).length > 0) {
+      await api('update-bot', { id: bot.id, ...patch })
+      Object.assign(bot, patch)
     }
   }
   const token = (typeof configuredToken === 'string' && configuredToken !== '')

@@ -17,6 +17,7 @@ import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder,
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
+import type { WorkingMode } from '../../lib/api/protocol'
 import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -33,7 +34,7 @@ import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAt
 import { CHIEF_SESSION, onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
-import { OrcaDockedTaskList } from '../../features/orca-chat'
+import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
 import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
@@ -211,7 +212,7 @@ export default function Page({ param, go }: PageProps) {
   }
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
-  const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle' } | null>(null)
+  const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const archiving = useRef(false)
 
   const syncExternalSession = useCallback(async (sid: string) => {
@@ -889,7 +890,7 @@ export default function Page({ param, go }: PageProps) {
             if (selAgentRegistered) void forkSession(selected, selAgent, at)
             else toast(t('chat.fork.unsupported'), { tone: 'danger' })
           }}
-          onStatusChange={phone ? (state) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state ? cur : { sid: selected.id, state })) : undefined}
+          onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
           onArchive={() => void archiveSelected()} />
         </PaneErrorBoundary>
   ) : null
@@ -1013,6 +1014,9 @@ export default function Page({ param, go }: PageProps) {
               ? 'running'
               : 'idle')
       : undefined
+    const activePhoneWorkingMode: WorkingMode | undefined = !isDraft && selected
+      ? (convStatus?.sid === selected.id ? convStatus.workingMode : selected.workingMode)
+      : undefined
 
     return (
       <div className={cx('page page-full chat chat-phone', phoneInView && 'chat-in-view')}>
@@ -1102,6 +1106,7 @@ export default function Page({ param, go }: PageProps) {
               title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''}
               agent={isDraft ? draftAgent : selAgent}
               sessionState={activePhoneState}
+              workingMode={activePhoneWorkingMode}
               onBack={convBack}
               actions={!isDraft && selected && selAgent ? [
                 ...(activeSessionProject ? [
@@ -1507,9 +1512,10 @@ export function SessionList({
     const agent = allAgents.find((item) => item.id === session.agentId)
     const isPinned = pinned.has(session.id)
     const canFork = agent?.fork === 'native'
-    const runningNow = session.state === 'running'
-    const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
-    const statusKind: 'running' | 'interrupted' | 'unread' | 'idle' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'idle'
+    const monitoringNow = session.workingMode === 'monitoring'
+    const runningNow = session.state === 'running' && !monitoringNow
+    const interrupted = !runningNow && !monitoringNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
+    const statusKind: 'running' | 'monitoring' | 'interrupted' | 'unread' | 'idle' = runningNow ? 'running' : monitoringNow ? 'monitoring' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'idle'
     const sameDeviceProjects = onSetSessionProject
       ? projects.filter((p) => p.status !== 'archived' && p.id !== session.projectId && (agent?.deviceId === p.deviceId || session.agentId.startsWith(p.deviceId + ':')))
       : []
@@ -1529,15 +1535,17 @@ export function SessionList({
         <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
           title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
           data-permission={permView?.tier} data-native-mode={permView?.nativeMode}>
-          {/* Left: the state mark (grey dot idle · spinner running · light-blue dot unread · red exclamation on failure). Right: the time (covered by hover actions). */}
-          <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
+          {/* Left: the state mark (grey dot idle · spinner running · calm dot monitoring · light-blue dot unread · red exclamation on failure). Right: the time (covered by hover actions). */}
+          <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'monitoring' ? t('chat.s.monitoring') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
             {statusKind === 'running'
               ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
-              : statusKind === 'interrupted'
-                ? <AlertCircle size={13} aria-label={t('chat.interrupted')} />
-                : statusKind === 'unread'
-                  ? <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
-                  : <span className="chat-state-idle" aria-hidden />}
+              : statusKind === 'monitoring'
+                ? <span className="chat-state-monitoring" role="img" aria-label={t('chat.s.monitoring')} />
+                : statusKind === 'interrupted'
+                  ? <AlertCircle size={13} aria-label={t('chat.interrupted')} />
+                  : statusKind === 'unread'
+                    ? <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+                    : <span className="chat-state-idle" aria-hidden />}
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
           <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
@@ -1994,6 +2002,8 @@ export function SessionList({
                                   </span>
                                 ) : g.runningCount > 0 ? (
                                   <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
+                                ) : g.monitoringCount > 0 ? (
+                                  <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
                                 ) : (
                                   <span className="chat-proj-count">{g.totalCount}</span>
                                 )}
@@ -2079,8 +2089,10 @@ export function SessionList({
                   const otherSelectedInside = unassignedSessions.some((s) => s.id === selectedId)
                   let otherPending = 0
                   let otherRunning = 0
+                  let otherMonitoring = 0
                   for (const s of unassignedSessions) {
-                    if (s.state === 'running') otherRunning++
+                    if (s.workingMode === 'monitoring') otherMonitoring++
+                    else if (s.state === 'running') otherRunning++
                     const p = s.pendingCount ?? 0
                     if (s.state === 'waiting_user' || p > 0) otherPending += p > 0 ? p : 1
                   }
@@ -2102,6 +2114,8 @@ export function SessionList({
                             </span>
                           ) : !otherOpen && otherRunning > 0 ? (
                             <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
+                          ) : !otherOpen && otherMonitoring > 0 ? (
+                            <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
                           ) : (
                             <span className="chat-proj-count">{unassignedSessions.length}</span>
                           )}
@@ -2249,7 +2263,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   /** Drag handle for the right inspector width (kept on the desktop panes). */
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
   /** Report live turn/decision state up to mobile navigation chrome. */
-  onStatusChange?: (state: 'running' | 'waiting_user' | 'idle') => void
+  onStatusChange?: (state: 'running' | 'waiting_user' | 'idle', workingMode?: WorkingMode) => void
 ; onTitle?: (title: string) => void
   /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
@@ -2393,6 +2407,16 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   // saying "running, messages will queue" for up to ~12s after a turn had already ended. The mux `meta` frame is per-event.
   const liveState = liveOn ? (ls.meta?.state ?? session.state) : session.state
   const running = liveOn ? liveState === 'running' || tr.state === 'running' : runs.live.includes(sid)
+  const liveWorkingMode = liveOn
+    ? (ls.meta ? ls.meta.workingMode : (tr.workingMode ?? session.workingMode))
+    : tr.workingMode
+  const isMonitoring = liveWorkingMode === 'monitoring'
+  const liveBackgroundTasks = useMemo(
+    () => (liveOn
+      ? (ls.meta ? (ls.meta.backgroundTasks ?? []) : (tr.backgroundTasks ?? session.backgroundTasks ?? []))
+      : (tr.backgroundTasks ?? [])),
+    [liveOn, ls.meta, tr.backgroundTasks, session.backgroundTasks],
+  )
   // One timer from the send press: the turn this send created starts its header at `sendMark.at` instead of the later
   // `turn_started` timestamp (engine boot time is part of what the user is waiting for). The provisional header below stays
   // on screen in the exact same slot until the turn ends and the completed header takes over.
@@ -2421,6 +2445,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       ? agent.steer
       : (bareAgentId === 'claude' || bareAgentId === 'codex')
   const isBusy = running || extBusy || showPendingHeader
+  // While monitoring background tasks, the foreground model is yielded and ready for immediate human input (`when: 'now'`).
+  const foregroundBusy = (running && !isMonitoring) || extBusy || showPendingHeader
   const effectiveMeta = ls.meta ?? ls.pendingMeta
   const sessionCwd = effectiveMeta?.cwd ?? session.cwd
   const sessionCmds = useSessionCommands(liveOn ? sid : undefined, { enabled: liveOn && deviceOnline && !pendingOpen, hubKey: hk || undefined })
@@ -2576,8 +2602,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const decisionHead = pending[0]?.id
   useEffect(() => {
     if (!onStatusChange) return
-    onStatusChange(pending.length > 0 ? 'waiting_user' : isBusy ? 'running' : 'idle')
-  }, [onStatusChange, pending.length, isBusy])
+    onStatusChange(pending.length > 0 ? 'waiting_user' : isBusy ? 'running' : 'idle', liveWorkingMode)
+  }, [onStatusChange, pending.length, isBusy, liveWorkingMode])
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
@@ -2593,8 +2619,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     if (liveOn) {
       const sentAt = Date.now()
       const inputId = crypto.randomUUID()
-      const effectiveWhen = when ?? (isBusy ? 'after_turn' : 'now')
-      const markOptimistic = !running && !showPendingHeader && effectiveWhen !== 'after_turn'
+      const effectiveWhen = when ?? (foregroundBusy ? 'after_turn' : 'now')
+      const markOptimistic = !foregroundBusy && !showPendingHeader && effectiveWhen !== 'after_turn'
       if (markOptimistic) {
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
         // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
@@ -2644,7 +2670,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     if ((opts?.stopAndSend || when === 'interrupt') && running) runs.stop(sid)
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
-  const executeCommand = async (command: string, args: string, attachments: UserAttachment[]) => {
+  const executeCommand = async (command: string, args: string, attachments: UserAttachment[], rawText?: string) => {
     const lower = command.toLowerCase()
     const matched = liveCommands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
     if (!liveOn) {
@@ -2667,7 +2693,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
       })
       if (res.handled === false) {
-        send(args ? `/${command} ${args}` : `/${command}`, attachments)
+        send(rawText ?? (args ? `/${command} ${args}` : `/${command}`), attachments)
         return
       }
       if (hk && (res.planMode !== undefined || res.modeId !== undefined)) {
@@ -2686,7 +2712,22 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
     }
   }
-  const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
+  const stop = () => {
+    if (liveOn) {
+      void ls.stop(false, isMonitoring || liveBackgroundTasks.length > 0).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    } else if (running) runs.stop(sid)
+    else if (extBusy) onStopExternal()
+  }
+  const stopBgTask = useCallback(async (taskId: string) => {
+    if (!liveOn) return
+    try {
+      const res = await ls.stopTask(taskId)
+      if (!res.stopped) toast(t('cx.bg.stopFailed'), { tone: 'danger' })
+      onSessionsChanged()
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, ls, onSessionsChanged, t, toast])
   const editQueuedItem = (id: string, text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
@@ -2722,7 +2763,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
         catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
         catalogNote={catalogNote} onConfigure={configureSession}
-        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
         onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
         commands={liveOn ? liveCommands : undefined}
         modes={liveOn ? liveModes : undefined}
@@ -2811,6 +2852,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
           {folded ? (
             <div className="chat-bottom-dock">
+              <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
               <OrcaDockedTaskList nodes={viewNodes} running={running} />
               {composer}
             </div>
@@ -2820,8 +2862,9 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (
         <div className="chat-bottom-dock">
+          <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
           <OrcaDockedTaskList nodes={viewNodes} running={running} />
-          <QueueDock items={queue} canSteer={running} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
+          <QueueDock items={queue} canSteer={foregroundBusy} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />

@@ -17,37 +17,34 @@ import {
 } from '../src/index.ts'
 
 describe('@anywhereai/protocol project mechanism schemas', () => {
-  test('PROJECT_BOT_TOOLS has the exact 19 tool names and mcp__anywhere__ counterparts', () => {
-    assert.equal(PROJECT_BOT_TOOLS.length, 19)
+  test('PROJECT_BOT_TOOLS has the exact 16 canonical tool names and mcp__anywhere__ counterparts', () => {
+    assert.equal(PROJECT_BOT_TOOLS.length, 16)
     assert.deepEqual([...PROJECT_BOT_TOOLS], [
       'project_board',
-      'project_sessions',
-      'device_tools',
+      'device_list',
       'device_call',
       'agent_list',
-      'agent_digest',
+      'session_list',
       'session_outline',
       'session_read',
       'session_grep',
       'agent_ask',
       'agent_send',
-      'session_open',
       'agent_stop',
       'proposal_create',
       'review_request',
       'inbox_request',
       'project_status_update',
-      'project_todo_add',
       'project_escalate',
     ])
-    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 19)
+    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 16)
     assert.equal(PROJECT_BOT_MCP_TOOLS[0], 'mcp__anywhere__project_board')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[2], 'mcp__anywhere__device_tools')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[3], 'mcp__anywhere__device_call')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[9], 'mcp__anywhere__agent_ask')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[14], 'mcp__anywhere__review_request')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[15], 'mcp__anywhere__inbox_request')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[18], 'mcp__anywhere__project_escalate')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[1], 'mcp__anywhere__device_list')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[2], 'mcp__anywhere__device_call')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[8], 'mcp__anywhere__agent_ask')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[12], 'mcp__anywhere__review_request')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[13], 'mcp__anywhere__inbox_request')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[15], 'mcp__anywhere__project_escalate')
   })
 
   test('CreateProjectInputSchema defaults autonomyMode=auto_low_risk and defaultPermission=full', () => {

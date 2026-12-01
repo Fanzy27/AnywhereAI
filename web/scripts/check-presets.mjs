@@ -87,10 +87,10 @@ ok('tree and docs agree; dir guides are type guide; paths unique and inside the 
 ok('every directory a pack adds has an AGENTS.md', () => {
   for (const pack of P.PACKS) for (const t of pack.tree.filter((x) => x.type === 'folder' && !x.path.includes('/') && x.path !== 'research')) assert.ok(`${t.path}/AGENTS.md` in pack.docs || Object.values(GUIDE_PATHS).includes(`${t.path}/AGENTS.md`), `${pack.id}: ${t.path}/ lacks AGENTS.md`)
 })
-ok('guides mention what they should: root points at /restore-pack and the pack tools; pack dir guides name their folder rules', () => {
+ok('guides mention what they should: root points at /restore-pack and the pack tool; pack dir guides name their folder rules', () => {
   for (const lang of ['zh', 'en']) {
     const root = GUIDES[lang][GUIDE_PATHS.root]
-    for (const w of ['/restore-pack', 'pack_list', 'pack_diff', 'pack_reset']) assert.ok(root.includes(w), `${lang} root guide lacks ${w}`)
+    for (const w of ['/restore-pack', 'pack']) assert.ok(root.includes(w), `${lang} root guide lacks ${w}`)
     for (const pack of P.PACKS) for (const [p, b] of Object.entries(pack.docs)) if (p.endsWith('/AGENTS.md')) assert.ok(b[lang].includes('AGENTS.md') && /根 `AGENTS.md`|root `AGENTS.md`/.test(b[lang]), `${pack.id} ${p} should tell to read the root guide first`)
   }
 })
@@ -212,9 +212,9 @@ ok('packList lists every pack and flags the current one', () => {
 })
 
 /* ------------------------------------------------------------------ skill + docs */
-ok('restore-pack skill is registered with the pack tools, steps and checklist in both languages', () => {
+ok('restore-pack skill is registered with the pack tool, steps and checklist in both languages', () => {
   const sk = S.skillById('restore-pack'); assert.ok(sk)
-  for (const t of ['pack_list', 'pack_diff', 'pack_reset']) assert.ok(sk.tools.includes(t), t)
+  assert.ok(sk.tools.includes('pack'), 'pack')
   assert.deepEqual(sk.guides, ['AGENTS.md', 'system/AGENTS.md'])
   for (const l of ['zh', 'en']) { assert.ok(sk.steps[l].length >= 5, l + ' steps'); assert.ok(sk.checklist[l].length >= 4, l + ' checklist'); assert.ok(sk.label[l] && sk.when[l]) }
   assert.equal(S.matchSkill('/restore-pack 首页坏了')?.skill.id, 'restore-pack')

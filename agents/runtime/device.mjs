@@ -97,13 +97,18 @@ const refreshAgents = async () => {
   await node.refreshAgents()
   if (node.link.state() === 'online') void node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
 }
-let botSyncTimer, pendingBots, botSyncBooted = false
+let botSyncTimer, pendingBots, botSyncBooted = false, nodeStarted = false, botsDirtyDuringStart = false
 const applyBots = bots => {
   const visible = pendingBotNames.size === 0 ? botList(bots) : botList(bots).filter(bot => !pendingBotNames.has(bot.name))
   let changed = runBotAgentSync({ agents, bots: visible, addAgent: spec => serverBotAgent({ id: spec.id, name: spec.name, model: spec.model ? (bareModel(provider.provider, spec.model) ?? model) : model }), renameAgent: (agent, name) => { agent.name = name } })
   // A Bot deleted on the runtime must leave the declaration too (add/rename alone would keep a ghost agent).
   if (removeMissingBotAgents({ agents, bots: visible })) changed = true
-  if (changed) void refreshAgents().catch(() => undefined)
+  if (changed) {
+    // Before `node.start()` finishes, `agents` is updated in place so `node.start()` declares all persisted
+    // Bots in a single boot pass without racing a concurrent `refreshAgents()` + eager-resume burst.
+    if (!nodeStarted) { botsDirtyDuringStart = true; return }
+    void refreshAgents().catch(() => undefined)
+  }
 }
 if (botHost) channel.onMessage(message => {
   if (message?.type !== 'runtime-state') return
@@ -116,14 +121,22 @@ if (botHost) channel.onMessage(message => {
   botSyncTimer.unref?.()
 })
 let stopping
-const stop = () => stopping ??= channel.dispose().then(() => node.stop()).then(() => { process.exitCode = 0 })
+// Stop DeviceNode BEFORE terminating host.mjs so active sessions close cleanly and `r.off`
+// listeners detach before channel disposal rejects any in-flight IPC requests.
+const stop = () => stopping ??= node.stop().catch(() => undefined).finally(() => channel.dispose()).then(() => { process.exitCode = 0 })
 process.once('SIGTERM', () => void stop()); process.once('SIGINT', () => void stop())
 try {
   if (!store.load()) { if (!process.env.AA_PAIR_CODE) throw new Error('AA_PAIR_CODE is required for initial pairing'); await node.link.pair(process.env.AA_PAIR_CODE) }
   // The pairing code is one use and is not inherited by the model host.
   delete process.env.AA_PAIR_CODE
   await ready
+  botsDirtyDuringStart = false
   await node.start()
+  nodeStarted = true
+  if (botsDirtyDuringStart && !stopping) {
+    botsDirtyDuringStart = false
+    void refreshAgents().catch(() => undefined)
+  }
   const cachedMcpSync = node.getLatestMcpSync()
   if (cachedMcpSync && !stopping) {
     await channel.request('mcp.sync', cachedMcpSync).catch(() => undefined)

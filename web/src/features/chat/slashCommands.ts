@@ -8,17 +8,23 @@ export interface SlashInvocation {
   hasArgs: boolean
 }
 
+/**
+ * Parse a leading slash command (`/cmd` or `/cmd args`).
+ * Only matches genuine command tokens (`[A-Za-z0-9][A-Za-z0-9_:-]*`, optionally `:`-namespaced)
+ * so Unix filesystem paths (`/data_train/train/...`, `/etc/hosts`, `/tmp/`, `/README.md`, `//comment`)
+ * are treated as normal messages rather than slash commands.
+ */
 export function parseSlashInvocation(text: string): SlashInvocation | null {
   const v = text.trim()
   if (!v.startsWith('/')) return null
-  const m = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(v)
+  const m = /^\/([A-Za-z0-9][A-Za-z0-9_:-]*)(?:$|[\t\r\n ]([\s\S]*))$/.exec(v)
   if (!m) return null
-  const command = m[1]!.trim()
-  if (!command) return null
+  const command = m[1]!
+  const tail = m[2]
   return {
     command,
-    args: (m[2] ?? '').trim(),
-    hasArgs: /\s/.test(v),
+    args: (tail ?? '').trim(),
+    hasArgs: tail !== undefined,
   }
 }
 

@@ -91,6 +91,11 @@ export class TurnFold {
         this.content = true; this.closeBlock()
         this.startedAt ??= e.receivedAt
         if (typeof p['input'] === 'string' && this.queryFromTurnStarted === undefined) this.queryFromTurnStarted = p['input']
+        if (this.query === undefined && p['trigger'] === 'task_notification') this.origin = 'notification'
+        break
+      }
+      case 'turn_yielded': {
+        this.content = true; this.closeBlock()
         break
       }
       case 'text_delta': {

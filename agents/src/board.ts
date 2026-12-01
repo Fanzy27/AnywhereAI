@@ -3,15 +3,15 @@ import { createHash } from 'node:crypto'
 import type { HubClient, ProjectBoardData } from './hub-client.ts'
 
 export const BOARD_SOURCE_KIND = 'anywhere-digest'
-export const UNREACHABLE_NOTICE = '[Anywhere hub unreachable: the session board is unavailable this turn. Use the anywhere tools (agent_list, agent_digest) once the hub is back; do not guess device or session state.]'
-export const PROJECT_UNREACHABLE_NOTICE = '[Anywhere hub unreachable: the project board is unavailable this turn. Use project_board or project_sessions once the hub is back; do not guess device or session state.]'
+export const UNREACHABLE_NOTICE = '[Anywhere hub unreachable: the session board is unavailable this turn. Use the anywhere tools (agent_list, session_list) once the hub is back; do not guess device or session state.]'
+export const PROJECT_UNREACHABLE_NOTICE = '[Anywhere hub unreachable: the project board is unavailable this turn. Use project_board or session_list once the hub is back; do not guess device or session state.]'
 
 /** Cut to `max` characters (code points) on a line boundary when possible, with an explicit marker. */
 export function boundBoard(text: string, max: number): string {
   const clean = text.replace(/\r\n/g, '\n').trim()
   const points = Array.from(clean)
   if (points.length <= max) return clean
-  const marker = '\n... [board truncated: use agent_digest for the rest]'
+  const marker = '\n... [board truncated: use session_list for the rest]'
   const budget = Math.max(0, max - Array.from(marker).length)
   let cut = points.slice(0, budget).join('')
   const lastBreak = cut.lastIndexOf('\n')
@@ -43,7 +43,7 @@ export function formatProjectBoard(board: ProjectBoardInput, maxChars = 2500): s
   const docPath = board.docOverview?.path ?? p.docPath
   const docTag = docPath !== null && docPath !== ''
     ? `${docPath}${board.docOverview?.exists === false ? ' [missing]' : ''}${typeof board.docOverview?.openTodos === 'number' ? ` (openTodos=${board.docOverview.openTodos})` : ''}`
-    : '(unbound: use project_todo_add)'
+    : '(unbound: edit inbox/tasks with @project)'
   lines.push(`root=${p.rootPath} · doc=${docTag}`)
   if (typeof p.routingHint === 'string' && p.routingHint.trim() !== '') {
     lines.push(`routingHint: ${p.routingHint.trim()}`)

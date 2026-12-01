@@ -5,8 +5,8 @@
  *    connects via pure `ssh -T` stdio with ZERO port forwarding and ZERO remote daemon installation)
  *  - One-time pairing codes (with QR), folded web/API tokens, and device revoke
  */
-import { useCallback, useEffect, useState } from 'react'
-import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { ChevronDown, Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, Pill, QrCode, StatusLabel, cx } from '../../ui'
@@ -45,7 +45,9 @@ export function DevicesLive() {
   const [pairOpen, setPairOpen] = useState(false)
   const [pairRole, setPairRole] = useState<Role>('device')
   const [relayModalOpen, setRelayModalOpen] = useState(false)
+  const [editingRelay, setEditingRelay] = useState<SshRelayStatus | null>(null)
   const [revoke, setRevoke] = useState<Device | null>(null)
+  const [removeRelayTarget, setRemoveRelayTarget] = useState<SshRelayStatus | null>(null)
   const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
   const [tokensOpen, setTokensOpen] = useState(false)
   const [relays, setRelays] = useState<SshRelayStatus[]>([])
@@ -62,6 +64,19 @@ export function DevicesLive() {
     void refreshRelays()
   }, [refreshRelays])
 
+  const devicesSig = useMemo(
+    () => devs.raw.map((d) => `${d.id}:${d.revoked ? 'r' : 'a'}:${d.online ? '1' : '0'}`).join(','),
+    [devs.raw],
+  )
+  useEffect(() => {
+    void refreshRelays()
+  }, [devicesSig, refreshRelays])
+
+  const relayByDeviceId = useMemo(
+    () => new Map(relays.filter((r) => Boolean(r.deviceId)).map((r) => [r.deviceId!, r])),
+    [relays],
+  )
+
   useEffect(() => {
     if (!window.aaSetup) return
     let alive = true
@@ -77,8 +92,22 @@ export function DevicesLive() {
   const otherTokens = classified.filter((x) => x.kind === 'token')
 
   const doRevoke = async (d: Device) => {
-    try { await hubClient.post(`/api/v1/devices/${encodeURIComponent(d.id)}/revoke`, {}); toast(t('settings.dev.revoked', { name: d.name })); await devs.refresh() }
-    catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
+    try {
+      await hubClient.post(`/api/v1/devices/${encodeURIComponent(d.id)}/revoke`, {})
+      if (window.aaRemote) {
+        if (window.aaRemote.removeByDeviceId) {
+          await window.aaRemote.removeByDeviceId({ deviceId: d.id }).catch(() => undefined)
+        } else {
+          for (const r of relays.filter((x) => x.deviceId === d.id)) {
+            await window.aaRemote.remove({ id: r.id }).catch(() => undefined)
+          }
+        }
+      }
+      toast(t('settings.dev.revoked', { name: d.name }))
+      await Promise.all([devs.refresh(), refreshRelays()])
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
   }
 
   const toggleRelay = async (relay: SshRelayStatus) => {
@@ -123,7 +152,7 @@ export function DevicesLive() {
         <div className="row gap-2 wrap">
           <Button variant="primary" icon={Plus} onClick={() => { setPairRole('device'); setPairOpen(true) }}>{t('settings.dev.pair')}</Button>
           {window.aaRemote && (
-            <Button icon={Server} onClick={() => setRelayModalOpen(true)}>{t('settings.relay.add')}</Button>
+            <Button icon={Server} onClick={() => { setEditingRelay(null); setRelayModalOpen(true) }}>{t('settings.relay.add')}</Button>
           )}
           <Button icon={Smartphone} onClick={() => { setPairRole('client'); setPairOpen(true) }}>{t('settings.dev.pair.phone')}</Button>
         </div>
@@ -133,8 +162,12 @@ export function DevicesLive() {
         : realDevices.length === 0 ? <Card><EmptyState icon={Smartphone} title={t('settings.dev.empty.title')} body={t('settings.dev.empty.body')} action={<Button variant="primary" onClick={() => { setPairRole('device'); setPairOpen(true) }}>{t('settings.dev.pair')}</Button>} /></Card>
         : realDevices.map(({ device: d, raw, kind }) => {
           const isThisDevice = !!localDeviceId && d.id === localDeviceId
-          const isSshRelay = raw?.meta?.transport === 'ssh-relay'
-          const sshHost = typeof raw?.meta?.sshHost === 'string' ? raw.meta.sshHost : undefined
+          const matchedRelay = relayByDeviceId.get(d.id)
+          const isSshRelay = Boolean(matchedRelay || raw?.meta?.transport === 'ssh-relay')
+          const sshHost = matchedRelay?.host ?? (typeof raw?.meta?.sshHost === 'string' ? raw.meta.sshHost : undefined)
+          const sshUser = matchedRelay?.user ?? (typeof raw?.meta?.sshUser === 'string' ? raw.meta.sshUser : undefined)
+          const remoteHome = matchedRelay?.lastProbe?.home ?? (typeof raw?.meta?.remoteHome === 'string' ? raw.meta.remoteHome : undefined)
+          const sshLabel = sshHost ? (sshUser ? `${sshUser}@${sshHost}` : sshHost) : undefined
           const agentNames = agentsOf(d.id).map((a) => a.name ?? a.engine?.runtime ?? a.id).filter(Boolean)
           const lastActivity = raw?.lastUsedAt ?? raw?.createdAt
           return (
@@ -160,14 +193,21 @@ export function DevicesLive() {
                         <StatusLabel state={d.state} kind="device" />
                         <span>{d.state === 'offline' ? t('settings.dev.lastSeen', { when: relTime(d.lastSeen, lang) }) : t('settings.dev.activeNow')}</span>
                         <span>{t('live.dev.platform', { p: d.platform })}</span>
-                        {sshHost && <span>SSH: <code>{sshHost}</code></span>}
+                        {sshLabel && <span>SSH: <code>{sshLabel}</code>{remoteHome ? ` (${remoteHome})` : ''}</span>}
                       </span>
-                      <span className="settings-hint">{t('settings.dev.agents')}：{agentNames.length ? agentNames.join(' · ') : t('live.dev.noAgents')}</span>
+                      <span className="settings-hint">{t(isSshRelay ? 'settings.dev.remoteAgents' : 'settings.dev.agents')}：{agentNames.length ? agentNames.join(' · ') : t('live.dev.noAgents')}</span>
                       <DeviceLiveDetail raw={raw} />
                     </>
                   )}
                 </span>
-                <Button variant="danger" size="sm" icon={ShieldOff} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
+                <div className="row gap-2 wrap" style={{ flexShrink: 0 }}>
+                  {matchedRelay && (
+                    <Button variant="ghost" size="sm" icon={SlidersHorizontal} onClick={() => { setEditingRelay(matchedRelay); setRelayModalOpen(true) }}>
+                      {t('settings.relay.manageAgents')}
+                    </Button>
+                  )}
+                  <Button variant="danger" size="sm" icon={ShieldOff} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
+                </div>
               </div>
             </Card>
           )
@@ -192,21 +232,25 @@ export function DevicesLive() {
                   <div className="grow stack gap-1" style={{ minWidth: 0 }}>
                     <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                       <span style={{ fontWeight: 500 }}>{r.displayName}</span>
-                      <code className="settings-hint" style={{ fontSize: 12 }}>{r.user ? `${r.user}@${r.host}` : r.host}</code>
+                      <code className="settings-hint" style={{ fontSize: 12 }}>{r.user ? `${r.user}@${r.host}` : r.host}{r.lastProbe?.home ? ` (${r.lastProbe.home})` : ''}</code>
                       <Pill tone={r.state === 'online' ? 'accent' : undefined}>
                         {t(`settings.relay.state.${r.state}`)}
                       </Pill>
+                      <Pill>{t(r.autoConnect ? 'settings.relay.autoBadge' : 'settings.relay.manualBadge')}</Pill>
                     </div>
                     <span className="settings-hint" style={{ fontSize: 12 }}>
                       {t('settings.relay.agentsList', { list: r.agents.join(', ') || '—' })}
                       {r.error ? ` · ${r.error}` : ''}
                     </span>
                   </div>
-                  <div className="row gap-2">
+                  <div className="row gap-2 wrap">
+                    <Button size="sm" variant="ghost" icon={SlidersHorizontal} disabled={busy} onClick={() => { setEditingRelay(r); setRelayModalOpen(true) }}>
+                      {t('settings.relay.manageAgents')}
+                    </Button>
                     <Button size="sm" variant={online ? 'ghost' : 'primary'} icon={online ? Unplug : Plug} disabled={busy} onClick={() => void toggleRelay(r)}>
                       {online ? t('settings.relay.disconnect') : t('settings.relay.connect')}
                     </Button>
-                    <Button size="sm" variant="ghost" icon={Trash2} disabled={busy} onClick={() => void removeRelay(r)}>
+                    <Button size="sm" variant="ghost" icon={Trash2} disabled={busy} onClick={() => setRemoveRelayTarget(r)}>
                       {t('common.delete')}
                     </Button>
                   </div>
@@ -257,11 +301,28 @@ export function DevicesLive() {
       <PairLive open={pairOpen} onClose={() => setPairOpen(false)} initialRole={pairRole} />
       <SshRelayModal
         open={relayModalOpen}
-        onClose={() => setRelayModalOpen(false)}
-        onConnected={async () => { await refreshRelays(); await devs.refresh() }}
+        initialRelay={editingRelay}
+        onClose={() => { setRelayModalOpen(false); setEditingRelay(null) }}
+        onConnected={async () => { await Promise.all([refreshRelays(), devs.refresh()]) }}
       />
-      <ConfirmDialog open={!!revoke} danger title={t('settings.dev.revoke.title', { name: revoke?.name ?? '' })} body={t('settings.dev.revoke.body', { name: revoke?.name ?? '' })} confirmLabel={t('settings.dev.revoke.confirm')}
-        onConfirm={() => { if (revoke) void doRevoke(revoke) }} onClose={() => setRevoke(null)} />
+      <ConfirmDialog
+        open={!!revoke}
+        danger
+        title={t('settings.dev.revoke.title', { name: revoke?.name ?? '' })}
+        body={t(revoke && relayByDeviceId.has(revoke.id) ? 'settings.dev.revokeRelay.body' : 'settings.dev.revoke.body', { name: revoke?.name ?? '' })}
+        confirmLabel={t('settings.dev.revoke.confirm')}
+        onConfirm={() => { if (revoke) void doRevoke(revoke) }}
+        onClose={() => setRevoke(null)}
+      />
+      <ConfirmDialog
+        open={!!removeRelayTarget}
+        danger
+        title={t('settings.relay.remove.title', { name: removeRelayTarget?.displayName ?? '' })}
+        body={t('settings.relay.remove.body', { name: removeRelayTarget?.displayName ?? '' })}
+        confirmLabel={t('common.delete')}
+        onConfirm={() => { if (removeRelayTarget) void removeRelay(removeRelayTarget) }}
+        onClose={() => setRemoveRelayTarget(null)}
+      />
     </div>
   )
 }

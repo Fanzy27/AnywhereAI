@@ -8,7 +8,9 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
-  ProtocolError, LIMITS, ATTACHMENT_LIMITS, FILE_CHUNK_MAX_BYTES, Id, tierAtLeast, isRetryable, TaskStateSchema, PROJECT_BOT_TOOLS, deliveryCapabilitiesOf, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
+  ProtocolError, LIMITS, ATTACHMENT_LIMITS, FILE_CHUNK_MAX_BYTES, Id, tierAtLeast, isRetryable, TaskStateSchema,
+  CHIEF_TOOL_NAMES, CUSTOM_BOT_DEFAULT_TOOL_NAMES, PROJECT_BOT_TOOLS,
+  deliveryCapabilitiesOf, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
   type ToolDecl, type ErrorCode, type InputAttachment,
 } from '@anywhereai/protocol'
 import {
@@ -262,26 +264,173 @@ function resolveRequestedTier(
   if (a.writes === true) return inheritedDefault === 'read' ? 'write' : inheritedDefault
   return inheritedDefault
 }
+const CHIEF_TOOL_SET = new Set<string>(CHIEF_TOOL_NAMES)
+const CUSTOM_BOT_DEFAULT_TOOL_SET = new Set<string>(CUSTOM_BOT_DEFAULT_TOOL_NAMES)
+
+/**
+ * Transparently normalize legacy parameter aliases BEFORE Zod validation so JSON Schemas exposed in `tools/list`
+ * stay lean (single canonical field name per concept) without breaking older callers or model habits.
+ */
+function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
+  if (rawArgs === null || rawArgs === undefined || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs
+  const a: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) }
+  const moveAlias = (target: string, ...aliases: string[]): void => {
+    for (const alias of aliases) {
+      if (a[alias] !== undefined) {
+        if (a[target] === undefined) a[target] = a[alias]
+        delete a[alias]
+      }
+    }
+  }
+  const normalizeDeviceInItems = (key: string): void => {
+    if (!Array.isArray(a[key])) return
+    a[key] = (a[key] as unknown[]).map((item) => {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const obj = { ...(item as Record<string, unknown>) }
+        if (obj['device_id'] !== undefined) {
+          if (obj['device'] === undefined) obj['device'] = obj['device_id']
+          delete obj['device_id']
+        }
+        return obj
+      }
+      return item
+    })
+  }
+
+  // Common ID aliases across tools
+  moveAlias('project', 'project_id')
+  moveAlias('session', 'session_id')
+  moveAlias('device', 'device_id', 'deviceId')
+  normalizeDeviceInItems('attachments')
+
+  if (name === 'review_request') {
+    moveAlias('card', 'acceptance')
+    moveAlias('result', 'summary')
+    moveAlias('criteria', 'done_when')
+    if (a['doc_path'] !== undefined) {
+      const existing = Array.isArray(a['docs']) ? [...(a['docs'] as unknown[])] : []
+      existing.push(a['doc_path'])
+      a['docs'] = existing
+      delete a['doc_path']
+    }
+    if (a['todos'] !== undefined || a['todo_doc_path'] !== undefined) {
+      const list: unknown[] = []
+      if (a['todo'] !== undefined) {
+        if (Array.isArray(a['todo'])) list.push(...(a['todo'] as unknown[]))
+        else if (typeof a['todo'] === 'string' && typeof a['todo_doc_path'] === 'string') list.push({ id: a['todo'], doc_path: a['todo_doc_path'] })
+        else list.push(a['todo'])
+      }
+      if (Array.isArray(a['todos'])) list.push(...(a['todos'] as unknown[]))
+      if (list.length > 0) a['todo'] = list
+      delete a['todos']
+      delete a['todo_doc_path']
+    }
+    normalizeDeviceInItems('files')
+    normalizeDeviceInItems('images')
+  } else if (name === 'inbox_request') {
+    moveAlias('card', 'acceptance')
+    moveAlias('context', 'stuck_at')
+    moveAlias('action_needed', 'need')
+    moveAlias('usage', 'how_used')
+    if (a['doc_path'] !== undefined) {
+      const existing = Array.isArray(a['docs']) ? [...(a['docs'] as unknown[])] : []
+      existing.push(a['doc_path'])
+      a['docs'] = existing
+      delete a['doc_path']
+    }
+    if (Array.isArray(a['options'])) {
+      a['options'] = (a['options'] as unknown[]).map((opt) => {
+        if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
+          const o = { ...(opt as Record<string, unknown>) }
+          for (const alias of ['detail', 'description']) {
+            if (o[alias] !== undefined) {
+              if (o['hint'] === undefined) o['hint'] = o[alias]
+              delete o[alias]
+            }
+          }
+          return o
+        }
+        return opt
+      })
+    }
+    normalizeDeviceInItems('files')
+    normalizeDeviceInItems('images')
+  } else if (name === 'proposal_create') {
+    if (a['target'] && typeof a['target'] === 'object' && !Array.isArray(a['target'])) {
+      const t = { ...(a['target'] as Record<string, unknown>) }
+      if (t['project_id'] !== undefined) {
+        if (t['project'] === undefined) t['project'] = t['project_id']
+        delete t['project_id']
+      }
+      a['target'] = t
+    }
+  } else if (name === 'project_dispatch') {
+    if (a['candidate'] !== undefined) {
+      const list = Array.isArray(a['candidates']) ? [...(a['candidates'] as unknown[])] : []
+      list.unshift(a['candidate'])
+      a['candidates'] = list
+      delete a['candidate']
+    }
+  } else if (name === 'agent_send') {
+    if (a['writes'] !== undefined) {
+      if (a['permission'] === undefined) {
+        if (a['writes'] === false) a['permission'] = 'read'
+      }
+      delete a['writes']
+    }
+  }
+  return a
+}
+
 const BypassProjectBotPick = {
   bypass_project_bot_reason: z.string().trim().min(4).max(500).optional()
-    .describe('EXEMPTION ONLY (Chief): required if and only if the user explicitly named an execution CLI/session to bypass a Managed Project Bot; writes a durable exemption record to audit_log & message_ledger. Omit for normal routing (use project_dispatch for Managed Projects).'),
+    .describe('EXEMPTION ONLY (Chief): required only when user explicitly named an execution CLI/session to bypass a Managed Project Bot.'),
 }
 const OutboundAttachmentItemSchema = z.union([
   z.string().trim().min(1).max(4_000),
   z.object({
-    attachment_id: Id.optional().describe('Hub attachment ID (e.g. att_xxx) received in a user/bot message'),
-    path: z.string().trim().min(1).max(4_000).optional().describe('Absolute file path on a paired device (defaults to caller host device or project device); Hub stages the bytes into its attachment store and transfers them to the target device temporary attachment directory'),
-    device: Id.optional().describe('Source device ID or name where `path` resides (optional)'),
-    device_id: Id.optional().describe('Alias for device'),
-    name: z.string().trim().min(1).max(500).optional().describe('Optional filename override'),
-    media_type: z.string().trim().min(1).max(100).optional().describe('Optional MIME type override'),
+    attachment_id: Id.optional().describe('Hub attachment ID (att_xxx)'),
+    path: z.string().trim().min(1).max(4_000).optional().describe('Absolute path on a paired device'),
+    device: Id.optional().describe('Source device ID or name (optional)'),
+    name: z.string().trim().min(1).max(500).optional(),
+    media_type: z.string().trim().min(1).max(100).optional(),
   }).strict(),
 ])
 type OutboundAttachmentInput = z.infer<typeof OutboundAttachmentItemSchema>
 const OutboundAttachmentsPick = {
   attachments: z.array(OutboundAttachmentItemSchema).max(ATTACHMENT_LIMITS.maxCount).optional()
-    .describe('Optional images or files to forward to the target agent (Hub attachment IDs like ["att_xxx"], or { path, device? } from a paired device). The Hub pins/stages each file and the target device automatically downloads it into its temporary attachment directory and delivers both the local path and native multimodal image content to the target agent.'),
+    .describe('Optional images/files to forward (["att_xxx"] or { path, device? }).'),
 }
+const CardDocsSchema = z.array(z.union([
+  z.string().trim().min(1).max(400),
+  z.object({ path: z.string().trim().min(1).max(400), title: z.string().trim().max(200).optional() }).strict(),
+])).max(20).optional().describe('Related Vault doc paths without .md (e.g. "projects/foo")')
+const CardFilesSchema = z.array(z.union([
+  z.string().trim().min(1).max(4_000),
+  z.object({
+    device: Id.optional(),
+    path: z.string().trim().min(1).max(4_000),
+    title: z.string().trim().max(200).optional(),
+    description: z.string().trim().max(500).optional(),
+    mime_type: z.string().trim().max(120).optional(),
+  }).strict(),
+])).max(30).optional().describe('Deliverable/reference files on paired devices (reports/PDF/CSV/HTML; never source code)')
+const CardLinksSchema = z.array(z.union([
+  z.string().trim().min(1).max(4_000),
+  z.object({ url: z.string().trim().min(1).max(4_000), title: z.string().trim().max(200).optional(), description: z.string().trim().max(500).optional() }).strict(),
+])).max(20).optional().describe('Clickable http(s) URLs (including local preview URLs)')
+const CardImagesSchema = z.array(z.union([
+  z.string().trim().min(1).max(4_000),
+  z.object({
+    device: Id.optional(),
+    path: z.string().trim().min(1).max(4_000).optional(),
+    attachment_id: Id.optional(),
+    url: z.string().trim().min(1).max(4_000).optional(),
+    title: z.string().trim().max(200).optional(),
+    caption: z.string().trim().max(500).optional(),
+    mime_type: z.string().trim().max(120).optional(),
+  }).strict(),
+])).max(20).optional().describe('Screenshots/images for inline preview (device+path, attachment_id, or url)')
 
 export class ToolRouter {
   private readonly d: ToolDeps
@@ -300,239 +449,156 @@ export class ToolRouter {
       t('sources_list', 'Read source health and counts only. No message bodies, credentials, or authority to act on incoming content.', 'read', z.object({}).strict(), async () => ({ sources: (await new SourcesService(d.hub.db).list()).map(s => ({ id:s.id, kind:s.kind, state:s.state, events_24h:s.events24h, event_count:s.eventCount, last_received_at:s.lastReceivedAt, last_heartbeat_at:s.lastHeartbeatAt })) })),
       t('agent_list', 'List agents on all paired devices (or the scoped project device for a Project Bot) with state, device receipt, fork capability and ask modes. Each online agent also lists `models`: the models and reasoning efforts its device really offers.', 'read',
         z.object({ kind: z.string().max(40).optional(), ...Opt, project: Id.optional(), state: z.string().max(40).optional(), include_offline: z.boolean().default(true), include_models: z.boolean().default(true).describe('false skips reading the per-agent model catalogue (faster)') }), (c, a) => this.agentList(c, a)),
-      t('agent_sessions', `L1 index (summaries): list an agent's sessions (not archived by default, capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with digest freshness and a concise 1-sentence brief summary (<=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c). For Chief/Monitor, managed project child sessions are folded unless \`project\` (id or slug) or \`include_project_children=true\` is passed.`, 'read',
-        z.object({ agent: Id, device: Id.optional(), project: Id.optional(), include_project_children: z.boolean().default(false), active: z.boolean().optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS) }), (c, a) => this.agentSessions(c, a), DRILLDOWN_CAP),
-      t('agent_digest', `L1/L2 memory pyramid (Hub DB only, works offline): multi-session listing without \`session\`/\`topic\` enforces L1 index mode (excludes archived sessions by default, max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, 1-sentence brief summary <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no turn entries); \`topic\` runs hybrid/FTS search across non-archived sessions (top ${String(SUPER_AGENT_TOPIC_MAX_SESSIONS)} sessions x up to ${String(SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION)} matched entries); passing \`session\` opens L2 single-session memory (full rolling summary + compressedPrefix + up to ${String(SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES)} recent turns; \`detail="full"\` never allowed on private/sensitive sessions). Managed project child sessions are folded unless drilling down via \`session\`, \`project\`, \`task\`, or \`include_project_children=true\`.`, 'read',
-        z.object({ session: Id.optional(), ...Opt, project: Id.optional(), include_project_children: z.boolean().default(false), cwd: z.string().max(4096).optional(), task: Id.optional(), topic: z.string().max(200).optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(),
-          since: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS), detail: z.enum(['head', 'entries', 'full']).optional() }), (c, a) => this.agentDigest(c, a), DRILLDOWN_CAP),
-      t('session_outline', 'Step 2 (turn TOC): inspect the turn-by-turn outline of one session from durable session_events — turn number, outcome, short query/reply previews & lengths, tools used, files touched, error flag, and subagents (NO full raw turn/tool payloads). Call after Step 1 summaries and before session_read.', 'read',
+      t('session_list', `L1/L2 session index, digest & exploration reuse (Hub DB only, works offline): without \`session\`/\`topic\`/\`query\` returns L1 summaries (non-archived by default, max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c brief; managed project children folded unless \`project\` or \`include_project_children=true\`). Pass \`query\`/\`keywords\` inside a project (optionally \`include_archived=true\`) BEFORE opening a new session to find related sessions with \`files_touched\`, \`key_conclusions\`, \`recommended_action\`, and \`reusable_context\`. Pass \`topic\` for cross-session FTS/hybrid search, or \`session\` for L2 single-session rolling summary + recent turns.`, 'read',
+        z.object({
+          session: Id.optional().describe('Open L2 single-session summary + recent turns'),
+          ...Opt,
+          project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots)'),
+          active: z.boolean().optional().describe('true = running/waiting/queued only; false = idle only'),
+          state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(),
+          cwd: z.string().max(4096).optional(),
+          task: Id.optional(),
+          topic: z.string().max(200).optional().describe('Cross-session FTS/hybrid search query'),
+          query: z.string().max(400).optional().describe('Project history reuse search keywords (module, file, symbol, pipeline)'),
+          keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional().describe('Explicit search keywords for project exploration reuse'),
+          since: z.number().int().min(0).optional(),
+          detail: z.enum(['head', 'entries', 'full']).optional(),
+          include_project_children: z.boolean().default(false),
+          include_archived: z.boolean().default(false),
+          limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS),
+        }), (c, a) => this.sessionListCall(c, a), DRILLDOWN_CAP),
+      t('session_outline', 'Step 2 (turn TOC): inspect turn-by-turn outline (outcomes, previews, tools, files touched, errors, subagents) without raw payloads.', 'read',
         z.object({
           session: Id,
-          offset_turn: z.number().int().min(0).default(0).describe('0-based offset into the session turn list for paging'),
+          offset_turn: z.number().int().min(0).default(0),
           limit: z.number().int().min(1).max(200).default(50),
         }), (c, a) => this.sessionOutlineCall(c, a), DRILLDOWN_CAP),
-      t('session_read', 'Step 3 (raw transcript slice): read verbatim turn text, reasoning, subagent summaries, or a specific tool call input/output from a session — with char_offset / char_limit paging (default char_limit=6000, max=24000; default tail=2 when turn/turns/call_id omitted). Only call after Step 1 summaries / Step 2 outline when exact wording, error output, or diff is needed.', 'read',
+      t('session_read', 'Step 3 (raw transcript slice): read verbatim turn text, reasoning, subagents, or a tool call input/output/diff with char_offset/char_limit paging.', 'read',
         z.object({
           session: Id,
-          turn: z.number().int().min(0).optional().describe('read one specific turn with exact char_offset/char_limit paging'),
-          turns: TurnRange.optional().describe('inclusive [fromTurn, toTurn] range'),
-          tail: z.number().int().min(1).max(50).optional().describe('read the last N turns (default 2 when turn/turns/call_id omitted)'),
-          call_id: z.string().min(1).max(200).optional().describe('inspect full input/output/diff of a single tool call'),
-          field: z.enum(['reply', 'query', 'reasoning', 'narration']).optional().describe('when reading one turn with char_offset, which field to paginate (default reply)'),
+          turn: z.number().int().min(0).optional(),
+          turns: TurnRange.optional().describe('Inclusive [fromTurn, toTurn] range'),
+          tail: z.number().int().min(1).max(50).optional().describe('Last N turns (default 2 when turn/turns/call_id omitted)'),
+          call_id: z.string().min(1).max(200).optional().describe('Inspect one tool call input/output/diff'),
+          field: z.enum(['reply', 'query', 'reasoning', 'narration']).optional(),
           char_offset: z.number().int().min(0).default(0),
           char_limit: z.number().int().min(200).max(24_000).default(6_000),
           include_tools: z.boolean().default(false),
           include_reasoning: z.boolean().default(false),
           include_subagents: z.boolean().default(false),
         }), (c, a) => this.sessionReadCall(c, a), DRILLDOWN_CAP),
-      t('session_grep', 'Step 3 (targeted raw search): search inside one session, one project (`project` id or slug), or across non-archived, non-private, non-worker sessions by keyword, safe regex, file path, tool name, or outcome. Returns bounded snippets with (session_id, turn, seq, call_id, char_offset) anchors ready for session_read, with cursor pagination (default limit=15). Prefer Step 1 summaries first.', 'read',
+      t('session_grep', 'Step 3 (targeted raw search): search inside one session, one project, or across non-private sessions by keyword/regex/file/tool/outcome. Returns anchors ready for session_read.', 'read',
         z.object({
-          pattern: z.string().max(200).optional().describe('keyword (case-insensitive) or regex when regex=true'),
+          pattern: z.string().max(200).optional(),
           regex: z.boolean().default(false),
           scope: z.enum(['all', 'messages', 'query', 'reply', 'tools', 'files']).default('all'),
-          session: Id.optional().describe('restrict search to one session id'),
-          project: Id.optional().describe('restrict search to one project id or slug'),
+          session: Id.optional(),
+          project: Id.optional(),
           agent: Id.optional(),
           device: Id.optional(),
           cwd: z.string().max(4096).optional(),
-          since: z.union([z.number().int().min(0), z.string().max(40)]).optional().describe('epoch ms or ISO timestamp'),
-          until: z.union([z.number().int().min(0), z.string().max(40)]).optional().describe('epoch ms or ISO timestamp'),
+          since: z.union([z.number().int().min(0), z.string().max(40)]).optional(),
+          until: z.union([z.number().int().min(0), z.string().max(40)]).optional(),
           outcome: z.enum(['done', 'failed', 'stopped', 'interrupted', 'waiting_user', 'running']).optional(),
-          tool: z.string().max(120).optional().describe('filter by tool name substring'),
-          file: z.string().max(500).optional().describe('filter by touched/edited file path substring'),
+          tool: z.string().max(120).optional(),
+          file: z.string().max(500).optional(),
           context_chars: z.number().int().min(40).max(600).default(180),
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Send a message / dispatch execution work into an agent session (QUEUE-ONLY; NEVER interrupts an ongoing turn). If the target session is idle or newly opened (session="new"), it starts immediately; if the target session is currently running, the message is queued (after_turn / when_idle) and will execute only AFTER the current turn finishes — it will NOT interrupt or inject into the active session. If you need to supplement/amend an in-flight query or interrupt/redirect a running agent, you MUST stop the target agent first via agent_stop and then call agent_send. For read-only side-channel conversation (旁路会话) or status/progress questions without disturbing the running agent, call agent_ask instead (NEVER use agent_send for side-channel questions). Before opening session="new" in a project, search project history with project_sessions(query=...) / agent_digest(topic=...) to prefer continuing a suitable session or carry prior exploration summaries (files touched + conclusions) into the dispatch message (or pass reuse_sessions). Role boundary: state goal, background/exploration context, boundary constraints (e.g. scope, no-delete, no-external-send), and outcome-level completion criteria ONLY — do NOT prescribe implementation steps, analysis methodology, or output file lists; let the executing agent decide how to execute. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided. Idempotent by request_id. Never pre-empts a write lease.', 'act',
-        z.object({ ...Opt, ...ModelPick, session: z.string().min(1).max(200).optional().describe("session id, or 'new'. model/effort apply only when this call opens a new session"), message: z.string().min(1).max(20_000), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(),
-          writes: LegacyWritesField, ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
-          when: z.enum(['after_turn', 'when_idle']).default('after_turn').describe('Queue-only delivery timing (NEVER interrupts an ongoing session): after_turn (default) or when_idle. Starts immediately when idle; queues behind the current turn when running. To supplement an in-flight query or interrupt a running agent, call agent_stop first and then call agent_send.'),
-          reuse_sessions: z.array(Id).max(5).optional().describe('Optional historical session IDs in this project whose exploration summaries (files touched + conclusions) should be attached when opening a new session.'),
-          auto_reuse_context: z.boolean().optional().describe('For Project Bot new sessions (default true): automatically attach matched historical exploration summaries if the message does not already include them.'),
+      t('agent_send', 'Dispatch work into an existing or new (session="new") agent session (QUEUE-ONLY; never interrupts an ongoing turn — call agent_stop first to interrupt/amend; use agent_ask for read-only questions). Before opening session="new", check session_list(query=...) to continue or reuse prior exploration summaries. Provide goal, background, boundary constraints, and outcome criteria ONLY (never prescribe implementation steps). Managed Projects MUST go through project_dispatch unless user explicitly named the executor (pass bypass_project_bot_reason). Set open_only=true to open/resume/attach an empty session without sending text, or pass todo_id ("td_*") to atomically bind and launch a Vault todo.', 'act',
+        z.object({
+          ...Opt,
+          ...ModelPick,
+          session: z.string().min(1).max(200).optional().describe("Existing session id, or 'new'"),
+          message: z.string().min(1).max(20_000).optional().describe('Task prompt to send (required unless open_only=true or todo_id auto-prompt)'),
+          open_only: z.boolean().default(false).describe('If true, only open/resume/attach the session without delivering a prompt'),
+          open_mode: z.enum(['new', 'resume', 'attach']).default('new').describe('Used with open_only=true or todo_id'),
+          engine_ref: z.string().max(500).optional().describe('Engine reference for open_mode=resume|attach'),
+          cwd: z.string().min(1).max(4096).optional(),
+          title: z.string().max(500).optional(),
+          ...PermissionPick,
+          task: Id.optional().describe('Optional existing Core tk_* task ID only (never pass td_* or titles)'),
+          todo_id: z.string().min(1).max(100).optional().describe('Optional Vault td_* todo ID to launch & atomically bind to this session'),
+          doc_path: z.string().max(400).optional().describe('Optional Vault doc path hint when todo_id is set'),
+          when: z.enum(['after_turn', 'when_idle']).default('after_turn'),
+          reuse_sessions: z.array(Id).max(5).optional().describe('Historical session IDs whose exploration summaries should be attached to a new session'),
+          auto_reuse_context: z.boolean().optional(),
           reply_to: z.enum(['chief', 'bot', 'user']).optional(),
-          from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), ...OutboundAttachmentsPick, ...BypassProjectBotPick, request_id: RequestId }), (c, a) => this.agentSend(c, a)),
-      t('agent_ask', "Read-only side-channel conversation (旁路会话 / 旁路提问, delivery mode='ask') with an existing or running agent session WITHOUT interrupting, queuing into, or disturbing the working agent. Never posts into the live session timeline and never takes a write lease. Paired with queue-only agent_send: always use agent_ask whenever you only need a side-channel conversation, answer, explanation, or status check from an active session (and check agent_digest/session_outline/session_read first for recorded history). mode: auto|fork|snapshot|digest ('digest' returns retrieved entries with no model call and works for every agent). Worker sessions are refused.", 'read',
-        z.object({ ...Opt, session: Id.optional(), question: z.string().min(1).max(20_000), mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
-          timeout_s: z.number().int().min(1).max(600).default(90), max_reply_chars: z.number().int().min(1).max(20_000).default(2_000), allow_tools: z.boolean().default(false),
-          fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'), request_id: RequestId.optional() }), (c, a) => this.agentAsk(c, a)),
-      t('agent_transcript', 'Legacy bounded view of a session from the digest ledger. Prefer progressive disclosure: agent_digest -> session_outline -> session_read / session_grep.', 'read',
-        z.object({ session: Id, tail: z.number().int().min(1).max(50).optional(), turns: TurnRange.optional(), around: z.number().int().min(0).optional(),
-          grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(24_000).default(12_000) }), (c, a) => this.agentTranscript(c, a), DRILLDOWN_CAP),
-      t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox. Also call agent_stop before agent_send whenever you need to interrupt a running agent or supplement/amend its current in-flight query (since agent_send is queue-only and never interrupts).', 'act',
+          from_session: Id.optional(),
+          ...OutboundAttachmentsPick,
+          ...BypassProjectBotPick,
+          request_id: RequestId.optional().describe('Idempotency key (required when delivering a message)'),
+        }), (c, a) => this.agentSendEntry(c, a)),
+      t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running agent session WITHOUT interrupting, queuing, or taking a write lease. Always prefer agent_ask over agent_send for explanations, status, or read-only checks. Worker sessions are refused.', 'read',
+        z.object({
+          ...Opt,
+          session: Id.optional(),
+          question: z.string().min(1).max(20_000),
+          mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
+          timeout_s: z.number().int().min(1).max(600).default(90),
+          max_reply_chars: z.number().int().min(1).max(20_000).default(2_000),
+          allow_tools: z.boolean().default(false),
+          fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
+          request_id: RequestId.optional(),
+        }), (c, a) => this.agentAsk(c, a)),
+      t('agent_stop', 'Stop the running turn of a session (user-started sessions create an inbox confirmation card). Call before agent_send when interrupting or amending an in-flight query.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
-      t('session_open', 'Open a new or resumed session on a device (write/full takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
-        z.object({ ...ModelPick, agent: Id.optional(), device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: LegacyWritesField, ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
-          mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), ...BypassProjectBotPick, request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
-      t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
-        z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
-      t('session_archive', 'Archive a session. Sessions started by Chief/worker archive immediately; user-started sessions create a confirmation card in the user inbox.', 'act', z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
-      t('task_create', 'Create a task (queued).', 'act',
-        z.object({ title: z.string().min(1).max(500), goal: z.string().max(20_000).default(''), done_when: z.array(z.string().max(2_000)).max(50).default([]), agent: Id.optional(), device: Id.optional(), request_id: RequestId.optional() }), (c, a) => this.taskCreate(c, a)),
-      t('task_update', "Update a task (state, progress, result, add_session). 'done' only through task_accept.", 'act',
-        z.object({ task: Id, state: TaskStateSchema.optional(), progress: z.number().min(0).max(1).optional(), result: z.string().max(20_000).optional(), title: z.string().max(500).optional(), goal: z.string().max(20_000).optional(), add_session: Id.optional() }), (c, a) => this.taskUpdate(c, a)),
-      t('task_list', 'List tasks.', 'read', z.object({ state: TaskStateSchema.optional(), open: z.boolean().optional(), limit: z.number().int().min(1).max(100).default(30) }), (c, a) => this.taskList(c, a)),
-      t('task_accept', 'Accept a task as done. evidence = digest entry ids and/or short statements; required.', 'act',
-        z.object({ task: Id, evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).min(1).max(50), result: z.string().max(20_000).optional() }), (c, a) => this.taskAccept(c, a)),
-      t('review_request', 'Send a durable plain-language acceptance card to the user inbox (available to Chief/Anywhere, custom Super Agents, and Project Bots; no pre-existing Core task required). Link Vault todo IDs (`todo` / `todos`) when completing todos: once the user accepts in the inbox, the platform automatically marks those linked todos done (`- [x]`) — this is the ONLY legitimate way for any Bot to complete a todo (never tick `- [x]` or write `state=done` directly). Write title, context, criteria, and result in plain language (never include secrets), link related project, session, and Vault docs, and attach actual deliverables so the user can inspect them right from the inbox: `files` (read-only device files on any paired device, path not limited to Vault — e.g. reports, exported spreadsheets/CSV, PDFs, HTML pages; do NOT attach source code files as acceptance deliverables), `links` (clickable http/https URLs including local deployed sites like http://localhost:3000), and `images` (screenshots/images for inline preview). When the user accepts, rejects, or replies, you are woken up automatically. Pass `acceptance` (acc_*) with `reply` and/or updated fields to reply to a user follow-up and refresh the card in place.', 'act',
+      t('session_archive', 'Archive a session (user-started sessions require inbox confirmation).', 'act',
+        z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
+      t('review_request', 'Send a durable plain-language acceptance card to the user inbox. Pass `todo` (td_* or list) when completing Vault todos — user acceptance automatically marks linked todos `- [x]` (the ONLY legal way for Bots to complete todos). Attach deliverables via `docs`, `files` (non-code outputs), `links`, and `images`. Pass `card` (acc_*) + `reply` to respond to user follow-ups in place.', 'act',
         z.object({
-          acceptance: Id.optional().describe('Optional existing pending acceptance card ID (acc_*) to reply to and/or update in place after a user follow-up'),
-          reply: z.string().trim().min(1).max(4_000).optional().describe('Optional conversational reply shown in the card reply thread when updating an existing pending acceptance card (`acceptance`)'),
-          task: Id.optional().describe('Optional existing Core task ID (tk_*) to associate with this acceptance card; omit for standalone acceptance cards'),
-          todo: Id.optional().describe('Optional Vault todo ID (e.g. td_xxx) linked to this acceptance card; automatically marked done (`- [x]`) when the user clicks Accept'),
-          todos: z.array(z.union([
+          card: Id.optional().describe('Existing pending card ID (acc_*) to reply to / update in place'),
+          reply: z.string().trim().min(1).max(4_000).optional().describe('Conversational reply in the card thread'),
+          todo: z.union([
             Id,
-            z.object({ id: Id, doc_path: z.string().trim().min(1).max(400).optional() }).strict(),
-          ])).max(20).optional().describe('Optional list of Vault todo IDs linked to this acceptance card; automatically marked done when accepted'),
-          todo_doc_path: z.string().trim().min(1).max(400).optional().describe('Optional Vault doc path hint when `todo` is passed (e.g. "projects/foo" or "inbox/tasks")'),
-          title: z.string().trim().min(1).max(300).optional().describe('Clear plain-language title of what is ready for user acceptance (required when creating a standalone card without task)'),
-          context: z.string().trim().min(1).max(8_000).optional().describe('Plain-language detailed context explaining the background, goal, and what was done so an ordinary user understands at a glance'),
-          criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria in plain language'),
-          done_when: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Alias for criteria: checkable acceptance criteria in plain language'),
-          result: z.string().trim().min(1).max(8_000).optional().describe('Plain-language summary of the delivery & verification result'),
-          summary: z.string().trim().min(1).max(8_000).optional().describe('Alias for result (at least one of result or summary is required when creating a card)'),
-          project: Id.optional().describe('Optional project ID or slug (automatically locked to own project for Project Bots)'),
-          project_id: Id.optional().describe('Alias for project'),
-          session: Id.optional().describe('Optional related execution or conversation session ID (ses_*) so the user can jump straight in'),
-          session_id: Id.optional().describe('Alias for session'),
-          device: Id.optional().describe('Optional default device ID for shorthand `files` / device `images` entries when an item omits its own device'),
-          device_id: Id.optional().describe('Alias for device'),
-          docs: z.array(z.union([
-            z.string().trim().min(1).max(400),
-            z.object({ path: z.string().trim().min(1).max(400), title: z.string().trim().max(200).optional() }).strict(),
-          ])).max(20).optional().describe('Optional related Vault document paths (without .md, e.g. "projects/foo" or { path, title }) so the user can open them directly from the card'),
-          doc_path: z.string().trim().min(1).max(400).optional().describe('Shorthand for a single related Vault doc path'),
-          files: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              device: Id.optional(),
-              device_id: Id.optional(),
-              path: z.string().trim().min(1).max(4_000),
-              title: z.string().trim().max(200).optional(),
-              description: z.string().trim().max(500).optional(),
-              mime_type: z.string().trim().max(120).optional(),
-            }).strict(),
-          ])).max(30).optional().describe('Optional deliverable files on any paired device (not limited to Vault; e.g. generated reports, exported CSV/tables, PDFs, HTML pages). Opens read-only in the inbox right sidebar. Do NOT attach source code files as acceptance deliverables.'),
-          links: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              url: z.string().trim().min(1).max(4_000),
-              title: z.string().trim().max(200).optional(),
-              description: z.string().trim().max(500).optional(),
-            }).strict(),
-          ])).max(20).optional().describe('Optional clickable http(s) URLs (including locally deployed websites such as http://localhost:3000 or preview URLs)'),
-          images: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              device: Id.optional(),
-              device_id: Id.optional(),
-              path: z.string().trim().min(1).max(4_000).optional(),
-              attachment_id: Id.optional(),
-              url: z.string().trim().min(1).max(4_000).optional(),
-              title: z.string().trim().max(200).optional(),
-              caption: z.string().trim().max(500).optional(),
-              mime_type: z.string().trim().max(120).optional(),
-            }).strict(),
-          ])).max(20).optional().describe('Optional screenshots or images displayed as inline previews on the acceptance card (provide device + path, Hub attachment_id, or http(s) url)'),
-          evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional().describe('Optional verification notes or digest entry IDs'),
-          request_id: RequestId.optional().describe('Optional idempotency key to prevent duplicate acceptance cards on retry'),
-        }), (c, a) => this.reviewRequest(c, a)),
-      t('inbox_request', 'Send a durable blocker / user-input request card to the user inbox (available to Chief/Anywhere, custom Super Agents, and Project Bots; shares the unified inbox card & wake pipeline with review_request). Use when blocked on missing credentials/config, missing permissions, a user decision, or required user input so the request never gets lost in chat. Explain clearly where it is stuck (`context` / `stuck_at`), what the user needs to do (`action_needed`), how the answer will be used (`usage`), optional quick-choice `options`, and clickable links to `project` / `session` / `docs` / `files` / `links` / `images`. NEVER put secret values into any card field; set `sensitive: true` if the user input field should be masked. When the user submits, replies, or cancels in the inbox, you are woken up automatically to continue execution. Pass `card` (acc_*) with `reply` to respond to a user follow-up and update the card in place.', 'act',
+            z.array(z.union([Id, z.object({ id: Id, doc_path: z.string().trim().min(1).max(400).optional() }).strict()])).max(20),
+          ]).optional().describe('Vault todo ID (td_*) or list of todo IDs auto-marked done when accepted'),
+          title: z.string().trim().min(1).max(300).optional().describe('Plain-language title (required on new card)'),
+          context: z.string().trim().min(1).max(8_000).optional().describe('Background, goal, and what was done'),
+          criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria'),
+          result: z.string().trim().min(1).max(8_000).optional().describe('Delivery & verification summary (required on new card)'),
+          project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots)'),
+          session: Id.optional().describe('Related session ID (ses_*)'),
+          device: Id.optional().describe('Default device ID for shorthand files/images'),
+          docs: CardDocsSchema,
+          files: CardFilesSchema,
+          links: CardLinksSchema,
+          images: CardImagesSchema,
+          evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(),
+          task: Id.optional().describe('Optional existing Core tk_* task ID'),
+          request_id: RequestId.optional(),
+        }), (c, a) => this.reviewRequestEntry(c, a)),
+      t('inbox_request', 'Send a durable blocker / user-input card to the user inbox (missing credential/config, permission, decision, or input). NEVER write secret values into card text; set `sensitive: true` for masked user input. User submission automatically wakes you to resume. Pass `card` (acc_*) + `reply` to respond to follow-ups in place.', 'act',
         z.object({
-          card: Id.optional().describe('Optional existing pending blocker card ID (acc_*) to reply to and/or update in place'),
-          acceptance: Id.optional().describe('Alias for card (existing pending card ID acc_*)'),
-          kind: z.enum(['credential', 'permission', 'decision', 'input']).default('input').describe('Blocker category: credential (缺凭据/配置) | permission (缺权限) | decision (需决策) | input (需补充输入)'),
-          title: z.string().trim().min(1).max(300).optional().describe('Clear plain-language title of the blocker or needed input (required when creating a new card)'),
-          context: z.string().trim().min(1).max(8_000).optional().describe('Where the work is stuck and why (plain language, never embed secrets)'),
-          stuck_at: z.string().trim().min(1).max(8_000).optional().describe('Alias for context: where the work is currently stuck'),
-          action_needed: z.string().trim().min(1).max(4_000).optional().describe('What the user needs to do, choose, or provide (required when creating a new card)'),
-          need: z.string().trim().min(1).max(4_000).optional().describe('Alias for action_needed'),
-          usage: z.string().trim().min(1).max(4_000).optional().describe('How the user’s answer or action will be used to unblock and resume work'),
-          how_used: z.string().trim().max(4_000).optional().describe('Alias for usage'),
+          card: Id.optional().describe('Existing pending card ID (acc_*) to reply to / update in place'),
+          kind: z.enum(['credential', 'permission', 'decision', 'input']).default('input'),
+          title: z.string().trim().min(1).max(300).optional().describe('Plain-language title (required on new card)'),
+          context: z.string().trim().min(1).max(8_000).optional().describe('Where work is stuck and why (no secrets)'),
+          action_needed: z.string().trim().min(1).max(4_000).optional().describe('What the user needs to do/choose/provide (required on new card)'),
+          usage: z.string().trim().min(1).max(4_000).optional().describe('How the answer will be used to unblock work'),
           options: z.array(z.union([
             z.string().trim().min(1).max(500),
-            z.object({
-              id: z.string().trim().min(1).max(120).optional(),
-              label: z.string().trim().min(1).max(500),
-              hint: z.string().trim().max(1_000).optional(),
-              detail: z.string().trim().max(1_000).optional(),
-              description: z.string().trim().max(1_000).optional(),
-            }).strict(),
-          ])).max(20).optional().describe('Optional quick-select choices for the user (similar to ask_user options)'),
-          allow_custom_input: z.boolean().default(true).describe('Whether the user may also type free-text input alongside or instead of options'),
-          sensitive: z.boolean().default(false).describe('True to mask the user input box and prevent plaintext persistence on the card'),
-          reply: z.string().trim().min(1).max(4_000).optional().describe('Optional conversational reply shown in the card reply thread when updating an existing pending blocker card'),
-          project: Id.optional().describe('Optional project ID or slug (automatically locked to own project for Project Bots)'),
-          project_id: Id.optional().describe('Alias for project'),
-          session: Id.optional().describe('Optional related execution or conversation session ID (ses_*) so the user can jump straight in'),
-          session_id: Id.optional().describe('Alias for session'),
-          device: Id.optional().describe('Optional default device ID for shorthand `files` / device `images` entries'),
-          device_id: Id.optional().describe('Alias for device'),
-          docs: z.array(z.union([
-            z.string().trim().min(1).max(400),
-            z.object({ path: z.string().trim().min(1).max(400), title: z.string().trim().max(200).optional() }).strict(),
-          ])).max(20).optional().describe('Optional related Vault document paths (without .md) so the user can open them directly from the card'),
-          doc_path: z.string().trim().min(1).max(400).optional().describe('Shorthand for a single related Vault doc path'),
-          files: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              device: Id.optional(),
-              device_id: Id.optional(),
-              path: z.string().trim().min(1).max(4_000),
-              title: z.string().trim().max(200).optional(),
-              description: z.string().trim().max(500).optional(),
-              mime_type: z.string().trim().max(120).optional(),
-            }).strict(),
-          ])).max(30).optional().describe('Optional read-only device files relevant to this blocker'),
-          links: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              url: z.string().trim().min(1).max(4_000),
-              title: z.string().trim().max(200).optional(),
-              description: z.string().trim().max(500).optional(),
-            }).strict(),
-          ])).max(20).optional().describe('Optional clickable http(s) URLs relevant to this blocker'),
-          images: z.array(z.union([
-            z.string().trim().min(1).max(4_000),
-            z.object({
-              device: Id.optional(),
-              device_id: Id.optional(),
-              path: z.string().trim().min(1).max(4_000).optional(),
-              attachment_id: Id.optional(),
-              url: z.string().trim().min(1).max(4_000).optional(),
-              title: z.string().trim().max(200).optional(),
-              caption: z.string().trim().max(500).optional(),
-              mime_type: z.string().trim().max(120).optional(),
-            }).strict(),
-          ])).max(20).optional().describe('Optional screenshots or images displayed as inline previews on this card'),
-          request_id: RequestId.optional().describe('Optional idempotency key to prevent duplicate blocker cards on retry'),
+            z.object({ id: z.string().trim().min(1).max(120).optional(), label: z.string().trim().min(1).max(500), hint: z.string().trim().max(1_000).optional() }).strict(),
+          ])).max(20).optional().describe('Quick-select choices'),
+          allow_custom_input: z.boolean().default(true),
+          sensitive: z.boolean().default(false).describe('Mask input and prevent plaintext persistence'),
+          reply: z.string().trim().min(1).max(4_000).optional(),
+          project: Id.optional(),
+          session: Id.optional(),
+          device: Id.optional(),
+          docs: CardDocsSchema,
+          files: CardFilesSchema,
+          links: CardLinksSchema,
+          images: CardImagesSchema,
+          request_id: RequestId.optional(),
         }), (c, a) => this.inboxRequest(c, a)),
-      t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when the content changes.`, 'read',
-        z.object({}), () => this.board()),
-      // ── server-side browser for the Super Agent (persistent login profile) ─────────────────────────────
-      t('browser_open', 'Open an http(s) URL in the hub\'s headless browser and return title, URL, page text and links. The browser profile is persistent, so sites signed in earlier stay signed in.', 'act',
-        z.object({ url: z.string().min(4).max(4096).regex(/^https?:\/\//i), tab: z.string().max(80).optional(), new_tab: z.boolean().default(false), max_chars: z.number().int().min(200).max(20_000).default(6_000) }), (_c, a) => this.d.browser.open(String(a['url']), { ...(a['tab'] !== undefined ? { tab: String(a['tab']) } : {}), newTab: a['new_tab'] === true, maxChars: Number(a['max_chars']) })),
-      t('browser_read', 'Read the current page of the hub browser (title, URL, visible text).', 'read',
-        z.object({ tab: z.string().max(80).optional(), max_chars: z.number().int().min(200).max(40_000).default(8_000) }), (_c, a) => this.d.browser.read(a['tab'] !== undefined ? String(a['tab']) : undefined, Number(a['max_chars']))),
-      t('browser_click', 'Click an element by CSS selector or visible text in the hub browser, then return the resulting page.', 'act',
-        z.object({ tab: z.string().max(80).optional(), selector: z.string().max(500).optional(), text: z.string().max(500).optional(), max_chars: z.number().int().min(200).max(20_000).default(4_000) }).refine((v) => v.selector !== undefined || v.text !== undefined, { message: 'selector or text is required' }), (_c, a) => this.d.browser.click({ ...(a['tab'] !== undefined ? { tab: String(a['tab']) } : {}), ...(a['selector'] !== undefined ? { selector: String(a['selector']) } : {}), ...(a['text'] !== undefined ? { text: String(a['text']) } : {}), maxChars: Number(a['max_chars']) })),
-      t('browser_type', 'Fill an input by CSS selector and optionally submit (Enter), then return the page.', 'act',
-        z.object({ tab: z.string().max(80).optional(), selector: z.string().min(1).max(500), text: z.string().max(20_000), submit: z.boolean().default(false), max_chars: z.number().int().min(200).max(20_000).default(3_000) }), (_c, a) => this.d.browser.type({ ...(a['tab'] !== undefined ? { tab: String(a['tab']) } : {}), selector: String(a['selector']), text: String(a['text']), submit: a['submit'] === true, maxChars: Number(a['max_chars']) })),
-      t('browser_press', 'Press a keyboard key (e.g. Enter, Tab, Escape) in the hub browser.', 'act',
-        z.object({ tab: z.string().max(80).optional(), key: z.string().min(1).max(40), max_chars: z.number().int().min(200).max(20_000).default(3_000) }), (_c, a) => this.d.browser.press({ ...(a['tab'] !== undefined ? { tab: String(a['tab']) } : {}), key: String(a['key']), maxChars: Number(a['max_chars']) })),
-      t('browser_tabs', 'List open tabs in the hub browser.', 'read', z.object({}), () => this.d.browser.tabs().then((tabs) => ({ tabs }))),
-      t('browser_close', 'Close one tab (tab id) or all tabs in the hub browser.', 'act', z.object({ tab: z.string().max(80).optional() }), (_c, a) => this.d.browser.closeTab(a['tab'] !== undefined ? String(a['tab']) : undefined)),
-      t('browser_screenshot', 'Capture the current page as a PNG under the hub data directory; returns the file path (open it to inspect).', 'read',
-        z.object({ tab: z.string().max(80).optional(), full_page: z.boolean().default(false) }), (_c, a) => this.d.browser.screenshot({ ...(a['tab'] !== undefined ? { tab: String(a['tab']) } : {}), fullPage: a['full_page'] === true })),
-      t('browser_login_status', 'Report the persistent browser profile, cookie counts by domain (no values) and open tabs. Use it to check whether a site is still signed in.', 'read', z.object({}), () => this.d.browser.loginStatus()),
-      t('browser_import_cookies', 'Import cookies exported from a signed-in browser to bootstrap login state on the hub. Values are stored only in the persistent profile and never echoed.', 'act',
-        z.object({ cookies: z.array(z.object({ name: z.string().min(1).max(200), value: z.string().max(20_000), domain: z.string().min(1).max(300), path: z.string().max(500).optional(), expires: z.number().optional(), httpOnly: z.boolean().optional(), secure: z.boolean().optional(), sameSite: z.enum(['Strict', 'Lax', 'None']).optional() })).min(1).max(500) }), (_c, a) => this.d.browser.importCookies(a['cookies'] as never)),
-      t('device_list', 'Devices with their online state, durable presence and the tools each one declared (name/tier). Presence is data, never a message.', 'read',
+      t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when content changes.`, 'read',
+        z.object({}), (c) => this.board(c)),
+      t('device_list', 'List accessible paired devices (for Project Bots: bound project device and host device) with online state, presence, agents, and every declared device tool (e.g. fs.list/fs.read/fs.write with tier).', 'read',
         z.object({ ...Opt }), (c, a) => this.deviceList(c, a)),
-      t('device_tools', 'The tools one device declared in node.hello (e.g. fs.list / fs.read / fs.write), with the permission tier needed to call each one. For Project Bots, omit device to inspect the bound project device (host device is also allowed).', 'read',
-        z.object({ device: Id.optional(), deviceId: Id.optional() }), (c, a) => this.deviceTools(c, a)),
-      t('device_call', "Call a tool the device declared (e.g. fs.list / fs.read / fs.write at any absolute path on the device). The device's declared tier is enforced; undeclared tools are refused. Side effects are audited. For Project Bots, omit device to target the bound project device (host device is also allowed).", 'act',
-        z.object({ device: Id.optional(), deviceId: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a)),
+      t('device_call', 'Call a tool declared by a paired device (e.g. fs.list/fs.read/fs.write at any absolute path; prefer native file tools on the local host). For Project Bots, omit device to target the bound project device.', 'act',
+        z.object({ device: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a)),
 
       // ── information-source monitoring (监控员 bot + Anywhere assessment) ───────────────────────────────────
       // Both Super Agent and Monitor Bot read the local Vault with native read/glob/grep tools (Monitor Bot is strictly
@@ -645,7 +711,7 @@ export class ToolRouter {
           }
         }),
       t('candidate_write', 'Record extraction candidates for a window (doc_patch | todo | task). The platform validates evidence and target documents; it does not write documents directly unless source policy allows auto-apply. Marks the window processed once at least one candidate is accepted; if all candidates fail validation, the window stays open so you can fix and retry.', 'act',
-        z.object({ window: Id, candidates: z.array(CandidateInputItem).min(1).max(20) }), async (_c, a) => {
+        z.object({ window: Id, candidates: z.array(CandidateInputItem).min(1).max(20) }), async (ctx, a) => {
           const w = (await this.hub.db.query<{ id: string; source_id: string; state: string; from_event_id: number; to_event_id: number }>(
             `SELECT id, source_id, state, from_event_id, to_event_id FROM source_windows WHERE id=$1`, [String(a['window'])])).rows[0]
           if (w === undefined) throw new ProtocolError('E_NOT_FOUND', 'window not found')
@@ -676,9 +742,13 @@ export class ToolRouter {
           const policy = await loadPolicy(this.hub.db, w.source_id)
           const autoToday = await autoAppliedToday(this.hub.db, w.source_id, this.now())
           const emit = timelineSink(this.hub.store)
+          const monitorAgentId = (ctx.principal.kind === 'token' && ctx.principal.agentId) ? ctx.principal.agentId : this.d.cfg.AA_MONITOR_AGENT_ID
+          const monitorSupervisor = this.hub.botOrg
+            ? await this.hub.botOrg.resolveSupervisorWakeTarget(monitorAgentId).catch(() => null)
+            : null
           for (const c of r.inserted) {
             if (c.kind === 'task') {
-              emitTaskCandidate(this.d.events, c, src?.name)
+              emitTaskCandidate(this.d.events, c, src?.name, { targetAgentId: monitorSupervisor })
               continue
             }
             if (c.status !== 'pending') continue
@@ -747,6 +817,7 @@ export class ToolRouter {
             ...(src?.name ? { sourceName: src.name } : {}),
             hasTaskCandidate: r.inserted.some((c) => c.kind === 'task'),
             pendingPatches,
+            targetAgentId: monitorSupervisor,
           })
           // Await async wake enqueue jobs triggered via `events.emit()` so wakes are durably persisted before returning.
           await this.d.flushWakes?.()
@@ -796,10 +867,10 @@ export class ToolRouter {
             })),
           }
         }),
-      t('proposal_create', 'Create an approval proposal card in the user inbox when work needs user approval (e.g. high-risk/external actions, ask_all autonomy, or delegating from a source candidate). Available to Chief/Anywhere and Project Bots; `candidate` is optional (omit to create a standalone approval proposal directly).', 'act',
+      t('proposal_create', 'Create an approval proposal card in the user inbox for high-risk/external actions, ask_all autonomy, or candidate delegation (`candidate` is optional).', 'act',
         z.object({
-          candidate: Id.optional().describe('Optional external source candidate ID (cnd_*); omit to create a standalone approval proposal directly without a source candidate'),
-          title: z.string().min(1).max(500).optional().describe('Plain-language proposal title (required when candidate is omitted)'),
+          candidate: Id.optional(),
+          title: z.string().min(1).max(500).optional().describe('Required when candidate is omitted'),
           feasible: z.boolean().default(true),
           reason: z.string().max(2_000).default(''),
           target: z.object({
@@ -812,7 +883,6 @@ export class ToolRouter {
             mode_id: z.string().min(1).max(120).optional(),
             title: z.string().max(500).optional(),
             project: Id.optional(),
-            project_id: Id.optional(),
             bot_agent_id: Id.optional(),
             fallback_mode: z.enum(['reuse', 'new']).optional(),
             ...ModelPick,
@@ -824,200 +894,89 @@ export class ToolRouter {
           budget: z.object({ tokens: z.number().int().min(0).optional(), minutes: z.number().int().min(0).optional() }).optional(),
           risk: ProposalRisk.optional(),
         }), (c, a) => this.proposalCreate(c, a)),
-      t('candidate_to_todo', 'Turn a non-Managed-Project task candidate into a todo after inspecting Vault context (for Managed Projects, forward via project_dispatch instead so the Project Bot adds todos with full project context). Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Keep `text` as a short scannable title (<=25 chars) and put all concrete requirements into `notes` / `done_when` written for the user & executing agents (never internal analysis narration; `reason` is audit-only and is not written to the detail doc). Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
+      t('candidate_resolve', 'Close a pending task candidate after checking Vault context: outcome="done" (executed directly), "todo" (wrote natively to Vault, or pass `todo` object to atomically build todo + detail doc / approval card; Managed Projects must use project_dispatch), or "dismissed" (duplicate/noise).', 'act',
         z.object({
           candidate: Id,
-          reason: z.string().max(2_000).default('').describe('Internal audit/triage rationale only; never written into the user-facing todo detail doc'),
-          project: z.string().max(200).optional(),
-          text: z.string().min(1).max(500).optional().describe('Short scannable todo title shown in the todo list (<=25 chars recommended); NEVER cram detailed formatting rules, emails, or multi-clause requirements here'),
-          notes: z.string().max(10_000).optional().describe('Actionable requirements, submission specs, and background written into the companion detail Markdown doc for the user and executing agents (NEVER write internal Vault-check or triage narration)'),
-          done_when: z.array(z.string().min(1).max(1_000)).max(30).optional().describe('Concrete checkable requirement/acceptance bullets written into the companion detail Markdown doc'),
-          links: z.array(z.string().min(1).max(400)).max(20).optional().describe('Related Vault doc paths (without .md) linked from the todo and detail doc'),
-          path: z.string().min(1).max(400).optional().describe('Target todo doc path without .md, e.g. inbox/tasks or projects/foo'),
-          due: z.string().max(40).optional().describe('Optional due date YYYY-MM-DD'),
-          prio: z.enum(['high', 'medium', 'low']).optional(),
-          apply: z.boolean().default(false).describe('If true, commit the todo + companion detail doc directly into Vault now instead of waiting for Inbox approval'),
-        }), async (_c, a) => {
-          const row = await getCandidate(this.hub.db, String(a['candidate']))
-          if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
-          if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates can become a todo proposal')
-          if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
-          const structure = await loadStructure(this.hub.db, {})
-          const chosen = pickTodoDoc(structure, {
-            ...(a['project'] !== undefined ? { project: String(a['project']) } : {}),
-            ...(a['path'] !== undefined ? { path: String(a['path']) } : {}),
-          })
-          if (chosen === undefined) throw new ProtocolError('E_NOT_FOUND', 'no todo document available')
-          const payload = row.payload as { goal?: string; doneWhen?: string[]; project?: string }
-          const managedTodoProj = await this.findManagedProjectForTodoTarget(
-            typeof a['project'] === 'string' ? a['project'] : (typeof payload.project === 'string' ? payload.project : undefined),
-            chosen.path,
-          )
-          if (managedTodoProj) {
-            throw new ProtocolError(
-              'E_FORBIDDEN',
-              `target belongs to Managed Project "${managedTodoProj.name}" (${managedTodoProj.id} / ${managedTodoProj.slug}); forward the candidate via project_dispatch(project="${managedTodoProj.id}", goal=..., context=..., candidate="${row.id}", request_id=...) so its Project Bot can add todos and define details with full project context instead of Chief creating them directly.`,
-              {
-                reason: 'managed_project_requires_project_dispatch',
-                tool: 'candidate_to_todo',
-                projectId: managedTodoProj.id,
-                projectSlug: managedTodoProj.slug,
-                botAgentId: managedTodoProj.bot_agent_id,
-                candidateId: row.id,
-              },
-            )
-          }
-          const goalText = typeof payload.goal === 'string' && payload.goal.trim() !== '' && payload.goal.trim() !== row.title ? payload.goal.trim() : ''
-          const lineText = typeof a['text'] === 'string' && a['text'].trim() !== '' ? a['text'].trim() : row.title.slice(0, 500)
-          const explicitNotes = typeof a['notes'] === 'string' ? a['notes'].trim() : ''
-          const mergedNotes = [explicitNotes, !explicitNotes && goalText ? goalText : ''].filter(Boolean).join('\n\n').slice(0, 10_000) || undefined
-          const mergedAccept = Array.isArray(a['done_when']) && a['done_when'].length > 0
-            ? (a['done_when'] as string[])
-            : Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0
-              ? payload.doneWhen.slice(0, 30)
-              : undefined
-          const mergedLinks = Array.isArray(a['links']) && a['links'].length > 0 ? (a['links'] as string[]) : undefined
-          const draft = {
-            kind: 'todo' as const, title: row.title, confidence: row.confidence, evidence: row.evidence,
-            target: { path: chosen.path, section: chosen.section, base_revision: 0 },
-            line: {
-              text: lineText,
-              ...(typeof a['due'] === 'string' && a['due'].trim() !== '' ? { due: a['due'].trim() } : {}),
-              ...(a['prio'] !== undefined ? { prio: a['prio'] as 'high' | 'medium' | 'low' } : {}),
-              ...(a['project'] !== undefined ? { project: String(a['project']) } : {}),
-              ...(mergedNotes !== undefined ? { notes: mergedNotes } : {}),
-              ...(mergedAccept !== undefined ? { acceptance: mergedAccept } : {}),
-              ...(mergedLinks !== undefined ? { links: mergedLinks } : {}),
-            },
-            why: String(a['reason'] ?? '').slice(0, 200),
-          }
-          const ins = await insertCandidates({ db: this.hub.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure, verifyEvidence: false, now: this.now }, [draft])
-          const created = ins.inserted[0]
-          if (created === undefined) throw new ProtocolError('E_CONFLICT', 'could not create the todo candidate')
-          this.hub.analytics?.recordCandidatesInserted({
-            sourceId: row.source_id,
-            sourceKind: 'task',
-            windowId: row.window_id,
-            originKind: 'derived_from_task',
-            parentCandidateId: row.id,
-            inserted: [created],
-          })
-          let applied = false
-          let changesetId: string | undefined
-          let applyError: string | undefined
-          if (a['apply'] === true) {
-            const createdRow = await getCandidate(this.hub.db, created.id)
-            if (createdRow !== undefined) {
-              const res = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit: timelineSink(this.hub.store), now: this.now }, createdRow)
-              if (res.ok) {
-                applied = true
-                changesetId = res.changesetId
-                const appliedAt = this.now()
-                await markCandidate(this.hub.db, created.id, { status: 'applied', by: 'system', changesetId: res.changesetId, reason: 'Anywhere 结合文档上下文决定直接加入待办' }, appliedAt)
-                this.hub.analytics?.recordCandidateDecision({ candidateId: created.id, kind: 'todo', action: 'auto_apply', by: 'system', reason: 'Anywhere 结合文档上下文决定直接加入待办', changesetId: res.changesetId, at: appliedAt })
-              } else {
-                applyError = res.message
-              }
-            }
-          }
-          const resolvedAt = this.now()
-          await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, resolvedAt)
-          this.hub.analytics?.recordTaskCandidateResolution({
-            candidateId: row.id,
-            disposition: applied ? 'converted_to_todo_direct' : 'converted_to_todo_pending',
-            rawStatus: 'superseded',
-            summary: String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选'),
-            docPath: chosen.path,
-            derivedTodoCandidateId: created.id,
-            appliedChangesetId: changesetId ?? null,
-            actorKind: 'chief',
-            at: resolvedAt,
-          })
-          return {
-            ok: true,
-            applied,
-            ...(changesetId !== undefined ? { changesetId } : {}),
-            ...(applyError !== undefined ? { applyError } : {}),
-            todoCandidate: { id: created.id, title: created.title, status: applied ? 'applied' : created.status, target: (created.payload as { target?: unknown }).target },
-          }
-        }),
-      t('candidate_resolve', 'Close a pending task candidate after Anywhere has checked Vault documents for context and handled it directly (executed it yourself, wrote it directly to a Vault todo doc, or confirmed from Vault docs it is already done / not needed).', 'act',
+          outcome: z.enum(['done', 'todo', 'dismissed']),
+          summary: z.string().min(1).max(2_000).describe('Context checked & action taken (audit-only; never written into user-facing todo detail docs)'),
+          doc_path: z.string().max(400).optional(),
+          todo: z.object({
+            text: z.string().min(1).max(500).optional().describe('Short scannable title (<=25 chars)'),
+            notes: z.string().max(10_000).optional().describe('Actionable specs for user/executor (no triage narration)'),
+            done_when: z.array(z.string().min(1).max(1_000)).max(30).optional(),
+            links: z.array(z.string().min(1).max(400)).max(20).optional(),
+            path: z.string().min(1).max(400).optional(),
+            project: z.string().max(200).optional(),
+            due: z.string().max(40).optional(),
+            prio: z.enum(['high', 'medium', 'low']).optional(),
+            apply: z.boolean().default(true).describe('true commits directly to Vault; false creates an Inbox approval card'),
+          }).optional().describe('Optional atomic todo creation when outcome="todo"'),
+        }), (c, a) => this.candidateResolveCall(c, a)),
+      t('reminder', 'Manage durable time-based reminders (notifies desktop & phone app when due). action="list" (read-only, available to Chief & Reporter), "create" (requires title + at ISO8601 or in_minutes), or "cancel" (requires id).', 'act',
         z.object({
-          candidate: Id,
-          outcome: z.enum(['done', 'todo', 'dismissed']).describe('done = executed by Anywhere; todo = added directly to Vault todo doc by Anywhere; dismissed = already done / duplicate / no action needed after checking docs'),
-          summary: z.string().min(1).max(2_000).describe('What context you checked in Vault docs and what action you took (or why dismissed)'),
-          doc_path: z.string().max(400).optional().describe('Optional Vault doc path created or updated while handling this candidate'),
-        }), async (_c, a) => {
-          const row = await getCandidate(this.hub.db, String(a['candidate']))
-          if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
-          if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates can be resolved via candidate_resolve')
-          if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
-          const outcome = String(a['outcome']) as 'done' | 'todo' | 'dismissed'
-          const status = outcome === 'done' ? 'applied' : outcome === 'todo' ? 'superseded' : 'rejected'
-          const prefix = outcome === 'done' ? 'Anywhere 已自行执行' : outcome === 'todo' ? 'Anywhere 已加入待办' : 'Anywhere 核对文档上下文后忽略'
-          const docPath = typeof a['doc_path'] === 'string' && a['doc_path'].trim() !== '' ? a['doc_path'].trim() : null
-          const docNote = docPath !== null ? `（文档：${docPath}）` : ''
-          const reason = `${prefix}${docNote}：${String(a['summary'])}`.slice(0, 2_000)
-          const resolvedAt = this.now()
-          await markCandidate(this.hub.db, row.id, { status, by: 'system', reason }, resolvedAt)
-          this.hub.analytics?.recordTaskCandidateResolution({
-            candidateId: row.id,
-            disposition: outcome === 'done' ? 'super_agent_done' : outcome === 'todo' ? 'converted_to_todo_direct' : 'discarded_by_super_agent',
-            rawStatus: status,
-            summary: String(a['summary']),
-            docPath,
-            actorKind: 'chief',
-            at: resolvedAt,
-          })
-          return { ok: true, candidate: { id: row.id, status, outcome, reason } }
-        }),
-      t('reminder_create', 'Create a durable, time-based reminder for the user. Use `at` (ISO 8601 with offset) or `in_minutes`. The server stores it; the user is notified when due (desktop notification / phone local notification while the app has been opened).', 'act',
-        z.object({ title: z.string().min(1).max(500), body: z.string().max(4_000).default(''), at: z.string().max(100).optional(), in_minutes: z.number().int().min(0).max(525_600).optional() }), async (c, a) => {
-          if (!this.hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
-          const now = this.now()
-          const dueAt = typeof a['at'] === 'string' && a['at'].trim() !== '' ? Date.parse(a['at']) : now + Number(a['in_minutes'] ?? 0) * 60_000
-          if (!Number.isFinite(dueAt)) throw new ProtocolError('E_VALIDATION', 'at must be an ISO 8601 date-time')
-          if (dueAt < now - 60_000) throw new ProtocolError('E_VALIDATION', 'the reminder time is in the past')
-          const r = await this.hub.reminders.create({ title: String(a['title']), body: String(a['body'] ?? ''), dueAt, sessionId: typeof c.principal === 'object' && 'sessionId' in c.principal ? String((c.principal as { sessionId?: unknown }).sessionId ?? '') : undefined })
-          return { ok: true, reminder: { id: r.id, title: r.title, due_at: new Date(r.dueAt).toISOString(), status: r.status } }
-        }),
-      t('reminder_list', 'List upcoming reminders (pending by default); read-only.', 'read',
-        z.object({ status: z.enum(['pending', 'fired', 'cancelled']).optional(), limit: z.number().int().min(1).max(100).default(50) }), async (_c, a) => {
-          if (!this.hub.reminders) return { reminders: [] }
-          const rs = await this.hub.reminders.list({ ...(a['status'] ? { status: a['status'] as 'pending' | 'fired' | 'cancelled' } : {}), limit: Number(a['limit'] ?? 50) })
-          return { reminders: rs.map((r) => ({ id: r.id, title: r.title, body: r.body, due_at: new Date(r.dueAt).toISOString(), status: r.status })) }
-        }),
-      t('reminder_cancel', 'Cancel a pending reminder by id.', 'act',
-        z.object({ id: z.string().min(3).max(100) }), async (_c, a) => {
-          if (!this.hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
-          const r = await this.hub.reminders.cancel(String(a['id']))
-          if (!r) throw new ProtocolError('E_NOT_FOUND', 'reminder not found')
-          return { ok: true, reminder: { id: r.id, status: r.status } }
-        }),
-      t('notify_anywhere', 'Send a short note to the built-in bot Anywhere (board + next wake). Not a chat: bounded, rate-limited, one-way.', 'act',
+          action: z.enum(['list', 'create', 'cancel']),
+          title: z.string().min(1).max(500).optional(),
+          body: z.string().max(4_000).optional(),
+          at: z.string().max(100).optional().describe('ISO 8601 date-time with timezone offset'),
+          in_minutes: z.number().int().min(0).max(525_600).optional(),
+          id: z.string().min(3).max(100).optional().describe('Reminder id for action="cancel"'),
+          status: z.enum(['pending', 'fired', 'cancelled']).optional().describe('Filter for action="list"'),
+          limit: z.number().int().min(1).max(100).default(50),
+        }), (c, a) => this.reminderCall(c, a)),
+      t('notify_anywhere', 'Send a short one-way note to your configured supervisor (default: built-in Chief Anywhere, or the supervisor configured in bots/org.md). Bounded and rate-limited.', 'act',
         z.object({ kind: z.enum(['note', 'question', 'blocker', 'done']), subject: z.string().min(1).max(200), text: z.string().min(1).max(2_000), refs: z.array(z.record(z.string(), z.unknown())).max(10).default([]) }), async (c, a) => {
-          const from = c.principal.kind === 'token' && c.principal.agentId !== undefined ? c.principal.agentId : 'anywhere'
+          const from = this.callerAgentIdOf(c) ?? 'anywhere'
           const start = new Date(this.now()); start.setHours(0, 0, 0, 0)
           const n = (await this.hub.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM chief_notices WHERE from_agent=$1 AND created_at>=$2`, [from, start.getTime()])).rows[0]
           if (Number(n?.n ?? 0) >= 20) throw new ProtocolError('E_RATE_LIMITED', 'daily notice limit reached (20)')
+          const supervisorTarget = from !== 'anywhere' && this.hub.botOrg
+            ? await this.hub.botOrg.resolveSupervisorWakeTarget(from).catch(() => null)
+            : null
           const id = newId('ntc')
-          await this.hub.db.query(`INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
-            [id, from, String(a['kind']), String(a['subject']).slice(0, 200), String(a['text']).slice(0, 2_000), JSON.stringify(a['refs'] ?? []), this.now()])
-          return { id }
+          const now = this.now()
+          const subject = String(a['subject']).slice(0, 200)
+          const text = String(a['text']).slice(0, 2_000)
+          const kind = String(a['kind'])
+          const refs = Array.isArray(a['refs']) ? a['refs'] : []
+          await this.hub.db.query(
+            `INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at, read_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+            [
+              id,
+              from,
+              kind,
+              subject,
+              text,
+              JSON.stringify(supervisorTarget ? [...refs, { routedTo: supervisorTarget }] : refs),
+              now,
+              supervisorTarget ? now : null,
+            ],
+          )
+          if (supervisorTarget && this.hub.wakes) {
+            const wake = await this.hub.wakes.enqueueWithResult({
+              kind: 'bot_notice',
+              priority: kind === 'blocker' ? 82 : 70,
+              dedupeKey: `bot_notice:${id}`,
+              targetAgentId: supervisorTarget,
+              text: `[下级 Bot 汇报 · ${from} · ${kind}]\n主题：${subject}\n内容：${text}`,
+              payload: { noticeId: id, fromAgentId: from, noticeKind: kind, subject, refs },
+            })
+            return { id, routed_to: supervisorTarget, supervisor_agent_id: supervisorTarget, wake_enqueued: wake.id !== undefined }
+          }
+          return { id, routed_to: 'chief' }
         }),
-      t('report_deliver', 'Deliver a completed periodic report (morning_brief / evening_brief / daily_digest / weekly_review / monthly_review) from the 报告员 worker session to Super Agent as a concise, scannable chat briefing (full archival details stay in Vault docs). Idempotent by run_id.', 'act',
+      t('report_deliver', 'Deliver a completed periodic report (morning_brief / evening_brief / daily_digest / weekly_review / monthly_review) from 报告员 to Chief. Idempotent by run_id.', 'act',
         z.object({
-          run_id: Id.describe('run_id provided in the report worker prompt'),
-          headline: z.string().min(1).max(300).describe('one-sentence core takeaway (<=80 Chinese chars; also used for notification preview)'),
-          handoff_markdown: z.string().min(1).max(16_000).describe('human-readable, project/mainline-grouped chat briefing for the user (target 200-450 chars for morning_brief, 300-650 chars for evening_brief, 350-750 chars for daily_digest, 400-800 chars for weekly/monthly): lead with a bold takeaway, group items by project/mainline with brief context + cause-and-effect + status + next step so it remains self-explanatory months later, explain jargon/codenames in plain words, and link Vault docs via [[path|title]]'),
+          run_id: Id,
+          headline: z.string().min(1).max(300).describe('One-sentence core takeaway (<=80 Chinese chars)'),
+          handoff_markdown: z.string().min(1).max(16_000).describe('Project/mainline-grouped human-readable chat briefing with [[path|title]] links'),
           docs_updated: z.array(z.object({
             path: z.string().min(1).max(400),
             title: z.string().max(200).optional(),
             change_summary: z.string().max(400).optional(),
           })).max(30).default([]),
-          key_highlights: z.array(z.string().min(1).max(500)).max(15).default([]).describe('optional 2-5 concise one-line metadata highlights for indexing'),
-          follow_ups: z.array(z.string().min(1).max(500)).max(15).default([]).describe('optional 0-5 concise one-line follow-up metadata items'),
-          needs_user_decision: z.array(z.string().min(1).max(500)).max(15).default([]).describe('optional 0-4 concise one-line items genuinely requiring the user to decide or reply'),
+          key_highlights: z.array(z.string().min(1).max(500)).max(15).default([]),
+          follow_ups: z.array(z.string().min(1).max(500)).max(15).default([]),
+          needs_user_decision: z.array(z.string().min(1).max(500)).max(15).default([]),
         }), async (_c, a) => {
           if (!this.hub.reports) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'periodic report runner is not configured')
           const docsUpdated = a['docs_updated'] as Array<{ path: string; title?: string; change_summary?: string }>
@@ -1040,76 +999,30 @@ export class ToolRouter {
           return res
         }),
 
-      // ── starter packs (read-only diff + dry-run/confirmed atomic reset) ──────────────────────────────────
-      t('pack_list', 'List available starter packs and identify the current pack in the Vault.', 'read',
-        z.object({ lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packListCall(c, a)),
-      t('pack_diff', 'Diff current Vault documents against a starter pack (missing / modified / same). User-created docs are ignored.', 'read',
-        z.object({ pack: z.string().min(1).max(40).optional(), lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packDiffCall(c, a)),
-      t('pack_reset', 'Restore or fill missing starter pack documents (home, guides, missing, or all-pack-docs). Dry-run unless confirm=true; returns undo_id on commit.', 'act',
+      // ── starter packs (list / diff / dry-run or confirmed atomic reset) ──────────────────────────────────
+      t('pack', 'Manage Vault starter packs (Chief-only): action="list" (available packs), "diff" (missing/modified docs), or "reset" (restore home/guides/missing/all-pack-docs; dry-run unless confirm=true).', 'act',
         z.object({
-          scope: z.enum(['home', 'guides', 'missing', 'all-pack-docs']),
+          action: z.enum(['list', 'diff', 'reset']),
           pack: z.string().min(1).max(40).optional(),
+          scope: z.enum(['home', 'guides', 'missing', 'all-pack-docs']).optional().describe('Required for action="reset"'),
           overwrite_starter: z.boolean().default(false),
           confirm: z.boolean().default(false),
           lang: z.enum(['zh', 'en']).default('zh'),
           request_id: RequestId.optional(),
-        }), (c, a) => this.packResetCall(c, a)),
-
-      // ── markdown todo launch & session binding (reading/editing todos uses native Vault file tools) ────────
-      t('todo_launch', 'Launch an agent session for a Markdown todo, deliver its prompt, bind a platform task, and patch the todo line to running. For Managed Project todos, Chief MUST forward via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
-        z.object({
-          todo_id: z.string().min(1).max(100),
-          doc_path: z.string().max(400).optional(),
-          agent: Id.optional(),
-          device: Id.optional(),
-          cwd: z.string().min(1).max(4096).optional(),
-          writes: LegacyWritesField,
-          ...PermissionPick,
-          mode: z.enum(['new', 'resume', 'attach']).optional(),
-          session: Id.optional(),
-          message: z.string().max(20_000).optional(),
-          ...ModelPick,
-          ...BypassProjectBotPick,
-          request_id: RequestId.optional(),
-        }), (c, a) => this.todoLaunchCall(c, a)),
+        }), (c, a) => this.packCall(c, a)),
 
       // ── Project Mechanism MCP tools (Project Bot + Chief project_dispatch) ─────────────────────────────────
-      t('project_board', `L1 overview: read a project board (device online state, effective tier, agents on bound device, top ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} child sessions with concise 1-sentence summaries, waiting approvals, and doc overview). Accepts project id or slug; optional for Project Bots (locked to own project).`, 'read',
-        z.object({ project: Id.optional(), project_id: Id.optional() }), (c, a) => this.projectBoardCall(c, a), DRILLDOWN_CAP),
-      t('project_sessions', `L1 index & keyword search (summaries + exploration reuse): list non-worker sessions belonging to a project (capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with privacy masking and concise summaries. Pass \`query\` or \`keywords\` (and optionally \`include_archived=true\`) BEFORE opening a new execution session to find related historical sessions that touched the same files/modules/chain (even under a different topic), returning \`files_touched\`, \`key_conclusions\`, \`exploration_summary\`, \`recommended_action\` (\`continue_session\` vs \`reuse_context_in_new\`), and ready-to-paste \`reusable_context\`. Accepts project id or slug; optional for Project Bots (locked to own project).`, 'read',
+      t('project_board', `L1 project overview: device state, effective tier, bound-device agents, top ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} child sessions, waiting approvals, and doc overview. Optional for Project Bots.`, 'read',
+        z.object({ project: Id.optional() }), (c, a) => this.projectBoardCall(c, a), DRILLDOWN_CAP),
+      t('project_status_update', 'Update a project live status_summary and status_meta (focus, blockers, next_steps). Refreshes boards, reports, and UI via SSE.', 'act',
         z.object({
           project: Id.optional(),
-          project_id: Id.optional(),
-          active: z.boolean().optional(),
-          agent: Id.optional(),
-          query: z.string().max(400).optional().describe('Keywords (module, file name, symbol, or pipeline terms) to search related historical sessions across titles, summaries, turns, and files_touched'),
-          keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional().describe('Optional explicit list of search keywords for historical exploration reuse'),
-          include_archived: z.boolean().default(false).describe('When searching by query/keywords, also include archived sessions for exploration-summary reuse (context-only, never auto-resumed)'),
-          limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS),
-        }), (c, a) => this.projectSessionsCall(c, a), DRILLDOWN_CAP),
-      t('project_status_update', 'Update a project live status_summary and status_meta (focus, blockers, next_steps). Accepts project id or slug; optional for Project Bots. Refreshes boards, reports, and UI live via SSE.', 'act',
-        z.object({
-          project: Id.optional(),
-          project_id: Id.optional(),
           status_summary: z.string().max(2_000).optional(),
           focus: z.string().max(500).optional(),
           blockers: z.array(z.string().max(500)).max(20).optional(),
           next_steps: z.array(z.string().max(500)).max(20).optional(),
         }), (c, a) => this.projectStatusUpdateCall(c, a)),
-      t('project_todo_add', 'Strictly append-only todo creation for a project (never edits or deletes existing items; undoable changeset; idempotent by request_id). Intended for Project Bots (own project) and Plain Projects; for Managed Projects, Chief MUST forward via project_dispatch so the Project Bot creates todos with full project context. Bound projects append to doc_path ## 待办 (+ optional detail doc); unbound projects append to inbox/tasks with @project(<slug>) (+ optional create-only detail doc under inbox/tasks/<slug>). Keep `text` as a short scannable title and put detailed requirements into `notes` / `acceptance` for the user & executing agents.', 'act',
-        z.object({
-          text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended); put detailed specs into notes/acceptance'),
-          due: z.string().max(40).optional(),
-          prio: z.enum(['high', 'medium', 'low']).optional(),
-          notes: z.string().max(10_000).optional().describe('Actionable requirements & context written into the companion detail doc for the user and executing agents (no internal process narration)'),
-          acceptance: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable deliverable/acceptance bullets written into the companion detail doc'),
-          links: z.array(z.string().trim().min(1).max(400)).max(20).optional(),
-          create_detail: z.boolean().optional(),
-          project: Id.optional(),
-          project_id: Id.optional(),
-          request_id: RequestId.optional().describe('Optional idempotency key to prevent duplicate todos on retry'),
-        }).strict(), (c, a) => this.projectTodoAddCall(c, a)),
-      t('project_escalate', 'One-way escalation from a Project Bot to Anywhere (Chief) when a task is out of scope, requires cross-device/cross-project coordination, or needs user/Chief decision. Set urgency="urgent" (or kind="blocker") only when time-critical.', 'act',
+      t('project_escalate', 'Project Bot only: one-way escalation to supervisor (default Chief) when out of scope, cross-project/cross-device, or needing decision.', 'act',
         z.object({
           kind: z.enum(['out_of_scope', 'blocker', 'need_decision', 'handoff']).default('out_of_scope'),
           urgency: z.enum(['normal', 'urgent']).default('normal'),
@@ -1120,16 +1033,14 @@ export class ToolRouter {
           suggested_action: z.string().max(500).optional(),
           request_id: RequestId.optional(),
         }), (c, a) => this.projectEscalateCall(c, a)),
-      t('project_dispatch', 'Chief-only: forward a user request or source candidate to a Managed Project Bot (dispatch_depth=1) for triage, todo creation, doc updates, or execution routing. Accepts project id or slug. Pass `candidate` (or `candidates`) to atomically resolve pending source candidates (task / doc_patch / todo) upon delivery. Only forward the raw user/source intent (`goal`) and background clues (`context`); do NOT invent detailed acceptance criteria (`done_when`), implementation steps, analysis methodology, or output file lists — let the Project Bot supply project context/history and route to the right session, and let the executing agent decide how to execute.', 'act',
+      t('project_dispatch', 'Chief/supervisor: forward a user request or source candidate(s) to a Managed Project Bot (dispatch_depth=1). Forward only original intent (`goal`) and raw clues (`context`); leave `done_when` empty unless explicitly stated by the user/source.', 'act',
         z.object({
-          project: Id.optional(),
-          project_id: Id.optional(),
-          goal: z.string().min(1).max(20_000).describe('Original user request or task intent to forward to the Project Bot (do not fabricate unrequested specs)'),
-          done_when: z.array(z.string().min(1).max(2_000)).max(50).default([]).describe('Optional: ONLY include acceptance criteria explicitly stated by the user or source message; leave empty ([]) otherwise so the Project Bot defines details with full project context'),
-          context: z.string().max(8_000).optional().describe('Optional raw background clues, user quotes, or source evidence for the Project Bot'),
+          project: Id.optional().describe('Project ID or slug'),
+          goal: z.string().min(1).max(20_000),
+          done_when: z.array(z.string().min(1).max(2_000)).max(50).default([]),
+          context: z.string().max(8_000).optional(),
           task: Id.optional(),
-          candidate: Id.optional().describe('Optional pending source candidate ID to resolve atomically upon delivery'),
-          candidates: z.array(Id).max(10).optional().describe('Optional list of pending source candidate IDs to resolve atomically upon delivery'),
+          candidates: z.array(Id).max(10).optional().describe('Pending source candidate ID(s) to resolve atomically on delivery'),
           reply_to: z.enum(['chief', 'user']).default('chief'),
           ...OutboundAttachmentsPick,
           ...PermissionPick,
@@ -1164,13 +1075,8 @@ export class ToolRouter {
     }
 
     if (!scope) {
-      if (info.name === 'agent_send' || info.name === 'session_open' || info.name === 'todo_launch') {
+      if (info.name === 'agent_send') {
         setPropDefault(props, 'permission', 'full', '(platform default: full)')
-      }
-      if (info.name === 'session_open') {
-        const req = Array.isArray(schema['required']) ? [...(schema['required'] as string[])] : []
-        if (!req.includes('agent')) req.push('agent')
-        schema['required'] = req
       }
       return { ...info, inputSchema: schema }
     }
@@ -1193,13 +1099,9 @@ export class ToolRouter {
       `[Project "${scope.name}" defaults: ${defaultParts.join(', ')} — omit optional fields to inherit unless overridden by routing_hint or explicit user instruction]`,
     ].filter(Boolean).join(' ')
 
-    if (info.name === 'agent_send' || info.name === 'session_open') {
+    if (info.name === 'agent_send') {
       if (scope.defaultAgentId) {
         setPropDefault(props, 'agent', scope.defaultAgentId, `(project default: ${agentDisp}; omit to inherit)`)
-      } else if (info.name === 'session_open') {
-        const req = Array.isArray(schema['required']) ? [...(schema['required'] as string[])] : []
-        if (!req.includes('agent')) req.push('agent')
-        schema['required'] = req
       }
       setPropDefault(props, 'device', scope.deviceId, `(locked to project device: ${scope.deviceId})`)
       setPropDefault(props, 'cwd', scope.rootPath, `(project default: ${scope.rootPath})`)
@@ -1231,12 +1133,12 @@ export class ToolRouter {
       return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
     }
 
-    if (info.name === 'project_board' || info.name === 'project_sessions' || info.name === 'project_status_update' || info.name === 'project_todo_add' || info.name === 'review_request' || info.name === 'inbox_request') {
+    if (info.name === 'project_board' || info.name === 'session_list' || info.name === 'project_status_update' || info.name === 'review_request' || info.name === 'inbox_request') {
       setPropDefault(props, 'project', scope.projectId, `(locked to ${scope.projectId})`)
       return { ...info, inputSchema: schema }
     }
 
-    if (info.name === 'device_tools' || info.name === 'device_call') {
+    if (info.name === 'device_list' || info.name === 'device_call') {
       const extraHost = scope.botDeviceId && scope.botDeviceId !== scope.deviceId
         ? `; host device ${scope.botDeviceId} is also allowed`
         : ''
@@ -1251,12 +1153,40 @@ export class ToolRouter {
     return { ...info, inputSchema: schema }
   }
 
-  /** Tools visible to this caller: the built-in Super Agent (no agentId) sees the platform tool set; a bound Bot
-   * (such as the monitor bot) only sees its explicit `agent_tool_policies` rows (fail closed). Document access for
-   * both agents uses native local Vault file tools (read-only for the monitor bot). */
-  async listFor(principal: Principal): Promise<ToolInfo[]> {
+  private customSubordinateBotIdOf(principal: Principal, meta?: { callerBotId?: string }): string | undefined {
+    const isChiefOrAdmin = principal.kind === 'admin'
+      || (principal.kind === 'token' && principal.agentId === undefined && principal.projectId === undefined)
+    if (!isChiefOrAdmin) return undefined
+    const raw = typeof meta?.callerBotId === 'string' ? meta.callerBotId.trim() : ''
+    if (!raw || raw === 'chief') return undefined
+    return raw
+  }
+
+  private callerAgentIdOf(c: Ctx): string | undefined {
+    if (c.principal.kind === 'token' && c.principal.agentId !== undefined) return c.principal.agentId
+    return this.customSubordinateBotIdOf(c.principal, c)
+  }
+
+  /** Tools visible to this caller (strict per-role whitelists):
+   * - Built-in Chief (no agentId, no subordinate callerBotId): `CHIEF_TOOL_SET` (24 tools; excludes worker-only tools).
+   * - Custom subordinate Bot (via `x-anywhere-bot-id`): `CUSTOM_BOT_DEFAULT_TOOL_SET` (11 tools + conditional `project_dispatch`).
+   * - Bound Bot (Monitor / Reporter / Project Bot): explicit `agent_tool_policies` rows (fail closed). */
+  async listFor(principal: Principal, meta?: ToolCallMeta): Promise<ToolInfo[]> {
+    const customBotId = this.customSubordinateBotIdOf(principal, meta)
+    if (customBotId !== undefined) {
+      const supervisedProjects = await this.hub.botOrg?.supervisedProjectBotIds(customBotId).catch(() => []) ?? []
+      return this.list()
+        .filter((t) => {
+          if (CUSTOM_BOT_DEFAULT_TOOL_SET.has(t.name)) return true
+          if (t.name === 'project_dispatch' && supervisedProjects.length > 0) return true
+          return false
+        })
+        .map((info) => this.customizeToolForScope(info, undefined))
+    }
     if (principal.kind !== 'token' || principal.agent !== true || principal.agentId === undefined) {
-      return this.list().map((info) => this.customizeToolForScope(info, undefined))
+      return this.list()
+        .filter((t) => CHIEF_TOOL_SET.has(t.name))
+        .map((info) => this.customizeToolForScope(info, undefined))
     }
     let scope: ProjectScope | undefined
     if (principal.projectId !== undefined) {
@@ -1276,8 +1206,20 @@ export class ToolRouter {
       .map((info) => this.customizeToolForScope(info, scope))
   }
 
-  private async toolAllowed(principal: Principal, name: string): Promise<boolean> {
-    if (principal.kind !== 'token' || principal.agent !== true || principal.agentId === undefined) return true
+  private async toolAllowed(principal: Principal, name: string, meta?: ToolCallMeta): Promise<boolean> {
+    const customBotId = this.customSubordinateBotIdOf(principal, meta)
+    if (customBotId !== undefined) {
+      if (CUSTOM_BOT_DEFAULT_TOOL_SET.has(name)) return true
+      if (name === 'project_dispatch') {
+        const supervisedProjects = await this.hub.botOrg?.supervisedProjectBotIds(customBotId).catch(() => []) ?? []
+        return supervisedProjects.length > 0
+      }
+      return false
+    }
+    if (principal.kind === 'admin') return true
+    if (principal.kind !== 'token' || principal.agent !== true || principal.agentId === undefined) {
+      return CHIEF_TOOL_SET.has(name)
+    }
     if (principal.projectId !== undefined && !PROJECT_BOT_TOOL_SET.has(name)) return false
     const rows = (await this.hub.db.query<{ tool: string; allowed: boolean }>(`SELECT tool, allowed FROM agent_tool_policies WHERE agent_id=$1`, [principal.agentId])).rows
     if (rows.length === 0) return false
@@ -1289,6 +1231,7 @@ export class ToolRouter {
     const def = this.defs.find((x) => x.name === name)
     const actor = principal.kind === 'admin' ? 'admin' : principal.tokenId
     if (!def) return toToolError(new ProtocolError('E_UNSUPPORTED_METHOD', `unknown tool ${name}`))
+    const customBotId = this.customSubordinateBotIdOf(principal, meta)
     if (principal.kind === 'token' && principal.projectId !== undefined) {
       if (!PROJECT_BOT_TOOL_SET.has(name)) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is forbidden for project bots`))
@@ -1298,11 +1241,16 @@ export class ToolRouter {
       } catch (e) {
         return toToolError(e)
       }
-      if (!(await this.toolAllowed(principal, name))) {
+      if (!(await this.toolAllowed(principal, name, meta))) {
         return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is not granted to this project bot`))
       }
-    } else if (!(await this.toolAllowed(principal, name))) {
-      return toToolError(new ProtocolError('E_TOOL_NOT_DECLARED', `tool ${name} is not granted to this bot`))
+    } else if (customBotId !== undefined) {
+      if (!(await this.toolAllowed(principal, name, meta))) {
+        return toToolError(new ProtocolError('E_FORBIDDEN', `tool ${name} is restricted to Chief/admin callers`, { callerBotId: customBotId }))
+      }
+    } else if (!(await this.toolAllowed(principal, name, meta))) {
+      const isChiefCaller = principal.kind === 'token' && principal.agentId === undefined
+      return toToolError(new ProtocolError(isChiefCaller ? 'E_FORBIDDEN' : 'E_TOOL_NOT_DECLARED', `tool ${name} is not granted to this ${isChiefCaller ? 'role' : 'bot'}`))
     }
     const callerBotId = principal.kind === 'admin' || (principal.kind === 'token' && principal.agentId === undefined && principal.projectId === undefined)
       ? meta?.callerBotId
@@ -1322,7 +1270,8 @@ export class ToolRouter {
           )
         }
       }
-      const parsed = def.schema.safeParse(rawArgs ?? {})
+      const normalizedArgs = normalizeToolArgs(name, rawArgs ?? {})
+      const parsed = def.schema.safeParse(normalizedArgs ?? {})
       if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'invalid arguments', { issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) })
       const a = parsed.data as Record<string, unknown>
       target = typeof a['session'] === 'string' ? a['session'] : typeof a['task'] === 'string' ? a['task'] : typeof a['agent'] === 'string' ? a['agent']
@@ -1340,7 +1289,7 @@ export class ToolRouter {
       await this.hub.auth.audit(principal, `chief.${name}`, target ? 'chief_target' : null, target, { status }).catch(() => undefined)
       const botAgentId = principal.kind === 'token' ? principal.agentId : undefined
       const isProjectBot = principal.kind === 'token' && principal.projectId !== undefined
-      const actorKind = isProjectBot ? 'agent'
+      const actorKind = isProjectBot || customBotId !== undefined ? 'agent'
         : botAgentId === undefined ? 'chief'
           : botAgentId === this.d.cfg.AA_MONITOR_AGENT_ID ? 'monitor'
             : botAgentId === this.d.cfg.AA_REPORTER_AGENT_ID ? 'reporter'
@@ -1455,8 +1404,11 @@ export class ToolRouter {
     }
   }
 
-  private assertChiefOnly(principal: Principal, what: string): void {
-    if (principal.kind === 'token' && (principal.projectId !== undefined || principal.agentId !== undefined)) {
+  private assertChiefOnly(principal: Principal, what: string, meta?: { callerBotId?: string }): void {
+    if (
+      (principal.kind === 'token' && (principal.projectId !== undefined || principal.agentId !== undefined))
+      || this.customSubordinateBotIdOf(principal, meta) !== undefined
+    ) {
       throw new ProtocolError('E_FORBIDDEN', `${what} is restricted to Chief/admin callers`)
     }
   }
@@ -2562,20 +2514,403 @@ export class ToolRouter {
       device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
   }
 
-  private async board(): Promise<Record<string, unknown>> {
-    const b = await buildChiefBoard(this.hub.db, { maxChars: this.d.cfg.AA_CHIEF_BOARD_CHARS, now: this.now(), isOnline: (id) => this.hub.isOnline(id), offlineSince: (id) => this.hub.offlineSinceOf(id), markRead: true })
+  private async board(c: Ctx): Promise<Record<string, unknown>> {
+    const isChiefCaller = (c.principal.kind === 'admin'
+      || (c.principal.kind === 'token' && c.principal.agentId === undefined && c.principal.projectId === undefined))
+      && this.customSubordinateBotIdOf(c.principal, c) === undefined
+    const b = await buildChiefBoard(this.hub.db, { maxChars: this.d.cfg.AA_CHIEF_BOARD_CHARS, now: this.now(), isOnline: (id) => this.hub.isOnline(id), offlineSince: (id) => this.hub.offlineSinceOf(id), markRead: isChiefCaller })
     const boardBytes = Buffer.byteLength(b.text)
     const vaultBudget = Math.max(400, Math.min(1_000, Math.floor((LIMITS.chief.toolResultBytes - boardBytes - 1_500) / 3)))
     const v = await buildVaultOverview(this.hub.db, { maxChars: vaultBudget, vaultPath: this.d.cfg.AA_VAULT, compact: true })
     return { board: b.text, hash: b.hash, chars: b.chars, truncated_board: b.truncated, counts: b.counts, presence: b.presence as unknown as JsonValue, vault_overview: v.text, vault_hash: v.hash }
   }
 
+  private async sessionListCall(c: Ctx, a: {
+    session?: string; agent?: string; device?: string; project?: string; active?: boolean
+    state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; cwd?: string; task?: string
+    topic?: string; query?: string; keywords?: string[]; since?: number; detail?: 'head' | 'entries' | 'full'
+    include_project_children: boolean; include_archived: boolean; limit: number
+  }): Promise<Record<string, unknown>> {
+    const scope = await this.requireProjectScope(c.principal)
+    const hasReuseSearch = Boolean((a.query && a.query.trim() !== '') || (a.keywords && a.keywords.length > 0))
+    if (hasReuseSearch) {
+      if (scope || a.project) {
+        return this.projectSessionsCall(c, {
+          ...(a.project !== undefined ? { project: a.project } : {}),
+          ...(a.active !== undefined ? { active: a.active } : {}),
+          ...(a.agent !== undefined ? { agent: a.agent } : {}),
+          ...(a.query !== undefined ? { query: a.query } : {}),
+          ...(a.keywords !== undefined ? { keywords: a.keywords } : {}),
+          include_archived: a.include_archived,
+          limit: a.limit,
+        })
+      }
+      const fallbackTopic = a.topic ?? a.query ?? a.keywords?.join(' ')
+      return this.agentDigest(c, {
+        ...(a.session !== undefined ? { session: a.session } : {}),
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        ...(a.device !== undefined ? { device: a.device } : {}),
+        ...(a.project !== undefined ? { project: a.project } : {}),
+        include_project_children: a.include_project_children,
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.task !== undefined ? { task: a.task } : {}),
+        ...(fallbackTopic !== undefined ? { topic: fallbackTopic } : {}),
+        ...(a.state !== undefined ? { state: a.state } : {}),
+        ...(a.since !== undefined ? { since: a.since } : {}),
+        limit: Math.min(a.limit, 50),
+        ...(a.detail !== undefined ? { detail: a.detail } : {}),
+      })
+    }
+    if (!a.session && !a.topic && !a.detail && a.since === undefined && !a.task && !a.cwd && a.state === undefined && (scope || (a.project && !a.include_project_children))) {
+      return this.projectSessionsCall(c, {
+        ...(a.project !== undefined ? { project: a.project } : {}),
+        ...(a.active !== undefined ? { active: a.active } : {}),
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        include_archived: a.include_archived,
+        limit: a.limit,
+      })
+    }
+    if (!a.session && !a.topic && !a.detail && a.since === undefined && a.state === undefined && a.agent && !scope) {
+      return this.agentSessions(c, {
+        agent: a.agent,
+        ...(a.device !== undefined ? { device: a.device } : {}),
+        ...(a.project !== undefined ? { project: a.project } : {}),
+        include_project_children: a.include_project_children,
+        ...(a.active !== undefined ? { active: a.active } : {}),
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.task !== undefined ? { task: a.task } : {}),
+        limit: Math.min(a.limit, 50),
+      })
+    }
+    const res = await this.agentDigest(c, {
+      ...(a.session !== undefined ? { session: a.session } : {}),
+      ...(a.agent !== undefined ? { agent: a.agent } : {}),
+      ...(a.device !== undefined ? { device: a.device } : {}),
+      ...(a.project !== undefined ? { project: a.project } : {}),
+      include_project_children: a.include_project_children,
+      ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+      ...(a.task !== undefined ? { task: a.task } : {}),
+      ...(a.topic !== undefined ? { topic: a.topic } : {}),
+      ...(a.state !== undefined ? { state: a.state } : {}),
+      ...(a.since !== undefined ? { since: a.since } : {}),
+      limit: Math.min(a.limit, 50),
+      ...(a.detail !== undefined ? { detail: a.detail } : {}),
+    })
+    if (a.active !== undefined) {
+      const wantActive = a.active
+      const isAct = (st: string) => st === 'running' || st === 'waiting_user' || st === 'queued'
+      if (Array.isArray(res['sessions'])) {
+        res['sessions'] = (res['sessions'] as Array<Record<string, unknown>>).filter((s) => {
+          const st = String(s['state'] ?? '')
+          return wantActive ? isAct(st) : st === 'idle'
+        })
+      } else if (Array.isArray(res['items'])) {
+        res['items'] = (res['items'] as Array<{ head?: { state?: string } }>).filter((it) => {
+          const st = String(it.head?.state ?? '')
+          return wantActive ? isAct(st) : st === 'idle'
+        })
+      }
+    }
+    return res
+  }
+
+  private async agentSendEntry(c: Ctx, a: {
+    agent?: string; device?: string; model?: string; effort?: string; session?: string; message?: string
+    open_only?: boolean; open_mode?: 'new' | 'resume' | 'attach'; engine_ref?: string
+    cwd?: string; title?: string; permission?: 'read' | 'write' | 'full'; mode_id?: string
+    task?: string; todo_id?: string; doc_path?: string; when?: 'after_turn' | 'when_idle'
+    reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'
+    from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id?: string
+  }): Promise<Record<string, unknown>> {
+    if (a.todo_id !== undefined && a.todo_id !== '') {
+      return this.todoLaunchCall(c, {
+        todo_id: a.todo_id,
+        ...(a.doc_path !== undefined ? { doc_path: a.doc_path } : {}),
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        ...(a.device !== undefined ? { device: a.device } : {}),
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.permission !== undefined ? { permission: a.permission } : {}),
+        ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
+        ...(a.open_mode !== undefined ? { mode: a.open_mode } : {}),
+        ...(a.session !== undefined && a.session !== 'new' ? { session: a.session } : {}),
+        ...(a.message !== undefined ? { message: a.message } : {}),
+        ...(a.model !== undefined ? { model: a.model } : {}),
+        ...(a.effort !== undefined ? { effort: a.effort } : {}),
+        ...(a.bypass_project_bot_reason !== undefined ? { bypass_project_bot_reason: a.bypass_project_bot_reason } : {}),
+        ...(a.request_id !== undefined ? { request_id: a.request_id } : {}),
+      })
+    }
+    if (a.open_only === true) {
+      return this.sessionOpen(c, {
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        ...(a.device !== undefined ? { device: a.device } : {}),
+        ...(a.model !== undefined ? { model: a.model } : {}),
+        ...(a.effort !== undefined ? { effort: a.effort } : {}),
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.title !== undefined ? { title: a.title } : {}),
+        ...(a.permission !== undefined ? { permission: a.permission } : {}),
+        ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
+        ...(a.task !== undefined ? { task: a.task } : {}),
+        mode: a.open_mode ?? 'new',
+        ...(a.engine_ref !== undefined ? { engine_ref: a.engine_ref } : {}),
+        ...(a.bypass_project_bot_reason !== undefined ? { bypass_project_bot_reason: a.bypass_project_bot_reason } : {}),
+        ...(a.request_id !== undefined ? { request_id: a.request_id } : {}),
+      })
+    }
+    if (!a.message || a.message.trim() === '') {
+      throw new ProtocolError('E_VALIDATION', 'message is required unless open_only=true or todo_id is set')
+    }
+    const requestId = a.request_id ?? `auto_${newId('req')}`
+    return this.agentSend(c, {
+      ...(a.agent !== undefined ? { agent: a.agent } : {}),
+      ...(a.device !== undefined ? { device: a.device } : {}),
+      ...(a.model !== undefined ? { model: a.model } : {}),
+      ...(a.effort !== undefined ? { effort: a.effort } : {}),
+      ...(a.session !== undefined ? { session: a.session } : {}),
+      message: a.message,
+      ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+      ...(a.title !== undefined ? { title: a.title } : {}),
+      ...(a.permission !== undefined ? { permission: a.permission } : {}),
+      ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
+      ...(a.task !== undefined ? { task: a.task } : {}),
+      ...(a.when !== undefined ? { when: a.when } : {}),
+      ...(a.reuse_sessions !== undefined ? { reuse_sessions: a.reuse_sessions } : {}),
+      ...(a.auto_reuse_context !== undefined ? { auto_reuse_context: a.auto_reuse_context } : {}),
+      ...(a.reply_to !== undefined ? { reply_to: a.reply_to } : {}),
+      ...(a.from_session !== undefined ? { from_session: a.from_session } : {}),
+      ...(a.attachments !== undefined ? { attachments: a.attachments } : {}),
+      ...(a.bypass_project_bot_reason !== undefined ? { bypass_project_bot_reason: a.bypass_project_bot_reason } : {}),
+      request_id: requestId,
+    })
+  }
+
+  private async reviewRequestEntry(c: Ctx, a: {
+    card?: string; reply?: string; todo?: string | Array<string | { id: string; doc_path?: string }>
+    title?: string; context?: string; criteria?: string[]; result?: string
+    project?: string; session?: string; device?: string
+    docs?: Array<string | { path: string; title?: string }>
+    files?: Array<string | { device?: string; path: string; title?: string; description?: string; mime_type?: string }>
+    links?: Array<string | { url: string; title?: string; description?: string }>
+    images?: Array<string | { device?: string; path?: string; attachment_id?: string; url?: string; title?: string; caption?: string; mime_type?: string }>
+    evidence?: (number | string)[]; task?: string; request_id?: string
+  }): Promise<Record<string, unknown>> {
+    const singleTodo = typeof a.todo === 'string' ? a.todo : undefined
+    const todoList = Array.isArray(a.todo) ? a.todo : undefined
+    return this.reviewRequest(c, {
+      ...(a.card !== undefined ? { acceptance: a.card } : {}),
+      ...(a.reply !== undefined ? { reply: a.reply } : {}),
+      ...(a.task !== undefined ? { task: a.task } : {}),
+      ...(singleTodo !== undefined ? { todo: singleTodo } : {}),
+      ...(todoList !== undefined ? { todos: todoList } : {}),
+      ...(a.title !== undefined ? { title: a.title } : {}),
+      ...(a.context !== undefined ? { context: a.context } : {}),
+      ...(a.criteria !== undefined ? { criteria: a.criteria } : {}),
+      ...(a.result !== undefined ? { result: a.result } : {}),
+      ...(a.project !== undefined ? { project: a.project } : {}),
+      ...(a.session !== undefined ? { session: a.session } : {}),
+      ...(a.device !== undefined ? { device: a.device } : {}),
+      ...(a.docs !== undefined ? { docs: a.docs } : {}),
+      ...(a.files !== undefined ? { files: a.files } : {}),
+      ...(a.links !== undefined ? { links: a.links } : {}),
+      ...(a.images !== undefined ? { images: a.images } : {}),
+      ...(a.evidence !== undefined ? { evidence: a.evidence } : {}),
+      ...(a.request_id !== undefined ? { request_id: a.request_id } : {}),
+    })
+  }
+
+  private async candidateResolveCall(_c: Ctx, a: {
+    candidate: string; outcome: 'done' | 'todo' | 'dismissed'; summary: string; doc_path?: string
+    todo?: {
+      text?: string; notes?: string; done_when?: string[]; links?: string[]; path?: string
+      project?: string; due?: string; prio?: 'high' | 'medium' | 'low'; apply?: boolean
+    }
+  }): Promise<Record<string, unknown>> {
+    const row = await getCandidate(this.hub.db, a.candidate)
+    if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
+    if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates can be resolved via candidate_resolve')
+    if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
+
+    if (a.outcome === 'todo' && a.todo !== undefined) {
+      const td = a.todo
+      const structure = await loadStructure(this.hub.db, {})
+      const chosen = pickTodoDoc(structure, {
+        ...(td.project !== undefined ? { project: td.project } : {}),
+        ...(td.path !== undefined ? { path: td.path } : {}),
+      })
+      if (chosen === undefined) throw new ProtocolError('E_NOT_FOUND', 'no todo document available')
+      const payload = row.payload as { goal?: string; doneWhen?: string[]; project?: string }
+      const managedTodoProj = await this.findManagedProjectForTodoTarget(
+        td.project ?? (typeof payload.project === 'string' ? payload.project : undefined),
+        chosen.path,
+      )
+      if (managedTodoProj) {
+        throw new ProtocolError(
+          'E_FORBIDDEN',
+          `target belongs to Managed Project "${managedTodoProj.name}" (${managedTodoProj.id} / ${managedTodoProj.slug}); forward the candidate via project_dispatch(project="${managedTodoProj.id}", goal=..., context=..., candidates=["${row.id}"], request_id=...) so its Project Bot can add todos with full project context.`,
+          {
+            reason: 'managed_project_requires_project_dispatch',
+            tool: 'candidate_resolve',
+            projectId: managedTodoProj.id,
+            projectSlug: managedTodoProj.slug,
+            botAgentId: managedTodoProj.bot_agent_id,
+            candidateId: row.id,
+          },
+        )
+      }
+      const goalText = typeof payload.goal === 'string' && payload.goal.trim() !== '' && payload.goal.trim() !== row.title ? payload.goal.trim() : ''
+      const lineText = td.text?.trim() ? td.text.trim() : row.title.slice(0, 500)
+      const explicitNotes = td.notes?.trim() ?? ''
+      const mergedNotes = [explicitNotes, !explicitNotes && goalText ? goalText : ''].filter(Boolean).join('\n\n').slice(0, 10_000) || undefined
+      const mergedAccept = td.done_when && td.done_when.length > 0
+        ? td.done_when
+        : Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0
+          ? payload.doneWhen.slice(0, 30)
+          : undefined
+      const mergedLinks = td.links && td.links.length > 0 ? td.links : undefined
+      const draft = {
+        kind: 'todo' as const, title: row.title, confidence: row.confidence, evidence: row.evidence,
+        target: { path: chosen.path, section: chosen.section, base_revision: 0 },
+        line: {
+          text: lineText,
+          ...(td.due?.trim() ? { due: td.due.trim() } : {}),
+          ...(td.prio !== undefined ? { prio: td.prio } : {}),
+          ...(td.project !== undefined ? { project: td.project } : {}),
+          ...(mergedNotes !== undefined ? { notes: mergedNotes } : {}),
+          ...(mergedAccept !== undefined ? { acceptance: mergedAccept } : {}),
+          ...(mergedLinks !== undefined ? { links: mergedLinks } : {}),
+        },
+        why: a.summary.slice(0, 200),
+      }
+      const ins = await insertCandidates({ db: this.hub.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure, verifyEvidence: false, now: this.now }, [draft])
+      const created = ins.inserted[0]
+      if (created === undefined) throw new ProtocolError('E_CONFLICT', 'could not create the todo candidate')
+      this.hub.analytics?.recordCandidatesInserted({
+        sourceId: row.source_id,
+        sourceKind: 'task',
+        windowId: row.window_id,
+        originKind: 'derived_from_task',
+        parentCandidateId: row.id,
+        inserted: [created],
+      })
+      let applied = false
+      let changesetId: string | undefined
+      let applyError: string | undefined
+      if (td.apply !== false) {
+        const createdRow = await getCandidate(this.hub.db, created.id)
+        if (createdRow !== undefined) {
+          const res = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit: timelineSink(this.hub.store), now: this.now }, createdRow)
+          if (res.ok) {
+            applied = true
+            changesetId = res.changesetId
+            const appliedAt = this.now()
+            await markCandidate(this.hub.db, created.id, { status: 'applied', by: 'system', changesetId: res.changesetId, reason: 'Anywhere 结合文档上下文决定直接加入待办' }, appliedAt)
+            this.hub.analytics?.recordCandidateDecision({ candidateId: created.id, kind: 'todo', action: 'auto_apply', by: 'system', reason: 'Anywhere 结合文档上下文决定直接加入待办', changesetId: res.changesetId, at: appliedAt })
+          } else {
+            applyError = res.message
+          }
+        }
+      }
+      const resolvedAt = this.now()
+      await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (a.summary || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, resolvedAt)
+      this.hub.analytics?.recordTaskCandidateResolution({
+        candidateId: row.id,
+        disposition: applied ? 'converted_to_todo_direct' : 'converted_to_todo_pending',
+        rawStatus: 'superseded',
+        summary: a.summary || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选'),
+        docPath: chosen.path,
+        derivedTodoCandidateId: created.id,
+        appliedChangesetId: changesetId ?? null,
+        actorKind: 'chief',
+        at: resolvedAt,
+      })
+      return {
+        ok: true,
+        applied,
+        ...(changesetId !== undefined ? { changesetId } : {}),
+        ...(applyError !== undefined ? { applyError } : {}),
+        candidate: { id: row.id, status: 'superseded', outcome: 'todo' },
+        todoCandidate: { id: created.id, title: created.title, status: applied ? 'applied' : created.status, target: (created.payload as { target?: unknown }).target },
+      }
+    }
+
+    const status = a.outcome === 'done' ? 'applied' : a.outcome === 'todo' ? 'superseded' : 'rejected'
+    const prefix = a.outcome === 'done' ? 'Anywhere 已自行执行' : a.outcome === 'todo' ? 'Anywhere 已加入待办' : 'Anywhere 核对文档上下文后忽略'
+    const docPath = a.doc_path?.trim() ? a.doc_path.trim() : null
+    const docNote = docPath !== null ? `（文档：${docPath}）` : ''
+    const reason = `${prefix}${docNote}：${a.summary}`.slice(0, 2_000)
+    const resolvedAt = this.now()
+    await markCandidate(this.hub.db, row.id, { status, by: 'system', reason }, resolvedAt)
+    this.hub.analytics?.recordTaskCandidateResolution({
+      candidateId: row.id,
+      disposition: a.outcome === 'done' ? 'super_agent_done' : a.outcome === 'todo' ? 'converted_to_todo_direct' : 'discarded_by_super_agent',
+      rawStatus: status,
+      summary: a.summary,
+      docPath,
+      actorKind: 'chief',
+      at: resolvedAt,
+    })
+    return { ok: true, candidate: { id: row.id, status, outcome: a.outcome, reason } }
+  }
+
+  private async reminderCall(c: Ctx, a: {
+    action: 'list' | 'create' | 'cancel'
+    title?: string; body?: string; at?: string; in_minutes?: number
+    id?: string; status?: 'pending' | 'fired' | 'cancelled'; limit: number
+  }): Promise<Record<string, unknown>> {
+    if (a.action === 'list') {
+      if (!this.hub.reminders) return { reminders: [] }
+      const rs = await this.hub.reminders.list({ ...(a.status ? { status: a.status } : {}), limit: a.limit })
+      return { reminders: rs.map((r) => ({ id: r.id, title: r.title, body: r.body, due_at: new Date(r.dueAt).toISOString(), status: r.status })) }
+    }
+    if (this.isMonitorCaller(c.principal)) {
+      throw new ProtocolError('E_FORBIDDEN', 'bound bots may only call reminder with action="list"')
+    }
+    if (!this.hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
+    if (a.action === 'create') {
+      if (!a.title || a.title.trim() === '') throw new ProtocolError('E_VALIDATION', 'title is required for reminder action="create"')
+      const now = this.now()
+      const dueAt = a.at && a.at.trim() !== '' ? Date.parse(a.at) : now + Number(a.in_minutes ?? 0) * 60_000
+      if (!Number.isFinite(dueAt)) throw new ProtocolError('E_VALIDATION', 'at must be an ISO 8601 date-time')
+      if (dueAt < now - 60_000) throw new ProtocolError('E_VALIDATION', 'the reminder time is in the past')
+      const r = await this.hub.reminders.create({ title: a.title, body: a.body ?? '', dueAt, sessionId: typeof c.principal === 'object' && 'sessionId' in c.principal ? String((c.principal as { sessionId?: unknown }).sessionId ?? '') : undefined })
+      return { ok: true, reminder: { id: r.id, title: r.title, due_at: new Date(r.dueAt).toISOString(), status: r.status } }
+    }
+    if (!a.id) throw new ProtocolError('E_VALIDATION', 'id is required for reminder action="cancel"')
+    const r = await this.hub.reminders.cancel(a.id)
+    if (!r) throw new ProtocolError('E_NOT_FOUND', 'reminder not found')
+    return { ok: true, reminder: { id: r.id, status: r.status } }
+  }
+
+  private async packCall(c: Ctx, a: {
+    action: 'list' | 'diff' | 'reset'; pack?: string; scope?: 'home' | 'guides' | 'missing' | 'all-pack-docs'
+    overwrite_starter: boolean; confirm: boolean; lang: 'zh' | 'en'; request_id?: string
+  }): Promise<Record<string, unknown>> {
+    if (a.action === 'list') return this.packListCall(c, { lang: a.lang })
+    if (a.action === 'diff') return this.packDiffCall(c, { ...(a.pack !== undefined ? { pack: a.pack } : {}), lang: a.lang })
+    if (!a.scope) throw new ProtocolError('E_VALIDATION', 'scope is required for pack action="reset"')
+    return this.packResetCall(c, {
+      scope: a.scope,
+      ...(a.pack !== undefined ? { pack: a.pack } : {}),
+      overwrite_starter: a.overwrite_starter,
+      confirm: a.confirm,
+      lang: a.lang,
+      ...(a.request_id !== undefined ? { request_id: a.request_id } : {}),
+    })
+  }
+
   // ── device tools (bugfix-contract §3.9) ───────────────────────────────────────────────────────────────────
   private async deviceList(c: Ctx, a: { agent?: string; device?: string }): Promise<Record<string, unknown>> {
-    void c
+    const scope = await this.requireProjectScope(c.principal)
+    if (scope && a.device) {
+      this.resolveDeviceTarget(scope, a)
+    }
+    const allowedIds = scope
+      ? new Set([scope.deviceId, ...(scope.botDeviceId ? [scope.botDeviceId] : [])])
+      : undefined
     const presence = new Map((await this.hub.presenceList()).map((p) => [p.deviceId, p]))
     const out: Record<string, unknown>[] = []
     for (const dev of await this.devices()) {
+      if (allowedIds && !allowedIds.has(dev.id)) continue
       if (a.device && dev.id !== a.device) continue
       const online = this.hub.isOnline(dev.id)
       if (!tierAtLeast(await this.tierOf(dev.id), 'read')) continue
@@ -2838,7 +3173,8 @@ export class ToolRouter {
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
-      const replyTo: 'chief' | 'bot' | 'user' = a.reply_to ?? (scope ? 'bot' : 'chief')
+      const customBotId = !scope ? this.customSubordinateBotIdOf(c.principal, c) : undefined
+      const replyTo: 'chief' | 'bot' | 'user' = a.reply_to ?? (scope || customBotId ? 'bot' : 'chief')
       if (scope) {
         if (replyTo === 'chief') {
           throw new ProtocolError('E_FORBIDDEN', 'project bot cannot send with reply_to="chief"; use reply_to="bot" or project_escalate', {
@@ -2855,6 +3191,13 @@ export class ToolRouter {
       }
 
       let fromSession = a.from_session ?? (scope ? (scope.botSessionId ?? undefined) : undefined)
+      if (!fromSession && customBotId && replyTo === 'bot') {
+        const own = (await this.hub.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
+          [customBotId],
+        )).rows[0]
+        if (own) fromSession = own.id
+      }
       if (!fromSession && replyTo === 'chief') {
         const chiefs = (await this.hub.db.query<{id:string}>(`SELECT s.id FROM sessions s JOIN devices d ON d.id=s.device_id WHERE s.state<>'archived' AND s.privacy='normal' AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.node_hello->'agents') ag WHERE ag->>'id'=s.agent_id AND ag->>'kind'='super') ORDER BY s.last_at DESC LIMIT 2`)).rows
         if (chiefs.length === 1) fromSession = chiefs[0]!.id
@@ -3113,7 +3456,7 @@ export class ToolRouter {
           inputId,
           clientMessageId: cmid,
           ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
-          origin: { kind: 'automation', source: scope ? 'project_bot' : 'chief' },
+          origin: { kind: 'automation', source: scope ? 'project_bot' : (customBotId ? 'bot' : 'chief') },
         })
         if (res.landed === 'rejected') {
           await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null })
@@ -3554,7 +3897,10 @@ export class ToolRouter {
     return this.idem(c, a.request_id, a, async () => {
       let deviceId: string | undefined
       if (a.agent) { const r = await this.resolveAgent(a.agent, a.device); deviceId = r.dev.id }
-      const origin = c.principal.kind === 'token' && c.principal.agent === true ? (c.principal.agentId === undefined ? 'chief' as const : 'bot' as const) : 'user' as const
+      const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+      const origin = c.principal.kind === 'token' && c.principal.agent === true
+        ? (c.principal.agentId === undefined && customBotId === undefined ? 'chief' as const : 'bot' as const)
+        : 'user' as const
       const t = await this.d.tasks.create(c.actor, { title: a.title, goal: a.goal, doneWhen: a.done_when, agentId: a.agent, deviceId, origin })
       return { task: snake(t) as JsonValue }
     })
@@ -5690,16 +6036,21 @@ export class ToolRouter {
         ...(a.suggested_action ? [`建议动作：${a.suggested_action}`] : []),
       ].join('\n').slice(0, 2_000)
 
+      const supervisorTarget = this.hub.botOrg
+        ? await this.hub.botOrg.resolveSupervisorWakeTarget(scope.botAgentId).catch(() => null)
+        : null
+      const now = this.now()
       await this.hub.db.query(
-        `INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+        `INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at, read_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
         [
           noticeId,
           scope.botAgentId,
           noticeKind,
           `[${scope.name}] ${a.subject}`.slice(0, 200),
           bodyText,
-          JSON.stringify([{ projectId: scope.projectId, kind: a.kind, ...(a.task ? { taskId: a.task } : {}), ...(a.session ? { sessionId: a.session } : {}) }]),
-          this.now(),
+          JSON.stringify([{ projectId: scope.projectId, kind: a.kind, ...(supervisorTarget ? { routedTo: supervisorTarget } : {}), ...(a.task ? { taskId: a.task } : {}), ...(a.session ? { sessionId: a.session } : {}) }]),
+          now,
+          supervisorTarget ? now : null,
         ],
       )
 
@@ -5721,7 +6072,7 @@ export class ToolRouter {
             priority: wakePriority,
             dedupeKey: `project_escalation:${scope.projectId}:${a.request_id ?? noticeId}`,
             text: wakeText,
-            targetAgentId: null,
+            targetAgentId: supervisorTarget,
             payload: {
               projectId: scope.projectId,
               projectSlug: scope.slug,
@@ -5731,6 +6082,7 @@ export class ToolRouter {
               urgency,
               subject: a.subject,
               noticeId,
+              routedTo: supervisorTarget ?? 'chief',
               ...(a.task ? { taskId: a.task } : {}),
               ...(a.session ? { sessionId: a.session } : {}),
             },
@@ -5776,6 +6128,7 @@ export class ToolRouter {
         ok: true,
         project_id: scope.projectId,
         notice_id: noticeId,
+        routed_to: supervisorTarget ?? 'chief',
         wake_enqueued: wakeId !== undefined,
         ...(wakeId !== undefined ? { wake_id: wakeId } : {}),
         ...(wakeId === undefined && wakeResult.skippedReason ? { wake_skipped_reason: wakeResult.skippedReason } : {}),
@@ -5784,7 +6137,10 @@ export class ToolRouter {
   }
 
   private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user'; attachments?: OutboundAttachmentInput[]; permission?: 'read' | 'write' | 'full'; mode_id?: string; request_id: string }): Promise<Record<string, unknown>> {
-    this.assertChiefOnly(c.principal, 'project_dispatch')
+    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+    if (customBotId === undefined) {
+      this.assertChiefOnly(c.principal, 'project_dispatch', c)
+    }
     return this.idem(c, a.request_id, a, async () => {
       const projectId = await this.resolveTargetProjectId(undefined, a)
       const proj = (await this.hub.db.query<{
@@ -5797,6 +6153,15 @@ export class ToolRouter {
       if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'project is archived', { projectId })
       if (!proj.bot_agent_id || !proj.bot_session_id) {
         throw new ProtocolError('E_CONFLICT', 'project does not have an active Project Bot; dispatch to device agent directly instead', { projectId })
+      }
+      if (customBotId !== undefined) {
+        const supervises = await this.hub.botOrg?.isAncestor(customBotId, proj.bot_agent_id).catch(() => false)
+        if (!supervises) {
+          throw new ProtocolError('E_FORBIDDEN', `project_dispatch to "${proj.name}" is restricted to Chief or a configured supervisor in bots/org.md`, {
+            callerBotId: customBotId,
+            projectId: proj.id,
+          })
+        }
       }
       // NR-10: Allow dispatching triage/doc/todo/proposal work to Project Bots on `read`-tier devices (still blocking `none`).
       // Project Bot's own execution tools (`agent_send`, `session_open`, `agent_stop`, `todo_launch`) remain hard-locked by `effectiveTier='read'`.

@@ -23,6 +23,7 @@ import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue } from './queue.ts'
+import { BackgroundTurnGate } from './background-turn-gate.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
 import { DiscoveryBaselineStore } from './discovery/baseline.ts'
@@ -169,6 +170,8 @@ export interface DeviceNodeOptions {
   reporterAgentId?: string | undefined
   /** How long a stalled online outbox may suppress `node.sessions.status` terminal fallback (default 120_000 ms). */
   outboxFlushStallMs?: number
+  /** Invoked when the Hub revokes this device's token (`node.auth.revoked` or `E_TOKEN_REVOKED` on hello). */
+  onRevoked?: () => void
 }
 
 const PREFIXED_REVISION_RE = /^(.*)-(\d+)$/
@@ -197,6 +200,7 @@ interface Rec {
   agent: AgentEntry
   session: AdapterSession | undefined
   queue: SessionQueue
+  gate: BackgroundTurnGate
   node: DraftEmitter
   capture: TurnCapture | undefined
   off: (() => void) | undefined
@@ -374,6 +378,14 @@ const WORKSPACE_CRUMBS_LIMIT = 100
 /** After this long failing to flush while online, `node.sessions.status` stops reporting `flushing` and falls back to authoritative digest/transcript state. */
 const OUTBOX_FLUSH_STALL_FALLBACK_MS = 120_000
 
+/** Filter local store fs.watch filenames: ignore SQLite WAL `-shm` index & `.lock` files touched by read-only scans. */
+export function isRelevantLocalStoreWatchFile(filename: string | null | undefined): boolean {
+  const name = typeof filename === 'string' ? filename : ''
+  if (!name) return true
+  if (name.endsWith('-shm') || name.endsWith('.lock')) return false
+  return name.includes('conversation_summaries.db') || name.includes('state_') || name.endsWith('.jsonl')
+}
+
 export class DeviceNode {
   readonly link: HubLink
   readonly leases: LeaseStore
@@ -470,6 +482,7 @@ export class DeviceNode {
       url: o.hubUrl, store: o.store, device: this.deviceInfo(), hello: () => this.buildHello(),
       outbox: new Outbox({ file: join(o.stateDir, 'outbox.jsonl') }), log: o.log, backoff: o.backoff, random: o.random,
       onState: (s) => { this.onLinkState(s) },
+      onRevoked: () => { this.o.onRevoked?.() },
       // A node's own revision restarts at 1 per process; adopt the hub's watermark so a later hello update (a new Bot,
       // a capability change) is not silently dropped as stale by the hub's monotonic `node_rev` gate.
       onHello: (res) => { if (typeof res.nodeRevision === 'number' && res.nodeRevision >= this.revision) this.revision = res.nodeRevision + 1 },
@@ -578,15 +591,17 @@ export class DeviceNode {
     return catalog
   }
   private agentDecls: AgentDecl[] = []
-  async refreshAgents(): Promise<void> {
+  async refreshAgents(opts: { eagerOpen?: boolean } = {}): Promise<void> {
     this.agentDecls = await this.declareAgents()
     this.revision++
     // Restore any persisted sessions belonging to newly registered agents (e.g. Project Bots discovered from DS-Bot
     // runtime-state after DeviceNode construction) and eagerly observe non-worker `eagerResume` sessions.
     const added = this.restoreSessions()
-    for (const r of added) {
-      if (r.agent.eagerResume && !r.meta.worker) {
-        void this.ensureOpen(r).catch(() => undefined)
+    if (opts.eagerOpen !== false) {
+      for (const r of added) {
+        if (r.agent.eagerResume && !r.meta.worker) {
+          void this.ensureOpen(r).catch(() => undefined)
+        }
       }
     }
   }
@@ -624,14 +639,19 @@ export class DeviceNode {
     for (const r of this.recs.values()) {
       const st = r.session?.state()
       const pend = r.session?.pendingRequests() ?? 0
-      if (st === 'running' || pend > 0) {
+      const held = r.gate.isHeld()
+      const bgCount = r.gate.activeBackgroundCount()
+      if (st === 'running' || pend > 0 || held) {
         seen.add(r.meta.id)
+        const gateMode = r.gate.workingMode()
         out.push({
           sessionId: r.meta.id,
           state: pend > 0 ? 'waiting_user' : 'running',
           ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}),
           startedBy: r.meta.startedBy,
           ...(pend > 0 ? { pendingRequests: pend } : {}),
+          ...(gateMode ? { workingMode: gateMode } : {}),
+          ...(bgCount > 0 ? { activeTasks: bgCount } : {}),
         })
       }
     }
@@ -760,6 +780,7 @@ export class DeviceNode {
         ...(mergedCreatedAt !== undefined ? { createdAt: mergedCreatedAt } : {}),
         ...(mergedLastAt !== undefined ? { lastAt: mergedLastAt } : {}),
         ...(mergedExternalState !== undefined ? { externalState: mergedExternalState } : {}),
+        ...(normalizedItem.workingMode !== undefined ? { workingMode: normalizedItem.workingMode } : prev.workingMode !== undefined ? { workingMode: prev.workingMode } : {}),
         ...(keepPrevSource ? { sourceStore: prev.sourceStore, ...(prev.sourceLabel ? { sourceLabel: prev.sourceLabel } : {}) } : {}),
         canImportHistory: Boolean(prev.canImportHistory || normalizedItem.canImportHistory),
         ...(linked ? { importedSessionId: linked } : {}),
@@ -841,6 +862,7 @@ export class DeviceNode {
                 ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
                 ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
                 ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
+                ...(s.workingMode !== undefined ? { workingMode: s.workingMode } : {}),
                 sourceStore: 'claude-code',
                 sourceLabel: 'Claude Code',
                 canImportHistory: true,
@@ -903,6 +925,7 @@ export class DeviceNode {
               ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
               ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
               ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
+              ...(s.workingMode !== undefined ? { workingMode: s.workingMode } : {}),
               ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
               ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
               canImportHistory: s.canImportHistory ?? true,
@@ -978,17 +1001,17 @@ export class DeviceNode {
       // Record the session's real `lastAt` ONLY once the full transcript reached EOF and is no longer actively running
       // (never advance `syncedLastAt` on an intermediate `hasMore: true` page or mid-turn `inProgress: true` snapshot,
       // otherwise an interrupted multi-page sync could skip importing pages 2..N!).
-      if (!batch.hasMore && batch.inProgress !== true) {
+      if (!batch.hasMore && batch.inProgress !== true && batch.workingMode !== 'monitoring') {
         if (batch.lastAt !== undefined) {
           this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
         } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
           this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
         }
       }
-      // Track any external session imported while still `inProgress: true` so DeviceNode actively watches
+      // Track any external session imported while still `inProgress: true` or actively monitoring so DeviceNode watches
       // for its `running -> idle` transition even after a restart or lazy snapshot pull.
       const extKey = `${agent.id}\u0000${p.engineRef}`
-      if (batch.inProgress === true) {
+      if (batch.inProgress === true || batch.workingMode === 'monitoring') {
         const extState: 'running' | 'waiting_user' = batch.externalState === 'waiting_user' ? 'waiting_user' : 'running'
         const prevEntry = this.activeExternalSessions.get(extKey)
         const baseMeta: SessionMeta = prevEntry?.meta ?? cached ?? {
@@ -1155,6 +1178,7 @@ export class DeviceNode {
   ): {
     inProgress: boolean
     externalState?: 'idle' | 'running' | 'waiting_user' | undefined
+    workingMode?: 'monitoring' | undefined
     outcome?: 'completed' | 'aborted' | 'failed' | undefined
     endedAt?: number | undefined
     replyText?: string | undefined
@@ -1225,8 +1249,9 @@ export class DeviceNode {
     }
     const trimmedReply = tailText.trim()
     return {
-      inProgress: batch.inProgress === true,
+      inProgress: batch.inProgress === true || batch.workingMode === 'monitoring',
       externalState: batch.externalState,
+      ...(batch.workingMode ? { workingMode: batch.workingMode } : {}),
       ...(lastOutcome ? { outcome: lastOutcome } : {}),
       ...(lastEndedAt !== undefined ? { endedAt: lastEndedAt } : batch.lastAt !== undefined ? { endedAt: batch.lastAt } : {}),
       ...(trimmedReply ? { replyText: trimmedReply.slice(0, 32_000) } : {}),
@@ -1298,12 +1323,29 @@ export class DeviceNode {
           })
           continue
         }
-        if (st === 'running') {
+        const activeTaskCount = Math.max(r.session.activeTasks(), r.gate.activeBackgroundCount())
+        const gateMode = r.gate.workingMode()
+        if (st === 'running' || r.gate.isHeld()) {
           if (outboxPending > 0) void this.link.flush()
           statuses.push({
             sessionId: sid,
             state: 'running',
             source: 'runtime',
+            ...(gateMode ? { workingMode: gateMode } : {}),
+            ...(activeTaskCount > 0 ? { activeTasks: activeTaskCount } : {}),
+            ...(outboxPending > 0 ? { outboxPending } : {}),
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
+        if (activeTaskCount > 0 || gateMode === 'monitoring') {
+          if (outboxPending > 0) void this.link.flush()
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'runtime',
+            ...(gateMode ? { workingMode: gateMode } : {}),
+            ...(activeTaskCount > 0 ? { activeTasks: activeTaskCount } : {}),
             ...(outboxPending > 0 ? { outboxPending } : {}),
             ...(ref ? { engineRef: ref } : {}),
           })
@@ -1335,6 +1377,7 @@ export class DeviceNode {
             sessionId: sid,
             state: extState,
             source: 'external',
+            ...(tx.workingMode ? { workingMode: tx.workingMode } : {}),
             ...(ref ? { engineRef: ref } : {}),
             hasExternalTranscript: true,
           })
@@ -1450,6 +1493,7 @@ export class DeviceNode {
               sessionId: sid,
               state: extState,
               source: 'external',
+              ...(tx.workingMode ? { workingMode: tx.workingMode } : {}),
               engineRef: parsedEngineRef,
               hasExternalTranscript: true,
             })
@@ -1688,8 +1732,7 @@ export class DeviceNode {
       if (this.storeWatchers.has(dir) || !existsSync(dir)) continue
       try {
         const w = watch(dir, { persistent: false }, (_event, filename) => {
-          const name = typeof filename === 'string' ? filename : ''
-          if (!name || name.includes('conversation_summaries.db') || name.includes('state_') || name.endsWith('.jsonl')) {
+          if (isRelevantLocalStoreWatchFile(typeof filename === 'string' ? filename : undefined)) {
             this.scheduleDebouncedExternalSync(800)
           }
         })
@@ -1760,7 +1803,7 @@ export class DeviceNode {
     await this.ownership.recoverOrphans().then(({ swept }) => {
       if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
     }).catch(() => undefined)
-    await this.refreshAgents()
+    await this.refreshAgents({ eagerOpen: false })
     for (const r of this.recs.values()) {
       if (r.agent.eagerResume && !r.meta.worker) {
         await this.ensureOpen(r).catch((err) => {
@@ -1786,10 +1829,12 @@ export class DeviceNode {
     // events are durably persisted into `outbox.jsonl` (and flushed best-effort before socket close).
     let hadActive = false
     for (const r of this.recs.values()) {
-      if (r.session !== undefined && r.session.state() === 'running') {
+      if (r.session !== undefined && (r.session.state() === 'running' || r.gate.isHeld())) {
         hadActive = true
         await r.session.close().catch(() => undefined)
+        r.gate.settleAborted(true)
       }
+      r.gate.dispose()
     }
     if (hadActive && this.link.state() === 'online' && this.link.outbox.size() > 0) {
       await Promise.race([
@@ -1817,10 +1862,10 @@ export class DeviceNode {
     }
   }
 
-  /** Disconnect-timeout: leases of sessions that are not running are released (a running turn keeps its lease until it ends). */
+  /** Disconnect-timeout: leases of sessions that are not running are released (a running or held monitored turn keeps its lease until it ends). */
   releaseStaleLeases(): number {
     let n = 0
-    for (const r of this.recs.values()) if (r.meta.writes && r.session?.state() !== 'running') { n += this.leases.releaseBySession(r.meta.id); r.meta.writes = false }
+    for (const r of this.recs.values()) if (r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) { n += this.leases.releaseBySession(r.meta.id); r.meta.writes = false }
     if (n > 0) this.o.log?.('warn', 'leases released after disconnect timeout', { n })
     this.persist()
     return n
@@ -1873,7 +1918,7 @@ export class DeviceNode {
     const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
     return {
       id: `dev:${agentId}:${s.engineRef}`, agentId, deviceId: this.localId, title: s.title, titleSource: 'engine', ...(s.cwd ? { cwd: s.cwd } : {}), engineRef: s.engineRef,
-      state, startedBy: 'device', writes: false, ...(s.lastAt ? { lastAt: s.lastAt } : {}), ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+      state, ...(s.workingMode ? { workingMode: s.workingMode } : {}), startedBy: 'device', writes: false, ...(s.lastAt ? { lastAt: s.lastAt } : {}), ...(s.createdAt ? { createdAt: s.createdAt } : {}),
       ...(s.parentEngineRef ? { parentSessionId: `dev:${agentId}:${s.parentEngineRef}` } : {}),
     }
   }
@@ -1939,6 +1984,7 @@ export class DeviceNode {
           ...(s.model ? { model: s.model } : {}),
           engineRef: s.engineRef,
           state,
+          ...(s.workingMode ? { workingMode: s.workingMode } : {}),
           startedBy: 'device',
           writes: false,
           ...(s.lastAt ? { lastAt: s.lastAt } : {}),
@@ -1999,15 +2045,21 @@ export class DeviceNode {
     const byAgent = new Map<string, {
       sessions: SessionMeta[]
       baselineItems: Array<{ agentId: string; engineRef: string; lastAt?: number; createdAt?: number }>
+      cwdUpdates: Array<{ rec: Rec; cwd: string } | undefined>
       queuedKeys: Set<string>
     }>()
-    const queueForSync = (m: SessionMeta, baselineItem: { agentId: string; engineRef: string; lastAt?: number; createdAt?: number }): void => {
+    const queueForSync = (
+      m: SessionMeta,
+      baselineItem: { agentId: string; engineRef: string; lastAt?: number; createdAt?: number },
+      cwdUpdate?: { rec: Rec; cwd: string },
+    ): void => {
       const key = `${m.agentId}\u0000${baselineItem.engineRef}`
-      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [], queuedKeys: new Set<string>() }
+      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [], cwdUpdates: [], queuedKeys: new Set<string>() }
       if (bucket.queuedKeys.has(key)) return
       bucket.queuedKeys.add(key)
       bucket.sessions.push(m)
       bucket.baselineItems.push(baselineItem)
+      bucket.cwdUpdates.push(cwdUpdate)
       byAgent.set(m.agentId, bucket)
     }
 
@@ -2044,9 +2096,12 @@ export class DeviceNode {
         if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state === 'archived' || rec.session?.state() === 'running') continue
         eligibleKeys.add(key)
         const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
-        const betterCwd = m.cwd && !isRootLikeCwd(m.cwd)
-          && (!rec.meta.cwd || isRootLikeCwd(rec.meta.cwd) || normalizeImportedCwd(rec.meta.cwd) === defaultSyncCwd)
-          ? m.cwd
+        const normMCwd = normalizeImportedCwd(m.cwd)
+        const normRecCwd = normalizeImportedCwd(rec.meta.cwd)
+        const betterCwd = normMCwd && !isRootLikeCwd(normMCwd)
+          && normMCwd !== normRecCwd
+          && (!normRecCwd || isRootLikeCwd(normRecCwd) || (normRecCwd === defaultSyncCwd && normMCwd !== defaultSyncCwd))
+          ? normMCwd
           : undefined
         const stateBecameActive = (m.state === 'running' || m.state === 'waiting_user') && !this.activeExternalSessions.has(key)
         if (m.lastAt > prevTs + 1_000 || betterCwd || stateBecameActive) {
@@ -2059,6 +2114,7 @@ export class DeviceNode {
               ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
             },
             { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
+            betterCwd ? { rec, cwd: betterCwd } : undefined,
           )
         }
       }
@@ -2103,10 +2159,12 @@ export class DeviceNode {
         ? {
             ...rec.meta,
             state: m.state,
+            ...(m.workingMode ? { workingMode: m.workingMode } : {}),
             lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt ?? 0) || Date.now(),
             ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
           }
         : m
+      if (rec && !m.workingMode) delete targetMeta.workingMode
       const nextEntry = {
         meta: targetMeta,
         state: m.state as 'running' | 'waiting_user',
@@ -2118,6 +2176,7 @@ export class DeviceNode {
       const prev = this.activeExternalSessions.get(key)
       const changed = !prev
         || prev.state !== nextEntry.state
+        || prev.meta.workingMode !== nextEntry.meta.workingMode
         || nextEntry.lastAt > prev.lastAt
         || (nextEntry.fileSize !== undefined && nextEntry.fileSize !== prev.fileSize)
         || (nextEntry.fileMtimeMs !== undefined && nextEntry.fileMtimeMs !== prev.fileMtimeMs)
@@ -2144,6 +2203,7 @@ export class DeviceNode {
             state: 'idle',
             lastAt: Math.max(cur?.lastAt ?? 0, prev.lastAt),
           }
+      delete settledMeta.workingMode
       const engineRef = settledMeta.engineRef ?? prev.meta.engineRef
       if (engineRef) {
         queueForSync(settledMeta, { agentId: settledMeta.agentId, engineRef, lastAt: settledMeta.lastAt, createdAt: settledMeta.createdAt })
@@ -2164,7 +2224,7 @@ export class DeviceNode {
 
     for (const [agentId, bucket] of byAgent) {
       const paired = bucket.sessions
-        .map((s, idx) => ({ s, b: bucket.baselineItems[idx]! }))
+        .map((s, idx) => ({ s, b: bucket.baselineItems[idx]!, cwdUpdate: bucket.cwdUpdates[idx] }))
         .sort((a, b) => (b.s.lastAt ?? 0) - (a.s.lastAt ?? 0))
         .slice(0, 60)
       const sorted = paired.map((x) => x.s)
@@ -2177,6 +2237,14 @@ export class DeviceNode {
         if (this.o.discovery.includePreexisting !== true) {
           this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
         }
+        let cwdPersisted = false
+        for (const item of paired) {
+          if (item.cwdUpdate && item.cwdUpdate.rec.meta.cwd !== item.cwdUpdate.cwd) {
+            item.cwdUpdate.rec.meta.cwd = item.cwdUpdate.cwd
+            cwdPersisted = true
+          }
+        }
+        if (cwdPersisted) this.persist()
         applyActiveMutations(agentId)
         n += sorted.length
       } catch { /* retried at the next tick */ }
@@ -2206,7 +2274,21 @@ export class DeviceNode {
     return added
   }
   private newRec(meta: SessionMeta, agent: AgentEntry): Rec {
-    return { meta, agent, session: undefined, queue: new SessionQueue(), node: new DraftEmitter(meta.id), capture: undefined, off: undefined }
+    const rec: Rec = {
+      meta,
+      agent,
+      session: undefined,
+      queue: new SessionQueue(),
+      gate: undefined as unknown as BackgroundTurnGate,
+      node: new DraftEmitter(meta.id),
+      capture: undefined,
+      off: undefined,
+    }
+    rec.gate = new BackgroundTurnGate({
+      sessionId: meta.id,
+      onDeferredEvent: (draft) => { this.emitGatedEvent(rec, draft) },
+    })
+    return rec
   }
   /**
    * Auto-adopt a `dev:<agentId>:<engineRef>` external session into `this.recs` on first interaction
@@ -2273,11 +2355,14 @@ export class DeviceNode {
   private agent(id: string): AgentEntry { const a = this.o.agents.find((x) => x.id === id); if (a === undefined) throw new ProtocolError('E_NO_AGENT', 'unknown agent', { agentId: id } as never); return a }
 
   private nodeEvent(r: Rec, body: { kind: string; [k: string]: unknown }): void { this.link.emit(r.node.emit(body)) }
-  private setState(r: Rec, state: SessionMeta['state']): void {
-    if (r.meta.state === state) return
+  private setState(r: Rec, state: SessionMeta['state'], workingMode?: SessionMeta['workingMode']): void {
+    const nextMode = state === 'archived' ? undefined : workingMode
+    if (r.meta.state === state && r.meta.workingMode === nextMode) return
     r.meta.state = state
+    if (nextMode !== undefined) r.meta.workingMode = nextMode
+    else delete r.meta.workingMode
     r.meta.lastAt = Date.now()
-    this.nodeEvent(r, { kind: 'state_changed', state })
+    this.nodeEvent(r, { kind: 'state_changed', state, ...(nextMode ? { workingMode: nextMode } : {}) })
     this.maybePresence()
   }
 
@@ -2459,12 +2544,12 @@ export class DeviceNode {
     void this.link.request('core.session.upsert', { session: r.meta }).catch(() => undefined)
   }
 
-  private onAdapterEvent(r: Rec, d: SessionEventDraft): void {
+  private onAdapterEvent(r: Rec, rawDraft: SessionEventDraft): void {
     // The ENGINE's own conversation name: adopt it for untitled sessions and keep it OUT of the timeline/digest. The hub
     // owns the final decision (`core.session.upsert` only adopts while the title is default/auto).
-    if (d.kind === 'session_title') {
-      const title = typeof (d as { title?: unknown }).title === 'string' ? (d as { title: string }).title.trim() : ''
-      if (d.agentPath.length === 0 && title !== '' && r.meta.titleSource !== 'user') {
+    if (rawDraft.kind === 'session_title') {
+      const title = typeof (rawDraft as { title?: unknown }).title === 'string' ? (rawDraft as { title: string }).title.trim() : ''
+      if (rawDraft.agentPath.length === 0 && title !== '' && r.meta.titleSource !== 'user') {
         r.meta.title = title.slice(0, 500)
         r.meta.titleSource = 'engine'
         this.persist()
@@ -2472,7 +2557,20 @@ export class DeviceNode {
       }
       return
     }
-    // One durable device turn ordinal is shared by the timeline and digest ledger.
+    const gated = r.gate.process(rawDraft)
+    for (let i = 0; i < gated.length; i++) {
+      const d = gated[i]!
+      const next = gated[i + 1]
+      const followedByNewTurn = d.kind === 'turn_ended'
+        && next !== undefined
+        && (next.kind === 'user_message' || next.kind === 'turn_started')
+      this.emitGatedEvent(r, d, { followedByNewTurn })
+    }
+  }
+
+  private emitGatedEvent(r: Rec, d: SessionEventDraft, opts?: { followedByNewTurn?: boolean }): void {
+    // One durable device turn ordinal is shared by the timeline and digest ledger (stamped AFTER BackgroundTurnGate
+    // so `turn_yielded` never consumes or splits a turn ordinal!).
     if (d.agentPath.length === 0 && d.kind === 'turn_ended') d = { ...d, turn: this.digest.turnCount(r.meta.id) }
     if (d.kind === 'turn_ended' || d.kind === 'exited') this.agentActiveUntil = Date.now() + 1000
     if (d.kind === 'user_message' && (d.origin === undefined || d.origin.kind === 'user')) this.lastActivityAt = Date.now()
@@ -2546,19 +2644,59 @@ export class DeviceNode {
         d = sanitized as SessionEventDraft
       }
     }
+    const bgTasks = r.gate.backgroundTasks()
+    if (bgTasks.length > 0) r.meta.backgroundTasks = bgTasks
+    else delete r.meta.backgroundTasks
     this.link.emit(d)
     if (d.kind === 'user_message' && nativeQuestionReply(d.input)) return
     // Read the just-finished turn BEFORE the digest capture clears it (engine-model title fallback).
     if (d.kind === 'turn_ended') this.maybeGenerateTitle(r)
     this.captureDigest(r, d)
+    const queueOpts = { isTurnHeld: () => r.gate.isHeld() }
     switch (d.kind) {
-      case 'user_message': this.setState(r, 'running'); break
-      case 'app_request': this.setState(r, 'waiting_user'); break
+      case 'user_message':
+      case 'turn_started':
+      case 'turn_active':
+        this.setState(r, 'running', undefined)
+        break
+      case 'app_request':
+        this.setState(r, 'waiting_user', undefined)
+        break
+      case 'turn_yielded': {
+        this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'running', r.gate.workingMode())
+        if (r.session) {
+          void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
+            r.meta.queued = r.queue.size()
+            this.pushQueue(r)
+            if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
+          })
+        }
+        break
+      }
       case 'turn_ended': {
         r.lastCrashExit = undefined
-        this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle')
+        if (opts?.followedByNewTurn) {
+          this.syncNativeSession(r)
+          break
+        }
+        this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle', r.gate.workingMode())
         this.syncNativeSession(r)
-        void r.queue.flush(r.session!, (atts) => this.attachments.prepare(r.meta.id, atts)).then(() => { r.meta.queued = r.queue.size(); this.pushQueue(r); if (r.session?.state() === 'running') this.setState(r, 'running') })
+        if (r.session) {
+          void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
+            r.meta.queued = r.queue.size()
+            this.pushQueue(r)
+            if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
+          })
+        }
+        break
+      }
+      case 'task_started':
+      case 'task_updated':
+      case 'task_ended': {
+        const nextMode = r.gate.workingMode()
+        if (r.meta.workingMode !== nextMode) {
+          this.setState(r, r.meta.state, nextMode)
+        }
         break
       }
       case 'exited': {
@@ -2567,7 +2705,7 @@ export class DeviceNode {
           const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim() : undefined
           r.lastCrashExit = code === 0 && reason === undefined ? undefined : { code, ...(reason ? { reason } : {}), at: Date.now() }
         }
-        this.setState(r, 'idle')
+        this.setState(r, 'idle', undefined)
         break
       }
       default: break
@@ -2621,9 +2759,13 @@ export class DeviceNode {
       const s = r.session
       if (!s || r.queue.size() === 0) return
       if (s.state() !== 'idle') { this.scheduleQueueFlush(r); return }
-      void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts)).then(() => {
+      const next = r.queue.peek()
+      if (next && r.gate.isHeld() && (next.when === 'after_turn' || next.when === 'when_idle')) return
+      void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts), { isTurnHeld: () => r.gate.isHeld() }).then(() => {
         this.pushQueue(r)
-        if (r.queue.size() > 0) this.scheduleQueueFlush(r)
+        if (r.queue.size() > 0 && !(r.gate.isHeld() && (r.queue.peek()?.when === 'after_turn' || r.queue.peek()?.when === 'when_idle'))) {
+          this.scheduleQueueFlush(r)
+        }
       }).catch(() => this.scheduleQueueFlush(r))
     }, 120)
     timer.unref?.()
@@ -3007,6 +3149,7 @@ export class DeviceNode {
             },
             s,
             (atts) => this.attachments.prepare(p.sessionId, atts),
+            { isTurnHeld: () => r.gate.isHeld() },
           )
           this.pushQueue(r)
           if (d.landed === 'queue') this.scheduleQueueFlush(r)
@@ -3027,16 +3170,21 @@ export class DeviceNode {
       if (typeof rawRes.planMode === 'boolean') r.meta.planMode = rawRes.planMode
       if (modeId !== undefined) r.meta.modeId = modeId
       this.persist()
-      this.nodeEvent(r, {
-        kind: 'command_result',
-        command,
-        ...(p.args !== undefined ? { args: p.args } : {}),
-        ok: rawRes.ok,
-        ...(output !== undefined ? { output } : {}),
-        ...(error !== undefined ? { error } : {}),
-        ...(typeof rawRes.planMode === 'boolean' ? { planMode: rawRes.planMode } : {}),
-        ...(modeId !== undefined ? { modeId } : {}),
-      })
+      // When the runtime explicitly reports `handled: false` (e.g. an unrecognized `/foo`
+      // that the caller will fall back to sending as a normal prompt), do not pollute the
+      // session transcript with a persistent error `command_result` card.
+      if (rawRes.handled !== false) {
+        this.nodeEvent(r, {
+          kind: 'command_result',
+          command,
+          ...(p.args !== undefined ? { args: p.args } : {}),
+          ok: rawRes.ok,
+          ...(output !== undefined ? { output } : {}),
+          ...(error !== undefined ? { error } : {}),
+          ...(typeof rawRes.planMode === 'boolean' ? { planMode: rawRes.planMode } : {}),
+          ...(modeId !== undefined ? { modeId } : {}),
+        })
+      }
       if (!watcher.sawModeChanged && ((typeof rawRes.planMode === 'boolean' && rawRes.planMode !== prevPlanMode) || (modeId !== undefined && modeId !== prevModeId))) {
         this.nodeEvent(r, {
           kind: 'mode_changed',
@@ -3203,6 +3351,7 @@ export class DeviceNode {
           },
           s,
           (atts) => this.attachments.prepare(p.sessionId, atts),
+          { isTurnHeld: () => r.gate.isHeld() },
         )
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
@@ -3331,7 +3480,9 @@ export class DeviceNode {
       const ok = (await r.session?.answer(p.requestId, { decision: p.decision, optionId: p.optionId, answers: p.answers, ...(native ? { message: p.message } : {}) })) ?? false
       if (ok) {
         this.nodeEvent(r, { kind: 'app_resolved', requestId: p.requestId, by: p.by, ...(p.decision ? { decision: p.decision } : {}), ...(p.optionId ? { optionId: p.optionId } : {}), ...(p.answers ? { answers: p.answers } : {}), ...(native ? { message: p.message } : {}) })
-        if (r.session!.pendingRequests() === 0) this.setState(r, r.session!.state() === 'running' ? 'running' : 'idle')
+        if (r.session!.pendingRequests() === 0) {
+          this.setState(r, (r.session!.state() === 'running' || r.gate.isHeld()) ? 'running' : 'idle', r.gate.workingMode())
+        }
       }
       return { accepted: ok, ...(p.message ? { messageDelivered: ok && native } : {}) }
     }) as never)
@@ -3339,14 +3490,48 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       const dropped = p.dropQueue ? r.queue.size() : 0
       if (p.dropQueue) for (const q of [...r.queue.all()]) r.queue.withdraw(q.inputId)
+      const wasHeld = r.gate.isHeld()
+      const hadBg = r.gate.activeBackgroundCount() > 0
       await r.session?.cancel()
+      if (p.stopBackgroundTasks === true) {
+        const stopFn = r.session?.stopTask?.bind(r.session)
+        const targetIds = r.gate.allTaskIds()
+        if (stopFn) {
+          for (const tid of targetIds) {
+            await stopFn(tid).catch(() => false)
+          }
+        }
+        if (wasHeld || targetIds.length > 0) r.gate.settleAborted(true, true)
+      } else if (p.stopBackgroundTasks === false) {
+        if (wasHeld) r.gate.settleAborted(false, false)
+      } else if (wasHeld || r.gate.finiteTaskIds().length > 0) {
+        const stopFn = r.session?.stopTask?.bind(r.session)
+        if (stopFn) {
+          for (const tid of r.gate.finiteTaskIds()) {
+            await stopFn(tid).catch(() => false)
+          }
+        }
+        r.gate.settleAborted(true, false)
+      }
       this.pushQueue(r)
-      return { stopped: r.session !== undefined, droppedInputs: dropped }
+      return { stopped: r.session !== undefined || wasHeld || hadBg, droppedInputs: dropped }
+    }) as never)
+    L.handle('node.session.stop_task', (async (p: ParamsOf<'node.session.stop_task'>) => {
+      const r = this.rec(p.sessionId)
+      if (!r.session || typeof r.session.stopTask !== 'function') {
+        return { stopped: false, supported: false }
+      }
+      const stopped = await r.session.stopTask(p.taskId).catch(() => false)
+      if (stopped) {
+        r.gate.markTaskStopped(p.taskId)
+      }
+      return { stopped, supported: true }
     }) as never)
     L.handle('node.session.archive', (async (p: ParamsOf<'node.session.archive'>) => {
       const r = this.rec(p.sessionId)
       if (r.agent.kind === 'super') throw new ProtocolError('E_FORBIDDEN', 'Super Agent has one permanent conversation')
       await this.terminals.closeSession(p.sessionId)
+      r.gate.dispose()
       r.off?.(); await r.session?.close(); r.session = undefined
       await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
       this.leases.releaseBySession(r.meta.id)

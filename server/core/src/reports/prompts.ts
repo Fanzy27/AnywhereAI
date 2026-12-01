@@ -110,16 +110,16 @@ function morningToolNote(): string {
   return [
     '## 工具使用指引（轻查快报）',
     '- **文档阅读（只读）**：用原生 `read` / `glob` / `grep` 查阅 Vault 文档（`inbox/tasks`、`calendar/*`、昨日/今日日记及关键待办详情），禁止写入或使用 shell。',
-    '- **任务与提醒核对**：结合 `task_list`、`reminder_list`、`candidates_pending` 核对今日待办、提醒与待确认项即可；早间简报**无需**逐一翻查历史会话原文，仅在某条高优阻塞项确实缺少状态结论时按需点查。',
+    '- **任务与提醒核对**：结合 `chief_board`、`reminder(action="list")`、`candidates_pending` 核对今日待办、提醒与待确认项即可；早间简报**无需**逐一翻查历史会话原文，仅在某条高优阻塞项确实缺少状态结论时按需点查。',
   ].join('\n')
 }
 
 function drilldownNote(): string {
   return [
     '## 工具与下钻指引',
-    '- **会话探索与项目折叠规则**：下方会话简报已覆盖本周期全部 Agent 与全部会话——其中带 **`[托管折叠]`** 的托管项目已默认折叠为「项目管家摘要 + 最新实时状态 + 1 行/会话极简清单」（覆盖全部子会话），带 **`[纯目录项目 · 不折叠]`** 的无管家项目不做折叠、直接展示完整 4-tier 摘要。凡标注折叠/压缩或涉及关键细节的会话，可直接调用 `session_outline(session)` 看每轮目录、`session_read(session, turn=..., char_offset=...)` 分页读完整正文或 `session_read(session, call_id=...)` 查工具输入输出、`session_grep(pattern=...)` 跨会话搜索。',
+    '- **会话探索与项目折叠规则**：下方会话简报已覆盖本周期全部 Agent 与全部会话——其中带 **`[托管折叠]`** 的托管项目已默认折叠为「项目管家摘要 + 最新实时状态 + 1 行/会话极简清单」（覆盖全部子会话），带 **`[纯目录项目 · 不折叠]`** 的无管家项目不做折叠、直接展示完整 4-tier 摘要。凡标注折叠/压缩或涉及关键细节的会话，可直接调用 `session_list`、`session_outline(session)` 看每轮目录、`session_read(session, turn=..., char_offset=...)` 分页读完整正文或 `session_read(session, call_id=...)` 查工具输入输出、`session_grep(pattern=...)` 跨会话搜索。',
     '- **文档阅读与写入**：用原生 `read` / `glob` / `grep` 读 Vault 文档；写文档时**只能**用原生 `write` / `edit` / `apply_patch`（限 Vault 内），严禁使用 shell。若托管项目的项目管家已同步更新关联项目文档，注意核对去重，绝不重复写入。',
-    '- **任务与待办核对**：可结合 `task_list`、`reminder_list`、`candidates_pending`、`source_windows_list` 补充上下文。',
+    '- **任务与待办核对**：可结合 `chief_board`、`reminder(action="list")`、`candidates_pending`、`source_windows_list` 补充上下文。',
   ].join('\n')
 }
 
@@ -160,7 +160,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '',
       '## 任务目标',
       `1. **严格只读，不要修改任何文档（尤其不要创建或编辑 \`${todayPath}\` 或任何 journal/projects 文档）。**`,
-      `2. 用原生 \`read\` 补读 \`inbox/tasks\`、近期日程文档（\`calendar/*\`）与昨天/今天日记（若下方已折叠），结合 \`reminder_list\`、\`task_list\`、\`candidates_pending\` 快速盘点今天（${date}）的安排。`,
+      `2. 用原生 \`read\` 补读 \`inbox/tasks\`、近期日程文档（\`calendar/*\`）与昨天/今天日记（若下方已折叠），结合 \`reminder(action="list")\`、\`chief_board\`、\`candidates_pending\` 快速盘点今天（${date}）的安排。`,
       '3. 在 `report_deliver` 的 `handoff_markdown` 中交出一份**简洁、结论前置、30 秒扫完（建议 200–450 字）**的早间简报：',
       '   - 先用一句话加粗给出今日主线重点；',
       '   - 按优先级分点只列今天最紧的 **2–4 项**（已逾期、今天/近两天到期、今日日程），每条 1–2 句短句，关联详情文档用 `[[路径|标题]]`（不要把详情文档里的长方案搬进简报）；',

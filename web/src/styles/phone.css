@@ -8,17 +8,38 @@
   --ph-tab: 54px;
   --ph-top: calc(var(--ph-bar) + var(--safe-top));
   --ph-bottom: calc(var(--ph-tab) + var(--safe-bottom) + 16px);
-  --ph-frost: color-mix(in srgb, var(--bg) 86%, transparent);
-  --ph-hair: rgba(10, 10, 10, .12);
-  --ph-cell: var(--surface);
-  --ph-field: var(--surface);
-  --ph-sep: rgba(10, 10, 10, .09);
-  --ph-fill: rgba(10, 10, 10, .06);
-  --ph-gray: #696969;
+  --ph-canvas: #ededed;
+  --ph-frost: color-mix(in srgb, #f8f8f8 88%, transparent);
+  --ph-hair: rgba(0, 0, 0, .085);
+  --ph-cell: var(--surface-card);
+  --ph-field: var(--surface-input);
+  --ph-sep: rgba(0, 0, 0, .075);
+  --ph-fill: rgba(0, 0, 0, .055);
+  --ph-gray: #808080;
   --ph-ease: cubic-bezier(.32, .72, 0, 1);
 }
-:root[data-theme="dark"] { --ph-hair: rgba(255, 255, 255, .12); --ph-field: var(--surface-2); --ph-sep: rgba(255, 255, 255, .09); --ph-fill: rgba(255, 255, 255, .1); --ph-gray: #a3a3a3; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ph-hair: rgba(255, 255, 250, .11); --ph-field: var(--surface-2); --ph-sep: rgba(255, 255, 250, .085); --ph-fill: rgba(255, 255, 250, .1); --ph-gray: #a3a3a3; } }
+:root[data-theme="dark"] {
+  --ph-canvas: var(--surface);
+  --ph-frost: color-mix(in srgb, #121119 86%, transparent);
+  --ph-hair: rgba(255, 255, 255, .10);
+  --ph-cell: #14131c;
+  --ph-field: var(--surface-input);
+  --ph-sep: rgba(255, 255, 255, .075);
+  --ph-fill: rgba(255, 255, 255, .085);
+  --ph-gray: #908f9b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ph-canvas: var(--surface);
+    --ph-frost: color-mix(in srgb, #121119 86%, transparent);
+    --ph-hair: rgba(255, 255, 255, .10);
+    --ph-cell: #14131c;
+    --ph-field: var(--surface-input);
+    --ph-sep: rgba(255, 255, 255, .075);
+    --ph-fill: rgba(255, 255, 255, .085);
+    --ph-gray: #908f9b;
+  }
+}
 
 /* ---------- shell ---------- */
 /* No double-tap zoom (it fires on quick taps of buttons and rows); scrolling and pinch stay. Not phone-scoped on purpose:
@@ -40,8 +61,8 @@ html { touch-action: manipulation; }
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   }
 }
-.app-phone { position: fixed; left: 0; right: 0; top: var(--ph-vvtop, 0px); height: var(--ph-vvh, 100dvh); overflow: hidden; background: var(--bg); -webkit-tap-highlight-color: transparent; }
-.app-phone > .main { position: absolute; inset: 0; background: var(--bg); }
+.app-phone { position: fixed; left: 0; right: 0; top: var(--ph-vvtop, 0px); height: var(--ph-vvh, 100dvh); overflow: hidden; background: var(--ph-canvas); -webkit-tap-highlight-color: transparent; }
+.app-phone > .main { position: absolute; inset: 0; background: var(--ph-canvas); }
 .app-phone .page-slot { padding-top: var(--ph-top); padding-bottom: var(--ph-bottom); scroll-padding-top: var(--ph-top); }
 .app-phone.is-immersive .page-slot { padding: 0; }
 .app-phone .page { padding: 6px 16px 28px; gap: 22px; max-width: none; }
@@ -52,7 +73,7 @@ html { touch-action: manipulation; }
   position: absolute; top: 0; left: 0; right: 0; z-index: 30;
   height: var(--ph-top); min-height: var(--ph-top); padding: var(--safe-top) 8px 0;
   display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 4px;
-  background: var(--bg); border-bottom: .5px solid transparent;
+  background: var(--ph-canvas); border-bottom: .5px solid transparent;
   transition: background-color .2s, border-color .2s;
 }
 .app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom-color: var(--ph-hair); }
@@ -77,23 +98,27 @@ html { touch-action: manipulation; }
   position: absolute; left: 14px; right: 14px; bottom: calc(10px + var(--safe-bottom)); z-index: 30;
   height: var(--ph-tab); padding: 4px 5px; align-items: stretch;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  background: color-mix(in srgb, var(--surface-card) 90%, transparent);
   -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
   border: .5px solid var(--ph-hair);
-  box-shadow: 0 8px 24px rgba(28, 28, 26, .085), 0 1px 3px rgba(28, 28, 26, .035);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .08), 0 1px 3px rgba(0, 0, 0, .03);
 }
 :root[data-theme="dark"] .app-phone > .tabbar {
-  background: color-mix(in srgb, var(--surface-2) 92%, transparent);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .48), 0 1px 3px rgba(0, 0, 0, .28);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  border-color: rgba(255, 255, 255, .11);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .66), 0 1px 4px rgba(0, 0, 0, .38);
 }
 .app-phone .tab { min-height: 44px; height: 100%; gap: 2px; padding: 0; border-radius: 999px; font-size: 9.5px; font-weight: 400; letter-spacing: .01em; color: var(--ph-gray); transition: background .14s var(--ph-ease), color .14s; }
-.app-phone .tab.active { color: var(--text); font-weight: 400; background: var(--surface-2); }
+.app-phone .tab.active { color: var(--text); font-weight: 500; background: #ebebeb; }
+:root[data-theme="dark"] .app-phone .tab.active { background: var(--surface-3); color: var(--text); }
 .app-phone .tab:active .tab-ic { transform: scale(.9); }
 .app-phone .tab-ic { transition: transform .12s var(--ph-ease); }
 .app-phone .tab-ic svg { width: 18px; height: 18px; }
 .app-phone .tab-badge { top: -5px; left: 13px; display: inline-flex; line-height: 0; pointer-events: none; }
-.app-phone .tab-badge .badge { min-width: 14px; height: 14px; padding: 0 3.5px; font-size: 9px; line-height: 14px; box-shadow: 0 0 0 1.5px var(--surface); }
-.app-phone .tab-badge-dot { position: absolute; top: -1px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 1.5px var(--surface); pointer-events: none; }
+.app-phone .tab-badge .badge { min-width: 14px; height: 14px; padding: 0 3.5px; font-size: 9px; line-height: 14px; box-shadow: 0 0 0 1.5px var(--surface-card); }
+:root[data-theme="dark"] .app-phone .tab-badge .badge { box-shadow: 0 0 0 1.5px var(--bg); }
+.app-phone .tab-badge-dot { position: absolute; top: -1px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 1.5px var(--surface-card); pointer-events: none; }
+:root[data-theme="dark"] .app-phone .tab-badge-dot { box-shadow: 0 0 0 1.5px var(--bg); }
 
 /* toasts sit above the tab bar */
 .app-phone .toasts { bottom: calc(var(--ph-bottom) + 10px); }
@@ -151,8 +176,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
     box-shadow: 0 -10px 38px color-mix(in srgb, var(--text) 14%, transparent);
     animation: ph-sheet-up .32s var(--ph-ease) both;
   }
-  :root[data-theme="dark"] .scrim { background: rgba(0, 0, 0, .58); }
-  :root[data-theme="dark"] .sheet { border-top: .5px solid var(--ph-hair); box-shadow: 0 -10px 40px rgba(0, 0, 0, .55); }
+  :root[data-theme="dark"] .scrim { background: rgba(0, 0, 0, .68); }
+  :root[data-theme="dark"] .sheet { background: var(--surface-float); border-top: .5px solid var(--ph-hair); box-shadow: 0 -12px 44px rgba(0, 0, 0, .68); }
   .sheet-grip { width: 36px; height: 4px; margin: 8px auto 3px; background: color-mix(in srgb, var(--text) 16%, transparent); }
   .sheet-head { padding: 6px 14px 10px 20px; }
   .sheet-head h3 { font-size: 16.5px; font-weight: 500; letter-spacing: -.012em; color: var(--text); }
@@ -165,7 +190,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
   .sheet .btn-secondary { background: var(--surface-2); border: 1px solid transparent; box-shadow: none; }
   .sheet .btn-secondary:active:not(:disabled) { background: var(--surface-3); }
   .sheet .input, .sheet .textarea, .sheet .select, .sheet select { font-size: 16px; background: var(--surface-2); border: 1px solid transparent; border-radius: 12px; }
-  .sheet .input:focus, .sheet .textarea:focus, .sheet .select:focus, .sheet select:focus { background: var(--surface); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3); }
+  .sheet .input:focus, .sheet .textarea:focus, .sheet .select:focus, .sheet select:focus { background: var(--surface-input); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3); }
   .sheet select {
     appearance: none;
     -webkit-appearance: none;
@@ -178,7 +203,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
   .sheet .textarea { resize: none; }
   .sheet .seg { background: var(--surface-2); border: 0; border-radius: var(--r-pill); padding: 3px; }
   .sheet .seg button { min-height: 36px; border-radius: var(--r-pill); }
-  .sheet .seg button[aria-selected="true"], .sheet .seg button[aria-pressed="true"] { background: var(--surface); box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 9%, transparent); }
+  .sheet .seg button[aria-selected="true"], .sheet .seg button[aria-pressed="true"] { background: var(--surface-card); box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 9%, transparent); }
+  :root[data-theme="dark"] .sheet .seg button[aria-selected="true"], :root[data-theme="dark"] .sheet .seg button[aria-pressed="true"] { background: var(--surface-3); box-shadow: none; }
 }
 @keyframes ph-fade { from { opacity: 0; } }
 @keyframes ph-sheet-up { from { transform: translate3d(0, 100%, 0); } }
@@ -195,7 +221,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .wb-title { font-size: 24px; line-height: 1.18; font-weight: 600; letter-spacing: -.022em; }
 .app-phone .wb-date { margin: 0; font-size: 12px; font-weight: 400; color: var(--ph-gray); letter-spacing: .01em; }
 .app-phone .wb-pill-btn, .app-phone .wb-pill-plain { min-height: 28px; }
-.app-phone .wb-pill-blocking { padding: 0 10px; font-size: 11.5px; background: var(--surface); }
+.app-phone .wb-pill-blocking { padding: 0 10px; font-size: 11.5px; background: var(--ph-cell); }
 .app-phone .wb-grid { gap: 12px; }
 .app-phone .wb-col, .app-phone .wb-main-col, .app-phone .wb-side-col { gap: 12px; }
 .app-phone .wb-widget { gap: 2px; padding: 8px 14px 10px; border: .5px solid var(--ph-sep) !important; border-radius: 14px !important; background: var(--ph-cell) !important; box-shadow: none; }
@@ -220,7 +246,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .inbox-filter .seg { display: flex; width: 100%; padding: 2px; gap: 2px; border-radius: 9px; background: var(--ph-fill); border: 0; }
 .app-phone .inbox-filter .seg button { flex: 1; min-width: 0; min-height: 44px; padding: 0 4px; border-radius: 7px; font-size: 12px; font-weight: 400; color: var(--text-2); }
 .app-phone .inbox-filter .seg button[aria-selected="true"], .app-phone .inbox-filter .seg button[aria-pressed="true"] { font-weight: 400; color: var(--text); box-shadow: 0 1px 2px rgba(28, 28, 26, .08); }
-.app-phone .page-slot[data-page="inbox"] .card { border: .5px solid var(--ph-sep); border-radius: 14px; }
+:root[data-theme="dark"] .app-phone .inbox-filter .seg button[aria-selected="true"], :root[data-theme="dark"] .app-phone .inbox-filter .seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--text); box-shadow: none; }
+.app-phone .page-slot[data-page="inbox"] .card { border: .5px solid var(--ph-sep); border-radius: 14px; background: var(--ph-cell); }
 .app-phone .inbox-group { font-size: 11.5px; font-weight: 400; color: var(--ph-gray); letter-spacing: .02em; padding: 0 2px; }
 /* proposal / approval card: sleek 34px featherlight primary CTA + compact secondary actions */
 .app-phone .pc-meta { align-items: center; font-size: 11.5px; }
@@ -265,10 +292,10 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .wb-pill-btn, .app-phone .tl-chip, .app-phone .tl-start, .app-phone .cx-todos .cx-queue-btn, .app-phone .dwb-brief-link { position: relative; }
 .app-phone .wb-pill-btn::after, .app-phone .tl-chip::after, .app-phone .tl-start::after, .app-phone .cx-todos .cx-queue-btn::after, .app-phone .dwb-brief-link::after { content: ""; position: absolute; inset: -8px -4px; }
 /* docs on phones: warm grouped background; the workbench scrolls with the page so the large title scrolls away */
-.app-phone .docs-phone { background: var(--bg); }
+.app-phone .docs-phone { background: var(--ph-canvas); }
 .app-phone .docs-phone:has(.docs-workbench) { height: auto; min-height: 100%; }
 .app-phone .docs-phone:has(.docs-workbench) .docs-center { overflow: visible; }
-.app-phone .docs-topsearch { padding: 4px 16px 6px; background: var(--bg); border-bottom: 0; }
+.app-phone .docs-topsearch { padding: 4px 16px 6px; background: var(--ph-canvas); border-bottom: 0; }
 .app-phone .docs-search { height: 38px; border: 0; border-radius: 11px; background: var(--ph-fill); }
 .app-phone .docs-search-in { height: 38px; font-size: 16px; background: none; }
 .app-phone .docs-pad { padding-top: 8px; }
@@ -280,7 +307,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 
 /* ---------- Home (today) without the empty top bar; one vertical scale (2026-11-26) ----------
    The status-bar inset is a sticky cover inside the scrolling slot, so content never runs under the clock. */
-.app-phone .page-slot[data-page="today"]::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--bg); }
+.app-phone .page-slot[data-page="today"]::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--ph-canvas); }
 .app-phone .page-slot[data-page="today"] .page { gap: 12px; }
 .app-phone .page-slot[data-page="today"] .wb-head { margin: 8px 2px 0; gap: 8px; }
 .app-phone .wb-grid, .app-phone .wb-col, .app-phone .wb-main-col, .app-phone .wb-side-col { gap: 12px; }
@@ -301,5 +328,5 @@ html.kb-native .app-phone { transition: height .25s cubic-bezier(.17, .59, .4, .
 .app-phone .wb-empty { padding: 0 0 8px; margin: 0; }
 /* tab roots whose large title the page slot draws (Inbox, Docs, More): no empty bar above it — a sticky status-bar
    cover instead, as on Home */
-.app-phone.has-own-bar .page-slot:has(> .phone-large-title)::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--bg); }
+.app-phone.has-own-bar .page-slot:has(> .phone-large-title)::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--ph-canvas); }
 .app-phone.has-own-bar .page-slot > .phone-large-title { padding-top: 12px; }

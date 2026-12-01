@@ -170,9 +170,9 @@ function makeFakeDshHarness({ cwd, dshHome, agentsHome }: { cwd: string; dshHome
   }
 }
 
-test('host.mjs disables ds-bot commandShield in anywhere-chief.patch.yml', () => {
+test('host.mjs disables ds-bot commandShield and wires persistent browserPlugin in anywhere-chief.patch.yml', () => {
   const hostSource = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
-  assert.match(hostSource, /id:\s*'bot'\s*,\s*name:\s*'ds-bot'\s*,\s*config:\s*\{\s*commandShield:\s*false\s*\}/)
+  assert.match(hostSource, /id:\s*'bot'\s*,\s*name:\s*'ds-bot'\s*,\s*config:\s*\{[^}]*commandShield:\s*false[^}]*browserPlugin:/)
 })
 
 test('listDshCommands & listDshSkills merge preset-scoped DSH commands and all 4 skill roots, filter userInvocable:false and Bot /goal', async () => {

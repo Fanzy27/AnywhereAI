@@ -29,21 +29,18 @@ import {
 
 export const REPORTER_BOT_NAME = '报告员'
 export const REPORTER_BOT_TOOLS = [
-  'agent_digest',
-  'agent_sessions',
+  'chief_board',
   'agent_list',
+  'session_list',
   'session_outline',
   'session_read',
   'session_grep',
-  'agent_transcript',
-  'task_list',
-  'chief_board',
   'sources_list',
   'source_query',
   'source_windows_list',
   'source_window_get',
   'candidates_pending',
-  'reminder_list',
+  'reminder',
   'report_deliver',
 ] as const
 
@@ -335,7 +332,7 @@ function deriveHandoffSummary(
 
 export interface ReportRunnerDeps {
   db: Db
-  hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'>
+  hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'> & { botOrg?: Hub['botOrg'] }
   cfg: Pick<Config, 'AA_REPORT_WORKER_SESSIONS' | 'AA_REPORTER_AGENT_ID' | 'AA_REPORT_WORKER_ARCHIVE_MIN' | 'AA_REPORT_TIMEOUT_MIN'>
   wakes: ChiefWakes
   log: Log
@@ -639,11 +636,13 @@ export class PeriodicReportRunner {
     let handoffStatus: 'queued' | 'skipped' | 'failed' = 'queued'
     let handoffError: string | null = null
     let skippedReason: string | null = null
+    const reporterSupervisor = await this.resolveReporterSupervisorTarget()
     try {
       const enq = await this.d.wakes.enqueueWithResult({
         kind: 'report_handoff',
         priority: 68,
         hidden: true,
+        targetAgentId: reporterSupervisor,
         dedupeKey: `report_handoff:${row.id}`,
         expiresAt: now + 12 * 3_600_000,
         text: wakeText,
@@ -783,10 +782,12 @@ export class PeriodicReportRunner {
         followUps: arr('follow_ups'),
         needsUserDecision: arr('needs_user_decision'),
       })
+      const reporterSupervisor = await this.resolveReporterSupervisorTarget()
       const enq = await this.d.wakes.enqueueWithResult({
         kind: 'report_handoff',
         priority: 68,
         hidden: true,
+        targetAgentId: reporterSupervisor,
         dedupeKey: `report_handoff:${row.id}:retry:${String(now)}`,
         expiresAt: now + 12 * 3_600_000,
         text: wakeText,
@@ -887,11 +888,13 @@ export class PeriodicReportRunner {
           [run.id, now],
         )
         const label = REPORT_KIND_LABEL[run.report_kind]
+        const reporterSupervisor = await this.resolveReporterSupervisorTarget()
         const chip = run.worker_session_id ? ` [[worker:${run.worker_session_id}|查看本次工作过程]]` : ''
         await this.d.wakes.enqueue({
           kind: 'report_handoff',
           priority: 65,
           hidden: true,
+          targetAgentId: reporterSupervisor,
           dedupeKey: `report_failed:${run.id}`,
           expiresAt: now + 6 * 3_600_000,
           text: `[报告员超时失败 · ${label}（${run.period_key}）] 报告员在规定时间内未完成交付。请简短告知用户本次${label}自动生成超时，可由你按需补跑或稍后重试。${chip}`,
@@ -1180,5 +1183,14 @@ export class PeriodicReportRunner {
       error: r.error,
       ...deriveHandoffSummary(r, now),
     }))
+  }
+
+  /** Resolve Reporter's configured supervisor target from `bots/org.md` (`null` = built-in Chief Anywhere, the default). */
+  private async resolveReporterSupervisorTarget(): Promise<string | null> {
+    if (!this.d.hub.botOrg) return null
+    const reporter = await resolveReporterBot(this.d.db, this.d.hub, this.d.cfg).catch(() => null)
+    const reporterId = reporter?.agentId ?? this.d.cfg.AA_REPORTER_AGENT_ID
+    if (!reporterId) return null
+    return this.d.hub.botOrg.resolveSupervisorWakeTarget(reporterId).catch(() => null)
   }
 }
