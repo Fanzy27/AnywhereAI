@@ -3,7 +3,37 @@
    Desktop: 2-column Rapid Triage Split-Pane (warm paper left queue + pure white review canvas).
    Zero rainbow category pills; only genuinely blocking items display a single 5.5px terracotta dot.
    ========================================================================== */
-.inbox-split { display: flex; flex-direction: row; height: 100%; min-height: 0; overflow: hidden; background: var(--surface); }
+.inbox-split { display: flex; flex-direction: row; height: 100%; min-height: 0; overflow: hidden; background: var(--bg); }
+.inbox-split > .inbox-rail { border-right: 0; }
+.inbox-split > .inbox-stage {
+  background: var(--surface);
+  margin: 0 7px 7px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.inbox-split:has(> .orca-sidebar:not([aria-hidden="true"]):not(.orca-sidebar-expanded)) > .inbox-stage {
+  margin-right: 0;
+  border-radius: 12px 0 0 12px;
+  border-right: 0;
+}
+.inbox-split > .orca-sidebar:not(.orca-sidebar-expanded) {
+  background: var(--surface-right);
+  margin: 0 7px 7px 0;
+  border-radius: 0 12px 12px 0;
+  border: 1px solid var(--line);
+  border-left: 1px solid var(--line-inner, var(--line));
+  overflow: hidden;
+}
+.inbox-split > .orca-sidebar.orca-sidebar-expanded {
+  background: var(--surface-right);
+  margin: 0 7px 7px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .inbox-split > :is(.inbox-stage, .orca-sidebar) {
+  margin-top: 7px;
+}
 
 /* Left warm alabaster triage rail (sleek 256px width matching Alabaster Atelier preview) */
 .inbox-rail {
@@ -119,7 +149,6 @@
   flex: 1 1 auto;
   width: auto;
   min-width: 0;
-  border-left: 0;
 }
 .inbox-stage-inner { max-width: 660px; margin: 0 auto; }
 .inbox-stage-inner > .card,

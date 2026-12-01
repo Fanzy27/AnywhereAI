@@ -12,10 +12,10 @@
   /* AnywhereAI brand tile (app icon): deep ink with warm ivory ribbon mark */
   --brand-ink: #181818; --brand-ivory: #f8f8f8;
   color-scheme: light;
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
-  --mono: "SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
+  --font: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --mono: "SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* neutrals (Light: #ededed left & user bubble · #f9f9f9 chat canvas · #fcfcfc right sidebar · crisp #e2e2e2 hairlines) */
+  /* neutrals (Light: #ededed left & user bubble · #f9f9f9 chat canvas · #fcfcfc right sidebar · delicate #e5e5e5 hairlines) */
   --bg: #ededed;
   --surface: #f9f9f9;
   --surface-card: #ffffff;
@@ -25,18 +25,20 @@
   --surface-2: #ededed;
   --surface-3: #dfdfdf;
   --code-bg: #eaeaea;
-  --line: #e2e2e2;
-  --line-strong: #cfcfcf;
+  --code-fg: #222222;
+  --line: #e5e5e5;
+  --line-inner: #e8e8e8;
+  --line-strong: #d5d5d5;
   --text: #141414;
-  --text-2: #4a4a4a;
-  --text-3: #7d7d7d;
-  --chat-ink: #1e1e1e;
+  --text-2: #484848;
+  --text-3: #808080;
+  --chat-ink: #222222;
 
-  /* typography weights (fuller, high-readability SF Pro / PingFang SC) */
-  --fw-body: 500;
-  --fw-ui: 500;
-  --fw-semi: 600;
-  --fw-strong: 700;
+  /* typography weights (crisp Antigravity-matched 400 body · 500 selected/UI · 600 headings/strong) */
+  --fw-body: 400;
+  --fw-ui: 400;
+  --fw-semi: 500;
+  --fw-strong: 600;
 
   /* primary action = refined matte carbon button (#181818 / #ffffff) */
   --accent: #181818;
@@ -92,26 +94,28 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --brand-ink: #f8f8fa; --brand-ivory: #070708;
+  --brand-ink: #f3f3f6; --brand-ivory: #070708;
 
-  /* Dark: #111115 left sidebar · #070708 chat canvas & right sidebar · crisp #212128 hairlines */
+  /* Dark: #111115 left sidebar · #070708 chat canvas & right sidebar · delicate #1d1d24 hairlines */
   --bg: #111115;
   --surface: #070708;
   --surface-card: #111116;
   --surface-float: #18181f;
-  --surface-input: #1b1b22;
+  --surface-input: #14141a;
   --surface-right: #070708;
   --surface-2: #14141a;
-  --surface-3: #23232c;
-  --code-bg: #1c1c23;
-  --line: #212128;
-  --line-strong: #2e2e38;
+  --surface-3: #22222a;
+  --code-bg: #1b1d26;
+  --code-fg: #c9d4ea;
+  --line: #1d1d24;
+  --line-inner: #1a1a21;
+  --line-strong: #2a2a34;
 
   /* Crisp high-contrast text hierarchy (WCAG AAA on #070708 & #111115) */
-  --text: #f8f8fa;
-  --text-2: #c8c7d2;
-  --text-3: #8a8998;
-  --chat-ink: #ececf1;
+  --text: #f3f3f6;
+  --text-2: #b4b4c0;
+  --text-3: #7c7c89;
+  --chat-ink: #dcdce2;
 
   /* Electric cobalt primary CTA matching reference send button */
   --accent: #4d8ef7;
@@ -145,10 +149,11 @@
   --bg: #eae6e0;
   --surface: #f8f7f5;
   --surface-right: #faf9f7;
-  --surface-2: #f0ece6;
+  --surface-2: #eae6e0;
   --surface-3: #ded8cf;
-  --line: rgba(43, 29, 23, 0.085);
-  --line-strong: rgba(43, 29, 23, 0.15);
+  --line: #e2dcd4;
+  --line-inner: #e6e1da;
+  --line-strong: #d0c8bc;
   --accent: #c25936;
   --accent-hover: #a84828;
   --accent-soft: #f6e7e0;
@@ -161,12 +166,13 @@
   --surface-right: #070606;
   --surface-card: #120f0e;
   --surface-float: #1a1614;
-  --surface-input: #201b19;
+  --surface-input: #171312;
   --surface-2: #141110;
   --surface-3: #2a2320;
-  --code-bg: #1f1a18;
-  --line: #241f1d;
-  --line-strong: #322b28;
+  --code-bg: #1e1917;
+  --line: #211c1a;
+  --line-inner: #1d1816;
+  --line-strong: #302926;
   --accent: #e48a6b;
   --accent-hover: #ee9e83;
   --accent-soft: rgba(228, 138, 107, 0.18);
@@ -180,8 +186,9 @@
   --surface-right: #f9fbfa;
   --surface-2: #e5ebe7;
   --surface-3: #d6e0d9;
-  --line: #d6e0da;
-  --line-strong: #c2d0c8;
+  --line: #dce5df;
+  --line-inner: #e1e9e4;
+  --line-strong: #c6d4cc;
   --accent: #245c49;
   --accent-hover: #1b4a3a;
   --accent-soft: #dfeee7;
@@ -194,12 +201,13 @@
   --surface-right: #060807;
   --surface-card: #0e1311;
   --surface-float: #151c19;
-  --surface-input: #1b221f;
+  --surface-input: #131917;
   --surface-2: #101513;
   --surface-3: #222c28;
-  --code-bg: #18201d;
-  --line: #1d2622;
-  --line-strong: #2a3630;
+  --code-bg: #171f1c;
+  --line: #1a221f;
+  --line-inner: #161d1a;
+  --line-strong: #28342e;
   --accent: #7ec7a8;
   --accent-hover: #96d6bb;
   --accent-soft: rgba(126, 199, 168, 0.18);
@@ -213,8 +221,9 @@
   --surface-right: #f9fafc;
   --surface-2: #e5e9f0;
   --surface-3: #d6dfec;
-  --line: #d6dde8;
-  --line-strong: #c1cce0;
+  --line: #dce2ec;
+  --line-inner: #e2e7f0;
+  --line-strong: #c5d0e2;
   --accent: #2556bd;
   --accent-hover: #1d459c;
   --accent-soft: #e2eafb;
@@ -227,12 +236,13 @@
   --surface-right: #06070b;
   --surface-card: #0e121c;
   --surface-float: #151b29;
-  --surface-input: #1b2233;
+  --surface-input: #121723;
   --surface-2: #101420;
   --surface-3: #222b3e;
-  --code-bg: #181f2e;
-  --line: #1d2433;
-  --line-strong: #2a3449;
+  --code-bg: #171d2c;
+  --line: #1a202e;
+  --line-inner: #161c28;
+  --line-strong: #273145;
   --accent: #73adff;
   --accent-hover: #8dbeff;
   --accent-soft: rgba(115, 173, 255, 0.18);
@@ -246,8 +256,9 @@
   --surface-right: #faf9fc;
   --surface-2: #e8e6f0;
   --surface-3: #dcd8ea;
-  --line: #dbd7e6;
-  --line-strong: #c8c2dc;
+  --line: #e0dce9;
+  --line-inner: #e5e2ee;
+  --line-strong: #ccc6de;
   --accent: #5946a6;
   --accent-hover: #47368c;
   --accent-soft: #eae5fa;
@@ -260,12 +271,13 @@
   --surface-right: #070709;
   --surface-card: #111019;
   --surface-float: #181624;
-  --surface-input: #1e1c2b;
+  --surface-input: #151420;
   --surface-2: #12111b;
   --surface-3: #262336;
-  --code-bg: #1c1a28;
-  --line: #211f2d;
-  --line-strong: #2f2c40;
+  --code-bg: #1b1927;
+  --line: #1e1c29;
+  --line-inner: #1a1824;
+  --line-strong: #2c293c;
   --accent: #b8a8f2;
   --accent-hover: #c9bdf7;
   --accent-soft: rgba(184, 168, 242, 0.18);

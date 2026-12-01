@@ -440,24 +440,45 @@
   .chat-proj-row, .chat-proj-actions, .chat-proj-other-head, .chat-proj-other-chev, .chat-ctx-btn { transition: none; }
 }
 
-/* ---------------- Flush 1px hairline chat layout + exact 3-pane surfaces (Light & Dark) ---------------- */
+/* ---------------- Unified 12px rounded chat + right-sidebar sheet with delicate 1px hairlines ---------------- */
 .page.chat:not(.chat-phone) {
-  background: var(--surface);
+  background: var(--bg);
 }
 .page.chat:not(.chat-phone) > .chat-list {
   background: var(--bg);
-  border-right: 1px solid var(--line);
+  border-right: 0;
 }
 .page.chat:not(.chat-phone) > :is(.chat-conv, .chat-draft, .chat-no-selection) {
   background: var(--surface);
+  margin: 0 7px 7px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+/* When right inspector is open (not aria-hidden and not fullscreen-expanded), share ONE unified 12px rounded container
+   with a single delicate 1px vertical hairline between chat canvas and right sidebar — zero middle gap block! */
+.page.chat:not(.chat-phone):has(> .orca-sidebar:not([aria-hidden="true"]):not(.orca-sidebar-expanded)) > :is(.chat-conv, .chat-draft, .chat-no-selection) {
+  margin-right: 0;
+  border-radius: 12px 0 0 12px;
+  border-right: 0;
 }
 .page.chat:not(.chat-phone) > .orca-sidebar:not(.orca-sidebar-expanded) {
   background: var(--surface-right);
-  border-left: 1px solid var(--line);
+  margin: 0 7px 7px 0;
+  border-radius: 0 12px 12px 0;
+  border: 1px solid var(--line);
+  border-left: 1px solid var(--line-inner, var(--line));
+  overflow: hidden;
 }
 .page.chat:not(.chat-phone) > .orca-sidebar.orca-sidebar-expanded {
   background: var(--surface-right);
-  border-left: 0;
+  margin: 0 7px 7px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page.chat:not(.chat-phone) > :is(.chat-conv, .chat-draft, .chat-no-selection, .orca-sidebar) {
+  margin-top: 7px;
 }
 .chat-session-title,
 .chat-agent-copy,

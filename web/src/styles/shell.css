@@ -149,14 +149,32 @@
 /* Cold visit (chunk still downloading): a calm placeholder, not a skeleton theatre — the chrome is already painted. */
 .page-cold { min-height: 100%; }
 
-/* ---------------- Flush 1px hairline workspace chrome (no outer gap blocks) ---------------- */
+/* ---------------- Unified 12px rounded workspace sheet with delicate 1px hairline + seamless left-rail fusion ---------------- */
+.app:not(.app-phone) > .topstrip {
+  background: var(--bg);
+  border-bottom-color: transparent;
+}
+.app:not(.app-phone) > .topstrip[data-panel-open="on"] .strip-panel {
+  border-left-color: transparent;
+}
+/* On pages without a left secondary sidebar (Today, Settings, Calendar, Sources...), drop the rail's right line
+   so the page's 12px rounded corner border fuses directly into the 50px left icon rail with zero left gutter. */
 .app:not(.app-phone) > .sidebar {
   background: var(--bg);
-  border-right: 1px solid var(--line);
+  border-right: 0;
+}
+.app:not(.app-phone):has(.page-slot[data-active="on"]:is([data-page="chat"], [data-page="docs"], [data-page="inbox"])) > .sidebar {
+  border-right: 1px solid var(--line-inner, var(--line));
 }
 .app:not(.app-phone) .main {
-  background: var(--surface);
+  background: var(--bg);
 }
 .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   background: var(--surface);
+  margin: 0 7px 7px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
+  margin-top: 7px;
 }

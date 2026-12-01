@@ -521,12 +521,14 @@
  * ========================================================================== */
 .page.chat .chat-msgs {
   font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 .page.chat .chat-msg-agent .chat-text {
   font-size: 14px;
   font-weight: var(--fw-body);
-  line-height: 1.66;
-  letter-spacing: 0;
+  line-height: 1.68;
+  letter-spacing: -0.008em;
   color: var(--chat-ink, var(--text));
 }
 :root[data-theme="dark"] .page.chat .chat-msg-agent .chat-text {
@@ -593,8 +595,9 @@
   margin: 0 1px;
   border-radius: 5px;
   background: var(--code-bg, var(--surface-2));
-  color: var(--text);
+  color: var(--code-fg, var(--text));
   border: 0;
+  letter-spacing: 0;
   vertical-align: baseline;
 }
 /* Markdown tables: keep horizontal scrolling on the wrapper (never `overflow: hidden` on <table> or on

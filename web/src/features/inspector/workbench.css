@@ -15,7 +15,7 @@
   min-width: 0;
   min-height: 0;
   background: var(--surface-right);
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--line-inner, var(--line));
 }
 .page.chat .orca-sidebar.orca-sidebar-expanded {
   /* Fullscreen sidebar mode hides the conversation pane and takes the full workspace width. */
