@@ -9,35 +9,35 @@
   --ph-top: calc(var(--ph-bar) + var(--safe-top));
   --ph-bottom: calc(var(--ph-tab) + var(--safe-bottom) + 16px);
   --ph-canvas: #ededed;
-  --ph-frost: color-mix(in srgb, #f8f8f8 88%, transparent);
-  --ph-hair: rgba(0, 0, 0, .085);
+  --ph-frost: color-mix(in srgb, #f9f9f9 90%, transparent);
+  --ph-hair: #e2e2e2;
   --ph-cell: var(--surface-card);
   --ph-field: var(--surface-input);
-  --ph-sep: rgba(0, 0, 0, .075);
+  --ph-sep: #e2e2e2;
   --ph-fill: rgba(0, 0, 0, .055);
-  --ph-gray: #808080;
+  --ph-gray: #7d7d7d;
   --ph-ease: cubic-bezier(.32, .72, 0, 1);
 }
 :root[data-theme="dark"] {
   --ph-canvas: var(--surface);
-  --ph-frost: color-mix(in srgb, #121119 86%, transparent);
-  --ph-hair: rgba(255, 255, 255, .10);
-  --ph-cell: #14131c;
+  --ph-frost: color-mix(in srgb, #111115 88%, transparent);
+  --ph-hair: #212128;
+  --ph-cell: #131318;
   --ph-field: var(--surface-input);
-  --ph-sep: rgba(255, 255, 255, .075);
+  --ph-sep: #212128;
   --ph-fill: rgba(255, 255, 255, .085);
-  --ph-gray: #908f9b;
+  --ph-gray: #8a8998;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --ph-canvas: var(--surface);
-    --ph-frost: color-mix(in srgb, #121119 86%, transparent);
-    --ph-hair: rgba(255, 255, 255, .10);
-    --ph-cell: #14131c;
+    --ph-frost: color-mix(in srgb, #111115 88%, transparent);
+    --ph-hair: #212128;
+    --ph-cell: #131318;
     --ph-field: var(--surface-input);
-    --ph-sep: rgba(255, 255, 255, .075);
+    --ph-sep: #212128;
     --ph-fill: rgba(255, 255, 255, .085);
-    --ph-gray: #908f9b;
+    --ph-gray: #8a8998;
   }
 }
 
@@ -91,7 +91,7 @@ html { touch-action: manipulation; }
 .app-phone .phone-bar .strip-action svg { width: 22px; height: 22px; }
 
 /* large title — crisp mobile header */
-.phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: 600; letter-spacing: -.022em; color: var(--text); }
+.phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: var(--fw-strong); letter-spacing: -.022em; color: var(--text); }
 
 /* floating frosted-glass Alabaster capsule 5-tab dock (sleek 50px height, 18px icons) */
 .app-phone > .tabbar {
@@ -108,8 +108,8 @@ html { touch-action: manipulation; }
   border-color: rgba(255, 255, 255, .11);
   box-shadow: 0 12px 32px rgba(0, 0, 0, .66), 0 1px 4px rgba(0, 0, 0, .38);
 }
-.app-phone .tab { min-height: 44px; height: 100%; gap: 2px; padding: 0; border-radius: 999px; font-size: 9.5px; font-weight: 400; letter-spacing: .01em; color: var(--ph-gray); transition: background .14s var(--ph-ease), color .14s; }
-.app-phone .tab.active { color: var(--text); font-weight: 500; background: #ebebeb; }
+.app-phone .tab { min-height: 44px; height: 100%; gap: 2px; padding: 0; border-radius: 999px; font-size: 9.5px; font-weight: var(--fw-ui); letter-spacing: .01em; color: var(--ph-gray); transition: background .14s var(--ph-ease), color .14s; }
+.app-phone .tab.active { color: var(--text); font-weight: var(--fw-semi); background: #ebebeb; }
 :root[data-theme="dark"] .app-phone .tab.active { background: var(--surface-3); color: var(--text); }
 .app-phone .tab:active .tab-ic { transform: scale(.9); }
 .app-phone .tab-ic { transition: transform .12s var(--ph-ease); }

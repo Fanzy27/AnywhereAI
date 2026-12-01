@@ -1,8 +1,8 @@
 /* ---------- Buttons (Orca-matched: crisp #171717 primary + clean 1px #e5e5e5 outline secondary) ---------- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 12px; border-radius: var(--r-control);
-  font-size: var(--fs-ui); font-weight: 400; white-space: nowrap; transition: background var(--t-micro) var(--ease), transform var(--t-micro) var(--ease), border-color var(--t-micro) var(--ease), color var(--t-micro) var(--ease); user-select: none; }
+  font-size: var(--fs-ui); font-weight: var(--fw-ui); white-space: nowrap; transition: background var(--t-micro) var(--ease), transform var(--t-micro) var(--ease), border-color var(--t-micro) var(--ease), color var(--t-micro) var(--ease); user-select: none; }
 .btn:active:not(:disabled) { transform: scale(.98); }
-.btn-primary { background: var(--accent); color: var(--on-accent); border: 1px solid transparent; font-weight: 500; box-shadow: 0 1px 2px rgba(10, 10, 10, 0.08); }
+.btn-primary { background: var(--accent); color: var(--on-accent); border: 1px solid transparent; font-weight: var(--fw-semi); box-shadow: 0 1px 2px rgba(10, 10, 10, 0.08); }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 :root[data-theme="dark"] .btn-primary { background: var(--accent); color: var(--on-accent); border-color: transparent; box-shadow: none; }
 :root[data-theme="dark"] .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }

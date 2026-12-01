@@ -44,7 +44,7 @@
 .cx-lang { position: absolute; top: 4px; left: 8px; font-size: 10px; color: var(--text-muted, inherit); }
 .cx-pre code { display: block; padding-top: var(--s2); }
 .cx-copy { position: absolute; top: 4px; right: 4px; background: none; border: 0; color: var(--text-muted, inherit); cursor: pointer; padding: 4px; border-radius: 4px; }
-.cx-code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; padding: 0 4px; background: var(--surface-2, var(--surface)); border-radius: 4px; }
+.cx-code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; font-weight: var(--fw-body); padding: 1px 5px; background: var(--code-bg, var(--surface-2)); border: 0; border-radius: 5px; }
 .cx-diff { border: 1px solid var(--border); border-radius: var(--r2, 8px); overflow: hidden; }
 .cx-diff-head { display: flex; gap: var(--s2); align-items: center; padding: var(--s1) var(--s3); background: var(--surface-2, var(--surface)); font-size: var(--fs-sm); }
 .cx-diff pre { margin: 0; padding: var(--s2) 0; font: 12px/1.5 var(--font-mono, ui-monospace, monospace); overflow: auto; max-height: 280px; }
@@ -370,7 +370,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   box-shadow:0 4px 18px rgba(0,0,0,.07)!important;
 }
 :root[data-theme="dark"] .cx-composer .chat-box:not(.ph-field){
-  background:var(--surface-input,#1d1c24)!important;
+  background:var(--surface-input,#1b1b22)!important;
   border-color:rgba(255,255,255,.115)!important;
   box-shadow:0 8px 28px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.025)!important;
 }
@@ -947,8 +947,8 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .cx-inspector {
   display: flex; flex-direction: column; min-height: 0; overflow: hidden; flex: none;
   width: clamp(360px, 30vw, 400px);
-  border-left: 1px solid var(--dsw-alias-border-l2, var(--line));
-  background: var(--dsw-alias-bg-base, var(--surface));
+  border-left: 1px solid var(--line);
+  background: var(--surface-right);
   color: var(--dsw-alias-label-primary, var(--text));
 }
 .cx-inspector-empty { padding: 22px 16px; color: var(--dsw-alias-label-tertiary, var(--text-muted)); font-size: 13px; line-height: 20px; }
@@ -986,7 +986,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 /* The state mark lives at the left of the row; the time sits on the right and is covered by the hover actions. */
 .chat-session-state {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 14px; height: 14px; color: var(--dsw-alias-label-tertiary, var(--text-3));
+  width: 18px; height: 18px; color: var(--dsw-alias-label-tertiary, var(--text-3));
 }
 .chat-state-idle { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--text) 26%, transparent); }
 .chat-state-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--unread, #79aee8); }
@@ -1067,14 +1067,14 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-conv.is-hidden-by-inspector { display: none; }
 .page.chat .cx-inspector.orca-sidebar-expanded { flex: 1 1 auto; width: auto; min-width: 0; border-left: 0; }
 .chat-resizer { flex: none; width: 7px; margin: 0 -3px; position: relative; z-index: 5; cursor: col-resize; touch-action: none; background: transparent; }
-.chat-resizer::after { content: ''; position: absolute; top: 10px; bottom: 18px; left: 3px; width: 1px; background: transparent; transition: background .12s ease; }
+.chat-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background .12s ease; }
 .chat-resizer:hover::after, .chat-resizer.is-dragging::after { background: var(--accent, var(--dsw-alias-brand-primary)); }
 .chat-resizer:focus-visible { outline: 2px solid var(--accent, var(--dsw-alias-brand-primary)); outline-offset: -2px; border-radius: 3px; }
 body.is-pane-resizing { cursor: col-resize; user-select: none; }
 body.is-pane-resizing * { cursor: col-resize !important; user-select: none !important; }
 .chat-phone .chat-resizer, .chat-tablet .chat-resizer { display: none; }
 /* Compact session rows (owner feedback): no agent icon/name, one line, DSH-style title marquee on hover when truncated. */
-.chat-session-row { min-height: 31px; padding: 5px 8px; gap: 6px; }
+.chat-session-row { min-height: 31px; padding: 5px 8px; gap: 7px; }
 .chat-session-copy { flex-direction: row; align-items: center; gap: 0; }
 .chat-session-title { display: flex; align-items: center; gap: 4px; width: 100%; overflow: hidden; white-space: nowrap; }
 .chat-session-title-inner { display: inline-block; min-width: max-content; will-change: transform; }
@@ -1174,6 +1174,7 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 /* Readability polish for personal-assistant replies (briefs, reviews, task updates, doc links). */
 .page.chat .cx-assistant-body {
   font-size: var(--dsh-content-font-size);
+  font-weight: var(--fw-body);
   line-height: 1.68;
   letter-spacing: 0.005em;
 }
@@ -1185,7 +1186,7 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body h4 {
   margin: 14px 0 6px;
   line-height: 1.38;
-  font-weight: 600;
+  font-weight: var(--fw-strong);
   color: var(--text);
 }
 .page.chat .cx-assistant-body h1:first-child,

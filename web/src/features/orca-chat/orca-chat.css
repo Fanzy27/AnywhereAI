@@ -521,12 +521,11 @@
  * ========================================================================== */
 .page.chat .chat-msgs {
   font-family: var(--font);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
 }
 .page.chat .chat-msg-agent .chat-text {
   font-size: 14px;
-  line-height: 1.62;
+  font-weight: var(--fw-body);
+  line-height: 1.66;
   letter-spacing: 0;
   color: var(--chat-ink, var(--text));
 }
@@ -535,7 +534,7 @@
 }
 .page.chat .cx-assistant-body strong,
 .page.chat .cx-assistant-body b {
-  font-weight: 600;
+  font-weight: var(--fw-strong);
   color: var(--text);
 }
 :root[data-theme="dark"] .page.chat .cx-assistant-body strong,
@@ -585,22 +584,18 @@
   overflow: hidden;
   box-shadow: 0 1px 2px rgba(28, 28, 26, .03);
 }
-.page.chat .cx-assistant-body code:not(pre code) {
+.page.chat .cx-assistant-body code:not(pre code),
+.cx-file-md :not(pre) > code {
   font-family: var(--mono);
   font-size: 0.88em;
-  font-weight: 400;
+  font-weight: var(--fw-body);
   padding: 1.5px 6px;
-  margin: 0 2px;
+  margin: 0 1px;
   border-radius: 5px;
-  background: var(--surface-2);
+  background: var(--code-bg, var(--surface-2));
   color: var(--text);
-  border: 1px solid var(--line);
+  border: 0;
   vertical-align: baseline;
-}
-:root[data-theme="dark"] .page.chat .cx-assistant-body code:not(pre code) {
-  background: #1e1d29;
-  color: var(--text);
-  border-color: rgba(255, 255, 255, 0.09);
 }
 /* Markdown tables: keep horizontal scrolling on the wrapper (never `overflow: hidden` on <table> or on
    `.md-table-wide` under touch/hybrid WebViews where `@media (hover: hover)` can falsely match). */

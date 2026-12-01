@@ -32,7 +32,7 @@ const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons d
 let win = null
 let tray = null
 let quitting = false
-let overlayTheme = { color: '#e9e9e9', symbolColor: '#181818' }
+let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
 
 // ---------- single instance ----------
 const allowMultiInstance = process.env.AA_ALLOW_MULTI_INSTANCE === '1' && Boolean(process.env.AA_SHELL_DATA)

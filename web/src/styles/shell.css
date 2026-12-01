@@ -7,15 +7,15 @@
 .app-compact .sidebar { align-items: center; padding: 12px 0 12px; gap: 4px; }
 .brand { display: flex; align-items: center; gap: var(--s2); padding: 2px 0 8px; font-weight: 500; font-size: var(--fs-lg); letter-spacing: -.015em; }
 .brand-mark { width: 26px; height: 26px; border-radius: 8px; color: var(--text); background: var(--surface-3); border: 1px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; box-shadow: none; }
-.capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); }
+.capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); }
 .capture-cta:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
 .side-nav { display: flex; flex-direction: column; gap: 3px; width: 100%; align-items: center; }
 .side-sep { height: 1px; width: 22px; background: var(--line); margin: 5px auto; }
-.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); width: 100%; }
+.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); width: 100%; }
 .app-compact .side-item { justify-content: center; padding: 0; width: 34px; height: 34px; min-height: 34px; border-radius: 8px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
 .side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.side-item.active { background: var(--surface-3); color: var(--text); font-weight: 500; }
+.side-item.active { background: var(--surface-3); color: var(--text); font-weight: var(--fw-semi); }
 .side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
 .side-item:hover .side-hint { opacity: 1; }
 .cmdk { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); }
@@ -91,20 +91,20 @@
   height: var(--strip-h, 34px); min-height: var(--strip-h, 34px);
   padding: 0 var(--s2) 0 calc(var(--tb-l) + var(--s2));
   padding-right: calc(var(--tb-r) + var(--s2));
-  background: var(--bg); border-bottom: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  background: var(--bg); border-bottom: 1px solid var(--line);
   -webkit-app-region: drag; app-region: drag;
   user-select: none; -webkit-user-select: none;
 }
 /* Anything clickable has to opt out of the drag region or it cannot be clicked at all. */
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
-.topstrip .strip-title { font-size: var(--fs-ui); font-weight: 500; letter-spacing: -.005em; color: var(--text); min-width: 0; }
+.topstrip .strip-title { font-size: var(--fs-ui); font-weight: var(--fw-semi); letter-spacing: -.005em; color: var(--text); min-width: 0; }
 .topstrip .strip-actions {
   display: flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; height: 100%;
 }
 .topstrip .strip-slot { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip[data-panel-open="on"] .strip-panel {
   width: max(30px, calc(var(--strip-panel-width) - var(--tb-r) - var(--s2)));
-  max-width: 100%; height: 100%; flex: 0 1 auto; justify-content: flex-end; border-left: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  max-width: 100%; height: 100%; flex: 0 1 auto; justify-content: flex-end; border-left: 1px solid var(--line);
 }
 .topstrip .strip-panel { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip .strip-panel-tabs { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; overflow: hidden; }
@@ -149,31 +149,14 @@
 /* Cold visit (chunk still downloading): a calm placeholder, not a skeleton theatre — the chrome is already painted. */
 .page-cold { min-height: 100%; }
 
-/* ---------------- Unified inset rounded workspace chrome (Light macOS silver-porcelain + Dark Obsidian Frame) ---------------- */
-.app:not(.app-phone) > .topstrip {
-  background: var(--bg);
-  border-bottom-color: transparent;
-}
+/* ---------------- Flush 1px hairline workspace chrome (no outer gap blocks) ---------------- */
 .app:not(.app-phone) > .sidebar {
   background: var(--bg);
-  border-right-color: rgba(0, 0, 0, 0.065);
+  border-right: 1px solid var(--line);
 }
 .app:not(.app-phone) .main {
-  background: var(--bg);
+  background: var(--surface);
 }
 .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   background: var(--surface);
-  margin: 0 8px 8px 8px;
-  border-radius: 12px;
-  border: 1px solid rgba(0, 0, 0, 0.075);
-}
-.app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  margin-top: 8px;
-}
-:root[data-theme="dark"] .app:not(.app-phone) > .sidebar {
-  border-right-color: rgba(255, 255, 255, 0.055);
-}
-:root[data-theme="dark"] .app:not(.app-phone) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
-  border-color: rgba(255, 255, 255, 0.065);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
 }

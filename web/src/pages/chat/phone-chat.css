@@ -89,8 +89,8 @@
 .ph-session-icon svg.aa-cat-ic { width: 19px; height: 19px; }
 .ph-session-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ph-session-l1 { display: flex; align-items: baseline; gap: 8px; }
-.ph-session-l1 b { flex: 1; min-width: 0; font-size: 14px; line-height: 1.32; font-weight: 400; letter-spacing: -.01em; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ph-session-l1 b.is-unread { font-weight: 600; color: var(--text); }
+.ph-session-l1 b { flex: 1; min-width: 0; font-size: 14px; line-height: 1.32; font-weight: var(--fw-ui); letter-spacing: -.01em; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-session-l1 b.is-unread { font-weight: var(--fw-strong); color: var(--text); }
 .ph-session-l1 time { flex: none; font-size: 11.5px; color: var(--ph-gray); font-variant-numeric: tabular-nums; }
 .ph-session-meta { font-size: 11.5px; line-height: 1.3; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-session-l2 { display: flex; align-items: center; gap: 8px; }
@@ -112,7 +112,7 @@
 .ph-conv-bar { position: relative; z-index: 4; flex: none; display: grid; grid-template-columns: minmax(84px, 1fr) minmax(0, auto) minmax(84px, 1fr); align-items: center; gap: 4px;
   height: var(--ph-top); padding: var(--safe-top) 6px 0 8px; background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom: .5px solid var(--ph-hair); }
 .ph-conv-title { min-width: 0; max-width: 58vw; display: flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; }
-.ph-conv-title b { max-width: 100%; font-size: 15.5px; font-weight: 500; letter-spacing: -.01em; color: var(--text); }
+.ph-conv-title b { max-width: 100%; font-size: 15.5px; font-weight: var(--fw-strong); letter-spacing: -.01em; color: var(--text); }
 .ph-conv-title > span { max-width: 100%; margin-top: 1px; font-size: 12px; color: var(--ph-gray); }
 .ph-conv-end { display: flex; justify-content: flex-end; }
 .ph-icon-btn { width: var(--tap); height: var(--tap); display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--accent); }
@@ -135,10 +135,10 @@
 /* ---------- conversation body (Alabaster Atelier light / Obsidian pitch-black dark) ---------- */
 .app-phone .ph-push .chat-conv { display: flex; flex-direction: column; background: var(--surface); }
 .app-phone .ph-push .chat-scroll { padding: 14px 14px 18px !important; }
-.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15.5px; line-height: 1.62; color: var(--chat-ink, var(--text)); }
-.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid transparent; color: var(--text); font-size: 15.5px; line-height: 1.48; }
+.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15.5px; font-weight: var(--fw-body); line-height: 1.62; color: var(--chat-ink, var(--text)); }
+.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid transparent; color: var(--text); font-size: 15.5px; font-weight: var(--fw-body); line-height: 1.48; }
 :root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .chat-you,
-:root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .cx-user-bubble { background: #171620; border-color: rgba(255, 255, 255, .09); color: var(--text); }
+:root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .cx-user-bubble { background: #17171f; border-color: rgba(255, 255, 255, .08); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .chat-you a, .app-phone .page.chat .chat-msg-you .cx-user-bubble a { color: inherit; text-decoration: underline; }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip { background: var(--surface-card); border-color: var(--line); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip.is-image { max-width: min(220px, 100%); }

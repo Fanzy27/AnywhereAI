@@ -1784,8 +1784,7 @@ export function SessionList({
                     onClick={() => setKeepersOpen((prev) => !prev)}
                     title={t('projects.sidebar.keepersGroupHint')}
                   >
-                    <ChevronRight size={12} className={cx('chat-device-chev', keepersOpen && 'is-open')} aria-hidden />
-                    <Folder size={13} className="chat-device-ic" aria-hidden />
+                    <span className="chat-device-ic" aria-hidden><Folder size={15} strokeWidth={1.7} /></span>
                     <span className="chat-device-name">{t('projects.sidebar.keepersGroup')}</span>
                     <span className="chat-keeper-head-meta">
                       {!keepersOpen && keeperPendingTotal > 0 ? (
@@ -1844,8 +1843,7 @@ export function SessionList({
                           onClick={() => setExpandedDevices((prev) => ({ ...prev, [group.key]: !open }))}
                           title={`${group.name} · ${deviceStateLabel}`}
                         >
-                          <ChevronRight size={12} className={cx('chat-device-chev', open && 'is-open')} aria-hidden />
-                          <DevIcon size={13} className="chat-device-ic" aria-hidden />
+                          <span className="chat-device-ic" aria-hidden><DevIcon size={15} strokeWidth={1.7} /></span>
                           <span className="chat-device-name">{group.name}</span>
                           <span className={cx('chat-device-status', `is-${deviceState}`)} data-device-state={deviceState}>
                             <Dot state={deviceState} />
@@ -1992,7 +1990,7 @@ export function SessionList({
                             title={`${p.name} · ${p.rootPath}`}
                             onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
                           >
-                            <Folder size={15} strokeWidth={1.7} className="chat-proj-ic" aria-hidden />
+                            <span className="chat-proj-ic" aria-hidden><Folder size={15} strokeWidth={1.7} /></span>
                             <span className="chat-proj-name">{p.name}</span>
                             {!open && (
                               <span className="chat-proj-status">
@@ -2105,7 +2103,7 @@ export function SessionList({
                         data-collapsed={!otherOpen || undefined}
                         onClick={() => setSectionsOpen((current) => ({ ...current, other: !current.other }))}
                       >
-                        <ChevronRight size={14} className={cx('chat-proj-other-chev', otherOpen && 'is-open')} aria-hidden />
+                        <span className="chat-proj-other-ic" aria-hidden><ChevronRight size={14} className={cx('chat-proj-other-chev', otherOpen && 'is-open')} /></span>
                         <span className="chat-proj-other-title">{t('projects.sidebar.otherSessions')}</span>
                         <span className="chat-proj-status">
                           {!otherOpen && otherPending > 0 ? (

@@ -147,7 +147,7 @@ export function setStatusBarDark(dark: boolean) {
     const sb = cap('StatusBar')
     void sb?.setStyle?.({ style: dark ? 'DARK' : 'LIGHT' })
     if (nativePlatform() === 'android') {
-      void sb?.setBackgroundColor?.({ color: dark ? '#060608' : '#ededed' })
+      void sb?.setBackgroundColor?.({ color: dark ? '#070708' : '#ededed' })
     }
   } catch { /* best effort */ }
 }
@@ -178,8 +178,8 @@ export function syncTitleBarOverlay(theme: 'light' | 'dark') {
   const css = getComputedStyle(document.documentElement)
   const read = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
   b.setTitleBarOverlay({
-    color: read('--bg', theme === 'dark' ? '#15141b' : '#e9e9e9'),
-    symbolColor: read('--text', theme === 'dark' ? '#f8f8fa' : '#181818'),
+    color: read('--bg', theme === 'dark' ? '#111115' : '#ededed'),
+    symbolColor: read('--text', theme === 'dark' ? '#f8f8fa' : '#141414'),
     height: b.titleBar.height,
   })
 }

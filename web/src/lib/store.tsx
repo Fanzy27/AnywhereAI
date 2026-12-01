@@ -470,8 +470,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setStatusBarDark(dark)
       const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
       if (themeMeta) {
-        if (!dark) themeMeta.content = phoneMq.matches ? '#ededed' : '#e9e9e9'
-        else themeMeta.content = phoneMq.matches ? '#060608' : '#15141b'
+        if (!dark) themeMeta.content = '#ededed'
+        else themeMeta.content = phoneMq.matches ? '#070708' : '#111115'
       }
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     }

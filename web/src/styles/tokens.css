@@ -15,21 +15,28 @@
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
   --mono: "SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* neutrals (macOS silver-grey shell #e9e9e9 + matte porcelain canvas #f8f8f8 + crisp white elevated cards #ffffff) */
-  --bg: #e9e9e9;
-  --surface: #f8f8f8;
+  /* neutrals (Light: #ededed left & user bubble · #f9f9f9 chat canvas · #fcfcfc right sidebar · crisp #e2e2e2 hairlines) */
+  --bg: #ededed;
+  --surface: #f9f9f9;
   --surface-card: #ffffff;
   --surface-float: #ffffff;
   --surface-input: #ffffff;
-  --surface-right: #fafafa;
-  --surface-2: #efefef;
-  --surface-3: #dbdbdb;
-  --line: rgba(0, 0, 0, 0.08);
-  --line-strong: rgba(0, 0, 0, 0.14);
-  --text: #181818;
-  --text-2: #525252;
-  --text-3: #808080;
-  --chat-ink: #222222;
+  --surface-right: #fcfcfc;
+  --surface-2: #ededed;
+  --surface-3: #dfdfdf;
+  --code-bg: #eaeaea;
+  --line: #e2e2e2;
+  --line-strong: #cfcfcf;
+  --text: #141414;
+  --text-2: #4a4a4a;
+  --text-3: #7d7d7d;
+  --chat-ink: #1e1e1e;
+
+  /* typography weights (fuller, high-readability SF Pro / PingFang SC) */
+  --fw-body: 500;
+  --fw-ui: 500;
+  --fw-semi: 600;
+  --fw-strong: 700;
 
   /* primary action = refined matte carbon button (#181818 / #ffffff) */
   --accent: #181818;
@@ -85,25 +92,26 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --brand-ink: #f8f8fa; --brand-ivory: #060608;
+  --brand-ink: #f8f8fa; --brand-ivory: #070708;
 
-  /* Obsidian Frame (Scheme A): cool charcoal shell (#15141b) framing a deep pitch-black canvas (#060608) */
-  --bg: #15141b;
-  --surface: #060608;
-  --surface-card: #111018;
-  --surface-float: #181722;
-  --surface-input: #1d1c24;
-  --surface-right: #111018;
-  --surface-2: #121119;
-  --surface-3: #2a2834;
-  --line: rgba(255, 255, 255, 0.08);
-  --line-strong: rgba(255, 255, 255, 0.145);
+  /* Dark: #111115 left sidebar · #070708 chat canvas & right sidebar · crisp #212128 hairlines */
+  --bg: #111115;
+  --surface: #070708;
+  --surface-card: #111116;
+  --surface-float: #18181f;
+  --surface-input: #1b1b22;
+  --surface-right: #070708;
+  --surface-2: #14141a;
+  --surface-3: #23232c;
+  --code-bg: #1c1c23;
+  --line: #212128;
+  --line-strong: #2e2e38;
 
-  /* Crisp high-contrast text hierarchy (WCAG AAA on #060608 & #15141b) */
+  /* Crisp high-contrast text hierarchy (WCAG AAA on #070708 & #111115) */
   --text: #f8f8fa;
-  --text-2: #d0cfd6;
-  --text-3: #908f9b;
-  --chat-ink: #e6e6eb;
+  --text-2: #c8c7d2;
+  --text-3: #8a8998;
+  --chat-ink: #ececf1;
 
   /* Electric cobalt primary CTA matching reference send button */
   --accent: #4d8ef7;
@@ -148,15 +156,17 @@
 }
 :root[data-theme="dark"][data-accent="terracotta"] {
   --brand-ink: #f7efe9;
-  --bg: #181413;
+  --bg: #151211;
   --surface: #070606;
+  --surface-right: #070606;
   --surface-card: #120f0e;
   --surface-float: #1a1614;
   --surface-input: #201b19;
   --surface-2: #141110;
-  --surface-3: #2c2522;
-  --line: rgba(255, 245, 238, 0.08);
-  --line-strong: rgba(255, 245, 238, 0.15);
+  --surface-3: #2a2320;
+  --code-bg: #1f1a18;
+  --line: #241f1d;
+  --line-strong: #322b28;
   --accent: #e48a6b;
   --accent-hover: #ee9e83;
   --accent-soft: rgba(228, 138, 107, 0.18);
@@ -168,10 +178,10 @@
   --bg: #e5ebe7;
   --surface: #f6f9f7;
   --surface-right: #f9fbfa;
-  --surface-2: #ecf2ee;
+  --surface-2: #e5ebe7;
   --surface-3: #d6e0d9;
-  --line: rgba(23, 39, 33, 0.085);
-  --line-strong: rgba(23, 39, 33, 0.15);
+  --line: #d6e0da;
+  --line-strong: #c2d0c8;
   --accent: #245c49;
   --accent-hover: #1b4a3a;
   --accent-soft: #dfeee7;
@@ -179,15 +189,17 @@
 }
 :root[data-theme="dark"][data-accent="sage"] {
   --brand-ink: #e8f5ef;
-  --bg: #121715;
-  --surface: #050706;
+  --bg: #101513;
+  --surface: #060807;
+  --surface-right: #060807;
   --surface-card: #0e1311;
   --surface-float: #151c19;
   --surface-input: #1b221f;
   --surface-2: #101513;
-  --surface-3: #242e2a;
-  --line: rgba(235, 252, 244, 0.08);
-  --line-strong: rgba(235, 252, 244, 0.15);
+  --surface-3: #222c28;
+  --code-bg: #18201d;
+  --line: #1d2622;
+  --line-strong: #2a3630;
   --accent: #7ec7a8;
   --accent-hover: #96d6bb;
   --accent-soft: rgba(126, 199, 168, 0.18);
@@ -199,10 +211,10 @@
   --bg: #e5e9f0;
   --surface: #f6f8fb;
   --surface-right: #f9fafc;
-  --surface-2: #eceff5;
+  --surface-2: #e5e9f0;
   --surface-3: #d6dfec;
-  --line: rgba(21, 33, 54, 0.085);
-  --line-strong: rgba(21, 33, 54, 0.15);
+  --line: #d6dde8;
+  --line-strong: #c1cce0;
   --accent: #2556bd;
   --accent-hover: #1d459c;
   --accent-soft: #e2eafb;
@@ -210,15 +222,17 @@
 }
 :root[data-theme="dark"][data-accent="cobalt"] {
   --brand-ink: #eaf1ff;
-  --bg: #121622;
-  --surface: #06080d;
+  --bg: #10141e;
+  --surface: #06070b;
+  --surface-right: #06070b;
   --surface-card: #0e121c;
   --surface-float: #151b29;
   --surface-input: #1b2233;
   --surface-2: #101420;
-  --surface-3: #242d42;
-  --line: rgba(225, 238, 255, 0.085);
-  --line-strong: rgba(225, 238, 255, 0.16);
+  --surface-3: #222b3e;
+  --code-bg: #181f2e;
+  --line: #1d2433;
+  --line-strong: #2a3449;
   --accent: #73adff;
   --accent-hover: #8dbeff;
   --accent-soft: rgba(115, 173, 255, 0.18);
@@ -230,10 +244,10 @@
   --bg: #e8e6f0;
   --surface: #f8f7fa;
   --surface-right: #faf9fc;
-  --surface-2: #efedf6;
+  --surface-2: #e8e6f0;
   --surface-3: #dcd8ea;
-  --line: rgba(30, 24, 51, 0.085);
-  --line-strong: rgba(30, 24, 51, 0.15);
+  --line: #dbd7e6;
+  --line-strong: #c8c2dc;
   --accent: #5946a6;
   --accent-hover: #47368c;
   --accent-soft: #eae5fa;
@@ -241,15 +255,17 @@
 }
 :root[data-theme="dark"][data-accent="iris"] {
   --brand-ink: #f0ecfc;
-  --bg: #15141d;
-  --surface: #060609;
+  --bg: #121119;
+  --surface: #070709;
+  --surface-right: #070709;
   --surface-card: #111019;
   --surface-float: #181624;
   --surface-input: #1e1c2b;
   --surface-2: #12111b;
-  --surface-3: #2a273a;
-  --line: rgba(238, 232, 255, 0.085);
-  --line-strong: rgba(238, 232, 255, 0.155);
+  --surface-3: #262336;
+  --code-bg: #1c1a28;
+  --line: #211f2d;
+  --line-strong: #2f2c40;
   --accent: #b8a8f2;
   --accent-hover: #c9bdf7;
   --accent-soft: rgba(184, 168, 242, 0.18);

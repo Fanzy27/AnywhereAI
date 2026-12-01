@@ -212,13 +212,13 @@
 }
 
 :root {
-  --dsw-alias-bg-base: var(--surface, #f8f8f8);
-  --dsw-alias-bg-document-preview: var(--surface-2, #efefef);
+  --dsw-alias-bg-base: var(--surface, #f9f9f9);
+  --dsw-alias-bg-document-preview: var(--surface-2, #ededed);
   --dsw-alias-bg-document-selection: color-mix(in srgb, var(--terra, #d97757) 24%, transparent);
-  --dsw-alias-label-document-preview: var(--text-2, #525252);
-  --dsw-alias-bg-layer-1: var(--bg, #e9e9e9);
-  --dsw-alias-bg-layer-2: var(--surface-2, #efefef);
-  --dsw-alias-bg-layer-3: var(--surface-3, #dbdbdb);
+  --dsw-alias-label-document-preview: var(--text-2, #4a4a4a);
+  --dsw-alias-bg-layer-1: var(--bg, #ededed);
+  --dsw-alias-bg-layer-2: var(--surface-2, #ededed);
+  --dsw-alias-bg-layer-3: var(--surface-3, #dfdfdf);
   --dsw-alias-bg-mask-1: rgba(20, 20, 18, 0.24);
   --dsw-alias-bg-mask-2: rgba(20, 20, 18, 0.12);
   --dsw-alias-bg-mask-3: rgba(20, 20, 18, 0.44);
@@ -299,15 +299,15 @@
   --dsw-alias-label-shimmer: color-mix(in srgb, var(--text, #1c1c1a) 28%, transparent);
   --dsw-alias-label-tertiary: var(--text-3, #787772);
   --dsw-alias-menu-icon: var(--text-2, #575753);
-  --dsw-alias-link: var(--text, #1c1c1a);
-  --dsw-alias-markdown-citation: var(--surface-3, #dbdbdb);
+  --dsw-alias-link: #1d7ec2;
+  --dsw-alias-markdown-citation: var(--surface-3, #dfdfdf);
   --dsw-alias-markdown-code-block-banner: #eaeaea;
   --dsw-alias-markdown-code-block: #f2f2f2;
   --dsw-alias-markdown-code-segment-selected: var(--surface-card, #ffffff);
-  --dsw-alias-markdown-code-segment-unselected: var(--surface-2, #efefef);
-  --dsw-alias-markdown-inline-code: #efefef;
-  --dsw-alias-markdown-placeholder: var(--surface-2, #efefef);
-  --dsw-alias-markdown-tag: var(--surface-2, #efefef);
+  --dsw-alias-markdown-code-segment-unselected: var(--surface-2, #ededed);
+  --dsw-alias-markdown-inline-code: var(--code-bg, #eaeaea);
+  --dsw-alias-markdown-placeholder: var(--surface-2, #ededed);
+  --dsw-alias-markdown-tag: var(--surface-2, #ededed);
   --dsw-alias-scrollbar-bg-l1: rgba(28, 28, 26, 0.14);
   --dsw-alias-scrollbar-bg-l2: rgba(28, 28, 26, 0.14);
   --dsw-alias-scrollbar-hover-l1: rgba(28, 28, 26, 0.24);
@@ -343,46 +343,46 @@
   --dsw-alias-trajectory-accent: var(--terra, #d97757);
   --dsw-alias-turn-trigger-bg: var(--bg, #f7f7f5);
   --dsw-alias-turn-trigger-bg-hover: var(--surface-3, #ecebe6);
-  --dsw-specific-bubble-highlight: var(--surface-3, #dbdbdb);
-  --dsw-specific-bubble: var(--surface-2, #efefef);
+  --dsw-specific-bubble-highlight: var(--surface-3, #dfdfdf);
+  --dsw-specific-bubble: var(--surface-2, #ededed);
   --dsw-specific-file-upload-track: rgba(24, 24, 24, 0.08);
-  --dsw-specific-guide-hero: var(--surface-3, #dbdbdb);
+  --dsw-specific-guide-hero: var(--surface-3, #dfdfdf);
   --dsw-specific-sidebar-right-flash: var(--terra, #d97757);
   --dsw-specific-input-major: var(--surface-input, #ffffff);
   --dsw-specific-login-input: var(--surface-card, #ffffff);
   --dsw-menu-surface-fill: rgba(255, 255, 255, 0.96);
-  --dsw-alias-menu-group-header-fill: rgba(248, 248, 248, 0.96);
+  --dsw-alias-menu-group-header-fill: rgba(249, 249, 249, 0.96);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
-  --dsw-specific-selector: var(--surface-2, #efefef);
-  --dsw-specific-sidebar-fill: var(--bg, #e9e9e9);
-  --dsw-specific-sidebar-nav-item-active-accent: var(--surface-3, #dbdbdb);
-  --dsw-specific-sidebar-nav-item-active: var(--surface-3, #dbdbdb);
-  --dsw-specific-tip: var(--surface-2, #efefef);
+  --dsw-specific-selector: var(--surface-2, #ededed);
+  --dsw-specific-sidebar-fill: var(--bg, #ededed);
+  --dsw-specific-sidebar-nav-item-active-accent: var(--surface-3, #dfdfdf);
+  --dsw-specific-sidebar-nav-item-active: var(--surface-3, #dfdfdf);
+  --dsw-specific-tip: var(--surface-2, #ededed);
 }
 
 :root[data-theme="dark"] {
-  --dsw-alias-bg-base: var(--surface, #060608);
-  --dsw-alias-bg-document-preview: var(--surface-card, #111018);
+  --dsw-alias-bg-base: var(--surface, #070708);
+  --dsw-alias-bg-document-preview: var(--surface-card, #111116);
   --dsw-alias-bg-document-selection: color-mix(in srgb, var(--accent, #4d8ef7) 28%, transparent);
-  --dsw-alias-label-document-preview: var(--text-2, #d0cfd6);
-  --dsw-alias-bg-layer-1: var(--bg, #15141b);
-  --dsw-alias-bg-layer-2: var(--surface-2, #121119);
-  --dsw-alias-bg-layer-3: var(--surface-3, #2a2834);
+  --dsw-alias-label-document-preview: var(--text-2, #c8c7d2);
+  --dsw-alias-bg-layer-1: var(--bg, #111115);
+  --dsw-alias-bg-layer-2: var(--surface-2, #14141a);
+  --dsw-alias-bg-layer-3: var(--surface-3, #23232c);
   --dsw-alias-bg-mask-1: rgba(0, 0, 0, 0.58);
   --dsw-alias-bg-mask-2: rgba(0, 0, 0, 0.28);
   --dsw-alias-bg-mask-3: rgba(0, 0, 0, 0.62);
   --dsw-alias-bg-mask-photo: rgba(0, 0, 0, 0.9);
-  --dsw-alias-bg-mask-drop: rgba(6, 6, 8, 0.82);
-  --dsw-alias-bg-module-platform: var(--surface-card, #111018);
-  --dsw-alias-bg-multi-select: var(--surface-card, #111018);
-  --dsw-alias-bg-overlay: var(--surface-float, #181722);
+  --dsw-alias-bg-mask-drop: rgba(7, 7, 8, 0.82);
+  --dsw-alias-bg-module-platform: var(--surface-card, #111116);
+  --dsw-alias-bg-multi-select: var(--surface-card, #111116);
+  --dsw-alias-bg-overlay: var(--surface-float, #18181f);
   --dsw-alias-bg-skeleton: rgba(255, 255, 255, 0.06);
   --dsw-alias-border-inverted2: rgba(255, 255, 255, 0.08);
   --dsw-alias-border-inverted: rgba(255, 255, 255, 0.06);
-  --dsw-alias-border-l1: rgba(255, 255, 255, 0.055);
-  --dsw-alias-border-l2-darkmode-thin: rgba(255, 255, 255, 0.075);
-  --dsw-alias-border-l2: rgba(255, 255, 255, 0.095);
-  --dsw-alias-border-l3: rgba(255, 255, 255, 0.14);
+  --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+  --dsw-alias-border-l2-darkmode-thin: var(--line, #212128);
+  --dsw-alias-border-l2: var(--line, #212128);
+  --dsw-alias-border-l3: var(--line-strong, #2e2e38);
   --dsw-alias-border-l4: rgba(255, 255, 255, 0.18);
   --dsw-alias-border-selected: var(--text, #f8f8fa);
   --dsw-alias-brand-primary-invert: var(--text, #f8f8fa);
@@ -404,8 +404,8 @@
   --dsw-alias-button-tool-bar-fill-invisible: rgba(21, 20, 27, 0.36);
   --dsw-alias-button-tool-bar-fill: rgba(144, 143, 155, 0.45);
   --dsw-alias-button-tool-bar-hover: rgba(144, 143, 155, 0.65);
-  --dsw-alias-card-fill: var(--surface-card, #111018);
-  --dsw-alias-card-fill-hover: var(--surface-float, #181722);
+  --dsw-alias-card-fill: var(--surface-card, #111116);
+  --dsw-alias-card-fill-hover: var(--surface-float, #18181f);
   --dsw-alias-card-tile-fill: color-mix(in srgb, #ffffff 5%, transparent);
   --dsw-alias-chart-messages: var(--terra, #e48768);
   --dsw-alias-chart-system: var(--text-3, #908f9b);
@@ -416,7 +416,7 @@
   --dsw-alias-hovercard-label-tertiary: #908f9b;
   --dsw-alias-hovercard-state-done: var(--agent, #b8a9ea);
   --dsw-alias-hovercard-state-error: var(--danger, #eb8780);
-  --dsw-alias-illustration-background: var(--surface-card, #111018);
+  --dsw-alias-illustration-background: var(--surface-card, #111116);
   --dsw-alias-illustration-backing: var(--surface-3, #2a2834);
   --dsw-alias-illustration-detail: #353342;
   --dsw-alias-illustration-inset: var(--dsw-alias-illustration-backing);
@@ -442,21 +442,21 @@
   --dsw-alias-label-primary-bluish: var(--text, #f8f8fa);
   --dsw-alias-label-primary-dimmed: var(--text, #f8f8fa);
   --dsw-alias-label-primary-foreground: var(--on-accent, #ffffff);
-  --dsw-alias-label-primary-inverted: #060608;
+  --dsw-alias-label-primary-inverted: #070708;
   --dsw-alias-label-primary: var(--text, #f8f8fa);
-  --dsw-alias-label-secondary: var(--text-2, #d0cfd6);
+  --dsw-alias-label-secondary: var(--text-2, #c8c7d2);
   --dsw-alias-label-shimmer: color-mix(in srgb, #ffffff 42%, transparent);
-  --dsw-alias-label-tertiary: var(--text-3, #908f9b);
-  --dsw-alias-menu-icon: var(--text-2, #d0cfd6);
-  --dsw-alias-link: var(--text, #f8f8fa);
-  --dsw-alias-markdown-citation: var(--surface-3, #2a2834);
-  --dsw-alias-markdown-code-block-banner: #14131d;
-  --dsw-alias-markdown-code-block: #0c0b11;
-  --dsw-alias-markdown-code-segment-selected: var(--surface-3, #2a2834);
-  --dsw-alias-markdown-code-segment-unselected: #0c0b11;
-  --dsw-alias-markdown-inline-code: #1e1d29;
-  --dsw-alias-markdown-placeholder: var(--surface-card, #111018);
-  --dsw-alias-markdown-tag: var(--surface-card, #111018);
+  --dsw-alias-label-tertiary: var(--text-3, #8a8998);
+  --dsw-alias-menu-icon: var(--text-2, #c8c7d2);
+  --dsw-alias-link: #6bb3f0;
+  --dsw-alias-markdown-citation: var(--surface-3, #23232c);
+  --dsw-alias-markdown-code-block-banner: #14141b;
+  --dsw-alias-markdown-code-block: #0d0d11;
+  --dsw-alias-markdown-code-segment-selected: var(--surface-3, #23232c);
+  --dsw-alias-markdown-code-segment-unselected: #0d0d11;
+  --dsw-alias-markdown-inline-code: var(--code-bg, #1c1c23);
+  --dsw-alias-markdown-placeholder: var(--surface-card, #111116);
+  --dsw-alias-markdown-tag: var(--surface-card, #111116);
   --dsw-alias-scrollbar-bg-l1: rgba(255, 255, 255, 0.13);
   --dsw-alias-scrollbar-bg-l2: rgba(255, 255, 255, 0.17);
   --dsw-alias-scrollbar-hover-l1: rgba(255, 255, 255, 0.24);
@@ -492,21 +492,21 @@
   --dsw-alias-tooltip-key-bg: rgba(255, 255, 255, 0.14);
   --dsw-alias-tooltip-label: #f8f8fa;
   --dsw-alias-trajectory-accent: var(--terra, #e48768);
-  --dsw-specific-bubble-highlight: var(--surface-3, #2a2834);
-  --dsw-specific-bubble: #171620;
+  --dsw-specific-bubble-highlight: var(--surface-3, #23232c);
+  --dsw-specific-bubble: #17171f;
   --dsw-specific-file-upload-track: rgba(255, 255, 255, 0.08);
-  --dsw-specific-guide-hero: var(--surface-3, #2a2834);
+  --dsw-specific-guide-hero: var(--surface-3, #23232c);
   --dsw-specific-sidebar-right-flash: var(--terra, #e48768);
-  --dsw-specific-input-major: var(--surface-input, #1d1c24);
-  --dsw-specific-login-input: var(--surface-card, #111018);
-  --dsw-menu-surface-fill: rgba(24, 23, 34, 0.94);
-  --dsw-alias-menu-group-header-fill: rgba(24, 23, 34, 0.96);
+  --dsw-specific-input-major: var(--surface-input, #1b1b22);
+  --dsw-specific-login-input: var(--surface-card, #111116);
+  --dsw-menu-surface-fill: rgba(24, 24, 31, 0.94);
+  --dsw-alias-menu-group-header-fill: rgba(24, 24, 31, 0.96);
   --dsw-specific-menu: var(--dsw-menu-surface-fill);
-  --dsw-specific-selector: var(--surface-3, #2a2834);
-  --dsw-specific-sidebar-fill: var(--bg, #15141b);
-  --dsw-specific-sidebar-nav-item-active-accent: var(--surface-3, #2a2834);
-  --dsw-specific-sidebar-nav-item-active: var(--surface-3, #2a2834);
-  --dsw-specific-tip: var(--surface-float, #181722);
+  --dsw-specific-selector: var(--surface-3, #23232c);
+  --dsw-specific-sidebar-fill: var(--bg, #111115);
+  --dsw-specific-sidebar-nav-item-active-accent: var(--surface-3, #23232c);
+  --dsw-specific-sidebar-nav-item-active: var(--surface-3, #23232c);
+  --dsw-specific-tip: var(--surface-float, #18181f);
 }
 
 /* Overlays without MenuSurface's opaque backing cannot blur page content over
@@ -547,8 +547,8 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
 
 /* DSH ui-theme gradient-shadow-text tokens; native elevation and font scales. */
 :root {
-  --dsw-linear-gradient-think: linear-gradient(180deg, var(--surface, #f8f8f8) 20.19%, rgba(248, 248, 248, 0) 100%);
-  --dsw-linear-think-select: linear-gradient(180deg, var(--surface-2, #efefef) 20.19%, rgba(239, 239, 239, 0) 100%);
+  --dsw-linear-gradient-think: linear-gradient(180deg, var(--surface, #f9f9f9) 20.19%, rgba(249, 249, 249, 0) 100%);
+  --dsw-linear-think-select: linear-gradient(180deg, var(--surface-2, #ededed) 20.19%, rgba(237, 237, 237, 0) 100%);
   /* 阴影 */
   --dsw-shadow-lv1: 0 2px 4px 0 rgba(0, 0, 0, 0.05);
   --dsw-shadow-lv1-blur: 0 4px 12px 0 rgba(0, 0, 0, 0.02);
@@ -588,8 +588,8 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
 }
 
 :root[data-theme="dark"] {
-  --dsw-linear-gradient-think: linear-gradient(180deg, var(--surface, #060608) 20.19%, rgba(6, 6, 8, 0) 100%);
-  --dsw-linear-think-select: linear-gradient(180deg, var(--surface-card, #111018) 20.19%, rgba(17, 16, 24, 0) 100%);
+  --dsw-linear-gradient-think: linear-gradient(180deg, var(--surface, #070708) 20.19%, rgba(7, 7, 8, 0) 100%);
+  --dsw-linear-think-select: linear-gradient(180deg, var(--surface-card, #111116) 20.19%, rgba(17, 17, 22, 0) 100%);
 }
 
 /* ---------- 字体 ---------- */
@@ -610,107 +610,107 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
      the same increment. */
   --dsh-code-font-delta: calc(var(--dsh-code-font-size, 11px) - 11px);
 
-  --dsw-font-markdown-h1: 600 calc(20px + var(--dsh-content-font-delta)) / calc(28px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h1: 700 calc(20px + var(--dsh-content-font-delta)) / calc(28px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h1-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h1-font-weight: 600;
+  --dsw-font-markdown-h1-font-weight: 700;
   --dsw-font-markdown-h1-line-height: calc(28px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h1-font-size: calc(20px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h1-font-style: normal;
 
-  --dsw-font-markdown-h2: 600 calc(18px + var(--dsh-content-font-delta)) / calc(26px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h2: 700 calc(18px + var(--dsh-content-font-delta)) / calc(26px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h2-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h2-font-weight: 600;
+  --dsw-font-markdown-h2-font-weight: 700;
   --dsw-font-markdown-h2-line-height: calc(26px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h2-font-size: calc(18px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h2-font-style: normal;
 
-  --dsw-font-markdown-h3: 600 calc(16px + var(--dsh-content-font-delta)) / calc(24px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h3: 700 calc(16px + var(--dsh-content-font-delta)) / calc(24px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h3-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h3-font-weight: 600;
+  --dsw-font-markdown-h3-font-weight: 700;
   --dsw-font-markdown-h3-line-height: calc(24px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h3-font-size: calc(16px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h3-font-style: normal;
 
-  --dsw-font-markdown-h4: 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h4: 700 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h4-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h4-font-weight: 600;
+  --dsw-font-markdown-h4-font-weight: 700;
   --dsw-font-markdown-h4-line-height: calc(22px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h4-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-h4-font-style: normal;
 
-  --dsw-font-markdown-base: var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base: 500 var(--dsh-content-font-size, 14px) / calc(23px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-font-weight: 400;
-  --dsw-font-markdown-base-line-height: calc(22px + var(--dsh-content-font-delta));
+  --dsw-font-markdown-base-font-weight: 500;
+  --dsw-font-markdown-base-line-height: calc(23px + var(--dsh-content-font-delta));
   --dsw-font-markdown-base-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-font-style: normal;
 
-  --dsw-font-markdown-base-strong: 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-strong: 700 var(--dsh-content-font-size, 14px) / calc(23px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-strong-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-strong-font-weight: 600;
-  --dsw-font-markdown-base-strong-line-height: calc(22px + var(--dsh-content-font-delta));
+  --dsw-font-markdown-base-strong-font-weight: 700;
+  --dsw-font-markdown-base-strong-line-height: calc(23px + var(--dsh-content-font-delta));
   --dsw-font-markdown-base-strong-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-strong-font-style: normal;
 
-  --dsw-font-markdown-base-italic: italic var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-italic: italic 500 var(--dsh-content-font-size, 14px) / calc(23px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-italic-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-italic-font-weight: 400;
-  --dsw-font-markdown-base-italic-line-height: calc(22px + var(--dsh-content-font-delta));
+  --dsw-font-markdown-base-italic-font-weight: 500;
+  --dsw-font-markdown-base-italic-line-height: calc(23px + var(--dsh-content-font-delta));
   --dsw-font-markdown-base-italic-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-italic-font-style: italic;
 
-  --dsw-font-markdown-base-strong-italic: italic 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-strong-italic: italic 700 var(--dsh-content-font-size, 14px) / calc(23px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-strong-italic-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-strong-italic-font-weight: 600;
-  --dsw-font-markdown-base-strong-italic-line-height: calc(22px + var(--dsh-content-font-delta));
+  --dsw-font-markdown-base-strong-italic-font-weight: 700;
+  --dsw-font-markdown-base-strong-italic-line-height: calc(23px + var(--dsh-content-font-delta));
   --dsw-font-markdown-base-strong-italic-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-strong-italic-font-style: italic;
 
-  --dsw-font-markdown-table: var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
+  --dsw-font-markdown-table: 500 var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
   --dsw-font-markdown-table-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-table-font-weight: 400;
+  --dsw-font-markdown-table-font-weight: 500;
   --dsw-font-markdown-table-line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
   --dsw-font-markdown-table-font-size: var(--dsh-content-font-size-secondary, 13px);
   --dsw-font-markdown-table-font-style: normal;
 
-  --dsw-font-markdown-table-head: 500 var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
+  --dsw-font-markdown-table-head: 600 var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
   --dsw-font-markdown-table-head-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-table-head-font-weight: 500;
+  --dsw-font-markdown-table-head-font-weight: 600;
   --dsw-font-markdown-table-head-line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
   --dsw-font-markdown-table-head-font-size: var(--dsh-content-font-size-secondary, 13px);
   --dsw-font-markdown-table-head-font-style: normal;
 
-  --dsw-font-markdown-small: 12px/20px var(--dsw-font-family);
+  --dsw-font-markdown-small: 500 12px/20px var(--dsw-font-family);
   --dsw-font-markdown-small-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-small-font-weight: 400;
+  --dsw-font-markdown-small-font-weight: 500;
   --dsw-font-markdown-small-line-height: 20px;
   --dsw-font-markdown-small-font-size: 12px;
   --dsw-font-markdown-small-font-style: normal;
 
-  --dsw-font-markdown-small-strong: 500 12px/20px var(--dsw-font-family);
+  --dsw-font-markdown-small-strong: 600 12px/20px var(--dsw-font-family);
   --dsw-font-markdown-small-strong-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-small-strong-font-weight: 500;
+  --dsw-font-markdown-small-strong-font-weight: 600;
   --dsw-font-markdown-small-strong-line-height: 20px;
   --dsw-font-markdown-small-strong-font-size: 12px;
   --dsw-font-markdown-small-strong-font-style: normal;
 
-  --dsw-font-markdown-small-italic: italic 12px/20px var(--dsw-font-family);
+  --dsw-font-markdown-small-italic: italic 500 12px/20px var(--dsw-font-family);
   --dsw-font-markdown-small-italic-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-small-italic-font-weight: 400;
+  --dsw-font-markdown-small-italic-font-weight: 500;
   --dsw-font-markdown-small-italic-line-height: 20px;
   --dsw-font-markdown-small-italic-font-size: 12px;
   --dsw-font-markdown-small-italic-font-style: italic;
 
-  --dsw-font-markdown-small-strong-italic: italic 500 12px/20px var(--dsw-font-family);
+  --dsw-font-markdown-small-strong-italic: italic 600 12px/20px var(--dsw-font-family);
   --dsw-font-markdown-small-strong-italic-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-small-strong-italic-font-weight: 500;
+  --dsw-font-markdown-small-strong-italic-font-weight: 600;
   --dsw-font-markdown-small-strong-italic-line-height: 20px;
   --dsw-font-markdown-small-strong-italic-font-size: 12px;
   --dsw-font-markdown-small-strong-italic-font-style: italic;
 
-  --dsw-font-markdown-code: calc(12px + var(--dsh-code-font-delta)) / calc(19px + var(--dsh-code-font-delta)) var(--ds-font-family-code);
+  --dsw-font-markdown-code: 500 calc(12px + var(--dsh-code-font-delta)) / calc(19px + var(--dsh-code-font-delta)) var(--ds-font-family-code);
   --dsw-font-markdown-code-font-family: var(--ds-font-family-code);
-  --dsw-font-markdown-code-font-weight: 400;
+  --dsw-font-markdown-code-font-weight: 500;
   --dsw-font-markdown-code-line-height: calc(19px + var(--dsh-code-font-delta));
   --dsw-font-markdown-code-font-size: calc(12px + var(--dsh-code-font-delta));
   --dsw-font-markdown-code-font-style: normal;
@@ -765,30 +765,30 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
   --dsw-font-base-strong-16-font-size: 16px;
   --dsw-font-base-strong-16-font-style: normal;
 
-  --dsw-font-s-14: 14px/22px var(--dsw-font-family);
+  --dsw-font-s-14: 500 14px/22px var(--dsw-font-family);
   --dsw-font-s-14-font-family: var(--dsw-font-family);
-  --dsw-font-s-14-font-weight: 400;
+  --dsw-font-s-14-font-weight: 500;
   --dsw-font-s-14-line-height: 22px;
   --dsw-font-s-14-font-size: 14px;
   --dsw-font-s-14-font-style: normal;
 
-  --dsw-font-s-strong-14: 500 14px/22px var(--dsw-font-family);
+  --dsw-font-s-strong-14: 600 14px/22px var(--dsw-font-family);
   --dsw-font-s-strong-14-font-family: var(--dsw-font-family);
-  --dsw-font-s-strong-14-font-weight: 500;
+  --dsw-font-s-strong-14-font-weight: 600;
   --dsw-font-s-strong-14-line-height: 22px;
   --dsw-font-s-strong-14-font-size: 14px;
   --dsw-font-s-strong-14-font-style: normal;
 
-  --dsw-font-xs-13: 13px/20px var(--dsw-font-family);
+  --dsw-font-xs-13: 500 13px/20px var(--dsw-font-family);
   --dsw-font-xs-13-font-family: var(--dsw-font-family);
-  --dsw-font-xs-13-font-weight: 400;
+  --dsw-font-xs-13-font-weight: 500;
   --dsw-font-xs-13-line-height: 20px;
   --dsw-font-xs-13-font-size: 13px;
   --dsw-font-xs-13-font-style: normal;
 
-  --dsw-font-xs-strong-13: 500 13px/20px var(--dsw-font-family);
+  --dsw-font-xs-strong-13: 600 13px/20px var(--dsw-font-family);
   --dsw-font-xs-strong-13-font-family: var(--dsw-font-family);
-  --dsw-font-xs-strong-13-font-weight: 500;
+  --dsw-font-xs-strong-13-font-weight: 600;
   --dsw-font-xs-strong-13-line-height: 20px;
   --dsw-font-xs-strong-13-font-size: 13px;
   --dsw-font-xs-strong-13-font-style: normal;
