@@ -1337,3 +1337,90 @@ test('hub external auto-sync survives commands_updated/mode_changed probes, runt
     dev.handlers.set('node.session.import_history', prevImport)
   }
 })
+
+test('legacy imported project sessions can be detached or archived (including when device is offline) and stay out of project board & discover', async () => {
+  const workDir = '/tmp/proj-legacy-cleanup'
+  const projHttp = await env.http('POST', '/api/v1/projects', {
+    body: {
+      name: 'CleanupProj',
+      deviceId: devId,
+      rootPath: workDir,
+      enableBot: false,
+      collectExisting: false,
+      defaultPermission: 'full',
+    },
+  })
+  assert.equal(projHttp.status, 201)
+  const pid = (projHttp.body as { project: { id: string } }).project.id
+  const t0 = Date.now() - 10_000
+  const sDetach = 'dev:codex:legacy-detach-1'
+  const sArchive = 'dev:codex:legacy-archive-2'
+
+  // Seed two legacy device-imported sessions auto-attached to this project
+  await dev.rpc('core.sessions.sync', {
+    agentId: 'codex',
+    complete: false,
+    sessions: [
+      { id: sDetach, agentId: 'codex', deviceId: devId, title: 'Legacy 1', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-detach-1', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 100 },
+      { id: sArchive, agentId: 'codex', deviceId: devId, title: 'Legacy 2', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-archive-2', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 200 },
+    ],
+  })
+
+  const getBoardSessions = async () => {
+    const r = await env.http('GET', `/api/v1/projects/${encodeURIComponent(pid)}/board`)
+    assert.equal(r.status, 200)
+    return (r.body as { sessions: Array<{ id: string }> }).sessions
+  }
+
+  // Both appear in project board initially
+  assert.deepEqual((await getBoardSessions()).map((s) => s.id).sort(), [sArchive, sDetach])
+
+  // 1. Detach legacy session 1 (`pin: 'detached'`) -> disappears from project board AND stays detached across subsequent syncs
+  const detachRes = await env.http('PATCH', `/api/v1/sessions/${encodeURIComponent(sDetach)}/project`, {
+    body: { projectId: null, pin: 'detached' },
+  })
+  assert.equal(detachRes.status, 200)
+  await dev.rpc('core.sessions.sync', {
+    agentId: 'codex',
+    complete: false,
+    sessions: [
+      { id: sDetach, agentId: 'codex', deviceId: devId, title: 'Legacy 1', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-detach-1', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 300 },
+    ],
+  })
+  assert.deepEqual((await getBoardSessions()).map((s) => s.id), [sArchive])
+
+  // 2. Archive legacy session 2 even when device returns E_DEVICE_OFFLINE (simulating offline host)
+  const prevArchive = dev.handlers.get('node.session.archive')
+  dev.handlers.set('node.session.archive', () => {
+    throw Object.assign(new Error('offline'), { code: 'E_DEVICE_OFFLINE' })
+  })
+  try {
+    const res = await env.core.hub.archiveSession(sArchive)
+    assert.equal(res.archived, true)
+  } finally {
+    if (prevArchive) dev.handlers.set('node.session.archive', prevArchive)
+    else dev.handlers.delete('node.session.archive')
+  }
+  assert.deepEqual(await getBoardSessions(), [], 'archived legacy session must disappear from project board / right sidebar')
+
+  // 3. `discoverExternalSessions` must not mark archived session as already imported even if device reports stale `importedSessionId`
+  const prevDiscover = dev.handlers.get('node.session.discover')
+  dev.handlers.set('node.session.discover', () => ({
+    sessions: [{
+      agentId: 'codex',
+      engine: 'codex',
+      engineRef: 'legacy-archive-2',
+      title: 'Legacy 2',
+      cwd: workDir,
+      importedSessionId: sArchive,
+      canImportHistory: true,
+    }],
+  }))
+  try {
+    const disc = await env.core.hub.discoverExternalSessions(devId, { agentId: 'codex' })
+    assert.equal(disc.sessions[0]?.importedSessionId, undefined, 'archived session must be selectable again, not marked imported')
+  } finally {
+    if (prevDiscover) dev.handlers.set('node.session.discover', prevDiscover)
+    else dev.handlers.delete('node.session.discover')
+  }
+})

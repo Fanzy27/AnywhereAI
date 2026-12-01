@@ -4,8 +4,8 @@
  * Single-method sources: 1. Sign in / Connect -> 2. Pick what to watch.
  */
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, CheckCircle2, FileUp, PlugZap, ShieldAlert } from 'lucide-react'
-import { Check, Lock, MessageCircle } from '../../ui/icons'
+import { ArrowLeft, ArrowRight, CheckCircle2, ExternalLink, FileUp, PlugZap, ShieldAlert } from 'lucide-react'
+import { Check, Lock, MessageCircle, RefreshCw } from '../../ui/icons'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { isApiError } from '../../lib/api/client'
 import { getHub, useHub } from '../../lib/api/hub'
@@ -32,6 +32,15 @@ import { OAuthConnectCard, type OAuthCompletedPayload } from './OAuthConnectCard
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { chatMetadata, scopeImport } from './importScope'
 import { KIND_ICONS, defaultProviderFor } from './SourceSetup'
+import {
+  detectImapPresetFromEmail,
+  diagnoseConnectorError,
+  isInboxSubject,
+  isMailSource,
+  providerGuideSteps,
+  supportsAllMode,
+  type GuideStepSpec,
+} from './sourceGuidance'
 
 interface QueuedFile {
   name: string
@@ -50,9 +59,9 @@ const OAUTH_SOURCE_PROVIDERS = new Set<SourceProvider>([
 ])
 
 const FALLBACK_IMAP_PRESETS: ImapPreset[] = [
+  { id: 'gmail', labelZh: 'Gmail', labelEn: 'Gmail', host: 'imap.gmail.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
   { id: 'qq', labelZh: 'QQ 邮箱', labelEn: 'QQ Mail', host: 'imap.qq.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
   { id: 'netease163', labelZh: '163 邮箱', labelEn: '163 Mail', host: 'imap.163.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
-  { id: 'gmail', labelZh: 'Gmail', labelEn: 'Gmail', host: 'imap.gmail.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
   { id: 'icloud', labelZh: 'iCloud', labelEn: 'iCloud', host: 'imap.mail.me.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
   { id: 'fastmail', labelZh: 'Fastmail', labelEn: 'Fastmail', host: 'imap.fastmail.com', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
   { id: 'custom', labelZh: '其他邮箱', labelEn: 'Other', host: '', port: 993, tls: true, defaultFolders: ['INBOX'], hintZh: '', hintEn: '', authNoteZh: '', authNoteEn: '' },
@@ -79,15 +88,6 @@ function simpleMethodCopy(t: TFn, lang: 'zh' | 'en', kind: SourceKind, opt: Prov
     title: title !== titleKey ? title : (lang === 'zh' ? opt.labelZh : opt.labelEn),
     desc: desc !== descKey ? desc : (lang === 'zh' ? opt.summaryZh : opt.summaryEn),
   }
-}
-
-/** 1–2 short everyday steps for each IMAP preset. */
-function simpleImapSteps(t: TFn, id: ImapPreset['id']): string[] {
-  if (id === 'custom') return [t('sources.simple.imap.custom.1')]
-  return [
-    t(`sources.simple.imap.${id}.1`),
-    t(`sources.simple.imap.${id}.2`),
-  ]
 }
 
 export function SourceSetupModal({
@@ -124,9 +124,7 @@ export function SourceSetupModal({
   const [provider, setProvider] = useState<SourceProvider>(initialProvider)
   const [account, setAccount] = useState('')
   const [cloudAnalysis, setCloudAnalysis] = useState(true)
-  const [allowAllDynamic, setAllowAllDynamic] = useState(
-    initialProvider === 'wechat_clawbot' || initialProvider === 'telegram_bot',
-  )
+  const [allowAll, setAllowAll] = useState(() => supportsAllMode(kind, initialProvider))
   const [targets, setTargets] = useState<MonitorTarget[]>([])
 
   // Connector-specific state
@@ -145,12 +143,13 @@ export function SourceSetupModal({
   const [feishuUserToken, setFeishuUserToken] = useState('')
 
   const effectiveImapPresets = imapPresets.length > 0 ? imapPresets : FALLBACK_IMAP_PRESETS
-  const [imapPresetId, setImapPresetId] = useState<ImapPreset['id']>('qq')
-  const [imapHost, setImapHost] = useState('imap.qq.com')
+  const [imapPresetId, setImapPresetId] = useState<ImapPreset['id']>('gmail')
+  const [imapHost, setImapHost] = useState('imap.gmail.com')
   const [imapPort, setImapPort] = useState(993)
   const [imapTls, setImapTls] = useState(true)
   const [imapUser, setImapUser] = useState('')
   const [imapPass, setImapPass] = useState('')
+  const [outlookNotice, setOutlookNotice] = useState(false)
 
   const [tgToken, setTgToken] = useState('')
   const [slackBotToken, setSlackBotToken] = useState('')
@@ -164,7 +163,13 @@ export function SourceSetupModal({
 
   // Test & submission state
   const [testing, setTesting] = useState(false)
-  const [testResult, setTestResult] = useState<{ ok: boolean; msg: string; accountLabel?: string } | null>(null)
+  const [testResult, setTestResult] = useState<{
+    ok: boolean
+    msg: string
+    hint?: string
+    errorCode?: string
+    accountLabel?: string
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const alive = useRef(true)
@@ -211,8 +216,9 @@ export function SourceSetupModal({
     setClawbotClaim(null)
     setOAuthClaim(null)
     setTestResult(null)
+    setOutlookNotice(false)
     setError('')
-    setAllowAllDynamic(nextProv === 'wechat_clawbot' || nextProv === 'telegram_bot')
+    setAllowAll(supportsAllMode(kind, nextProv))
   }
 
   const applyImapPreset = (preset: ImapPreset) => {
@@ -223,7 +229,14 @@ export function SourceSetupModal({
     setTestResult(null)
   }
 
+  const clearTest = () => {
+    setTestResult(null)
+    setError('')
+  }
+
   const isDynamicBot = provider === 'wechat_clawbot' || provider === 'telegram_bot'
+  const isMail = isMailSource(kind, provider)
+  const canAllowAll = supportsAllMode(kind, provider)
   const Icon = KIND_ICONS[kind] ?? MessageCircle
   const platformTitle = platformMeta
     ? (lang === 'zh' ? platformMeta.labelZh : platformMeta.labelEn)
@@ -326,7 +339,7 @@ export function SourceSetupModal({
     }
   }
 
-  const runTestAndDiscover = async () => {
+  const runTestAndDiscover = async (advanceOnSuccess = false): Promise<boolean> => {
     setTesting(true)
     setTestResult(null)
     setError('')
@@ -338,22 +351,33 @@ export function SourceSetupModal({
         config: payload.connectorConfig,
         secret: payload.connectorSecret,
       })
-      if (!alive.current || getHub() !== hub) return
+      if (!alive.current || getHub() !== hub) return false
       if (!res.ok) {
+        const hintKey = diagnoseConnectorError({
+          provider,
+          imapPresetId,
+          errorCode: res.errorCode,
+          detail: res.detail,
+        })
         setTestResult({
           ok: false,
+          errorCode: res.errorCode,
           msg: t('sources.testFailed', {
             code: res.errorCode || 'E_CONNECTOR_UNAVAILABLE',
             detail: res.detail || '',
           }),
+          ...(hintKey ? { hint: t(hintKey) } : {}),
         })
-        return
+        return false
       }
       if (res.subjects.length > 0) {
         setTargets((cur) => {
-          const next = mergeTargets(cur, res.subjects, provider !== 'imap')
-          if (provider === 'imap' && !next.some((x) => x.enabled)) {
-            return next.map((x) => ({ ...x, enabled: x.id === 'email:folder:INBOX' || x.label.toUpperCase() === 'INBOX' }))
+          const next = mergeTargets(cur, res.subjects, !isMail)
+          if (isMail && !next.some((x) => x.enabled)) {
+            return next.map((x, idx) => ({
+              ...x,
+              enabled: isInboxSubject(x) || (idx === 0 && !next.some(isInboxSubject)),
+            }))
           }
           return next
         })
@@ -374,12 +398,21 @@ export function SourceSetupModal({
           }),
         })
       }
+      if (advanceOnSuccess) {
+        setStepIdx((i) => Math.min(steps.length - 1, i + 1))
+      }
+      return true
     } catch (e) {
-      if (!alive.current) return
+      if (!alive.current) return false
+      const code = errorCode(e)
+      const hintKey = diagnoseConnectorError({ provider, imapPresetId, errorCode: code })
       setTestResult({
         ok: false,
-        msg: t('sources.testFailed', { code: errorCode(e), detail: '' }),
+        errorCode: code,
+        msg: t('sources.testFailed', { code, detail: '' }),
+        ...(hintKey ? { hint: t(hintKey) } : {}),
       })
+      return false
     } finally {
       if (alive.current) setTesting(false)
     }
@@ -457,7 +490,7 @@ export function SourceSetupModal({
   })()
 
   const hasEnabledTargets = targets.some((v) => v.enabled)
-  const needsExplicitTarget = !(isDynamicBot && allowAllDynamic)
+  const needsExplicitTarget = !(canAllowAll && allowAll)
   const canSubmit = !busy && connectReady && (!needsExplicitTarget || hasEnabledTargets)
 
   const submit = async () => {
@@ -467,7 +500,7 @@ export function SourceSetupModal({
     try {
       const conn = buildConnectorPayload()
       const monitoring: CreateSourceInput['monitoring'] =
-        isDynamicBot && allowAllDynamic
+        canAllowAll && allowAll
           ? { mode: 'all', targets }
           : { mode: 'selected', targets }
 
@@ -565,7 +598,43 @@ export function SourceSetupModal({
     return ''
   })()
 
-  const imapSteps = simpleImapSteps(t, imapPresetId)
+  const guideSteps = providerGuideSteps(provider, { imapPresetId, feishuRegion })
+  const canSkipFailedTest =
+    Boolean(testResult && !testResult.ok) &&
+    ((provider === 'wechat_weflow' && testResult?.errorCode === 'E_DEVICE_OFFLINE') ||
+      (isMail && testResult?.errorCode !== 'E_CONNECTOR_AUTH'))
+
+  const renderGuideSteps = (list: GuideStepSpec[]) => (
+    <ol className="sources-mini-steps">
+      {list.map((step) => (
+        <li key={step.textKey}>
+          <span>{t(step.textKey)}</span>
+          {step.link && (
+            <>
+              {' '}
+              <a
+                className="sources-guide-link"
+                href={step.link.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t(step.link.labelKey)} <ExternalLink size={12} aria-hidden />
+              </a>
+            </>
+          )}
+        </li>
+      ))}
+    </ol>
+  )
+
+  const handleNext = () => {
+    setError('')
+    if (currentStep === 'connect' && supportsTest && !testResult?.ok) {
+      void runTestAndDiscover(true)
+      return
+    }
+    setStepIdx((i) => Math.min(steps.length - 1, i + 1))
+  }
 
   return (
     <Overlay
@@ -767,16 +836,7 @@ export function SourceSetupModal({
               {/* WeChat WeFlow Local Sync */}
               {provider === 'wechat_weflow' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>
-                      {t('sources.simple.weflow.s1')}{' '}
-                      <a href="https://github.com/hicccc77/WeFlow" target="_blank" rel="noreferrer">
-                        WeFlow ↗
-                      </a>
-                    </li>
-                    <li>{t('sources.simple.weflow.s2')}</li>
-                    <li>{t('sources.simple.weflow.s3')}</li>
-                  </ol>
+                  {renderGuideSteps(guideSteps)}
 
                   <div className="sources-field">
                     <span>{t('sources.weflow.deviceLabel')}</span>
@@ -792,7 +852,10 @@ export function SourceSetupModal({
                           label: d.name,
                           meta: t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline'),
                         }))}
-                        onChange={setWeflowDeviceId}
+                        onChange={(v) => {
+                          setWeflowDeviceId(v)
+                          clearTest()
+                        }}
                       />
                     )}
                   </div>
@@ -808,7 +871,10 @@ export function SourceSetupModal({
                           <input
                             className="input"
                             value={weflowUrl}
-                            onChange={(e) => setWeflowUrl(e.target.value)}
+                            onChange={(e) => {
+                              setWeflowUrl(e.target.value)
+                              clearTest()
+                            }}
                             placeholder="http://127.0.0.1:5031"
                           />
                         </label>
@@ -818,7 +884,10 @@ export function SourceSetupModal({
                             className="input"
                             type="password"
                             value={weflowToken}
-                            onChange={(e) => setWeflowToken(e.target.value)}
+                            onChange={(e) => {
+                              setWeflowToken(e.target.value)
+                              clearTest()
+                            }}
                             placeholder="Bearer token"
                           />
                         </label>
@@ -835,17 +904,33 @@ export function SourceSetupModal({
               {/* Feishu App */}
               {provider === 'feishu_app' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>{t('sources.simple.feishuApp.s1')}</li>
-                    <li>{t('sources.simple.feishuApp.s2')}</li>
-                  </ol>
+                  <div className="sources-field">
+                    <span>{t('sources.feishu.region')}</span>
+                    <SelectField
+                      value={feishuRegion}
+                      ariaLabel={t('sources.feishu.region')}
+                      sheetTitle={t('sources.feishu.region')}
+                      options={[
+                        { value: 'feishu', label: t('sources.feishu.regionCn') },
+                        { value: 'lark', label: t('sources.feishu.regionGlobal') },
+                      ]}
+                      onChange={(v) => {
+                        setFeishuRegion(v as 'feishu' | 'lark')
+                        clearTest()
+                      }}
+                    />
+                  </div>
+                  {renderGuideSteps(guideSteps)}
                   <div className="sources-form-row">
                     <label className="sources-field">
                       {t('sources.feishu.appId')}
                       <input
                         className="input"
                         value={feishuAppId}
-                        onChange={(e) => setFeishuAppId(e.target.value)}
+                        onChange={(e) => {
+                          setFeishuAppId(e.target.value)
+                          clearTest()
+                        }}
                         placeholder="cli_a1b2c3..."
                       />
                     </label>
@@ -855,7 +940,10 @@ export function SourceSetupModal({
                         className="input"
                         type="password"
                         value={feishuAppSecret}
-                        onChange={(e) => setFeishuAppSecret(e.target.value)}
+                        onChange={(e) => {
+                          setFeishuAppSecret(e.target.value)
+                          clearTest()
+                        }}
                         placeholder="••••••••"
                       />
                     </label>
@@ -863,26 +951,16 @@ export function SourceSetupModal({
                   <details className="sources-collapse">
                     <summary>{t('sources.simple.advanced')}</summary>
                     <div className="sources-collapse-body">
-                      <div className="sources-field">
-                        <span>{t('sources.feishu.region')}</span>
-                        <SelectField
-                          value={feishuRegion}
-                          ariaLabel={t('sources.feishu.region')}
-                          sheetTitle={t('sources.feishu.region')}
-                          options={[
-                            { value: 'feishu', label: t('sources.feishu.regionCn') },
-                            { value: 'lark', label: t('sources.feishu.regionGlobal') },
-                          ]}
-                          onChange={(v) => setFeishuRegion(v as 'feishu' | 'lark')}
-                        />
-                      </div>
                       <label className="sources-field">
                         {t('sources.feishu.userToken')}
                         <input
                           className="input"
                           type="password"
                           value={feishuUserToken}
-                          onChange={(e) => setFeishuUserToken(e.target.value)}
+                          onChange={(e) => {
+                            setFeishuUserToken(e.target.value)
+                            clearTest()
+                          }}
                           placeholder="u-..."
                         />
                       </label>
@@ -907,11 +985,10 @@ export function SourceSetupModal({
                       </button>
                     ))}
                   </div>
-                  <ol className="sources-mini-steps">
-                    {imapSteps.map((line, i) => (
-                      <li key={i}>{line}</li>
-                    ))}
-                  </ol>
+                  {renderGuideSteps(guideSteps)}
+                  {imapPresetId === 'gmail' && (
+                    <p className="sources-calm-note">{t('sources.simple.imap.gmail.networkNote')}</p>
+                  )}
                   <div className="sources-form-row">
                     <label className="sources-field">
                       {t('sources.imap.username')}
@@ -919,8 +996,28 @@ export function SourceSetupModal({
                         className="input"
                         type="email"
                         value={imapUser}
-                        onChange={(e) => setImapUser(e.target.value)}
-                        placeholder={imapPresetId === 'qq' ? 'you@qq.com' : 'you@example.com'}
+                        onChange={(e) => {
+                          const nextEmail = e.target.value
+                          setImapUser(nextEmail)
+                          clearTest()
+                          const detected = detectImapPresetFromEmail(nextEmail)
+                          setOutlookNotice(Boolean(detected.outlookNotice))
+                          if (detected.presetId && imapPresetId !== 'custom' && detected.presetId !== imapPresetId) {
+                            const match = effectiveImapPresets.find((p) => p.id === detected.presetId)
+                            if (match) applyImapPreset(match)
+                          }
+                        }}
+                        placeholder={
+                          imapPresetId === 'gmail'
+                            ? 'you@gmail.com'
+                            : imapPresetId === 'qq'
+                              ? 'you@qq.com'
+                              : imapPresetId === 'netease163'
+                                ? 'you@163.com'
+                                : imapPresetId === 'icloud'
+                                  ? 'you@icloud.com'
+                                  : 'you@example.com'
+                        }
                       />
                     </label>
                     <label className="sources-field">
@@ -929,32 +1026,63 @@ export function SourceSetupModal({
                         className="input"
                         type="password"
                         value={imapPass}
-                        onChange={(e) => setImapPass(e.target.value)}
-                        placeholder="xxxx xxxx xxxx xxxx"
+                        onChange={(e) => {
+                          setImapPass(e.target.value)
+                          clearTest()
+                        }}
+                        placeholder={
+                          imapPresetId === 'icloud'
+                            ? 'xxxx-xxxx-xxxx-xxxx'
+                            : imapPresetId === 'custom'
+                              ? '••••••••'
+                              : 'xxxx xxxx xxxx xxxx'
+                        }
                       />
                     </label>
                   </div>
+                  {outlookNotice && (
+                    <p className="sources-warn-note">{t('sources.simple.imap.outlookNotice')}</p>
+                  )}
                   {imapPresetId === 'custom' && (
-                    <div className="sources-form-row">
-                      <label className="sources-field">
-                        {t('sources.imap.host')}
+                    <>
+                      <div className="sources-form-row">
+                        <label className="sources-field">
+                          {t('sources.imap.host')}
+                          <input
+                            className="input"
+                            value={imapHost}
+                            onChange={(e) => {
+                              setImapHost(e.target.value)
+                              clearTest()
+                            }}
+                            placeholder="imap.example.com"
+                          />
+                        </label>
+                        <label className="sources-field">
+                          {t('sources.imap.port')}
+                          <input
+                            className="input"
+                            type="number"
+                            value={imapPort}
+                            onChange={(e) => {
+                              setImapPort(Number(e.target.value))
+                              clearTest()
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <label className="sources-checkbox-row">
                         <input
-                          className="input"
-                          value={imapHost}
-                          onChange={(e) => setImapHost(e.target.value)}
-                          placeholder="imap.example.com"
+                          type="checkbox"
+                          checked={imapTls}
+                          onChange={(e) => {
+                            setImapTls(e.target.checked)
+                            clearTest()
+                          }}
                         />
+                        <span>{t('sources.imap.tls')}</span>
                       </label>
-                      <label className="sources-field">
-                        {t('sources.imap.port')}
-                        <input
-                          className="input"
-                          type="number"
-                          value={imapPort}
-                          onChange={(e) => setImapPort(Number(e.target.value))}
-                        />
-                      </label>
-                    </div>
+                    </>
                   )}
                   <p className="sources-calm-note">{t('sources.simple.safeReadonly')}</p>
                 </div>
@@ -963,17 +1091,17 @@ export function SourceSetupModal({
               {/* Telegram Bot */}
               {provider === 'telegram_bot' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>{t('sources.simple.tg.s1')}</li>
-                    <li>{t('sources.simple.tg.s2')}</li>
-                  </ol>
+                  {renderGuideSteps(guideSteps)}
                   <label className="sources-field">
                     {t('sources.telegram.botToken')}
                     <input
                       className="input"
                       type="password"
                       value={tgToken}
-                      onChange={(e) => setTgToken(e.target.value)}
+                      onChange={(e) => {
+                        setTgToken(e.target.value)
+                        clearTest()
+                      }}
                       placeholder="123456789:AAH..."
                     />
                   </label>
@@ -987,17 +1115,17 @@ export function SourceSetupModal({
               {/* Slack Socket */}
               {provider === 'slack_socket' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>{t('sources.simple.slackToken.s1')}</li>
-                    <li>{t('sources.simple.slackToken.s2')}</li>
-                  </ol>
+                  {renderGuideSteps(guideSteps)}
                   <label className="sources-field">
                     {t('sources.slack.botToken')}
                     <input
                       className="input"
                       type="password"
                       value={slackBotToken}
-                      onChange={(e) => setSlackBotToken(e.target.value)}
+                      onChange={(e) => {
+                        setSlackBotToken(e.target.value)
+                        clearTest()
+                      }}
                       placeholder="xoxb-..."
                     />
                   </label>
@@ -1010,7 +1138,10 @@ export function SourceSetupModal({
                           className="input"
                           type="password"
                           value={slackAppToken}
-                          onChange={(e) => setSlackAppToken(e.target.value)}
+                          onChange={(e) => {
+                            setSlackAppToken(e.target.value)
+                            clearTest()
+                          }}
                           placeholder="xapp-1-..."
                         />
                       </label>
@@ -1023,17 +1154,17 @@ export function SourceSetupModal({
               {/* Discord Bot */}
               {provider === 'discord_bot' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>{t('sources.simple.discordBot.s1')}</li>
-                    <li>{t('sources.simple.discordBot.s2')}</li>
-                  </ol>
+                  {renderGuideSteps(guideSteps)}
                   <label className="sources-field">
                     {t('sources.discord.botToken')}
                     <input
                       className="input"
                       type="password"
                       value={discordBotToken}
-                      onChange={(e) => setDiscordBotToken(e.target.value)}
+                      onChange={(e) => {
+                        setDiscordBotToken(e.target.value)
+                        clearTest()
+                      }}
                       placeholder="MTI3..."
                     />
                   </label>
@@ -1105,7 +1236,7 @@ export function SourceSetupModal({
                     variant="secondary"
                     icon={PlugZap}
                     disabled={testing || busy || !connectReady}
-                    onClick={() => void runTestAndDiscover()}
+                    onClick={() => void runTestAndDiscover(false)}
                   >
                     {testing ? t('sources.simple.testingBtn') : t('sources.simple.testBtn')}
                   </Button>
@@ -1118,7 +1249,24 @@ export function SourceSetupModal({
               {testResult && (
                 <div ref={testBannerRef} className={cx('sources-test-banner', testResult.ok ? 'is-ok' : 'is-err')} role="status">
                   {testResult.ok && <CheckCircle2 size={16} />}
-                  <span>{testResult.msg}</span>
+                  <div className="sources-test-banner-copy">
+                    <span>{testResult.msg}</span>
+                    {testResult.hint && <small>{testResult.hint}</small>}
+                    {canSkipFailedTest && (
+                      <div>
+                        <button
+                          type="button"
+                          className="sources-link-btn"
+                          onClick={() => {
+                            setError('')
+                            setStepIdx((i) => Math.min(steps.length - 1, i + 1))
+                          }}
+                        >
+                          {t('sources.simple.skipTestContinue')} →
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1129,29 +1277,56 @@ export function SourceSetupModal({
             <div className="sources-wizard-pane">
               <div className="sources-wizard-step-head">
                 <h4>{t('sources.wizard.scopeTitle')}</h4>
-                <p>{t('sources.wizard.scopeSub')}</p>
+                <p>{isMail && allowAll ? t('sources.simple.allowAllMailSub') : t('sources.wizard.scopeSub')}</p>
               </div>
 
-              {isDynamicBot && (
+              {canAllowAll && (
                 <label className="sources-checkbox-row sources-analysis-opt">
                   <input
                     type="checkbox"
-                    checked={allowAllDynamic}
-                    onChange={(e) => setAllowAllDynamic(e.target.checked)}
+                    checked={allowAll}
+                    onChange={(e) => setAllowAll(e.target.checked)}
                   />
                   <span>
-                    <strong>{t('sources.simple.allowAllDynamic')}</strong>
+                    <strong>
+                      {t(isMail ? 'sources.simple.allowAllMail' : 'sources.simple.allowAllDynamic')}
+                    </strong>
+                    {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
                   </span>
                 </label>
               )}
 
-              <TargetEditor
-                value={targets}
-                onChange={setTargets}
-                manual={provider !== 'file_import'}
-                kind={kind}
-                compact
-              />
+              {isMail && allowAll ? (
+                <div className="sources-hint-box">
+                  {targets.length > 0
+                    ? t('sources.simple.discoveredMailCount', { count: targets.length })
+                    : t('sources.simple.allowAllMailActive')}
+                </div>
+              ) : (
+                <>
+                  {targets.length === 0 && supportsTest && (
+                    <div className="sources-empty-discovery">
+                      <p className="sources-calm-note">{t('sources.simple.noTargetsYetHint')}</p>
+                      <Button
+                        variant="secondary"
+                        icon={RefreshCw}
+                        disabled={testing || busy || !connectReady}
+                        onClick={() => void runTestAndDiscover(false)}
+                      >
+                        {testing ? t('sources.simple.testingBtn') : t('sources.simple.rediscover')}
+                      </Button>
+                    </div>
+                  )}
+                  <TargetEditor
+                    value={targets}
+                    onChange={setTargets}
+                    manual={provider !== 'file_import'}
+                    kind={kind}
+                    provider={provider}
+                    compact
+                  />
+                </>
+              )}
 
               <p className="sources-calm-note">{t('sources.wizard.lookbackNote')}</p>
 
@@ -1212,12 +1387,9 @@ export function SourceSetupModal({
               <Button
                 variant="primary"
                 disabled={!canAdvance}
-                onClick={() => {
-                  setError('')
-                  setStepIdx((i) => Math.min(steps.length - 1, i + 1))
-                }}
+                onClick={handleNext}
               >
-                {t('sources.wizard.next')}
+                {testing && currentStep === 'connect' ? t('sources.simple.testingAndNext') : t('sources.wizard.next')}
                 <ArrowRight size={15} strokeWidth={2} aria-hidden />
               </Button>
             ) : (

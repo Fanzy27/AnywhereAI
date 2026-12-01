@@ -532,6 +532,14 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(30) }), req.query)
     return { reports: await hub.reports.listRecentReports(q.limit) }
   })
+  app.post('/api/v1/reports/:id/retry-handoff', async (req) => {
+    const p = await userAuth(req, 'write')
+    if (!hub.reports) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'periodic report runner is not configured')
+    const { id } = parse(IdParam, req.params)
+    const out = await hub.reports.retryHandoff(id)
+    await hub.auth.audit(p, 'reports.retry_handoff', 'report_run', id, { wakeId: out.wake_id })
+    return out
+  })
 
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/chief/wakes/next', async (req) => {
@@ -579,10 +587,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     // Note: `task_candidate` is intentionally NOT pushed directly to user_notifications before Anywhere vets it
     // (otherwise dismissed noise still triggers alerts and leaks raw internal wake prompts). Proposals / inbox cards
     // notify via real-time `inbox_changed` SSE once vetted.
-    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff','project_escalation'])
+    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff','quiet_digest','project_escalation'])
     // Only global Chief wakes (`targetAgentId === null`) push user notifications; folded Project Bot wakes stay quiet.
     if (b.ok && wake && wake.targetAgentId === null && hub.notifications && notifyKinds.has(wake.kind)) {
-      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告', project_escalation: '项目管家上抛' }
+      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告', quiet_digest: '静默期汇总', project_escalation: '项目管家上抛' }
       const p = wake.payload
       const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
       const num = (k: string): number | undefined => (typeof p[k] === 'number' ? p[k] as number : undefined)
@@ -605,6 +613,19 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           const period = str('periodKey')
           title = period ? `${rLabel} · ${period}` : rLabel
           body = str('headline') ?? `${rLabel}已整理交付，点击查看完整内容。`
+          break
+        }
+        case 'quiet_digest': {
+          const items = Array.isArray(p['items']) ? (p['items'] as Array<Record<string, unknown>>) : []
+          const count = num('mergedCount') ?? items.length
+          title = count > 0 ? `静默期汇总（${count} 条）` : '静默期汇总'
+          const itemTitles = items
+            .map((it) => (typeof it['label'] === 'string' && it['label'].trim() !== '' ? it['label'].trim() : ''))
+            .filter(Boolean)
+            .slice(0, 3)
+          body = itemTitles.length > 0
+            ? `${itemTitles.join('、')}${count > itemTitles.length ? ` 等 ${count} 条` : ''}静默期消息已汇总送达。`
+            : `静默时段内排队的 ${count || 1} 条消息已汇总送达。`
           break
         }
         case 'reminder_due': body = [str('title'), str('body')].filter(Boolean).join(' · ') || '有一条定时提醒已到期。'; break
@@ -655,6 +676,14 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         const evPath = typeof wake.payload['path'] === 'string' ? wake.payload['path'] : undefined
         if (linkedPath) notifRef = `doc:${linkedPath}`
         else if (evPath) notifRef = `doc:${evPath}`
+      } else if (wake.kind === 'report_handoff') {
+        const docs = Array.isArray(wake.payload['docsUpdated']) ? (wake.payload['docsUpdated'] as Array<Record<string, unknown>>) : []
+        const primaryDoc = typeof docs[0]?.['path'] === 'string' && (docs[0]['path'] as string).trim() !== '' ? (docs[0]['path'] as string).trim() : undefined
+        if (primaryDoc) notifRef = `doc:${primaryDoc}`
+      } else if (wake.kind === 'quiet_digest') {
+        const items = Array.isArray(wake.payload['items']) ? (wake.payload['items'] as Array<Record<string, unknown>>) : []
+        const firstRef = items.find((it) => typeof it['ref'] === 'string' && (it['ref'] as string).trim() !== '')?.['ref']
+        if (typeof firstRef === 'string') notifRef = firstRef
       }
       await hub.notifications.create({
         kind: wake.kind,
@@ -668,13 +697,21 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     }
     return { ok: true }
   })
-  // P2-4: a failed wake can be re-queued from the settings panel; only failed→pending, attempts are kept.
+  // P2-4: a failed/dropped/deferred/expired wake can be re-queued from the settings panel (user write token or chief/admin token).
   app.post('/api/v1/chief/wakes/:id/retry', async (req) => {
-    const p = await chiefAuth(req)
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearer(req), req.ip, { allowAgent: true })
     assertNotProjectBot(p, 'chief/wakes/retry')
+    if (p.kind === 'token') {
+      if (p.role !== 'client' || p.agentId !== undefined) {
+        throw new ProtocolError('E_FORBIDDEN', 'a client write token or chief/admin token is required')
+      }
+      if (p.agent !== true) requireScope(p, 'write', 'this operation')
+    }
     const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
-    const wake = await chief.wakes.retry(id)
-    if (!wake) throw new ProtocolError('E_NOT_FOUND', 'wake not found or not failed')
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: unknown }
+    const wake = await chief.wakes.retry(id, { allowDeferred: rawBody.force === true })
+    if (!wake) throw new ProtocolError('E_NOT_FOUND', 'wake not found or not retryable')
     return { ok: true, wake }
   })
   app.get('/api/v1/chief/wakes', async (req) => {
@@ -742,7 +779,11 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   // MCP: Streamable HTTP, stateless JSON responses (see chief/mcp.ts)
   app.post('/api/v1/mcp', async (req, reply) => {
     const p = await chiefAuth(req)
-    const out = await chief.mcp.handle(req.body, p)
+    const rawBotHeader = req.headers['x-anywhere-bot-id']
+    const callerBotId = typeof rawBotHeader === 'string' && rawBotHeader.trim() !== '' && rawBotHeader.trim().length <= 120
+      ? rawBotHeader.trim()
+      : undefined
+    const out = await chief.mcp.handle(req.body, p, callerBotId !== undefined ? { callerBotId } : undefined)
     void reply.status(out.status)
     if (out.body === undefined) return reply.send()
     return out.body

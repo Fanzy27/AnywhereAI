@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, tierForNativeMode, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { clampChars } from '../link/sanitize.ts'
@@ -1697,7 +1697,8 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         }
       }
       if (modeChanged && s.modeId) {
-        s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: s.modeId })
+        const tier = isCodexPermissionModeId(s.modeId) ? tierForNativeMode('codex', s.modeId) : undefined
+        s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: s.modeId, ...(tier !== undefined ? { permissionMode: tier } : {}) })
       }
       return {
         hotSwitched: true,

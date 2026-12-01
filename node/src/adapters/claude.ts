@@ -252,6 +252,52 @@ class ClaudeSession implements AdapterSession {
   private lastCommandsKey = ''
   /** In-flight `set_permission_mode` requests: request id -> the mode to fall back to if the CLI refuses. */
   private readonly pendingModeRequests = new Map<string, { target: string; previous: string }>()
+  /** Latest known model context window reported by `result.modelUsage` or `get_context_usage`. */
+  private contextWindow: number | undefined
+  /** Latest per-call context token count reported by `assistant`/`stream_event` in the current turn. */
+  private turnContextTokens: number | undefined
+  /** In-flight `get_context_usage` control requests awaiting `control_response`. */
+  private readonly pendingContextRequests = new Set<string>()
+
+  /** Best-effort query of real context window & usage after a turn settles (parity with `ClaudeSdkSession.refreshContextUsage`). */
+  private requestContextUsage(): void {
+    if (this.dead) return
+    const requestId = `ctx-${randomUUID()}`
+    this.pendingContextRequests.add(requestId)
+    if (this.pendingContextRequests.size > 16) this.pendingContextRequests.delete(this.pendingContextRequests.values().next().value!)
+    this.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } })
+  }
+
+  /** Extract `modelUsage[].contextWindow` and turn `usage` from a `result` frame (parity with `ClaudeSdkSession.emitResultUsage`). */
+  private emitResultUsage(ev: Record<string, unknown>): void {
+    let sawModelWindow = false
+    const modelUsage = ev['modelUsage'] as Record<string, Record<string, unknown>> | undefined
+    if (modelUsage && typeof modelUsage === 'object') {
+      for (const entry of Object.values(modelUsage)) {
+        if (typeof entry?.['contextWindow'] === 'number' && Number.isFinite(entry['contextWindow']) && entry['contextWindow'] > 0) {
+          this.contextWindow = Math.round(entry['contextWindow'])
+          sawModelWindow = true
+          break
+        }
+      }
+    }
+    const rawUsage = ev['usage'] as Record<string, number> | undefined
+    const t = rawUsage && typeof rawUsage === 'object' ? totals(rawUsage) : undefined
+    const ctxTokens = this.turnContextTokens ?? (t && t.input > 0 ? t.input : null)
+    const win = this.contextWindow ?? null
+    // Avoid emitting a redundant duplicate usage event when `assistant` already reported per-call context tokens
+    // and `result` carries no `modelUsage.contextWindow` update.
+    if (!sawModelWindow && this.turnContextTokens !== undefined) return
+    if (ctxTokens === null && win === null && (!t || (t.input <= 0 && t.output <= 0))) return
+    const pct = ctxTokens !== null && win !== null && win > 0 ? Math.round((ctxTokens / win) * 1000) / 10 : null
+    this.emitter.emit({
+      kind: 'usage',
+      usage: {
+        ...(ctxTokens !== null || win !== null ? { context: { tokens: ctxTokens, contextWindow: win, percent: pct } } : {}),
+        ...(t ? { tokens: t } : {}),
+      },
+    })
+  }
 
   /** Ask the CLI to switch permission mode; a refusal is reconciled in `onLine` (see control_response handling). */
   private requestPermissionMode(target: string, previous: string): void {
@@ -432,8 +478,25 @@ class ClaudeSession implements AdapterSession {
     // A refused `set_permission_mode` (e.g. bypass_not_launched on an older CLI) must not leave the UI showing a mode
     // the CLI is not running: roll the reported mode back to the last one the CLI confirmed and say why.
     if (ev.type === 'control_response') {
-      const r = ev.response as { subtype?: unknown; request_id?: unknown; error?: unknown; error_code?: unknown } | undefined
+      const r = ev.response as { subtype?: unknown; request_id?: unknown; response?: Record<string, unknown>; error?: unknown; error_code?: unknown } | undefined
       const rid = typeof r?.request_id === 'string' ? r.request_id : ''
+      if (this.pendingContextRequests.delete(rid)) {
+        if (r?.subtype === 'success' && r.response && typeof r.response === 'object') {
+          const total = typeof r.response['totalTokens'] === 'number' && Number.isFinite(r.response['totalTokens']) ? Math.round(r.response['totalTokens']) : undefined
+          const max = typeof r.response['maxTokens'] === 'number' && Number.isFinite(r.response['maxTokens']) ? Math.round(r.response['maxTokens']) : undefined
+          const pct = typeof r.response['percentage'] === 'number' && Number.isFinite(r.response['percentage']) ? r.response['percentage'] : undefined
+          if (max !== undefined && max > 0) this.contextWindow = max
+          if (total !== undefined && max !== undefined && max > 0) {
+            this.emitter.emit({
+              kind: 'usage',
+              usage: {
+                context: { tokens: total, contextWindow: max, percent: pct ?? Math.round((total / max) * 1000) / 10 },
+              },
+            })
+          }
+        }
+        return
+      }
       const pending = this.pendingModeRequests.get(rid)
       if (pending !== undefined) {
         this.pendingModeRequests.delete(rid)
@@ -560,10 +623,23 @@ class ClaudeSession implements AdapterSession {
         break
       case 'stream_event':
       case 'assistant': {
-        const message = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
-        if (message?.usage !== undefined && path.length === 0) {
-          const t = totals(message.usage)
-          if (t.input > 0 || t.output > 0) this.emitter.emit({ kind: 'usage', usage: { tokens: t } })
+        const directMsg = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
+        const streamEvent = ev.event as { type?: string; message?: { usage?: Record<string, number> } } | undefined
+        const msgUsage = directMsg?.usage ?? (streamEvent?.type === 'message_start' ? streamEvent.message?.usage : undefined)
+        if (msgUsage !== undefined && path.length === 0) {
+          const t = totals(msgUsage)
+          if (t.input > 0) this.turnContextTokens = t.input
+          if (t.input > 0 || t.output > 0) {
+            const win = this.contextWindow ?? null
+            const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
+            this.emitter.emit({
+              kind: 'usage',
+              usage: {
+                ...(t.input > 0 ? { context: { tokens: t.input, contextWindow: win, percent: pct } } : {}),
+                tokens: t,
+              },
+            })
+          }
         }
         for (const body of this.content.project(ev, path)) {
           if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
@@ -635,11 +711,14 @@ class ClaudeSession implements AdapterSession {
         break
       }
       case 'result': {
+        this.emitResultUsage(ev)
+        this.turnContextTokens = undefined
         this.running = false
         for (const r of this.idleWaiters.splice(0)) r()
         const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
         const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
         this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: classifyFailure(errText), reason: errText } : { kind: 'completed' } })
+        this.requestContextUsage()
         this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()

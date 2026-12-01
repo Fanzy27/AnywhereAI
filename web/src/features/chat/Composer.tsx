@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Activity,
+  AlertCircle,
   Code2,
   Cpu,
   FileCode2,
@@ -9,6 +10,7 @@ import {
   Gauge,
   LayoutList,
   ListPlus,
+  MessageSquare,
   Minimize2,
   Pencil,
   Plug,
@@ -20,6 +22,7 @@ import {
   SquarePen,
   Stethoscope,
   Terminal,
+  Zap,
 } from 'lucide-react'
 import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
@@ -27,11 +30,20 @@ import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
-import { compressImageIfNeeded, fetchAttachmentBlobUrl, uploadAttachment } from '../../lib/api/attachments'
+import {
+  compressImageIfNeeded,
+  extractFilesFromDataTransfer,
+  fetchAttachmentBlobUrl,
+  inferAttachmentMediaType,
+  isImageAttachment,
+  isImageFile,
+  normalizeAttachmentName,
+  uploadAttachment,
+} from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
-import type { AgentModeDecl, SlashCommandDecl } from '../../lib/api/protocol'
+import type { AgentDeliveryCapabilities, AgentModeDecl, DeliveryMode, SlashCommandDecl } from '../../lib/api/protocol'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
-import { errText } from '../live/errors'
+import { errText, formatBytes } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, SelectField, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
@@ -108,6 +120,7 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   onRemove: () => void
 }) {
   const t = useT()
+  const isImg = isImageAttachment(att)
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null)
   const [imgFailed, setImgFailed] = useState(false)
 
@@ -116,7 +129,7 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   }, [att.id, att.ref, att.preview])
 
   useEffect(() => {
-    if (att.kind !== 'image' || att.preview) {
+    if (!isImg || att.preview) {
       setFallbackUrl(null)
       return
     }
@@ -137,7 +150,7 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
       dead = true
       if (localCreated && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(localCreated)
     }
-  }, [att.id, att.kind, att.preview, att.ref])
+  }, [att.id, isImg, att.preview, att.ref])
 
   const src = !imgFailed ? (att.preview || fallbackUrl) : null
   return (
@@ -157,11 +170,16 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   )
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, deliveryCaps, canCompact, disabled, notes, onSend, onAsk, askBusy, interruptBlockedNotice, onDismissInterruptNotice, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
-  busy: boolean; canSteer: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
-  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
+  busy: boolean; canSteer: boolean; deliveryCaps?: AgentDeliveryCapabilities; canCompact?: boolean; disabled: boolean; notes: string[]
+  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean }) => void
+  onAsk?: (question: string) => void
+  askBusy?: boolean
+  interruptBlockedNotice?: { text: string; attachments: UserAttachment[]; message?: string } | null
+  onDismissInterruptNotice?: () => void
+  onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
   /** When set, the attachment button, drag-drop, paste-of-files, and long text paste (>2000 chars → card) are disabled with this string as the tooltip/reason. */
   attachDisabled?: string
@@ -185,6 +203,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   modes?: readonly AgentModeDecl[]
   planMode?: boolean
   modeId?: string
+  permissionTier?: 'read' | 'write' | 'full'
+  permissionEngine?: string
   supportsPlan?: boolean
   includeDocsSkills?: boolean
   onTogglePlan?: (next: boolean) => void
@@ -197,6 +217,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const [mentionIdx, setMentionIdx] = useState(0)
   const ta = useRef<HTMLTextAreaElement>(null)
   const file = useRef<HTMLInputElement>(null)
+  const composerRef = useRef<HTMLDivElement>(null)
   const slashListRef = useRef<HTMLUListElement>(null)
   const [drag, setDrag] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
@@ -209,6 +230,22 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
   const sessionKey = sessionId ?? '__draft__'
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>(() => (canSteer ? 'interrupt' : 'queue'))
+  const [showInterruptNotice, setShowInterruptNotice] = useState(false)
+  const prevBusyRef = useRef(busy)
+  useEffect(() => {
+    if (busy && !prevBusyRef.current) {
+      setDeliveryMode(canSteer ? 'interrupt' : 'queue')
+      setShowInterruptNotice(false)
+    } else if (!busy && prevBusyRef.current) {
+      setShowInterruptNotice(false)
+    }
+    prevBusyRef.current = busy
+  }, [busy, canSteer])
+  useEffect(() => {
+    setDeliveryMode(canSteer ? 'interrupt' : 'queue')
+    setShowInterruptNotice(false)
+  }, [sessionKey, canSteer])
   const sessionDraftsRef = useRef(new Map<string, { draft: Draft; onDraft: (d: Draft) => void }>())
   sessionDraftsRef.current.set(sessionKey, { draft, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
@@ -433,6 +470,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       patchAttachment(localId, {
         id: uploaded.id,
         name: uploaded.name,
+        kind: uploaded.kind,
         mediaType: uploaded.mediaType,
         size: uploaded.size,
         ref: uploaded.ref,
@@ -443,7 +481,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     } catch (e) {
       if (ac.signal.aborted || sessionIdRef.current !== runSessionId || (isApiError(e) && e.code === 'E_ABORTED')) return
       if (!draftRef.current.attachments.some((x) => x.id === localId)) return
-      const msg = isApiError(e) ? errText(t, e.code, e.details) : t('cx.att.uploadFailed')
+      const msg = isApiError(e) ? errText(t, e.code, e.details, e.message) : t('cx.att.uploadFailed')
       patchAttachment(localId, { status: 'error', progress: undefined, error: msg })
       toast(msg, { tone: 'danger' })
     } finally {
@@ -461,17 +499,17 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       const staged: UserAttachment[] = []
       const toUpload: string[] = []
       for (const f of list) {
-        const isImg = f.type.startsWith('image/')
+        const mediaType = inferAttachmentMediaType(f)
+        const isImg = isImageFile(f)
         const limit = isImg ? MAX_LIVE_IMAGE : MAX_LIVE_FILE
-        if (f.size > limit) { toast(t('cx.att.tooBig', { name: f.name }), { tone: 'danger' }); continue }
-        const id = aid()
-        const name = f.name || (isImg ? 'image' : 'file')
         const kind = isImg ? 'image' : 'file'
-        const mediaType = f.type || 'application/octet-stream'
+        const name = normalizeAttachmentName(f.name, mediaType, kind)
+        if (f.size > limit) { toast(t('cx.att.tooBig', { name, max: formatBytes(limit) }), { tone: 'danger' }); continue }
+        const id = aid()
         rawBlobs.current.set(id, { blob: f, kind, name, mediaType, isFile: isImg ? f : undefined })
         void saveDraftBlob(id, { blob: f, kind, name, mediaType })
         let preview: string | undefined
-        if (isImg && typeof URL.createObjectURL === 'function') {
+        if (isImg && mediaType !== 'image/svg+xml' && typeof URL.createObjectURL === 'function') {
           preview = URL.createObjectURL(f)
           ownedBlobUrls.current.add(preview)
         }
@@ -496,15 +534,25 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
     const next: UserAttachment[] = []
     for (const f of list) {
-      const isImg = f.type.startsWith('image/')
-      if (isImg) {
-        const preview = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(f) : undefined
-        if (preview) ownedBlobUrls.current.add(preview)
-        next.push({ id: aid(), name: f.name || 'image', kind: 'image', size: f.size, ...(preview ? { preview } : {}) })
+      const mediaType = inferAttachmentMediaType(f)
+      const isImg = isImageFile(f)
+      const kind = isImg ? 'image' : 'file'
+      const name = normalizeAttachmentName(f.name, mediaType, kind)
+      if (mediaType === 'image/svg+xml') {
+        toast(t('live.err.attachment.blockedMime', { mime: mediaType }), { tone: 'danger' })
         continue
       }
-      if (f.size > MAX_FILE) { toast(t('cx.att.tooBig', { name: f.name }), { tone: 'danger' }); continue }
-      next.push({ id: aid(), name: f.name, kind: 'file', size: f.size, content: await f.text().catch(() => '') })
+      if (isImg) {
+        if (f.size > MAX_LIVE_IMAGE) { toast(t('cx.att.tooBig', { name, max: formatBytes(MAX_LIVE_IMAGE) }), { tone: 'danger' }); continue }
+        const id = aid()
+        void saveDraftBlob(id, { blob: f, kind: 'image', name, mediaType })
+        const preview = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(f) : undefined
+        if (preview) ownedBlobUrls.current.add(preview)
+        next.push({ id, name, kind: 'image', mediaType, size: f.size, ...(preview ? { preview } : {}) })
+        continue
+      }
+      if (f.size > MAX_FILE) { toast(t('cx.att.tooBig', { name, max: formatBytes(MAX_FILE) }), { tone: 'danger' }); continue }
+      next.push({ id: aid(), name, kind: 'file', mediaType, size: f.size, content: await f.text().catch(() => '') })
     }
     if (next.length) {
       const latest = draftRef.current
@@ -519,7 +567,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     const name = t('cx.att.pasted', { n: s.length })
     const blob = new Blob([s], { type: 'text/plain;charset=utf-8' })
     if (blob.size > ATTACHMENT_LIMITS.maxPasteBytes) {
-      toast(t('cx.att.tooBig', { name }), { tone: 'danger' })
+      toast(t('cx.att.tooBig', { name, max: formatBytes(ATTACHMENT_LIMITS.maxPasteBytes) }), { tone: 'danger' })
       return
     }
     if (!isLiveUpload) {
@@ -551,16 +599,96 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const releaseSentAttachments = (sent: UserAttachment[]) => {
     for (const a of sent) {
       if (a.preview) ownedBlobUrls.current.delete(a.preview)
-      void deleteDraftBlob(a.id)
+      if (isLiveUpload) void deleteDraftBlob(a.id)
     }
     rawBlobs.current.clear()
   }
+
+  const dropStateRef = useRef({ addFiles, attachUnavailable, attachReason })
+  dropStateRef.current = { addFiles, attachUnavailable, attachReason }
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    const types = e.dataTransfer?.types
+    if (!types || !Array.from(types).includes('Files')) return
+    e.preventDefault()
+    if (!attachUnavailable) setDrag(true)
+  }
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    setDrag(false)
+  }
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const files = extractFilesFromDataTransfer(e.dataTransfer)
+    if (!files.length) return
+    e.preventDefault()
+    setDrag(false)
+    if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+    void addFiles(files)
+  }
+  // Allow dropping images/files anywhere over the active conversation or draft pane (not just the compact input strip).
+  useEffect(() => {
+    const pane = composerRef.current?.closest('.chat-conv, .chat-draft') as HTMLElement | null
+    if (!pane) return
+    const ignoreTarget = (target: EventTarget | null) =>
+      target instanceof Element && Boolean(target.closest('.chat-composer, [role="dialog"], .modal, .sheet'))
+    const onOver = (e: DragEvent) => {
+      if (ignoreTarget(e.target)) return
+      const types = e.dataTransfer?.types
+      if (!types || !Array.from(types).includes('Files')) return
+      e.preventDefault()
+      if (!dropStateRef.current.attachUnavailable) setDrag(true)
+    }
+    const onLeave = (e: DragEvent) => {
+      if (pane.contains(e.relatedTarget as Node | null)) return
+      setDrag(false)
+    }
+    const onPaneDrop = (e: DragEvent) => {
+      if (ignoreTarget(e.target)) return
+      const files = extractFilesFromDataTransfer(e.dataTransfer)
+      if (!files.length) return
+      e.preventDefault()
+      setDrag(false)
+      const st = dropStateRef.current
+      if (st.attachUnavailable) { toast(st.attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+      void st.addFiles(files)
+    }
+    pane.addEventListener('dragover', onOver)
+    pane.addEventListener('dragleave', onLeave)
+    pane.addEventListener('drop', onPaneDrop)
+    return () => {
+      pane.removeEventListener('dragover', onOver)
+      pane.removeEventListener('dragleave', onLeave)
+      pane.removeEventListener('drop', onPaneDrop)
+    }
+  }, [phone, sessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const run = (e: Entry) => { e.run() }
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
   const hasUploading = attachments.some((a) => a.status === 'uploading')
   const hasUploadError = attachments.some((a) => a.status === 'error')
-  const submit = (when?: 'now' | 'after_turn') => {
+  const effectiveAgentLabel = agentLabel || name
+  const askModesText = (deliveryCaps?.askModes?.length ? deliveryCaps.askModes : ['digest']).join(' / ')
+  const supportsInterrupt = deliveryCaps ? deliveryCaps.interrupt : canSteer
+  const canUseAsk = Boolean(onAsk)
+  const effectiveBusyMode: DeliveryMode = deliveryMode === 'ask' && !canUseAsk
+    ? (supportsInterrupt ? 'interrupt' : 'queue')
+    : deliveryMode
+
+  const dismissInterruptNotice = () => {
+    setShowInterruptNotice(false)
+    onDismissInterruptNotice?.()
+  }
+
+  const submitStopAndSend = () => {
+    const pendingText = text.trim() || interruptBlockedNotice?.text || ''
+    const pendingAtts = attachments.length ? attachments : (interruptBlockedNotice?.attachments ?? [])
+    if ((!pendingText && !pendingAtts.length) || disabled || hasUploading || hasUploadError) return
+    releaseSentAttachments(pendingAtts)
+    dismissInterruptNotice()
+    onSend(pendingText, pendingAtts, 'interrupt', { mode: 'interrupt', stopAndSend: true })
+    commitDraft({ text: '', attachments: [] })
+  }
+
+  const submit = (when?: 'now' | 'after_turn' | 'interrupt') => {
     const v = text.trim()
     if (isLiteralCompact(v) && !disabled) {
       if (!allowCompact) {
@@ -619,12 +747,42 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       }
     }
+    // Side-channel read-only ask while busy: never enters the main turn, never interrupts, never queues.
+    if (busy && when === undefined && effectiveBusyMode === 'ask' && onAsk) {
+      if (!v || disabled || askBusy) return
+      dismissInterruptNotice()
+      onAsk(v)
+      set({ text: '' })
+      return
+    }
     if ((!v && !attachments.length) || disabled || hasUploading || hasUploadError) return
+    if (busy) {
+      const requestedWhen = when ?? (effectiveBusyMode === 'interrupt' ? 'interrupt' : 'after_turn')
+      if (requestedWhen === 'interrupt' && !supportsInterrupt) {
+        // Explicit feedback: never silently queue when the user asks to interrupt a steer=false agent.
+        setShowInterruptNotice(true)
+        return
+      }
+      releaseSentAttachments(attachments)
+      dismissInterruptNotice()
+      if (requestedWhen === 'interrupt') {
+        onSend(v, attachments, 'interrupt', { mode: 'interrupt' })
+      } else {
+        onSend(v, attachments, 'after_turn', { mode: 'queue' })
+      }
+      commitDraft({ text: '', attachments: [] })
+      return
+    }
     releaseSentAttachments(attachments)
-    onSend(v, attachments, when ?? (busy && !canSteer ? 'after_turn' : undefined))
+    dismissInterruptNotice()
+    onSend(v, attachments, when)
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && (!!text.trim() || attachments.length > 0)
+  const canSend = !disabled && !hasUploading && !hasUploadError && (
+    busy && effectiveBusyMode === 'ask'
+      ? (!!text.trim() && !askBusy)
+      : (!!text.trim() || attachments.length > 0)
+  )
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -724,6 +882,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     modeId,
     planActive,
     showPlanControl,
+    permissionTier,
+    engine: permissionEngine,
   })
   const modePicker = modeView.hasModes ? (
     <ModePicker
@@ -752,8 +912,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const desktopEffortName = runtime
     ? (efforts.find((x) => x.id === effortValue) ? effortLabel(efforts.find((x) => x.id === effortValue)!) : '')
     : (engine.efforts ? t(`cx.effort.${prefs.effort}`) : '')
-  const desktopUsage = usage && usage.window > 0 && (!runtime || usage.real === true)
-    ? { used: usage.used, window: usage.window }
+  const desktopUsage = usage && usage.window > 0
+    ? { used: usage.used, window: usage.window, ...(runtime && usage.real === false ? { estimated: true } : {}) }
     : undefined
   const desktopPopover = (
     <ModelPopover
@@ -808,6 +968,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       )}
       {mention && !slash.length && <ul className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx('cx-slash-item', i === mentionIdx && 'is-on')} onMouseMove={() => { if (mentionIdx !== i) setMentionIdx(i) }} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code className="cx-slash-cmd">@</code><span className="cx-slash-desc">{m.label}</span><span className="faint cx-slash-src">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
   </>)
+  const firstAttError = attachments.find((a) => a.status === 'error')
   const quoteAndFiles = (<>
         {quote && (
           <div className="cx-reply-quote" role="note">
@@ -827,12 +988,164 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             ))}
           </div>
         )}
+        {firstAttError && (
+          <div className="cx-att-error-bar" role="alert">
+            {t('cx.att.errorBanner', { reason: firstAttError.error || t('cx.att.uploadFailed') })}
+          </div>
+        )}
   </>)
+  const deliveryNoticeVisible = Boolean(interruptBlockedNotice) || (busy && !supportsInterrupt && showInterruptNotice)
+  const pendingNoticeText = text.trim() || interruptBlockedNotice?.text || ''
+  const pendingNoticeAtts = attachments.length ? attachments : (interruptBlockedNotice?.attachments ?? [])
+  const canStopAndSendNow = !disabled && !hasUploading && !hasUploadError && (Boolean(pendingNoticeText) || pendingNoticeAtts.length > 0)
+
+  const deliveryBar = busy ? (
+    <div
+      className="cx-delivery-bar"
+      role="group"
+      aria-label={t('cx.delivery.aria')}
+      data-delivery-bar="true"
+      data-delivery-caps={supportsInterrupt ? 'interrupt,queue,ask' : 'queue,ask'}
+      data-active-mode={effectiveBusyMode}
+    >
+      <div className="cx-delivery-pills">
+        <button
+          type="button"
+          className={cx(
+            'cx-delivery-pill',
+            supportsInterrupt && effectiveBusyMode === 'interrupt' && 'is-active',
+            !supportsInterrupt && 'is-unsupported',
+          )}
+          aria-pressed={supportsInterrupt && effectiveBusyMode === 'interrupt'}
+          data-delivery-mode="interrupt"
+          data-supported={supportsInterrupt ? 'true' : 'false'}
+          title={supportsInterrupt ? t('cx.delivery.interruptHint') : t('cx.delivery.interruptUnsupportedHint', { name: effectiveAgentLabel })}
+          onClick={() => {
+            if (supportsInterrupt) {
+              setDeliveryMode('interrupt')
+              dismissInterruptNotice()
+            } else {
+              setShowInterruptNotice(true)
+            }
+          }}
+        >
+          <Zap size={12} strokeWidth={2} aria-hidden />
+          <span>{t('cx.delivery.interrupt')}</span>
+        </button>
+        <button
+          type="button"
+          className={cx('cx-delivery-pill', effectiveBusyMode === 'queue' && 'is-active')}
+          aria-pressed={effectiveBusyMode === 'queue'}
+          data-delivery-mode="queue"
+          data-supported="true"
+          title={t('cx.delivery.queueHint')}
+          onClick={() => {
+            setDeliveryMode('queue')
+            dismissInterruptNotice()
+          }}
+        >
+          <ListPlus size={12} strokeWidth={2} aria-hidden />
+          <span>{t('cx.delivery.queue')}</span>
+        </button>
+        {canUseAsk && (
+          <button
+            type="button"
+            className={cx('cx-delivery-pill', effectiveBusyMode === 'ask' && 'is-active')}
+            aria-pressed={effectiveBusyMode === 'ask'}
+            data-delivery-mode="ask"
+            data-supported="true"
+            title={t('cx.delivery.askHint', { modes: askModesText })}
+            onClick={() => {
+              setDeliveryMode('ask')
+              dismissInterruptNotice()
+            }}
+          >
+            <MessageSquare size={12} strokeWidth={2} aria-hidden />
+            <span>{t('cx.delivery.ask')}</span>
+          </button>
+        )}
+      </div>
+      <span className="cx-delivery-cap-note" title={supportsInterrupt ? t('cx.delivery.caps.all') : t('cx.delivery.caps.noInterrupt')}>
+        {supportsInterrupt ? t('cx.delivery.caps.all') : t('cx.delivery.caps.noInterrupt')}
+      </span>
+    </div>
+  ) : null
+
+  const deliveryNotice = deliveryNoticeVisible ? (
+    <div className="cx-delivery-notice" role="status" data-interrupt-unsupported="true">
+      <div className="cx-delivery-notice-head">
+        <AlertCircle size={14} aria-hidden className="cx-delivery-notice-ic" />
+        <span className="cx-delivery-notice-title">{t('cx.delivery.unsupportedTitle', { name: effectiveAgentLabel })}</span>
+        <button type="button" className="cx-icon" aria-label={t('cx.delivery.askDismiss')} onClick={dismissInterruptNotice}>
+          <X size={13} aria-hidden />
+        </button>
+      </div>
+      <p className="cx-delivery-notice-body">{interruptBlockedNotice?.message || t('cx.delivery.unsupportedBody')}</p>
+      <div className="cx-delivery-notice-actions">
+        <button
+          type="button"
+          className="cx-delivery-act is-primary"
+          data-action="stop-and-send"
+          disabled={!canStopAndSendNow}
+          onClick={submitStopAndSend}
+        >
+          {t('cx.delivery.stopAndSend')}
+        </button>
+        <button
+          type="button"
+          className="cx-delivery-act"
+          data-action="use-queue"
+          onClick={() => {
+            setDeliveryMode('queue')
+            const blocked = interruptBlockedNotice
+            dismissInterruptNotice()
+            if (blocked && (blocked.text.trim() || blocked.attachments.length)) {
+              releaseSentAttachments(blocked.attachments)
+              onSend(blocked.text, blocked.attachments, 'after_turn', { mode: 'queue' })
+              commitDraft({ text: '', attachments: [] })
+            }
+          }}
+        >
+          {t('cx.delivery.useQueue')}
+        </button>
+        {canUseAsk && (
+          <button
+            type="button"
+            className="cx-delivery-act"
+            data-action="use-ask"
+            onClick={() => {
+              setDeliveryMode('ask')
+              const blocked = interruptBlockedNotice
+              dismissInterruptNotice()
+              if (blocked?.text.trim() && onAsk) {
+                onAsk(blocked.text.trim())
+                set({ text: '' })
+              }
+            }}
+          >
+            {t('cx.delivery.useAsk')}
+          </button>
+        )}
+      </div>
+    </div>
+  ) : null
+
+  const busySubmitLabel = effectiveBusyMode === 'ask'
+    ? (askBusy ? t('cx.delivery.askLoading') : t('cx.delivery.askSend'))
+    : effectiveBusyMode === 'interrupt' && supportsInterrupt
+      ? t('cx.queue.steerLabel')
+      : t('cx.queue.add')
+  const busySubmitTitle = effectiveBusyMode === 'ask'
+    ? t('cx.delivery.askHint', { modes: askModesText })
+    : effectiveBusyMode === 'interrupt' && supportsInterrupt
+      ? t('cx.delivery.interruptHint')
+      : t('cx.delivery.queueHint')
+
   const input = (
-<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
+<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={busy && effectiveBusyMode === 'ask' ? t('cx.delivery.askPlaceholder', { name: effectiveAgentLabel }) : t('chat.workspace.placeholder')}
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files)
+            const files = extractFilesFromDataTransfer(e.clipboardData)
             if (files.length) {
               e.preventDefault()
               if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
@@ -931,8 +1244,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       </div>
     ) : null
     return (
-      <div className="chat-composer cx-composer ph-composer" data-plan-mode={planActive ? 'true' : undefined} data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}>
+      <div
+        ref={composerRef}
+        className="chat-composer cx-composer ph-composer"
+        data-plan-mode={planActive ? 'true' : undefined}
+        data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
         {lists}
+        {deliveryNotice}
+        {deliveryBar}
         <div className="ph-input-row">
           <input
             ref={file}
@@ -951,7 +1274,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             type="button"
             className="ph-round"
             aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
-            title={attachReason || t('cx.ph.attach')}
+            title={attachReason || t('cx.att.addHint')}
             aria-disabled={attachUnavailable || undefined}
             onClick={() => {
               if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
@@ -975,7 +1298,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
                 </button>
               )}
               {busy && !canSend && !hasUploading && !hasUploadError && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
-                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.add')) : t('chat.send')} title={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.addHint')) : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
+                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? busySubmitLabel : t('chat.send')} title={busy ? busySubmitTitle : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
                 : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
                 : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
             </div>
@@ -984,6 +1307,14 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         <Overlay open={optsOpen} onClose={() => setOptsOpen(false)} title={t('cx.ph.options')}>
           <div className="ph-opts">
             {runtime ? <>
+              {desktopUsage && optRow(
+                t('cx.pref.context'),
+                <span className="ph-opt-static">
+                  {desktopUsage.used > 0
+                    ? `${desktopUsage.estimated ? '~' : ''}${desktopUsage.used >= 1_000_000 ? `${(desktopUsage.used / 1_000_000).toFixed(1)}M` : desktopUsage.used >= 1_000 ? `${(desktopUsage.used / 1_000).toFixed(desktopUsage.used >= 100_000 ? 0 : 1)}K` : desktopUsage.used} / ${desktopUsage.window >= 1_000_000 ? `${(desktopUsage.window / 1_000_000).toFixed(1)}M` : `${Math.round(desktopUsage.window / 1_000)}K`} (${Math.min(100, Math.round((desktopUsage.used / desktopUsage.window) * 100))}%)`
+                    : (desktopUsage.window >= 1_000_000 ? `${(desktopUsage.window / 1_000_000).toFixed(1)}M` : `${Math.round(desktopUsage.window / 1_000)}K`)}
+                </span>,
+              )}
               {optRow(t('cx.ph.model'), modelSelect ?? <span className="ph-opt-static">{liveModel ?? '—'}</span>)}
               {effortSelect && optRow(t('cx.ph.effort'), effortSelect)}
               {!modeView.hasModes && (permissionControl ? optRow(t('cx.ph.permission'), permissionControl) : runtime.permission ? optRow(t('cx.ph.permission'), <span className="ph-opt-static">{runtime.permission}</span>) : null)}
@@ -1006,21 +1337,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   return (
     <div
+      ref={composerRef}
       className="chat-composer cx-composer"
       data-plan-mode={planActive ? 'true' : undefined}
       data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}
-      onDragOver={(e) => { if (attachUnavailable) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }}
-      onDragLeave={() => setDrag(false)}
-      onDrop={(e) => {
-        e.preventDefault()
-        setDrag(false)
-        if (!e.dataTransfer.files.length) return
-        if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
-        void addFiles(e.dataTransfer.files)
-      }}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
     >
       {lists}
+      {deliveryNotice}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
+        {deliveryBar}
         {quoteAndFiles}
         {input}
         <div className="chat-box-row cx-box-row">
@@ -1040,7 +1368,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           <IconButton
             icon={Plus}
             label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.att.add')}
-            title={attachReason || t('cx.att.add')}
+            title={attachReason || t('cx.att.addHint')}
             aria-disabled={attachUnavailable || undefined}
             onClick={() => {
               if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
@@ -1064,13 +1392,13 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           {!runtime && SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
           {desktopPopover}
           {busy && <IconButton className="chat-submit" icon={Square} label={t('chat.stop')} onClick={onStop} />}
-          {busy && canSteer && !slash.length && (
+          {busy && canSteer && effectiveBusyMode === 'interrupt' && !slash.length && (
             <button type="button" className={cx('cx-queue-submit', canSend && 'is-ready')} aria-label={t('cx.queue.add')} title={t('cx.queue.addHint')} disabled={!canSend} onClick={() => submit('after_turn')}>
               <ListPlus size={13} strokeWidth={2} aria-hidden />
               <span>{t('cx.queue.short')}</span>
             </button>
           )}
-          {(!busy || canSend || canSteer) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.add')) : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.addHint')) : t('chat.enterHint')} />}
+          {(!busy || canSend || canSteer) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? busySubmitLabel : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? busySubmitTitle : t('chat.enterHint')} />}
         </div>
       </div>
       {confirm}

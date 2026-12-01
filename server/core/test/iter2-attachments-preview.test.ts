@@ -432,6 +432,41 @@ test('Attachments: dotfile .env extension fallback and empty Content-Type header
     req.end(Buffer.from('print("hi")\n', 'utf8'))
   })
   assert.equal(badCtRes.status, 415)
+
+  // AVIF image is allowed and served inline
+  const avifUp = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${clientWrite.token}`,
+      'content-type': 'image/avif',
+      'x-attachment-name': 'photo.avif',
+      'x-attachment-kind': 'image',
+    },
+    body: Buffer.from('fake-avif-bytes'),
+  })
+  assert.equal(avifUp.status, 201)
+  const avifAtt = ((await avifUp.json()) as { attachment: any }).attachment
+  assert.equal(avifAtt.mediaType, 'image/avif')
+  assert.equal(avifAtt.kind, 'image')
+  const avifDl = await fetch(`${env.base}${avifAtt.ref}`, { headers: { authorization: `Bearer ${clientRead.token}` } })
+  assert.equal(avifDl.status, 200)
+  assert.equal(avifDl.headers.get('content-disposition'), 'inline')
+
+  // Image uploaded with generic octet-stream + x-attachment-kind: file promotes to kind='image' and image/jpeg
+  const promotedUp = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${clientWrite.token}`,
+      'content-type': 'application/octet-stream',
+      'x-attachment-name': 'camera.JPG',
+      'x-attachment-kind': 'file',
+    },
+    body: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]),
+  })
+  assert.equal(promotedUp.status, 201)
+  const promotedAtt = ((await promotedUp.json()) as { attachment: any }).attachment
+  assert.equal(promotedAtt.mediaType, 'image/jpeg')
+  assert.equal(promotedAtt.kind, 'image')
 })
 
 test('SessionMeta.lastPreview tracks normal sessions and masks private/sensitive sessions', async () => {

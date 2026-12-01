@@ -5,7 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, CandidateDecision, CandidateBatchDecision, ProposalDecision, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, issuesOf, Id, CandidateDecision, CandidateBatchDecision, ProposalDecision, AcceptanceDecision, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
 import { requireScope } from '../auth/service.ts'
@@ -20,7 +20,7 @@ import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
 import type { SourceRow } from '../sources/types.ts'
-import { listProposals, getProposalRow, proposalView, decideProposal, listAcceptances, decideAcceptance, sweepAcceptances } from '../proposals/service.ts'
+import { listProposals, getProposalRow, proposalView, decideProposal, listAcceptances, getAcceptanceView, decideAcceptance, sweepAcceptances } from '../proposals/service.ts'
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
 import { inboxBus } from './inbox-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
@@ -37,7 +37,7 @@ const ProposalQ = z.object({ status: z.string().max(40).optional(), limit: Limit
 const PolicyBody = z.object({ preset: z.enum(['conservative', 'daily', 'hands_off']).optional(), defaultLevel: z.enum(['off', 'approve', 'auto_append', 'auto_all']).optional(), rules: z.array(z.unknown()).max(50).optional(), dailyCap: z.coerce.number().int().min(0).max(1000).optional() })
 const DecideCandidateBody = CandidateDecision
 const DecideProposalBody = ProposalDecision
-const DecideAcceptanceBody = z.object({ action: z.enum(['accept', 'reject']), reason: z.string().max(2000).optional(), note: z.string().max(2000).optional() })
+const DecideAcceptanceBody = AcceptanceDecision
 
 export interface ExtractRouteDeps {
   hub: Hub
@@ -335,11 +335,19 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     return { ok: true, proposal: r.proposal }
   })
 
-  // ── delivery acceptances (gate 2) ──────────────────────────────────────────────────────────────────────
+  // ── delivery & Super Agent acceptances ─────────────────────────────────────────────────────────────────
   app.get('/api/v1/acceptances', async (req) => {
     await client(req)
     const q = parse(z.object({ status: z.string().max(40).optional(), limit: Limit }), req.query)
     return { acceptances: await listAcceptances(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}) }) }
+  })
+
+  app.get('/api/v1/acceptances/:id', async (req) => {
+    await client(req)
+    const id = parse(z.object({ id: Id }), req.params).id
+    const acceptance = await getAcceptanceView(hub.db, id)
+    if (acceptance === undefined) throw new ProtocolError('E_NOT_FOUND', 'acceptance not found')
+    return { acceptance }
   })
 
   app.post('/api/v1/acceptances/:id/decide', async (req) => {
@@ -348,7 +356,13 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const body = parse(DecideAcceptanceBody, req.body)
     const r = await decideAcceptance({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, id, body)
     if (!r.ok) throw new ProtocolError((r.code ?? 'E_INTERNAL') as never, 'acceptance decision failed')
-    return { ok: true }
+    return {
+      ok: true,
+      ...(r.acceptance !== undefined ? { acceptance: r.acceptance } : {}),
+      wakeEnqueued: r.wakeEnqueued === true,
+      ...(r.wakeId !== undefined ? { wakeId: r.wakeId } : {}),
+      ...(r.targetAgentId !== undefined ? { targetAgentId: r.targetAgentId } : {}),
+    }
   })
 
   // ── the monitor itself: status + recent activity (shown in the Sources screen, never in Chat) ──────────

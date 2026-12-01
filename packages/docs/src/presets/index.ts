@@ -7,7 +7,7 @@ import { student } from './student.ts'
 
 export type { PackDef, PackId, PackNode, L10n } from './types.ts'
 export { md, F3 } from './types.ts'
-export { memorySeed, journalSeed, projectSeed } from './shared.ts'
+export { memorySeed, journalSeed, projectSeed, lifeSeed, LIFE_NAV_ENTRY } from './shared.ts'
 export { general, researcher, developer, student }
 export const DEFAULT_PACK: PackId = 'general'
 export const PACKS: readonly PackDef[] = Object.freeze([general, researcher, developer, student])

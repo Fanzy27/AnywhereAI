@@ -12,7 +12,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { copyText } from '../../lib/clipboard'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2 } from 'lucide-react'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, MessageSquare, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
 import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
@@ -43,12 +43,12 @@ import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../..
 import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
-import { ImportSessionModal } from '../../features/chat/ImportSession'
+import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
 import { computeFloatingMenuPosition, computeProjectSidebarModel, parseSidebarViewPref, resolveBotDisplayState, resolveDeviceAgentRowIssue, resolveDeviceGroupPresence, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
 import { chatListSessions, collectProjectBotIds, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent } from '../../features/chat/botUi'
-import { useAgentCatalog } from '../../lib/api/catalog'
+import { modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
 import { projectsApi } from '../../lib/api/projects'
@@ -66,7 +66,8 @@ import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch, markLiveSessionRead } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch, patchAgentPreferences, markLiveSessionRead, type LiveSendOptions, type SessionAskResponse } from '../../features/live/useLive'
+import type { AgentDeliveryCapabilities, AskMode } from '../../lib/api/protocol'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
@@ -194,6 +195,11 @@ export default function Page({ param, go }: PageProps) {
   useEffect(() => { setOpenError(null) }, [param])
   const [botOpen, setBotOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+  const [importLaunch, setImportLaunch] = useState<ImportSessionLaunchOpts>({})
+  const openImportModal = (opts: ImportSessionLaunchOpts = {}) => {
+    setImportLaunch(opts)
+    setImportOpen(true)
+  }
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle' } | null>(null)
@@ -249,7 +255,7 @@ export default function Page({ param, go }: PageProps) {
   const runs = useChatRuns({
     lang, activeId: param,
     target: (sid) => { const s = allSessions.find((x) => x.id === sid); const a = agents.find((x) => x.id === s?.agentId); if (!s || !a) return undefined
-      return { kind: a.kind === 'cli' || a.kind === 'device-bot' ? 'cli' : 'plain', name: a.name, plainReply: () => reply(lang, a.kind, a.name), writes: !!s.writes } },
+      return { kind: a.kind === 'cli' || a.kind === 'device-bot' ? 'cli' : 'plain', name: a.name, plainReply: () => reply(lang, a.kind, a.name), writes: !!s.writes, agentId: a.id } },
     busyElsewhere: (sid) => { const s = allSessions.find((x) => x.id === sid); return !!s && s.state === 'running' && s.agentId !== 'ag_chief' && !hasRunRef.current(sid) },
     onTouch: touch,
     baseEvents: (sid) => { const s = allSessions.find((x) => x.id === sid); return s ? chatToEvents(base(s)) : [] },
@@ -574,7 +580,8 @@ export default function Page({ param, go }: PageProps) {
     if (liveOn) { createLiveSession({ agentId: a.id, ...(cwd ? { cwd } : {}), noProject, ...(permissionMode ? { permissionMode } : {}), ...(title ? { title } : {}) }, a); return }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
     const prior = sessions.filter(s=>s.agentId===a.id).sort((a,b)=>b.lastAt.localeCompare(a.lastAt))[0]
-    const mode = permissionMode ?? prior?.permissionMode ?? a.defaultPermission ?? 'full'
+    const savedAgentPref = runs.data.agentPrefs[a.id]
+    const mode = permissionMode ?? savedAgentPref?.permission ?? prior?.permissionMode ?? a.defaultPermission ?? 'full'
     const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd ?? prior?.cwd, state: 'idle', startedBy: 'you', writes: writes ?? mode !== 'read', permissionMode:mode, lastAt: localIso(new Date(previous + 1000)) }
     setCreated((c) => [...c, s]); setShowNavigation(false); goChatSession(s.id)
   }
@@ -826,7 +833,7 @@ export default function Page({ param, go }: PageProps) {
             if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
             else setCreated((c) => c.map((s) => (s.id === selected.id ? { ...s, title } : s)))
           }}
-          onSessionsChanged={() => { void liveSessions.refresh() }}
+          onSessionsChanged={() => { void liveSessions.refresh(); void liveAgents.refresh() }}
           go={go}
           onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
@@ -837,7 +844,7 @@ export default function Page({ param, go }: PageProps) {
           onArchive={() => void archiveSelected()} />
   ) : null
   const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
-    onImportSessions={liveOn ? () => setImportOpen(true) : undefined}
+    onImportSessions={liveOn ? (opts) => openImportModal(opts) : undefined}
     onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
   const projectModalEl = liveOn ? (
     <ProjectModal
@@ -877,11 +884,20 @@ export default function Page({ param, go }: PageProps) {
   const importModal = liveOn ? (
     <ImportSessionModal
       open={importOpen}
-      onClose={() => setImportOpen(false)}
+      initialDeviceId={importLaunch.deviceId}
+      initialAgentId={importLaunch.agentId}
+      afterAgentConnect={importLaunch.afterAgentConnect}
+      onClose={() => { setImportOpen(false); setImportLaunch({}) }}
       onImported={(sid) => {
         void Promise.all([liveSessions.refresh(), liveProjects.refresh()]).then(async () => {
           if (hub) await ensureSnapshot(hubKey(hub), sid).catch(() => undefined)
           go('chat', sid)
+        })
+      }}
+      onBatchImported={(sids) => {
+        void Promise.all([liveSessions.refresh(), liveProjects.refresh()]).then(async () => {
+          if (hub && sids[0]) await ensureSnapshot(hubKey(hub), sids[0]).catch(() => undefined)
+          if (sids[0]) go('chat', sids[0])
         })
       }}
     />
@@ -1113,7 +1129,7 @@ export default function Page({ param, go }: PageProps) {
           onRenameProject={(p, next) => void renameProjectById(p, next)}
           onArchiveProject={(p) => setArchiveProjTarget(p)}
           onSetSessionProject={liveOn ? (sid, pid) => void assignSessionProject(sid, pid) : undefined}
-          onImportExternal={liveOn ? () => setImportOpen(true) : undefined}
+          onImportExternal={liveOn ? () => openImportModal() : undefined}
           onSyncExternal={liveOn ? (sid) => void syncExternalSession(sid) : undefined}
           pinned={pinned}
           onPin={togglePin}
@@ -2072,6 +2088,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   )
   // Composer takeover: which pending request the user folded away (null = expanded). A new request expands.
   const [foldedDecision, setFoldedDecision] = useState<string | null>(null)
+  const [askBusy, setAskBusy] = useState(false)
+  const [sideAsk, setSideAsk] = useState<SessionAskResponse | null>(null)
+  const [interruptBlockedNotice, setInterruptBlockedNotice] = useState<{ text: string; attachments: UserAttachment[]; message?: string } | null>(null)
+  useEffect(() => {
+    setSideAsk(null)
+    setInterruptBlockedNotice(null)
+  }, [sid])
   // Optimistic send: bubble + ticking "working" header appear the instant send is pressed, before the hub/device react.
   // `turnBase` + `priorTurns` identify the turn this send creates so its header borrows our send time continuously
   // without restarting, and `anchorNodeId` lets us detect the echoed user message synchronously (no 1-frame double bubble).
@@ -2184,8 +2207,27 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     [sendMark, showPendingHeader, showPendingBubble],
   )
   const extBusy = !running && liveState === 'running' && !isBot(agent)
+  const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
-  const supportsLiveSteer = agent.steer !== undefined ? agent.steer : (bareAgentId === 'claude' || bareAgentId === 'codex')
+  const supportsLiveSteer = agent.delivery?.interrupt !== undefined
+    ? agent.delivery.interrupt
+    : agent.steer !== undefined
+      ? agent.steer
+      : (bareAgentId === 'claude' || bareAgentId === 'codex')
+  const deliveryCaps = useMemo<AgentDeliveryCapabilities>(() => {
+    const canInt = cli && (!liveOn || supportsLiveSteer)
+    const askModes: AskMode[] = agent.delivery?.askModes?.length
+      ? agent.delivery.askModes
+      : (agent.askModes?.length ? agent.askModes : ['digest'])
+    return {
+      modes: canInt ? ['interrupt', 'queue', 'ask'] : ['queue', 'ask'],
+      interrupt: canInt,
+      queue: agent.delivery?.queue ?? true,
+      ask: true,
+      askModes,
+      stopAndSend: !canInt,
+    }
+  }, [agent.askModes, agent.delivery, cli, liveOn, supportsLiveSteer])
   const isBusy = running || extBusy || showPendingHeader
   const effectiveMeta = ls.meta ?? ls.pendingMeta
   const sessionCwd = effectiveMeta?.cwd ?? session.cwd
@@ -2219,8 +2261,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         at: item.enqueuedAt ?? Date.now(),
       }))
     : runs.data.queue[sid] ?? []
-  const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
-  const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
+  const prefs = runs.data.prefs[sid] ?? runs.data.agentPrefs[agent.id] ?? defaultPrefs(!!session.writes)
   const runtimeInfo = useMemo(() => {
     for (let i = tr.nodes.length - 1; i >= 0; i--) {
       const n = tr.nodes[i]!
@@ -2237,25 +2278,45 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
   const isBotAgent = isBot(agent)
   const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
-  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
-  const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
-  const usage = hasRealUsage
-    ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
-    : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
   const catalog = useAgentCatalog(liveOn && agent.deviceId && deviceOnline ? agent.id : undefined, agent.deviceId)
   const liveModelValue = effectiveMeta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
   const liveEffortValue = effectiveMeta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
+  const catalogWindow = liveOn ? modelOf(catalog.data, liveModelValue)?.contextWindow : undefined
+  const window_ = catalogWindow ?? engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
+  const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
+  const usage = hasRealUsage
+    ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
+    : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   const catalogNote = !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
   const configureSession = (patch: { model?: string; effort?: string; modeId?: string }) => {
-    if ((patch.model !== undefined || patch.effort !== undefined) && catalog.data && !catalog.data.canSwitch) { toast(t('cx.model.nextSession')); return }
-    const body = patch.modeId !== undefined ? { ...patch, planMode: patch.modeId === 'plan' } : patch
+    if ((patch.model !== undefined || patch.effort !== undefined) && catalog.data && !catalog.data.canSwitch) {
+      if (agent.deviceId) {
+        const target = patch.model !== undefined ? catalog.data.models.find((m) => m.id === patch.model) : undefined
+        const dropStaleEffort = patch.model !== undefined && patch.effort === undefined && Boolean(liveEffortValue)
+          && Boolean(target) && (!target!.efforts?.length || !target!.efforts.some((e) => e.id === liveEffortValue))
+        void patchAgentPreferences(agent.id, agent.deviceId, {
+          ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort } : (dropStaleEffort ? { effort: null } : {})),
+        }).catch(() => undefined)
+      }
+      toast(t('cx.model.nextSession'))
+      return
+    }
+    const targetModel = patch.model !== undefined ? catalog.data?.models.find((m) => m.id === patch.model) : undefined
+    const dropStaleEffort = patch.model !== undefined && patch.effort === undefined && Boolean(liveEffortValue)
+      && Boolean(targetModel) && (!targetModel!.efforts?.length || !targetModel!.efforts.some((e) => e.id === liveEffortValue))
+    const body = {
+      ...patch,
+      ...(dropStaleEffort ? { effort: null } : {}),
+      ...(patch.modeId !== undefined ? { planMode: patch.modeId === 'plan' } : {}),
+    }
     void patchSession(sid, body)
       .then(() => { if (patch.model !== undefined || patch.effort !== undefined) void catalog.refresh(); onSessionsChanged() })
       .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
   }
   const togglePlan = (next: boolean) => {
-    if (!liveOn) { runs.setPrefs(sid, !!session.writes, { plan: next }); return }
+    if (!liveOn) { runs.setPrefs(sid, !!session.writes, { plan: next }, agent.id); return }
     if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
     if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
     void patchSession(sid, { planMode: next, ...(!next && liveModeId === 'plan' ? { modeId: null } : {}) })
@@ -2328,7 +2389,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
-  const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => {
+  const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: LiveSendOptions) => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const wireAttachments = liveOn ? toWireAttachments(attachments) : []
     const body = liveOn ? (quote + text).trim() : quote + (text || attachments.map((a) => a.name).join(', '))
@@ -2340,7 +2401,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     if (liveOn) {
       const sentAt = Date.now()
       const inputId = crypto.randomUUID()
-      const markOptimistic = !running && !showPendingHeader && when !== 'after_turn'
+      const effectiveWhen = when ?? 'now'
+      const markOptimistic = !running && !showPendingHeader && effectiveWhen !== 'after_turn'
       if (markOptimistic) {
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
         // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
@@ -2360,19 +2422,26 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         })
       }
       const restoreDraftOnFail = () => {
-        if (when === 'after_turn') return
+        if (effectiveWhen === 'after_turn') return
         const curDraft = draftRef.current
         if (!curDraft.text.trim() && curDraft.attachments.length === 0) {
           runs.setDraft(sid, { text: body || text, attachments })
         }
       }
-      ls.send(body, when ?? 'now', wireAttachments.length ? wireAttachments : undefined, inputId).then((r) => {
-        if (r.landed === 'queue') {
+      ls.send(body, effectiveWhen, wireAttachments.length ? wireAttachments : undefined, inputId, opts).then((r) => {
+        setInterruptBlockedNotice(null)
+        if (r.stopAndSent) {
+          if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          toast(t('cx.delivery.stopAndSentToast'))
+        } else if (r.landed === 'queue') {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('chat.queued.toast'))
         } else if (r.landed === 'rejected') {
           restoreDraftOnFail()
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          if (r.code === 'E_INTERRUPT_UNSUPPORTED') {
+            setInterruptBlockedNotice({ text: body || text, attachments, ...(r.reason ? { message: r.reason } : {}) })
+          }
           toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' })
         }
         onSessionsChanged()
@@ -2380,17 +2449,49 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         .catch((e) => {
           restoreDraftOnFail()
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          if (isApiError(e) && e.code === 'E_INTERRUPT_UNSUPPORTED') {
+            setInterruptBlockedNotice({ text: body || text, attachments, message: e.message || t('cx.delivery.unsupportedBody') })
+            toast(errText(t, e.code), { tone: 'danger' })
+            return
+          }
           toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
         })
       return
     }
+    if (opts?.stopAndSend && running) runs.stop(sid)
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
+  }
+  const askSide = async (question: string) => {
+    const q = question.trim()
+    if (!q || askBusy) return
+    if (!liveOn) {
+      setSideAsk({
+        sessionId: sid,
+        modeUsed: 'digest',
+        requestedMode: 'auto',
+        availableModes: ['digest'],
+        answerKind: 'model_answer',
+        answer: t('cx.delivery.demoAskReply'),
+        question: q,
+        disclaimer: t('cx.delivery.askMode.digest'),
+      })
+      return
+    }
+    setAskBusy(true)
+    try {
+      const res = await ls.ask(q, 'auto')
+      setSideAsk(res)
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+    } finally {
+      setAskBusy(false)
+    }
   }
   const executeCommand = async (command: string, args: string, attachments: UserAttachment[]) => {
     const lower = command.toLowerCase()
     const matched = liveCommands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
     if (!liveOn) {
-      if (lower === 'plan') { runs.setPrefs(sid, !!session.writes, { plan: !prefs.plan }); return }
+      if (lower === 'plan') { runs.setPrefs(sid, !!session.writes, { plan: !prefs.plan }, agent.id); return }
       if (lower === 'compact') { if (canLiveCompact) runs.compact(sid); return }
       toast(t('cx.cmd.unknown', { command: '/' + command }), { tone: 'danger' })
       return
@@ -2453,30 +2554,73 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     }
   }
 
+  const sideAskCard = sideAsk ? (
+    <div className="cx-side-ask" role="region" aria-label={t('cx.delivery.askCardTitle')} data-side-ask-card="true" data-ask-mode={sideAsk.modeUsed}>
+      <div className="cx-side-ask-head">
+        <MessageSquare size={13} aria-hidden />
+        <span className="cx-side-ask-title">{t('cx.delivery.askCardTitle')}</span>
+        <span className="cx-side-ask-badge">{t(`cx.delivery.askMode.${sideAsk.modeUsed}`)}</span>
+        <span className="grow" />
+        <button type="button" className="cx-icon" aria-label={t('cx.delivery.askDismiss')} onClick={() => setSideAsk(null)}>
+          <X size={13} aria-hidden />
+        </button>
+      </div>
+      <div className="cx-side-ask-q">{sideAsk.question}</div>
+      {sideAsk.answer ? (
+        <div className="cx-side-ask-body">{sideAsk.answer}</div>
+      ) : (
+        <div className="cx-side-ask-body">
+          {sideAsk.basedOn?.runningNow?.query && (
+            <div className="cx-side-ask-running">{t('cx.delivery.askRunningNow', { query: sideAsk.basedOn.runningNow.query })}</div>
+          )}
+          {sideAsk.rollingSummary && <div className="cx-side-ask-summary">{sideAsk.rollingSummary}</div>}
+          {sideAsk.entries && sideAsk.entries.length > 0 ? (
+            <ul className="cx-side-ask-entries">
+              {sideAsk.entries.slice(0, 3).map((e, i) => (
+                <li key={i}>
+                  {e.querySummary ? <span className="cx-side-ask-eq">{e.querySummary}</span> : null}
+                  {(e.replySummary || e.replyExcerpt) ? <span className="cx-side-ask-er">{e.replySummary || e.replyExcerpt}</span> : null}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            !sideAsk.rollingSummary && <div className="cx-side-ask-empty">{t('cx.delivery.askNoEntries')}</div>
+          )}
+        </div>
+      )}
+      <div className="cx-side-ask-foot">{sideAsk.disclaimer}</div>
+    </div>
+  ) : null
+
   const composer = (
-    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
-      // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
-      // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
-      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
-      catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
-      catalogNote={catalogNote} onConfigure={configureSession}
-      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
-      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
-      commands={liveOn ? liveCommands : undefined}
-      modes={liveOn ? liveModes : undefined}
-      planMode={liveOn ? livePlanMode : undefined}
-      modeId={liveOn ? liveModeId : undefined}
-      supportsPlan={supportsPlan}
-      includeDocsSkills={!liveOn || isBotAgent}
-      onTogglePlan={togglePlan}
-      onExecuteCommand={executeCommand}
-      allowNew={!isBotAgent}
-      footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
-        disabled={workspaceDisabled} disabledReason={workspaceReason}
-        lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
-        // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
-        onChange={(cwd) => onCwd(cwd)} /> : (liveOn && isBotAgent && isMcpEligibleBot({ id: mcpWireAgentId(agent), kind: agent.kind, name: agent.name }) ? <ChatMcpAppsTrigger agentId={mcpWireAgentId(agent)} agentName={agent.name} go={go} /> : undefined)}
-      attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
+    <>
+      {sideAskCard}
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+        // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
+        // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
+        runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
+        catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
+        catalogNote={catalogNote} onConfigure={configureSession}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} deliveryCaps={deliveryCaps} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
+        onSend={send} onAsk={askSide} askBusy={askBusy} interruptBlockedNotice={interruptBlockedNotice} onDismissInterruptNotice={() => setInterruptBlockedNotice(null)} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+        commands={liveOn ? liveCommands : undefined}
+        modes={liveOn ? liveModes : undefined}
+        planMode={liveOn ? livePlanMode : undefined}
+        modeId={liveOn ? liveModeId : undefined}
+        permissionTier={liveOn ? (effectiveMeta?.permissionMode ?? session.permissionMode) : undefined}
+        permissionEngine={liveOn ? permissionEngineOf(agent) : undefined}
+        supportsPlan={supportsPlan}
+        includeDocsSkills={!liveOn || isBotAgent}
+        onTogglePlan={togglePlan}
+        onExecuteCommand={executeCommand}
+        allowNew={!isBotAgent}
+        footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
+          disabled={workspaceDisabled} disabledReason={workspaceReason}
+          lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
+          // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
+          onChange={(cwd) => onCwd(cwd)} /> : (liveOn && isBotAgent && isMcpEligibleBot({ id: mcpWireAgentId(agent), kind: agent.kind, name: agent.name }) ? <ChatMcpAppsTrigger agentId={mcpWireAgentId(agent)} agentName={agent.name} go={go} /> : undefined)}
+        attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
+    </>
   )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveCwd = effectiveMeta?.cwd ?? session.cwd
@@ -2604,6 +2748,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         devices={devices}
         visible={inspector.visible}
         onOpenSettings={onOpenProjectSettings}
+        onSessionsChanged={onSessionsChanged}
         go={go}
       />
     ) : (

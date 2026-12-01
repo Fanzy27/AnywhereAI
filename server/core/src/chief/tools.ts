@@ -8,7 +8,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
-  ProtocolError, LIMITS, Id, tierAtLeast, isRetryable, TaskStateSchema, PROJECT_BOT_TOOLS, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliverWhen,
+  ProtocolError, LIMITS, Id, tierAtLeast, isRetryable, TaskStateSchema, PROJECT_BOT_TOOLS, deliveryCapabilitiesOf, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliverWhen, type DeliveryMode,
   type ToolDecl, type ErrorCode,
 } from '@anywhereai/protocol'
 import {
@@ -44,9 +44,9 @@ import { insertCandidates, listCandidates, getCandidate, markCandidate, applyCan
 import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../extract/structure.ts'
 import { findSimilarDocs } from '../extract/dedupe.ts'
 import { completeWindow, windowEvents } from '../extract/windows.ts'
-import { createProposal } from '../proposals/service.ts'
+import { createAcceptance, createProposal, updateAcceptance } from '../proposals/service.ts'
 import { catalogOptions, resolveModelEffort } from '../proposals/model-select.ts'
-import { ProposalTarget, ProposalRisk, SideEffectKind, type AssessmentDraft, type SideEffect } from '@anywhereai/protocol'
+import { ProposalTarget, ProposalRisk, SideEffectKind, type AcceptanceDocLink, type AssessmentDraft, type SideEffect } from '@anywhereai/protocol'
 import { newId } from '../util/ids.ts'
 import { forbiddenTarget, loadPolicy, resolveLevel, autoAppliedToday } from '../extract/policy.ts'
 import { emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from '../extract/notify.ts'
@@ -58,9 +58,16 @@ import { getDoc, AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 import { requestSessionConfirmation } from './confirmations.ts'
 import { localDayStart, localParts, nextDate } from '../digest/daily.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
+import {
+  searchProjectRelatedSessions,
+  formatRelatedExplorationContext,
+  messageAlreadyHasExplorationContext,
+  type RelatedProjectSession,
+} from '../projects/related-sessions.ts'
 
 import type { BrowserService } from '../browser/service.ts'
 export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined; flushWakes?: (() => Promise<void>) | undefined }
+export interface ToolCallMeta { callerBotId?: string | undefined }
 export interface ToolInfo { name: string; description: string; inputSchema: Record<string, unknown>; tier: 'none' | 'read' | 'act' }
 export type ToolOutcome = ({ ok: true } & Record<string, unknown>) | AgentToolError
 
@@ -119,7 +126,7 @@ const CandidateInputItem = z.object({
 const requiredTier = (t: ToolDecl['tier']): PermissionTier | 'never' => (t === 'read' ? 'read' : t === 'never' ? 'never' : 'act')
 
 interface DevRow { id: string; name: string; node_hello: { agents?: AgentDecl[]; tools?: ToolDecl[] } | null }
-interface Ctx { actor: string; principal: Principal; tool: string }
+interface Ctx { actor: string; principal: Principal; tool: string; callerBotId?: string | undefined }
 interface ProjectScope {
   projectId: string
   name: string
@@ -230,11 +237,24 @@ const PermissionPick = {
   mode_id: z.string().min(1).max(120).optional().describe("exact native permission mode for a NEW session (e.g. antigravity 'turbo', claude 'bypassPermissions', codex 'danger-full-access'); omit to inherit project/platform default"),
 }
 type PermissionPickArgs = { permission?: 'read' | 'write' | 'full' | undefined; mode_id?: string | undefined; writes?: boolean | undefined }
-/** Resolve the tier a dispatch asks for: explicit `permission` wins; `writes` stays as the legacy shorthand. */
-function requestedTier(a: PermissionPickArgs): 'read' | 'write' | 'full' | undefined {
+const LegacyWritesField = z.boolean().optional().describe(
+  'Deprecated legacy shorthand (prefer `permission` or omit to inherit project/platform `full` default). `false` forces read-only; `true` only ensures write capability and never downgrades a `full` default to `write`.',
+)
+/**
+ * Resolve the tier a dispatch asks for against an inherited default (project or platform default):
+ * - explicit `permission` always wins;
+ * - legacy `writes: false` explicitly requests read-only (`read`);
+ * - legacy `writes: true` only asks for write capability — it promotes a `read` default to `write`,
+ *   but NEVER downgrades a `full` default to `write` (and leaves `undefined` to `hub.openSession`).
+ */
+function resolveRequestedTier(
+  a: PermissionPickArgs,
+  inheritedDefault?: 'read' | 'write' | 'full',
+): 'read' | 'write' | 'full' | undefined {
   if (a.permission !== undefined) return a.permission
-  if (a.writes === undefined) return undefined
-  return a.writes ? 'write' : 'read'
+  if (a.writes === false) return 'read'
+  if (a.writes === true) return inheritedDefault === 'read' ? 'write' : inheritedDefault
+  return inheritedDefault
 }
 const BypassProjectBotPick = {
   bypass_project_bot_reason: z.string().trim().min(4).max(500).optional()
@@ -302,11 +322,17 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch actual execution work into an agent session (async; posts a real turn into the live session timeline). NEVER use agent_send for side-channel questions, progress checks, or read-only inquiries on a working agent — use agent_digest/session_outline/session_read first, or agent_ask for non-interrupting side-channel questions. For a busy session, use when="after_turn" or "when_idle" for non-urgent follow-ups (only use when="interrupt" when explicitly aborting/redirecting). For Managed Projects, Chief MUST route via project_dispatch; direct CLI agent_send is blocked unless the user explicitly named the executor and bypass_project_bot_reason is provided. Idempotent by request_id. Never pre-empts a write lease.', 'act',
+      t('agent_send', 'Dispatch actual execution work into an agent session (async; posts a real turn into the live session timeline). Before opening session="new" in a project, search project history with project_sessions(query=...) / agent_digest(topic=...) to prefer continuing a suitable session or carry prior exploration summaries (files touched + conclusions) into the dispatch message (or pass reuse_sessions). Three explicit delivery semantics exist: (1) mode="interrupt" / when="interrupt" (real mid-turn steer when capabilities.steer=true like Claude/Codex; REJECTS with E_INTERRUPT_UNSUPPORTED on steer=false agents like Antigravity instead of silently queuing, unless stop_and_send=true on a Chief/bot-started session), (2) mode="queue" / when="after_turn"|"when_idle" (queues without interrupting), (3) side-channel read-only ask -> call agent_ask instead (NEVER use agent_send for side-channel questions or progress checks). Check agent_list / project_board / project_sessions delivery_modes first. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided. Idempotent by request_id. Never pre-empts a write lease.', 'act',
         z.object({ ...Opt, ...ModelPick, session: z.string().min(1).max(200).optional().describe("session id, or 'new'. model/effort apply only when this call opens a new session"), message: z.string().min(1).max(20_000), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(),
-          writes: z.boolean().optional(), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now').describe('Delivery timing: use after_turn or when_idle for non-urgent follow-up to a running session; interrupt forcibly aborts the current turn'), reply_to: z.enum(['chief', 'bot', 'user']).optional(),
+          writes: LegacyWritesField, ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
+          mode: z.enum(['interrupt', 'queue']).optional().describe('Explicit delivery mode: "interrupt" (mid-turn steer if steer=true; rejects with E_INTERRUPT_UNSUPPORTED on steer=false unless stop_and_send=true) or "queue" (after_turn/when_idle, never interrupts). For read-only questions use agent_ask.'),
+          when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).optional().describe('Delivery timing: after_turn or when_idle queues without interrupting; interrupt steers if steer=true or rejects with E_INTERRUPT_UNSUPPORTED if steer=false. On a running steer=false session, omitting queue/after_turn/when_idle rejects with E_INTERRUPT_UNSUPPORTED instead of silently queuing.'),
+          stop_and_send: z.boolean().default(false).describe('Explicit fallback when interrupting a running steer=false session (e.g. Antigravity): stop the current turn first, then send. Allowed only for Chief/bot-started sessions; user-started sessions still require agent_stop confirmation.'),
+          reuse_sessions: z.array(Id).max(5).optional().describe('Optional historical session IDs in this project whose exploration summaries (files touched + conclusions) should be attached when opening a new session.'),
+          auto_reuse_context: z.boolean().optional().describe('For Project Bot new sessions (default true): automatically attach matched historical exploration summaries if the message does not already include them.'),
+          reply_to: z.enum(['chief', 'bot', 'user']).optional(),
           from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), ...BypassProjectBotPick, request_id: RequestId }), (c, a) => this.agentSend(c, a)),
-      t('agent_ask', "Read-only side-channel question (旁路提问) about an existing or running session WITHOUT interrupting, queuing into, or disturbing the working agent. Never posts into the live session timeline and never takes a write lease. Always prefer agent_ask over agent_send whenever you only need an answer, explanation, or status check from an active session (and check agent_digest/session_outline/session_read first for recorded history). mode: auto|fork|snapshot|digest ('digest' returns retrieved entries with no model call). Worker sessions are refused.", 'read',
+      t('agent_ask', "Read-only side-channel question (旁路提问, delivery mode='ask') about an existing or running session WITHOUT interrupting, queuing into, or disturbing the working agent. Never posts into the live session timeline and never takes a write lease. Always prefer agent_ask over agent_send whenever you only need an answer, explanation, or status check from an active session (and check agent_digest/session_outline/session_read first for recorded history). mode: auto|fork|snapshot|digest ('digest' returns retrieved entries with no model call and works for every agent including steer=false). Worker sessions are refused.", 'read',
         z.object({ ...Opt, session: Id.optional(), question: z.string().min(1).max(20_000), mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
           timeout_s: z.number().int().min(1).max(600).default(90), max_reply_chars: z.number().int().min(1).max(20_000).default(2_000), allow_tools: z.boolean().default(false),
           fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'), request_id: RequestId.optional() }), (c, a) => this.agentAsk(c, a)),
@@ -316,7 +342,7 @@ export class ToolRouter {
       t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
       t('session_open', 'Open a new or resumed session on a device (write/full takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
-        z.object({ ...ModelPick, agent: Id.optional(), device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().optional(), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
+        z.object({ ...ModelPick, agent: Id.optional(), device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: LegacyWritesField, ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
           mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), ...BypassProjectBotPick, request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
       t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
         z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
@@ -328,8 +354,28 @@ export class ToolRouter {
       t('task_list', 'List tasks.', 'read', z.object({ state: TaskStateSchema.optional(), open: z.boolean().optional(), limit: z.number().int().min(1).max(100).default(30) }), (c, a) => this.taskList(c, a)),
       t('task_accept', 'Accept a task as done. evidence = digest entry ids and/or short statements; required.', 'act',
         z.object({ task: Id, evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).min(1).max(50), result: z.string().max(20_000).optional() }), (c, a) => this.taskAccept(c, a)),
-      t('review_request', 'Create a durable acceptance card in the user inbox for a task that is in review. Use after checking the bound session result.', 'act',
-        z.object({ task: Id, summary: z.string().min(1).max(4_000), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional() }), (c, a) => this.reviewRequest(c, a)),
+      t('review_request', 'Send a durable plain-language acceptance card to the user inbox (available to Chief/Anywhere, custom Super Agents, and Project Bots; no pre-existing Core task required). Write title, context, criteria, and result in natural human-readable language (avoid internal IDs or jargon) and link the related project, session, and/or Vault docs so the user can click straight in. When the user accepts, rejects, or replies in the inbox, you will be woken up automatically with their decision and reply. Pass `acceptance` (acc_*) to update an existing pending card after addressing a user reply.', 'act',
+        z.object({
+          acceptance: Id.optional().describe('Optional existing pending acceptance card ID (acc_*) to update after addressing a user reply'),
+          task: Id.optional().describe('Optional existing Core task ID (tk_*) to associate with this acceptance card; omit for standalone acceptance cards'),
+          title: z.string().trim().min(1).max(300).optional().describe('Clear plain-language title of what is ready for user acceptance (required when creating a standalone card without task)'),
+          context: z.string().trim().min(1).max(8_000).optional().describe('Plain-language detailed context explaining the background, goal, and what was done so an ordinary user understands at a glance'),
+          criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria in plain language'),
+          done_when: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Alias for criteria: checkable acceptance criteria in plain language'),
+          result: z.string().trim().min(1).max(8_000).optional().describe('Plain-language summary of the delivery & verification result'),
+          summary: z.string().trim().min(1).max(8_000).optional().describe('Alias for result (at least one of result or summary is required when creating a card)'),
+          project: Id.optional().describe('Optional project ID or slug (automatically locked to own project for Project Bots)'),
+          project_id: Id.optional().describe('Alias for project'),
+          session: Id.optional().describe('Optional related execution or conversation session ID (ses_*) so the user can jump straight in'),
+          session_id: Id.optional().describe('Alias for session'),
+          docs: z.array(z.union([
+            z.string().trim().min(1).max(400),
+            z.object({ path: z.string().trim().min(1).max(400), title: z.string().trim().max(200).optional() }).strict(),
+          ])).max(20).optional().describe('Optional related Vault document paths (without .md, e.g. "projects/foo" or { path, title }) so the user can open them directly from the card'),
+          doc_path: z.string().trim().min(1).max(400).optional().describe('Shorthand for a single related Vault doc path'),
+          evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional().describe('Optional verification notes or digest entry IDs'),
+          request_id: RequestId.optional().describe('Optional idempotency key to prevent duplicate acceptance cards on retry'),
+        }), (c, a) => this.reviewRequest(c, a)),
       t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when the content changes.`, 'read',
         z.object({}), () => this.board()),
       // ── server-side browser for the Super Agent (persistent login profile) ─────────────────────────────
@@ -619,10 +665,10 @@ export class ToolRouter {
             })),
           }
         }),
-      t('proposal_create', 'Create an approval proposal in the user inbox when work needs user approval (e.g. high-risk/external actions, ask_all autonomy, or delegating from a source candidate).', 'act',
+      t('proposal_create', 'Create an approval proposal card in the user inbox when work needs user approval (e.g. high-risk/external actions, ask_all autonomy, or delegating from a source candidate). Available to Chief/Anywhere and Project Bots; `candidate` is optional (omit to create a standalone approval proposal directly).', 'act',
         z.object({
-          candidate: Id.optional(),
-          title: z.string().min(1).max(500).optional(),
+          candidate: Id.optional().describe('Optional external source candidate ID (cnd_*); omit to create a standalone approval proposal directly without a source candidate'),
+          title: z.string().min(1).max(500).optional().describe('Plain-language proposal title (required when candidate is omitted)'),
           feasible: z.boolean().default(true),
           reason: z.string().max(2_000).default(''),
           target: z.object({
@@ -832,7 +878,7 @@ export class ToolRouter {
         z.object({
           run_id: Id.describe('run_id provided in the report worker prompt'),
           headline: z.string().min(1).max(300).describe('one-sentence core takeaway (<=80 Chinese chars; also used for notification preview)'),
-          handoff_markdown: z.string().min(1).max(16_000).describe('concise, scannable chat briefing for the user (target 200-450 chars for morning_brief, 250-600 chars for evening_brief/daily_digest, 400-800 chars for weekly/monthly): lead with a bold takeaway, 3-5 short bullets, and actionable decisions; keep full details in Vault docs linked via [[path|title]] (neither a 2-line brush-off nor a wall of text)'),
+          handoff_markdown: z.string().min(1).max(16_000).describe('human-readable, project/mainline-grouped chat briefing for the user (target 200-450 chars for morning_brief, 300-650 chars for evening_brief, 350-750 chars for daily_digest, 400-800 chars for weekly/monthly): lead with a bold takeaway, group items by project/mainline with brief context + cause-and-effect + status + next step so it remains self-explanatory months later, explain jargon/codenames in plain words, and link Vault docs via [[path|title]]'),
           docs_updated: z.array(z.object({
             path: z.string().min(1).max(400),
             title: z.string().max(200).optional(),
@@ -868,9 +914,9 @@ export class ToolRouter {
         z.object({ lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packListCall(c, a)),
       t('pack_diff', 'Diff current Vault documents against a starter pack (missing / modified / same). User-created docs are ignored.', 'read',
         z.object({ pack: z.string().min(1).max(40).optional(), lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packDiffCall(c, a)),
-      t('pack_reset', 'Restore starter pack documents (home, guides, or all-pack-docs). Dry-run unless confirm=true; returns undo_id on commit.', 'act',
+      t('pack_reset', 'Restore or fill missing starter pack documents (home, guides, missing, or all-pack-docs). Dry-run unless confirm=true; returns undo_id on commit.', 'act',
         z.object({
-          scope: z.enum(['home', 'guides', 'all-pack-docs']),
+          scope: z.enum(['home', 'guides', 'missing', 'all-pack-docs']),
           pack: z.string().min(1).max(40).optional(),
           overwrite_starter: z.boolean().default(false),
           confirm: z.boolean().default(false),
@@ -886,7 +932,7 @@ export class ToolRouter {
           agent: Id.optional(),
           device: Id.optional(),
           cwd: z.string().min(1).max(4096).optional(),
-          writes: z.boolean().optional(),
+          writes: LegacyWritesField,
           ...PermissionPick,
           mode: z.enum(['new', 'resume', 'attach']).optional(),
           session: Id.optional(),
@@ -899,8 +945,17 @@ export class ToolRouter {
       // ── Project Mechanism MCP tools (Project Bot + Chief project_dispatch) ─────────────────────────────────
       t('project_board', `L1 overview: read a project board (device online state, effective tier, agents on bound device, top ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} child sessions with concise 1-sentence summaries, waiting approvals, and doc overview). Accepts project id or slug; optional for Project Bots (locked to own project).`, 'read',
         z.object({ project: Id.optional(), project_id: Id.optional() }), (c, a) => this.projectBoardCall(c, a), DRILLDOWN_CAP),
-      t('project_sessions', `L1 index (summaries): list non-worker sessions belonging to a project (capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with privacy masking and concise 1-sentence brief summaries (<=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no raw transcripts). Accepts project id or slug; optional for Project Bots (locked to own project). Call before session_outline / session_read.`, 'read',
-        z.object({ project: Id.optional(), project_id: Id.optional(), active: z.boolean().optional(), agent: Id.optional(), limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS) }), (c, a) => this.projectSessionsCall(c, a), DRILLDOWN_CAP),
+      t('project_sessions', `L1 index & keyword search (summaries + exploration reuse): list non-worker sessions belonging to a project (capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with privacy masking and concise summaries. Pass \`query\` or \`keywords\` (and optionally \`include_archived=true\`) BEFORE opening a new execution session to find related historical sessions that touched the same files/modules/chain (even under a different topic), returning \`files_touched\`, \`key_conclusions\`, \`exploration_summary\`, \`recommended_action\` (\`continue_session\` vs \`reuse_context_in_new\`), and ready-to-paste \`reusable_context\`. Accepts project id or slug; optional for Project Bots (locked to own project).`, 'read',
+        z.object({
+          project: Id.optional(),
+          project_id: Id.optional(),
+          active: z.boolean().optional(),
+          agent: Id.optional(),
+          query: z.string().max(400).optional().describe('Keywords (module, file name, symbol, or pipeline terms) to search related historical sessions across titles, summaries, turns, and files_touched'),
+          keywords: z.array(z.string().trim().min(1).max(80)).max(12).optional().describe('Optional explicit list of search keywords for historical exploration reuse'),
+          include_archived: z.boolean().default(false).describe('When searching by query/keywords, also include archived sessions for exploration-summary reuse (context-only, never auto-resumed)'),
+          limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS),
+        }), (c, a) => this.projectSessionsCall(c, a), DRILLDOWN_CAP),
       t('project_status_update', 'Update a project live status_summary and status_meta (focus, blockers, next_steps). Accepts project id or slug; optional for Project Bots. Refreshes boards, reports, and UI live via SSE.', 'act',
         z.object({
           project: Id.optional(),
@@ -1044,7 +1099,7 @@ export class ToolRouter {
       return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
     }
 
-    if (info.name === 'project_board' || info.name === 'project_sessions' || info.name === 'project_status_update' || info.name === 'project_todo_add') {
+    if (info.name === 'project_board' || info.name === 'project_sessions' || info.name === 'project_status_update' || info.name === 'project_todo_add' || info.name === 'review_request') {
       setPropDefault(props, 'project', scope.projectId, `(locked to ${scope.projectId})`)
       return { ...info, inputSchema: schema }
     }
@@ -1098,7 +1153,7 @@ export class ToolRouter {
   }
 
   /** Run one tool call. Never throws: every failure is a structured error. */
-  async call(name: string, rawArgs: unknown, principal: Principal): Promise<ToolOutcome> {
+  async call(name: string, rawArgs: unknown, principal: Principal, meta?: ToolCallMeta): Promise<ToolOutcome> {
     const def = this.defs.find((x) => x.name === name)
     const actor = principal.kind === 'admin' ? 'admin' : principal.tokenId
     if (!def) return toToolError(new ProtocolError('E_UNSUPPORTED_METHOD', `unknown tool ${name}`))
@@ -1117,7 +1172,10 @@ export class ToolRouter {
     } else if (!(await this.toolAllowed(principal, name))) {
       return toToolError(new ProtocolError('E_TOOL_NOT_DECLARED', `tool ${name} is not granted to this bot`))
     }
-    const ctx: Ctx = { actor, principal, tool: name }
+    const callerBotId = principal.kind === 'admin' || (principal.kind === 'token' && principal.agentId === undefined && principal.projectId === undefined)
+      ? meta?.callerBotId
+      : undefined
+    const ctx: Ctx = { actor, principal, tool: name, ...(callerBotId !== undefined ? { callerBotId } : {}) }
     let status = 'ok'
     let target: string | null = null
     const startedAt = this.now()
@@ -1837,10 +1895,12 @@ export class ToolRouter {
         const state = online ? d.state : 'offline'
         if (a.state && state !== a.state) continue
         const n = counts.get(`${dev.id}|${d.id}`)
+        const delivery = deliveryCapabilitiesOf(d.capabilities)
         out.push({
           id: d.id, name: d.name ?? d.id, kind: d.kind, runtime: d.engine.runtime, model: d.engine.model ?? null, state, device: this.receipt(dev, dev.id),
           ...(scope ? { effective_tier: effTier } : {}),
           sessions: n?.n ?? 0, active_sessions: n?.running ?? 0, fork: d.capabilities.fork, ask_modes: d.capabilities.ask, steer: d.capabilities.steer, queue: d.capabilities.queue.supported,
+          delivery_modes: delivery.modes, delivery_capabilities: snake(delivery) as JsonValue,
           resume: d.capabilities.resume ?? false, capabilities: snake(d.capabilities) as JsonValue,
           ...(online && a.include_models !== false ? { models: await this.modelsOf(dev.id, d.id) as JsonValue } : {}),
         })
@@ -1987,8 +2047,11 @@ export class ToolRouter {
     }
 
     const foldedProjects = [...foldedMap.values()]
+    const agentDelivery = deliveryCapabilitiesOf(decl?.capabilities)
     return {
       device: this.receipt(dev, dev.id),
+      delivery_modes: agentDelivery.modes,
+      can_interrupt: agentDelivery.interrupt,
       sessions: unfolded.map((r) => {
         const brief = r.privacy === 'normal'
           ? (r.brief_summary ? truncateText(r.brief_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : (r.rolling_summary ? truncateText(r.rolling_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : null))
@@ -2000,6 +2063,9 @@ export class ToolRouter {
           state: r.state,
           writes: r.writes,
           queued: r.queued_count,
+          can_interrupt: agentDelivery.interrupt,
+          delivery_modes: agentDelivery.modes,
+          ask_modes: agentDelivery.askModes,
           task_id: r.task_id,
           ...(r.project_id ? { project_id: r.project_id, ...(r.project_name ? { project_name: r.project_name } : {}) } : {}),
           privacy: r.privacy,
@@ -2435,9 +2501,23 @@ export class ToolRouter {
   }
 
   // ── agent_send ────────────────────────────────────────────────────────────────────────────────────────────
-  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when: DeliverWhen; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; mode?: 'interrupt' | 'queue'; when?: DeliverWhen; stop_and_send?: boolean; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
     // `permission` is the explicit tier; when neither `permission` nor `writes` is passed, new sessions inherit project / global ('full') defaults.
-    const explicitTier = requestedTier(a)
+    if (a.mode === 'interrupt' && (a.when === 'after_turn' || a.when === 'when_idle')) {
+      throw new ProtocolError('E_VALIDATION', `conflicting mode="interrupt" and when="${a.when}"`, { field: 'mode' })
+    }
+    if (a.mode === 'queue' && a.when === 'interrupt') {
+      throw new ProtocolError('E_VALIDATION', 'conflicting mode="queue" and when="interrupt"', { field: 'mode' })
+    }
+    if (a.stop_and_send === true && (a.mode === 'queue' || a.when === 'after_turn' || a.when === 'when_idle')) {
+      throw new ProtocolError('E_VALIDATION', 'stop_and_send=true only applies to interrupt delivery, not queue (after_turn/when_idle)', { field: 'stop_and_send' })
+    }
+    let effectiveWhen: DeliverWhen = a.mode === 'interrupt'
+      ? 'interrupt'
+      : a.mode === 'queue'
+        ? (a.when === 'when_idle' ? 'when_idle' : 'after_turn')
+        : (a.when ?? 'now')
+    const rawWrites = a.writes
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
@@ -2542,7 +2622,7 @@ export class ToolRouter {
       }
       // 3) session selection when none was named: task hit -> same cwd idle -> new
       const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || agentId === scope.defaultAgentId))
-      const desiredTierForNew = explicitTier ?? scope?.defaultPermission
+      const desiredTierForNew = resolveRequestedTier({ permission: a.permission, writes: rawWrites }, scope?.defaultPermission)
       const desiredModeIdForNew =
         a.mode_id ??
         (matchesScopeDefaultAgent &&
@@ -2559,9 +2639,16 @@ export class ToolRouter {
           const reused = await this.session(hit.id)
           // An explicit tier/mode (or project default tier when reusing by cwd) must not silently downgrade a session.
           const reusedTier = reused.permission_mode ?? (reused.writes ? 'write' : 'read')
-          const tierFilter = explicitTier ?? (byTask ? undefined : scope?.defaultPermission)
+          const tierMatches =
+            a.permission !== undefined
+              ? reusedTier === a.permission
+              : rawWrites === false
+                ? reusedTier === 'read'
+                : rawWrites === true
+                  ? reusedTier !== 'read' && (byTask !== undefined || scope?.defaultPermission === undefined || reusedTier === scope.defaultPermission)
+                  : byTask !== undefined || scope?.defaultPermission === undefined || reusedTier === scope.defaultPermission
           const modeFilter = a.mode_id ?? (byTask ? undefined : desiredModeIdForNew)
-          if ((tierFilter === undefined || reusedTier === tierFilter) && (modeFilter === undefined || reused.mode_id === modeFilter)) {
+          if (tierMatches && (modeFilter === undefined || reused.mode_id === modeFilter)) {
             sess = reused
           }
         }
@@ -2608,10 +2695,64 @@ export class ToolRouter {
         if (scope.defaultEffort) pick.effort = scope.defaultEffort
       }
       const effectiveNewWrites = desiredTierForNew !== undefined ? desiredTierForNew !== 'read' : (a.writes ?? true)
+      const deliveryCaps = deliveryCapabilitiesOf(decl?.capabilities)
+      let useStopAndSend = a.stop_and_send === true
+      // Explicit delivery semantics for an existing busy session when the agent does NOT support mid-turn steer (`steer=false`):
+      // NEVER silently queue on `interrupt` or implicit `now` — require explicit `mode="queue"` / `when="after_turn"|"when_idle"`,
+      // side-channel `agent_ask`, or explicit `stop_and_send=true` (only on Chief/bot-started sessions).
+      if (sess && (sess.state === 'running' || sess.state === 'waiting_user') && decl?.capabilities.steer === false) {
+        const wantsImmediateOrInterrupt = effectiveWhen === 'interrupt' || effectiveWhen === 'now'
+        if (wantsImmediateOrInterrupt) {
+          const canAutoStop = sess.started_by === 'chief' || sess.worker === true
+          const label = decl.name ?? agentId
+          if (!useStopAndSend) {
+            throw new ProtocolError(
+              'E_INTERRUPT_UNSUPPORTED',
+              `Agent "${label}" (${decl.engine.runtime}) does not support mid-turn interrupt (steer=false) while session ${sess.id} is ${sess.state}. It was NOT queued silently. Choose mode="queue" (when="after_turn"/"when_idle"), read-only side-channel agent_ask, or ${canAutoStop ? 'stop_and_send=true to stop the current turn first' : 'agent_stop (requires user confirmation in inbox)'}.`,
+              {
+                session_id: sess.id,
+                agent_id: agentId,
+                runtime: decl.engine.runtime,
+                session_state: sess.state,
+                steer: false,
+                supported_modes: deliveryCaps.modes,
+                ask_modes: deliveryCaps.askModes,
+                can_stop_and_send: canAutoStop,
+                fallback_actions: canAutoStop ? ['queue', 'ask', 'stop_and_send'] : ['queue', 'ask', 'agent_stop'],
+                delivery_capabilities: snake(deliveryCaps) as JsonValue,
+              },
+            )
+          }
+          if (!canAutoStop) {
+            throw new ProtocolError(
+              'E_INTERRUPT_UNSUPPORTED',
+              `stop_and_send=true cannot abort user-started session ${sess.id} without confirmation. Call agent_stop to request confirmation in the user inbox, or use mode="queue" (when="after_turn") / agent_ask.`,
+              {
+                session_id: sess.id,
+                agent_id: agentId,
+                runtime: decl.engine.runtime,
+                session_state: sess.state,
+                started_by: sess.started_by,
+                steer: false,
+                supported_modes: deliveryCaps.modes,
+                ask_modes: deliveryCaps.askModes,
+                can_stop_and_send: false,
+                fallback_actions: ['queue', 'ask', 'agent_stop'],
+                delivery_capabilities: snake(deliveryCaps) as JsonValue,
+              },
+            )
+          }
+          effectiveWhen = 'interrupt'
+        }
+      } else if (useStopAndSend && effectiveWhen === 'now') {
+        effectiveWhen = 'interrupt'
+      }
       const receiptProjectId = scope?.projectId ?? sess?.project_id ?? managedProj?.id ?? null
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: a.task, fromSession }
       const intent = await this.d.ledger.intent(lc, a.message, {
-        when: a.when,
+        when: effectiveWhen,
+        ...(a.mode ? { mode: a.mode } : {}),
+        ...(useStopAndSend ? { stop_and_send: true } : {}),
         reply_to: replyTo,
         new_session: !sess,
         writes: sess ? sess.writes : effectiveNewWrites,
@@ -2657,7 +2798,50 @@ export class ToolRouter {
            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
           [c.actor, a.request_id, sess.id, inputId, fromSession ?? null, replyTo, finalProjectId, dispatchDepth, agentId, deviceId, a.task ?? null, intent, this.now()],
         )
-        const res = await this.hub.deliver(sess.id, { text: a.message, when: a.when, inputId, clientMessageId: cmid, origin: { kind: 'automation', source: scope ? 'project_bot' : 'chief' } })
+        let outboundText = a.message
+        let reusedContextSessions: RelatedProjectSession[] = []
+        if (created && scope && ((a.reuse_sessions && a.reuse_sessions.length > 0) || a.auto_reuse_context !== false)) {
+          try {
+            const explicitReuse = a.reuse_sessions && a.reuse_sessions.length > 0
+            const found = await searchProjectRelatedSessions(this.hub.db, {
+              projectId: scope.projectId,
+              ...(explicitReuse
+                ? { sessionIds: a.reuse_sessions }
+                : { query: [a.title, a.message].filter(Boolean).join(' ') }),
+              preferredAgent: agentId,
+              includeArchived: true,
+              excludeSessionIds: [sess.id, ...(scope.botSessionId ? [scope.botSessionId] : [])],
+              limit: 3,
+              minScore: explicitReuse ? 0 : 4,
+            })
+            const visibleMatches: RelatedProjectSession[] = []
+            for (const m of found.sessions) {
+              const effTier = await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
+              if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
+            }
+            if (visibleMatches.length > 0) {
+              reusedContextSessions = visibleMatches
+              const shouldAttach = explicitReuse || !messageAlreadyHasExplorationContext(a.message, visibleMatches.map((m) => m.id))
+              if (shouldAttach) {
+                const block = formatRelatedExplorationContext(visibleMatches, {
+                  heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
+                  maxChars: 1_500,
+                })
+                if (block) outboundText = `${a.message}\n\n${block}`
+              }
+            }
+          } catch {
+            // Fail-open: historical exploration enrichment must never block execution dispatch.
+          }
+        }
+        const res = await this.hub.deliver(sess.id, {
+          text: outboundText,
+          when: effectiveWhen,
+          ...(useStopAndSend && effectiveWhen === 'interrupt' ? { stopAndSend: true } : {}),
+          inputId,
+          clientMessageId: cmid,
+          origin: { kind: 'automation', source: scope ? 'project_bot' : 'chief' },
+        })
         if (res.landed === 'rejected') {
           await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null })
           throw new ProtocolError('E_INPUT_REJECTED', res.reason ?? 'the runtime refused the input', { code: res.code ?? null, reason: res.reason ?? null })
@@ -2665,6 +2849,9 @@ export class ToolRouter {
         const delivered = await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${res.landed}`, {
           landed: res.landed,
           input_id: res.inputId,
+          ...(res.mode ? { mode: res.mode } : {}),
+          ...(res.interrupted ? { interrupted: true } : {}),
+          ...(res.stopAndSent ? { stop_and_sent: true } : {}),
           ...(managedProj && bypassReason ? { managed_project_bypass_reason: bypassReason } : {}),
         })
         if (a.task) await this.d.tasks.bindSession(a.task, sess.id)
@@ -2683,8 +2870,28 @@ export class ToolRouter {
           })
           managedProjectHint = `exemption recorded for Managed Project "${managedProj.name}" (${managedProj.id} / ${managedProj.slug}); do NOT also call project_dispatch for this request to avoid double-dispatch.`
         }
+        const resolvedMode: DeliveryMode = res.mode ?? (effectiveWhen === 'interrupt' || res.landed === 'steer' ? 'interrupt' : 'queue')
+        const suggestedContinue = reusedContextSessions
+          .filter((m) => m.recommendedAction === 'continue_session')
+          .map((m) => ({ id: m.id, title: m.title, agent_id: m.agentId, state: m.state, files_touched: m.filesTouched.slice(0, 6) }))
         return {
-          session_id: sess.id, input_id: res.inputId, queued: res.queued, landed: res.landed, ledger_id: intent, delivered_ledger_id: delivered, new_session: created, reply_to: replyTo, dispatch_depth: dispatchDepth, when: a.when,
+          session_id: sess.id, input_id: res.inputId, queued: res.queued, landed: res.landed, mode: resolvedMode,
+          ...(res.interrupted ? { interrupted: true } : {}),
+          ...(res.stopAndSent ? { stop_and_sent: true } : {}),
+          delivery_capabilities: snake(deliveryCaps) as JsonValue,
+          ledger_id: intent, delivered_ledger_id: delivered, new_session: created, reply_to: replyTo, dispatch_depth: dispatchDepth, when: effectiveWhen,
+          ...(reusedContextSessions.length > 0 ? {
+            context_attached: outboundText !== a.message,
+            reused_context_sessions: reusedContextSessions.map((m) => ({
+              id: m.id,
+              title: m.title,
+              state: m.state,
+              files_touched: m.filesTouched.slice(0, 8),
+              key_conclusions: m.keyConclusions.slice(0, 2),
+              recommended_action: m.recommendedAction,
+            })),
+          } : {}),
+          ...(suggestedContinue.length > 0 ? { suggested_continue_sessions: suggestedContinue } : {}),
           ...(exemption ? { exemption } : {}),
           ...(managedProjectHint ? { hint: managedProjectHint } : {}),
           device: this.receipt(await this.deviceOf(sess.device_id), sess.device_id),
@@ -2724,18 +2931,40 @@ export class ToolRouter {
   // ── agent_ask: the ladder ─────────────────────────────────────────────────────────────────────────────────
   private async agentAsk(c: Ctx, a: { agent?: string; device?: string; session?: string; question: string; mode: AskMode | 'auto'; timeout_s: number; max_reply_chars: number; allow_tools: boolean; fork_point: 'last_turn_end' | 'now'; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
+      const scope = await this.requireProjectScope(c.principal)
+      if (scope && a.device && a.device !== scope.deviceId) {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot cannot ask an agent on another device', {
+          projectId: scope.projectId,
+          deviceId: a.device,
+          boundDeviceId: scope.deviceId,
+        })
+      }
       let sess: SessionRow
-      if (a.session) sess = await this.session(a.session)
-      else {
-        if (!a.agent) throw new ProtocolError('E_VALIDATION', 'agent or session is required')
-        const { dev } = await this.resolveAgent(a.agent, a.device)
-        const r = (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`, [dev.id, a.agent])).rows[0]
+      if (a.session) {
+        sess = await this.session(a.session)
+        if (scope && (sess.project_id !== scope.projectId || sess.device_id !== scope.deviceId || sess.worker === true)) {
+          throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', {
+            projectId: scope.projectId,
+            sessionId: sess.id,
+          })
+        }
+      } else {
+        const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
+        if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent or session is required')
+        const { dev, decl } = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
+        if (scope) await this.assertNotBotTarget(targetAgent, decl)
+        const r = (await this.hub.db.query<{ id: string }>(
+          `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2${scope ? ' AND project_id=$3' : ''} AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
+          scope ? [dev.id, targetAgent, scope.projectId] : [dev.id, targetAgent],
+        )).rows[0]
         if (!r) throw new ProtocolError('E_SESSION_NOT_FOUND', 'the agent has no session to ask about')
         sess = await this.session(r.id)
       }
       this.rejectWorkerSession(sess, 'agent_ask')
       const dev = await this.deviceOf(sess.device_id)
-      await this.needTier(sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking', sess.agent_id)
+      const targetDecl = this.declOf(dev, sess.agent_id)
+      if (scope) await this.assertNotBotTarget(sess.agent_id, targetDecl)
+      await this.needEffectiveTier(scope, sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking', sess.agent_id)
       this.noPrivate(sess, 'agent_ask')
       // budget (durable: counted from the ledger)
       const asked = (await this.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM message_ledger WHERE actor=$1 AND tool='agent_ask' AND kind='intent' AND at > $2`, [c.actor, this.now() - 3_600_000])).rows[0]?.n ?? 0
@@ -2873,7 +3102,7 @@ export class ToolRouter {
   }
 
   private async sessionOpen(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; bypass_project_bot_reason?: string; request_id?: string }): Promise<Record<string, unknown>> {
-    const explicitTier = requestedTier(a)
+    const rawWrites = a.writes
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
@@ -2923,7 +3152,7 @@ export class ToolRouter {
       if (a.engine_ref) await this.engineFree(dev.id, a.engine_ref)
       if ((a.model !== undefined || a.effort !== undefined) && a.mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only to mode="new"')
       const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || targetAgent === scope.defaultAgentId))
-      const resolvedPermission = explicitTier ?? scope?.defaultPermission
+      const resolvedPermission = resolveRequestedTier({ permission: a.permission, writes: rawWrites }, scope?.defaultPermission)
       const resolvedModeId =
         a.mode_id ??
         (a.mode === 'new' &&
@@ -3058,15 +3287,258 @@ export class ToolRouter {
     void c
     return { tasks: (await this.d.tasks.list({ state: a.state, open: a.open, limit: a.limit })).map((t) => snake(t) as JsonValue) }
   }
-  private async reviewRequest(c: Ctx, a: { task: string; summary: string; evidence?: (number | string)[] }): Promise<Record<string, unknown>> {
-    void c
-    const task = await this.d.tasks.require(a.task)
-    if (task.origin !== 'chief') throw new ProtocolError('E_FORBIDDEN', 'review cards are only for tasks issued by the Super Agent')
-    if (task.state !== 'review') throw new ProtocolError('E_VALIDATION', `task is ${task.state}, not review`)
-    if (this.hub.notifications === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'notifications are not configured')
-    const id = await this.hub.notifications.create({ kind: 'task_review', title: `任务待验收：${task.title}`.slice(0, 200), body: a.summary.slice(0, 4_000), ref: task.id, priority: 80, agentId: 'chief' })
-    this.hub.analytics?.recordTaskReviewRequested({ taskId: task.id, title: task.title, summary: a.summary, notificationId: id, sessionIds: task.sessionIds, at: this.now() })
-    return { notification_id: id, task: task.id, state: task.state }
+  private async resolveReviewDocs(rawDocs: Array<string | { path: string; title?: string }> | undefined, singleDocPath?: string): Promise<AcceptanceDocLink[]> {
+    const combined: Array<string | { path: string; title?: string }> = [
+      ...(Array.isArray(rawDocs) ? rawDocs : []),
+      ...(typeof singleDocPath === 'string' && singleDocPath.trim() !== '' ? [singleDocPath.trim()] : []),
+    ]
+    const parsed: AcceptanceDocLink[] = []
+    const seen = new Set<string>()
+    for (const item of combined) {
+      const rawPath = typeof item === 'string' ? item : item.path
+      const clean = rawPath.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '').replace(/\.md$/i, '').replace(/\/+$/, '')
+      if (!clean || clean.includes('\0') || clean.split('/').some((s) => s === '' || s === '.' || s === '..')) continue
+      const head = clean.split('/')[0]?.toLowerCase()
+      if (head === 'sealed') continue
+      if (seen.has(clean)) continue
+      seen.add(clean)
+      const explicitTitle = typeof item === 'object' && typeof item.title === 'string' && item.title.trim() !== '' ? item.title.trim().slice(0, 200) : undefined
+      parsed.push({ path: clean.slice(0, 400), ...(explicitTitle !== undefined ? { title: explicitTitle } : {}) })
+      if (parsed.length >= 20) break
+    }
+    if (parsed.length === 0) return []
+    const allPaths = parsed.map((d) => d.path)
+    const rows = (await this.hub.db.query<{ path: string; head: string; agent_access: string }>(
+      `SELECT path, left(body, 2000) AS head, agent_access FROM documents WHERE path = ANY($1::text[])`,
+      [allPaths],
+    )).rows
+    const hidden = new Set<string>()
+    const titleByPath = new Map<string, string>()
+    for (const r of rows) {
+      if (r.agent_access === 'none') {
+        hidden.add(r.path)
+        continue
+      }
+      const head = r.head ?? ''
+      let extracted: string | undefined
+      const bodyWithoutFm = head.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+      const h1 = bodyWithoutFm.match(/^\s*#\s+(.+?)\s*$/m)?.[1]?.trim()
+      if (h1) {
+        extracted = h1
+      } else {
+        const fmTitle = head.match(/^---\r?\n[\s\S]*?^title\s*:\s*["']?(.+?)["']?\s*$/m)?.[1]?.trim()
+        if (fmTitle) extracted = fmTitle
+      }
+      if (extracted) titleByPath.set(r.path, extracted.slice(0, 200))
+    }
+    const visible = parsed.filter((item) => !hidden.has(item.path))
+    for (const item of visible) {
+      if (!item.title && titleByPath.has(item.path)) {
+        item.title = titleByPath.get(item.path)!
+      }
+    }
+    return visible
+  }
+
+  private async resolveReviewOwner(c: Ctx, scope: ProjectScope | undefined): Promise<{ ownerAgentId: string | null; ownerSessionId: string | null; ownerName: string }> {
+    if (scope) {
+      let botName = `${scope.name} 管家`
+      if (scope.botSessionId) {
+        const sRow = (await this.hub.db.query<{ title: string | null }>(`SELECT title FROM sessions WHERE id=$1`, [scope.botSessionId])).rows[0]
+        if (sRow?.title && sRow.title.trim() !== '') botName = sRow.title.trim()
+      }
+      return { ownerAgentId: scope.botAgentId, ownerSessionId: scope.botSessionId, ownerName: botName.slice(0, 200) }
+    }
+    const candidateBotId = c.callerBotId
+    if (candidateBotId && candidateBotId !== 'chief' && candidateBotId !== this.d.cfg.AA_MONITOR_AGENT_ID && candidateBotId !== this.d.cfg.AA_REPORTER_AGENT_ID) {
+      const devRows = (await this.hub.db.query<{ node_hello: { agents?: Array<{ id: string; name?: string; kind?: string }> } | null }>(
+        `SELECT node_hello FROM devices WHERE revoked_at IS NULL`,
+      )).rows
+      let matchedDecl: { id: string; name?: string; kind?: string } | undefined
+      for (const dev of devRows) {
+        const found = dev.node_hello?.agents?.find((a) => a.id === candidateBotId && a.kind === 'server-bot')
+        if (found) { matchedDecl = found; break }
+      }
+      if (matchedDecl) {
+        const sRow = (await this.hub.db.query<{ id: string; title: string | null }>(
+          `SELECT id, title FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+          [candidateBotId],
+        )).rows[0]
+        const name = (sRow?.title?.trim() || matchedDecl.name?.trim() || candidateBotId).slice(0, 200)
+        return { ownerAgentId: candidateBotId, ownerSessionId: sRow?.id ?? null, ownerName: name }
+      }
+    }
+    const chiefSess = (await this.hub.db.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE agent_id='chief' AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+    )).rows[0]
+    return { ownerAgentId: null, ownerSessionId: chiefSess?.id ?? null, ownerName: 'Anywhere' }
+  }
+
+  private async reviewRequest(c: Ctx, a: {
+    acceptance?: string
+    task?: string
+    title?: string
+    context?: string
+    criteria?: string[]
+    done_when?: string[]
+    result?: string
+    summary?: string
+    project?: string
+    project_id?: string
+    session?: string
+    session_id?: string
+    docs?: Array<string | { path: string; title?: string }>
+    doc_path?: string
+    evidence?: (number | string)[]
+    request_id?: string
+  }): Promise<Record<string, unknown>> {
+    const scope = await this.requireProjectScope(c.principal)
+    const owner = await this.resolveReviewOwner(c, scope)
+
+    const rawResult = (a.result ?? a.summary ?? '').trim()
+    const rawCriteria = (a.criteria && a.criteria.length > 0 ? a.criteria : (a.done_when && a.done_when.length > 0 ? a.done_when : undefined))
+    const rawSessionId = a.session ?? a.session_id
+    const docs = await this.resolveReviewDocs(a.docs, a.doc_path)
+
+    // Update mode: refresh an existing pending acceptance card (e.g. after addressing a user's reply)
+    if (a.acceptance !== undefined) {
+      const existing = (await this.hub.db.query<{ id: string; status: string; owner_agent_id: string | null; project_id: string | null }>(
+        `SELECT id, status, owner_agent_id, project_id FROM acceptances WHERE id=$1`,
+        [a.acceptance],
+      )).rows[0]
+      if (!existing) throw new ProtocolError('E_NOT_FOUND', 'acceptance card not found')
+      if (existing.status !== 'pending') throw new ProtocolError('E_CONFLICT', `acceptance card is already ${existing.status}`)
+      if (scope && (existing.owner_agent_id !== scope.botAgentId || existing.project_id !== scope.projectId)) {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot can only update its own project acceptance cards', { projectId: scope.projectId, acceptanceId: a.acceptance })
+      }
+      if (rawSessionId !== undefined) {
+        const sess = await this.session(rawSessionId)
+        if (scope && (sess.worker === true || (sess.project_id !== scope.projectId && sess.id !== scope.botSessionId))) {
+          throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { projectId: scope.projectId, sessionId: rawSessionId })
+        }
+      }
+      const updated = await updateAcceptance(
+        this.hub.db,
+        a.acceptance,
+        {
+          ...(a.title !== undefined ? { title: a.title } : {}),
+          ...(a.context !== undefined ? { context: a.context } : {}),
+          ...(rawCriteria !== undefined ? { criteria: rawCriteria } : {}),
+          ...(rawResult !== '' ? { summary: rawResult, agentReply: rawResult } : {}),
+          ...(docs.length > 0 ? { docs } : {}),
+          ...(rawSessionId !== undefined ? { sessionId: rawSessionId } : {}),
+        },
+        this.now(),
+      )
+      if (!updated) throw new ProtocolError('E_CONFLICT', 'acceptance card is no longer pending')
+      return { acceptance_id: updated.id, acceptance: updated, updated: true }
+    }
+
+    if (rawResult === '') {
+      throw new ProtocolError('E_VALIDATION', 'result or summary is required')
+    }
+
+    // Optional task association (preserves legacy Chief task review workflow while allowing standalone cards)
+    let task: Awaited<ReturnType<TaskService['require']>> | undefined
+    if (a.task !== undefined) {
+      task = await this.d.tasks.require(a.task)
+      if (TERMINAL.has(task.state)) throw new ProtocolError('E_VALIDATION', `task is ${task.state}`)
+      if (scope) {
+        let belongs = task.agentId === scope.botAgentId
+        if (!belongs && (task.sessionIds?.length ?? 0) > 0) {
+          const hit = (await this.hub.db.query<{ id: string }>(
+            `SELECT id FROM sessions WHERE id = ANY($1::text[]) AND project_id = $2 LIMIT 1`,
+            [task.sessionIds ?? [], scope.projectId],
+          )).rows[0]
+          belongs = Boolean(hit)
+        }
+        if (!belongs) {
+          throw new ProtocolError('E_FORBIDDEN', 'project bot can only attach tasks belonging to its project', { projectId: scope.projectId, taskId: task.id })
+        }
+      } else if (task.origin === 'user') {
+        throw new ProtocolError('E_FORBIDDEN', 'review cards cannot be attached to user-origin tasks')
+      }
+    }
+
+    // Resolve & validate session link
+    let sessionId: string | null = null
+    let sessionProjectId: string | null = null
+    const chosenSid = rawSessionId ?? task?.sessionIds?.[0]
+    if (chosenSid !== undefined) {
+      const sess = await this.session(chosenSid)
+      if (scope && (sess.worker === true || (sess.project_id !== scope.projectId && sess.id !== scope.botSessionId))) {
+        throw new ProtocolError('E_FORBIDDEN', 'session does not belong to this project', { projectId: scope.projectId, sessionId: chosenSid })
+      }
+      sessionId = sess.id
+      sessionProjectId = sess.project_id ?? null
+    }
+
+    // Resolve & validate project link
+    let projectId: string | null = null
+    const reqProj = a.project ?? a.project_id
+    if (scope) {
+      if (reqProj !== undefined && !this.matchesScopeProject(scope, reqProj)) {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot cannot create acceptance cards for another project', {
+          projectId: scope.projectId,
+          projectSlug: scope.slug,
+          requestedProjectId: reqProj,
+        })
+      }
+      projectId = scope.projectId
+    } else if (reqProj !== undefined) {
+      projectId = (await this.resolveProjectId(undefined, { project: reqProj })) ?? null
+    } else if (sessionProjectId !== null) {
+      projectId = sessionProjectId
+    }
+
+    const title = (a.title?.trim() || task?.title?.trim() || '').slice(0, 300)
+    if (!title) {
+      throw new ProtocolError('E_VALIDATION', 'title is required when task is omitted')
+    }
+    const context = (a.context?.trim() || (task?.goal && task.goal.trim() !== '' && task.goal.trim() !== title ? task.goal.trim() : '') || undefined)
+    const criteria = rawCriteria ?? (task?.doneWhen && task.doneWhen.length > 0 ? task.doneWhen : [])
+    const idempotencyKey = a.request_id ? `${owner.ownerAgentId ?? 'chief'}:${a.request_id}` : null
+    const at = this.now()
+
+    const { acceptance, created } = await createAcceptance(
+      this.hub.db,
+      {
+        title,
+        summary: rawResult,
+        context,
+        criteria,
+        evidence: a.evidence,
+        taskId: task?.id ?? null,
+        projectId,
+        sessionId,
+        docs,
+        ownerAgentId: owner.ownerAgentId,
+        ownerSessionId: owner.ownerSessionId,
+        ownerName: owner.ownerName,
+        idempotencyKey,
+      },
+      at,
+      { push: this.hub.push },
+    )
+
+    if (created) {
+      this.hub.analytics?.recordTaskReviewRequested({
+        acceptanceId: acceptance.id,
+        taskId: task?.id ?? null,
+        title,
+        summary: rawResult,
+        sessionIds: sessionId ? [sessionId] : (task?.sessionIds ?? []),
+        agentId: owner.ownerAgentId ?? 'chief',
+        at,
+      })
+    }
+
+    return {
+      acceptance_id: acceptance.id,
+      acceptance,
+      created,
+      ...(task ? { task: task.id, state: task.state } : {}),
+    }
   }
 
   private async taskAccept(c: Ctx, a: { task: string; evidence: (number | string)[]; result?: string }): Promise<Record<string, unknown>> {
@@ -3417,9 +3889,10 @@ export class ToolRouter {
 
       if (mode !== 'attach') {
         const cwd = lockedCwd
-        const explicitTier = requestedTier(a)
+        const inheritedPermission: 'read' | 'write' | 'full' =
+          todo.launch?.writes === false ? 'read' : (proj?.default_permission ?? 'full')
         const resolvedPermission: 'read' | 'write' | 'full' =
-          explicitTier ?? (todo.launch?.writes === false ? 'read' : (proj?.default_permission ?? 'full'))
+          resolveRequestedTier(a, inheritedPermission) ?? inheritedPermission
         const resolvedModeId =
           a.mode_id ??
           (mode === 'new' &&
@@ -3624,7 +4097,6 @@ export class ToolRouter {
         {
           title,
           assessment: {
-            candidateId: scope.projectId,
             feasible: true,
             reason: String(a['reason'] ?? ''),
             target,
@@ -3644,26 +4116,34 @@ export class ToolRouter {
       return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
     }
 
-    // Chief/admin candidate proposal flow
-    if (typeof a['candidate'] !== 'string' || !a['candidate']) {
-      throw new ProtocolError('E_VALIDATION', 'candidate is required')
-    }
-    const row = await getCandidate(this.hub.db, String(a['candidate']))
-    if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
-    if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates become proposals')
-    if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
-    if (a['feasible'] !== true) {
-      const at = this.now()
-      await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${String(a['reason'] ?? '')}`.slice(0, 2_000) }, at)
-      this.hub.analytics?.recordTaskCandidateResolution({
-        candidateId: row.id,
-        disposition: 'infeasible_discarded',
-        rawStatus: 'superseded',
-        summary: String(a['reason'] ?? ''),
-        actorKind: 'chief',
-        at,
-      })
-      return { ok: true, superseded: true }
+    // Chief/admin proposal flow: supports BOTH candidate-linked proposals AND standalone proposals (without candidate)
+    let row: CandidateRow | undefined
+    if (typeof a['candidate'] === 'string' && a['candidate'].trim() !== '') {
+      row = await getCandidate(this.hub.db, String(a['candidate']))
+      if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
+      if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates become proposals')
+      if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
+      if (a['feasible'] !== true) {
+        const at = this.now()
+        await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${String(a['reason'] ?? '')}`.slice(0, 2_000) }, at)
+        this.hub.analytics?.recordTaskCandidateResolution({
+          candidateId: row.id,
+          disposition: 'infeasible_discarded',
+          rawStatus: 'superseded',
+          summary: String(a['reason'] ?? ''),
+          actorKind: 'chief',
+          at,
+        })
+        return { ok: true, superseded: true }
+      }
+    } else {
+      if (a['feasible'] !== true) {
+        throw new ProtocolError('E_VALIDATION', 'standalone proposals must have feasible=true')
+      }
+      const standaloneTitle = String(a['title'] ?? a['goal'] ?? '').trim()
+      if (!standaloneTitle) {
+        throw new ProtocolError('E_VALIDATION', 'title or goal is required when candidate is omitted')
+      }
     }
 
     const rawMode = (targetRaw?.['mode'] as 'reuse' | 'new' | 'project_bot' | undefined) ?? 'new'
@@ -3698,12 +4178,18 @@ export class ToolRouter {
     } else {
       const rawExplicitProj = (targetRaw?.['project'] ?? targetRaw?.['project_id']) as string | undefined
       const explicitProj = rawExplicitProj ? await this.resolveProjectId(undefined, { project: rawExplicitProj }) : undefined
+      let resolvedDeviceId = typeof targetRaw?.['device'] === 'string' ? targetRaw['device'] : undefined
+      const resolvedAgentId = typeof targetRaw?.['agent'] === 'string' ? targetRaw['agent'] : undefined
+      if (rawMode === 'new' && resolvedAgentId !== undefined && resolvedDeviceId === undefined && explicitProj === undefined) {
+        const resolved = await this.resolveAgent(resolvedAgentId).catch(() => undefined)
+        if (resolved) resolvedDeviceId = resolved.dev.id
+      }
       target = ProposalTarget.parse({
         mode: rawMode,
         ...(explicitProj !== undefined ? { projectId: explicitProj } : {}),
         ...(targetRaw?.['session'] !== undefined ? { sessionId: targetRaw['session'] } : {}),
-        ...(targetRaw?.['agent'] !== undefined ? { agentId: targetRaw['agent'] } : {}),
-        ...(targetRaw?.['device'] !== undefined ? { deviceId: targetRaw['device'] } : {}),
+        ...(resolvedAgentId !== undefined ? { agentId: resolvedAgentId } : {}),
+        ...(resolvedDeviceId !== undefined ? { deviceId: resolvedDeviceId } : {}),
         ...(targetRaw?.['cwd'] !== undefined ? { cwd: targetRaw['cwd'] } : {}),
         ...(targetRaw?.['permission'] !== undefined ? { permission: targetRaw['permission'] } : (rawMode === 'new' && explicitProj === undefined ? { permission: 'full' as const } : {})),
         ...(targetRaw?.['mode_id'] !== undefined ? { modeId: targetRaw['mode_id'] } : {}),
@@ -3716,38 +4202,52 @@ export class ToolRouter {
       if (target.mode !== 'new' || target.agentId === undefined || target.deviceId === undefined) throw new ProtocolError('E_VALIDATION', 'model / effort need target.mode="new" with agent and device')
       await resolveModelEffort(this.hub, target.deviceId, target.agentId, target.model, target.effort)
     }
+    const propTitle = String(a['title'] ?? row?.title ?? a['goal'] ?? '').trim()
     const assessment: AssessmentDraft = {
-      candidateId: row.id, feasible: true, reason: String(a['reason'] ?? ''), target,
-      message: String(a['message'] ?? ''), goal: String(a['goal'] ?? row.title),
+      ...(row !== undefined ? { candidateId: row.id } : {}),
+      feasible: true,
+      reason: String(a['reason'] ?? ''),
+      target,
+      message: String(a['message'] ?? ''),
+      goal: String(a['goal'] ?? propTitle),
       doneWhen: (a['done_when'] as string[] | undefined) ?? [],
       sideEffects: (a['side_effects'] as SideEffect[] | undefined) ?? [],
       ...(a['budget'] !== undefined ? { budget: a['budget'] as { tokens?: number; minutes?: number } } : {}),
       risk: (a['risk'] as 'low' | 'medium' | 'high' | undefined) ?? 'medium',
     }
     const propAt = this.now()
-    const proposal = await createProposal(this.hub.db, { candidate: row, assessment, evidence: row.evidence }, propAt, { push: this.hub.push })
-    if (proposal === undefined) throw new ProtocolError('E_VALIDATION', 'proposal incomplete: message and done_when are required')
-    await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, propAt)
+    const proposal = await createProposal(
+      this.hub.db,
+      { ...(row !== undefined ? { candidate: row } : { title: propTitle }), assessment, evidence: row?.evidence ?? [] },
+      propAt,
+      { push: this.hub.push },
+    )
+    if (proposal === undefined) throw new ProtocolError('E_VALIDATION', 'proposal incomplete: title, message and done_when are required')
+    if (row !== undefined) {
+      await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, propAt)
+    }
     this.hub.analytics?.recordProposalCreated({
       proposalId: proposal.id,
-      candidateId: row.id,
+      candidateId: row?.id ?? null,
       title: proposal.title,
       risk: proposal.risk,
       target: proposal.target as unknown as Record<string, unknown>,
       sideEffects: proposal.side_effects,
-      evidence: row.evidence,
+      evidence: row?.evidence ?? [],
       createdAt: propAt,
       actorKind: 'chief',
     })
-    this.hub.analytics?.recordTaskCandidateResolution({
-      candidateId: row.id,
-      disposition: 'converted_to_proposal',
-      rawStatus: 'approved',
-      summary: String(a['reason'] ?? ''),
-      proposalId: proposal.id,
-      actorKind: 'chief',
-      at: propAt,
-    })
+    if (row !== undefined) {
+      this.hub.analytics?.recordTaskCandidateResolution({
+        candidateId: row.id,
+        disposition: 'converted_to_proposal',
+        rawStatus: 'approved',
+        summary: String(a['reason'] ?? ''),
+        proposalId: proposal.id,
+        actorKind: 'chief',
+        at: propAt,
+      })
+    }
     return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
   }
 
@@ -3776,16 +4276,91 @@ export class ToolRouter {
     return { board: snake(cappedBoard) as JsonValue }
   }
 
-  private async projectSessionsCall(c: Ctx, a: { project?: string; project_id?: string; active?: boolean; agent?: string; limit: number }): Promise<Record<string, unknown>> {
+  private async projectSessionsCall(c: Ctx, a: { project?: string; project_id?: string; active?: boolean; agent?: string; query?: string; keywords?: string[]; include_archived?: boolean; limit: number }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
     const projectId = await this.resolveTargetProjectId(scope, a)
-    const proj = (await this.hub.db.query<{ id: string; name: string; device_id: string; status: string }>(
-      `SELECT id, name, device_id, status FROM projects WHERE id = $1`,
+    const proj = (await this.hub.db.query<{ id: string; name: string; device_id: string; status: string; bot_session_id: string | null; default_agent_id: string | null }>(
+      `SELECT id, name, device_id, status, bot_session_id, default_agent_id FROM projects WHERE id = $1`,
       [projectId],
     )).rows[0]
     if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
     if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'project is archived', { projectId })
     await this.needEffectiveTier(scope, proj.device_id, 'read', 'listing project sessions', a.agent)
+
+    const effectiveLimit = Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
+    const projDev = await this.deviceOf(proj.device_id)
+    const deliveryByAgent = new Map<string, ReturnType<typeof deliveryCapabilitiesOf>>()
+    for (const ag of projDev?.node_hello?.agents ?? []) {
+      deliveryByAgent.set(ag.id, deliveryCapabilitiesOf(ag.capabilities))
+    }
+
+    const hasSearch = Boolean((a.query && a.query.trim() !== '') || (a.keywords && a.keywords.length > 0))
+    if (hasSearch) {
+      const searched = await searchProjectRelatedSessions(this.hub.db, {
+        projectId,
+        query: a.query,
+        keywords: a.keywords,
+        agent: a.agent,
+        preferredAgent: a.agent ?? proj.default_agent_id ?? undefined,
+        active: a.active,
+        includeArchived: a.include_archived === true,
+        excludeSessionIds: proj.bot_session_id ? [proj.bot_session_id] : undefined,
+        excludeAgents: this.isMonitorCaller(c.principal) ? this.monitorExcludedAgents() : undefined,
+        limit: effectiveLimit,
+      })
+      const visibleMatches: RelatedProjectSession[] = []
+      const agentTierCache = new Map<string, boolean>()
+      for (const r of searched.sessions) {
+        let ok = agentTierCache.get(r.agentId)
+        if (ok === undefined) {
+          const t = scope
+            ? await this.effectiveTier(proj.device_id, r.agentId, scope.autonomyMode)
+            : await this.tierOf(proj.device_id, r.agentId)
+          ok = tierAtLeast(t, 'read')
+          agentTierCache.set(r.agentId, ok)
+        }
+        if (ok) visibleMatches.push(r)
+      }
+      const reusableContext = formatRelatedExplorationContext(visibleMatches, { includeContinueHint: true })
+      return {
+        project_id: proj.id,
+        project_name: proj.name,
+        device_id: proj.device_id,
+        search_keywords: searched.keywords,
+        ...(reusableContext ? { reusable_context: reusableContext } : {}),
+        sessions: visibleMatches.map((r) => {
+          const delivery = deliveryByAgent.get(r.agentId) ?? deliveryCapabilitiesOf(undefined)
+          return {
+            id: r.id,
+            agent_id: r.agentId,
+            title: r.title,
+            cwd: r.cwd,
+            state: r.state,
+            writes: r.writes,
+            queued: r.queuedCount,
+            can_interrupt: delivery.interrupt,
+            delivery_modes: delivery.modes,
+            ask_modes: delivery.askModes,
+            task_id: r.taskId,
+            privacy: r.privacy,
+            started_by: r.startedBy,
+            turn_count: r.turnCount,
+            last_at: r.lastAt,
+            digest_state: r.digestState,
+            last_turn_at: r.lastTurnAt,
+            brief_summary: r.briefSummary,
+            rolling_summary: r.rollingSummary,
+            relevance_score: r.relevanceScore,
+            matched_keywords: r.matchedKeywords,
+            matched_in: r.matchedIn,
+            files_touched: r.filesTouched,
+            key_conclusions: r.keyConclusions,
+            exploration_summary: r.explorationSummary,
+            recommended_action: r.recommendedAction,
+          }
+        }),
+      }
+    }
 
     const w = [`s.project_id = $1`, `s.kind = 'normal'`, `s.worker = false`]
     const args: unknown[] = [projectId]
@@ -3797,7 +4372,6 @@ export class ToolRouter {
       args.push(this.monitorExcludedAgents())
       w.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
     }
-    const effectiveLimit = Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
     args.push(effectiveLimit)
     const rows = (await this.hub.db.query<{
       id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; writes: boolean
@@ -3833,6 +4407,7 @@ export class ToolRouter {
         const brief = r.privacy === 'normal'
           ? (r.brief_summary ? truncateText(r.brief_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : (r.rolling_summary ? truncateText(r.rolling_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : null))
           : null
+        const delivery = deliveryByAgent.get(r.agent_id) ?? deliveryCapabilitiesOf(undefined)
         return {
           id: r.id,
           agent_id: r.agent_id,
@@ -3841,6 +4416,9 @@ export class ToolRouter {
           state: r.state,
           writes: r.writes,
           queued: r.queued_count,
+          can_interrupt: delivery.interrupt,
+          delivery_modes: delivery.modes,
+          ask_modes: delivery.askModes,
           task_id: r.task_id,
           privacy: r.privacy,
           started_by: r.started_by,
@@ -4212,9 +4790,9 @@ export class ToolRouter {
     return this.idem(c, a.request_id, a, async () => {
       const projectId = await this.resolveTargetProjectId(undefined, a)
       const proj = (await this.hub.db.query<{
-        id: string; name: string; slug: string; status: string; device_id: string; root_path: string; bot_agent_id: string | null; bot_device_id: string | null; bot_session_id: string | null
+        id: string; name: string; slug: string; status: string; device_id: string; root_path: string; bot_agent_id: string | null; bot_device_id: string | null; bot_session_id: string | null; default_agent_id: string | null
       }>(
-        `SELECT id, name, slug, status, device_id, root_path, bot_agent_id, bot_device_id, bot_session_id FROM projects WHERE id=$1`,
+        `SELECT id, name, slug, status, device_id, root_path, bot_agent_id, bot_device_id, bot_session_id, default_agent_id FROM projects WHERE id=$1`,
         [projectId],
       )).rows[0]
       if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
@@ -4288,6 +4866,29 @@ export class ToolRouter {
         if (quotes.length > 0) contextText = `来源候选摘录：\n${quotes.join('\n')}`
       }
 
+      let relatedHistory: RelatedProjectSession[] = []
+      try {
+        const rel = await searchProjectRelatedSessions(this.hub.db, {
+          projectId: proj.id,
+          query: `${a.goal} ${contextText}`,
+          preferredAgent: proj.default_agent_id ?? undefined,
+          includeArchived: true,
+          excludeSessionIds: [proj.bot_session_id],
+          limit: 3,
+          minScore: 4,
+        })
+        for (const m of rel.sessions) {
+          const eff = await this.tierOf(proj.device_id, m.agentId)
+          if (tierAtLeast(eff, 'read')) relatedHistory.push(m)
+        }
+      } catch {
+        // Fail-open: never block project_dispatch if historical search fails.
+      }
+      const relatedHistoryBlock = formatRelatedExplorationContext(relatedHistory, {
+        includeContinueHint: true,
+        maxChars: 1_500,
+      })
+
       const text = [
         `[Anywhere 转发任务 · ${proj.name} (${proj.id})]`,
         ...(deviceTier === 'read' ? ['[权限提示] 绑定设备当前为只读（tier=read），仅可查询项目会话、维护项目文档/待办或通过 proposal_create 提交审批提案，不可直接派发执行会话。'] : []),
@@ -4296,6 +4897,7 @@ export class ToolRouter {
           ? [`用户/来源明确给出的验收标准：\n${a.done_when.map((x) => `- ${x}`).join('\n')}`]
           : ['说明：上游仅转发原始任务诉求，未预设验收条件；请结合本项目完整上下文自行判断是否先添加/细化待办，或补充验收标准后路由给执行 Agent。']),
         ...(contextText !== '' ? [`背景线索：\n${contextText}`] : []),
+        ...(relatedHistoryBlock !== '' ? [relatedHistoryBlock] : []),
         ...(a.task ? [`关联任务：${a.task}（路由给执行 Agent 时请传入 task="${a.task}"）`] : []),
         ...(a.permission !== undefined || a.mode_id !== undefined
           ? [`权限要求：开执行会话时请传入${a.permission !== undefined ? ` permission="${a.permission}"` : ''}${a.mode_id !== undefined ? ` mode_id="${a.mode_id}"` : ''}（full = 免审批；各 Agent 原生模式见 docs/backend/permission-modes.md）。`]
@@ -4358,6 +4960,16 @@ export class ToolRouter {
           landed: res.landed,
           dispatch_depth: 1,
           reply_to: a.reply_to,
+          ...(relatedHistory.length > 0 ? {
+            related_sessions: relatedHistory.map((m) => ({
+              id: m.id,
+              title: m.title,
+              state: m.state,
+              files_touched: m.filesTouched.slice(0, 6),
+              key_conclusions: m.keyConclusions.slice(0, 2),
+              recommended_action: m.recommendedAction,
+            })),
+          } : {}),
           ...(resolvedCandidates.length > 0 ? { resolved_candidates: resolvedCandidates } : {}),
           ledger_id: intent,
           delivered_ledger_id: delivered,

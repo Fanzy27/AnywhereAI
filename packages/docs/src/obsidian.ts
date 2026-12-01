@@ -409,7 +409,19 @@ function inferMdRoute(
     }
   }
 
-  // Areas
+  // Life / Areas
+  const isLifeDir = rawSegs.length > 1 && /^(?:\d+_)?(life|生活)$/i.test(top)
+  if (isLifeDir) {
+    const cleanSub = rest.map(sanitizeSegment).join('/') || sanitizeSegment(base)
+    return {
+      targetPath: sanitizeVaultPath(`life/${cleanSub}`),
+      mappedType: override?.mappedType ?? override?.type ?? (fmType === 'note' ? 'note' : 'area'),
+      zone: 'open',
+      sealed: false,
+      agentAccess: 'open',
+      ...(fmDate ? { inferredDate: fmDate } : {}),
+    }
+  }
   const isAreasDir = rawSegs.length > 1 && /^(?:\d+_)?(areas?|领域)$/i.test(top)
   if (isAreasDir || fmType === 'area') {
     const sub = isAreasDir ? rest : rawSegs

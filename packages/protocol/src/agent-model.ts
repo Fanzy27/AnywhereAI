@@ -17,6 +17,8 @@ export type EffortDecl = z.infer<typeof EffortDeclSchema>
 export const ModelDeclSchema = looseObject({
   id: ShortText,
   name: ShortText.optional(),
+  /** Provider-advertised context window in tokens, when known. */
+  contextWindow: z.number().int().min(1).optional(),
   /** Reasoning levels this model accepts; absent/empty = no effort control. */
   efforts: z.array(EffortDeclSchema).max(24).optional(),
   /** Level chosen when the caller does not pass one. */

@@ -4,6 +4,7 @@
  * agent's native `availableModes` (Claude, Codex, DSH/Super Agent, ACP) to a single control.
  */
 import type { AgentModeDecl } from '../../lib/api/protocol'
+import { nativeModeForTier, type SessionPermissionTier } from '../../../../packages/protocol/src/permission-modes.ts'
 
 export type ModeTone = 'plan' | 'danger' | 'readonly' | 'auto' | 'default'
 
@@ -20,6 +21,8 @@ export function resolveComposerModeState(input: {
   modeId?: string
   planActive: boolean
   showPlanControl: boolean
+  permissionTier?: SessionPermissionTier
+  engine?: string
 }): ComposerModeView {
   const list = input.hasRuntime && input.modes && input.modes.length > 0 ? input.modes : []
   const hasModes = list.length > 0
@@ -32,6 +35,17 @@ export function resolveComposerModeState(input: {
     activeModeId = 'plan'
   } else if (input.modeId && list.some((m) => m.id === input.modeId)) {
     activeModeId = input.modeId
+  } else if (input.permissionTier && input.permissionTier !== 'full') {
+    const mapped = nativeModeForTier(input.engine, input.permissionTier)
+    if (mapped && list.some((m) => m.id === mapped)) {
+      activeModeId = mapped
+    } else if (input.permissionTier === 'read') {
+      const readPref = ['read-only', 'readonly', 'plan', 'default', 'ask', 'approve']
+      activeModeId = readPref.find((id) => list.some((m) => m.id === id)) ?? list[0]!.id
+    } else {
+      const writePref = ['auto', 'acceptEdits', 'workspace-write', 'accept-edits', 'autoEdit', 'default']
+      activeModeId = writePref.find((id) => list.some((m) => m.id === id)) ?? list[0]!.id
+    }
   } else {
     const fullPref = ['turbo', 'bypassPermissions', 'danger-full-access', 'yolo', 'fullAccess', 'full_access', 'bypass', 'auto-high', 'session']
     const fullHit = fullPref.find((id) => list.some((m) => m.id === id))

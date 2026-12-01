@@ -7,7 +7,7 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
-import type { ProactivityData, ProactivitySettings } from '../chief/proactivity.ts'
+import type { ProactivityData, ProactivitySettings, QuietDecision } from '../chief/proactivity.ts'
 import { newId } from '../util/ids.ts'
 import { createVapidAuthorization, loadOrInitVapidKeys, type VapidKeys } from './vapid.ts'
 import { decodeSubscriptionKeys, encryptWebPushPayload } from './encrypt.ts'
@@ -72,11 +72,21 @@ export interface PushDeliveryResult {
 export interface PushDispatchSummary {
   sent: number
   failed: number
+  queued?: number
   results: PushDeliveryResult[]
+}
+
+export interface PushQuietFlushSummary {
+  sent: number
+  failed: number
+  dropped: number
+  digested: number
 }
 
 export interface DispatchPushOptions {
   payload: WebPushPayload
+  /** Original notification/domain kind (e.g. `report_handoff`, `approval_waiting`) for quiet-hours category classification. */
+  sourceKind?: string | undefined
   dedupeKey?: string | undefined
   ttlSec?: number | undefined
   urgency?: 'high' | 'normal' | 'low' | undefined
@@ -156,6 +166,7 @@ export class PushService {
   private readonly cfg: Config
   private readonly now: () => number
   private proactivity: ProactivitySettings | undefined
+  private offProactivityChange: (() => void) | undefined
   private keysPromise: Promise<VapidKeys> | undefined
   private readonly rateHistory = new Map<string, number[]>()
 
@@ -163,12 +174,19 @@ export class PushService {
     this.db = opts.db
     this.log = opts.log
     this.cfg = opts.cfg
-    this.proactivity = opts.proactivity
     this.now = opts.now ?? Date.now
+    this.setProactivity(opts.proactivity)
   }
 
   setProactivity(p: ProactivitySettings | undefined): void {
+    this.offProactivityChange?.()
+    this.offProactivityChange = undefined
     this.proactivity = p
+    if (p) {
+      this.offProactivityChange = p.onChange(async (next) => {
+        await this.reconcileQuietQueue(next)
+      })
+    }
   }
 
   async init(): Promise<VapidKeys> {
@@ -328,11 +346,34 @@ export class PushService {
     const results: PushDeliveryResult[] = []
     let sent = 0
     let failed = 0
+    let queued = 0
 
     for (const sub of subs) {
       if (!opts.bypassQuiet) {
         if (!this.kindAllowed(sub, opts.payload.kind)) continue
-        if (this.inQuietHours(pro, sub, now, opts.payload.priority)) continue
+        const quietDecision = this.evaluateQuiet(pro, sub, now, {
+          kind: opts.sourceKind ?? opts.payload.kind,
+          priority: opts.payload.priority,
+        })
+        if (quietDecision?.silenced) {
+          await this.db.query(
+            `INSERT INTO push_quiet_queue(subscription_id, kind, category, payload, urgency, ttl_sec, dedupe_key, status, available_at, created_at)
+             VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, 'queued', $8, $9)`,
+            [
+              sub.id,
+              opts.sourceKind ?? opts.payload.kind,
+              quietDecision.category,
+              JSON.stringify(opts.payload),
+              urgency,
+              ttlSec,
+              opts.dedupeKey ?? null,
+              quietDecision.releaseAt,
+              now,
+            ],
+          )
+          queued++
+          continue
+        }
         if (!this.allowRate(sub.id, now, opts.payload.kind === 'waiting_user')) continue
       }
       const res = await this.sendOne(sub, keys, payloadJson, { ttlSec, urgency, topic, now })
@@ -341,7 +382,164 @@ export class PushService {
       else failed++
     }
 
-    return { sent, failed, results }
+    return { sent, failed, ...(queued > 0 ? { queued } : {}), results }
+  }
+
+  /** Re-evaluate queued quiet-hours pushes after quiet settings change (window moved or disabled). */
+  async reconcileQuietQueue(settings?: ProactivityData): Promise<number> {
+    if (!this.proactivity) return 0
+    const pro = settings ?? await this.proactivity.get()
+    const now = this.now()
+    const rows = (await this.db.query<{
+      id: string | number
+      subscription_id: string
+      kind: string
+      payload: WebPushPayload
+    }>(`SELECT id, subscription_id, kind, payload FROM push_quiet_queue WHERE status = 'queued' ORDER BY id ASC LIMIT 200`)).rows
+    if (rows.length === 0) return 0
+
+    const subIds = [...new Set(rows.map((r) => r.subscription_id))]
+    const subs = (await this.db.query<PushSubscriptionRow>(
+      `SELECT * FROM push_subscriptions WHERE id = ANY($1::text[]) AND enabled = true`,
+      [subIds],
+    )).rows
+    const subById = new Map(subs.map((s) => [s.id, s]))
+
+    let updated = 0
+    for (const row of rows) {
+      const sub = subById.get(row.subscription_id)
+      if (!sub) {
+        await this.db.query(`UPDATE push_quiet_queue SET status='dropped', flushed_at=$2, last_error='subscription removed' WHERE id=$1`, [Number(row.id), now])
+        updated++
+        continue
+      }
+      const decision = this.evaluateQuiet(pro, sub, now, { kind: row.kind, priority: row.payload.priority })
+      if (!decision || !decision.silenced) {
+        await this.db.query(`UPDATE push_quiet_queue SET available_at = $2 WHERE id = $1 AND status = 'queued'`, [Number(row.id), now])
+        updated++
+      } else {
+        await this.db.query(`UPDATE push_quiet_queue SET available_at = $2, category = $3 WHERE id = $1 AND status = 'queued'`, [Number(row.id), decision.releaseAt, decision.category])
+        updated++
+      }
+    }
+    return updated
+  }
+
+  /**
+   * Flush quiet-hours queued Web Push rows whose quiet window has ended:
+   * - `onEnd === 'drop'`: mark due rows `dropped` (`quiet_hours_dropped`) without pushing.
+   * - `onEnd === 'digest'` (default): send 1 queued item directly, or coalesce 2+ queued items per subscription into one summary push.
+   */
+  async flushQuietQueue(now = this.now()): Promise<PushQuietFlushSummary> {
+    if (!this.proactivity) return { sent: 0, failed: 0, dropped: 0, digested: 0 }
+    const pro = await this.proactivity.get()
+    const due = (await this.db.query<{
+      id: string | number
+      subscription_id: string
+      kind: string
+      category: string
+      payload: WebPushPayload
+      urgency: 'high' | 'normal' | 'low'
+      ttl_sec: number
+      available_at: string | number
+      created_at: string | number
+    }>(
+      `SELECT id, subscription_id, kind, category, payload, urgency, ttl_sec, available_at, created_at
+         FROM push_quiet_queue
+        WHERE status = 'queued' AND available_at <= $1
+        ORDER BY id ASC
+        LIMIT 200`,
+      [now],
+    )).rows
+    if (due.length === 0) return { sent: 0, failed: 0, dropped: 0, digested: 0 }
+
+    const subIds = [...new Set(due.map((r) => r.subscription_id))]
+    const subs = (await this.db.query<PushSubscriptionRow>(
+      `SELECT * FROM push_subscriptions WHERE id = ANY($1::text[]) AND enabled = true`,
+      [subIds],
+    )).rows
+    const subById = new Map(subs.map((s) => [s.id, s]))
+
+    const readyBySub = new Map<string, typeof due>()
+    let dropped = 0
+    for (const row of due) {
+      const sub = subById.get(row.subscription_id)
+      if (!sub) {
+        await this.db.query(`UPDATE push_quiet_queue SET status='dropped', flushed_at=$2, last_error='subscription removed' WHERE id=$1`, [Number(row.id), now])
+        dropped++
+        continue
+      }
+      const decision = this.evaluateQuiet(pro, sub, now, { kind: row.kind, priority: row.payload.priority })
+      if (decision?.silenced) {
+        await this.db.query(`UPDATE push_quiet_queue SET available_at = $2 WHERE id = $1 AND status = 'queued'`, [Number(row.id), decision.releaseAt])
+        continue
+      }
+      const list = readyBySub.get(sub.id) ?? []
+      list.push(row)
+      readyBySub.set(sub.id, list)
+    }
+
+    if (readyBySub.size === 0) return { sent: 0, failed: 0, dropped, digested: 0 }
+
+    const keys = await this.init()
+    let sent = 0
+    let failed = 0
+    let digested = 0
+
+    for (const [subId, items] of readyBySub) {
+      const sub = subById.get(subId)!
+      const ids = items.map((r) => Number(r.id))
+      const windowEnabled = pro.quietHours.enabled && pro.quietHours.start !== pro.quietHours.end
+      if (pro.quietHours.onEnd === 'drop' && windowEnabled) {
+        await this.db.query(
+          `UPDATE push_quiet_queue SET status='dropped', flushed_at=$2, last_error='quiet_hours_dropped' WHERE id = ANY($1::bigint[])`,
+          [ids, now],
+        )
+        dropped += ids.length
+        continue
+      }
+
+      let payload: WebPushPayload
+      let ttlSec = 3600
+      let urgency: 'high' | 'normal' | 'low' = 'normal'
+      if (items.length === 1) {
+        const only = items[0]!
+        payload = { ...only.payload, ts: now }
+        ttlSec = only.ttl_sec || 3600
+        urgency = only.urgency || 'normal'
+      } else {
+        const titles = [...new Set(items.map((it) => it.payload.title.trim()).filter(Boolean))]
+        const preview = titles.slice(0, 3).join(' · ')
+        payload = {
+          title: `静默期汇总（${String(items.length)} 条通知）`,
+          body: (titles.length > 3 ? `${preview} 等 ${String(items.length)} 条` : preview) || `静默期间收到 ${String(items.length)} 条通知`,
+          kind: 'notice',
+          tag: `quiet-digest-${String(now)}`,
+          url: '#/settings/notifications',
+          priority: 75,
+          ts: now,
+        }
+      }
+      const payloadJson = boundPayloadJson(payload)
+      const topic = payload.tag.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32)
+      const res = await this.sendOne(sub, keys, payloadJson, { ttlSec, urgency, topic, now })
+      if (res.ok) {
+        await this.db.query(
+          `UPDATE push_quiet_queue SET status='sent', flushed_at=$2, last_error=NULL WHERE id = ANY($1::bigint[])`,
+          [ids, now],
+        )
+        sent++
+        digested += items.length
+      } else {
+        await this.db.query(
+          `UPDATE push_quiet_queue SET status='failed', flushed_at=$2, last_error=$3 WHERE id = ANY($1::bigint[])`,
+          [ids, now, (res.error ?? 'send failed').slice(0, 400)],
+        )
+        failed++
+      }
+    }
+
+    return { sent, failed, dropped, digested }
   }
 
   private kindAllowed(sub: PushSubscriptionRow, kind: WebPushKind): boolean {
@@ -352,19 +550,30 @@ export class PushService {
     return true
   }
 
-  private inQuietHours(pro: ProactivityData | undefined, sub: PushSubscriptionRow, now: number, priority: number): boolean {
-    if (!pro || !this.proactivity) return false
+  private evaluateQuiet(
+    pro: ProactivityData | undefined,
+    sub: PushSubscriptionRow,
+    now: number,
+    ctx: { kind: string; priority: number },
+  ): QuietDecision | undefined {
+    if (!pro || !this.proactivity) return undefined
     const ov = sub.quiet_override
-    const effective: ProactivityData = ov
+    const effectiveQuiet = ov
       ? {
-          ...pro,
+          ...pro.quietHours,
           ...(ov.enabled !== undefined ? { enabled: ov.enabled } : {}),
-          ...(ov.quietStart !== undefined ? { quietStart: ov.quietStart } : {}),
-          ...(ov.quietEnd !== undefined ? { quietEnd: ov.quietEnd } : {}),
+          ...(ov.quietStart !== undefined ? { start: ov.quietStart } : {}),
+          ...(ov.quietEnd !== undefined ? { end: ov.quietEnd } : {}),
         }
-      : pro
-    if (!effective.enabled) return false
-    return this.proactivity.deferForQuiet(effective, now, priority) > now
+      : pro.quietHours
+    const effective: ProactivityData = {
+      ...pro,
+      quietEnabled: effectiveQuiet.enabled,
+      quietStart: effectiveQuiet.start,
+      quietEnd: effectiveQuiet.end,
+      quietHours: effectiveQuiet,
+    }
+    return this.proactivity.evaluateQuiet(effective, now, ctx)
   }
 
   private allowRate(subId: string, now: number, urgent: boolean): boolean {

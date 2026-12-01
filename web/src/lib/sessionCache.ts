@@ -12,8 +12,8 @@ import type { SessionEvent } from './api/protocol'
 const DB_NAME = 'anywhereai-local'
 const DB_VERSION = 1
 const STORE = 'sessions'
-/** Keep at most this many events per session on disk (the visible window is much smaller). */
-export const MAX_CACHED_EVENTS = 8000
+/** Keep at most this many events per session in local cache (high enough for dozens of streaming turns). */
+export const MAX_CACHED_EVENTS = 50_000
 
 export interface CachedSession {
   hub: string
@@ -21,8 +21,10 @@ export interface CachedSession {
   events: SessionEvent[]
   /** Durable seq of the last event we hold. */
   lastSeq: number
-  /** Oldest seq we hold; the cursor for paging further back. */
+  /** Oldest seq we hold on disk; the cursor for paging further back. */
   beforeSeq: number | null
+  /** Oldest seq of the revealed DOM window (events older than this restore straight into `carry` for 0ms scroll-up). */
+  windowStartSeq?: number | null
   hasMoreBefore: boolean
   updatedAt: number
 }
@@ -39,7 +41,7 @@ const persistedSeqs = new Map<string, Set<number>>()
 interface NativeSessionLog {
   read(space: string, id: string): Promise<{ ok: boolean; value?: unknown; error?: string }>
   append(space: string, id: string, events: unknown[]): Promise<{ ok: boolean; value?: { appended: number; lastSeq: number }; error?: string }>
-  meta(space: string, id: string): Promise<{ ok: boolean; value?: { lastSeq?: number; beforeSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }; error?: string }>
+  meta(space: string, id: string): Promise<{ ok: boolean; value?: { lastSeq?: number; beforeSeq?: number | null; windowStartSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }; error?: string }>
   setMeta(space: string, id: string, meta: unknown): Promise<{ ok: boolean; error?: string }>
   drop(space: string, id: string): Promise<{ ok: boolean; error?: string }>
 }
@@ -73,15 +75,20 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
       const list = Array.isArray(events.value) ? (events.value as SessionEvent[]) : []
       if (list.length > 0) {
         persistedSeqs.set(keyOf(hub, id), new Set(list.map((e) => e.seq)))
-        const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
+        const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; windowStartSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
         const clipped = list.length > MAX_CACHED_EVENTS
         const sliced = clipped ? list.slice(list.length - MAX_CACHED_EVENTS) : list
+        const oldestSeq = sliced[0]?.seq ?? m.beforeSeq ?? null
+        const windowStartSeq = typeof m.windowStartSeq === 'number' && oldestSeq !== null && m.windowStartSeq >= oldestSeq
+          ? m.windowStartSeq
+          : null
         return {
           hub,
           id,
           events: sliced,
           lastSeq: Math.max(m.lastSeq ?? 0, sliced[sliced.length - 1]?.seq ?? 0),
-          beforeSeq: sliced[0]?.seq ?? m.beforeSeq ?? null,
+          beforeSeq: oldestSeq,
+          windowStartSeq,
           hasMoreBefore: m.hasMoreBefore === true || clipped,
           updatedAt: m.updatedAt ?? Date.now(),
         }
@@ -120,7 +127,13 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
       }
       if (ok) {
         persistedSeqs.set(key, seen)
-        await native.setMeta(rec.hub, rec.id, { lastSeq: rec.lastSeq, beforeSeq: rec.beforeSeq, hasMoreBefore: rec.hasMoreBefore, updatedAt: rec.updatedAt })
+        await native.setMeta(rec.hub, rec.id, {
+          lastSeq: rec.lastSeq,
+          beforeSeq: rec.beforeSeq,
+          windowStartSeq: rec.windowStartSeq ?? null,
+          hasMoreBefore: rec.hasMoreBefore,
+          updatedAt: rec.updatedAt,
+        })
         memory.set(keyOf(rec.hub, rec.id), rec)
         return
       }
@@ -128,10 +141,15 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
   }
   const clipped = rec.events.length > MAX_CACHED_EVENTS
   const events = clipped ? rec.events.slice(rec.events.length - MAX_CACHED_EVENTS) : rec.events
+  const oldestSeq = events[0]?.seq ?? rec.beforeSeq
+  const windowStartSeq = typeof rec.windowStartSeq === 'number' && oldestSeq !== null && rec.windowStartSeq >= oldestSeq
+    ? rec.windowStartSeq
+    : null
   const value: CachedSession = {
     ...rec,
     events,
-    beforeSeq: events[0]?.seq ?? rec.beforeSeq,
+    beforeSeq: oldestSeq,
+    windowStartSeq,
     hasMoreBefore: rec.hasMoreBefore || clipped,
   }
   memory.set(keyOf(rec.hub, rec.id), value)

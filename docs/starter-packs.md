@@ -8,10 +8,12 @@
 
 | id | 名称 | 给谁 | 首页重点 | 起步目录 |
 |---|---|---|---|---|
-| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、最近文档、需要你、快速记录 | `notes/` `journal/`（分片） |
-| `researcher` | 研究者 | 写论文、做实验 | 本周截止、在读清单、项目推进、Agent 状态 | `research/` `experiments/` `journal/` `projects/first-paper`（所有者 + 子文档） |
-| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 待办、进行中的任务、常用命令、项目 | `dev/` `journal/` `projects/first-service`（所有者 + 子文档） |
-| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业、本周截止、课表、本周统计 | `courses/` `journal/` |
+| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、最近文档、需要你、快速记录 | `knowledge/` `life/` `journal/`（分片） |
+| `researcher` | 研究者 | 写论文、做实验 | 本周截止、在读清单、项目推进、Agent 状态 | `knowledge/` `life/` `journal/` `projects/first-paper`（所有者 + 子文档） |
+| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 待办、进行中的任务、常用命令、项目 | `knowledge/` `life/` `journal/` `projects/first-service`（所有者 + 子文档） |
+| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业、本周截止、课表、本周统计 | `courses/` `life/` `journal/` |
+
+所有 4 套启动包默认自带「生活」类目（`life/`）：含目录规则 `life/AGENTS.md`、总览 `life/overview`（`type: area`）、健康与作息 `life/health`（`type: area`, `zone: personal`）与日常与计划 `life/routines`（`type: note`），并在 `system/nav` 的 `## mounted` 挂载 `- life {label: 生活, label_en: Life, icon: heart, order: 70, area: life}`。
 
 每个包的每段文字都有 zh / en 两份。偏好 `aa.settings.v1` 里的 `pack` 记录当前包 id，`packApplied` 记录「包已写入过一次」（首次引导时写入，之后切换走 设置 → 首页）。旧值 `minimal` 读取时归并为 `general`。
 
@@ -71,7 +73,8 @@ applyResetPlan(plan, overrides, putDocumentBody) // → undo | null：一次手�
 | scope | 范围 |
 |---|---|
 | `home` | 只有 `system/home` |
-| `guides` | 包里所有 `AGENTS.md`（三份常驻指南 + 包自己目录的） |
+| `guides` | 包里所有 `AGENTS.md`（常驻指南 + 包自己目录的） |
+| `missing` | 仅无损补齐当前包缺失的模板目录/文档（如新增的 `life/`），并仅向已有 `system/nav` 追加缺失的 `## mounted` 条目；不覆盖已有首页、指南或用户文档 |
 | `all-pack-docs` | 首页 + 指南 + 起步文档（+ `system/nav`） |
 
 ### 4.2 能动什么、不能动什么
@@ -99,7 +102,7 @@ applyResetPlan(plan, overrides, putDocumentBody) // → undo | null：一次手�
 
 ### `pack_reset({ scope, pack?, overwriteStarter?, confirm? })`
 
-- `scope`：`home` | `guides` | `all-pack-docs`（必填；没有默认值，Agent 不要默认选 `all-pack-docs`）。
+- `scope`：`home` | `guides` | `missing` | `all-pack-docs`（必填；没有默认值，Agent 不要默认选 `all-pack-docs`；老库补齐新增类目如 `life/` 请优先用 `missing`）。
 - `pack`：缺省 = 当前包；给了别的包 = 切换（只在 `all-pack-docs` 下允许，并同时更新偏好 `pack`）。
 - **不带 `confirm`（或 `false`）= 预演**：只返回计划 `{writes:[{path, kind, status, added, removed}], unchanged, keptStarter, needsConfirm}`，不写。
 - `confirm: true` = 执行：按计划写入，成功返回 `{written: [...], undoId}`；整次是**一个变更集**，对应一个撤销。

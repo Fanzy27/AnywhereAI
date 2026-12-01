@@ -2,7 +2,8 @@
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { ChiefEvent } from '@anywhereai/protocol'
-import type { ProactivitySettings } from './proactivity.ts'
+import type { ProactivityData, ProactivitySettings, QuietCategory } from './proactivity.ts'
+import { localParts } from '../digest/daily.ts'
 
 export interface WakeRow {
   id: number
@@ -67,8 +68,10 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   weekly_review: { priority: 65, wake: true },
   monthly_review: { priority: 65, wake: true },
   report_handoff: { priority: 68, wake: true },
+  quiet_digest: { priority: 68, wake: true },
   custom_rule: { priority: 60, wake: true },
   task_done: { priority: 50, wake: false },
+  acceptance_decided: { priority: 90, wake: true },
   project_escalation: { priority: 70, wake: true },
   reminder_due: { priority: 80, wake: true },
   todo_due: { priority: 75, wake: true },
@@ -131,6 +134,89 @@ export type WakeSkipReason = 'proactivity_disabled' | 'kind_disabled' | 'daily_c
 export interface EnqueueResult {
   id?: number | undefined
   skippedReason?: WakeSkipReason | undefined
+  quietDeferred?: boolean | undefined
+  quietReleaseAt?: number | undefined
+  quietCategory?: QuietCategory | undefined
+}
+
+export interface QuietFlushResult {
+  digested: number
+  dropped: number
+  passedThrough: number
+  digestWakeId?: number | undefined
+}
+
+const QUIET_KIND_LABELS: Record<string, string> = {
+  report_handoff: '定期报告转告',
+  daily_digest: '每日日报',
+  morning_brief: '早间简报',
+  evening_brief: '晚间收尾',
+  weekly_review: '周复盘',
+  monthly_review: '月复盘',
+  todo_due: '待办提醒',
+  task_candidate: '任务候选',
+  task_review: '任务待验收',
+  task_failed: '任务失败',
+  approval_waiting: '待你确认',
+  agent_stuck: 'Agent 卡住',
+  task_stall: '任务无进展',
+  project_escalation: '项目管家上抛',
+  reminder_due: '定时提醒',
+  calendar_soon: '日程提醒',
+  custom_rule: '自定义规则',
+  turn_done: '任务回执',
+}
+
+function quietItemLabel(kind: string, payload: Record<string, unknown>): string {
+  if (kind === 'report_handoff') {
+    const rLabel = typeof payload['reportLabel'] === 'string' && payload['reportLabel'].trim() !== '' ? payload['reportLabel'].trim() : '定期报告'
+    const period = typeof payload['periodKey'] === 'string' && payload['periodKey'].trim() !== '' ? payload['periodKey'].trim() : ''
+    return period ? `${rLabel} · ${period}` : rLabel
+  }
+  return QUIET_KIND_LABELS[kind] ?? kind
+}
+
+function quietItemSummary(kind: string, text: string, payload: Record<string, unknown>): string {
+  if (kind === 'report_handoff' && typeof payload['headline'] === 'string' && payload['headline'].trim() !== '') {
+    return payload['headline'].trim().slice(0, 140)
+  }
+  if (typeof payload['title'] === 'string' && payload['title'].trim() !== '') {
+    return payload['title'].trim().slice(0, 140)
+  }
+  if (typeof payload['subject'] === 'string' && payload['subject'].trim() !== '') {
+    return payload['subject'].trim().slice(0, 140)
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, 140)
+}
+
+function extractWorkerChips(text: string): string[] {
+  return [...text.matchAll(/\[\[worker:[^\]]+\]\]/g)].map((m) => m[0])
+}
+
+function buildQuietDigestWakeText(
+  rows: Array<{ id: number; kind: string; text: string; payload: Record<string, unknown>; createdAt: number }>,
+  settings: ProactivityData,
+): string {
+  const tz = settings.quietHours.timezone || settings.timezone || 'Asia/Shanghai'
+  const header = [
+    `[静默期汇总补发（共 ${String(rows.length)} 条）]`,
+    `静默时段（${settings.quietHours.start}–${settings.quietHours.end}，${tz}）期间收到以下 ${String(rows.length)} 条排队消息，现静默已结束。请按主线清晰、简洁地向用户汇总转告每条核心内容（保留项目链接 [[路径|标题]] 与报告浮窗入口 [[worker:...]]，不要输出内部编号或系统提示词）：`,
+  ].join('\n')
+  const budgetPerItem = Math.max(400, Math.floor((22_500 - header.length) / Math.max(1, rows.length)))
+  const sections = rows.map((r, idx) => {
+    const queuedAt = typeof r.payload['quietQueuedAt'] === 'number' ? Number(r.payload['quietQueuedAt']) : r.createdAt
+    const lp = localParts(queuedAt, tz)
+    const label = quietItemLabel(r.kind, r.payload)
+    let body = r.text.trim()
+    if (body.length > budgetPerItem) {
+      const chips = extractWorkerChips(body)
+      const head = body.slice(0, Math.max(120, budgetPerItem - 140)).trimEnd() + '…'
+      const missingChips = chips.filter((c) => !head.includes(c))
+      body = missingChips.length > 0 ? `${head}\n${missingChips.join(' ')}` : head
+    }
+    return `### ${String(idx + 1)}. 【${label} · ${lp.time}】\n${body}`
+  })
+  return `${header}\n\n${sections.join('\n\n')}`.slice(0, 24_000)
 }
 
 export class ChiefWakes {
@@ -147,10 +233,19 @@ export class ChiefWakes {
   async enqueueWithResult(input: EnqueueInput): Promise<EnqueueResult> {
     const now = this.now()
     let availableAt = input.availableAt ?? now
+    let expiresAt = input.expiresAt ?? now + 86_400_000
     const priority = input.priority ?? 50
     const isTargeted = typeof input.targetAgentId === 'string' && input.targetAgentId.length > 0
-    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done'
-    if (this.settings) {
+    const isReportHandoff = input.kind === 'report_handoff'
+    const isQuietDigest = input.kind === 'quiet_digest'
+    const forceRetry = input.payload?.['forceRetry'] === true
+    const isUserInboxAction = input.kind === 'acceptance_decided'
+    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || isUserInboxAction
+    let payload: Record<string, unknown> = { ...(input.payload ?? {}) }
+    let quietDeferred = false
+    let quietReleaseAt: number | undefined
+    let quietCategory: QuietCategory | undefined
+    if (this.settings && !forceRetry && !isUserInboxAction) {
       const s = await this.settings.get()
       if (!s.enabled && !isTargeted) {
         this.log.info({ kind: input.kind }, 'wake skipped: proactivity disabled')
@@ -160,7 +255,7 @@ export class ChiefWakes {
         this.log.info({ kind: input.kind }, 'wake skipped: kind disabled')
         return { skippedReason: 'kind_disabled' }
       }
-      const bypassCap = isCoordination || priority >= 80
+      const bypassCap = isCoordination || isReportHandoff || isQuietDigest || priority >= 80
       if (!bypassCap && await this.settings.wakesToday(s) >= s.maxWakesPerDay) {
         this.log.warn({ kind: input.kind, maxWakesPerDay: s.maxWakesPerDay }, 'wake skipped: daily cap')
         return { skippedReason: 'daily_cap' }
@@ -169,7 +264,7 @@ export class ChiefWakes {
       if (cooldown > 0 && priority < 80) {
         const since = now - cooldown * 1_000
         const entity = (['projectId', 'sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
-          .map((k) => (typeof input.payload?.[k] === 'string' ? [k, input.payload[k] as string] as const : undefined))
+          .map((k) => (typeof payload[k] === 'string' ? [k, payload[k] as string] as const : undefined))
           .find((pair) => pair !== undefined)
         const r = await this.db.query<{ n: string }>(
           `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2${entity ? ` AND payload->>'${entity[0]}'=$3` : ''}`,
@@ -180,29 +275,245 @@ export class ChiefWakes {
           return { skippedReason: 'cooldown' }
         }
       }
-      const bypassQuiet = (input.kind === 'custom_rule' && input.payload?.['quiet'] === true)
+      const bypassQuiet = (input.kind === 'custom_rule' && payload['quiet'] === true)
         || (input.kind === 'turn_done' && isTargeted)
-      if (!bypassQuiet) {
-        availableAt = this.settings.deferForQuiet(s, availableAt, priority)
+        || isQuietDigest
+        || payload['bypassQuiet'] === true
+      const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
+      const decision = this.settings.evaluateQuiet(s, availableAt, { kind: input.kind, priority, urgency, bypassQuiet })
+      if (decision.silenced) {
+        availableAt = decision.releaseAt
+        expiresAt = Math.max(expiresAt, decision.releaseAt + 6 * 3_600_000)
+        quietDeferred = true
+        quietReleaseAt = decision.releaseAt
+        quietCategory = decision.category
+        payload = {
+          ...payload,
+          quietDeferred: true,
+          quietCategory: decision.category,
+          quietQueuedAt: now,
+          quietReleaseAt: decision.releaseAt,
+        }
+        this.log.info({ kind: input.kind, category: decision.category, releaseAt: decision.releaseAt, onEnd: decision.onEnd }, 'wake queued for quiet hours')
       }
     }
     const r = await this.db.query<{ id: number }>(
       `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), input.targetAgentId ?? null, now, input.expiresAt ?? now + 86_400_000])
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(payload), input.targetAgentId ?? null, now, expiresAt])
     const id = r.rows[0]?.id
     if (id === undefined) return { skippedReason: 'duplicate' }
-    return { id }
+    return {
+      id,
+      ...(quietDeferred ? { quietDeferred: true, quietReleaseAt, quietCategory } : {}),
+    }
   }
 
-  /** Atomically claim the next due pending wake, skipping stale items and deferring low-priority wakes during quiet hours or active user chat. */
+  /**
+   * Re-evaluate pending quiet-queued wakes after quiet-hours settings change (e.g. toggled off,
+   * category exempted, or quiet window shifted earlier/later).
+   */
+  async reconcileQuietQueue(settings?: ProactivityData): Promise<number> {
+    if (!this.settings) return 0
+    const s = settings ?? await this.settings.get()
+    const now = this.now()
+    const rows = (await this.db.query<{ id: number; kind: string; priority: number; payload: Record<string, unknown> | null }>(
+      `SELECT id, kind, priority, payload
+         FROM chief_wakes
+        WHERE status = 'pending'
+          AND target_agent_id IS NULL
+          AND COALESCE(payload->>'quietDeferred', 'false') = 'true'
+          AND COALESCE(payload->>'forceRetry', 'false') <> 'true'`,
+    )).rows
+    let updated = 0
+    const windowDisabled = !s.quietHours.enabled || s.quietHours.start === s.quietHours.end
+    for (const row of rows) {
+      const payload = (row.payload ?? {}) as Record<string, unknown>
+      const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
+      const bypassQuiet = (row.kind === 'custom_rule' && payload['quiet'] === true) || payload['bypassQuiet'] === true
+      const decision = this.settings.evaluateQuiet(s, now, { kind: row.kind, priority: Number(row.priority), urgency, bypassQuiet })
+      if (!decision.silenced) {
+        const categoryExempt = windowDisabled || !s.quietHours.categories[decision.category]
+        if (categoryExempt) {
+          // Quiet hours disabled or this category exempted: release immediately without dropping.
+          await this.db.query(
+            `UPDATE chief_wakes
+                SET available_at = $1::bigint,
+                    expires_at = GREATEST(COALESCE(expires_at, 0::bigint), $1::bigint + 6 * 3600000),
+                    payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'quietReleaseAt', $1::bigint, 'quietReleasedByConfig', true)
+              WHERE id = $2::bigint AND status = 'pending'`,
+            [now, Number(row.id)],
+          )
+        } else {
+          // Window shifted so `now` is past the quiet window: mark due now so flushQuietQueue applies onEnd (digest/drop).
+          await this.db.query(
+            `UPDATE chief_wakes
+                SET available_at = $1::bigint,
+                    payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietReleaseAt', $1::bigint)
+              WHERE id = $2::bigint AND status = 'pending'`,
+            [now, Number(row.id)],
+          )
+        }
+        updated++
+      } else {
+        await this.db.query(
+          `UPDATE chief_wakes
+              SET available_at = $1::bigint,
+                  expires_at = GREATEST(COALESCE(expires_at, 0::bigint), $2::bigint),
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietReleaseAt', $1::bigint, 'quietCategory', $3::text)
+            WHERE id = $4::bigint AND status = 'pending'`,
+          [decision.releaseAt, decision.releaseAt + 6 * 3_600_000, decision.category, Number(row.id)],
+        )
+        updated++
+      }
+    }
+    return updated
+  }
+
+  /**
+   * Flush due quiet-queued Chief wakes once quiet hours ends:
+   * - `onEnd === 'drop'`: mark due quiet-queued wakes as `dropped` (`quiet_hours_dropped`).
+   * - `onEnd === 'digest'` (default): single queued wake passes through intact; 2+ queued wakes coalesce
+   *   into one `quiet_digest` summary wake (acking the digest also acks every merged source wake).
+   */
+  async flushQuietQueue(now = this.now()): Promise<QuietFlushResult> {
+    if (!this.settings) return { digested: 0, dropped: 0, passedThrough: 0 }
+    const settings = await this.settings.get()
+    return this.db.tx(async (c) => {
+      const due = (await c.query<Record<string, unknown>>(
+        `SELECT id, kind, text, priority, hidden, payload, created_at, available_at, expires_at
+           FROM chief_wakes
+          WHERE status = 'pending'
+            AND target_agent_id IS NULL
+            AND COALESCE(payload->>'quietDeferred', 'false') = 'true'
+            AND COALESCE(payload->>'forceRetry', 'false') <> 'true'
+            AND available_at <= $1
+            AND (expires_at IS NULL OR expires_at > $1)
+          ORDER BY id ASC
+          LIMIT 50
+          FOR UPDATE SKIP LOCKED`,
+        [now],
+      )).rows
+      if (due.length === 0) return { digested: 0, dropped: 0, passedThrough: 0 }
+
+      const ready: Array<{ id: number; kind: string; text: string; priority: number; payload: Record<string, unknown>; createdAt: number }> = []
+      for (const row of due) {
+        const id = Number(row['id'])
+        const kind = String(row['kind'])
+        const priority = Number(row['priority'])
+        const payload = (row['payload'] ?? {}) as Record<string, unknown>
+        const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
+        const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true) || payload['bypassQuiet'] === true
+        const decision = this.settings!.evaluateQuiet(settings, now, { kind, priority, urgency, bypassQuiet })
+        if (decision.silenced) {
+          // Quiet window was extended past the old release time; keep waiting.
+          await c.query(
+            `UPDATE chief_wakes
+                SET available_at = $1::bigint,
+                    expires_at = GREATEST(COALESCE(expires_at, 0::bigint), $2::bigint),
+                    payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietReleaseAt', $1::bigint)
+              WHERE id = $3::bigint`,
+            [decision.releaseAt, decision.releaseAt + 6 * 3_600_000, id],
+          )
+          continue
+        }
+        ready.push({ id, kind, text: String(row['text']), priority, payload, createdAt: Number(row['created_at']) })
+      }
+      if (ready.length === 0) return { digested: 0, dropped: 0, passedThrough: 0 }
+
+      if (settings.quietHours.onEnd === 'drop') {
+        const ids = ready.map((r) => r.id)
+        await c.query(
+          `UPDATE chief_wakes
+              SET status = 'dropped',
+                  last_error = 'quiet_hours_dropped',
+                  lease_until = NULL,
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'quietDroppedAt', $2::bigint)
+            WHERE id = ANY($1::bigint[])`,
+          [ids, now],
+        )
+        this.log.info({ count: ids.length }, 'quiet hours ended: dropped queued wakes per policy')
+        return { digested: 0, dropped: ids.length, passedThrough: 0 }
+      }
+
+      // onEnd === 'digest': 1 wake passes through intact (preserving report_handoff full payload & worker chip)
+      if (ready.length === 1) {
+        const only = ready[0]!
+        await c.query(
+          `UPDATE chief_wakes
+              SET available_at = $1::bigint,
+                  payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'quietFlushedAt', $1::bigint)
+            WHERE id = $2::bigint`,
+          [now, only.id],
+        )
+        return { digested: 0, dropped: 0, passedThrough: 1 }
+      }
+
+      // 2+ queued wakes: coalesce into a single `quiet_digest` summary wake
+      const mergedIds = ready.map((r) => r.id)
+      const items = ready.map((r) => {
+        let docRef: string | undefined
+        if (r.kind === 'report_handoff' && Array.isArray(r.payload['docsUpdated'])) {
+          const firstDoc = (r.payload['docsUpdated'] as Array<Record<string, unknown>>)[0]
+          if (typeof firstDoc?.['path'] === 'string' && firstDoc['path'].trim() !== '') {
+            docRef = `doc:${firstDoc['path'].trim()}`
+          }
+        }
+        return {
+          id: r.id,
+          kind: r.kind,
+          label: quietItemLabel(r.kind, r.payload),
+          summary: quietItemSummary(r.kind, r.text, r.payload),
+          queuedAt: typeof r.payload['quietQueuedAt'] === 'number' ? Number(r.payload['quietQueuedAt']) : r.createdAt,
+          ...(docRef ? { ref: docRef } : {}),
+        }
+      })
+      const digestText = buildQuietDigestWakeText(ready, settings)
+      const digestPriority = Math.max(68, ...ready.map((r) => r.priority))
+      const digestPayload = {
+        quietDigest: true,
+        mergedWakeIds: mergedIds,
+        mergedCount: ready.length,
+        quietStart: settings.quietHours.start,
+        quietEnd: settings.quietHours.end,
+        timezone: settings.quietHours.timezone,
+        items,
+      }
+      const ins = await c.query<{ id: number }>(
+        `INSERT INTO chief_wakes(kind, dedupe_key, text, priority, available_at, hidden, payload, target_agent_id, created_at, expires_at)
+         VALUES ('quiet_digest', $1, $2, $3, $4, true, $5::jsonb, NULL, $4, $6)
+         RETURNING id`,
+        [
+          `quiet_digest:${String(now)}:${mergedIds.join(',')}`.slice(0, 200),
+          digestText,
+          digestPriority,
+          now,
+          JSON.stringify(digestPayload),
+          now + 12 * 3_600_000,
+        ],
+      )
+      const digestWakeId = Number(ins.rows[0]!.id)
+      await c.query(
+        `UPDATE chief_wakes
+            SET status = 'delivered',
+                lease_until = NULL,
+                payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', false, 'coalescedIntoWakeId', $2::bigint, 'quietFlushedAt', $3::bigint)
+          WHERE id = ANY($1::bigint[])`,
+        [mergedIds, digestWakeId, now],
+      )
+      this.log.info({ digestWakeId, mergedCount: mergedIds.length }, 'quiet hours ended: coalesced queued wakes into quiet_digest')
+      return { digested: mergedIds.length, dropped: 0, passedThrough: 0, digestWakeId }
+    })
+  }
+
+  /** Atomically claim the next due pending wake, flushing post-quiet queued items, skipping stale items, and respecting quiet hours or active user chat. */
   async claim(opts: { targetAgentId?: string | null | undefined; includeAnyTarget?: boolean | undefined } = {}): Promise<WakeRow | undefined> {
     const settings = this.settings ? await this.settings.get() : undefined
     const chiefDisabled = settings !== undefined && !settings.enabled
     const targetingBotOnly = typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0
-    if (chiefDisabled && !targetingBotOnly && opts.includeAnyTarget !== true) {
-      return undefined
+    if (!targetingBotOnly && settings !== undefined && this.settings !== undefined) {
+      await this.flushQuietQueue(this.now())
     }
     const chiefTurnsOverCap = !targetingBotOnly && settings !== undefined && this.settings !== undefined
       && settings.maxModelTurnsPerDay > 0
@@ -256,11 +567,13 @@ export class ChiefWakes {
         const payload = (row['payload'] ?? {}) as Record<string, unknown>
 
         const rowTarget = row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id'])
+        const forceRetry = payload['forceRetry'] === true
+        const isUserInboxAction = kind === 'acceptance_decided'
         if (rowTarget === null) {
-          if (chiefDisabled) continue
+          if (chiefDisabled && !forceRetry && !isUserInboxAction) continue
           // Daily model-turn cap throttles routine proactive nudges only; never starve urgent wakes,
-          // explicit Project Bot escalations, dispatch receipts, or Project Bot targeted wakes.
-          if (chiefTurnsOverCap && priority < 80 && kind !== 'project_escalation' && kind !== 'turn_done') {
+          // scheduled report handoffs, quiet digests, explicit Project Bot escalations, user inbox actions, dispatch receipts, or manual retries.
+          if (chiefTurnsOverCap && !forceRetry && !isUserInboxAction && priority < 80 && kind !== 'project_escalation' && kind !== 'turn_done' && kind !== 'report_handoff' && kind !== 'quiet_digest') {
             if (!loggedCapSkip) {
               this.log.warn({ kind, priority, maxModelTurnsPerDay: settings?.maxModelTurnsPerDay }, 'chief wake skipped: daily model turn cap reached')
               loggedCapSkip = true
@@ -271,10 +584,24 @@ export class ChiefWakes {
         // Re-check quiet hours at delivery time (handles quiet-window changes or retries crossing into quiet hours).
         const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true)
           || (kind === 'turn_done' && rowTarget !== null)
+          || kind === 'quiet_digest'
+          || isUserInboxAction
+          || payload['bypassQuiet'] === true
+          || forceRetry
         if (settings && this.settings && !bypassQuiet) {
-          const deferred = this.settings.deferForQuiet(settings, now, priority)
-          if (deferred > now) {
-            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [deferred, id])
+          const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
+          const decision = this.settings.evaluateQuiet(settings, now, { kind, priority, urgency })
+          if (decision.silenced) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET status = 'pending',
+                      available_at = $1::bigint,
+                      expires_at = GREATEST(COALESCE(expires_at, 0::bigint), $2::bigint),
+                      lease_until = NULL,
+                      payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('quietDeferred', true, 'quietCategory', $3::text, 'quietReleaseAt', $1::bigint)
+                WHERE id = $4::bigint`,
+              [decision.releaseAt, decision.releaseAt + 6 * 3_600_000, decision.category, id],
+            )
             continue
           }
         }
@@ -327,7 +654,7 @@ export class ChiefWakes {
             await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
             continue
           }
-          if (priority < 80 && (kind === 'project_escalation' ? chiefMidTurn : chiefBusy)) {
+          if (priority < 80 && !forceRetry && (kind === 'project_escalation' || kind === 'report_handoff' || kind === 'quiet_digest' ? chiefMidTurn : chiefBusy)) {
             const deferMs = chiefMidTurn ? 20_000 : 90_000
             await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
             continue
@@ -374,17 +701,28 @@ export class ChiefWakes {
     if (ok) {
       const r = await this.db.query(`UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id=$2 RETURNING *`, [now, id])
       const row = r.rows[0]
-      return row === undefined ? undefined : {
+      if (row === undefined) return undefined
+      const payload = (row['payload'] ?? {}) as Record<string, unknown>
+      if (String(row['kind']) === 'quiet_digest' && Array.isArray(payload['mergedWakeIds'])) {
+        const mergedIds = (payload['mergedWakeIds'] as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n > 0)
+        if (mergedIds.length > 0) {
+          await this.db.query(
+            `UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id = ANY($2::bigint[])`,
+            [now, mergedIds],
+          )
+        }
+      }
+      return {
         id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
-        hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>,
+        hidden: Boolean(row['hidden']), payload,
         targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
         attempts: Number(row['attempts']), createdAt: Number(row['created_at']),
       }
     }
-    // Retry with exponential backoff (10s -> 30s -> 90s -> 270s) up to 5 attempts, otherwise leave failed for observability/UI.
+    // Retry with exponential backoff (10s -> 30s -> 90s -> 270s) up to 5 attempts per retry cycle, otherwise leave failed for observability/UI.
     await this.db.query(
-      `UPDATE chief_wakes SET status=CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
-              available_at=$1 + (10000 * POWER(3, LEAST(GREATEST(attempts - 1, 0), 3)))::bigint,
+      `UPDATE chief_wakes SET status=CASE WHEN (attempts - COALESCE((payload->>'retryBaseAttempts')::int, 0)) >= 5 THEN 'failed' ELSE 'pending' END,
+              available_at=$1 + (10000 * POWER(3, LEAST(GREATEST((attempts - COALESCE((payload->>'retryBaseAttempts')::int, 0)) - 1, 0), 3)))::bigint,
               last_error=$2, lease_until=NULL
         WHERE id=$3`, [now, (error ?? '').slice(0, 1_000), id])
     return undefined
@@ -432,12 +770,35 @@ export class ChiefWakes {
     return r.rows.map((row) => this.toDetailed(row))
   }
 
-  /** P2-4: put a failed wake back in the queue. attempts/last_error are kept so the delivery history stays visible. */
-  async retry(id: number): Promise<WakeDetailedRow | undefined> {
+  /**
+   * P2-4: put a failed/dropped, expired, or quiet-deferred wake back in the queue immediately.
+   * `attempts` and `last_error` are kept for diagnosis while `retryBaseAttempts` grants a fresh 5-attempt budget,
+   * `expires_at` is extended by at least 12h, and `bypassQuiet`/`forceRetry` ensure immediate delivery.
+   */
+  async retry(id: number, opts: { allowDeferredOrExpired?: boolean; allowDeferred?: boolean } = {}): Promise<WakeDetailedRow | undefined> {
+    const now = this.now()
+    const freshExpiry = now + 12 * 3_600_000
+    const deferThreshold = now + 60_000
+    const allowDeferred = opts.allowDeferred === true || opts.allowDeferredOrExpired === true
+    const statusCond = opts.allowDeferredOrExpired === false
+      ? `status='failed'`
+      : allowDeferred
+        ? `(status IN ('failed', 'dropped') OR (status='pending' AND (available_at > $4::bigint OR (expires_at IS NOT NULL AND expires_at <= $1::bigint))))`
+        : `(status IN ('failed', 'dropped') OR (status='pending' AND expires_at IS NOT NULL AND expires_at <= $1::bigint))`
+    const params: unknown[] = allowDeferred
+      ? [now, id, freshExpiry, deferThreshold]
+      : [now, id, freshExpiry]
     const r = await this.db.query<Record<string, unknown>>(
-      `UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL
-        WHERE id=$2 AND status='failed'
-        RETURNING id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at`, [this.now(), id])
+      `UPDATE chief_wakes
+          SET status='pending',
+              available_at=$1::bigint,
+              expires_at=GREATEST(COALESCE(expires_at, 0::bigint), $3::bigint),
+              lease_until=NULL,
+              payload=COALESCE(payload, '{}'::jsonb) || jsonb_build_object('bypassQuiet', true, 'forceRetry', true, 'quietDeferred', false, 'retryBaseAttempts', attempts, 'retriedAt', $1::bigint)
+        WHERE id=$2::bigint AND ${statusCond}
+        RETURNING id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at`,
+      params,
+    )
     const row = r.rows[0]
     return row === undefined ? undefined : this.toDetailed(row)
   }

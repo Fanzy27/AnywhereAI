@@ -1,8 +1,9 @@
 import { defaultNavText } from '../navDoc.ts'
 import { F3, md, type PackDef } from './types.ts'
-import { journalSeed, memorySeed } from './shared.ts'
+import { LIFE_NAV_ENTRY, journalSeed, lifeSeed, memorySeed } from './shared.ts'
 
 const jr = journalSeed()
+const lf = lifeSeed()
 const mem = memorySeed()
 
 const homeZh = md(
@@ -68,16 +69,20 @@ const welcomeEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Quick
 export const general: PackDef = {
   id: 'general',
   name: { zh: '通用 / 极简', en: 'General / minimal' },
-  description: { zh: '收件箱、项目、知识库、日记与记忆地图；首页只有五张卡片。', en: 'Inbox, projects, knowledge, journal and memory atlas; five cards on home.' },
+  description: { zh: '收件箱、项目、知识库、生活、日记与记忆地图；首页只有五张卡片。', en: 'Inbox, projects, knowledge, life, journal and memory atlas; five cards on home.' },
   persona: { zh: '不确定怎么分类、想先用起来再说的人。目录少，随用随建。', en: 'For anyone who wants to start now and organise later. Few folders, add more as needed.' },
-  nav: { zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]) },
+  nav: {
+    zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+    en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+  },
   home: { zh: homeZh, en: homeEn },
   tree: [
     ...mem.tree,
     { path: 'knowledge', type: 'folder', title: { zh: '知识库', en: 'Knowledge' } },
     { path: 'knowledge/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'knowledge/start', type: 'note', title: { zh: '从这里开始', en: 'Start here' } },
+    ...lf.tree,
     ...jr.tree,
   ],
-  docs: { ...mem.docs, 'knowledge/AGENTS.md': { zh: knowledgeGuideZh, en: knowledgeGuideEn }, 'knowledge/start': { zh: welcomeZh, en: welcomeEn }, ...jr.docs },
+  docs: { ...mem.docs, 'knowledge/AGENTS.md': { zh: knowledgeGuideZh, en: knowledgeGuideEn }, 'knowledge/start': { zh: welcomeZh, en: welcomeEn }, ...lf.docs, ...jr.docs },
 }

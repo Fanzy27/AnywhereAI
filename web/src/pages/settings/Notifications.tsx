@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { BellRing, Cloud } from 'lucide-react'
 import { Check, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Pill, SectionHeader, SelectField, Switch, TimeField, cx } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField, cx } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isNativeApp, notifyNow } from '../../lib/native'
@@ -25,10 +25,20 @@ import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { setNotificationUnread } from '../../lib/notificationsPush'
 import { relTime } from '../../lib/format'
 import { Advanced } from './shared'
+import {
+  QUIET_CATEGORIES,
+  buildQuietPatch,
+  describeQuietRange,
+  detectLocalTimezone,
+  normalizeQuietHours,
+  type ProactivitySettingsView,
+  type QuietCategory,
+  type QuietEndAction,
+} from './quietHours'
 
 type WakeStatus = 'pending' | 'delivered' | 'acked' | 'failed' | 'dropped'
 interface WakeCounts { pending: number; delivered: number; acked: number; failed: number; dropped: number; total: number }
-interface WakeObsRow { id: number; kind: string; status: WakeStatus; attempts: number; lastError: string | null; createdAt: number }
+interface WakeObsRow { id: number; kind: string; status: WakeStatus; attempts: number; lastError: string | null; availableAt?: number; expiresAt?: number | null; createdAt: number }
 interface WakeObs { total: number; byStatus: WakeCounts; byKind: Record<string, WakeCounts>; recent: WakeObsRow[] }
 interface ProactiveRule {
   id: string
@@ -60,7 +70,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [ruleEvent, setRuleEvent] = useState<string>('approval_waiting')
   const [ruleText, setRuleText] = useState('')
   const [ruleAction, setRuleAction] = useState<'wake' | 'ignore'>('wake')
-  const [pro, setPro] = useState<{ enabled: boolean; quietStart: string; quietEnd: string; maxWakesPerDay: number; kinds: Record<string, { leadMin?: number; enabled?: boolean }>; briefs?: Record<string, { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }> } | null>(null)
+  const [pro, setPro] = useState<ProactivitySettingsView | null>(null)
   const [proError, setProError] = useState(false)
   const [maxDraft, setMaxDraft] = useState('')
   const [leadDraft, setLeadDraft] = useState('')
@@ -146,10 +156,22 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const patchPro = async (patch: Record<string, unknown>) => {
     if (!pro) return
     try {
-      const r = await new HubClient({ hub: () => getHub() ?? null }).request<{ settings: typeof pro }>('PATCH', '/api/v1/proactivity', { body: patch })
+      const r = await new HubClient({ hub: () => getHub() ?? null }).request<{ settings: ProactivitySettingsView | null }>('PATCH', '/api/v1/proactivity', { body: patch })
       setPro(r.settings)
     } catch { toast(t('settings.notif.pro.failed'), { tone: 'danger' }) }
   }
+
+  const localTz = detectLocalTimezone()
+  const quiet = pro ? normalizeQuietHours(pro, localTz) : null
+  const quietRange = quiet ? describeQuietRange(quiet) : null
+  const patchQuiet = (patch: {
+    enabled?: boolean
+    start?: string
+    end?: string
+    timezone?: string
+    categories?: Partial<Record<QuietCategory, boolean>>
+    onEnd?: QuietEndAction
+  }) => patchPro(buildQuietPatch(patch))
 
   const commitMaxWakes = () => {
     if (!pro) return
@@ -214,8 +236,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     finally { setMarkingAll(false) }
   }
 
-  const retryWake = async (id: number) => {
-    try { await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/chief/wakes/${id}/retry`); toast(t('settings.notif.wake.retried'), { tone: 'ok' }); loadWakes() }
+  const retryWake = async (id: number, force = false) => {
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/chief/wakes/${id}/retry`, force ? { body: { force: true } } : undefined)
+      toast(t('settings.notif.wake.retried'), { tone: 'ok' })
+      loadWakes()
+    }
     catch { toast(t('settings.notif.wake.retryFailed'), { tone: 'danger' }) }
   }
 
@@ -333,6 +359,130 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </div>
       )}
 
+      {live && pro && quiet && quietRange && (
+        <Card className="settings-card" data-testid="quiet-hours-card">
+          <SectionHeader
+            title={t('settings.notif.quiet.title')}
+            sub={quietRange.active
+              ? t('settings.notif.quiet.subActive', {
+                  window: `${quiet.start}–${quiet.end}`,
+                  mode: t(`settings.notif.quiet.onEnd.${quiet.onEnd}`),
+                })
+              : t('settings.notif.quiet.subOff')}
+            action={
+              <Pill tone={quietRange.active ? 'ok' : undefined}>
+                {quietRange.active ? t('settings.notif.quiet.stateOn') : t('settings.notif.quiet.stateOff')}
+              </Pill>
+            }
+          />
+
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t('settings.notif.quiet.enable')}</span>
+              <span className="settings-hint">{t('settings.notif.quiet.enableHint')}</span>
+            </div>
+            <div className="settings-row-ctl">
+              <Switch
+                checked={quiet.enabled}
+                onChange={(v) => void patchQuiet({ enabled: v })}
+                label={t('settings.notif.quiet.enable')}
+              />
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t('settings.notif.quiet.window')}</span>
+              <span className="settings-hint">
+                {quietRange.kind === 'cross_midnight'
+                  ? t('settings.notif.quiet.windowCross', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
+                  : quietRange.kind === 'same_day'
+                    ? t('settings.notif.quiet.windowSameDay', { start: quiet.start, end: quiet.end, tz: quiet.timezone })
+                    : quietRange.kind === 'equal'
+                      ? t('settings.notif.quiet.windowEqual', { tz: quiet.timezone })
+                      : t('settings.notif.quiet.windowOff', { tz: quiet.timezone })}
+              </span>
+              {quiet.timezone !== localTz && (
+                <div>
+                  <Button size="sm" variant="ghost" onClick={() => void patchQuiet({ timezone: localTz })}>
+                    {t('settings.notif.quiet.useLocalTz', { tz: localTz })}
+                  </Button>
+                </div>
+              )}
+            </div>
+            <div className="settings-row-ctl">
+              <div className="settings-time-range">
+                <TimeField
+                  id="pro-q-from"
+                  disabled={!quiet.enabled}
+                  ariaLabel={t('settings.notif.pro.quietFrom')}
+                  sheetTitle={t('settings.notif.pro.quietFrom')}
+                  value={quiet.start}
+                  onChange={(v) => v && void patchQuiet({ start: v })}
+                />
+                <span className="muted" aria-hidden>–</span>
+                <TimeField
+                  id="pro-q-to"
+                  disabled={!quiet.enabled}
+                  ariaLabel={t('settings.notif.pro.quietTo')}
+                  sheetTitle={t('settings.notif.pro.quietTo')}
+                  value={quiet.end}
+                  onChange={(v) => v && void patchQuiet({ end: v })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t('settings.notif.quiet.onEnd')}</span>
+              <span className="settings-hint">{t('settings.notif.quiet.onEndHint')}</span>
+            </div>
+            <div className="settings-row-ctl">
+              <Segmented<QuietEndAction>
+                value={quiet.onEnd}
+                label={t('settings.notif.quiet.onEnd')}
+                options={[
+                  { value: 'digest', label: t('settings.notif.quiet.onEnd.digest') },
+                  { value: 'drop', label: t('settings.notif.quiet.onEnd.drop') },
+                ]}
+                onChange={(v) => void patchQuiet({ onEnd: v })}
+              />
+            </div>
+          </div>
+
+          <div className="stack gap-2" data-testid="quiet-hours-categories">
+            <div className="stack gap-1">
+              <span className="settings-row-label">{t('settings.notif.quiet.categoriesTitle')}</span>
+              <span className="settings-hint">{t('settings.notif.quiet.categoriesHint')}</span>
+            </div>
+            {QUIET_CATEGORIES.map((cat) => {
+              const silenced = quiet.categories[cat]
+              return (
+                <div key={cat} className="settings-row" data-testid={`quiet-cat-${cat}`}>
+                  <div className="settings-row-text">
+                    <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                      <span className="settings-row-label">{t(`settings.notif.quiet.cat.${cat}`)}</span>
+                      <Pill tone={silenced ? 'warn' : 'ok'}>
+                        {silenced ? t('settings.notif.quiet.badge.silenced') : t('settings.notif.quiet.badge.bypass')}
+                      </Pill>
+                    </span>
+                    <span className="settings-hint">{t(`settings.notif.quiet.cat.${cat}Hint`)}</span>
+                  </div>
+                  <div className="settings-row-ctl">
+                    <Switch
+                      checked={silenced}
+                      onChange={(v) => void patchQuiet({ categories: { [cat]: v } })}
+                      label={t(`settings.notif.quiet.cat.${cat}`)}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </Card>
+      )}
+
       {live && pro && (
         <Card className="settings-card">
           <SectionHeader title={t('settings.notif.pro.title')} sub={t('settings.notif.pro.sub')} />
@@ -343,20 +493,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
             <div className="settings-row-ctl">
               <Switch checked={pro.enabled} onChange={(v) => void patchPro({ enabled: v })} label={t('settings.notif.pro.enable')} />
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.quiet.title')}</span>
-              <span className="settings-hint">{t('settings.notif.quiet.hint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <div className="settings-time-range">
-                <TimeField id="pro-q-from" ariaLabel={t('settings.notif.pro.quietFrom')} sheetTitle={t('settings.notif.pro.quietFrom')} value={pro.quietStart} onChange={(v) => v && void patchPro({ quietStart: v })} />
-                <span className="muted" aria-hidden>–</span>
-                <TimeField id="pro-q-to" ariaLabel={t('settings.notif.pro.quietTo')} sheetTitle={t('settings.notif.pro.quietTo')} value={pro.quietEnd} onChange={(v) => v && void patchPro({ quietEnd: v })} />
-              </div>
             </div>
           </div>
 
@@ -531,20 +667,26 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 {kindStats !== '' && <p className="settings-hint">{t('settings.notif.wake.byKind', { list: kindStats })}</p>}
                 {wakes.recent.length === 0 ? <p className="settings-hint">{t('settings.notif.wake.empty')}</p> : (
                   <ul className="settings-home-blocks">
-                    {wakes.recent.slice(0, 8).map((w) => (
+                    {wakes.recent.slice(0, 8).map((w) => {
+                      const nowMs = Date.now()
+                      const isExpiredPending = w.status === 'pending' && typeof w.expiresAt === 'number' && w.expiresAt <= nowMs
+                      const isDeferredPending = w.status === 'pending' && !isExpiredPending && typeof w.availableAt === 'number' && w.availableAt > nowMs + 60_000
+                      const canRetry = w.status === 'failed' || w.status === 'dropped' || isExpiredPending || isDeferredPending
+                      return (
                       <li key={w.id} className="settings-home-block">
                         <div className="grow stack gap-1">
                           <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                            <Pill tone={wakeTone(w.status)}>{t(`settings.notif.wake.status.${w.status}`)}</Pill>
+                            <Pill tone={isExpiredPending ? 'danger' : wakeTone(w.status)}>{t(`settings.notif.wake.status.${isExpiredPending ? 'dropped' : w.status}`)}</Pill>
                             <strong>{wakeKindLabel(w.kind)}</strong>
                             {w.attempts > 1 && <span className="muted">{t('settings.notif.wake.attempts', { n: w.attempts })}</span>}
                             <span className="muted">{relTime(new Date(w.createdAt).toISOString(), lang)}</span>
                           </span>
                           {w.lastError !== null && <span className="settings-hint clamp-1" title={w.lastError}>{w.lastError}</span>}
                         </div>
-                        {w.status === 'failed' && <Button size="sm" variant="ghost" onClick={() => void retryWake(w.id)}>{t('settings.notif.wake.retry')}</Button>}
+                        {canRetry && <Button size="sm" variant="ghost" onClick={() => void retryWake(w.id, isDeferredPending)}>{t('settings.notif.wake.retry')}</Button>}
                       </li>
-                    ))}
+                      )
+                    })}
                   </ul>
                 )}
               </div>

@@ -4,7 +4,7 @@
  * All hooks are inert (no fetch, empty data) when no hub is configured.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Agent, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
+import type { Agent, AgentPreferences, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
 import { put, snapshot, useCached } from '../../lib/cache'
@@ -85,9 +85,92 @@ export function useLiveAgents(): LiveList<Agent> {
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
-    return clientStream().subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
+    const stream = clientStream()
+    const offPresence = stream.subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
+    const offPrefs = stream.subscribeAgentPreferences(() => { void l.refresh({ coalesceMs: 400 }) })
+    return () => { offPresence(); offPrefs() }
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
+}
+
+export interface AgentPreferencePatch {
+  permissionMode?: 'read' | 'write' | 'full' | null
+  modeId?: string | null
+  model?: string | null
+  effort?: string | null
+}
+
+/** Optimistically update one agent's cached preferences so opening a new DraftSession immediately reflects them. */
+export function patchCachedAgentPreferences(
+  hk: string,
+  deviceId: string,
+  agentId: string,
+  patch: AgentPreferencePatch,
+): boolean {
+  const key = `live:${hk}:agents`
+  const cur = snapshot<HubAgent[]>(key)
+  if (!cur) return false
+  const wire = wireAgentId(deviceId, agentId)
+  const idx = cur.value.findIndex((a) => a.deviceId === deviceId && a.id === wire)
+  if (idx < 0) return false
+  const prev = cur.value[idx]!
+  const prevPref = prev.preferences ?? {}
+  const nextPerm = patch.permissionMode === undefined ? prevPref.permissionMode : (patch.permissionMode ?? undefined)
+  let nextModeId: string | undefined
+  if (patch.modeId !== undefined) {
+    nextModeId = patch.modeId ?? undefined
+  } else if (patch.permissionMode !== undefined && patch.permissionMode !== prevPref.permissionMode) {
+    nextModeId = undefined
+  } else {
+    nextModeId = prevPref.modeId
+  }
+  const nextModel = patch.model === undefined ? prevPref.model : (patch.model ?? undefined)
+  const nextEffort = patch.effort === undefined ? prevPref.effort : (patch.effort ?? undefined)
+  const hasPref = Boolean(nextPerm || nextModeId || nextModel || nextEffort)
+  const nextPrefs: AgentPreferences | undefined = hasPref
+    ? {
+        ...(nextPerm ? { permissionMode: nextPerm } : {}),
+        ...(nextModeId ? { modeId: nextModeId } : {}),
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextEffort ? { effort: nextEffort } : {}),
+        updatedAt: Date.now(),
+      }
+    : undefined
+  const next = cur.value.slice()
+  next[idx] = {
+    ...prev,
+    ...(nextPerm ? { defaultPermission: nextPerm } : {}),
+    preferences: nextPrefs,
+  }
+  put(key, next)
+  return true
+}
+
+/** Persist per-agent session defaults (`PATCH /api/v1/agents/:id/preferences`) and sync the local agents cache. */
+export async function patchAgentPreferences(
+  agentId: string,
+  deviceId: string,
+  patch: AgentPreferencePatch,
+): Promise<AgentPreferences | null> {
+  const hub = getHub()
+  if (!hub) return null
+  const wire = wireAgentId(deviceId, agentId)
+  const hk = hubKey(hub)
+  patchCachedAgentPreferences(hk, deviceId, wire, patch)
+  const r = await hubClient.patch<{ preferences?: AgentPreferences }>(
+    `/api/v1/agents/${encodeURIComponent(wire)}/preferences?deviceId=${encodeURIComponent(deviceId)}`,
+    patch,
+  )
+  if (r?.preferences) {
+    patchCachedAgentPreferences(hk, deviceId, wire, {
+      permissionMode: r.preferences.permissionMode ?? null,
+      modeId: r.preferences.modeId ?? null,
+      model: r.preferences.model ?? null,
+      effort: r.preferences.effort ?? null,
+    })
+    return r.preferences
+  }
+  return null
 }
 function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
   if (!visibleSession(meta)) return false
@@ -258,6 +341,41 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
 
 /* ---------------- one session: cached view + whole-shell stream ---------------- */
 
+export interface SessionAskResponse {
+  sessionId: string
+  modeUsed: 'fork' | 'snapshot' | 'digest'
+  requestedMode: string
+  availableModes: string[]
+  answerKind: 'model_answer' | 'retrieved_entries'
+  answer: string | null
+  forkId?: string | null
+  entries?: Array<{
+    turn?: number
+    querySummary?: string | null
+    replySummary?: string | null
+    replyExcerpt?: string
+    outcome?: string
+    endedAt?: number
+  }>
+  rollingSummary?: string | null
+  question: string
+  basedOn?: {
+    turn?: number | null
+    asOf?: number | null
+    includesInflight?: boolean
+    freshness?: string
+    runningNow?: { query?: string; sinceMs?: number } | null
+  }
+  disclaimer: string
+  tried?: Array<{ mode: string; code: string; message: string }>
+  downgradedFrom?: string
+}
+
+export interface LiveSendOptions {
+  mode?: 'interrupt' | 'queue'
+  stopAndSend?: boolean
+}
+
 export interface LiveSession {
   events: AgentEvent[]
   /** Incrementally folded, reference-stable Transcript from `sessionStore` (0ms switch, zero O(N) re-fold). */
@@ -270,7 +388,8 @@ export interface LiveSession {
   /** true only while a session that was never cached is fetching its first snapshot (a warm switch never shows a skeleton). */
   loading: boolean
   error: ApiError | null
-  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[], inputId?: string) => Promise<DeliverResult>
+  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[], inputId?: string, opts?: LiveSendOptions) => Promise<DeliverResult>
+  ask: (question: string, mode?: 'auto' | 'fork' | 'snapshot' | 'digest') => Promise<SessionAskResponse>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
   steerQueued: (inputId: string) => Promise<void>
@@ -405,18 +524,27 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     if (hk && id) void ensureSnapshot(hk, id, { history: false }).catch(() => { /* badge keeps showing the state */ })
   }, [hk, id])
 
-  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[], providedInputId?: string) => {
+  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[], providedInputId?: string, opts?: LiveSendOptions) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     // inputId (uuid) + clientMessageId make a retry of the same logical message idempotent on the hub
     const inputId = providedInputId ?? crypto.randomUUID()
     return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
       text,
       when,
+      ...(opts?.mode ? { mode: opts.mode } : {}),
+      ...(opts?.stopAndSend === true ? { stopAndSend: true } : {}),
       inputId,
       clientMessageId: `cm_${inputId}`,
       origin: { kind: 'user' },
       ...(attachments?.length ? { attachments } : {}),
     })
+  }, [id])
+  const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto') => {
+    if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
+    return hubClient.post<SessionAskResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/ask`, {
+      question,
+      mode,
+    }, { timeoutMs: 95_000 })
   }, [id])
   const withdrawQueued = useCallback(async (inputId: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
@@ -491,7 +619,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,
     loadOlder,
-    send, withdrawQueued, editQueued, steerQueued, stop, archive, retry, answers,
+    send, ask, withdrawQueued, editQueued, steerQueued, stop, archive, retry, answers,
   }
 }
 export type { ConnState }
@@ -505,7 +633,18 @@ export async function openLiveSession(o: { deviceId: string; agentId: string; /*
   const agentId = wireAgentId(o.deviceId, o.agentId)
   const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' }, { timeoutMs: 25_000 })
   const hub = getHub()
-  if (hub) storeSetMeta(hubKey(hub), r.session.id, r.session)
+  if (hub) {
+    const hk = hubKey(hub)
+    storeSetMeta(hk, r.session.id, r.session)
+    if (!o.projectId && (o.permissionMode !== undefined || o.modeId !== undefined || o.model !== undefined || o.effort !== undefined)) {
+      patchCachedAgentPreferences(hk, o.deviceId, agentId, {
+        ...(o.permissionMode !== undefined ? { permissionMode: r.session.permissionMode ?? o.permissionMode } : {}),
+        ...(o.modeId !== undefined ? { modeId: r.session.modeId ?? o.modeId } : (o.permissionMode !== undefined ? { modeId: r.session.modeId ?? null } : {})),
+        ...(o.model !== undefined ? { model: r.session.model ?? o.model } : {}),
+        ...(o.effort !== undefined ? { effort: r.session.effort ?? o.effort } : {}),
+      })
+    }
+  }
   return mapSession(r.session)
 }
 
@@ -536,6 +675,18 @@ export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<
       const hk = hubKey(hub)
       storeSetMeta(hk, id, r.session)
       patchCachedSessionMeta(hk, r.session)
+      if (r.session.deviceId && (patch.permissionMode !== undefined || patch.modeId !== undefined || patch.planMode !== undefined || patch.model !== undefined || patch.effort !== undefined)) {
+        patchCachedAgentPreferences(hk, r.session.deviceId, r.session.agentId, {
+          ...(patch.permissionMode !== undefined || patch.modeId !== undefined ? { permissionMode: r.session.permissionMode } : {}),
+          ...(patch.modeId !== undefined
+            ? { modeId: patch.modeId === null ? null : (r.session.modeId ?? patch.modeId) }
+            : (patch.permissionMode !== undefined
+              ? { modeId: r.session.modeId ?? null }
+              : (patch.planMode !== undefined ? { modeId: patch.planMode === null ? null : (r.session.modeId ?? (patch.planMode ? 'plan' : undefined)) } : {}))),
+          ...(patch.model !== undefined ? { model: patch.model === null ? null : (r.session.model ?? patch.model) } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort === null ? null : (r.session.effort ?? patch.effort) } : {}),
+        })
+      }
     }
     return mapSession(r.session)
   }, [hub])

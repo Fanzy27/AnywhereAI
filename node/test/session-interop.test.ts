@@ -1330,3 +1330,78 @@ test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_cal
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('DiscoveryBaselineStore: per-agent first-import suppresses historical flood while preserving post-import auto-sync and archive suppression', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-per-agent-baseline-'))
+  try {
+    const file = join(dir, 'baseline.json')
+    const store = new DiscoveryBaselineStore(file)
+    const t0 = 1_700_000_000_000
+
+    // Step 1: Device installed at T0 with only `dsh` enabled (0 external sessions)
+    const init = store.evaluate([], new Set(), t0, ['dsh'])
+    assert.equal(init.initialized, true)
+    assert.deepEqual(init.toSync, [])
+    assert.equal(store.isAgentInitialized('dsh'), true)
+    assert.equal(store.isAgentInitialized('codex'), false)
+
+    // Step 2: Days later at T1, user connects `codex` for the FIRST time; codex has 3 historical sessions created AFTER T0!
+    const t1 = t0 + 86_400_000
+    assert.equal(store.hasUninitializedAgents(['dsh', 'codex']), true)
+    const codexHistory = [
+      { agentId: 'codex', engineRef: 'hist-1', createdAt: t0 + 10_000, lastAt: t0 + 20_000 },
+      { agentId: 'codex', engineRef: 'hist-2', createdAt: t0 + 50_000, lastAt: t1 - 60_000 },
+      { agentId: 'codex', engineRef: 'hist-3', createdAt: t1 - 5_000, lastAt: t1 - 1_000 },
+    ]
+    const firstCodexPass = store.evaluate(codexHistory, new Set(), t1, ['dsh', 'codex'])
+    assert.equal(firstCodexPass.initialized, false)
+    assert.deepEqual(firstCodexPass.initializedAgents, ['codex'])
+    assert.deepEqual(firstCodexPass.toSync, [], 'first-time agent import must NOT auto-sync any historical sessions')
+    assert.equal(store.hasUninitializedAgents(['dsh', 'codex']), false)
+
+    // Step 3: User manually selects ONLY `hist-2` to import (via selective checklist)
+    store.markImported('codex', 'hist-2', t1 - 60_000)
+
+    // Next scan with no new activity: 0 auto-syncs (`hist-1` and `hist-3` remain excluded!)
+    const quiet = store.evaluate(codexHistory, new Set(), t1 + 5_000, ['dsh', 'codex'])
+    assert.deepEqual(quiet.toSync, [])
+
+    // Step 4: After T1, user creates a brand-new codex session AND sends a new turn in manually imported `hist-2`
+    const t2 = t1 + 30_000
+    const nextPass = store.evaluate(
+      [
+        codexHistory[0]!, // untouched unselected history -> MUST stay excluded
+        { ...codexHistory[1]!, lastAt: t2 }, // selected & imported history got a new turn -> syncs
+        codexHistory[2]!, // untouched unselected history -> MUST stay excluded
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 }, // new session -> auto-syncs!
+      ],
+      new Set(),
+      t2 + 1_000,
+      ['dsh', 'codex'],
+    )
+    assert.deepEqual(nextPass.toSync.map((x) => x.engineRef).sort(), ['hist-2', 'new-after-import'])
+    store.commitSynced(nextPass.toSync, t2 + 1_000)
+
+    // Step 5: User archives `hist-2` -> markArchived moves it back to ignored so it won't resurrect on next scan
+    store.markArchived('codex', 'hist-2', t2, t2 + 2_000)
+    const afterArchive = store.evaluate(
+      [
+        codexHistory[0]!,
+        { ...codexHistory[1]!, lastAt: t2 },
+        codexHistory[2]!,
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 },
+      ],
+      new Set(),
+      t2 + 10_000,
+      ['dsh', 'codex'],
+    )
+    assert.deepEqual(afterArchive.toSync, [])
+
+    // Step 6: Reload from disk -> per-agent watermarks survive restart
+    const reloaded = new DiscoveryBaselineStore(file)
+    assert.equal(reloaded.isAgentInitialized('codex'), true)
+    assert.equal(reloaded.isAgentInitialized('claude'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

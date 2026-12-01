@@ -15,7 +15,7 @@
 import { Fragment, createContext, memo, useContext, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { AlertCircle, Brain, CircleHelp, ExternalLink, FilePen, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
 import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
-import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree, diffTotals } from '@deepseek-ai/dsh-client-ui-primitives'
+import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics.ts'
 import { toolArgsOf, toolField, toolPartialField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode } from '../../lib/agentEvents'
@@ -23,6 +23,7 @@ import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { isQuestionTool, questionToolDetails } from '../chat/questionPresentation'
+import { buildTurnDiffRollup, cachedToolDiffStats, isToolCallFailed, summarizeWorkRunOutcome } from '../chat/engine/toolEngine'
 import { TurnDiffRollup } from '../chat/TurnDiffRollup'
 import { Rich } from './OrcaRichText'
 import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } from './projectReceipts'
@@ -379,8 +380,12 @@ export const ToolRow = memo(function ToolRow({
   const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
   const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
   const detail = sub !== undefined ? true : !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
-  const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
-  const totals = useMemo(() => (rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null), [rowDiffs])
+  const failed = isToolCallFailed(n)
+  const totals = useMemo(() => {
+    if (failed || n.status === 'stopped' || rowDiffs.length === 0) return null
+    const stats = cachedToolDiffStats(n, toolDiffs)
+    return stats.added > 0 || stats.removed > 0 ? stats : null
+  }, [failed, n, rowDiffs])
   const diffTarget = rowDiffs[0]?.path ?? clickablePath
   const summary = isQuestionTool(n.name)
     ? questionToolDetails(n.input).map((q) => q.text).join(' · ')
@@ -670,6 +675,7 @@ export const AgentWorkflow = memo(function AgentWorkflow({ agents, ...links }: {
   const [open, setOpen] = useState<boolean | null>(null)
   const isOpen = open ?? active
   const c = countSubagentStatuses(agents.map((a) => a.status))
+  const allAgentsFailed = agents.length > 0 && c.failed === agents.length
   const parts = (['running', 'done', 'failed', 'stopped'] as const)
     .filter((k) => c[k] > 0)
     .map((k) => t(`cx.agent.count.${k}`, { n: c[k] }))
@@ -678,8 +684,8 @@ export const AgentWorkflow = memo(function AgentWorkflow({ agents, ...links }: {
     <OrcaDisclosureRow
       className="cx-step cx-agent cx-workflow orca-agent-card-row"
       icon={
-        <IconPill tone={active ? 'running' : c.failed > 0 ? 'error' : 'agent'}>
-          {active ? <StateDot state="ongoing" /> : c.failed > 0 ? <StateDot state="error" /> : <Bot size={13} aria-hidden />}
+        <IconPill tone={active ? 'running' : allAgentsFailed ? 'error' : 'agent'}>
+          {active ? <StateDot state="ongoing" /> : allAgentsFailed ? <StateDot state="error" /> : <Bot size={13} aria-hidden />}
         </IconPill>
       }
       title={title}
@@ -742,8 +748,7 @@ export const ToolGroup = memo(function ToolGroup({
     [nodes],
   )
   const active = live || hasRunningStep
-  const failedCount = useMemo(() => toolNodes.filter((n) => n.status === 'failed' || (n.exitCode ?? 0) !== 0).length, [toolNodes])
-  const failed = failedCount > 0
+  const { failedCount, allFailed, partialFailed } = useMemo(() => summarizeWorkRunOutcome(toolNodes), [toolNodes])
 
   // Pick latest active step (prefer currently running tool/thought; fallback to last step in run).
   const latestNode = useMemo<WorkStepNode>(() => {
@@ -755,12 +760,11 @@ export const ToolGroup = memo(function ToolGroup({
     return nodes[nodes.length - 1]!
   }, [nodes])
 
-  // Aggregate diff stats across all edits inside this work run.
+  // Aggregate diff stats across applied edits inside this work run (unified with TurnDiffRollup).
   const aggDiff = useMemo(() => {
-    const allDiffs = toolNodes.flatMap((n) => toolDiffs(n))
-    if (!allDiffs.length) return null
-    const stats = diffTotals(allDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null })))
-    return { added: stats.added, removed: stats.removed, firstPath: allDiffs[0]?.path }
+    const rollup = buildTurnDiffRollup(toolNodes, toolDiffs)
+    if (rollup.files.length === 0 || (rollup.totalAdded === 0 && rollup.totalRemoved === 0)) return null
+    return { added: rollup.totalAdded, removed: rollup.totalRemoved, firstPath: rollup.files[0]?.path }
   }, [toolNodes])
 
   // Elapsed wall time of this work run once completed.
@@ -781,10 +785,9 @@ export const ToolGroup = memo(function ToolGroup({
   // Synthesize completed total headline (keep exact natural phrasing for 1-2 buckets; pick top 2 highest-signal buckets for 3+).
   const counts = useMemo(() => countGroupActions(toolNodes.map(toolSemantic)), [toolNodes])
   const completedTitle = useMemo(() => {
-    if (failed) {
-      const doneOk = Math.max(0, toolNodes.length - failedCount)
+    if (allFailed) {
       return toolNodes.length > 1
-        ? t('cx.workrun.failedSummary', { done: doneOk, total: toolNodes.length })
+        ? t('cx.workrun.allFailed', { n: toolNodes.length })
         : t('cx.tool.failed')
     }
     if (counts.length === 0) return t('cx.workrun.stepsDone', { n: nodes.length })
@@ -794,7 +797,7 @@ export const ToolGroup = memo(function ToolGroup({
     return selected
       .map((c) => t(`cx.tool.grp.done.${c.action}${c.count === 1 ? '.one' : ''}`, { n: c.count, f: c.files || c.count }))
       .join(t('cx.tool.group.join'))
-  }, [counts, failed, failedCount, nodes.length, t, toolNodes.length])
+  }, [allFailed, counts, nodes.length, t, toolNodes.length])
 
   // Compute live header title, target chip, and semantic icon tone.
   let headerTitle: string
@@ -822,14 +825,14 @@ export const ToolGroup = memo(function ToolGroup({
     const primary = counts.length <= 2
       ? counts[0]?.action
       : [...counts].sort((a, b) => (ACTION_PRIORITY[a.action] ?? 9) - (ACTION_PRIORITY[b.action] ?? 9))[0]?.action
-    tone = failed ? 'error'
+    tone = allFailed ? 'error'
       : primary === 'edit' ? 'edit'
         : primary === 'read' || primary === 'search' ? 'read'
           : primary === 'mcp' ? 'mcp'
             : primary === 'web' ? 'web'
               : primary === 'plan' ? 'plan'
                 : 'shell'
-    const DoneIcon = failed ? AlertCircle
+    const DoneIcon = allFailed ? AlertCircle
       : primary === 'edit' ? FilePen
         : primary === 'read' ? FileText
           : primary === 'search' ? Search
@@ -842,7 +845,7 @@ export const ToolGroup = memo(function ToolGroup({
 
   return (
     <OrcaDisclosureRow
-      className={cx('cx-step', 'orca-tool-group', 'orca-workrun', active && 'is-live', failed && !active && 'is-error')}
+      className={cx('cx-step', 'orca-tool-group', 'orca-workrun', active && 'is-live', allFailed && !active && 'is-error')}
       icon={<IconPill tone={tone}>{iconEl}</IconPill>}
       title={headerTitle}
       open={open}
@@ -859,6 +862,11 @@ export const ToolGroup = memo(function ToolGroup({
             <span className="orca-count-pill">
               {active ? t('cx.workrun.stepLive', { n: nodes.length }) : t('cx.workrun.stepCount', { n: nodes.length })}
             </span>
+            {!active && partialFailed && (
+              <span className="orca-partial-err-pill">
+                {t(failedCount === 1 ? 'cx.workrun.partialErrors.one' : 'cx.workrun.partialErrors', { n: failedCount })}
+              </span>
+            )}
             {!active && elapsedSec > 0 && <span className="orca-dur-pill">{elapsedSec}s</span>}
             {aggDiff && (links.onOpenDiff ? (
               <button

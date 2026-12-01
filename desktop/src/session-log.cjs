@@ -75,7 +75,13 @@ function createSessionLog(base) {
       try { return JSON.parse(fs.readFileSync(metaOf(base, space, id), 'utf8')) } catch { return {} }
     },
     setMeta(space, id, meta) {
-      const value = { beforeSeq: meta?.beforeSeq ?? null, hasMoreBefore: meta?.hasMoreBefore === true, lastSeq: Number(meta?.lastSeq) || 0, updatedAt: Number(meta?.updatedAt) || Date.now() }
+      const value = {
+        beforeSeq: meta?.beforeSeq ?? null,
+        windowStartSeq: meta?.windowStartSeq ?? null,
+        hasMoreBefore: meta?.hasMoreBefore === true,
+        lastSeq: Number(meta?.lastSeq) || 0,
+        updatedAt: Number(meta?.updatedAt) || Date.now(),
+      }
       writeAtomic(metaOf(base, space, id), JSON.stringify(value))
       return value
     },

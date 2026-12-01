@@ -1,6 +1,7 @@
 /** Project Mechanism DTOs, schemas & Project Bot tool contract (v2.1). Own work. */
 import { z } from 'zod'
 import { EpochMs, Id, looseObject } from './common.ts'
+import { AskModeSchema } from './node-hello.ts'
 
 export const ProjectStatusSchema = z.enum(['active', 'paused', 'archived'])
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>
@@ -17,7 +18,7 @@ export type ProjectPin = z.infer<typeof ProjectPinSchema>
 export const ProjectDocModeSchema = z.enum(['existing', 'create_template', 'none'])
 export type ProjectDocMode = z.infer<typeof ProjectDocModeSchema>
 
-/** Exact 16 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
+/** Exact 18 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
 export const PROJECT_BOT_TOOLS = [
   'project_board',
   'project_sessions',
@@ -28,10 +29,12 @@ export const PROJECT_BOT_TOOLS = [
   'session_outline',
   'session_read',
   'session_grep',
+  'agent_ask',
   'agent_send',
   'session_open',
   'agent_stop',
   'proposal_create',
+  'review_request',
   'project_status_update',
   'project_todo_add',
   'project_escalate',
@@ -187,6 +190,11 @@ export const ProjectBoardSchema = looseObject({
     name: z.string().optional(),
     kind: z.string(),
     state: z.string().optional(),
+    steer: z.boolean().optional(),
+    /** Inline enum to avoid circular ESM import (`session -> project -> deliver -> events -> session`). */
+    deliveryModes: z.array(z.enum(['interrupt', 'queue', 'ask'])).max(3).optional(),
+    askModes: z.array(AskModeSchema).max(8).optional(),
+    stopAndSend: z.boolean().optional(),
   })),
   sessions: z.array(looseObject({
     id: Id,

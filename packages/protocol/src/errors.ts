@@ -48,6 +48,7 @@ export const ERROR_REGISTRY = {
   E_TODO_CLOSED: spec(409, false, 'design', 'Todo is done/cancelled.'),
   E_ASK_TIMEOUT: spec(504, true, 'design', 'Fork/snapshot question timed out; fork was reclaimed.'),
   E_INPUT_REJECTED: spec(409, false, 'design', 'Runtime refused the input; details {code,reason} carry OAR\'s rejection.'),
+  E_INTERRUPT_UNSUPPORTED: spec(422, false, 'own', 'Agent does not support mid-turn interrupt (steer=false); use queue (after_turn/when_idle), side-channel ask, or explicit stopAndSend. Never silently queued.'),
   // OWN
   E_FORBIDDEN: spec(403, false, 'own', 'Authenticated but not allowed (permission tier / scope).'),
   E_INTERNAL: spec(500, true, 'own', 'Unexpected server fault.'),

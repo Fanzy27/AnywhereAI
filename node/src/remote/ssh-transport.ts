@@ -169,8 +169,22 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
   return args
 }
 
+const REMOTE_AGENT_BIN_DIRS =
+  '$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.gemini/antigravity/bin:$HOME/.antigravity/antigravity/bin:$HOME/Library/Application Support/Antigravity/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/.codex/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.kimi/bin:$HOME/.kilo/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.hermes/bin:$HOME/.cursor/bin:/Applications/Cursor.app/Contents/Resources/app/bin:$HOME/.codebuddy/bin:$HOME/.qwen/bin:$HOME/.goose/bin:$HOME/.kiro/bin:$HOME/.cline/bin:$HOME/.factory/bin:$HOME/.omp/bin:$HOME/.augment/bin:$HOME/.qoder/bin:$HOME/.local/share/devin/cli/_versions/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.npm/node_modules/bin:$HOME/.npm/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/Library/pnpm:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/go/bin:$HOME/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin'
+
 const REMOTE_PATH_PREAMBLE =
-  'export PATH="$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.gemini/antigravity/bin:$HOME/.antigravity/antigravity/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/.codex/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.kimi/bin:$HOME/.kilo/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.hermes/bin:$HOME/.cursor/bin:$HOME/.codebuddy/bin:$HOME/.qwen/bin:$HOME/.goose/bin:$HOME/.kiro/bin:$HOME/.cline/bin:$HOME/.factory/bin:$HOME/.omp/bin:$HOME/.augment/bin:$HOME/.qoder/bin:$HOME/.local/share/devin/cli/_versions/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.npm/node_modules/bin:$HOME/.npm/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/Library/pnpm:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/go/bin:$HOME/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH"; for _aa_d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$_aa_d" ] && PATH="$_aa_d:$PATH"; done; export PATH'
+  `export PATH="${REMOTE_AGENT_BIN_DIRS}:$PATH"; for _aa_d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$_aa_d" ] && PATH="$_aa_d:$PATH"; done; export PATH`
+
+/** Build an interactive login shell command for `ssh -tt` with agent CLI install dirs preserved on PATH. */
+export function buildRemoteTerminalCommand(cwd: string, extraDirs?: readonly string[]): string {
+  const parts: string[] = [`export PATH="$PATH:${REMOTE_AGENT_BIN_DIRS}"`]
+  if (extraDirs && extraDirs.length > 0) {
+    const safeDirs = [...new Set(extraDirs.filter((d) => d && !/[\r\n\0]/.test(d)))].map(shellQuote).join(':')
+    if (safeDirs) parts.push(`export PATH="$PATH":${safeDirs}`)
+  }
+  parts.push(`cd ${shellQuote(cwd)} && exec "\${SHELL:-/bin/sh}" -l`)
+  return parts.join('; ')
+}
 
 const REMOTE_LOGIN_PATH_SNIPPET =
   '_aa_sh="${SHELL:-/bin/sh}"; if [ -x "$_aa_sh" ]; then if command -v timeout >/dev/null 2>&1; then _aa_lp=$(timeout 3 "$_aa_sh" -lc \'printf "__AA_RPATH_S__%s__AA_RPATH_E__" "$PATH"\' </dev/null 2>/dev/null || true); else _aa_lp=$("$_aa_sh" -lc \'printf "__AA_RPATH_S__%s__AA_RPATH_E__" "$PATH"\' </dev/null 2>/dev/null || true); fi; case "$_aa_lp" in *__AA_RPATH_S__*__AA_RPATH_E__*) _aa_lp=${_aa_lp#*__AA_RPATH_S__}; _aa_lp=${_aa_lp%%__AA_RPATH_E__*}; if [ -n "$_aa_lp" ]; then export PATH="$PATH:$_aa_lp"; printf \'RPATH\\t%s\\n\' "$_aa_lp"; fi ;; esac; fi'

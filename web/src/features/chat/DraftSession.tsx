@@ -7,7 +7,7 @@
  * the message, and the page hands the new session back to the chat page. While this page is shown, `+` does nothing
  * (the shared window bar focuses this draft instead of creating another; switching agents opens that agent's own draft).
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Folder, Send } from 'lucide-react'
 import type { Agent, ProjectView } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
@@ -15,11 +15,15 @@ import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { errText } from '../live/errors'
+import { patchAgentPreferences, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog, wireCatalogAgentId } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
+import type { AgentModeDecl } from '../../lib/api/protocol'
+import { permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
 import { Composer } from './Composer'
 import { WorkspaceControl } from './WorkspaceControl'
-import { derivePermissionTierFromModeId } from './modeControl'
+import { deriveDraftPermissionTier, resolveInitialDraftConfig } from './agentConfig'
+import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import { defaultPrefs, type Draft } from './useChatRuns'
 import { Dot, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
@@ -61,17 +65,64 @@ export function DraftSession({
   const device = devices.find((d) => d.id === agent.deviceId)
   const deviceOnline = online && device?.state !== 'offline' && agent.state !== 'offline'
   const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
-  const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
-  const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
-  const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialPermissionMode ?? lockedProject?.defaultPermission ?? agent.defaultPermission ?? 'full')
+  const engine = useMemo(() => permissionEngineOf(agent), [agent])
   const matchesProjectDefaultAgent = Boolean(
     lockedProject && (!lockedProject.defaultAgentId || wireCatalogAgentId(agent.id) === lockedProject.defaultAgentId),
   )
-  const [model, setModel] = useState<string | undefined>(initialModel ?? (matchesProjectDefaultAgent ? lockedProject?.defaultModel ?? undefined : undefined))
-  const [effort, setEffort] = useState<string | undefined>(initialEffort ?? (matchesProjectDefaultAgent ? lockedProject?.defaultEffort ?? undefined : undefined))
-  const initialResolvedModeId = initialModeId ?? (matchesProjectDefaultAgent ? lockedProject?.defaultModeId ?? undefined : undefined)
-  const [planMode, setPlanMode] = useState(initialPlanMode !== undefined ? initialPlanMode : initialResolvedModeId === 'plan')
-  const [modeId, setModeId] = useState<string | undefined>(initialResolvedModeId)
+  const initialResolved = useMemo(
+    () =>
+      resolveInitialDraftConfig({
+        agent,
+        lockedProject,
+        retry: {
+          permissionMode: initialPermissionMode,
+          modeId: initialModeId,
+          planMode: initialPlanMode,
+          model: initialModel,
+          effort: initialEffort,
+        },
+      }),
+    [agent, lockedProject, initialPermissionMode, initialModeId, initialPlanMode, initialModel, initialEffort],
+  )
+  const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
+  const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
+  const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialResolved.permissionMode)
+  const [model, setModel] = useState<string | undefined>(initialResolved.model)
+  const [effort, setEffort] = useState<string | undefined>(initialResolved.effort)
+  const [planMode, setPlanMode] = useState(initialResolved.planMode)
+  const [modeId, setModeId] = useState<string | undefined>(initialResolved.modeId)
+  const dirtyRef = useRef<{ permission: boolean; model: boolean; effort: boolean }>({
+    permission: initialPermissionMode !== undefined || initialModeId !== undefined || initialPlanMode !== undefined,
+    model: initialModel !== undefined,
+    effort: initialEffort !== undefined,
+  })
+  // If agent preferences arrive asynchronously (e.g. cold deep-link reload to `#/chat/new~...`),
+  // sync untouched fields cleanly without overriding anything the user already picked in this draft.
+  useEffect(() => {
+    if (!dirtyRef.current.permission) {
+      setMode(initialResolved.permissionMode)
+      setModeId(initialResolved.modeId)
+      setPlanMode(initialResolved.planMode)
+    }
+    if (!dirtyRef.current.model) setModel(initialResolved.model)
+    if (!dirtyRef.current.effort) setEffort(initialResolved.effort)
+  }, [
+    initialResolved.permissionMode,
+    initialResolved.modeId,
+    initialResolved.planMode,
+    initialResolved.model,
+    initialResolved.effort,
+  ])
+  const persistPref = (patch: AgentPreferencePatch) => {
+    if (!agent.deviceId) return
+    const filtered: AgentPreferencePatch = {}
+    if (patch.permissionMode !== undefined && !lockedProject) filtered.permissionMode = patch.permissionMode
+    if (patch.modeId !== undefined && !lockedProject) filtered.modeId = patch.modeId
+    if (patch.model !== undefined && !(matchesProjectDefaultAgent && lockedProject?.defaultModel)) filtered.model = patch.model
+    if (patch.effort !== undefined && !(matchesProjectDefaultAgent && lockedProject?.defaultEffort)) filtered.effort = patch.effort
+    if (Object.keys(filtered).length === 0) return
+    void patchAgentPreferences(agent.id, agent.deviceId, filtered).catch(() => { /* best-effort: POST /sessions also persists on send */ })
+  }
   const cmdState = useAgentCommands(
     deviceOnline && agent.deviceId ? agent.id : undefined,
     agent.deviceId ?? undefined,
@@ -94,7 +145,19 @@ export function DraftSession({
   const rawAgentModel = agent.model && !/^acp(?::|$)/i.test(agent.model) ? agent.model : undefined
   const liveModel = model ?? catalog.data?.model ?? catalog.data?.models[0]?.id ?? rawAgentModel
   const commands = cmdState.data?.commands ?? []
-  const modes = cmdState.data?.modes ?? []
+  const modes = useMemo<AgentModeDecl[]>(() => {
+    const live = cmdState.data?.modes
+    if (live && live.length > 0) return live
+    if (!cli) return []
+    const staticCat = permissionCatalogFor(engine)
+    return staticCat
+      ? staticCat.modes.map((m) => ({
+          id: m.id,
+          label: m.label,
+          ...(m.description ? { description: m.description } : {}),
+        }))
+      : []
+  }, [cmdState.data?.modes, cli, engine])
   const supportsPlan = Boolean(
     planMode
     || agent.planMode === true
@@ -104,10 +167,20 @@ export function DraftSession({
   const includeDocsSkills = agent.kind === 'super' || agent.kind === 'server-bot'
   const prefs = useMemo(() => ({ ...defaultPrefs(mode !== 'read'), permission: mode, plan: planMode, ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}) }), [mode, planMode, model, effort])
 
+  const applyDraftMode = (nextModeId: string | undefined, nextPlan: boolean) => {
+    dirtyRef.current.permission = true
+    const nextTier = nextModeId ? deriveDraftPermissionTier(engine, nextModeId, mode) : mode
+    setMode(nextTier)
+    setModeId(nextModeId)
+    setPlanMode(nextPlan)
+    persistPref({ permissionMode: nextTier, modeId: nextModeId ?? null })
+  }
+
   const togglePlan = (next: boolean) => {
-    setPlanMode(next)
-    if (next && modes.some((m) => m.id === 'plan')) setModeId('plan')
-    else if (!next && modeId === 'plan') setModeId(undefined)
+    const nextModeId = next
+      ? (modes.some((m) => m.id === 'plan') ? 'plan' : modeId)
+      : (modeId === 'plan' ? undefined : modeId)
+    applyDraftMode(nextModeId, next)
   }
 
   const executeDraftCommand = (command: string, args: string) => {
@@ -120,8 +193,7 @@ export function DraftSession({
       }
       const argMode = args ? modes.find((m) => m.id.toLowerCase() === args.toLowerCase()) : undefined
       if (argMode) {
-        setModeId(argMode.id)
-        setPlanMode(argMode.id === 'plan')
+        applyDraftMode(argMode.id, argMode.id === 'plan')
       } else {
         togglePlan(!planMode)
       }
@@ -189,31 +261,47 @@ export function DraftSession({
           catalog={catalog.data ? { ...catalog.data, model: liveModel ?? catalog.data.model, effort: effort ?? catalog.data.effort, loading: catalog.loading } : undefined}
           catalogNote={!deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : undefined}
           onConfigure={(patch) => {
+            const toPersist: AgentPreferencePatch = {}
             if (patch.model !== undefined) {
+              dirtyRef.current.model = true
               setModel(patch.model)
+              toPersist.model = patch.model
               const target = catalog.data?.models.find((m) => m.id === patch.model)
               if (effort && (!target?.efforts?.length || !target.efforts.some((e) => e.id === effort))) {
+                dirtyRef.current.effort = true
                 setEffort(undefined)
+                toPersist.effort = null
               }
             }
-            if (patch.effort !== undefined) setEffort(patch.effort)
+            if (patch.effort !== undefined) {
+              dirtyRef.current.effort = true
+              setEffort(patch.effort)
+              toPersist.effort = patch.effort
+            }
             if (patch.modeId !== undefined) {
+              dirtyRef.current.permission = true
+              const nextTier = deriveDraftPermissionTier(engine, patch.modeId, mode)
               setModeId(patch.modeId)
               setPlanMode(patch.modeId === 'plan')
-              setMode((prev) => derivePermissionTierFromModeId(patch.modeId, prev))
+              setMode(nextTier)
+              toPersist.permissionMode = nextTier
+              toPersist.modeId = patch.modeId
             }
+            persistPref(toPersist)
           }}
           commands={commands}
           modes={modes}
           planMode={planMode}
           modeId={modeId}
+          permissionTier={mode}
+          permissionEngine={engine}
           supportsPlan={supportsPlan}
           includeDocsSkills={includeDocsSkills}
           onTogglePlan={togglePlan}
           onExecuteCommand={executeDraftCommand}
           runtime={{
             model: liveModel ?? '',
-            permission: '',
+            permission: cli ? permissionLabel(permissionView({ engine, tier: mode, modeId, planMode }), t) : '',
             hint: t('cx.model.current'),
           }}
           footerControls={agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}

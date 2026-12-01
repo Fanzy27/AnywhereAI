@@ -5,6 +5,7 @@ const HINTS: Partial<Record<string, string>> = {
   E_WRITE_LEASE_TAKEN: 'The directory already has a writer. Do not pre-empt: queue the work, open a read-only session (writes=false), or ask the user.',
   E_DEVICE_OFFLINE: 'The device is not connected. agent_digest still works offline; agent_ask(mode=auto) falls back to the digest. Retry later or ask the user.',
   E_FORK_UNSUPPORTED: "This agent cannot fork. Use mode 'snapshot' or 'digest', or 'auto' to pick the best available (the answer states mode_used).",
+  E_INTERRUPT_UNSUPPORTED: 'This agent does not support mid-turn interrupt (steer=false). Use queue (when="after_turn"/"when_idle" or mode="queue"), read-only side-channel agent_ask, or explicit stop_and_send=true / agent_stop.',
   E_WAITING_LOOP: 'The target is waiting for the result of the session you are sending on behalf of. Do not message it; wait for the result.',
   E_BUDGET: 'Budget exhausted. Ask the user or defer the call.',
   E_PRIVATE: 'The target is private/sensitive: only its head metadata is readable. Ask the user.',

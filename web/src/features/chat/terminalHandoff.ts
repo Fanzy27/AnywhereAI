@@ -27,6 +27,13 @@ export function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`
 }
 
+/** Quote a working directory while preserving leading `~` / `~/` home expansion in POSIX shells. */
+export function shellQuotePath(dir: string): string {
+  if (dir === '~') return '"$HOME"'
+  if (dir.startsWith('~/')) return `"$HOME"/${shellQuote(dir.slice(2))}`
+  return shellQuote(dir)
+}
+
 export function normalizeAgentId(agentId: string): string {
   const tail = agentId.includes(':') ? agentId.split(':').pop() ?? agentId : agentId
   return tail.toLowerCase().trim()
@@ -99,6 +106,26 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
       cliCmd = 'kiro-cli chat'
       label = 'Open Kiro CLI'
       break
+    case 'qoder':
+      cliCmd = 'qodercli'
+      label = 'Open Qoder CLI'
+      break
+    case 'minimax-code':
+      cliCmd = 'mcode'
+      label = 'Open MiniMax Code'
+      break
+    case 'mistral-vibe':
+      cliCmd = 'vibe'
+      label = 'Open Mistral Vibe'
+      break
+    case 'junie':
+      cliCmd = 'junie'
+      label = 'Open Junie'
+      break
+    case 'iflow':
+      cliCmd = 'iflow'
+      label = 'Open iFlow CLI'
+      break
     case 'hermes':
     case 'cline':
     case 'devin':
@@ -113,6 +140,6 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
       return null
   }
 
-  const command = cwd ? `cd ${shellQuote(cwd)} && ${cliCmd}` : cliCmd
+  const command = cwd ? `cd ${shellQuotePath(cwd)} && ${cliCmd}` : cliCmd
   return { label, command, agent }
 }

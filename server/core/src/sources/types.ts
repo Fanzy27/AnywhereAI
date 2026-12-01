@@ -121,7 +121,13 @@ export interface ConnectorState {
   [k: string]: unknown
 }
 
-const DYNAMIC_DISCOVERY_PROVIDERS = new Set<string>(['wechat_clawbot', 'telegram_bot'])
+const DYNAMIC_DISCOVERY_PROVIDERS = new Set<string>([
+  'wechat_clawbot',
+  'telegram_bot',
+  'imap',
+  'gmail_oauth',
+  'outlook_oauth',
+])
 
 export const CreateSource = z
   .object({
@@ -140,7 +146,7 @@ export const CreateSource = z
   })
   .strict()
   .superRefine((x, ctx) => {
-    const prov = x.provider ?? (x.connectionMode === 'bridge' ? 'external_bridge' : 'file_import')
+    const prov = inferProvider(x.kind, x.connectionMode, x.provider)
     const allowsAll = DYNAMIC_DISCOVERY_PROVIDERS.has(prov)
     if (!allowsAll && !(x.monitoring.mode === 'selected' && x.monitoring.targets.some((t) => t.enabled))) {
       ctx.addIssue({
@@ -233,11 +239,15 @@ export function inferPlacement(
   if (
     provider === 'wechat_clawbot' ||
     provider === 'feishu_app' ||
+    provider === 'feishu_oauth' ||
     provider === 'imap' ||
     provider === 'gmail_oauth' ||
+    provider === 'outlook_oauth' ||
     provider === 'telegram_bot' ||
     provider === 'slack_socket' ||
+    provider === 'slack_oauth' ||
     provider === 'discord_bot' ||
+    provider === 'discord_oauth' ||
     connectionMode === 'cloud'
   ) {
     return 'cloud'
@@ -259,6 +269,7 @@ export function inferProvider(
       case 'wechat': return 'wechat_clawbot'
       case 'feishu': return 'feishu_app'
       case 'email': return 'imap'
+      case 'outlook': return 'outlook_oauth'
       case 'telegram': return 'telegram_bot'
       case 'slack': return 'slack_socket'
       case 'discord': return 'discord_bot'

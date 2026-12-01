@@ -1594,37 +1594,44 @@ export class AnalyticsRecorder {
     })
   }
 
-  // ── 5) Super Agent Task Reviews (review_request + POST /tasks/:id/review) ─────────────────────────────────
+  // ── 5) Super Agent Task Reviews (review_request + POST /tasks/:id/review + standalone acceptances) ────────
   recordTaskReviewRequested(input: {
-    taskId: string
+    taskId?: string | null | undefined
+    acceptanceId?: string | null | undefined
     title: string
     summary: string
-    notificationId: number
+    notificationId?: number | undefined
     sessionIds?: string[] | undefined
+    agentId?: string | null | undefined
     at?: number | undefined
   }): void {
     this.enqueue(async () => {
       const at = input.at ?? this.now()
       const chiefAnchor = await findActiveChiefAnchor(this.db)
       const execSession = input.sessionIds?.[0] ?? null
+      const sourceKey = input.acceptanceId
+        ? `task_review:acc:${input.acceptanceId}`
+        : `task_review:${input.taskId ?? 'standalone'}:${input.notificationId ?? at}`
       await this.db.query(
         `INSERT INTO analytics_approvals(
            id, source_key, category, status, title, action, detail,
-           session_id, chief_session_id, task_id,
+           session_id, chief_session_id, agent_id, acceptance_id, task_id,
            segment_from_seq, segment_to_seq, metadata, requested_at, updated_at
-         ) VALUES ($1,$2,'task_review','pending',$3,'task_review',$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$11)
+         ) VALUES ($1,$2,'task_review','pending',$3,'task_review',$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$13)
          ON CONFLICT (source_key) DO NOTHING`,
         [
           newId('apvrec'),
-          `task_review:${input.taskId}:${input.notificationId}`,
+          sourceKey,
           cleanText(input.title, 500),
           cleanText(input.summary, MAX_DETAIL_CHARS),
           execSession,
           chiefAnchor?.sessionId ?? null,
-          input.taskId,
+          input.agentId ?? null,
+          input.acceptanceId ?? null,
+          input.taskId ?? null,
           chiefAnchor?.seqFrom ?? null,
           chiefAnchor?.seqTo ?? null,
-          JSON.stringify({ notificationId: input.notificationId, sessionIds: input.sessionIds ?? [] }),
+          JSON.stringify({ notificationId: input.notificationId ?? null, acceptanceId: input.acceptanceId ?? null, sessionIds: input.sessionIds ?? [] }),
           at,
         ],
       )
@@ -1632,18 +1639,21 @@ export class AnalyticsRecorder {
         occurredAt: at,
         domain: 'approval',
         eventType: 'task_review.requested',
-        actorKind: 'chief',
+        actorKind: input.agentId && input.agentId !== 'chief' ? 'agent' : 'chief',
         sessionId: chiefAnchor?.sessionId ?? null,
-        taskId: input.taskId,
+        agentId: input.agentId ?? null,
+        acceptanceId: input.acceptanceId ?? null,
+        taskId: input.taskId ?? null,
         seqFrom: chiefAnchor?.seqFrom ?? null,
         seqTo: chiefAnchor?.seqTo ?? null,
-        payload: { notificationId: input.notificationId },
+        payload: { notificationId: input.notificationId ?? null, acceptanceId: input.acceptanceId ?? null },
       })
     })
   }
 
   recordTaskReviewDecision(input: {
-    taskId: string
+    taskId?: string | null | undefined
+    acceptanceId?: string | null | undefined
     title?: string | null | undefined
     decision: 'accept' | 'reject'
     note?: string | null | undefined
@@ -1655,12 +1665,21 @@ export class AnalyticsRecorder {
       const at = input.at ?? this.now()
       const note = cleanText(input.note, MAX_NOTE_CHARS)
       const status: ApprovalStatus = input.decision === 'accept' ? 'approved' : 'rejected'
-      const pending = (await this.db.query<{ id: string }>(
-        `SELECT id FROM analytics_approvals
-          WHERE category='task_review' AND task_id=$1 AND status='pending'
-          ORDER BY requested_at DESC LIMIT 1`,
-        [input.taskId],
-      )).rows[0]
+      const pending = input.acceptanceId
+        ? (await this.db.query<{ id: string }>(
+            `SELECT id FROM analytics_approvals
+              WHERE category='task_review' AND acceptance_id=$1 AND status='pending'
+              ORDER BY requested_at DESC LIMIT 1`,
+            [input.acceptanceId],
+          )).rows[0]
+        : input.taskId
+          ? (await this.db.query<{ id: string }>(
+              `SELECT id FROM analytics_approvals
+                WHERE category='task_review' AND task_id=$1 AND status='pending'
+                ORDER BY requested_at DESC LIMIT 1`,
+              [input.taskId],
+            )).rows[0]
+          : undefined
 
       if (pending) {
         await this.db.query(
@@ -1671,21 +1690,28 @@ export class AnalyticsRecorder {
           [pending.id, status, input.decision, note, at],
         )
       } else {
+        const sourceKey = input.acceptanceId
+          ? `task_review:acc:${input.acceptanceId}`
+          : `task_review:${input.taskId ?? 'standalone'}:${input.notificationId ?? at}`
         await this.db.query(
           `INSERT INTO analytics_approvals(
              id, source_key, category, status, raw_decision, decided_by, note,
-             title, action, session_id, task_id, metadata, requested_at, decided_at, latency_ms, updated_at
-           ) VALUES ($1,$2,'task_review',$3,$4,'user',$5,$6,'task_review',$7,$8,$9::jsonb,$10,$10,0,$10)`,
+             title, action, session_id, acceptance_id, task_id, metadata, requested_at, decided_at, latency_ms, updated_at
+           ) VALUES ($1,$2,'task_review',$3,$4,'user',$5,$6,'task_review',$7,$8,$9,$10::jsonb,$11,$11,0,$11)
+           ON CONFLICT (source_key) DO UPDATE SET
+             status=$3, raw_decision=$4, decided_by='user', note=COALESCE($5, analytics_approvals.note),
+             decided_at=$11, updated_at=$11`,
           [
             newId('apvrec'),
-            `task_review:${input.taskId}:${input.notificationId ?? at}`,
+            sourceKey,
             status,
             input.decision,
             note,
             cleanText(input.title, 500),
             input.sessionIds?.[0] ?? null,
-            input.taskId,
-            JSON.stringify({ notificationId: input.notificationId ?? null }),
+            input.acceptanceId ?? null,
+            input.taskId ?? null,
+            JSON.stringify({ notificationId: input.notificationId ?? null, acceptanceId: input.acceptanceId ?? null }),
             at,
           ],
         )
@@ -1696,10 +1722,11 @@ export class AnalyticsRecorder {
         domain: 'approval',
         eventType: 'task_review.decided',
         actorKind: 'user',
-        taskId: input.taskId,
+        acceptanceId: input.acceptanceId ?? null,
+        taskId: input.taskId ?? null,
         outcome: status,
         note,
-        payload: { decision: input.decision, notificationId: input.notificationId ?? null },
+        payload: { decision: input.decision, notificationId: input.notificationId ?? null, acceptanceId: input.acceptanceId ?? null },
       })
     })
   }

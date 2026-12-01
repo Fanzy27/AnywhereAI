@@ -1,5 +1,5 @@
 /** First-run document initialization. Own work: reuses starter packs and the single HTTP commit pipeline. */
-import { packDocs, packById, type PackId } from './presets'
+import { packDocs, packById, type PackId, type ResetPlan } from './presets'
 import { MEMORY_PATH, renderMemorySeedDoc } from '../../../packages/docs/src/docSchemas.ts'
 import { HubClient, ApiError, errorFromResponse } from './api/client'
 import { getHub } from './api/hub'
@@ -76,7 +76,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
   const filtered = source.filter(d => {
     if (!selectedTypes || d.kind !== 'starter') return true
     const type = /^type:\s*([^\n]+)$/m.exec(d.body)?.[1]?.trim() ?? 'note'
-    if (type === 'memory') return true
+    if (type === 'memory' || type === 'area' || d.path.startsWith('life/')) return true
     const family = type.startsWith('project') ? 'project' : type.startsWith('review-') ? 'daily' : type
     return selectedTypes.includes(family)
   }).map(d => {
@@ -125,4 +125,63 @@ export async function initializeSetupDocs(pack: PackId, lang: 'zh' | 'en', clien
     documents.push(remote)
   }
   return { created, preserved: wanted.length - missing.length, documents }
+}
+
+export interface LivePackApplyResult {
+  written: number
+  changesetId?: string
+  documents: RemoteDoc[]
+}
+
+/**
+ * Commit a confirmed `ResetPlan` (including `scope: 'missing'`) to the Hub in a single atomic transaction,
+ * minting one approval token when protected docs (`system/home`, `system/nav`) are part of the plan.
+ */
+export async function applyLiveResetPlan(
+  plan: ResetPlan,
+  lang: 'zh' | 'en',
+  client = new HubClient({ hub: getHub }),
+  now = new Date(),
+): Promise<LivePackApplyResult> {
+  if (!plan.writes.length) return { written: 0, documents: [] }
+  const backend = createHttpBackend(client)
+  const existing = await backend.list()
+  const revOf = new Map(existing.map((d) => [d.path, d.revision]))
+  const day = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-')
+  const writes = plan.writes.map((w) => {
+    const body = w.status === 'missing'
+      ? w.body.replace(/^created: \d{4}-\d{2}-\d{2}$/m, `created: ${day}`)
+      : w.body
+    return { path: w.path, body, base_revision: revOf.get(w.path) ?? 0 }
+  })
+  const input = {
+    session: UI_SESSION,
+    lang,
+    description: `User confirmed starter pack (${plan.packId} / ${plan.scope})`,
+    writes,
+  }
+  let result = await client.raw('POST', '/api/v1/docs/commit', { body: input })
+  let body = result.json as { ok?: boolean; code?: string; issues?: PathIssues[]; approvalPaths?: string[]; revisions?: { path: string }[]; changeset_id?: string } | null
+  if (body?.ok === false && body.code === 'E_APPROVAL_REQUIRED') {
+    const paths = new Set(body.approvalPaths ?? [])
+    const items = writes.filter((w) => paths.has(w.path)).map((w) => ({ path: w.path, body: w.body }))
+    if (!items.length) throw new SetupDocsError('E_APPROVAL_REQUIRED', body.issues)
+    const approval = await backend.approve(items)
+    result = await client.raw('POST', '/api/v1/docs/commit', { body: { ...input, approvalToken: approval.token } })
+    body = result.json as typeof body
+  }
+  if (body?.ok !== true) {
+    if (body?.code) throw new SetupDocsError(body.code, body.issues)
+    throw errorFromResponse(result.status, result.json)
+  }
+  const documents: RemoteDoc[] = []
+  for (const w of writes) {
+    const remote = await backend.get(w.path)
+    if (remote) documents.push(remote)
+  }
+  return {
+    written: body.revisions?.length ?? writes.length,
+    ...(body.changeset_id ? { changesetId: body.changeset_id } : {}),
+    documents,
+  }
 }

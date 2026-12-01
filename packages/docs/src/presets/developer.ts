@@ -1,8 +1,9 @@
 import { defaultNavText } from '../navDoc.ts'
 import { F3, md, type PackDef } from './types.ts'
-import { journalSeed, memorySeed, projectSeed } from './shared.ts'
+import { LIFE_NAV_ENTRY, journalSeed, lifeSeed, memorySeed, projectSeed } from './shared.ts'
 
 const jr = journalSeed()
+const lf = lifeSeed()
 const mem = memorySeed()
 const pj = projectSeed('first-service', { zh: '我的第一个项目', en: 'My first project' }, { zh: '写清要交付什么、给谁用、什么时候算完成。', en: 'State what ships, for whom, and when it counts as done.' })
 
@@ -59,13 +60,17 @@ export const developer: PackDef = {
   name: { zh: '开发者', en: 'Developer' },
   description: { zh: '待办与 Agent 任务优先，项目内聚决策与日志，知识库沉淀运行手册。', en: 'To-dos and agent tasks first; decisions & logs inside projects, shared runbooks in Knowledge.' },
   persona: { zh: '写代码、跑脚本、让 Agent 跑任务的人：工程师、数据工程师、独立开发者。', en: 'People who write code and hand tasks to agents: engineers, data engineers, indie developers.' },
-  nav: { zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]) },
+  nav: {
+    zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+    en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+  },
   home: { zh: homeZh, en: homeEn },
   tree: [
     ...mem.tree,
     { path: 'knowledge', type: 'folder', title: { zh: '知识库', en: 'Knowledge' } },
     { path: 'knowledge/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'knowledge/runbook', type: 'note', title: { zh: '运行手册', en: 'Runbook' } },
+    ...lf.tree,
     ...jr.tree,
     ...pj.tree,
   ],
@@ -73,6 +78,7 @@ export const developer: PackDef = {
     ...mem.docs,
     'knowledge/AGENTS.md': { zh: knowledgeGuideZh, en: knowledgeGuideEn },
     'knowledge/runbook': { zh: runbookZh, en: runbookEn },
+    ...lf.docs,
     ...jr.docs,
     ...pj.docs,
   },

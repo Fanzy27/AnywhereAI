@@ -127,7 +127,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
   // falls back to the platform session's current binding (a restarted host may not have it yet).
   const botParam=fixedBotId===undefined?{}:{botId:fixedBotId}
   // The provider configuration is the runtime fact a DSH host can serve; no invented model names.
-  const catalogModels=Array.isArray(catalog?.models)&&catalog.models.length>0?catalog.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:[...m.efforts]}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})):[{id:model,name:model}]
+  const catalogModels=Array.isArray(catalog?.models)&&catalog.models.length>0?catalog.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{}),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:[...m.efforts]}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})):[{id:model,name:model}]
+  const catalogContextWindow=(modelId)=>{const id=typeof modelId==='string'&&modelId!==''?modelId:(applied.model||model);const hit=catalogModels.find(m=>m.id===id);return Number.isFinite(hit?.contextWindow)&&hit.contextWindow>0?hit.contextWindow:undefined}
   const applied={model, ...(catalog?.effort?{effort:String(catalog.effort)}:{})}
   // Ask the host for the REAL provider catalogue (models + effort levels). The static list stays as a fallback so a host
   // that cannot answer still reports an honest single-model catalogue instead of an empty one.
@@ -157,12 +158,17 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       const s = sessions.get(message.platformSessionId)
       if (s) {
         const sameRef = s.ref === message.engineRef && s.projectors.has(message.engineRef)
+        const nextCw = Number.isFinite(message.contextWindow) && message.contextWindow > 0 ? Math.round(message.contextWindow) : s.lastContextWindow
+        if (nextCw !== undefined) s.lastContextWindow = nextCw
         s.ref = message.engineRef
         routes.set(message.engineRef, { sessionId: s.sessionId, path: [] })
         if (!sameRef) {
           s.projector = new DshProjector(s.emitFromProjector)
           if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
+          if (s.lastContextWindow !== undefined) s.projector.syncContextWindow?.(s.lastContextWindow)
           s.projectors.set(message.engineRef, s.projector)
+        } else if (nextCw !== undefined) {
+          s.projector.syncContextWindow?.(nextCw)
         }
         // Drain any early session-event / assistant-stream frames buffered for the new part before `binding` arrived
         // so opening `turn/start`, `user/message`, and head `text_delta` frames are never silently discarded.
@@ -332,6 +338,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         } catch(error) { sessions.delete(s.sessionId);throw error }
         if(opts.model)applied.model=opts.model
         if(opts.effort)applied.effort=opts.effort
+        const initCw=Number.isFinite(held?.contextWindow)&&held.contextWindow>0?Math.round(held.contextWindow):catalogContextWindow(opts.model)
+        if(initCw!==undefined){s.lastContextWindow=initCw;projector.syncContextWindow?.(initCw)}
         s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
         Object.assign(s,{
         engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,
@@ -484,8 +492,12 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       if(opts.model)applied.model=opts.model
       if(opts.effort!==undefined)applied.effort=opts.effort??undefined
       const s=sessions.get(opts.sessionId)
-      if(s&&(typeof r?.planMode==='boolean'||cleanModeId(r?.modeId)!==undefined)){
-        s.emitModeChange?.(typeof r?.planMode==='boolean'?r.planMode:undefined,r?.modeId,r?.reason)
+      if(s){
+        const nextCw=Number.isFinite(r?.contextWindow)&&r.contextWindow>0?Math.round(r.contextWindow):(opts.model?catalogContextWindow(opts.model):undefined)
+        if(nextCw!==undefined){s.lastContextWindow=nextCw;s.projector?.syncContextWindow?.(nextCw)}
+        if(typeof r?.planMode==='boolean'||cleanModeId(r?.modeId)!==undefined){
+          s.emitModeChange?.(typeof r?.planMode==='boolean'?r.planMode:undefined,r?.modeId,r?.reason)
+        }
       }
       return r??{}
     },

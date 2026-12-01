@@ -6,9 +6,64 @@
 import { z } from 'zod'
 import { looseObject, Id, Uuid, LongText, Seq, EpochMs } from './common.ts'
 import { InputOriginSchema } from './events.ts'
+import { AskModeSchema, type AgentCapabilities, type AskMode } from './node-hello.ts'
 export { ATTACHMENT_LIMITS } from './limits.ts'
 
-/** When to deliver: now (idle→prompt, running→steer, no steer→queue) | after_turn | when_idle | interrupt (steer, else bounded abort+merge). */
+/** Canonical user/caller-facing delivery semantics for a session: interrupt | queue | ask. */
+export const DeliveryModeSchema = z.enum(['interrupt', 'queue', 'ask'])
+export type DeliveryMode = z.infer<typeof DeliveryModeSchema>
+
+/** Explicit fallback paths returned when mid-turn interrupt is unsupported (`E_INTERRUPT_UNSUPPORTED`). */
+export const InterruptFallbackActionSchema = z.enum(['queue', 'ask', 'stop_and_send'])
+export type InterruptFallbackAction = z.infer<typeof InterruptFallbackActionSchema>
+
+/** Derived per-agent delivery capability summary shared by Core, MCP, REST, and Web UI. */
+export const AgentDeliveryCapabilitiesSchema = looseObject({
+  /** Delivery modes supported for a running session of this agent. */
+  modes: z.array(DeliveryModeSchema).max(3),
+  /** True when the runtime supports real mid-turn interrupt/steer without cancelling the turn. */
+  interrupt: z.boolean(),
+  /** True when queuing (`after_turn` / `when_idle`) is supported. */
+  queue: z.boolean(),
+  /** True when read-only side-channel `ask` is supported (Hub `digest` is always available). */
+  ask: z.boolean(),
+  /** Ordered `ask` backends available for this agent (`fork`, `snapshot`, `digest`, ...). */
+  askModes: z.array(AskModeSchema).max(8),
+  /** True when `interrupt` is unsupported natively (`steer=false`) and callers may explicitly request stop-then-send. */
+  stopAndSend: z.boolean(),
+})
+export type AgentDeliveryCapabilities = z.infer<typeof AgentDeliveryCapabilitiesSchema>
+
+/** Derive canonical delivery capabilities from `AgentCapabilities` (single source of truth across hub, MCP, and UI). */
+export function deliveryCapabilitiesOf(caps?: Partial<AgentCapabilities> | null): AgentDeliveryCapabilities {
+  const interrupt = caps?.steer === true
+  const queue = caps?.queue?.supported !== false
+  const askModes: AskMode[] = []
+  for (const m of caps?.ask ?? []) {
+    if (!askModes.includes(m)) askModes.push(m)
+  }
+  if (!askModes.includes('digest')) askModes.push('digest')
+  const modes: DeliveryMode[] = [
+    ...(interrupt ? (['interrupt'] as const) : []),
+    ...(queue ? (['queue'] as const) : []),
+    'ask',
+  ]
+  return {
+    modes,
+    interrupt,
+    queue,
+    ask: true,
+    askModes,
+    stopAndSend: !interrupt,
+  }
+}
+
+/**
+ * Wire timing:
+ * - `interrupt`: idle→prompt; running+steer→real steer; running+no-steer→reject (`E_INTERRUPT_UNSUPPORTED`) unless `stopAndSend=true` (explicit cancel+send).
+ * - `after_turn` / `when_idle`: explicit queue mode (idle→prompt, running→queue, never interrupts).
+ * - `now`: legacy default for internal pipelines (idle→prompt, running+steer→steer, running+no-steer→queue).
+ */
 export const DeliverWhenSchema = z.enum(['now', 'after_turn', 'when_idle', 'interrupt'])
 export type DeliverWhen = z.infer<typeof DeliverWhenSchema>
 
@@ -27,6 +82,8 @@ export const DeliverParamsSchema = looseObject({
   text: LongText,
   attachments: z.array(InputAttachmentSchema).max(50).optional(),
   when: DeliverWhenSchema.default('now'),
+  /** Explicit opt-in for `steer=false` runtimes when `when='interrupt'`: cancel the current turn first, then send. */
+  stopAndSend: z.boolean().optional(),
   /** Recorded in the request only (not sent to the runtime); UI uses it to tell typed from injected input. */
   origin: InputOriginSchema.optional(),
   /** Idempotency of the outer call (same key + same params => one delivery). */
@@ -34,13 +91,23 @@ export const DeliverParamsSchema = looseObject({
 })
 export type DeliverParams = z.infer<typeof DeliverParamsSchema>
 
-/** Where the input landed. `rejected` carries OAR's code/reason; the caller still owns the input. */
+/** Where the input landed. `rejected` carries OAR/platform code/reason; the caller still owns the input. */
 export const DeliverResultSchema = looseObject({
   sessionId: Id,
   inputId: Uuid,
   landed: z.enum(['prompt', 'steer', 'queue', 'rejected']),
   queued: z.boolean(),
-  /** OAR rejection code (`busy`, `unsupported`, `runtime_exited`, ...), only when landed = rejected. */
+  /** Canonical delivery mode applied (`interrupt` | `queue`). */
+  mode: DeliveryModeSchema.optional(),
+  /** True when a running turn was actually steered or cancelled via explicit `stopAndSend`. */
+  interrupted: z.boolean().optional(),
+  /** True when explicit `stopAndSend` cancelled a running turn on a `steer=false` runtime before sending. */
+  stopAndSent: z.boolean().optional(),
+  /** Supported delivery modes of the target agent (included on rejection and delivery receipts). */
+  supportedModes: z.array(DeliveryModeSchema).max(3).optional(),
+  /** Explicit fallback actions available when `interrupt` was rejected. */
+  fallbackActions: z.array(InterruptFallbackActionSchema).max(3).optional(),
+  /** Rejection code (`E_INTERRUPT_UNSUPPORTED`, `busy`, `unsupported`, `runtime_exited`, ...), only when landed = rejected. */
   code: z.string().max(60).optional(),
   reason: z.string().max(4_000).optional(),
   ledgerId: Id.optional(),

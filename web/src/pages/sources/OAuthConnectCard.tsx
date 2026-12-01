@@ -380,14 +380,26 @@ export function OAuthConnectCard({
               <p className="sources-warn-note">{t('sources.oauth.localRedirectWarn')}</p>
             )}
           </div>
-          <a
-            className="sources-oauth-console-link"
-            href={status.consoleUrl}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {t('sources.oauth.openConsole')} <ExternalLink size={13} />
-          </a>
+          <div className="sources-oauth-links-row">
+            {provider === 'google' && (
+              <a
+                className="sources-oauth-console-link"
+                href="https://console.cloud.google.com/apis/library/gmail.googleapis.com"
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t('sources.oauth.enableGmailApi')} <ExternalLink size={13} />
+              </a>
+            )}
+            <a
+              className="sources-oauth-console-link"
+              href={status.consoleUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t('sources.oauth.openConsole')} <ExternalLink size={13} />
+            </a>
+          </div>
         </>
       )}
 
@@ -540,7 +552,7 @@ export function OAuthConnectCard({
           </div>
           {onBackToMethods && (
             <button type="button" className="sources-link-btn" onClick={onBackToMethods}>
-              <ArrowLeft size={13} /> {t('sources.oauth.useSimpler')}
+              <ArrowLeft size={13} /> {t(provider === 'google' ? 'sources.oauth.useSimplerGoogle' : 'sources.oauth.useSimpler')}
             </button>
           )}
           <details className="sources-collapse">

@@ -349,6 +349,8 @@ export default {
   "docs.tpl.daily.desc": "今日重点(≤3) + 零摩擦记录 + 收尾与明日。",
   "docs.tpl.person": "人物",
   "docs.tpl.person.desc": "基本信息、最近互动、关注协作与待跟进。",
+  "docs.tpl.area": "生活 / 领域",
+  "docs.tpl.area.desc": "长期维护的生活或责任板块：长期标准、近期记录与关联。",
   "docs.tpl.paper": "论文",
   "docs.tpl.paper.desc": "一句话摘要 / 元数据 / 洞见笔记 / 与我相关。",
   "docs.tpl.memory": "长期记忆",

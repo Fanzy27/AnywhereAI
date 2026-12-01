@@ -12,9 +12,9 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, fileMimeTypeForPath,
-  type ErrorObject, type JsonValue, type StreamMsg,
+  type AgentCapabilities, type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { AnswerInput } from '../hub/hub.ts'
@@ -31,10 +31,12 @@ import type { Tokenizer } from '../docs/tokenize.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import { requireScope } from '../auth/service.ts'
 import type { ChiefService } from '../chief/service.ts'
+import { HHMM_RE, isValidTimezone } from '../chief/proactivity.ts'
 import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
+import { enqueueAcceptanceActionWake, getAcceptanceView } from '../proposals/service.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
@@ -50,10 +52,23 @@ const IdParam = z.object({ id: Id })
 const DeleteBotQuery = z.object({ deviceId: Id.optional() })
 const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false), /** bind the agent token to a server bot (its tool policy then applies) */ agentId: z.string().min(1).max(200).optional() })
 const MessageBody = z.object({
-  text: LongText, when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
-  attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(), origin: InputOriginSchema.optional(),
+  text: LongText,
+  when: DeliverWhenSchema.optional(),
+  mode: DeliveryModeSchema.optional(),
+  stopAndSend: z.boolean().optional(),
+  clientMessageId: Id.optional(),
+  inputId: z.uuid().optional(),
+  attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
+  origin: InputOriginSchema.optional(),
 }).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
   message: 'text or attachments must be non-empty',
+})
+const SessionAskBody = z.object({
+  question: z.string().trim().min(1).max(20_000),
+  mode: z.union([z.literal('auto'), AskModeSchema]).default('auto'),
+  timeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+  maxReplyChars: z.number().int().min(100).max(20_000).optional(),
+  forkPoint: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
 const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
@@ -99,6 +114,13 @@ const PatchSessionBody = z.object({
   noProject: z.boolean().optional(),
   planMode: z.boolean().nullable().optional(),
   modeId: z.string().min(1).max(120).nullable().optional(),
+})
+/** `PATCH /agents/:id/preferences`: durable per-agent defaults (`null` clears back to platform/engine default). */
+const PatchAgentPreferencesBody = z.object({
+  permissionMode: z.enum(['read', 'write', 'full']).nullable().optional(),
+  modeId: z.string().min(1).max(120).nullable().optional(),
+  model: z.string().min(1).max(200).nullable().optional(),
+  effort: z.string().min(1).max(100).nullable().optional(),
 })
 const CommandsQuery = z.object({ deviceId: Id.optional(), cwd: z.string().min(1).max(4_096).optional() })
 const CommandExecBody = z.object({
@@ -366,15 +388,37 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
     await clientAuth(req, 'write')
     if (!hub.proactivity) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'proactivity is not configured')
     const b = parse(z.object({
-      enabled: z.boolean().optional(), timezone: z.string().min(1).max(80).optional(),
-      quietStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), quietEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
-      quietMinPriority: z.number().int().min(0).max(100).optional(), maxWakesPerDay: z.number().int().min(0).max(500).optional(),
+      enabled: z.boolean().optional(),
+      timezone: z.string().min(1).max(80).refine(isValidTimezone, 'invalid timezone').optional(),
+      quietEnabled: z.boolean().optional(),
+      quietStart: z.string().regex(HHMM_RE).optional(),
+      quietEnd: z.string().regex(HHMM_RE).optional(),
+      quietMinPriority: z.number().int().min(0).max(100).optional(),
+      quietHours: z.object({
+        enabled: z.boolean().optional(),
+        start: z.string().regex(HHMM_RE).optional(),
+        end: z.string().regex(HHMM_RE).optional(),
+        timezone: z.string().min(1).max(80).refine(isValidTimezone, 'invalid timezone').optional(),
+        categories: z.object({
+          reports: z.boolean().optional(),
+          proactive: z.boolean().optional(),
+          approval: z.boolean().optional(),
+          urgent: z.boolean().optional(),
+        }).optional(),
+        onEnd: z.enum(['digest', 'drop']).optional(),
+      }).optional(),
+      maxWakesPerDay: z.number().int().min(0).max(500).optional(),
       maxModelTurnsPerDay: z.number().int().min(0).max(500).optional(),
       kinds: z.record(z.string(), z.object({ enabled: z.boolean().optional(), cooldownSec: z.number().int().min(0).max(86_400).optional(), leadMin: z.number().int().min(0).max(10_080).optional() })).optional(),
-      briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), weekday: z.number().int().min(0).max(6).optional(), dayOfMonth: z.union([z.literal('last'), z.number().int().min(1).max(28)]).optional() })).optional(),
+      briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(HHMM_RE).optional(), weekday: z.number().int().min(0).max(6).optional(), dayOfMonth: z.union([z.literal('last'), z.number().int().min(1).max(28)]).optional() })).optional(),
     }), req.body ?? {})
-    const { kinds, briefs, ...rest } = b
-    const s = await hub.proactivity.update({ ...rest, ...(kinds ? { kinds } : {}), ...(briefs ? { briefs } : {}) })
+    const { kinds, briefs, quietHours, ...rest } = b
+    const s = await hub.proactivity.update({
+      ...rest,
+      ...(quietHours ? { quietHours } : {}),
+      ...(kinds ? { kinds } : {}),
+      ...(briefs ? { briefs } : {}),
+    })
     return { settings: s }
   })
 
@@ -431,11 +475,59 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
 
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
-    const r = await hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)
-    return { agents: r.rows.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => ({ ...a, deviceId: d.id, deviceName: d.name, deviceOnline: hub.isOnline(d.id), ...(d.node_hello?.meta ? { deviceMeta: d.node_hello.meta } : {}) }))) }
+    const [r, prefs] = await Promise.all([
+      hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`),
+      hub.agentPreferences.listAll(),
+    ])
+    const prefByKey = new Map(prefs.map((p) => [`${p.deviceId}\u0000${p.agentId}`, p]))
+    return {
+      agents: r.rows.flatMap((d) =>
+        (d.node_hello?.agents ?? []).map((a) => {
+          const aid = typeof a['id'] === 'string' ? a['id'] : ''
+          const pref = aid ? prefByKey.get(`${d.id}\u0000${aid}`) : undefined
+          const hasPref = Boolean(pref && (pref.permissionMode || pref.modeId || pref.model || pref.effort))
+          const caps = a['capabilities'] && typeof a['capabilities'] === 'object' ? (a['capabilities'] as Partial<AgentCapabilities>) : undefined
+          return {
+            ...a,
+            delivery: deliveryCapabilitiesOf(caps),
+            ...(pref?.permissionMode ? { defaultPermission: pref.permissionMode } : {}),
+            ...(hasPref && pref ? {
+              preferences: {
+                ...(pref.permissionMode ? { permissionMode: pref.permissionMode } : {}),
+                ...(pref.modeId ? { modeId: pref.modeId } : {}),
+                ...(pref.model ? { model: pref.model } : {}),
+                ...(pref.effort ? { effort: pref.effort } : {}),
+                updatedAt: pref.updatedAt,
+              },
+            } : {}),
+            deviceId: d.id,
+            deviceName: d.name,
+            deviceOnline: hub.isOnline(d.id),
+            ...(d.node_hello?.meta ? { deviceMeta: d.node_hello.meta } : {}),
+          }
+        }),
+      ),
+    }
   })
 /** `?deviceId=` disambiguates agent ids, which are device-local (`codex` exists on several devices). */
 const CatalogQuery = z.object({ deviceId: Id.optional() })
+  /** Durable per-agent preferences (permission / native mode / model / effort). */
+  app.get('/api/v1/agents/:id/preferences', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(CatalogQuery, req.query)
+    return { preferences: await hub.getAgentPreferences(id, q.deviceId) }
+  })
+  app.patch('/api/v1/agents/:id/preferences', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const q = parse(CatalogQuery, req.query)
+    const b = parse(PatchAgentPreferencesBody, req.body ?? {})
+    const preferences = await hub.patchAgentPreferences(id, b, q.deviceId)
+    const fields = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined)
+    await hub.auth.audit(p, 'agent.preferences', 'agent', `${preferences.deviceId}:${preferences.agentId}`, { fields })
+    return { preferences }
+  })
   /** Real model/effort catalogue of one agent, read from its device and cached for 60 s (bugfix-contract §3.1). */
   app.get('/api/v1/agents/:id/catalog', async (req) => {
     await clientAuth(req)
@@ -793,9 +885,49 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const p = await clientAuth(req, 'write')
     const b = parse(MessageBody, req.body)
     const { id } = parse(IdParam, req.params)
-    const r = await hub.deliver(id, { ...b, origin: b.origin ?? { kind: 'user' } })
-    await hub.auth.audit(p, 'session.send', 'session', id, { when: b.when, landed: r.landed })
+    if (b.mode === 'ask') {
+      throw new ProtocolError('E_VALIDATION', 'mode="ask" is read-only side-channel; call POST /api/v1/sessions/:id/ask instead of posting to /messages', {
+        field: 'mode',
+        endpoint: `/api/v1/sessions/${id}/ask`,
+      })
+    }
+    if (b.mode === 'interrupt' && (b.when === 'after_turn' || b.when === 'when_idle')) {
+      throw new ProtocolError('E_VALIDATION', `conflicting delivery mode="interrupt" and when="${b.when}"`, { field: 'mode' })
+    }
+    if (b.mode === 'queue' && b.when === 'interrupt') {
+      throw new ProtocolError('E_VALIDATION', 'conflicting delivery mode="queue" and when="interrupt"', { field: 'mode' })
+    }
+    const effectiveWhen = b.mode === 'interrupt'
+      ? 'interrupt'
+      : b.mode === 'queue'
+        ? (b.when === 'when_idle' ? 'when_idle' : 'after_turn')
+        : (b.when ?? 'now')
+    const r = await hub.deliver(id, {
+      text: b.text,
+      when: effectiveWhen,
+      ...(b.stopAndSend === true ? { stopAndSend: true } : {}),
+      ...(b.clientMessageId !== undefined ? { clientMessageId: b.clientMessageId } : {}),
+      ...(b.inputId !== undefined ? { inputId: b.inputId } : {}),
+      ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
+      origin: b.origin ?? { kind: 'user' },
+    })
+    await hub.auth.audit(p, 'session.send', 'session', id, { when: effectiveWhen, ...(b.mode ? { mode: b.mode } : {}), ...(b.stopAndSend ? { stopAndSend: true } : {}), landed: r.landed })
     void reply.status(202)
+    return r
+  })
+  /** Read-only side-channel question (`ask` mode): never enters the main timeline, never interrupts, never queues. */
+  app.post('/api/v1/sessions/:id/ask', async (req) => {
+    const p = await clientAuth(req, 'read')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(SessionAskBody, req.body)
+    const r = await hub.askSession(id, {
+      question: b.question,
+      mode: b.mode,
+      ...(b.timeoutMs !== undefined ? { timeoutMs: b.timeoutMs } : {}),
+      ...(b.maxReplyChars !== undefined ? { maxReplyChars: b.maxReplyChars } : {}),
+      forkPoint: b.forkPoint,
+    }, chief?.digest)
+    await hub.auth.audit(p, 'session.ask', 'session', id, { requestedMode: b.mode, modeUsed: r.modeUsed })
     return r
   })
   app.delete('/api/v1/sessions/:id/queue/:inputId', async (req) => {
@@ -832,7 +964,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(raw['permissionMode'] === undefined && raw['permission_mode'] !== undefined ? { permissionMode: raw['permission_mode'] } : {}),
     }
     const b = parse(OpenBody, normalized)
-    const r = await hub.openSession({ ...b, startedBy: 'you' })
+    const r = await hub.openSession({ ...b, startedBy: 'you', persistPreferences: true })
     await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: r.session.deviceId, projectId: r.session.projectId ?? null, writes: b.writes })
     void reply.status(201)
     return r
@@ -1106,22 +1238,46 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       : []
     return { tasks: list }
   })
-  // User decision on a Super-Agent acceptance card (inbox card created by the Chief's review_request tool).
+  // User decision on a Super-Agent acceptance card (legacy task-review endpoint; synced with acceptances + wakes).
   app.post('/api/v1/tasks/:id/review', async (req) => {
     await clientAuth(req, 'write')
     if (taskStore === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'tasks are not configured')
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
     const b = parse(z.object({ decision: z.enum(['accept', 'reject']), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(), result: z.string().max(20_000).optional(), notification_id: z.number().int().positive().optional() }), req.body ?? {})
+    const now = Date.now()
+    const pendingAcc = (await hub.db.query<{ id: string }>(
+      `SELECT id FROM acceptances WHERE task_id = $1 AND proposal_id IS NULL AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
+      [id],
+    )).rows[0]
+    const note = (b.result ?? '').trim().slice(0, 2_000)
     if (b.decision === 'accept') {
       const { task } = await taskStore.accept(id, b.evidence ?? ['user accepted from inbox'], b.result)
       chief?.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted by user`, ...(task.result ? { replySummary: task.result.slice(0, 1_000) } : {}) })
       if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
-      hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'accept', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
+      if (pendingAcc) {
+        await hub.db.query(
+          `UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, updated_at=$2 WHERE id=$1 AND status='pending'`,
+          [pendingAcc.id, now, note === '' ? null : note],
+        )
+        inboxBus.emit()
+        const view = await getAcceptanceView(hub.db, pendingAcc.id)
+        if (view) await enqueueAcceptanceActionWake(hub, view, 'accept', { note, now })
+      }
+      hub.analytics?.recordTaskReviewDecision({ acceptanceId: pendingAcc?.id, taskId: task.id, title: task.title, decision: 'accept', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
       return { task, decision: 'accept' }
     }
     const { task } = await taskStore.update(id, { state: 'running', ...(b.result !== undefined ? { result: b.result } : {}) })
     if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
-    hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'reject', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
+    if (pendingAcc) {
+      await hub.db.query(
+        `UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, updated_at=$2 WHERE id=$1 AND status='pending'`,
+        [pendingAcc.id, now, note, note === '' ? null : note],
+      )
+      inboxBus.emit()
+      const view = await getAcceptanceView(hub.db, pendingAcc.id)
+      if (view) await enqueueAcceptanceActionWake(hub, view, 'reject', { note, reason: note, now })
+    }
+    hub.analytics?.recordTaskReviewDecision({ acceptanceId: pendingAcc?.id, taskId: task.id, title: task.title, decision: 'reject', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
     return { task, decision: 'reject' }
   })
   if (taskStore !== undefined) {

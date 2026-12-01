@@ -243,6 +243,7 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
             hidden={store.tab !== 'terminal'}
           >
             <TerminalTab
+              key={sessionId}
               sessionId={sessionId}
               deviceId={deviceId}
               cwd={cwd}

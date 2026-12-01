@@ -7,7 +7,11 @@ import { memo, useEffect, useState } from 'react'
 import { FileText } from 'lucide-react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserAttachment } from '../../lib/agentEvents'
+import { fetchAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
+import { getHub } from '../../lib/api/hub'
 import { useT } from '../../lib/i18n'
+import { cx } from '../../ui'
+import { loadDraftBlob } from './draftBlobStore'
 
 export interface PendingSend { text: string; at: number; attachments?: UserAttachment[] }
 
@@ -60,19 +64,54 @@ export const PendingWorkHeader = memo(function PendingWorkHeader({
   )
 })
 
+function OptimisticAttachmentChip({ a }: { a: UserAttachment }) {
+  const isImg = isImageAttachment(a)
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setBlobUrl(null)
+    setFailed(false)
+  }, [a.id, a.ref, a.preview])
+
+  useEffect(() => {
+    if (!isImg || a.preview) return
+    let dead = false
+    let localCreated: string | null = null
+    if (a.ref || (getHub() && a.id)) {
+      void fetchAttachmentBlobUrl(a.id, a.ref)
+        .then((u) => { if (!dead) setBlobUrl(u) })
+        .catch(() => { if (!dead) setFailed(true) })
+    } else if (a.id) {
+      void loadDraftBlob(a.id).then((rec) => {
+        if (dead || !rec || typeof URL.createObjectURL !== 'function') return
+        localCreated = URL.createObjectURL(rec.blob)
+        setBlobUrl(localCreated)
+      })
+    }
+    return () => {
+      dead = true
+      if (localCreated && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(localCreated)
+    }
+  }, [isImg, a.preview, a.ref, a.id])
+
+  const src = !failed ? (a.preview || blobUrl) : null
+  return (
+    <span className={cx('cx-att-chip', isImg && src && 'is-image')}>
+      {src ? <img src={src} alt={a.name} onError={() => setFailed(true)} /> : <FileText size={13} aria-hidden />}
+      <span className="clamp-1">{a.name}</span>
+    </span>
+  )
+}
+
 /** Optimistic user bubble matching `UserMsg`'s exact class/margin contract so replacing it on echo causes 0px shift. */
 export const OptimisticBubble = memo(function OptimisticBubble({ text, attachments }: { text: string; attachments?: UserAttachment[] }) {
   return (
     <div className="chat-msg chat-msg-you" data-pending-send="">
       <UserMessageBubble className="cx-user-bubble">
         {attachments?.length ? (
-          <div className="cx-att-row">
-            {attachments.map((a) => (
-              <span key={a.id} className="cx-att-chip">
-                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
-                <span className="clamp-1">{a.name}</span>
-              </span>
-            ))}
+          <div className={cx('cx-att-row', !text && 'is-only')}>
+            {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
           </div>
         ) : null}
         {text}
@@ -85,7 +124,18 @@ export function OptimisticSend({ text, attachments, at, showHeader = true, showB
   if (!showBubble && !showHeader) return null
   return (
     <div className="cx-pending-send" data-pending-send="">
-      {showBubble && <div className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{attachments?.length ? <div className="cx-att-row">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span></span>)}</div> : null}{text}</UserMessageBubble></div>}
+      {showBubble && (
+        <div className="chat-msg chat-msg-you">
+          <UserMessageBubble className="cx-user-bubble">
+            {attachments?.length ? (
+              <div className={cx('cx-att-row', !text && 'is-only')}>
+                {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
+              </div>
+            ) : null}
+            {text}
+          </UserMessageBubble>
+        </div>
+      )}
       {showHeader && <PendingWorkHeader at={at} />}
     </div>
   )

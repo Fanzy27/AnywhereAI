@@ -187,7 +187,7 @@ export default function Page({ param, go }: PageProps) {
     const applied = applyNav(docsShaped, navV, lang)
     const ZH: Record<string, string> = {
       inbox: '收件箱', journal: '日记', calendar: '日历', projects: '项目',
-      people: '人物', knowledge: '知识库', notes: '笔记', papers: '论文',
+      people: '人物', knowledge: '知识库', life: '生活', areas: '领域', notes: '笔记', papers: '论文',
       research: '研究', system: '系统', memory: '记忆与地图',
     }
     if (lang !== 'zh') return applied

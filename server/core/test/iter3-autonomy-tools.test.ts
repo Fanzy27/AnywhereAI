@@ -375,6 +375,10 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   assert.equal(applied.ok, true)
   assert.ok(applied.undo_id)
   assert.ok(applied.written.includes('system/home'))
+  assert.ok(applied.written.includes('life/AGENTS.md'))
+  assert.ok(applied.written.includes('life/overview'))
+  assert.ok(applied.written.includes('life/health'))
+  assert.ok(applied.written.includes('life/routines'))
 
   const diffAfter = await mcpCall('pack_diff', { pack: 'researcher', lang: 'zh' })
   assert.ok(diffAfter.entries.every((e: any) => e.status === 'same'))
@@ -384,6 +388,30 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slim
   // Undo pack_reset via changeset revert
   const rev = await env.http('POST', `/api/v1/docs/revert/${applied.undo_id}`, { body: { session: 'ui' } })
   assert.equal(rev.status, 200)
+
+  // Verify scope="missing" on an existing pre-life library with customized system/home + system/nav
+  const applied2 = await mcpCall('pack_reset', { scope: 'all-pack-docs', pack: 'researcher', confirm: true, lang: 'zh', request_id: 'pack-res-2' })
+  assert.equal(applied2.ok, true)
+  await env.core.db.query(`DELETE FROM documents WHERE path LIKE 'life/%'`)
+  const navBefore = (await env.http('GET', '/api/v1/docs/system/nav')).body.doc
+  const navWithoutLife = String(navBefore.body).split('\n').filter((l: string) => !l.startsWith('- life ')).join('\n')
+  await env.core.db.query(`UPDATE documents SET body=$1 WHERE path='system/nav'`, [navWithoutLife])
+  const homeBefore = (await env.http('GET', '/api/v1/docs/system/home')).body.doc
+  const customHome = String(homeBefore.body).trimEnd() + '\n\n<!-- custom home marker -->\n'
+  await env.core.db.query(`UPDATE documents SET body=$1 WHERE path='system/home'`, [customHome])
+
+  const missingFill = await mcpCall('pack_reset', { scope: 'missing', confirm: true, lang: 'zh', request_id: 'pack-fill-missing-1' })
+  assert.equal(missingFill.ok, true)
+  assert.deepEqual(
+    [...missingFill.written].sort(),
+    ['life/AGENTS.md', 'life/health', 'life/overview', 'life/routines', 'system/nav'],
+  )
+  const homeAfterFill = (await env.http('GET', '/api/v1/docs/system/home')).body.doc
+  assert.ok(String(homeAfterFill.body).includes('<!-- custom home marker -->'), 'scope=missing must preserve customized system/home')
+  const navAfterFill = (await env.http('GET', '/api/v1/docs/system/nav')).body.doc
+  assert.ok(String(navAfterFill.body).includes('- life {'), 'scope=missing must safely mount life in system/nav')
+  const revMissing = await env.http('POST', `/api/v1/docs/revert/${missingFill.undo_id}`, { body: { session: 'ui' } })
+  assert.equal(revMissing.status, 200)
 
   // 2. Todo launch + native file edit guard in commit()
   const tasksDoc = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc

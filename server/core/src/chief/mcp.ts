@@ -6,7 +6,7 @@
  * Protocol versions accepted: 2025-03-26, 2025-06-18, 2025-11-25 (the client's is echoed when known, else the newest).
  */
 import { z } from 'zod'
-import type { ToolRouter, ToolOutcome } from './tools.ts'
+import type { ToolRouter, ToolOutcome, ToolCallMeta } from './tools.ts'
 import type { Principal } from '../auth/service.ts'
 
 export const MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const
@@ -25,7 +25,7 @@ export class McpServer {
   constructor(router: ToolRouter, info: { name: string; version: string } = { name: 'anywhere-hub', version: '0.1.0' }) { this.router = router; this.info = info }
 
   /** One JSON-RPC message; `undefined` = notification (no response). */
-  private async one(msg: unknown, who: Principal): Promise<Resp | undefined> {
+  private async one(msg: unknown, who: Principal, meta?: ToolCallMeta): Promise<Resp | undefined> {
     const p = Req.safeParse(msg)
     if (!p.success) return err(null, -32600, 'Invalid Request')
     const { id, method, params } = p.data
@@ -36,14 +36,14 @@ export class McpServer {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
           return { jsonrpc: '2.0', id: id ?? null, result: { protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: this.info,
-            instructions: 'Hub tools. Both the Super Agent and the Monitor Bot inspect the local Vault with native file tools (Monitor Bot is strictly read-only); there are no doc_* or vault_* MCP tools. The Super Agent sees agent_*/session_*/task_*/device_*/sources_* plus candidates_pending/candidate_to_todo/candidate_resolve/proposal_create/notify_anywhere; a bound Bot only sees its granted policy tools. Errors are {ok:false, code, retryable, hint}.' } }
+            instructions: 'Hub tools. Both the Super Agent and the Monitor Bot inspect the local Vault with native file tools (Monitor Bot is strictly read-only); there are no doc_* or vault_* MCP tools. The Super Agent sees agent_*/session_*/task_*/device_*/sources_* plus candidates_pending/candidate_to_todo/candidate_resolve/proposal_create/review_request/notify_anywhere; a bound Bot only sees its granted policy tools. Errors are {ok:false, code, retryable, hint}.' } }
         }
         case 'ping': return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
         case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: (await this.router.listFor(who)).map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }
         case 'tools/call': {
           const q = z.object({ name: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()).optional() }).safeParse(params)
           if (!q.success) return isNotification ? undefined : err(id, -32602, 'Invalid params', { issues: q.error.issues.map((i) => i.message) })
-          const out = await this.router.call(q.data.name, q.data.arguments ?? {}, who)
+          const out = await this.router.call(q.data.name, q.data.arguments ?? {}, who, meta)
           return isNotification ? undefined : { jsonrpc: '2.0', id, result: toMcpResult(out) }
         }
         default:
@@ -56,16 +56,16 @@ export class McpServer {
   }
 
   /** Handle a POST body (single message or batch). `status` 202 + no body when it only held notifications/responses. */
-  async handle(body: unknown, who: Principal): Promise<{ status: number; body?: unknown }> {
+  async handle(body: unknown, who: Principal, meta?: ToolCallMeta): Promise<{ status: number; body?: unknown }> {
     if (Array.isArray(body)) {
       if (body.length === 0 || body.length > 50) return { status: 400, body: err(null, -32600, 'Invalid Request') }
-      const out = (await Promise.all(body.map((m) => this.one(m, who)))).filter((r): r is Resp => r !== undefined)
+      const out = (await Promise.all(body.map((m) => this.one(m, who, meta)))).filter((r): r is Resp => r !== undefined)
       return out.length === 0 ? { status: 202 } : { status: 200, body: out }
     }
     if (body === null || typeof body !== 'object') return { status: 400, body: err(null, -32700, 'Parse error') }
     // a JSON-RPC response from the client (we never send requests) is accepted and ignored
     if ('result' in (body as object) || 'error' in (body as object)) return { status: 202 }
-    const r = await this.one(body, who)
+    const r = await this.one(body, who, meta)
     return r === undefined ? { status: 202 } : { status: 200, body: r }
   }
 }

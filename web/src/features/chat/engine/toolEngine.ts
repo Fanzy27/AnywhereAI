@@ -4,6 +4,9 @@
  * (stablyai/orca, MIT, Copyright (c) 2026 Lovecast Inc.).
  */
 import type { DiffFile, TNode, ToolNode } from '../../../lib/agentEvents.ts'
+import { composeFileDiffs, countDiffLines } from '../../../../../packages/protocol/src/tool-semantics.ts'
+
+export { composeFileDiffs, countDiffLines }
 
 export interface GenericToolCallLike {
   readonly kind: 'call'
@@ -110,24 +113,31 @@ export interface TurnDiffRollup {
 
 const toolDiffCache = new WeakMap<ToolNode, { sig: string; diffs: DiffFile[]; added: number; removed: number }>()
 
-function countDiffLines(d: DiffFile): { added: number; removed: number } {
-  const oldLines = d.oldText ? d.oldText.split('\n') : []
-  const newLines = d.newText ? d.newText.split('\n') : []
-  if (!d.oldText) return { added: newLines.length, removed: 0 }
-  // Fast line-bag approximation for large files, exact LCS for normal edits
-  if (oldLines.length * newLines.length > 160_000) {
-    return { added: Math.max(0, newLines.length - oldLines.length) || newLines.length, removed: Math.max(0, oldLines.length - newLines.length) }
+/** True when a finished tool call ended with an error or non-zero exit code. */
+export function isToolCallFailed(n: Pick<ToolNode, 'status' | 'exitCode'>): boolean {
+  return n.status !== 'running' && (n.status === 'failed' || (n.exitCode ?? 0) !== 0)
+}
+
+export interface WorkRunOutcome {
+  toolTotal: number
+  failedCount: number
+  /** True only when EVERY tool in the work run failed (the run as a whole failed). */
+  allFailed: boolean
+  /** True when some tools failed while at least one other tool succeeded (recoverable intermediate errors). */
+  partialFailed: boolean
+}
+
+/** Classify a work-run's tool outcomes so 1 intermediate tool error never flags an otherwise completed run as failed. */
+export function summarizeWorkRunOutcome(toolNodes: readonly Pick<ToolNode, 'status' | 'exitCode'>[]): WorkRunOutcome {
+  const toolTotal = toolNodes.length
+  let failedCount = 0
+  for (const n of toolNodes) if (isToolCallFailed(n)) failedCount++
+  return {
+    toolTotal,
+    failedCount,
+    allFailed: toolTotal > 0 && failedCount === toolTotal,
+    partialFailed: failedCount > 0 && failedCount < toolTotal,
   }
-  const prev = new Uint32Array(newLines.length + 1)
-  const curr = new Uint32Array(newLines.length + 1)
-  for (let i = oldLines.length - 1; i >= 0; i--) {
-    for (let j = newLines.length - 1; j >= 0; j--) {
-      curr[j] = oldLines[i] === newLines[j] ? prev[j + 1]! + 1 : Math.max(prev[j]!, curr[j + 1]!)
-    }
-    prev.set(curr)
-  }
-  const lcs = prev[0]!
-  return { added: newLines.length - lcs, removed: oldLines.length - lcs }
 }
 
 /** WeakMap-cached diff derivation & line stats for a single ToolNode. */
@@ -151,43 +161,59 @@ export function cachedToolDiffStats(
   return val
 }
 
-/** Aggregate all file edits produced across a list of process nodes (including nested subagent groups). */
+/**
+ * Aggregate all applied file edits produced across a list of process nodes (including nested subagent groups).
+ * Excludes failed/stopped tool calls and composes chained per-file snapshots so repeated whole-file diffs never double-count.
+ */
 export function buildTurnDiffRollup(
   nodes: readonly TNode[],
   deriveDiffsFn?: (node: ToolNode) => DiffFile[],
 ): TurnDiffRollup {
-  const byPath = new Map<string, FileDiffSummary>()
+  const rawByPath = new Map<string, { diffs: DiffFile[]; edits: number }>()
   const walk = (list: readonly TNode[]): void => {
     for (const n of list) {
       if (n.k === 'agent') { walk(n.nodes); continue }
       if (n.k !== 'tool') continue
+      if (n.status === 'failed' || n.status === 'stopped') continue
       const { diffs } = cachedToolDiffStats(n, deriveDiffsFn)
       for (const d of diffs) {
-        const c = countDiffLines(d)
-        const existing = byPath.get(d.path)
+        const p = d.path?.trim()
+        if (!p) continue
+        const existing = rawByPath.get(p)
         if (existing) {
-          existing.added += c.added
-          existing.removed += c.removed
+          existing.diffs.push(d)
           existing.edits += 1
         } else {
-          byPath.set(d.path, {
-            path: d.path,
-            added: c.added,
-            removed: c.removed,
-            edits: 1,
-            isNew: d.oldText === null || d.oldText === '',
-          })
+          rawByPath.set(p, { diffs: [d], edits: 1 })
         }
       }
     }
   }
   walk(nodes)
-  const files = [...byPath.values()]
+  const files: FileDiffSummary[] = []
   let totalAdded = 0
   let totalRemoved = 0
-  for (const f of files) {
-    totalAdded += f.added
-    totalRemoved += f.removed
+  for (const [path, entry] of rawByPath) {
+    const composed = composeFileDiffs(entry.diffs)
+    let added = 0
+    let removed = 0
+    for (const d of composed) {
+      const c = countDiffLines(d)
+      added += c.added
+      removed += c.removed
+    }
+    const first = composed[0]
+    if (added === 0 && removed === 0 && first?.oldText !== null) continue
+    const isNew = first !== undefined && (first.oldText === null || (first.oldText === '' && first.newText.length > 0))
+    files.push({
+      path,
+      added,
+      removed,
+      edits: entry.edits,
+      isNew,
+    })
+    totalAdded += added
+    totalRemoved += removed
   }
   return { files, totalAdded, totalRemoved }
 }

@@ -90,6 +90,8 @@ export interface DetectResult {
 export interface ModelInfo {
   id: string
   name: string
+  /** Provider-advertised context window in tokens, when known. */
+  contextWindow?: number
   /** Reasoning levels the engine accepts for this model; absent/empty = no effort knob. */
   efforts?: string[]
   /** Level the engine uses when the caller passes none. */

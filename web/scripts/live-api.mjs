@@ -667,6 +667,35 @@ await ok('extraction: inbox payload is read through kind guards; malformed rows 
   assert.equal(X.docPatchPayloadOf({ target: {} }), undefined)
   assert.deepEqual(X.parseExtractionInbox(null), { candidates: [], proposals: [], acceptances: [], confirmations: [] })
 })
+await ok('extraction: standalone Super Agent / Project Bot acceptances parse title, context, criteria, links, owner and replies without proposalId', () => {
+  const parsed = X.parseAcceptance({
+    id: 'acc_direct_1',
+    status: 'pending',
+    title: '已完成限流改造',
+    context: '按 IP 限制登录频率，防止刷接口',
+    criteria: ['单 IP 每分钟上限生效', '测试通过'],
+    summary: '已合入本地分支，12 条测试全绿',
+    projectId: 'prj_alpha',
+    projectName: 'Alpha',
+    sessionId: 'ses_exec_1',
+    sessionTitle: '限流开发',
+    docs: [{ path: 'projects/alpha.md', title: 'Alpha 项目' }, 'knowledge/guide'],
+    ownerAgentId: 'bot_alpha',
+    ownerSessionId: 'ses_bot_alpha',
+    ownerName: 'Alpha 管家',
+    replies: [{ id: 'rep_1', by: 'user', action: 'reply', text: '改成 60/min', createdAt: 100 }],
+    createdAt: 50,
+    updatedAt: 100,
+  })
+  assert.ok(parsed)
+  assert.equal(parsed.proposalId, undefined)
+  assert.equal(parsed.title, '已完成限流改造')
+  assert.deepEqual(parsed.criteria, ['单 IP 每分钟上限生效', '测试通过'])
+  assert.deepEqual(parsed.docs, [{ path: 'projects/alpha', title: 'Alpha 项目' }, { path: 'knowledge/guide' }])
+  assert.equal(parsed.ownerAgentId, 'bot_alpha')
+  assert.equal(parsed.replies?.length, 1)
+  assert.equal(X.parseAcceptance({ id: 'acc_empty', status: 'pending' }), undefined)
+})
 await ok('extraction: E_ANALYSIS_UNAVAILABLE messages map to a concrete cause for the source page', () => {
   assert.equal(X.analysisUnavailableReason('source is paused'), 'paused')
   assert.equal(X.analysisUnavailableReason('cloud analysis is off for this source'), 'cloud_off')
@@ -2063,6 +2092,39 @@ await ok('sessionStore: findSeqGaps & startsMidTurn detect middle holes and mid-
   assert.deepEqual(SS.findSeqGaps([mkE(1, 'turn_started'), mkE(2, 'turn_ended')]), [])
   assert.equal(SS.startsMidTurn([mkE(10, 'text_delta', { text: '.md 被拒' }), mkE(11, 'turn_ended', { outcome: { kind: 'completed' } })]), true)
   assert.equal(SS.startsMidTurn([mkE(1, 'user_message', { input: 'hi', evidence: 'conversation' }), mkE(2, 'turn_started')]), false)
+})
+
+await ok('usage: token-only usage never fabricates used=0, real context grows across turns, catalog preserves contextWindow, and cache upgrades backfilled usage', () => {
+  // 1. Token-only usage without `used` leaves tr.usage undefined (never 0)
+  const trLegacy = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'usage', tokens: { input: 1200, output: 300 }, at: 2 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 3 },
+  ])
+  assert.equal(trLegacy.usage, undefined)
+
+  // 2. Real context usage grows across turns and is not reset by a later token-only usage
+  const trGrow = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'usage', used: 10_000, window: 1_000_000, tokens: { input: 1200, output: 300 }, at: 2 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 3 },
+    { t: 'turn.start', turn: 2, at: 4 },
+    { t: 'usage', used: 24_500, window: 1_000_000, tokens: { input: 800, output: 400 }, at: 5 },
+    { t: 'usage', tokens: { input: 10, output: 20 }, at: 6 },
+    { t: 'turn.end', turn: 2, reason: 'done', at: 7 },
+  ])
+  assert.deepEqual(trGrow.usage, { used: 24_500, window: 1_000_000 })
+
+  // 3. Catalog parses contextWindow
+  const cat = CAT.parseCatalog({ agentId: 'chief', models: [{ id: 'deepseek-flash', name: 'DeepSeek', contextWindow: 1_048_576 }], model: 'deepseek-flash', canSwitch: true, source: 'runtime' })
+  assert.equal(CAT.modelOf(cat, 'deepseek-flash')?.contextWindow, 1_048_576)
+
+  // 4. mergeSessionEvents upgrades cached pre-backfill usage row with backfilled context.tokens
+  const sid = 'ses_usage_upgrade'
+  const cached = [{ sessionId: sid, seq: 5, kind: 'usage', agentPath: [], receivedAt: 1000, usage: { tokens: { input: 1200, output: 300, cacheRead: 18_800 } } }]
+  const incoming = [{ sessionId: sid, seq: 5, kind: 'usage', agentPath: [], receivedAt: 1000, usage: { context: { tokens: 20_000, contextWindow: null, percent: null }, tokens: { input: 1200, output: 300, cacheRead: 18_800 } } }]
+  const merged = SS.mergeSessionEvents(cached, incoming)
+  assert.equal(merged[0]?.usage?.context?.tokens, 20_000)
 })
 
 console.log(`\n${n} checks passed`)

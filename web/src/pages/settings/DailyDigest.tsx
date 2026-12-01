@@ -5,7 +5,7 @@ import { RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { getHub, HubClient, isApiError } from '../../lib/api'
 import { useLiveMode } from '../../lib/api/hub'
-import { fetchRecentReports, openWorkerDrawer, type RecentReportItem } from '../../lib/api/reports'
+import { fetchRecentReports, openWorkerDrawer, retryReportHandoff, type RecentReportItem, type ReportHandoffStatus } from '../../lib/api/reports'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
@@ -20,6 +20,9 @@ const client = () => new HubClient({ hub: () => getHub() ?? null })
 const reportStateTone = (state: RecentReportItem['state']): 'ok' | 'warn' | 'danger' =>
   state === 'delivered' ? 'ok' : state === 'failed' ? 'danger' : 'warn'
 
+const handoffStateTone = (status: ReportHandoffStatus): 'ok' | 'warn' | 'danger' =>
+  status === 'acked' ? 'ok' : (status === 'failed' || status === 'dropped' || status === 'expired' || status === 'skipped' || status === 'missing') ? 'danger' : 'warn'
+
 export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
   const t = useT()
   const lang = useLang()
@@ -30,6 +33,7 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
   const [error, setError] = useState(false)
   const [recent, setRecent] = useState<RecentReportItem[]>([])
   const [loadingRecent, setLoadingRecent] = useState(false)
+  const [retryingId, setRetryingId] = useState<string | null>(null)
 
   const load = useCallback(() => {
     if (!live || !getHub()) return
@@ -64,6 +68,20 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
       setS(prev)
       toast(t('settings.daily.failed') + (isApiError(e) ? ` · ${e.code}` : ''), { tone: 'danger' })
     } finally { setSaving(false) }
+  }
+
+  const retryHandoff = async (runId: string) => {
+    if (retryingId !== null) return
+    setRetryingId(runId)
+    try {
+      await retryReportHandoff(runId)
+      toast(t('reports.handoff.retried'), { tone: 'ok' })
+      loadRecent()
+    } catch (e) {
+      toast(t('reports.handoff.retryFailed') + (isApiError(e) ? ` · ${e.code}` : ''), { tone: 'danger' })
+    } finally {
+      setRetryingId(null)
+    }
   }
 
   return (
@@ -142,29 +160,51 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
                           <div className="grow stack gap-1">
                             <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                               <Pill tone={reportStateTone(r.state)}>{t(`reports.runState.${r.state}`)}</Pill>
+                              {r.handoffStatus && (
+                                <Pill tone={handoffStateTone(r.handoffStatus)}>
+                                  {t(`reports.handoff.${r.handoffStatus}`)}
+                                </Pill>
+                              )}
                               <span>{t(`cx.hub.type.${r.reportKind}`)} · {r.periodKey}</span>
                               <span className="muted">{relTime(new Date(r.deliveredAt ?? r.startedAt).toISOString(), lang)}</span>
                             </span>
                             {r.headline && <span className="settings-hint clamp-2">{r.headline}</span>}
-                            {r.error && <span className="settings-hint clamp-1">{r.error}</span>}
+                            {(r.handoffError || r.error) && (
+                              <span className="settings-hint clamp-1" title={r.handoffError || r.error || undefined}>
+                                {r.handoffError || r.error}
+                              </span>
+                            )}
                           </div>
-                          {r.workerSessionId && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={FileText}
-                              onClick={() => openWorkerDrawer(r.workerSessionId!, {
-                                title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
-                                scopeKind: r.scopeKind,
-                                periodLabel: r.periodKey,
-                                reportsIncluded: [r.reportKind],
-                                targetDocPath: r.targetDocPath,
-                                workerState: r.workerState,
-                              })}
-                            >
-                              {t('reports.drawer.inspectBtn')}
-                            </Button>
-                          )}
+                          <div className="row gap-1" style={{ alignItems: 'center' }}>
+                            {r.canRetryHandoff && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={RefreshCw}
+                                disabled={retryingId === r.id}
+                                onClick={() => void retryHandoff(r.id)}
+                              >
+                                {t('reports.handoff.retry')}
+                              </Button>
+                            )}
+                            {r.workerSessionId && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={FileText}
+                                onClick={() => openWorkerDrawer(r.workerSessionId!, {
+                                  title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
+                                  scopeKind: r.scopeKind,
+                                  periodLabel: r.periodKey,
+                                  reportsIncluded: [r.reportKind],
+                                  targetDocPath: r.targetDocPath,
+                                  workerState: r.workerState,
+                                })}
+                              >
+                                {t('reports.drawer.inspectBtn')}
+                              </Button>
+                            )}
+                          </div>
                         </li>
                       ))}
                     </ul>

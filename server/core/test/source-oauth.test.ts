@@ -184,12 +184,12 @@ test('Gmail OAuth2 popup flow: PKCE, single-use state, server-held tokens, REST 
     assert.ok(polled.body.subjects.some((s: any) => s.id === 'gmail:label:Label_1'))
     assert.ok(!polled.body.subjects.some((s: any) => s.id === 'gmail:label:SPAM'))
 
-    // 5. Create source using opaque claimToken and sync emails
-    const created = await env.http('POST', '/api/v1/sources', {
+    // 5. Create source with default mode:'all' (Inbox auto-monitored without manual target ID!) and sync emails
+    const createdAll = await env.http('POST', '/api/v1/sources', {
       token: client.token,
       body: {
         kind: 'email',
-        name: 'Gmail · alice@gmail.com',
+        name: 'Gmail Default All · alice@gmail.com',
         retentionDays: 30,
         staleAfterMinutes: 60,
         cloudAnalysis: true,
@@ -198,14 +198,11 @@ test('Gmail OAuth2 popup flow: PKCE, single-use state, server-held tokens, REST 
         provider: 'gmail_oauth',
         connectorConfig: {},
         connectorSecret: { oauthClaimToken: polled.body.claimToken },
-        monitoring: {
-          mode: 'selected',
-          targets: [{ id: 'gmail:label:INBOX', kind: 'mailbox', label: 'INBOX', enabled: true, note: '' }],
-        },
+        monitoring: { mode: 'all', targets: [] },
       },
     })
-    assert.equal(created.status, 201)
-    const srcId = created.body.source.id
+    assert.equal(createdAll.status, 201)
+    const srcId = createdAll.body.source.id
 
     // Force an expired token scenario: invalidate active token on mock server so Gmail connector refreshes automatically!
     activeAccessToken = 'ya29.expired_old'
@@ -246,7 +243,12 @@ test('Outlook, Feishu, Slack, and Discord OAuth2 popup flows work end-to-end', a
       return
     }
     if (url.pathname === '/ms/me/mailFolders') {
-      res.end(JSON.stringify({ value: [{ id: 'fld_inbox', displayName: 'Inbox', wellKnownName: 'inbox' }] }))
+      res.end(JSON.stringify({
+        value: [
+          { id: 'fld_archive', displayName: 'Archive', wellKnownName: 'archive' },
+          { id: 'fld_inbox', displayName: 'Inbox', wellKnownName: 'inbox' },
+        ],
+      }))
       return
     }
     if (url.pathname === '/ms/me/mailFolders/fld_inbox/messages') {
@@ -399,10 +401,10 @@ test('Outlook, Feishu, Slack, and Discord OAuth2 popup flows work end-to-end', a
       return p.body
     }
 
-    // Outlook popup + real sync
+    // Outlook popup + real sync (also verifies Inbox is prioritized first and mode:'all' picks Inbox automatically!)
     const ms = await completePopup('microsoft')
     assert.equal(ms.accountLabel, 'ceo@contoso.com')
-    assert.ok(ms.subjects.some((s: any) => s.id === 'outlook:folder:fld_inbox'))
+    assert.equal(ms.subjects[0].id, 'outlook:folder:fld_inbox')
     const msCreated = await env.http('POST', '/api/v1/sources', {
       token: client.token,
       body: {
@@ -416,10 +418,7 @@ test('Outlook, Feishu, Slack, and Discord OAuth2 popup flows work end-to-end', a
         provider: 'outlook_oauth',
         connectorConfig: {},
         connectorSecret: { oauthClaimToken: ms.claimToken },
-        monitoring: {
-          mode: 'selected',
-          targets: [{ id: 'outlook:folder:fld_inbox', kind: 'mailbox', label: 'Inbox', enabled: true, note: '' }],
-        },
+        monitoring: { mode: 'all', targets: [] },
       },
     })
     assert.equal(msCreated.status, 201)

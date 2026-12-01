@@ -4,12 +4,16 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, toolArgs, toolPaths, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import type { DigestService } from '../digest/service.ts'
+import { truncateText } from '../digest/summarize.ts'
+import { scrubText } from '../digest/scrub.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
 import type { AuthService } from '../auth/service.ts'
 import type { SessionStore } from '../store/sessions.ts'
+import { AgentPreferencesStore, type AgentPreference, type AgentPreferencePatch } from '../store/agent-preferences.ts'
 import type { SessionRow } from '../store/rows.ts'
 import type { Fanout } from './fanout.ts'
 import { DeviceLink, CLOSE } from './link.ts'
@@ -77,8 +81,54 @@ function extractEventFilePaths(
 export const SINGLE_SESSION_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
 export const isSingleSessionKind = (kind: string): boolean => SINGLE_SESSION_KINDS.has(kind)
 
+/** Resolve the permission-modes catalog engine id from a device agent declaration (matches web `permissionEngineOf`). */
+function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undefined {
+  if (!decl) return undefined
+  const rt = decl.engine?.runtime?.trim().toLowerCase()
+  if (rt && rt !== 'acp') return rt === 'claude-code' ? 'claude' : rt
+  const idTail = decl.id.trim().toLowerCase()
+  const name = (decl.name ?? '').toLowerCase()
+  if (idTail === 'antigravity' || idTail === 'acp-antigravity' || name.includes('antigravity') || /\bagy\b/.test(name) || name.includes('反重力')) return 'antigravity'
+  if (idTail === 'gemini' || idTail === 'acp-gemini' || name.includes('gemini')) return 'gemini'
+  if (idTail === 'claude' || idTail === 'claude-code' || name.includes('claude')) return 'claude'
+  if (idTail === 'codex' || name.includes('codex')) return 'codex'
+  if (idTail === 'dsh' || name.includes('dsh') || decl.kind === 'super' || decl.kind === 'server-bot') return 'dsh'
+  return rt || (decl.kind === 'cli' ? 'acp' : undefined)
+}
+
 export interface HubDeps { db: Db; log: Log; cfg: Config; auth: AuthService; store: SessionStore; fanout: Fanout; serverVersion: string }
-export interface DeliverInput { text: string; when: DeliverParams['when']; inputId?: string | undefined; clientMessageId?: string | undefined; origin?: DeliverParams['origin'] | undefined; attachments?: DeliverParams['attachments'] | undefined }
+export interface DeliverInput {
+  text: string
+  when: DeliverParams['when']
+  stopAndSend?: boolean | undefined
+  inputId?: string | undefined
+  clientMessageId?: string | undefined
+  origin?: DeliverParams['origin'] | undefined
+  attachments?: DeliverParams['attachments'] | undefined
+}
+export interface SessionAskInput {
+  question: string
+  mode?: AskMode | 'auto' | undefined
+  timeoutMs?: number | undefined
+  maxReplyChars?: number | undefined
+  forkPoint?: 'last_turn_end' | 'now' | undefined
+}
+export interface SessionAskResult {
+  sessionId: string
+  modeUsed: 'fork' | 'snapshot' | 'digest'
+  requestedMode: AskMode | 'auto'
+  availableModes: AskMode[]
+  answerKind: 'model_answer' | 'retrieved_entries'
+  answer: string | null
+  forkId?: string | null | undefined
+  entries?: Array<Record<string, unknown>> | undefined
+  rollingSummary?: string | null | undefined
+  question: string
+  basedOn: Record<string, unknown>
+  disclaimer: string
+  tried?: Array<{ mode: string; code: string; message: string }> | undefined
+  downgradedFrom?: string | undefined
+}
 
 export interface AnswerInput {
   requestId: string; by: 'user' | 'chief'
@@ -102,6 +152,8 @@ export interface OpenSessionInput {
   projectId?: string | undefined
   /** Open an EXTRA worker conversation instead of the single-session Bot's permanent one (monitor worker round). */
   worker?: boolean | undefined
+  /** Persist explicitly chosen permissionMode / modeId / model / effort as this agent's default for future sessions. */
+  persistPreferences?: boolean | undefined
 }
 
 /** Mutable attributes of `PATCH /api/v1/sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default. */
@@ -121,6 +173,7 @@ export interface PresenceRow { deviceId: string; state: 'online' | 'intermittent
 
 export class Hub {
   readonly db: Db; readonly log: Log; readonly cfg: Config; readonly auth: AuthService; readonly store: SessionStore; readonly fanout: Fanout; readonly serverVersion: string
+  readonly agentPreferences: AgentPreferencesStore
   readonly tickets = new TicketStore()
   readonly metrics = { slowDeviceSockets: 0, connects: 0, replacedLinks: 0 }
   private readonly links = new Map<string, DeviceLink>()
@@ -195,6 +248,7 @@ export class Hub {
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
+    this.agentPreferences = new AgentPreferencesStore(d.db)
     d.auth.onRevoked((deviceId, reason) => this.kick(deviceId, reason))
     // post-commit fan-out to client streams
     d.store.addListener({
@@ -369,6 +423,37 @@ export class Hub {
     return l.call(method, params, timeoutMs)
   }
 
+  /** Resolve declared agent metadata & derived delivery capabilities from the device's latest `node.hello`. */
+  async resolveAgentDelivery(deviceId: string | null, agentId: string): Promise<{ decl: AgentDecl | undefined; delivery: AgentDeliveryCapabilities }> {
+    if (!deviceId) return { decl: undefined, delivery: deliveryCapabilitiesOf(undefined) }
+    const dev = await this.auth.getDevice(deviceId)
+    const hello = dev?.node_hello as NodeHello | null | undefined
+    const decl = hello?.agents?.find((a) => a.id === agentId)
+    return { decl, delivery: deliveryCapabilitiesOf(decl?.capabilities) }
+  }
+
+  private interruptUnsupportedError(
+    s: SessionRow,
+    decl: AgentDecl | undefined,
+    delivery: AgentDeliveryCapabilities,
+    reason?: string,
+  ): ProtocolError {
+    const label = decl?.name ?? s.agent_id
+    const runtime = decl?.engine?.runtime ?? s.agent_id
+    const msg = reason ?? `Agent "${label}" (${runtime}) does not support mid-turn interrupt (steer=false). Use queue (after_turn/when_idle), side-channel ask, or explicit stopAndSend to stop the current turn first.`
+    return new ProtocolError('E_INTERRUPT_UNSUPPORTED', msg, {
+      sessionId: s.id,
+      agentId: s.agent_id,
+      runtime,
+      steer: false,
+      supportedModes: delivery.modes,
+      askModes: delivery.askModes,
+      fallbackActions: ['queue', 'ask', 'stop_and_send'],
+      deliveryCapabilities: delivery as unknown as JsonValue,
+      hint: `Agent "${label}" does not support mid-turn interrupt (steer=false). Choose mode="queue" (when="after_turn"/"when_idle"), side-channel ask, or resend with stopAndSend=true to cancel the current turn first.`,
+    })
+  }
+
   async deliver(sessionId: string, input: DeliverInput): Promise<DeliverResult & { delivery: 'landed' | 'rejected' }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
@@ -384,13 +469,35 @@ export class Hub {
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    const { decl, delivery: deliveryCaps } = await this.resolveAgentDelivery(s.device_id, s.agent_id)
+    // Defense-in-depth: reject explicit interrupt on a running non-steer agent before touching the device or ledger,
+    // so older/remote nodes can never silently queue or silently cancel the active turn.
+    if (input.when === 'interrupt' && input.stopAndSend !== true && decl?.capabilities.steer === false && (s.state === 'running' || s.state === 'waiting_user')) {
+      throw this.interruptUnsupportedError(s, decl, deliveryCaps)
+    }
     if (input.attachments?.length && this.attachments) {
       await this.attachments.verifyAndPin(sessionId, input.attachments)
     }
     const inputId = input.inputId ?? randomUUID()
     const cmid = input.clientMessageId ?? inputId
-    const params: DeliverParams = { sessionId, inputId, text: input.text, when: input.when, ...(input.attachments ? { attachments: input.attachments } : {}), ...(input.origin ? { origin: input.origin } : {}), clientMessageId: cmid }
-    const ph = createHash('sha256').update(JSON.stringify({ t: input.text, w: input.when, a: input.attachments ?? null, o: input.origin ?? null, i: input.inputId ?? null })).digest('hex')
+    const params: DeliverParams = {
+      sessionId,
+      inputId,
+      text: input.text,
+      when: input.when,
+      ...(input.stopAndSend === true ? { stopAndSend: true } : {}),
+      ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(input.origin ? { origin: input.origin } : {}),
+      clientMessageId: cmid,
+    }
+    const ph = createHash('sha256').update(JSON.stringify({
+      t: input.text,
+      w: input.when,
+      ...(input.stopAndSend === true ? { s: true } : {}),
+      a: input.attachments ?? null,
+      o: input.origin ?? null,
+      i: input.inputId ?? null,
+    })).digest('hex')
     const now = Date.now()
 
     // ledger: insert-or-read
@@ -414,9 +521,24 @@ export class Hub {
 
     try {
       const res = await this.sendToDevice(s, params)
-      const status = res.landed === 'rejected' ? 'rejected' : 'landed'
-      await this.db.query(`UPDATE deliveries SET status=$3, result=$4, updated_at=$5 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, status, JSON.stringify(res), Date.now()])
-      return { ...res, delivery: status }
+      if (res.landed === 'rejected' && res.code === 'E_INTERRUPT_UNSUPPORTED') {
+        await this.db.query(`UPDATE deliveries SET status='failed', updated_at=$3 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, Date.now()])
+        throw this.interruptUnsupportedError(s, decl, deliveryCaps, res.reason)
+      }
+      const inferredMode: DeliveryMode | undefined = res.mode
+        ?? (input.when === 'interrupt' || res.landed === 'steer'
+          ? 'interrupt'
+          : (input.when === 'after_turn' || input.when === 'when_idle' || res.landed === 'queue')
+            ? 'queue'
+            : undefined)
+      const enriched: DeliverResult = {
+        ...res,
+        ...(inferredMode ? { mode: inferredMode } : {}),
+        ...(res.supportedModes ? {} : { supportedModes: deliveryCaps.modes }),
+      }
+      const status = enriched.landed === 'rejected' ? 'rejected' : 'landed'
+      await this.db.query(`UPDATE deliveries SET status=$3, result=$4, updated_at=$5 WHERE session_id=$1 AND client_message_id=$2`, [sessionId, cmid, status, JSON.stringify(enriched), Date.now()])
+      return { ...enriched, delivery: status }
     } catch (e) {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
       // E_DEVICE_OFFLINE from callDevice/send => nothing was written => retryable; an explicit device error => not executed.
@@ -613,22 +735,36 @@ export class Hub {
     // Bot instead of minting a fresh one (single-session kinds only; CLI agents keep their own engineRef semantics).
     const botEngineRef = decl.kind === 'server-bot' ? (input.engineRef ?? input.agentId) : undefined
     if (botEngineRef !== undefined) input = { ...input, engineRef: botEngineRef }
+    const callerExplicitPermissionMode = input.permissionMode
+    const callerExplicitModel = input.model
+    const callerExplicitEffort = input.effort
+    const callerExplicitModeId = input.modeId
+    const agentPref = input.mode === 'new' && input.worker !== true
+      ? await this.agentPreferences.get(input.deviceId, input.agentId)
+      : null
     const defaultCwd=hello?.workspaceDefaults?.cwd??hello?.paths?.workspace?.path
     const effectiveCwd = input.noProject ? defaultCwd : input.cwd ?? defaultCwd
-    const explicitPermission = input.permissionMode !== undefined || input.writes !== undefined
+    const inheritedPermission = lockedProject?.default_permission ?? agentPref?.permissionMode ?? decl.defaultPermission ?? hello?.workspaceDefaults?.permissionMode ?? 'full'
+    const explicitPermission = input.permissionMode !== undefined || input.writes === false
     let permissionMode = input.permissionMode ?? (
-      input.writes === undefined
-        ? (lockedProject?.default_permission ?? decl.defaultPermission ?? hello?.workspaceDefaults?.permissionMode ?? 'full')
-        : input.writes ? 'write' : 'read'
+      input.writes === false
+        ? 'read'
+        : input.writes === true
+          ? (inheritedPermission === 'read' ? 'write' : inheritedPermission)
+          : inheritedPermission
     )
-    if (!explicitPermission && !effectiveCwd && permissionMode !== 'read') {
+    if (!explicitPermission && input.writes !== true && !effectiveCwd && permissionMode !== 'read') {
       permissionMode = 'read'
     }
     const matchesProjectDefaultAgent = Boolean(
       lockedProject && (!lockedProject.default_agent_id || input.agentId === lockedProject.default_agent_id),
     )
-    const model = input.model ?? (input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_model ?? undefined : undefined)
-    const effort = input.effort ?? (input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_effort ?? undefined : undefined)
+    const projectModel = input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_model ?? undefined : undefined
+    const projectEffort = input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_effort ?? undefined : undefined
+    const model = input.model ?? projectModel ?? agentPref?.model
+    const explicitOrProjectModel = input.model ?? projectModel
+    const modelChangedFromPref = explicitOrProjectModel !== undefined && agentPref?.model !== undefined && explicitOrProjectModel !== agentPref.model
+    const effort = input.effort ?? projectEffort ?? (!modelChangedFromPref ? agentPref?.effort : undefined)
     const modeId =
       input.modeId ??
       (input.mode === 'new' &&
@@ -636,7 +772,13 @@ export class Hub {
       lockedProject?.default_mode_id &&
       permissionMode === lockedProject.default_permission
         ? lockedProject.default_mode_id
-        : undefined)
+        : (!lockedProject &&
+           !explicitPermission &&
+           input.planMode === undefined &&
+           agentPref?.modeId &&
+           (agentPref.permissionMode === undefined || agentPref.permissionMode === permissionMode)
+          ? agentPref.modeId
+          : undefined))
     input = {
       ...input,
       cwd: effectiveCwd,
@@ -694,6 +836,33 @@ export class Hub {
       }
       const saved = await this.store.upsertSession(input.deviceId, meta, mirror, undefined, projectOverride)
       sessionPersisted = true
+      if (input.persistPreferences === true && input.mode === 'new' && input.worker !== true) {
+        const prefPatch: AgentPreferencePatch = {}
+        const echoesProjectPerm = Boolean(lockedProject && callerExplicitPermissionMode === lockedProject.default_permission)
+        const echoesProjectMode = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitModeId !== undefined && callerExplicitModeId === lockedProject.default_mode_id)
+        const echoesProjectModel = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitModel !== undefined && callerExplicitModel === lockedProject.default_model)
+        const echoesProjectEffort = Boolean(lockedProject && matchesProjectDefaultAgent && callerExplicitEffort !== undefined && callerExplicitEffort === lockedProject.default_effort)
+        if (decl.kind !== 'super') {
+          if (callerExplicitPermissionMode !== undefined && !echoesProjectPerm) {
+            prefPatch.permissionMode = saved.permissionMode ?? callerExplicitPermissionMode
+          }
+          if (callerExplicitModeId !== undefined && !echoesProjectMode) {
+            prefPatch.modeId = saved.modeId ?? callerExplicitModeId
+            if (prefPatch.permissionMode === undefined && !echoesProjectPerm && saved.permissionMode) {
+              prefPatch.permissionMode = saved.permissionMode
+            }
+          } else if (prefPatch.permissionMode !== undefined) {
+            prefPatch.modeId = saved.modeId ?? null
+          }
+        }
+        if (callerExplicitModel !== undefined && !echoesProjectModel) {
+          prefPatch.model = saved.model ?? callerExplicitModel
+        }
+        if (callerExplicitEffort !== undefined && !echoesProjectEffort) {
+          prefPatch.effort = saved.effort ?? callerExplicitEffort
+        }
+        await this.persistAgentPreferences(input.deviceId, input.agentId, prefPatch)
+      }
       this.analytics?.recordSessionLifecycle({
         eventType: 'session.opened',
         actorKind: input.startedBy === 'chief' ? 'chief' : input.startedBy === 'you' ? 'user' : 'system',
@@ -776,6 +945,45 @@ export class Hub {
         planMode: patch.planMode,
         modeId: patch.modeId,
       })
+      if (s.worker !== true && s.kind !== 'ask-fork') {
+        const prefPatch: AgentPreferencePatch = {}
+        const dev = await this.auth.getDevice(s.device_id)
+        const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+        const engineId = engineIdOfAgentDecl(decl)
+        if (decl?.kind !== 'super') {
+          if (patch.permissionMode !== undefined) {
+            prefPatch.permissionMode = saved.permissionMode ?? patch.permissionMode
+            if (patch.modeId === undefined) {
+              const resMode = result.session.modeId
+              const resTier = resMode ? tierForNativeMode(engineId, resMode) : undefined
+              prefPatch.modeId = resMode && (resTier === prefPatch.permissionMode || resMode !== s.mode_id) ? resMode : null
+            }
+          }
+          if (patch.modeId !== undefined) {
+            if (patch.modeId === null) {
+              prefPatch.modeId = null
+            } else {
+              const effectiveModeId = saved.modeId ?? patch.modeId
+              prefPatch.modeId = effectiveModeId
+              if (prefPatch.permissionMode === undefined) {
+                const impliedTier = effectiveModeId === 'plan' ? undefined : tierForNativeMode(engineId, effectiveModeId)
+                prefPatch.permissionMode = impliedTier ?? saved.permissionMode
+              }
+            }
+          } else if (patch.planMode !== undefined && patch.permissionMode === undefined) {
+            if (patch.planMode === true) prefPatch.modeId = saved.modeId ?? 'plan'
+            else if (patch.planMode === null) prefPatch.modeId = null
+            else if (saved.modeId) prefPatch.modeId = saved.modeId
+          }
+        }
+        if (patch.model !== undefined) {
+          prefPatch.model = patch.model === null ? null : (saved.model ?? patch.model)
+        }
+        if (patch.effort !== undefined) {
+          prefPatch.effort = patch.effort === null ? null : (saved.effort ?? patch.effort)
+        }
+        await this.persistAgentPreferences(s.device_id, s.agent_id, prefPatch)
+      }
       if (patch.title !== undefined) {
         const link = this.links.get(s.device_id)
         if (link?.isOpen) {
@@ -784,6 +992,56 @@ export class Hub {
       }
       return { session: saved }
     })
+  }
+
+  private async resolveAgentDecl(agentId: string, deviceIdHint?: string): Promise<{ deviceId: string; decl: AgentDecl }> {
+    const hits: { deviceId: string; decl: AgentDecl }[] = []
+    for (const row of (await this.db.query<{ id: string; node_hello: NodeHello | null }>(`SELECT id, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows) {
+      if (deviceIdHint !== undefined && row.id !== deviceIdHint) continue
+      const decl = row.node_hello?.agents?.find((a) => a.id === agentId)
+      if (decl) hits.push({ deviceId: row.id, decl })
+    }
+    if (hits.length === 0) throw new ProtocolError('E_NOT_FOUND', deviceIdHint === undefined ? 'no such agent' : 'the device does not offer this agent', { agentId, ...(deviceIdHint !== undefined ? { deviceId: deviceIdHint } : {}) })
+    if (hits.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several devices offer this agent id', { candidates: hits.map((h) => ({ deviceId: h.deviceId })) })
+    return hits[0]!
+  }
+
+  private async persistAgentPreferences(deviceId: string, agentId: string, patch: AgentPreferencePatch): Promise<AgentPreference | null> {
+    if (
+      patch.permissionMode === undefined &&
+      patch.modeId === undefined &&
+      patch.model === undefined &&
+      patch.effort === undefined
+    ) {
+      return null
+    }
+    const saved = await this.agentPreferences.upsert(deviceId, agentId, patch)
+    this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
+    return saved
+  }
+
+  /** Read durable per-(device, agent) session defaults (permission / mode / model / effort). */
+  async getAgentPreferences(agentId: string, deviceIdHint?: string): Promise<AgentPreference | null> {
+    const { deviceId } = await this.resolveAgentDecl(agentId, deviceIdHint)
+    return this.agentPreferences.get(deviceId, agentId)
+  }
+
+  /** Update durable per-(device, agent) session defaults (used by DraftSession and settings/API callers). */
+  async patchAgentPreferences(agentId: string, patch: AgentPreferencePatch, deviceIdHint?: string): Promise<AgentPreference> {
+    const { deviceId, decl } = await this.resolveAgentDecl(agentId, deviceIdHint)
+    const normalized: AgentPreferencePatch = { ...patch }
+    if (decl.kind === 'super') {
+      delete normalized.permissionMode
+      delete normalized.modeId
+    } else if (normalized.modeId !== undefined && normalized.modeId !== null && normalized.permissionMode === undefined) {
+      if (normalized.modeId !== 'plan') {
+        const implied = tierForNativeMode(engineIdOfAgentDecl(decl), normalized.modeId)
+        if (implied) normalized.permissionMode = implied
+      }
+    }
+    const saved = await this.agentPreferences.upsert(deviceId, agentId, normalized)
+    this.fanout.publishGlobal({ type: 'agent_preferences_updated', deviceId, agentId, at: saved.updatedAt })
+    return saved
   }
 
   private async resolveOnlineAgentDevice(agentId: string, deviceIdHint?: string): Promise<string> {
@@ -913,6 +1171,27 @@ export class Hub {
         ...(res.planMode !== undefined ? { planMode: res.planMode } : {}),
         ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
       })
+    }
+    if (res.ok && res.handled !== false && s.worker !== true && s.kind !== 'ask-fork') {
+      const prefPatch: AgentPreferencePatch = {}
+      const cmdLower = input.command.trim().replace(/^\/+/, '').toLowerCase()
+      const argTrim = input.args?.trim() ?? ''
+      const dev = await this.auth.getDevice(s.device_id)
+      const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+      const engineId = engineIdOfAgentDecl(decl)
+      if (nextModeId !== undefined && decl?.kind !== 'super') {
+        prefPatch.modeId = nextModeId
+        if (nextModeId !== 'plan') {
+          const implied = tierForNativeMode(engineId, nextModeId)
+          if (implied) prefPatch.permissionMode = implied
+        }
+      }
+      if (cmdLower === 'model' && argTrim && !/\s/.test(argTrim)) {
+        prefPatch.model = argTrim.toLowerCase() === 'default' ? null : argTrim
+      } else if (cmdLower === 'effort' && argTrim && !/\s/.test(argTrim)) {
+        prefPatch.effort = argTrim.toLowerCase() === 'default' ? null : argTrim.toLowerCase()
+      }
+      await this.persistAgentPreferences(s.device_id, s.agent_id, prefPatch)
     }
     return res
   }
@@ -1476,9 +1755,13 @@ export class Hub {
       },
       25_000,
     )
-    const [rows, projects] = await Promise.all([
+    const [rows, archivedRows, projects] = await Promise.all([
       this.db.query<{ id: string; agent_id: string; engine_ref: string; project_id: string | null }>(
         `SELECT id, agent_id, engine_ref, project_id FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
+        [deviceId],
+      ).then((r) => r.rows),
+      this.db.query<{ id: string }>(
+        `SELECT id FROM sessions WHERE device_id=$1 AND state = 'archived'`,
         [deviceId],
       ).then((r) => r.rows),
       this.db.query<{ id: string; name: string; root_path: string }>(
@@ -1488,15 +1771,18 @@ export class Hub {
     ])
     const existingByRef = new Map<string, { id: string; projectId: string | null }>()
     for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, { id: r.id, projectId: r.project_id })
+    const archivedIds = new Set(archivedRows.map((r) => r.id))
     const projectById = new Map(projects.map((p) => [p.id, p]))
     return {
       sessions: res.sessions.map((s) => {
         const linked = existingByRef.get(`${s.agentId}\u0000${s.engineRef}`)
-        const linkedId = linked?.id ?? s.importedSessionId
+        const rawImportedId = s.importedSessionId && !archivedIds.has(s.importedSessionId) ? s.importedSessionId : undefined
+        const linkedId = linked?.id ?? rawImportedId
+        const { importedSessionId: _drop, ...rest } = s
         const matchedProj = (linked?.projectId ? projectById.get(linked.projectId) : undefined)
           ?? (s.cwd ? pickDeepestProject(projects, s.cwd) : undefined)
         return {
-          ...s,
+          ...rest,
           ...(linkedId ? { importedSessionId: linkedId } : {}),
           ...(matchedProj ? { matchedProjectId: matchedProj.id, matchedProjectName: matchedProj.name } : {}),
         }
@@ -2378,7 +2664,21 @@ export class Hub {
         }
       }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
-      return { session: await this.store.upsertSession(session.device_id, result.session, mirror) }
+      const saved = await this.store.upsertSession(session.device_id, result.session, mirror)
+      if (session.worker !== true && session.kind !== 'ask-fork') {
+        const dev = await this.auth.getDevice(session.device_id)
+        const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === session.agent_id)
+        if (decl?.kind !== 'super') {
+          const engineId = engineIdOfAgentDecl(decl)
+          const resMode = result.session.modeId
+          const resTier = resMode ? tierForNativeMode(engineId, resMode) : undefined
+          await this.persistAgentPreferences(session.device_id, session.agent_id, {
+            permissionMode: saved.permissionMode ?? permissionMode,
+            modeId: resMode && (resTier === permissionMode || resMode !== session.mode_id) ? resMode : null,
+          })
+        }
+      }
+      return { session: saved }
     })
   }
 
@@ -2520,18 +2820,27 @@ export class Hub {
     if (s.state === 'archived') return { archived: true }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     let r: ResultOf<'node.session.archive'>
+    let deviceOfflineFallback = false
     try {
       r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
     } catch (e) {
-      if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND' && s.started_by === 'device') {
+      if (
+        e instanceof ProtocolError
+        && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_DEVICE_OFFLINE')
+        && s.started_by === 'device'
+      ) {
         r = { archived: true }
+        deviceOfflineFallback = e.code === 'E_DEVICE_OFFLINE'
       } else {
         throw e
       }
     }
     if (r.archived) {
-      if (s.writes) await this.releaseOnDevice(s.device_id, sessionId, 'archived')
+      if (s.writes && !deviceOfflineFallback) await this.releaseOnDevice(s.device_id, sessionId, 'archived').catch(() => undefined)
       await this.store.archive(sessionId)
+      if (s.project_id) {
+        this.fanout.publishGlobal({ type: 'project_updated', projectId: s.project_id, at: Date.now() })
+      }
       this.analytics?.recordSessionLifecycle({
         eventType: 'session.archived',
         actorKind: s.worker === true ? 'system' : 'user',
@@ -2661,6 +2970,203 @@ export class Hub {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
       if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, unknown ? 'unknown' : 'failed', Date.now()])
       throw e
+    }
+  }
+
+  /**
+   * Read-only side-channel question (`ask` mode) about an existing or running session.
+   * NEVER calls `deliver()`, NEVER writes to `session_events`, NEVER queues, and NEVER takes a write lease.
+   * Follows the capability ladder: `fork` -> `snapshot` -> `digest` (Hub always serves `digest`).
+   */
+  async askSession(sessionId: string, input: SessionAskInput, digest?: DigestService): Promise<SessionAskResult> {
+    const s = await this.store.require(sessionId)
+    if (s.worker === true) {
+      throw new ProtocolError('E_FORBIDDEN', 'worker sessions do not accept side-channel ask', { sessionId: s.id })
+    }
+    const mode = input.mode ?? 'auto'
+    const timeoutMs = Math.max(1_000, Math.min(600_000, input.timeoutMs ?? 90_000))
+    const maxReplyChars = Math.max(100, Math.min(20_000, input.maxReplyChars ?? 2_000))
+    const forkPoint = input.forkPoint ?? 'last_turn_end'
+    const { decl } = await this.resolveAgentDelivery(s.device_id, s.agent_id)
+    const caps = decl?.capabilities
+    const online = s.device_id !== null && this.isOnline(s.device_id)
+    const supports = {
+      fork: caps?.fork === 'native' && caps.ask.includes('fork'),
+      snapshot: !!caps && (caps.ask.includes('snapshot') || caps.fork === 'snapshot'),
+      digest: true,
+      readonly_resume: caps?.resumeReadonlyVerified === true && caps.ask.includes('readonly_resume'),
+    }
+    const availableModes = (Object.keys(supports) as AskMode[]).filter((m) => supports[m])
+    if (mode === 'fork' && !supports.fork) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', 'this agent cannot fork', { available: availableModes, hint: 'use snapshot, digest or auto' })
+    }
+    if (mode === 'readonly_resume' && !supports.readonly_resume) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', 'readonly_resume is disabled until verified (capabilities.resumeReadonlyVerified)', { available: availableModes })
+    }
+    if ((mode === 'fork' || mode === 'readonly_resume') && !online) {
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    }
+    if (mode === 'snapshot' && supports.snapshot && !online) {
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    }
+
+    const tried: Array<{ mode: string; code: string; message: string }> = []
+    const order: Array<'fork' | 'snapshot' | 'digest'> =
+      mode === 'auto' ? ['fork', 'snapshot', 'digest']
+        : mode === 'digest' ? ['digest']
+          : mode === 'fork' ? ['fork']
+            : ['snapshot', 'digest']
+
+    for (const m of order) {
+      if (m === 'digest') {
+        const res = await this.askSessionDigest(s, input.question, maxReplyChars, digest)
+        return {
+          ...res,
+          requestedMode: mode,
+          availableModes,
+          ...(tried.length > 0 ? { tried, downgradedFrom: tried[0]!.mode } : {}),
+        }
+      }
+      if (!supports[m]) {
+        if (mode === 'auto') continue
+        tried.push({ mode: m, code: 'E_FORK_UNSUPPORTED', message: `${m} not supported by this agent` })
+        continue
+      }
+      if (!online || !s.device_id) {
+        if (mode === 'auto') {
+          tried.push({ mode: m, code: 'E_DEVICE_OFFLINE', message: 'device is not connected' })
+          continue
+        }
+        throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+      }
+      try {
+        let forkRef: string | undefined
+        if (m === 'fork') {
+          forkRef = (await this.callDevice(s.device_id, 'node.session.fork', { sessionId: s.id, boundary: forkPoint, writes: false }, 15_000)).forkRef
+        }
+        const r = await this.callDevice(s.device_id, 'node.session.ask', {
+          sessionId: s.id,
+          ...(forkRef ? { forkRef } : {}),
+          question: input.question,
+          mode: m,
+          timeoutMs,
+          maxReplyChars,
+          allowTools: false,
+        }, timeoutMs + 5_000)
+        return {
+          sessionId: s.id,
+          modeUsed: r.modeUsed === 'fork' ? 'fork' : 'snapshot',
+          requestedMode: mode,
+          availableModes,
+          answerKind: 'model_answer',
+          answer: truncateText(scrubText(r.answer).text, maxReplyChars),
+          forkId: r.forkRef ?? forkRef ?? null,
+          question: input.question,
+          basedOn: r.basedOn as unknown as Record<string, unknown>,
+          disclaimer: r.modeUsed === 'fork'
+            ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.'
+            : 'Answered from a snapshot at the last completed turn boundary without tools; in-flight work is not visible.',
+          ...(tried.length > 0 ? { tried, downgradedFrom: tried[0]!.mode } : {}),
+        }
+      } catch (e) {
+        const mapped = e instanceof ProtocolError && (e.code === 'E_TIMEOUT' || e.code === 'E_OUTCOME_UNKNOWN')
+          ? new ProtocolError('E_ASK_TIMEOUT', 'the question timed out', { mode: m })
+          : e
+        const code = mapped instanceof ProtocolError ? mapped.code : 'E_INTERNAL'
+        if (mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD')) {
+          throw mapped
+        }
+        tried.push({ mode: m, code, message: mapped instanceof ProtocolError ? mapped.message : 'failed' })
+      }
+    }
+    throw new ProtocolError('E_FORK_UNSUPPORTED', 'no ask mode available', { available: availableModes })
+  }
+
+  private async askSessionDigest(
+    s: SessionRow,
+    question: string,
+    maxReplyChars: number,
+    digest?: DigestService,
+  ): Promise<Omit<SessionAskResult, 'requestedMode' | 'availableModes' | 'tried' | 'downgradedFrom'>> {
+    if (digest) {
+      const r = await digest.forSession(s.id, { limit: 5 })
+      const entries = r.entries
+      const latest = entries[0]
+      const live = r.head.freshness.live
+      return {
+        sessionId: s.id,
+        modeUsed: 'digest',
+        answerKind: 'retrieved_entries',
+        answer: null,
+        entries: entries.map((e) => ({
+          turn: e.turn,
+          queryOrigin: e.queryOrigin,
+          querySummary: e.querySummary,
+          replySummary: e.replySummary,
+          replyExcerpt: truncateText(e.replyText ?? '', Math.min(700, maxReplyChars)),
+          outcome: e.outcome,
+          endedAt: e.endedAt,
+          filesTouched: e.filesTouched,
+        })),
+        rollingSummary: r.head.rollingSummary,
+        question,
+        basedOn: {
+          turn: latest?.turn ?? null,
+          asOf: r.head.lastTurnAt,
+          includesInflight: false,
+          freshness: r.head.freshness.state,
+          runningNow: live ? { query: live.query, sinceMs: live.sinceMs } : null,
+        },
+        disclaimer: 'No model was asked. These are the most recent read-only digest entries; the main turn was not interrupted or queued.'
+          + (live ? ' (a turn is running right now)' : ''),
+      }
+    }
+    // Read-only fallback when DigestService is not attached (e.g. minimal hub): read recent session_events without mutating anything.
+    const evRows = (await this.db.query<{ kind: string; payload: Record<string, unknown>; received_at: number }>(
+      `SELECT kind, payload, received_at FROM session_events
+        WHERE session_id=$1 AND kind IN ('user_message','text_delta','turn_ended')
+        ORDER BY seq DESC LIMIT 40`,
+      [s.id],
+    )).rows.reverse()
+    let lastUserQuery: string | null = null
+    let lastUserAt: number | null = null
+    const replies: string[] = []
+    for (const row of evRows) {
+      if (row.kind === 'user_message' && typeof row.payload['input'] === 'string') {
+        lastUserQuery = scrubText(row.payload['input']).text
+        lastUserAt = Number(row.received_at)
+      } else if (row.kind === 'text_delta' && typeof row.payload['text'] === 'string') {
+        replies.push(row.payload['text'])
+      }
+    }
+    const excerpt = truncateText(scrubText(replies.join('')).text, Math.min(700, maxReplyChars))
+    const runningNow = s.state === 'running' && lastUserQuery
+      ? { query: truncateText(lastUserQuery, 200), sinceMs: lastUserAt ?? Number(s.last_at) }
+      : null
+    return {
+      sessionId: s.id,
+      modeUsed: 'digest',
+      answerKind: 'retrieved_entries',
+      answer: null,
+      entries: lastUserQuery || excerpt
+        ? [{
+            turn: s.turn_count,
+            querySummary: lastUserQuery ? truncateText(lastUserQuery, 200) : null,
+            replyExcerpt: excerpt,
+            outcome: s.state === 'running' ? 'running' : 'done',
+            endedAt: Number(s.last_at),
+          }]
+        : [],
+      rollingSummary: s.last_preview ?? null,
+      question,
+      basedOn: {
+        turn: s.turn_count,
+        asOf: Number(s.last_at),
+        includesInflight: false,
+        freshness: s.state === 'running' ? 'running' : 'fresh',
+        runningNow,
+      },
+      disclaimer: 'Read-only digest snapshot from hub records; the main turn was not interrupted or queued.',
     }
   }
 

@@ -99,6 +99,7 @@ const HUB_EVENT_TYPES = new Set([
   'turn_done',
   'task_done',
   'task_review',
+  'acceptance_decided',
   'task_failed',
   'task_candidate',
   'task_stall',

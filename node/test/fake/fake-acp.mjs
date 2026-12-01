@@ -30,9 +30,36 @@ rl.on('line', (line) => {
   }
   if (m.method === 'session/set_model') { currentModel = String(m.params?.modelId); respond({}); return }
   if (m.method === 'session/prompt') {
-    respond({ stopReason: 'end_turn' })
     const sessionId = m.params?.sessionId
     const notify = (update) => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
+    const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map((b) => (typeof b?.text === 'string' ? b.text : '')).join('') : ''
+    if (promptText === 'agy-404') {
+      notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-404', title: 'Edit file', kind: 'edit', rawInput: { Path: 'node.ts' } })
+      notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-404', status: 'completed' })
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } })
+      respond({ stopReason: 'end_turn' })
+      return
+    }
+    if (promptText === 'agy-prose-404') {
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Root cause:\n⚠ NOT_FOUND (code 404): Requested entity was not found.\nThis was an upstream 404.' } })
+      respond({ stopReason: 'end_turn' })
+      return
+    }
+    if (promptText === 'whole-file-diff') {
+      const oldLines = Array.from({ length: 3000 }, (_, i) => `const entry_${i} = "${'x'.repeat(32)}";`)
+      const newLines = oldLines.slice()
+      newLines.splice(1500, 1, 'const entry_1500 = "updated_line_a";', 'const entry_1500b = "updated_line_b";')
+      notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-big-diff', title: 'edit_file', kind: 'edit', rawInput: { path: '/repo/large.ts' } })
+      notify({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-big-diff',
+        status: 'completed',
+        content: [{ type: 'diff', path: '/repo/large.ts', oldText: oldLines.join('\n'), newText: newLines.join('\n') }],
+      })
+      respond({ stopReason: 'end_turn' })
+      return
+    }
+    respond({ stopReason: 'end_turn' })
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello from acp' } })
     notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'Run command', kind: 'execute', rawInput: { command: 'ls' } })
     notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'in_progress', rawInput: { command: 'ls -la' }, content: [{ type: 'content', content: { type: 'text', text: 'file list' } }] })

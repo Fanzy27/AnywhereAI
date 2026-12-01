@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import * as root from '@anywhereai/docs'
 import {
   DEFAULT_PACK, PACKS, PACK_IDS, RESET_SCOPES,
-  packById, packDocs, diffAgainstPack, lineDelta, resetPlan, needsConfirm, applyResetPlan, packList, normalizePackId, ensurePackNodes,
+  packById, packDocs, diffAgainstPack, lineDelta, resetPlan, mergeMissingNav, needsConfirm, applyResetPlan, packList, normalizePackId, ensurePackNodes,
 } from '@anywhereai/docs/presets'
-import { validate, parseWorkbench, WIDGET_IDS, HOME_LIMITS } from '@anywhereai/docs'
+import { validate, parseWorkbench, parseNav, WIDGET_IDS, HOME_LIMITS } from '@anywhereai/docs'
 
 const fresh = (packId: string, lang: 'zh' | 'en' = 'zh') =>
   Object.fromEntries(packDocs(packId, lang).map((d) => [d.path, d.body]))
@@ -101,4 +101,59 @@ test('lineDelta, packList, normalizePackId, ensurePackNodes', () => {
   assert.equal(ensurePackNodes(tree, ['projects/mine'], 'en'), tree)
   const out = ensurePackNodes(tree, ['knowledge/AGENTS.md', 'knowledge/reading-list'], 'en')
   assert.equal(out.find((n) => n.path === 'knowledge')?.children?.length, 2)
+})
+
+test('every pack includes life/ category and scope="missing" non-destructively backfills existing vaults', () => {
+  for (const pack of PACKS) {
+    for (const lang of ['zh', 'en'] as const) {
+      const docs = packDocs(pack.id, lang)
+      for (const reqPath of ['life/AGENTS.md', 'life/overview', 'life/health', 'life/routines']) {
+        const hit = docs.find((d) => d.path === reqPath)
+        assert.ok(hit, `${pack.id}/${lang} should include ${reqPath}`)
+        assert.equal(/^\s*- \[[ xX]\]/m.test(hit!.body), false, `${pack.id}/${lang} ${reqPath} must not contain real todo lines`)
+      }
+      const nav = parseNav(pack.nav![lang])
+      assert.ok(nav.mounted.some((m) => m.kind === 'entry' && m.entry.dir === 'life'), `${pack.id}/${lang} mounts life`)
+    }
+  }
+
+  // Simulate an existing library created before `life/` was added, with custom home/nav/guides and real journal + projects.
+  const existing: Record<string, string | undefined> = { ...fresh('researcher', 'zh'), ...USER_DOCS }
+  delete existing['life/AGENTS.md']
+  delete existing['life/overview']
+  delete existing['life/health']
+  delete existing['life/routines']
+  delete existing['journal/2026/11/2026-11-18']
+  delete existing['projects/first-paper']
+  delete existing['projects/first-paper/log']
+  delete existing['projects/first-paper/decisions']
+  existing['journal/2026/11/2026-11-29'] = '---\ntype: daily\ncreated: 2026-11-29\n---\n# 2026-11-29\n\n## 今日重点\n- real\n\n## 记录\nreal\n'
+  existing['system/home'] = `${existing['system/home']}\n<!-- user customized -->`
+  existing['AGENTS.md'] = `${existing['AGENTS.md']}\n<!-- user rule -->`
+  existing['system/nav'] = [
+    '---', 'type: nav', 'created: 2026-11-18', '---', '# 导航', '',
+    '## core',
+    '- inbox {order: 10}',
+    '- journal {order: 20}',
+    '- calendar {order: 30}',
+    '- projects {order: 40}',
+    '- people {order: 60}', '',
+    '## mounted',
+    '- knowledge {label: 知识库, label_en: Knowledge, icon: book-open, order: 50, area: knowledge}',
+    '- books {label: 读书, icon: book-open, order: 120, area: knowledge}',
+  ].join('\n')
+
+  const plan = resetPlan('researcher', 'missing', existing, 'zh')
+  assert.deepEqual(
+    plan.writes.map((w) => w.path).sort(),
+    ['life/AGENTS.md', 'life/health', 'life/overview', 'life/routines', 'system/nav'],
+  )
+  // Does not overwrite customized home, AGENTS.md, user docs, or inject stale sample journal/projects.
+  assert.ok(!plan.writes.some((w) => w.path === 'system/home' || w.path === 'AGENTS.md' || w.path.startsWith('journal/') || w.path.startsWith('projects/')))
+  const navWrite = plan.writes.find((w) => w.path === 'system/nav')!
+  assert.ok(navWrite.body.includes('- books {label: "读书", icon: book-open, order: 120, area: knowledge}') || navWrite.body.includes('- books {label: 读书'))
+  assert.ok(navWrite.body.includes('- life {'))
+  assert.deepEqual(parseNav(navWrite.body).errors, [])
+  // Idempotent after merging nav
+  assert.equal(mergeMissingNav(navWrite.body, packById('researcher')!.nav!.zh, 'zh'), null)
 })

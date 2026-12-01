@@ -25,6 +25,7 @@ export const ALLOWED_ATTACHMENT_MIMES: ReadonlySet<string> = new Set([
   'image/jpeg',
   'image/webp',
   'image/gif',
+  'image/avif',
   'image/heic',
   'image/heif',
   'image/heic-sequence',
@@ -111,6 +112,7 @@ export const SAFE_INLINE_IMAGE_MIMES: ReadonlySet<string> = new Set([
   'image/jpeg',
   'image/webp',
   'image/gif',
+  'image/avif',
 ])
 
 /**
@@ -183,6 +185,7 @@ const EXTENSION_MIME_FALLBACK: Readonly<Record<string, string>> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.avif': 'image/avif',
   '.heic': 'image/heic',
   '.heif': 'image/heif',
   '.bmp': 'image/bmp',
@@ -392,7 +395,9 @@ export class AttachmentStore {
         },
       )
     }
-    const kind: AttachmentKind = input.kind ?? (mediaType.startsWith('image/') ? 'image' : 'file')
+    const kind: AttachmentKind = input.kind === 'paste'
+      ? 'paste'
+      : (mediaType.startsWith('image/') ? 'image' : (input.kind ?? 'file'))
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     const dest = this.blobPath(sha256)
     const id = newId('att')

@@ -528,13 +528,20 @@ class FlatFolder {
         this.explicit = undefined
         break
       }
-      case 'usage':
-        this.usage = { used: ev.used ?? this.usage?.used ?? 0, window: ev.window ?? this.usage?.window }
+      case 'usage': {
+        const nextUsed = ev.used ?? this.usage?.used
+        const nextWindow = ev.window ?? this.usage?.window
+        if (nextUsed !== undefined) {
+          this.usage = { used: nextUsed, ...(nextWindow !== undefined ? { window: nextWindow } : {}) }
+        } else if (nextWindow !== undefined && this.usage) {
+          this.usage = { ...this.usage, window: nextWindow }
+        }
         if (this.turns[this.turn] && ev.tokens) {
           this.turns[this.turn] = { ...this.turns[this.turn]!, tokens: ev.tokens.input + ev.tokens.output }
           this.turnsDirty = true
         }
         break
+      }
       case 'compaction':
         this.put({ k: 'compaction', id: `c_${ev.status}_${this.stableSuffix(ev)}`, status: ev.status, at: ev.at })
         break

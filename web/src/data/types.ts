@@ -1,5 +1,5 @@
 // Shared domain types. Mirrors the platform design (v1.3): devices, agents, tasks, proposals, documents.
-import type { AgentModeDecl, SlashCommandDecl } from '../lib/api/protocol'
+import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, SlashCommandDecl } from '../lib/api/protocol'
 
 export type Platform = 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'
 export type DeviceState = 'online' | 'intermittent' | 'offline'
@@ -18,6 +18,14 @@ export interface Device {
   tools: { name: string; tier: Tier }[]
 }
 
+export interface AgentPreferences {
+  permissionMode?: 'read' | 'write' | 'full'
+  modeId?: string
+  model?: string
+  effort?: string
+  updatedAt?: number
+}
+
 export interface Agent {
   id: string
   name: string
@@ -28,6 +36,8 @@ export interface Agent {
   projectId?: string         // non-empty for Managed Project Bots
   state: AgentState
   defaultPermission?: 'read' | 'write' | 'full'
+  /** Durable per-agent preferences saved on the hub (permission / native mode / model / effort). */
+  preferences?: AgentPreferences
   /** Engine runtime id from `node.hello` (`claude`, `codex`, `dsh`, `antigravity`, …); keys the native permission-mode table. */
   runtime?: string
   taskId?: string
@@ -40,6 +50,9 @@ export interface Agent {
   /** Runtime capabilities declared in `node.hello` (`compact` / `steer` / `commands` / `skills` / `planMode`). */
   compact?: boolean
   steer?: boolean
+  askModes?: AskMode[]
+  /** Derived delivery capabilities (`interrupt` / `queue` / `ask`, `askModes`, `stopAndSend`). */
+  delivery?: AgentDeliveryCapabilities
   commands?: boolean
   skills?: boolean
   planMode?: boolean

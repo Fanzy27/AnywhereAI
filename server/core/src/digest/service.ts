@@ -505,7 +505,8 @@ export class DigestService {
     base.filesTouched = raw.filesTouched ? { paths: raw.filesTouched.paths.slice(0, 20).map((p) => clean(p).slice(0, 4_096)), total: raw.filesTouched.total } : null
     base.redacted = redacted
     base.degraded = qs.degraded || rs.degraded
-    base.ftsTokens = this.d.tokenize ? segmentMixed(this.d.tokenize, `${base.queryText ?? ''}\n${base.replyText}`) : ''
+    const filesText = base.filesTouched?.paths?.length ? `\n${base.filesTouched.paths.join(' ')}` : ''
+    base.ftsTokens = this.d.tokenize ? segmentMixed(this.d.tokenize, `${base.queryText ?? ''}\n${base.replyText}${filesText}`) : ''
     return base
   }
 
@@ -721,8 +722,9 @@ export class DigestService {
       ? { paths: filesArr.slice(0, 20).map((p) => p.slice(0, 4_096)), total: filesArr.length + extraFilesTotal }
       : null
     const toolsUsed = Object.keys(toolCounts).length > 0 ? toolCounts : null
+    const compactedFilesText = filesTouched?.paths?.length ? `\n${filesTouched.paths.join(' ')}` : ''
     const ftsTokens = privacy === 'normal' && this.d.tokenize
-      ? segmentMixed(this.d.tokenize, `${querySummary ?? ''}\n${finalParagraph}`)
+      ? segmentMixed(this.d.tokenize, `${querySummary ?? ''}\n${finalParagraph}${compactedFilesText}`)
       : ''
     const turnRef = { compacted: true, fromTurn: prefixMeta.fromTurn, toTurn: prefixMeta.toTurn, turnsCompacted: prefixMeta.turnsCompacted }
 
@@ -1287,7 +1289,7 @@ export class DigestService {
     sargs.push(limit * 20)
     const sub = (await this.d.db.query<EntryRow>(
       `SELECT ${ENTRY_COLS} FROM session_digest_entry e JOIN session_digest_head h ON h.session_id = e.session_id JOIN sessions s ON s.id = e.session_id
-        WHERE (e.reply_text ILIKE $1 ESCAPE '\\' OR e.query_text ILIKE $1 ESCAPE '\\' OR e.reply_summary ILIKE $1 ESCAPE '\\' OR e.query_summary ILIKE $1 ESCAPE '\\') AND ${swhere}${sextra}
+        WHERE (e.reply_text ILIKE $1 ESCAPE '\\' OR e.query_text ILIKE $1 ESCAPE '\\' OR e.reply_summary ILIKE $1 ESCAPE '\\' OR e.query_summary ILIKE $1 ESCAPE '\\' OR COALESCE(e.files_touched::text, '') ILIKE $1 ESCAPE '\\' OR s.title ILIKE $1 ESCAPE '\\') AND ${swhere}${sextra}
         ORDER BY e.ended_at DESC NULLS LAST LIMIT $${String(sargs.length)}`, sargs)).rows
     const lower = text.toLowerCase()
     return { rows: sub.map((r) => ({ ...r, snippet: snippetOf(r.reply_text ?? r.reply_summary ?? '', lower) })), mode: 'substring' }

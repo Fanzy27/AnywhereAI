@@ -561,18 +561,19 @@ export async function backfillFromExistingData(db: Db, log?: Log, now = Date.now
     out.proposals += ins.rowCount ?? 0
   }
 
-  // 4) Acceptances -> analytics_approvals (Gate 2)
+  // 4) Acceptances -> analytics_approvals (Gate 2; standalone review_request acceptances live under task_review)
   const accRows = (await db.query<{
     id: string; proposal_id: string; task_id: string | null; status: string; summary: string | null
     decided_by: string | null; decided_at: number | null; reason: string | null; decision_note: string | null; created_at: number
     candidate_id: string | null; prop_title: string | null; prop_risk: string | null
     task_sessions: string[] | null; task_agent: string | null; task_device: string | null
   }>(
-    `SELECT a.*, p.candidate_id, p.title AS prop_title, p.risk AS prop_risk,
+    `SELECT a.*, p.candidate_id, COALESCE(a.title, p.title) AS prop_title, p.risk AS prop_risk,
             t.session_ids AS task_sessions, t.agent_id AS task_agent, t.device_id AS task_device
        FROM acceptances a
        LEFT JOIN proposals p ON p.id = a.proposal_id
-       LEFT JOIN tasks t ON t.id = COALESCE(a.task_id, p.task_id)`,
+       LEFT JOIN tasks t ON t.id = COALESCE(a.task_id, p.task_id)
+      WHERE a.proposal_id IS NOT NULL`,
   )).rows
 
   for (const a of accRows) {

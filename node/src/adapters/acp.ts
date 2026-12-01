@@ -22,6 +22,7 @@ import {
   boundText,
   canonicalizeToolStart,
   classifyFailure,
+  compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
   utf8ByteLength,
@@ -375,6 +376,31 @@ function clampDiffSide(text: string, maxBytes: number): string {
   return utf8ByteLength(text) <= maxBytes ? text : boundText(text, maxBytes, { mode: 'head-tail' }).text
 }
 
+function compactAndBoundAcpDiffs(rawDiffs: readonly DiffFile[]): DiffFile[] {
+  const compacted: DiffFile[] = []
+  for (const d of rawDiffs) {
+    if (compacted.length >= MAX_ACP_DIFF_FILES) break
+    const hunks = compactDiffToHunks(d)
+    for (const h of hunks) {
+      if (compacted.length >= MAX_ACP_DIFF_FILES) break
+      compacted.push({ path: h.path.slice(0, 4_096), oldText: h.oldText, newText: h.newText })
+    }
+  }
+  let remainingDiffBytes = MAX_ACP_DIFF_TOTAL
+  const safeDiffs: DiffFile[] = []
+  for (const d of compacted) {
+    if (remainingDiffBytes <= 0) break
+    const oldBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, Math.floor(remainingDiffBytes / 2)))
+    const oldText = d.oldText === null ? null : clampDiffSide(d.oldText, oldBudget)
+    if (oldText !== null) remainingDiffBytes -= utf8ByteLength(oldText)
+    const newBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, remainingDiffBytes))
+    const newText = clampDiffSide(d.newText, newBudget)
+    remainingDiffBytes -= utf8ByteLength(newText)
+    safeDiffs.push({ path: d.path, oldText, newText })
+  }
+  return safeDiffs
+}
+
 function buildAcpToolEnded(
   callId: string,
   u: Record<string, unknown>,
@@ -406,17 +432,7 @@ function buildAcpToolEnded(
     for (const d of derived) rawDiffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
   }
   const bounded = merged ? boundText(merged, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
-  let remainingDiffBytes = MAX_ACP_DIFF_TOTAL
-  const safeDiffs: DiffFile[] = []
-  for (const d of rawDiffs.slice(0, MAX_ACP_DIFF_FILES)) {
-    const oldBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, Math.floor(remainingDiffBytes / 2)))
-    const oldText = d.oldText === null ? null : clampDiffSide(d.oldText, oldBudget)
-    if (oldText !== null) remainingDiffBytes -= utf8ByteLength(oldText)
-    const newBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, remainingDiffBytes))
-    const newText = clampDiffSide(d.newText, newBudget)
-    remainingDiffBytes -= utf8ByteLength(newText)
-    safeDiffs.push({ path: d.path, oldText, newText })
-  }
+  const safeDiffs = compactAndBoundAcpDiffs(rawDiffs)
   return {
     kind: 'tool_call_ended',
     callId,
@@ -433,12 +449,33 @@ interface SideAskCapture {
   maxChars: number
 }
 
+/**
+ * `agy acp` surfaces upstream executor/transport errors (e.g. Google Cloud Code HTTP 404/500/503) by
+ * streaming a standalone `\n⚠ <STATUS> (code <NNN>): <message>\n` `agent_message_chunk` and then
+ * resolving `session/prompt` with a normal stopReason instead of a JSON-RPC error.
+ *
+ * Match ONLY when the entire final assistant text after the last tool call (or turn start) is that
+ * single standalone error banner, so ordinary assistant prose quoting `⚠ NOT_FOUND ...` is never
+ * misclassified as a failed turn.
+ */
+const AGY_ERROR_BANNER_RE = /^⚠\s+((?:[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\)|HTTP\s+\d{3}|Agent execution terminated due to error|transport error)[^\r\n]*)$/
+
+export function detectAntigravityErrorText(turnTailText: string): string | undefined {
+  if (!turnTailText) return undefined
+  const trimmed = turnTailText.trim()
+  if (!trimmed || trimmed.includes('\n')) return undefined
+  const m = AGY_ERROR_BANNER_RE.exec(trimmed)
+  return m?.[1]?.trim() || undefined
+}
+
 class AcpSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
   acpId: string | undefined
   dead = false
   running = false
+  /** Assistant text accumulated since turn start or the last tool call (bounded, used for Antigravity error-turn detection). */
+  turnTailText = ''
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
   suppressReplay = false
   pendingCommandsUpdate = false
@@ -476,6 +513,7 @@ class AcpSession implements AdapterSession {
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('ACP session is closed')
     this.running = true
+    this.turnTailText = ''
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
@@ -484,17 +522,23 @@ class AcpSession implements AdapterSession {
       (r) => {
         this.running = false
         const stop = (r as { stopReason?: string } | undefined)?.stopReason
+        const tailText = this.turnTailText
+        this.turnTailText = ''
+        const agyErr = this.host.isAntigravity() ? detectAntigravityErrorText(tailText) : undefined
         this.emitter.emit({
           kind: 'turn_ended',
           outcome: stop === 'cancelled'
             ? { kind: 'aborted' }
             : stop === 'refusal'
               ? { kind: 'failed', failure: 'invalid_request', reason: 'refusal' }
-              : { kind: 'completed' },
+              : agyErr !== undefined
+                ? { kind: 'failed', failure: classifyFailure(agyErr), reason: agyErr }
+                : { kind: 'completed' },
         })
       },
       (e: unknown) => {
         this.running = false
+        this.turnTailText = ''
         const reason = e instanceof Error ? e.message : String(e)
         this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: classifyFailure(reason), reason } })
       },
@@ -722,6 +766,10 @@ class AcpHost {
 
   compactCommand(): string | undefined {
     return this.opts.dialect?.compactCommand
+  }
+
+  isAntigravity(): boolean {
+    return this.opts.dialectId === 'antigravity'
   }
 
   private canProbeDisposableSession(): boolean {
@@ -1639,6 +1687,23 @@ class AcpHost {
         push({ kind: 'plan', entries })
         break
       }
+      case 'usage_update': {
+        const used = typeof u['used'] === 'number' ? u['used'] : typeof u['tokens'] === 'number' ? u['tokens'] : undefined
+        const size = typeof u['size'] === 'number' ? u['size'] : typeof u['contextWindow'] === 'number' ? u['contextWindow'] : undefined
+        if (used !== undefined || size !== undefined) {
+          push({
+            kind: 'usage',
+            usage: {
+              context: {
+                tokens: used ?? null,
+                contextWindow: size ?? null,
+                percent: used !== undefined && size !== undefined && size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null,
+              },
+            },
+          })
+        }
+        break
+      }
       case 'session_info_update': {
         if (typeof u['title'] === 'string' && u['title'].trim()) {
           cap.title = u['title'].trim().slice(0, 500)
@@ -1700,7 +1765,12 @@ class AcpHost {
     switch (u['sessionUpdate']) {
       case 'agent_message_chunk': {
         const txt = textOf(u['content'])
-        if (txt) s.emitter.emit({ kind: 'text_delta', text: txt })
+        if (txt) {
+          if (s.running && s.turnTailText.length < 2048) {
+            s.turnTailText += txt.slice(0, 2048 - s.turnTailText.length)
+          }
+          s.emitter.emit({ kind: 'text_delta', text: txt })
+        }
         break
       }
       case 'agent_thought_chunk': {
@@ -1709,6 +1779,7 @@ class AcpHost {
         break
       }
       case 'tool_call': {
+        s.turnTailText = ''
         const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
         s.calls.add(tc.callId)
         s.emitter.emit({
@@ -1730,6 +1801,7 @@ class AcpHost {
         break
       }
       case 'tool_call_update': {
+        s.turnTailText = ''
         const id = clampId(u['toolCallId'], `tc-${randomUUID().slice(0, 8)}`)
         const raw = u['rawInput']
         if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)) {
@@ -1762,13 +1834,13 @@ class AcpHost {
             for (const d of derived) diffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
           }
           const bounded = mergedOutput ? boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
-          const safeDiffs = diffs.length > 0 ? diffs.slice(0, 200) : undefined
+          const compactedDiffs = compactAndBoundAcpDiffs(diffs)
           s.emitter.emit({
             kind: 'tool_call_ended',
             callId: id,
             result: u['status'] === 'failed' ? 'failed' : 'ok',
             ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
-            ...(safeDiffs ? { diff: safeDiffs } : {}),
+            ...(compactedDiffs.length > 0 ? { diff: compactedDiffs } : {}),
             ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
           })
         }
@@ -2446,7 +2518,12 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
       host.sessions.add(s)
 
-      // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId)
+      // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId).
+      // For dialects with a platform-synthesized fullAccessMode (e.g. Antigravity `turbo` over wire `auto`), the CLI
+      // itself never reports the logical fullAccessMode id on resume, so a resumed `full` session must still apply it.
+      const needsDialectFullApply = Boolean(
+        s.mode === 'full' && options.dialect?.fullAccessMode && s.modeId !== options.dialect.fullAccessMode.id,
+      )
       if (opts.modeId) {
         // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
         const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (host.cachedModes ?? []).map((m) => m.id)
@@ -2467,10 +2544,10 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       } else if (opts.planMode === false) {
         if (s.planMode) {
           await host.applyModeId(s, host.resolveDefaultModeId(s)).catch(() => undefined)
-        } else if (!loadedExisting || !s.modeId) {
+        } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
           await host.applyPermissionMode(s, s.mode)
         }
-      } else if (!loadedExisting || !s.modeId) {
+      } else if (!loadedExisting || !s.modeId || needsDialectFullApply) {
         await host.applyPermissionMode(s, s.mode)
       }
 

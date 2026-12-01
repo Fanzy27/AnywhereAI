@@ -1,6 +1,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { readdir } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { startEmbedded, createDatabase } from '../src/db/embedded.ts'
 import { Db, runMigrations, MIGRATIONS_DIR } from '../src/db/pool.ts'
@@ -67,5 +68,64 @@ test('AA_PGVECTOR=1 on a server without the extension fails loudly with a hint (
     if (have > 0) { await runMigrations(db, { pgvector: true }); return }   // a pgvector-enabled server: the flag-on path is exercised here
     await assert.rejects(runMigrations(db, { pgvector: true }), /pgvector/)
     assert.equal((await db.query(`SELECT 1 FROM schema_migrations WHERE name LIKE '%pgvector%'`)).rowCount, 0)
+  } finally { await db.close() }
+})
+
+test('0054_backfill_context_usage backfills DSH disjoint totals and Claude inclusive totals without double-counting', async () => {
+  let url = process.env['AA_TEST_PG_URL']
+  if (!url) { own ??= await startEmbedded(); url = own.url }
+  const db = new Db(await createDatabase(url, 'm' + randomBytes(4).toString('hex')), log)
+  try {
+    await runMigrations(db)
+    const now = Date.now()
+    // Seed a DSH/Chief device and a Claude device
+    await db.query(
+      `INSERT INTO devices(id, name, platform, info, node_hello, node_rev, created_at) VALUES ($1,$2,$3,$4,$5,1,$6)`,
+      ['dev_chief', 'Super', 'macos', '{}', JSON.stringify({ agents: [{ id: 'chief', kind: 'super' }, { id: 'bot_proj', kind: 'server-bot' }] }), now],
+    )
+    await db.query(
+      `INSERT INTO devices(id, name, platform, info, node_hello, node_rev, created_at) VALUES ($1,$2,$3,$4,$5,1,$6)`,
+      ['dev_cli', 'Mac', 'macos', '{}', JSON.stringify({ agents: [{ id: 'claude', kind: 'cli' }] }), now],
+    )
+    for (const [sid, aid, did] of [
+      ['ses_chief', 'chief', 'dev_chief'],
+      ['ses_bot', 'bot_proj', 'dev_chief'],
+      ['ses_claude', 'claude', 'dev_cli'],
+    ] as const) {
+      await db.query(
+        `INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, writes, privacy, kind, created_at, last_at)
+         VALUES ($1,$2,$3,'t','idle','you',false,'normal','normal',$4,$4)`,
+        [sid, aid, did, now],
+      )
+    }
+    // Insert legacy usage rows (no usage.context) and one row that already has usage.context
+    await db.query(
+      `INSERT INTO session_events(session_id, seq, kind, agent_path, payload, source_stream, source_seq, source_index, source, received_at) VALUES
+       ('ses_chief', 1, 'usage', '{}', $1::jsonb, 's1', 0, 0, '{"streamId":"s1","seq":0,"index":0}'::jsonb, $5),
+       ('ses_chief', 2, 'usage', '{}', $2::jsonb, 's1', 1, 0, '{"streamId":"s1","seq":1,"index":0}'::jsonb, $5),
+       ('ses_bot',   1, 'usage', '{}', $3::jsonb, 's2', 0, 0, '{"streamId":"s2","seq":0,"index":0}'::jsonb, $5),
+       ('ses_claude',1, 'usage', '{}', $4::jsonb, 's3', 0, 0, '{"streamId":"s3","seq":0,"index":0}'::jsonb, $5)`,
+      [
+        JSON.stringify({ kind: 'usage', usage: { tokens: { input: 1200, output: 300, cacheRead: 18000, cacheWrite: 800 } } }),
+        JSON.stringify({ kind: 'usage', usage: { context: { tokens: 99999, contextWindow: 128000, percent: 78.1 }, tokens: { input: 100, output: 50 } } }),
+        JSON.stringify({ kind: 'usage', usage: { tokens: { input: 400, output: 100, cacheRead: 9600 } } }),
+        JSON.stringify({ kind: 'usage', usage: { tokens: { input: 15000, output: 200, cacheRead: 12000, cacheWrite: 1000 } } }),
+        now,
+      ],
+    )
+
+    // Re-run 0054 SQL directly to simulate upgrading an existing database with legacy rows
+    const sql = await readFile(join(MIGRATIONS_DIR, '0054_backfill_context_usage.sql'), 'utf8')
+    await db.query(sql)
+    await db.query(sql) // idempotent re-run
+
+    const rows = (await db.query<{ session_id: string; seq: number; payload: { usage?: { context?: { tokens: number | null; contextWindow: number | null; percent: number | null } } } }>(
+      `SELECT session_id, seq, payload FROM session_events ORDER BY session_id, seq`,
+    )).rows
+    const byKey = new Map(rows.map((r) => [`${r.session_id}:${r.seq}`, r.payload.usage?.context]))
+    assert.deepEqual(byKey.get('ses_chief:1'), { tokens: 20000, contextWindow: null, percent: null })
+    assert.deepEqual(byKey.get('ses_chief:2'), { tokens: 99999, contextWindow: 128000, percent: 78.1 })
+    assert.deepEqual(byKey.get('ses_bot:1'), { tokens: 10000, contextWindow: null, percent: null })
+    assert.deepEqual(byKey.get('ses_claude:1'), { tokens: 15000, contextWindow: null, percent: null })
   } finally { await db.close() }
 })

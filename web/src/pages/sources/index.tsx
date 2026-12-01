@@ -27,6 +27,7 @@ import { SourceSetup, KIND_ICONS } from './SourceSetup'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
 import { OAuthConnectCard } from './OAuthConnectCard'
+import { isInboxSubject, isMailSource, supportsAllMode } from './sourceGuidance'
 import './sources.css'
 
 function oauthProviderForSource(source: InfoSource): OAuthProviderId | null {
@@ -310,6 +311,7 @@ function SourceDetails({
   const { toast } = useStore()
 
   const [tab, setTab] = useState<'monitor' | 'analysis' | 'connect' | 'events' | 'settings'>('monitor')
+  const [monitorMode, setMonitorMode] = useState<'all' | 'selected'>(source.monitoring?.mode ?? 'selected')
   const [targets, setTargets] = useState(source.monitoring?.targets ?? [])
   const [busy, setBusy] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -343,6 +345,7 @@ function SourceDetails({
     if (dirty) return
     const next = source.monitoring?.targets ?? []
     setTargets((cur) => (JSON.stringify(cur) === JSON.stringify(next) ? cur : next))
+    setMonitorMode(source.monitoring?.mode ?? 'selected')
   }, [source.monitoring, dirty])
 
   useEffect(() => {
@@ -416,10 +419,18 @@ function SourceDetails({
     }
   }
 
+  const canAllowAll = supportsAllMode(source.kind, source.provider)
+  const isMail = isMailSource(source.kind, source.provider)
+
   const saveTargets = async () =>
     run(async () => {
+      const nextMode = canAllowAll
+        ? monitorMode
+        : source.monitoring?.mode === 'all' && targets.length === 0
+          ? 'all'
+          : 'selected'
       await sourcesApi.patch(source.id, {
-        monitoring: { mode: source.monitoring?.mode === 'all' && targets.length === 0 ? 'all' : 'selected', targets },
+        monitoring: { mode: nextMode, targets },
       })
       if (valid()) {
         setDirty(false)
@@ -647,49 +658,90 @@ function SourceDetails({
         <>
           <h3>{t('sources.monitorTargets')}</h3>
           <p className="muted">
-            {t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
+            {isMail && monitorMode === 'all'
+              ? t('sources.simple.allowAllMailSub')
+              : t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
           </p>
-          {source.monitoring?.mode === 'all' && (
+          {!canAllowAll && source.monitoring?.mode === 'all' && (
             <div className="sources-warning">{t('sources.legacyScope')}</div>
           )}
           <fieldset className="sources-form" disabled={busy}>
-            <TargetEditor
-              value={targets}
-              kind={source.kind}
-              manual
-              onChange={(value) => {
-                setTargets(value)
-                setDirty(true)
-              }}
-            />
-            {catalog.some((s) => !targets.some((v) => v.id === s.id)) && (
-              <section className="sources-catalog">
-                <h3>{t('sources.discoveredTargets')}</h3>
-                <p>{t('sources.discoveredHint')}</p>
-                {catalog
-                  .filter((s) => !targets.some((v) => v.id === s.id))
-                  .map((s) => (
-                    <Button
-                      variant="ghost"
-                      key={s.id}
-                      icon={Plus}
-                      onClick={() => {
-                        setTargets((cur) => mergeTargets(cur, [s], true))
-                        setDirty(true)
-                      }}
-                    >
-                      {displayLabel(s.label)} · {t('sources.subject.' + s.kind)}
-                    </Button>
-                  ))}
-              </section>
+            {canAllowAll && (
+              <label className="sources-checkbox-row sources-analysis-opt">
+                <input
+                  type="checkbox"
+                  checked={monitorMode === 'all'}
+                  onChange={(e) => {
+                    const nextAll = e.target.checked
+                    setMonitorMode(nextAll ? 'all' : 'selected')
+                    if (!nextAll && targets.length === 0 && catalog.length > 0) {
+                      const seeded = mergeTargets([], catalog, !isMail)
+                      setTargets(
+                        isMail
+                          ? seeded.map((x, idx) => ({
+                              ...x,
+                              enabled: isInboxSubject(x) || (idx === 0 && !seeded.some(isInboxSubject)),
+                            }))
+                          : seeded,
+                      )
+                    }
+                    setDirty(true)
+                  }}
+                />
+                <span>
+                  <strong>{t(isMail ? 'sources.simple.allowAllMail' : 'sources.simple.allowAllDynamic')}</strong>
+                  {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
+                </span>
+              </label>
             )}
+
+            {isMail && monitorMode === 'all' ? (
+              <div className="sources-hint-box">{t('sources.simple.allowAllMailActive')}</div>
+            ) : (
+              <>
+                <TargetEditor
+                  value={targets}
+                  kind={source.kind}
+                  provider={source.provider}
+                  manual
+                  onChange={(value) => {
+                    setTargets(value)
+                    setDirty(true)
+                  }}
+                />
+                {catalog.some((s) => !targets.some((v) => v.id === s.id)) && (
+                  <section className="sources-catalog">
+                    <h3>{t('sources.discoveredTargets')}</h3>
+                    <p>{t('sources.discoveredHint')}</p>
+                    {catalog
+                      .filter((s) => !targets.some((v) => v.id === s.id))
+                      .map((s) => (
+                        <Button
+                          variant="ghost"
+                          key={s.id}
+                          icon={Plus}
+                          onClick={() => {
+                            setTargets((cur) => mergeTargets(cur, [s], true))
+                            setDirty(true)
+                          }}
+                        >
+                          {displayLabel(s.label)} · {t('sources.subject.' + s.kind)}
+                        </Button>
+                      ))}
+                  </section>
+                )}
+              </>
+            )}
+
             <div className="sources-actions">
-              <Button variant="ghost" onClick={() => void run(loadCatalog)}>
-                {t('sources.refreshCatalog')}
-              </Button>
+              {!(isMail && monitorMode === 'all') && (
+                <Button variant="ghost" onClick={() => void run(loadCatalog)}>
+                  {t('sources.refreshCatalog')}
+                </Button>
+              )}
               <Button
                 variant="primary"
-                disabled={!targets.length || !dirty}
+                disabled={!dirty || ((canAllowAll ? monitorMode : 'selected') === 'selected' && !targets.length)}
                 onClick={() => void saveTargets()}
               >
                 {t('sources.saveTargets')}

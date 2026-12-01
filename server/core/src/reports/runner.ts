@@ -166,6 +166,37 @@ export interface DeliverReportInput {
   needsUserDecision?: string[] | undefined
 }
 
+export type ReportHandoffStatus =
+  | 'acked'
+  | 'delivered'
+  | 'pending'
+  | 'deferred'
+  | 'expired'
+  | 'failed'
+  | 'dropped'
+  | 'skipped'
+  | 'missing'
+
+export interface ReportHandoffMeta {
+  wake_id?: number | null
+  status?: 'queued' | 'skipped' | 'failed'
+  skipped_reason?: string | null
+  error?: string | null
+  enqueued_at?: number | null
+  retried_at?: number | null
+  retries?: number
+}
+
+export interface ReportHandoffSummary {
+  handoffWakeId: number | null
+  handoffStatus: ReportHandoffStatus | null
+  handoffError: string | null
+  handoffAttempts: number
+  handoffAvailableAt: number | null
+  handoffAckedAt: number | null
+  canRetryHandoff: boolean
+}
+
 export interface ReportWorkerSummary {
   scopeKey: string
   scopeKind: ReportScopeKind
@@ -188,10 +219,10 @@ export interface ReportWorkerSummary {
     startedAt: number
     deliveredAt: number | null
     error: string | null
-  }>
+  } & ReportHandoffSummary>
 }
 
-export interface RecentReportItem {
+export interface RecentReportItem extends ReportHandoffSummary {
   id: string
   scopeKey: string
   scopeKind: ReportScopeKind
@@ -206,6 +237,100 @@ export interface RecentReportItem {
   startedAt: number
   deliveredAt: number | null
   error: string | null
+}
+
+interface JoinedWakeColumns {
+  wake_id: string | number | null
+  wake_status: string | null
+  wake_attempts: string | number | null
+  wake_last_error: string | null
+  wake_available_at: string | number | null
+  wake_acked_at: string | number | null
+  wake_expires_at: string | number | null
+}
+
+function readHandoffMeta(meta: unknown): ReportHandoffMeta | undefined {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined
+  const h = (meta as Record<string, unknown>)['handoff']
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return undefined
+  return h as ReportHandoffMeta
+}
+
+function deriveHandoffSummary(
+  run: { state: string; headline: string | null; has_handoff_body?: boolean; error: string | null; meta: unknown } & JoinedWakeColumns,
+  now: number,
+): ReportHandoffSummary {
+  const hm = readHandoffMeta(run.meta)
+  const hasContent = Boolean(run.headline?.trim()) || run.has_handoff_body === true
+  if (run.state === 'running') {
+    return {
+      handoffWakeId: null,
+      handoffStatus: null,
+      handoffError: null,
+      handoffAttempts: 0,
+      handoffAvailableAt: null,
+      handoffAckedAt: null,
+      canRetryHandoff: false,
+    }
+  }
+  const wakeId = run.wake_id !== null && run.wake_id !== undefined ? Number(run.wake_id) : (typeof hm?.wake_id === 'number' ? hm.wake_id : null)
+  const availAt = run.wake_available_at !== null && run.wake_available_at !== undefined ? Number(run.wake_available_at) : null
+  const ackedAt = run.wake_acked_at !== null && run.wake_acked_at !== undefined ? Number(run.wake_acked_at) : null
+  const expiresAt = run.wake_expires_at !== null && run.wake_expires_at !== undefined ? Number(run.wake_expires_at) : null
+  const attempts = run.wake_attempts !== null && run.wake_attempts !== undefined ? Number(run.wake_attempts) : 0
+
+  let status: ReportHandoffStatus | null = null
+  let error: string | null = run.wake_last_error ?? null
+
+  if (run.wake_status !== null && run.wake_status !== undefined) {
+    switch (run.wake_status) {
+      case 'acked': status = 'acked'; break
+      case 'delivered': status = 'delivered'; break
+      case 'failed': status = 'failed'; break
+      case 'dropped': status = 'dropped'; break
+      case 'pending': {
+        if (expiresAt !== null && expiresAt <= now) {
+          status = 'expired'
+          error = error ?? 'wake expired before Chief claimed it'
+        } else if (availAt !== null && availAt > now + 60_000) {
+          status = 'deferred'
+          error = error ?? `deferred until ${new Date(availAt).toISOString()}`
+        } else {
+          status = 'pending'
+        }
+        break
+      }
+      default: status = 'pending'
+    }
+  } else if (hm?.status === 'skipped') {
+    status = 'skipped'
+    error = hm.error ?? (hm.skipped_reason ? `handoff_skipped:${hm.skipped_reason}` : null) ?? run.error
+  } else if (hm?.status === 'failed') {
+    status = 'failed'
+    error = hm.error ?? run.error
+  } else if (run.state === 'delivered') {
+    status = 'missing'
+    error = run.error ?? 'report_handoff wake not found'
+  }
+
+  const canRetryHandoff = hasContent && status !== null && (
+    status === 'failed'
+    || status === 'dropped'
+    || status === 'expired'
+    || status === 'deferred'
+    || status === 'skipped'
+    || status === 'missing'
+  )
+
+  return {
+    handoffWakeId: wakeId,
+    handoffStatus: status,
+    handoffError: error,
+    handoffAttempts: attempts,
+    handoffAvailableAt: availAt,
+    handoffAckedAt: ackedAt,
+    canRetryHandoff,
+  }
 }
 
 export interface ReportRunnerDeps {
@@ -416,7 +541,8 @@ export class PeriodicReportRunner {
 
   /**
    * Called by the MCP `report_deliver` tool when `报告员` finishes writing & preparing a report.
-   * Persists the rich handoff and enqueues a `report_handoff` wake for Super Agent.
+   * Persists the rich handoff and enqueues a `report_handoff` wake for Super Agent, recording wake_id and
+   * any skip/failure reason on the run so failures are inspectable and retryable.
    */
   async deliverReport(input: DeliverReportInput): Promise<{
     ok: true
@@ -425,6 +551,8 @@ export class PeriodicReportRunner {
     period_key: string
     worker_session_id: string | null
     wake_id: number | null
+    handoff_status?: 'queued' | 'skipped' | 'failed'
+    handoff_error?: string | null
     already_delivered?: boolean
   }> {
     const row = (await this.d.db.query<{
@@ -434,19 +562,21 @@ export class PeriodicReportRunner {
       period_key: string
       worker_session_id: string | null
       state: string
+      meta: Record<string, unknown> | null
     }>(
-      `SELECT id, scope_key, report_kind, period_key, worker_session_id, state FROM periodic_report_runs WHERE id=$1`,
+      `SELECT id, scope_key, report_kind, period_key, worker_session_id, state, meta FROM periodic_report_runs WHERE id=$1`,
       [input.runId],
     )).rows[0]
     if (!row) throw new ProtocolError('E_NOT_FOUND', `report run ${input.runId} not found`)
     if (row.state === 'delivered') {
+      const prevHandoff = readHandoffMeta(row.meta)
       return {
         ok: true,
         run_id: row.id,
         report_kind: row.report_kind,
         period_key: row.period_key,
         worker_session_id: row.worker_session_id,
-        wake_id: null,
+        wake_id: typeof prevHandoff?.wake_id === 'number' ? prevHandoff.wake_id : null,
         already_delivered: true,
       }
     }
@@ -465,7 +595,11 @@ export class PeriodicReportRunner {
     const keyHighlights = (input.keyHighlights ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
     const followUps = (input.followUps ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
     const needsUserDecision = (input.needsUserDecision ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
-    const meta = { key_highlights: keyHighlights, follow_ups: followUps, needs_user_decision: needsUserDecision }
+    const meta: Record<string, unknown> = {
+      key_highlights: keyHighlights,
+      follow_ups: followUps,
+      needs_user_decision: needsUserDecision,
+    }
 
     await this.d.db.query(
       `UPDATE periodic_report_runs
@@ -501,33 +635,204 @@ export class PeriodicReportRunner {
       needsUserDecision,
     })
 
-    const wakeId = await this.d.wakes.enqueue({
-      kind: 'report_handoff',
-      priority: 68,
-      hidden: true,
-      dedupeKey: `report_handoff:${row.id}`,
-      expiresAt: now + 12 * 3_600_000,
-      text: wakeText,
-      payload: {
-        runId: row.id,
-        scopeKey: row.scope_key,
-        reportKind: row.report_kind,
-        reportLabel: REPORT_KIND_LABEL[row.report_kind],
-        periodKey: row.period_key,
-        workerSessionId: row.worker_session_id,
-        headline,
-        docsUpdated,
-      },
-    })
+    let wakeId: number | null = null
+    let handoffStatus: 'queued' | 'skipped' | 'failed' = 'queued'
+    let handoffError: string | null = null
+    let skippedReason: string | null = null
+    try {
+      const enq = await this.d.wakes.enqueueWithResult({
+        kind: 'report_handoff',
+        priority: 68,
+        hidden: true,
+        dedupeKey: `report_handoff:${row.id}`,
+        expiresAt: now + 12 * 3_600_000,
+        text: wakeText,
+        payload: {
+          runId: row.id,
+          scopeKey: row.scope_key,
+          reportKind: row.report_kind,
+          reportLabel: REPORT_KIND_LABEL[row.report_kind],
+          periodKey: row.period_key,
+          workerSessionId: row.worker_session_id,
+          headline,
+          docsUpdated,
+        },
+      })
+      if (enq.id !== undefined) {
+        wakeId = enq.id
+        handoffStatus = 'queued'
+      } else {
+        handoffStatus = 'skipped'
+        skippedReason = enq.skippedReason ?? 'unknown'
+        handoffError = `handoff_skipped:${skippedReason}`
+      }
+    } catch (err) {
+      handoffStatus = 'failed'
+      handoffError = `handoff_failed:${(err instanceof Error ? err.message : String(err)).slice(0, 400)}`
+    }
 
-    this.d.log.info({ runId: row.id, reportKind: row.report_kind, wakeId: wakeId ?? null, docsCount: docsUpdated.length }, 'periodic report delivered and handed off to chief')
+    const handoffMeta: ReportHandoffMeta = {
+      wake_id: wakeId,
+      status: handoffStatus,
+      ...(skippedReason ? { skipped_reason: skippedReason } : {}),
+      ...(handoffError ? { error: handoffError } : {}),
+      enqueued_at: now,
+      retries: 0,
+    }
+    meta['handoff'] = handoffMeta
+
+    await this.d.db.query(
+      `UPDATE periodic_report_runs
+          SET meta = $2::jsonb,
+              error = $3,
+              updated_at = $4
+        WHERE id = $1`,
+      [row.id, JSON.stringify(meta), handoffError, this.now()],
+    )
+
+    if (handoffStatus === 'queued') {
+      this.d.log.info({ runId: row.id, reportKind: row.report_kind, wakeId, docsCount: docsUpdated.length }, 'periodic report delivered and handed off to chief')
+    } else {
+      this.d.log.warn({ runId: row.id, reportKind: row.report_kind, handoffStatus, handoffError, docsCount: docsUpdated.length }, 'periodic report persisted but handoff wake was not enqueued')
+    }
     return {
       ok: true,
       run_id: row.id,
       report_kind: row.report_kind,
       period_key: row.period_key,
       worker_session_id: row.worker_session_id,
-      wake_id: wakeId ?? null,
+      wake_id: wakeId,
+      handoff_status: handoffStatus,
+      ...(handoffError ? { handoff_error: handoffError } : {}),
+    }
+  }
+
+  /**
+   * Retry (or force re-deliver) the `report_handoff` wake for a delivered periodic report run.
+   * Works whether the previous wake failed, was dropped/expired, was deferred by quiet hours,
+   * or was skipped/never enqueued — guaranteeing inspectable & retryable delivery to Chief.
+   */
+  async retryHandoff(runId: string): Promise<{
+    ok: true
+    run_id: string
+    report_kind: ReportKind
+    period_key: string
+    wake_id: number
+    handoff_status: 'pending'
+    retried: true
+  }> {
+    const row = (await this.d.db.query<{
+      id: string
+      scope_key: string
+      report_kind: ReportKind
+      period_key: string
+      worker_session_id: string | null
+      state: string
+      headline: string | null
+      handoff_markdown: string | null
+      docs_updated: DocUpdateRef[] | null
+      meta: Record<string, unknown> | null
+    }>(
+      `SELECT id, scope_key, report_kind, period_key, worker_session_id, state, headline, handoff_markdown, docs_updated, meta
+         FROM periodic_report_runs
+        WHERE id = $1`,
+      [runId],
+    )).rows[0]
+    if (!row) throw new ProtocolError('E_NOT_FOUND', `report run ${runId} not found`)
+    const headline = row.headline?.trim() ?? ''
+    const handoffMarkdown = row.handoff_markdown?.trim() ?? ''
+    if (!headline && !handoffMarkdown) {
+      throw new ProtocolError('E_CONFLICT', 'report run has no delivered content to hand off yet')
+    }
+
+    const now = this.now()
+    const prevMeta = (row.meta && typeof row.meta === 'object' && !Array.isArray(row.meta)) ? { ...row.meta } : {}
+    const prevHandoff = readHandoffMeta(prevMeta)
+    const prevRetries = typeof prevHandoff?.retries === 'number' ? prevHandoff.retries : 0
+
+    // Look for an existing wake linked to this run (by recorded wake_id or dedupe_key).
+    const existingWake = (await this.d.db.query<{ id: number; status: string }>(
+      `SELECT id, status
+         FROM chief_wakes
+        WHERE ($1::bigint IS NOT NULL AND id = $1::bigint)
+           OR dedupe_key = $2
+           OR dedupe_key LIKE $3
+        ORDER BY id DESC
+        LIMIT 1`,
+      [typeof prevHandoff?.wake_id === 'number' ? prevHandoff.wake_id : null, `report_handoff:${row.id}`, `report_handoff:${row.id}:retry:%`],
+    )).rows[0]
+
+    let nextWakeId: number | undefined
+    if (existingWake && existingWake.status !== 'acked' && existingWake.status !== 'delivered') {
+      const retried = await this.d.wakes.retry(Number(existingWake.id), { allowDeferredOrExpired: true })
+      if (retried) nextWakeId = retried.id
+    }
+
+    if (nextWakeId === undefined) {
+      const docsUpdated = Array.isArray(row.docs_updated) ? row.docs_updated : []
+      const arr = (k: string): string[] => Array.isArray(prevMeta[k]) ? (prevMeta[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []
+      const wakeText = buildReportHandoffWakeText({
+        runId: row.id,
+        reportKind: row.report_kind,
+        periodKey: row.period_key,
+        workerSessionId: row.worker_session_id,
+        headline: headline || `${REPORT_KIND_LABEL[row.report_kind]}（${row.period_key}）`,
+        handoffMarkdown: handoffMarkdown || headline,
+        docsUpdated,
+        keyHighlights: arr('key_highlights'),
+        followUps: arr('follow_ups'),
+        needsUserDecision: arr('needs_user_decision'),
+      })
+      const enq = await this.d.wakes.enqueueWithResult({
+        kind: 'report_handoff',
+        priority: 68,
+        hidden: true,
+        dedupeKey: `report_handoff:${row.id}:retry:${String(now)}`,
+        expiresAt: now + 12 * 3_600_000,
+        text: wakeText,
+        payload: {
+          runId: row.id,
+          scopeKey: row.scope_key,
+          reportKind: row.report_kind,
+          reportLabel: REPORT_KIND_LABEL[row.report_kind],
+          periodKey: row.period_key,
+          workerSessionId: row.worker_session_id,
+          headline: headline || `${REPORT_KIND_LABEL[row.report_kind]}（${row.period_key}）`,
+          docsUpdated,
+          bypassQuiet: true,
+          forceRetry: true,
+          retriedFromRunId: row.id,
+        },
+      })
+      if (enq.id === undefined) {
+        throw new ProtocolError('E_INTERNAL', `failed to re-enqueue report handoff (${enq.skippedReason ?? 'unknown'})`)
+      }
+      nextWakeId = enq.id
+    }
+
+    prevMeta['handoff'] = {
+      ...(prevHandoff ?? {}),
+      wake_id: nextWakeId,
+      status: 'queued',
+      error: null,
+      skipped_reason: null,
+      retried_at: now,
+      retries: prevRetries + 1,
+    } satisfies ReportHandoffMeta
+
+    await this.d.db.query(
+      `UPDATE periodic_report_runs SET meta=$2::jsonb, error=NULL, updated_at=$3 WHERE id=$1`,
+      [row.id, JSON.stringify(prevMeta), now],
+    )
+    this.d.log.info({ runId: row.id, reportKind: row.report_kind, wakeId: nextWakeId, retries: prevRetries + 1 }, 'retried periodic report handoff to chief')
+    return {
+      ok: true,
+      run_id: row.id,
+      report_kind: row.report_kind,
+      period_key: row.period_key,
+      wake_id: nextWakeId,
+      handoff_status: 'pending',
+      retried: true,
     }
   }
 
@@ -744,6 +1049,7 @@ export class PeriodicReportRunner {
 
     if (workerRows.length === 0) return []
     const keys = workerRows.map((w) => w.scope_key)
+    const now = this.now()
     const runRows = (await this.d.db.query<{
       id: string
       scope_key: string
@@ -751,15 +1057,31 @@ export class PeriodicReportRunner {
       period_key: string
       state: 'running' | 'delivered' | 'failed'
       headline: string | null
+      has_handoff_body: boolean
       docs_updated: DocUpdateRef[]
+      meta: unknown
       started_at: string
       delivered_at: string | null
       error: string | null
-    }>(
-      `SELECT id, scope_key, report_kind, period_key, state, headline, docs_updated, started_at, delivered_at, error
-         FROM periodic_report_runs
-        WHERE scope_key = ANY($1::text[])
-        ORDER BY started_at ASC`,
+    } & JoinedWakeColumns>(
+      `SELECT r.id, r.scope_key, r.report_kind, r.period_key, r.state, r.headline,
+              (r.handoff_markdown IS NOT NULL AND length(trim(r.handoff_markdown)) > 0) AS has_handoff_body,
+              r.docs_updated, r.meta, r.started_at, r.delivered_at, r.error,
+              cw.id AS wake_id, cw.status AS wake_status, cw.attempts AS wake_attempts,
+              cw.last_error AS wake_last_error, cw.available_at AS wake_available_at,
+              cw.acked_at AS wake_acked_at, cw.expires_at AS wake_expires_at
+         FROM periodic_report_runs r
+         LEFT JOIN LATERAL (
+           SELECT id, status, attempts, last_error, available_at, acked_at, expires_at
+             FROM chief_wakes
+            WHERE (CASE WHEN (r.meta->'handoff'->>'wake_id') ~ '^[0-9]+$' THEN (r.meta->'handoff'->>'wake_id')::bigint ELSE NULL END) = id
+               OR dedupe_key = 'report_handoff:' || r.id
+               OR dedupe_key LIKE 'report_handoff:' || r.id || ':retry:%'
+            ORDER BY id DESC
+            LIMIT 1
+         ) cw ON true
+        WHERE r.scope_key = ANY($1::text[])
+        ORDER BY r.started_at ASC`,
       [keys],
     )).rows
 
@@ -776,6 +1098,7 @@ export class PeriodicReportRunner {
         startedAt: Number(r.started_at),
         deliveredAt: r.delivered_at !== null ? Number(r.delivered_at) : null,
         error: r.error,
+        ...deriveHandoffSummary(r, now),
       })
       runsByScope.set(r.scope_key, list)
     }
@@ -798,6 +1121,7 @@ export class PeriodicReportRunner {
 
   async listRecentReports(limit = 30): Promise<RecentReportItem[]> {
     const safeLimit = Math.min(Math.max(1, limit), 100)
+    const now = this.now()
     const rows = (await this.d.db.query<{
       id: string
       scope_key: string
@@ -809,15 +1133,31 @@ export class PeriodicReportRunner {
       target_doc_path: string | null
       state: 'running' | 'delivered' | 'failed'
       headline: string | null
+      has_handoff_body: boolean
       docs_updated: DocUpdateRef[]
+      meta: unknown
       started_at: string
       delivered_at: string | null
       error: string | null
-    }>(
+    } & JoinedWakeColumns>(
       `SELECT r.id, r.scope_key, w.scope_kind, r.period_key, r.report_kind, r.worker_session_id, w.state AS worker_state,
-              w.target_doc_path, r.state, r.headline, r.docs_updated, r.started_at, r.delivered_at, r.error
+              w.target_doc_path, r.state, r.headline,
+              (r.handoff_markdown IS NOT NULL AND length(trim(r.handoff_markdown)) > 0) AS has_handoff_body,
+              r.docs_updated, r.meta, r.started_at, r.delivered_at, r.error,
+              cw.id AS wake_id, cw.status AS wake_status, cw.attempts AS wake_attempts,
+              cw.last_error AS wake_last_error, cw.available_at AS wake_available_at,
+              cw.acked_at AS wake_acked_at, cw.expires_at AS wake_expires_at
          FROM periodic_report_runs r
          LEFT JOIN report_worker_sessions w ON w.scope_key = r.scope_key
+         LEFT JOIN LATERAL (
+           SELECT id, status, attempts, last_error, available_at, acked_at, expires_at
+             FROM chief_wakes
+            WHERE (CASE WHEN (r.meta->'handoff'->>'wake_id') ~ '^[0-9]+$' THEN (r.meta->'handoff'->>'wake_id')::bigint ELSE NULL END) = id
+               OR dedupe_key = 'report_handoff:' || r.id
+               OR dedupe_key LIKE 'report_handoff:' || r.id || ':retry:%'
+            ORDER BY id DESC
+            LIMIT 1
+         ) cw ON true
         ORDER BY r.started_at DESC
         LIMIT $1`,
       [safeLimit],
@@ -838,6 +1178,7 @@ export class PeriodicReportRunner {
       startedAt: Number(r.started_at),
       deliveredAt: r.delivered_at !== null ? Number(r.delivered_at) : null,
       error: r.error,
+      ...deriveHandoffSummary(r, now),
     }))
   }
 }

@@ -17,7 +17,7 @@ import { hubClient, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { AgentEvent } from '../../lib/agentEvents'
 import {
-  cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles,
+  cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles, subagentRefreshSignature,
   type FileOpenRequest, type PresentedFile, type SessionFileChange, type SubagentEntry, type SubagentListResult,
 } from './model'
 import {
@@ -148,11 +148,6 @@ function useWide(): boolean {
   return wide
 }
 
-const eventSignature = (events: readonly AgentEvent[]): string => {
-  const last = events[events.length - 1]
-  return `${events.length}:${last?.at ?? 0}:${last?.t ?? ''}`
-}
-
 const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
   ...entry,
   mode: entry.mode === 'one-shot' || entry.mode === 'continuable' || entry.mode === 'external' ? entry.mode : 'unknown',
@@ -185,6 +180,8 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   const [activePath, setActivePath] = useState<string | null>(null)
   const [apiEntries, setApiEntries] = useState<SubagentEntry[]>([])
   const [supported, setSupported] = useState<boolean | null>(null)
+  const supportedRef = useRef<boolean | null>(null)
+  supportedRef.current = supported
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const requestSeq = useRef(0)
@@ -278,10 +275,11 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     void refresh()
   }, [enabled, deviceOnline, sessionId, hub, refresh])
 
-  const signature = useMemo(() => eventSignature(events), [events])
+  const signature = useMemo(() => subagentRefreshSignature(events), [events])
   useEffect(() => {
     if (!enabled || !deviceOnline || !sessionId || !hub) return
     if (hydratedFor.current !== sessionId) { hydratedFor.current = sessionId; return }
+    if (supportedRef.current === false) return
     const timer = window.setTimeout(() => { void refresh() }, SUBAGENT_REFRESH_MS)
     return () => window.clearTimeout(timer)
   }, [signature, enabled, deviceOnline, sessionId, hub, refresh])

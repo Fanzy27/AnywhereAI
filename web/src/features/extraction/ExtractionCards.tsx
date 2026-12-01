@@ -6,7 +6,7 @@
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Folder, Quote } from 'lucide-react'
+import { FileText, Folder, MessageSquare, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -29,10 +29,12 @@ import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
 
-export function ExtractionSection({ data, refresh, onOpenSession, selectedIds, onToggleSelect, isEligible }: {
+export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, selectedIds, onToggleSelect, isEligible }: {
   data: ExtractionInboxData
   refresh: () => Promise<void>
   onOpenSession?: (sessionId: string) => void
+  onOpenProject?: (projectId: string) => void
+  onOpenDoc?: (docPath: string) => void
   selectedIds?: ReadonlySet<string>
   onToggleSelect?: (candidateId: string) => void
   isEligible?: (c: Candidate) => boolean
@@ -124,7 +126,17 @@ export function ExtractionSection({ data, refresh, onOpenSession, selectedIds, o
       )}
       {data.acceptances.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.acceptances')} count={data.acceptances.length}>
-          {data.acceptances.map((a) => <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}><AcceptanceCard acceptance={a} onChanged={refresh} /></div>)}
+          {data.acceptances.map((a) => (
+            <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}>
+              <AcceptanceCard
+                acceptance={a}
+                onChanged={refresh}
+                onOpenProject={onOpenProject}
+                onOpenSession={onOpenSession}
+                onOpenDoc={onOpenDoc}
+              />
+            </div>
+          ))}
         </ExtGroup>
       )}
     </section>
@@ -822,41 +834,174 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   )
 }
 
-/* ---------------- delivery acceptance (gate 2) ---------------- */
-const SUMMARY_CLAMP = 220
-export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptance: Acceptance; onChanged: () => Promise<void>; emphasized?: boolean }) {
+/* ---------------- delivery & Super Agent acceptance card ---------------- */
+const SUMMARY_CLAMP = 280
+const CONTEXT_CLAMP = 280
+export function AcceptanceCard({
+  acceptance,
+  onChanged,
+  onOpenProject,
+  onOpenSession,
+  onOpenDoc,
+  emphasized,
+}: {
+  acceptance: Acceptance
+  onChanged: () => Promise<void>
+  onOpenProject?: (projectId: string) => void
+  onOpenSession?: (sessionId: string) => void
+  onOpenDoc?: (docPath: string) => void
+  emphasized?: boolean
+}) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const [expanded, setExpanded] = useState(false)
+  const [contextExpanded, setContextExpanded] = useState(false)
   const [rejecting, setRejecting] = useState(false)
   const [note, setNote] = useState('')
-  const [busy, setBusy] = useState<'accept' | 'reject' | null>(null)
+  const [busy, setBusy] = useState<'accept' | 'reject' | 'reply' | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  const linkedProject = useMemo(
+    () => (acceptance.projectId ? liveProjects.data.find((p) => p.id === acceptance.projectId) : undefined),
+    [liveProjects.data, acceptance.projectId],
+  )
+  const projectName = acceptance.projectName ?? linkedProject?.name
+  const ownerLabel = acceptance.ownerName ?? 'Anywhere'
+  const cardTitle = acceptance.title?.trim()
+    || (acceptance.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) }) : t('inbox.extract.group.acceptances'))
+  const contextText = acceptance.context?.trim() ?? ''
+  const contextLong = contextText.length > CONTEXT_CLAMP
+  const contextShown = contextExpanded || !contextLong ? contextText : `${contextText.slice(0, CONTEXT_CLAMP)}…`
+  const criteria = acceptance.criteria ?? []
   const summary = acceptance.summary ?? ''
   const long = summary.length > SUMMARY_CLAMP
   const shown = expanded || !long ? summary : `${summary.slice(0, SUMMARY_CLAMP)}…`
+  const replies = acceptance.replies ?? []
 
-  const decide = async (action: 'accept' | 'reject'): Promise<void> => {
+  // Combine explicit linked docs (+ project doc as a fallback when no explicit docs were attached)
+  const docLinks = useMemo(() => {
+    const list = [...(acceptance.docs ?? [])]
+    const fallbackDoc = acceptance.projectDocPath ?? linkedProject?.docPath ?? undefined
+    if (list.length === 0 && fallbackDoc) {
+      list.push({ path: fallbackDoc, ...(projectName ? { title: projectName } : {}) })
+    }
+    return list
+  }, [acceptance.docs, acceptance.projectDocPath, linkedProject?.docPath, projectName])
+
+  const hasContextLinks = Boolean(
+    (acceptance.projectId && onOpenProject)
+    || (acceptance.sessionId && onOpenSession)
+    || (acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession)
+    || (docLinks.length > 0 && onOpenDoc),
+  )
+
+  const decide = async (action: 'accept' | 'reject' | 'reply'): Promise<void> => {
     if (busy) return
+    const trimmed = note.trim()
+    if (action === 'reply' && trimmed === '') {
+      setError('E_VALIDATION')
+      return
+    }
     setBusy(action); setError(null)
     try {
-      await decideAcceptance(acceptance.id, { action, ...(note.trim() ? { note: note.trim() } : {}) })
-      toast(t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'), { tone: 'ok' })
+      await decideAcceptance(acceptance.id, { action, ...(trimmed ? { note: trimmed } : {}) })
+      if (action === 'reply') {
+        setNote('')
+        toast(t('inbox.extract.acceptance.replySent', { owner: ownerLabel }), { tone: 'ok' })
+      } else {
+        toast(t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'), { tone: 'ok' })
+      }
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
   }
 
   return (
-    <Card as="article" className="ext-card" aria-label={t('inbox.extract.group.acceptances')}>
+    <Card as="article" className="ext-card" aria-label={cardTitle} data-testid={`acceptance-card-${acceptance.id}`}>
       <div className="ext-meta">
         <span className="ext-kind">{t('inbox.extract.group.acceptances')}</span>
-        <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>
+        <span>{t('inbox.extract.acceptance.fromOwner', { owner: ownerLabel })}</span>
+        {acceptance.proposalId && <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>}
         <span className="ext-time">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
       </div>
+      <h3 className="ext-title">{cardTitle}</h3>
+
+      {hasContextLinks && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.acceptance.links')}</div>
+          <div className="ext-chips">
+            {acceptance.projectId && onOpenProject && (
+              <button
+                type="button"
+                className="ext-ctx-chip"
+                onClick={() => onOpenProject(acceptance.projectId!)}
+              >
+                <Folder size={13} aria-hidden />
+                <span>{t('inbox.extract.acceptance.openProject', { name: projectName ?? shortId(acceptance.projectId) })}</span>
+              </button>
+            )}
+            {acceptance.sessionId && onOpenSession && (
+              <button
+                type="button"
+                className="ext-ctx-chip"
+                onClick={() => onOpenSession(acceptance.sessionId!)}
+              >
+                <MessageSquare size={13} aria-hidden />
+                <span>{t('inbox.extract.acceptance.openSession', { title: acceptance.sessionTitle?.trim() || shortId(acceptance.sessionId) })}</span>
+              </button>
+            )}
+            {acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession && (
+              <button
+                type="button"
+                className="ext-ctx-chip"
+                onClick={() => onOpenSession(acceptance.ownerSessionId!)}
+              >
+                <MessageSquare size={13} aria-hidden />
+                <span>{t('inbox.extract.acceptance.openOwnerSession', { owner: ownerLabel })}</span>
+              </button>
+            )}
+            {onOpenDoc && docLinks.map((doc) => {
+              const label = doc.title?.trim() || doc.path.split('/').pop() || doc.path
+              return (
+                <button
+                  key={doc.path}
+                  type="button"
+                  className="ext-ctx-chip"
+                  title={doc.path}
+                  onClick={() => onOpenDoc(doc.path)}
+                >
+                  <FileText size={13} aria-hidden />
+                  <span>{t('inbox.extract.acceptance.openDoc', { title: label })}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {contextText !== '' && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.acceptance.context')}</div>
+          <p className="ext-summary" style={{ whiteSpace: 'pre-wrap' }}>{contextShown}</p>
+          {contextLong && (
+            <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
+              {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {criteria.length > 0 && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.acceptance.criteria')}</div>
+          <ul className="ext-list">{criteria.map((c, i) => <li key={i}>{c}</li>)}</ul>
+        </div>
+      )}
+
       <div className="ext-block">
         <div className="eyebrow">{t('inbox.extract.acceptance.result')}</div>
         {summary
-          ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')}>{shown}</p>
+          ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')} style={{ whiteSpace: 'pre-wrap' }}>{shown}</p>
           : <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>}
         {long && (
           <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -864,12 +1009,36 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
           </button>
         )}
       </div>
-      {error && <p className="ext-error" role="alert">{t('inbox.extract.acceptance.error', { error: errText(t, error) })}</p>}
+
+      {replies.length > 0 && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.acceptance.replies')}</div>
+          <div className="ext-replies">
+            {replies.map((rep) => (
+              <div key={rep.id} className={cx('ext-reply-row', rep.by === 'user' ? 'is-user' : 'is-agent')}>
+                <div className="ext-reply-head">
+                  <span>{rep.by === 'user' ? t('inbox.extract.acceptance.replyByUser') : t('inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}</span>
+                  <span className="ext-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+                </div>
+                <p className="ext-reply-body">{rep.text}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <p className="ext-error" role="alert">
+          {error === 'E_VALIDATION' && note.trim() === ''
+            ? t('inbox.extract.acceptance.replyRequired')
+            : t('inbox.extract.acceptance.error', { error: errText(t, error) })}
+        </p>
+      )}
       <div className="ext-note">
         <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>{t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}</label>
         <AutoGrowTextarea id={`ext-acc-note-${acceptance.id}`} className="input ext-reason" minRows={2} maxLength={2000}
           placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')}
-          value={note} disabled={busy !== null} onChange={(e) => setNote(e.target.value)} />
+          value={note} disabled={busy !== null} onChange={(e) => { setNote(e.target.value); if (error === 'E_VALIDATION') setError(null) }} />
       </div>
       {rejecting ? (
         <div className="ext-actions">
@@ -880,6 +1049,9 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
         <div className="ext-actions">
           <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('accept')}>
             {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
+          </Button>
+          <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
+            {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.reply')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.acceptance.reject')}</Button>
         </div>

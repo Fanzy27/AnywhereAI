@@ -19,7 +19,7 @@ export const documentArea = (node: DocNode): DocumentArea | undefined => {
   if (node.path.startsWith('projects/') || node.type.startsWith('project')) return 'projects'
   if (node.path.startsWith('journal/') || node.type === 'daily') return 'journal'
   if (node.path.startsWith('inbox/') || node.type === 'tasks') return 'inbox'
-  if (node.path.startsWith('people/') || ['person', 'area', 'book', 'travel', 'wish', 'recipe', 'checklist'].includes(node.type)) return 'life'
+  if (node.path.startsWith('life/') || node.path.startsWith('areas/') || node.path.startsWith('people/') || ['person', 'area', 'book', 'travel', 'wish', 'recipe', 'checklist'].includes(node.type)) return 'life'
   if (node.zone !== 'system' && node.path !== 'memory') return 'knowledge'
 }
 

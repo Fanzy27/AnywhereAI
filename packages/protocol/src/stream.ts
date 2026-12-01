@@ -29,5 +29,7 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('project_updated'), projectId: Id, at: z.number().int().optional() }),
   looseObject({ type: z.literal('project_archived'), projectId: Id, at: z.number().int().optional() }),
   looseObject({ type: z.literal('project_status_updated'), projectId: Id, statusSummary: z.string().max(2_000).optional(), at: z.number().int().optional() }),
+  /** Per-agent persisted session defaults (permission / mode / model / effort) changed: clients refetch agents. */
+  looseObject({ type: z.literal('agent_preferences_updated'), deviceId: Id, agentId: Id, at: z.number().int().optional() }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

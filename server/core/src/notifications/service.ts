@@ -9,7 +9,7 @@ export interface CreateNotification { kind: string; title: string; body: string;
 const PUSH_NOTIFICATION_KINDS = new Set([
   'task_review', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
   'approval_waiting', 'agent_stuck', 'task_stall',
-  'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'report_handoff',
+  'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'report_handoff', 'quiet_digest',
 ])
 
 function mapPushNotification(n: CreateNotification): { kind: WebPushKind; url: string } {
@@ -50,8 +50,10 @@ export class Notifications {
           priority,
           ts: now,
         },
+        sourceKind: n.kind,
         dedupeKey: n.dedupeKey ?? `push:notif:${String(id)}`,
         urgency: priority >= 80 ? 'high' : 'normal',
+        ...(n.kind === 'quiet_digest' ? { bypassQuiet: true } : {}),
       })
     }
     // P2-5: optional external channel (generic webhook). Fire-and-forget; a broken hook must never fail the durable row.

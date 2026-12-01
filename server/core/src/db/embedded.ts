@@ -50,14 +50,48 @@ export async function startEmbedded(opts: { dir?: string; port?: number; keep?: 
     initdbFlags: ['--encoding=UTF8', '--locale=C'], postgresFlags: ['-c', 'listen_addresses=127.0.0.1', ...tuning],
     onLog: () => {}, onError: () => {},
   })
-  if (!initialised) await pg.initialise()
-  await pg.start()
+  try {
+    if (!initialised) await pg.initialise()
+    await pg.start()
+  } catch (err) {
+    if (opts.dir === undefined && opts.keep !== true) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    throw err
+  }
+  let postmasterPid: number | undefined
+  try {
+    const firstLine = (await readFile(join(dataDir, 'postmaster.pid'), 'utf8')).split(/\r?\n/, 1)[0]?.trim()
+    const parsed = firstLine ? Number.parseInt(firstLine, 10) : Number.NaN
+    if (Number.isInteger(parsed) && parsed > 1) postmasterPid = parsed
+  } catch { /* best effort */ }
+
+  let stopped = false
+  let stopPromise: Promise<void> | undefined
+  // Synchronous fallback: if the Node process exits without awaiting stop() (e.g. a test file omitted stopShared()
+  // or process.exit() bypassed embedded-postgres's async exit-hook), send SIGINT (Postgres Fast Shutdown) so the
+  // postmaster cleanly detaches and releases its SysV shared memory segment instead of leaking an orphan daemon.
+  const onProcessExit = (): void => {
+    if (stopped || postmasterPid === undefined || process.platform === 'win32') return
+    try { process.kill(postmasterPid, 'SIGINT') } catch { /* already gone */ }
+  }
+  process.on('exit', onProcessExit)
+
   const url = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`
   return {
     url, port, dir,
-    async stop() {
-      await pg.stop()
-      if (opts.dir === undefined && opts.keep !== true) await rm(dir, { recursive: true, force: true })
+    stop() {
+      stopPromise ??= (async () => {
+        stopped = true
+        process.off('exit', onProcessExit)
+        try {
+          await pg.stop()
+        } catch {
+          if (postmasterPid !== undefined && process.platform !== 'win32') {
+            try { process.kill(postmasterPid, 'SIGINT') } catch { /* already gone */ }
+          }
+        }
+        if (opts.dir === undefined && opts.keep !== true) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      })()
+      return stopPromise
     },
   }
 }

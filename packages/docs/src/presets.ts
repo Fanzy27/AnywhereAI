@@ -9,14 +9,14 @@ import type { DocNode, Lang } from './types.ts'
 import { DEFAULT_PACK, PACKS, PACK_IDS, packById, type PackDef, type PackId } from './presets/index.ts'
 import { GUIDES, GUIDE_PATHS } from './guideSeeds.ts'
 import { WORKBENCH_PATH } from './workbenchDoc.ts'
-import { NAV_PATH } from './navDoc.ts'
+import { NAV_PATH, parseNav, serializeNav } from './navDoc.ts'
 
 export type { PackDef, PackId, PackNode, L10n } from './presets/index.ts'
-export { DEFAULT_PACK, PACKS, PACK_IDS, packById, general, researcher, developer, student, memorySeed, journalSeed, projectSeed } from './presets/index.ts'
+export { DEFAULT_PACK, PACKS, PACK_IDS, packById, general, researcher, developer, student, memorySeed, journalSeed, projectSeed, lifeSeed, LIFE_NAV_ENTRY } from './presets/index.ts'
 export { NAV_PATH }
 
-export type ResetScope = 'home' | 'guides' | 'all-pack-docs'
-export const RESET_SCOPES: readonly ResetScope[] = ['home', 'guides', 'all-pack-docs']
+export type ResetScope = 'home' | 'guides' | 'missing' | 'all-pack-docs'
+export const RESET_SCOPES: readonly ResetScope[] = ['home', 'guides', 'missing', 'all-pack-docs']
 export type PackDocKind = 'home' | 'guide' | 'starter' | 'nav'
 export type DocStatus = 'same' | 'missing' | 'modified'
 
@@ -48,7 +48,34 @@ export function packDocs(packId: string, lang: Lang): PackDoc[] {
   return out
 }
 
-const inScope = (kind: PackDocKind, scope: ResetScope) => scope === 'all-pack-docs' || (scope === 'home' ? kind === 'home' : kind === 'guide')
+const inScope = (kind: PackDocKind, scope: ResetScope) =>
+  scope === 'all-pack-docs' || scope === 'missing' || (scope === 'home' ? kind === 'home' : kind === 'guide')
+
+/**
+ * Non-destructively merge missing `## mounted` entries from `packNav` into an existing `system/nav`.
+ * Keeps all user comments, head metadata, custom labels/orders, and user-mounted directories verbatim.
+ * Returns `null` when nothing is missing or when either nav document has parse errors.
+ */
+export function mergeMissingNav(existingNav: string, packNav: string, lang: Lang = 'zh'): string | null {
+  const cur = parseNav(existingNav)
+  const target = parseNav(packNav)
+  if (cur.errors.length > 0 || target.errors.length > 0) return null
+  const present = new Set<string>()
+  for (const item of [...cur.core, ...cur.mounted]) {
+    if (item.kind === 'entry') present.add(item.entry.dir)
+  }
+  const toAdd = target.mounted.filter((item) => item.kind === 'entry' && !present.has(item.entry.dir))
+  if (toAdd.length === 0) return null
+  const merged = {
+    ...cur,
+    hasMounted: true,
+    mounted: [...cur.mounted, ...toAdd],
+  }
+  return serializeNav(merged, existingNav, lang)
+}
+
+const isSampleJournalSeed = (path: string) => /^journal\/\d{4}\/\d{2}\/\d{4}-\d{2}-\d{2}$/.test(path)
+const isSampleProjectSeed = (path: string) => /^projects\/first-(?:paper|service)(?:\/|$)/.test(path)
 
 /** Which pack documents are missing / modified / same in `docs` (the effective bodies, seeds included). User-created documents are not looked at. */
 export function diffAgainstPack(packId: string, docs: Readonly<Record<string, string | undefined>>, lang: Lang = 'zh'): PackDiffEntry[] {
@@ -79,9 +106,40 @@ export function resetPlan(packId: string, scope: ResetScope, docs: Readonly<Reco
   const plan: ResetPlan = { packId: normalizePackId(packId), scope, lang, writes: [], unchanged: [], keptStarter: [] }
   if (!packById(packId)) return { ...plan, packId: packId as PackId }
   const status = new Map(diffAgainstPack(packId, docs, lang).map((e) => [e.path, e.status]))
+  const existingKeys = Object.keys(docs).filter((k) => docs[k] !== undefined)
+  const hasJournal = existingKeys.some((k) => k.startsWith('journal/') && !isGuide(k))
+  const hasProjects = existingKeys.some((k) => k.startsWith('projects/') && !isGuide(k))
   for (const d of packDocs(packId, lang)) {
     if (!inScope(d.kind, scope)) continue
     const st = status.get(d.path)!
+    if (scope === 'missing') {
+      if (d.kind === 'nav') {
+        const cur = docs[d.path]
+        if (cur === undefined) {
+          plan.writes.push({ path: d.path, kind: d.kind, body: d.body, status: 'missing', ...lineDelta(undefined, d.body) })
+        } else {
+          const merged = mergeMissingNav(cur, d.body, lang)
+          if (merged !== null && norm(merged) !== norm(cur)) {
+            plan.writes.push({ path: d.path, kind: d.kind, body: merged, status: 'modified', ...lineDelta(cur, merged) })
+          } else {
+            plan.unchanged.push(d.path)
+          }
+        }
+        continue
+      }
+      if (st !== 'missing') {
+        if (st === 'modified' && d.kind === 'starter') plan.keptStarter.push(d.path)
+        else plan.unchanged.push(d.path)
+        continue
+      }
+      // Avoid injecting stale sample daily/project seed docs into vaults that already have real journal/projects docs.
+      if (d.kind === 'starter' && ((isSampleJournalSeed(d.path) && hasJournal) || (isSampleProjectSeed(d.path) && hasProjects))) {
+        plan.keptStarter.push(d.path)
+        continue
+      }
+      plan.writes.push({ path: d.path, kind: d.kind, body: d.body, status: 'missing', ...lineDelta(undefined, d.body) })
+      continue
+    }
     if (st === 'same') { plan.unchanged.push(d.path); continue }
     if (st === 'modified' && d.kind === 'starter' && !opts.overwriteStarter) { plan.keptStarter.push(d.path); continue }
     plan.writes.push({ path: d.path, kind: d.kind, body: d.body, status: st, ...lineDelta(docs[d.path], d.body) })

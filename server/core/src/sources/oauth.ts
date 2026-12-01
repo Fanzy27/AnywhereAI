@@ -61,8 +61,8 @@ export const OAUTH_SPECS: Record<OAuthProviderId, OAuthProviderSpec> = {
     scopes: ['https://www.googleapis.com/auth/gmail.readonly', 'openid', 'email'],
     usePkce: true,
     consoleUrl: 'https://console.cloud.google.com/apis/credentials',
-    setupHintZh: '在 Google Cloud Console 启用 Gmail API，创建「Web 应用」OAuth 客户端 ID，并将下方回调地址添加到「已获授权的重定向 URI」。',
-    setupHintEn: 'Enable Gmail API in Google Cloud Console, create a Web OAuth Client ID, and add the Redirect URI below.',
+    setupHintZh: '三步：①在 Google Cloud Console 启用 Gmail API；②配置 OAuth 同意屏幕（若处于测试状态，务必在「测试用户」添加你的 Gmail 地址）；③创建「Web 应用」OAuth 客户端 ID，并将下方回调地址添加到「已获授权的重定向 URI」。',
+    setupHintEn: 'Three steps: ① enable the Gmail API; ② configure OAuth Consent Screen (if in Testing mode, add your Gmail under Test users); ③ create a Web application OAuth Client ID and add the Redirect URI below.',
   },
   microsoft: {
     id: 'microsoft',
@@ -76,8 +76,8 @@ export const OAUTH_SPECS: Record<OAuthProviderId, OAuthProviderSpec> = {
     scopes: ['offline_access', 'openid', 'email', 'User.Read', 'Mail.Read'],
     usePkce: true,
     consoleUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
-    setupHintZh: '在 Azure 应用注册新建应用（支持个人与组织账号），添加 Web 重定向 URI，并在「证书和密码」创建客户端密码。',
-    setupHintEn: 'Register an app in Microsoft Entra (personal + work accounts), add the Web Redirect URI below, and create a client secret.',
+    setupHintZh: '在 Microsoft Entra 应用注册新建应用：受支持的账户类型选「任何组织目录和个人 Microsoft 账户」，重定向 URI 平台选「Web」并填入下方回调地址，然后在「证书和密码」新建客户端密码并复制「值」（不是机密 ID）。',
+    setupHintEn: 'In Microsoft Entra App registrations: choose "Accounts in any organizational directory and personal Microsoft accounts", add the Redirect URI below as platform Web, and copy the Client Secret Value (not Secret ID).',
   },
   slack: {
     id: 'slack',
@@ -100,8 +100,8 @@ export const OAUTH_SPECS: Record<OAuthProviderId, OAuthProviderSpec> = {
     ],
     usePkce: false,
     consoleUrl: 'https://api.slack.com/apps',
-    setupHintZh: '在 Slack App → OAuth & Permissions 添加下方 Redirect URL，并填入 Basic Information 中的 Client ID 与 Client Secret。',
-    setupHintEn: 'Add the Redirect URL under Slack App → OAuth & Permissions, and enter Client ID & Client Secret from Basic Information.',
+    setupHintZh: '在 Slack App → OAuth & Permissions 添加下方 Redirect URL，并在「User Token Scopes」添加 channels:read、channels:history、groups:read、groups:history、im:read、im:history、mpim:read、mpim:history、users:read，再从 Basic Information 复制 Client ID 与 Client Secret。',
+    setupHintEn: 'Under Slack App → OAuth & Permissions, add the Redirect URL below and grant User Token Scopes (channels/groups/im/mpim read & history, users:read), then copy Client ID & Client Secret from Basic Information.',
   },
   feishu: {
     id: 'feishu',
@@ -155,8 +155,8 @@ export const OAUTH_SPECS: Record<OAuthProviderId, OAuthProviderSpec> = {
     usePkce: false,
     needsBotToken: true,
     consoleUrl: 'https://discord.com/developers/applications',
-    setupHintZh: '在 Discord Developer Portal 创建应用并开启 Bot 的 Message Content Intent，添加下方 Redirect URI，并填入 Client ID、Client Secret 与 Bot Token（填一次后所有服务器一键弹窗授权）。',
-    setupHintEn: 'Create a Discord app, enable Bot Message Content Intent, add the Redirect URI below, and enter Client ID, Client Secret, and Bot Token once.',
+    setupHintZh: '在 Discord Developer Portal 创建应用：①在 Bot → Privileged Gateway Intents 开启「Message Content Intent」并复制 Bot Token；②在 OAuth2 → Redirects 添加下方回调地址，并复制 Client ID 与 Client Secret（填一次后所有服务器均可一键弹窗授权）。',
+    setupHintEn: 'Create an app in Discord Developer Portal: ① under Bot → Privileged Gateway Intents enable Message Content Intent and copy Bot Token; ② under OAuth2 → Redirects add the Redirect URI below and copy Client ID & Client Secret.',
   },
 }
 

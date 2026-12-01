@@ -1,11 +1,15 @@
 /** Settings → Home: the home page is read-only; customizing it is a settings matter (ask the agent, or edit the source document). */
 import { useMemo, useState } from 'react'
-import { BookOpen, Package, RotateCcw, Shuffle } from 'lucide-react'
+import { BookOpen, FolderPlus, Package, RotateCcw, Shuffle } from 'lucide-react'
 import { FileText, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Check_, Overlay, Pill, SectionHeader, SelectField } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useLiveMode } from '../../lib/api/hub'
+import { hubClient } from '../../lib/api'
+import { docSync } from '../../features/live/docSync'
+import { applyLiveResetPlan } from '../../lib/setupDocs'
 import { widgetSpec, type CardBlock, type HomeCard } from '../../lib/workbench'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
@@ -43,10 +47,11 @@ function Column({ title, cards }: { title: string; cards: HomeCard[] }) {
 }
 
 /** What the user is about to do to the pack-owned documents; the plan is recomputed from the live documents. */
-interface Pending { kind: 'switch' | 'home' | 'guides'; pack: PackId }
+interface Pending { kind: 'switch' | 'home' | 'guides' | 'missing'; pack: PackId }
 
 export function Home({ go }: { go: PageProps['go'] }) {
   const t = useT(); const lang = useLang()
+  const live = useLiveMode()
   const { documentBodies, putDocumentBody, toast } = useStore()
   const prefs = usePrefs()
   const source = documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)
@@ -55,20 +60,45 @@ export function Home({ go }: { go: PageProps['go'] }) {
   const [pending, setPending] = useState<Pending | null>(null)
   const [target, setTarget] = useState<PackId>(pack.id)
   const [overwriteStarter, setOverwriteStarter] = useState(false)
+  const [applying, setApplying] = useState(false)
 
-  const scope: ResetScope = pending?.kind === 'switch' ? 'all-pack-docs' : pending?.kind === 'guides' ? 'guides' : 'home'
-  const plan = useMemo(() => pending ? resetPlan(pending.pack, scope, { ...BODIES[lang], ...documentBodies }, lang, { overwriteStarter }) : null, [pending, scope, documentBodies, lang, overwriteStarter])
+  const effectiveDocs = useMemo(() => ({ ...(live ? {} : BODIES[lang]), ...documentBodies }), [live, lang, documentBodies])
+  const missingPlan = useMemo(() => resetPlan(pack.id, 'missing', effectiveDocs, lang), [pack.id, effectiveDocs, lang])
+  const scope: ResetScope = pending?.kind === 'switch' ? 'all-pack-docs' : pending?.kind === 'guides' ? 'guides' : pending?.kind === 'missing' ? 'missing' : 'home'
+  const plan = useMemo(() => pending ? resetPlan(pending.pack, scope, effectiveDocs, lang, { overwriteStarter }) : null, [pending, scope, effectiveDocs, lang, overwriteStarter])
 
   const ask = () => { prefillDraft(CHIEF_SESSION, t('settings.home.prefill', { path: WORKBENCH_PATH })); go('chat', CHIEF_SESSION) }
   const askRestore = () => { prefillDraft(CHIEF_SESSION, t('settings.pack.prefill', { pack: pack.id })); go('chat', CHIEF_SESSION) }
   const open = (p: Pending) => { setOverwriteStarter(false); setPending(p) }
-  const confirm = () => {
-    if (!pending || !plan) return
+  const confirm = async () => {
+    if (!pending || !plan || applying) return
     const prevPack = prefs.pack
+    const key = pending.kind === 'switch' ? 'settings.pack.switched' : pending.kind === 'guides' ? 'settings.pack.guidesDone' : pending.kind === 'missing' ? 'settings.pack.fillDone' : 'settings.home.restored'
+    if (live && plan.writes.length > 0) {
+      setApplying(true)
+      try {
+        const res = await applyLiveResetPlan(plan, lang, hubClient)
+        if (res.documents.length) docSync.acceptCommitted(res.documents)
+        if (pending.kind === 'switch') setPrefs({ pack: pending.pack, packApplied: true })
+        setPending(null)
+        toast(
+          t(key, { name: packById(pending.pack)?.name[lang] ?? pending.pack, n: res.written }),
+          {
+            tone: 'ok',
+            ...(res.changesetId ? { undo: () => { void docSync.revert(res.changesetId!, ''); if (pending.kind === 'switch') setPrefs({ pack: prevPack }) } } : {}),
+          },
+        )
+      } catch (e) {
+        const msg = e instanceof Error && e.message ? e.message : t('settings.pack.applyFail')
+        toast(msg, { tone: 'danger' })
+      } finally {
+        setApplying(false)
+      }
+      return
+    }
     const undo = applyResetPlan(plan, documentBodies, putDocumentBody)
     if (pending.kind === 'switch') setPrefs({ pack: pending.pack, packApplied: true })
     setPending(null)
-    const key = pending.kind === 'switch' ? 'settings.pack.switched' : pending.kind === 'guides' ? 'settings.pack.guidesDone' : 'settings.home.restored'
     toast(t(key, { name: packById(pending.pack)?.name[lang] ?? pending.pack, n: plan.writes.length }), { tone: 'ok', undo: () => { undo?.(); if (pending.kind === 'switch') setPrefs({ pack: prevPack }) } })
   }
 
@@ -93,6 +123,23 @@ export function Home({ go }: { go: PageProps['go'] }) {
             />
             <Button icon={Shuffle} onClick={() => open({ kind: 'switch', pack: target })}>{t('settings.pack.preview')}</Button>
           </div>
+        </div>
+        <div className="settings-action-row">
+          <div className="stack">
+            <span className="settings-row-label">{t('settings.pack.fillMissing')}</span>
+            <span className="settings-hint">
+              {missingPlan.writes.length > 0
+                ? t('settings.pack.fillMissing.pending', { n: missingPlan.writes.length })
+                : t('settings.pack.fillMissing.hint')}
+            </span>
+          </div>
+          <Button
+            variant={missingPlan.writes.length > 0 ? 'primary' : undefined}
+            icon={FolderPlus}
+            onClick={() => open({ kind: 'missing', pack: pack.id })}
+          >
+            {t('settings.pack.fillMissing.btn')}
+          </Button>
         </div>
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.home.restore')}</span><span className="settings-hint">{t('settings.home.restore.hint')}</span></div>
@@ -151,8 +198,8 @@ export function Home({ go }: { go: PageProps['go'] }) {
             <p className="settings-hint">{t('settings.pack.plan.safe')}</p>
             {pending.kind === 'switch' && plan.keptStarter.length > 0 && <Check_ checked={overwriteStarter} onChange={() => setOverwriteStarter(!overwriteStarter)} label={t('settings.pack.plan.overwriteStarter')} />}
             <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-              <Button onClick={() => setPending(null)}>{t('common.cancel')}</Button>
-              <Button variant="primary" disabled={plan.writes.length === 0 && pending.kind !== 'switch'} onClick={confirm}>{t('settings.pack.plan.confirm')}</Button>
+              <Button disabled={applying} onClick={() => setPending(null)}>{t('common.cancel')}</Button>
+              <Button variant="primary" disabled={applying || (plan.writes.length === 0 && pending.kind !== 'switch')} onClick={() => { void confirm() }}>{t('settings.pack.plan.confirm')}</Button>
             </div>
           </div>
         )}

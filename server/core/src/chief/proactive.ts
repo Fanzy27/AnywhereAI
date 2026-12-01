@@ -195,7 +195,10 @@ export class ProactiveScheduler {
     try {
       const settings = await this.policy?.get()
       const tz = settings?.timezone ?? (await this.daily?.get())?.timezone ?? 'Asia/Shanghai'
-      const today = localParts(this.now(), tz).date
+      const now = this.now()
+      const today = localParts(now, tz).date
+      await this.wakes.flushQuietQueue(now)
+      await this.push?.flushQuietQueue(now)
       await this.remindersTick()
       await this.todosTick(today, tz, settings)
       await this.calendarTick(tz, settings)
@@ -264,7 +267,7 @@ export class ProactiveScheduler {
       } else {
         const dayStartMs = localDayStart(today, tz)
         await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
-          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后用两三句简洁自然的话告诉用户今天的主线、明天第一步以及顺手更新的项目文档（用 [[路径|标题]] 链接）；不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
+          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，按项目/主线分组整理今天的新进展与卡点（每条交代前因背景、当前结果状态与下一步，首次出现的代号用人话解释），原地合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后按项目/主线分组向用户汇报今日核心进展、卡点、明日第一步以及顺手更新的项目文档（用 [[路径|标题]] 链接）；不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
           payload: { date: today, timezone: tz } })
       }
     }

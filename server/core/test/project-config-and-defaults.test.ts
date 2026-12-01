@@ -253,6 +253,54 @@ describe('Project Markdown config sync, MCP default tool linkage & global full-a
       assert.equal(execOpens()[1].model, 'gemini-3-pro')
       assert.equal(execOpens()[1].effort, 'high')
 
+      // 5b. Legacy `writes: true` (without `permission`) MUST NEVER downgrade project `default_permission: full` to `write`
+      const legacySend = await mcpCall(env, botToken, 'agent_send', {
+        session: 'new',
+        writes: true,
+        message: '用旧 writes:true 参数派单，不能降级成 write',
+        request_id: 'req-pbot-legacy-writes-send',
+      })
+      assert.equal(legacySend.ok, true, JSON.stringify(legacySend))
+      assert.equal(execOpens().at(-1).permissionMode, 'full', 'legacy writes:true on agent_send must inherit project full default')
+      assert.equal(execOpens().at(-1).modeId, 'turbo', 'legacy writes:true on agent_send must keep project default_mode turbo')
+      assert.equal(execOpens().at(-1).writes, true)
+
+      const legacyOpen = await mcpCall(env, botToken, 'session_open', {
+        title: 'Legacy writes true open',
+        writes: true,
+        request_id: 'req-pbot-legacy-writes-open',
+      })
+      assert.equal(legacyOpen.ok, true, JSON.stringify(legacyOpen))
+      assert.equal(execOpens().at(-1).permissionMode, 'full', 'legacy writes:true on session_open must inherit project full default')
+      assert.equal(execOpens().at(-1).modeId, 'turbo')
+
+      // Direct REST openSession with legacy `writes: true` inside a `full`-default project must also preserve `full`
+      const legacyRest = await env.http('POST', '/api/v1/sessions', {
+        body: { deviceId: pair.deviceId, agentId: 'acp-antigravity', projectId: prj.id, mode: 'new', writes: true },
+      })
+      assert.equal(legacyRest.status, 201, JSON.stringify(legacyRest.body))
+      assert.equal(execOpens().at(-1).permissionMode, 'full')
+      assert.equal(execOpens().at(-1).modeId, 'turbo')
+
+      // Explicit `writes: false` still forces read-only, and explicit `permission: 'write'` still selects write
+      const explicitRo = await mcpCall(env, botToken, 'session_open', {
+        title: 'Explicit read-only',
+        writes: false,
+        request_id: 'req-pbot-explicit-ro',
+      })
+      assert.equal(explicitRo.ok, true, JSON.stringify(explicitRo))
+      assert.equal(execOpens().at(-1).permissionMode, 'read')
+      assert.equal(execOpens().at(-1).writes, false)
+
+      const explicitWrite = await mcpCall(env, botToken, 'session_open', {
+        title: 'Explicit write tier',
+        permission: 'write',
+        request_id: 'req-pbot-explicit-write',
+      })
+      assert.equal(explicitWrite.ok, true, JSON.stringify(explicitWrite))
+      assert.equal(execOpens().at(-1).permissionMode, 'write')
+      assert.equal(execOpens().at(-1).writes, true)
+
       // proposal_create inherits project defaults too
       const propOut = await mcpCall(env, botToken, 'proposal_create', {
         title: 'Run deep architecture analysis',

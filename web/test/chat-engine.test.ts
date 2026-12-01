@@ -11,8 +11,14 @@ import {
 } from '../src/features/chat/engine/autoscroll.ts'
 import { advanceText, arriveText, pacedTextEnd } from '../src/features/chat/engine/reveal.ts'
 import { splitStableMarkdownBlocks } from '../src/features/chat/engine/markdownBlocks.ts'
-import { buildTurnDiffRollup, cachedToolDiffStats, pairToolEvents } from '../src/features/chat/engine/toolEngine.ts'
-import { buildResumeTerminalCommand, shellQuote } from '../src/features/chat/terminalHandoff.ts'
+import {
+  buildTurnDiffRollup,
+  cachedToolDiffStats,
+  isToolCallFailed,
+  pairToolEvents,
+  summarizeWorkRunOutcome,
+} from '../src/features/chat/engine/toolEngine.ts'
+import { buildResumeTerminalCommand, shellQuote, shellQuotePath } from '../src/features/chat/terminalHandoff.ts'
 import { extractPartialJsonStringField, finalAnswerIds, foldEvents, latestDockedTodos, toolField, toolPartialField, TranscriptFolder, type AgentEvent, type ToolNode } from '../src/lib/agentEvents.ts'
 
 test('autoscroll: passive programmatic writes preserve following; wheel up detaches cleanly', () => {
@@ -116,8 +122,83 @@ test('toolEngine: O(1) FIFO + out-of-order id pairing and WeakMap edit rollup', 
   assert.equal(rollup.totalRemoved, 1)
 })
 
-test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, and ACP agents', () => {
+test('toolEngine: large whole-file diffs, chained edits, and failed edits produce exact counts without whole-file inflation', () => {
+  const baseLines = Array.from({ length: 2_000 }, (_, i) => `export const v${i} = ${i}`)
+  const v0 = baseLines.join('\n')
+  const v1Lines = baseLines.slice()
+  v1Lines[500] = 'export const v500 = 5000'
+  const v1 = v1Lines.join('\n')
+  const v2Lines = v1Lines.slice()
+  v2Lines.splice(1_200, 3) // delete 3 lines
+  const v2 = v2Lines.join('\n')
+
+  const edit1: ToolNode = {
+    k: 'tool', id: 'e1', name: 'edit_file', kind: 'edit', status: 'done', at: 10, turn: 1,
+    diff: [{ path: 'src/large.ts', oldText: v0, newText: v1 }],
+  }
+  const edit2: ToolNode = {
+    k: 'tool', id: 'e2', name: 'edit_file', kind: 'edit', status: 'done', at: 20, turn: 1,
+    diff: [{ path: 'src/large.ts', oldText: v1, newText: v2 }],
+  }
+  // A failed edit call MUST NOT inflate line counts or add untouched files to the rollup
+  const failedEdit: ToolNode = {
+    k: 'tool', id: 'e3', name: 'Write', kind: 'edit', status: 'failed', at: 30, turn: 1,
+    diff: [{ path: 'src/unapplied.ts', oldText: null, newText: baseLines.join('\n') }],
+  }
+  const stoppedEdit: ToolNode = {
+    k: 'tool', id: 'e4', name: 'Write', kind: 'edit', status: 'stopped', at: 40, turn: 1,
+    diff: [{ path: 'src/cancelled.ts', oldText: null, newText: 'should not count\n'.repeat(500) }],
+  }
+  // An edit followed by an exact revert produces 0 net change and is omitted
+  const rev1: ToolNode = {
+    k: 'tool', id: 'r1', name: 'edit_file', kind: 'edit', status: 'done', at: 50, turn: 1,
+    diff: [{ path: 'src/reverted.ts', oldText: 'a\nb', newText: 'a\nc' }],
+  }
+  const rev2: ToolNode = {
+    k: 'tool', id: 'r2', name: 'edit_file', kind: 'edit', status: 'done', at: 60, turn: 1,
+    diff: [{ path: 'src/reverted.ts', oldText: 'a\nc', newText: 'a\nb' }],
+  }
+
+  const rollup = buildTurnDiffRollup([edit1, edit2, failedEdit, stoppedEdit, rev1, rev2])
+  assert.equal(rollup.files.length, 1, 'only src/large.ts actually changed')
+  assert.equal(rollup.files[0]!.path, 'src/large.ts')
+  assert.equal(rollup.totalAdded, 1, 'must report +1 (not +2000 or +3997)')
+  assert.equal(rollup.totalRemoved, 4, 'must report -4 (1 replaced + 3 deleted)')
+})
+
+test('toolEngine: summarizeWorkRunOutcome separates partial tool errors from whole-run failure', () => {
+  assert.equal(isToolCallFailed({ status: 'running', exitCode: 1 }), false)
+  assert.equal(isToolCallFailed({ status: 'done', exitCode: 0 }), false)
+  assert.equal(isToolCallFailed({ status: 'done', exitCode: 1 }), true)
+  assert.equal(isToolCallFailed({ status: 'failed' }), true)
+  assert.equal(isToolCallFailed({ status: 'stopped' }), false)
+
+  // All succeeded
+  assert.deepEqual(
+    summarizeWorkRunOutcome([{ status: 'done' }, { status: 'done', exitCode: 0 }]),
+    { toolTotal: 2, failedCount: 0, allFailed: false, partialFailed: false },
+  )
+  // 1 error out of 96 tools (or 10 out of 96) is partialFailed, NOT allFailed
+  const mixed = [
+    ...Array.from({ length: 86 }, () => ({ status: 'done' as const, exitCode: 0 })),
+    ...Array.from({ length: 6 }, () => ({ status: 'done' as const, exitCode: 1 })),
+    ...Array.from({ length: 4 }, () => ({ status: 'failed' as const })),
+  ]
+  assert.deepEqual(
+    summarizeWorkRunOutcome(mixed),
+    { toolTotal: 96, failedCount: 10, allFailed: false, partialFailed: true },
+  )
+  // Every tool failed -> allFailed
+  assert.deepEqual(
+    summarizeWorkRunOutcome([{ status: 'failed' }, { status: 'done', exitCode: 2 }]),
+    { toolTotal: 2, failedCount: 2, allFailed: true, partialFailed: false },
+  )
+})
+
+test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, Antigravity, and ACP agents', () => {
   assert.equal(shellQuote("it's $(rm -rf /)"), `'it'\\''s $(rm -rf /)'`)
+  assert.equal(shellQuotePath('~'), '"$HOME"')
+  assert.equal(shellQuotePath("~/my's workspace"), `"$HOME"/'my'\\''s workspace'`)
 
   const claude = buildResumeTerminalCommand({ agentId: 'dev_1:claude', engineRef: 'sess-uuid-1', cwd: "/tmp/my's project" })
   assert.ok(claude)
@@ -127,6 +208,21 @@ test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, and 
   assert.ok(codex)
   assert.equal(codex.command, `cd '/repo' && codex resume 'thr_123'`)
 
+  const agyA = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-aaa-111', cwd: '/work/proj-a' })
+  const agyB = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-bbb-222', cwd: '/work/proj-b' })
+  assert.ok(agyA && agyB)
+  assert.equal(agyA.command, `cd '/work/proj-a' && agy --conversation 'conv-aaa-111'`)
+  assert.equal(agyB.command, `cd '/work/proj-b' && agy --conversation 'conv-bbb-222'`)
+  assert.notEqual(agyA.command, agyB.command)
+
+  const agyTilde = buildResumeTerminalCommand({ agentId: 'dev_1:antigravity', engineRef: 'conv-ccc-333', cwd: '~/projects/demo' })
+  assert.ok(agyTilde)
+  assert.equal(agyTilde.command, `cd "$HOME"/'projects/demo' && agy --conversation 'conv-ccc-333'`)
+
+  const gemini = buildResumeTerminalCommand({ agentId: 'dev_1:gemini', engineRef: 'gem-1', cwd: '/repo' })
+  assert.ok(gemini)
+  assert.equal(gemini.command, `cd '/repo' && gemini --resume 'gem-1'`)
+
   const opencode = buildResumeTerminalCommand({ agentId: 'dev_1:opencode', engineRef: 'oc-9', cwd: '/repo' })
   assert.ok(opencode)
   assert.equal(opencode.command, `cd '/repo' && opencode -s 'oc-9'`)
@@ -134,6 +230,12 @@ test('terminalHandoff: builds shell-safe resume commands for Claude, Codex, and 
   const cursor = buildResumeTerminalCommand({ agentId: 'cursor', engineRef: 'cur-1' })
   assert.ok(cursor)
   assert.equal(cursor.command, `cursor-agent --resume 'cur-1'`)
+
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:qoder', cwd: '/repo' })?.command, `cd '/repo' && qodercli`)
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:minimax-code', cwd: '/repo' })?.command, `cd '/repo' && mcode`)
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:mistral-vibe', cwd: '/repo' })?.command, `cd '/repo' && vibe`)
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:junie', cwd: '/repo' })?.command, `cd '/repo' && junie`)
+  assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:iflow', cwd: '/repo' })?.command, `cd '/repo' && iflow`)
 
   assert.equal(buildResumeTerminalCommand({ agentId: 'dev_1:dsh', engineRef: 'x' }), null)
 })

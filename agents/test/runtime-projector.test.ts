@@ -375,3 +375,113 @@ test('DshProjector bounds >1M user_message input, deduplicates repeated plan/mod
     assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
   }
 })
+
+test('DshProjector projects request/context window and growing context usage across turns (disjoint DSH tokens + stream fallback)', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  // Seed contextWindow before any request/context (e.g., resumed session after host restart)
+  p.syncContextWindow(1_000_000)
+
+  // Turn 1: prompt tokens split across uncached input + cacheWrite
+  p.event({ type: 'turn/start', seq: 1, data: { turn: 1 } })
+  p.event({
+    type: 'assistant/message',
+    seq: 2,
+    data: {
+      message: { id: 'm1', content: [{ type: 'text', text: 'Turn 1 reply' }] },
+      usage: { inputTokens: 1200, outputTokens: 300, cacheWriteTokens: 8800 },
+    },
+  })
+  p.event({ type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } })
+
+  // request/context updates window dynamically (and does not emit unknown-event noise)
+  p.event({ type: 'request/context', seq: 4, data: { provider: 'deepseek-official', model: 'deepseek-flash', contextWindow: 128_000 } })
+
+  // Turn 2: prompt cache hit dominates (inputTokens small, cacheReadTokens large) -> context usage grows
+  p.event({ type: 'turn/start', seq: 5, data: { turn: 2 } })
+  p.event({
+    type: 'assistant/message',
+    seq: 6,
+    data: {
+      message: { id: 'm2', content: [{ type: 'text', text: 'Turn 2 reply' }] },
+      usage: { inputTokens: 500, outputTokens: 400, cacheReadTokens: 15_000, cacheWriteTokens: 500 },
+    },
+  })
+  p.event({ type: 'turn/end', seq: 7, data: { reason: { kind: 'completed' } } })
+
+  // Turn 3: fallback to d.stream last usage chunk when d.usage is omitted
+  p.event({ type: 'turn/start', seq: 8, data: { turn: 3 } })
+  p.event({
+    type: 'assistant/message',
+    seq: 9,
+    data: {
+      message: { id: 'm3', content: [{ type: 'text', text: 'Turn 3 reply' }] },
+      stream: [
+        { type: 'text-delta', text: 'Turn 3 reply' },
+        { type: 'usage', usage: { inputTokens: 600, outputTokens: 250, cacheReadTokens: 24_400 } },
+      ],
+    },
+  })
+  p.event({ type: 'turn/end', seq: 10, data: { reason: { kind: 'completed' } } })
+
+  const usages = events.filter((e) => e.kind === 'usage').map((e) => e.usage as Record<string, unknown>)
+  assert.equal(usages.length, 3)
+  assert.deepEqual(usages[0], {
+    context: { tokens: 10_000, contextWindow: 1_000_000, percent: 1 },
+    tokens: { input: 1200, output: 300, cacheWrite: 8800 },
+  })
+  assert.deepEqual(usages[1], {
+    context: { tokens: 16_000, contextWindow: 128_000, percent: 12.5 },
+    tokens: { input: 500, output: 400, cacheRead: 15_000, cacheWrite: 500 },
+  })
+  assert.deepEqual(usages[2], {
+    context: { tokens: 25_000, contextWindow: 128_000, percent: 19.5 },
+    tokens: { input: 600, output: 250, cacheRead: 24_400 },
+  })
+  assert.equal(events.filter((e) => e.code === 'E_DSH_UNKNOWN_EVENT').length, 0)
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})
+
+test('DshProjector preserves pure-image user messages with direct image content blocks and pending attachment metadata', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  const wireImg = { id: 'att_img_1', name: 'shot.png', kind: 'image', mediaType: 'image/png', size: 128, ref: '/api/v1/attachments/att_img_1' }
+  p.expectInput('inp-img-1', '', { kind: 'user' }, [wireImg])
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: {
+      id: 'u-img-1',
+      source: { kind: 'user' },
+      content: [{ type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'shot.png' }],
+    },
+  })
+
+  // Unprompted pure-image user/message with direct image block (no pending expectInput)
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: {
+      id: 'u-img-2',
+      source: { kind: 'user' },
+      content: [{ type: 'image', mediaType: 'image/webp', data: 'UklGRg==' }],
+    },
+  })
+
+  const userMsgs = events.filter((e) => e.kind === 'user_message')
+  assert.equal(userMsgs.length, 2)
+  assert.equal(userMsgs[0]!.input, '')
+  assert.equal(userMsgs[0]!.inputId, 'inp-img-1')
+  assert.deepEqual(userMsgs[0]!.attachments, [wireImg])
+  assert.equal(userMsgs[1]!.input, '')
+  assert.equal((userMsgs[1]!.attachments as Array<Record<string, unknown>>).length, 1)
+  assert.equal((userMsgs[1]!.attachments as Array<Record<string, unknown>>)[0]!.kind, 'image')
+  assert.equal((userMsgs[1]!.attachments as Array<Record<string, unknown>>)[0]!.mediaType, 'image/webp')
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})

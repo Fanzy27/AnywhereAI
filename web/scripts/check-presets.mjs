@@ -52,6 +52,9 @@ for (const pack of P.PACKS) for (const lang of ['zh', 'en']) {
   ok(`${tag}: setupDocuments(DOC_TYPES) produces zero validation issues`, () => {
     const docs = setupDocuments(pack.id, lang, new Date('2026-11-28T12:00:00Z'), ['project', 'daily', 'note', 'tasks', 'paper', 'person'])
     assert.ok(docs.length >= 4)
+    for (const reqPath of ['life/AGENTS.md', 'life/overview', 'life/health', 'life/routines']) {
+      assert.ok(docs.some((d) => d.path === reqPath), `${tag} setupDocuments missing ${reqPath}`)
+    }
     for (const d of docs) {
       const is = validate(d.body)
       assert.deepEqual(is.map((i) => `${i.code}@${i.line}`), [], `${tag} ${d.path}`)

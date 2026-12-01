@@ -42,6 +42,7 @@ import { docSync } from '../live/docSync'
 import { errText, isUnsupportedRouteError } from '../live/errors'
 import { getMcpStore, useBotMcpBindings, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
+import { sessionTitle } from './sessionTitle'
 import {
   AutoGrowTextarea,
   BotAvatarPicker,
@@ -119,6 +120,7 @@ export function ProjectModal({
   const [description, setDescription] = useState(() => (mode === 'edit' && project ? (project.description ?? '') : ''))
   const [workspaces, setWorkspaces] = useState<DeviceWorkspaces | null>(null)
   const [browserOpen, setBrowserOpen] = useState(false)
+  const [selectedExistingIds, setSelectedExistingIds] = useState<Set<string>>(() => new Set())
 
   const [enableBot, setEnableBot] = useState(() => (mode === 'edit' && project ? project.hasBot : true))
   const [botName, setBotName] = useState('')
@@ -249,6 +251,7 @@ export function ProjectModal({
     setDefaultModel('')
     setDefaultEffort('')
     setRoutingHint('')
+    setSelectedExistingIds(new Set())
   }, [open, mode, project?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fetch workspaces for selected device in create mode
@@ -396,17 +399,27 @@ export function ProjectModal({
     setDefaultPermission(tier)
   }
 
-  // Auto-detect matching sessions on `deviceId` inside `rootPath`
-  const matchedSessionsCount = useMemo(() => {
-    if (!deviceId || !rootPath.trim()) return 0
+  // Auto-detect matching sessions on `deviceId` inside `rootPath` (never silently swept in; user chooses which to include)
+  const matchedSessions = useMemo(() => {
+    if (!deviceId || !rootPath.trim()) return []
     return sessions.data.filter((s) => {
       if (s.state === 'archived' || !s.cwd) return false
       if (!s.agentId.startsWith(deviceId + ':')) return false
       const ag = agents.data.find((a) => a.id === s.agentId)
       if (!ag || ag.kind === 'super' || ag.kind === 'server-bot') return false
       return isPathWithinRoot(s.cwd, rootPath)
-    }).length
+    })
   }, [sessions.data, agents.data, deviceId, rootPath])
+  const matchedSessionsCount = matchedSessions.length
+
+  useEffect(() => {
+    setSelectedExistingIds((cur) => {
+      if (cur.size === 0) return cur
+      const valid = new Set(matchedSessions.map((s) => s.id))
+      const next = new Set([...cur].filter((id) => valid.has(id)))
+      return next.size === cur.size ? cur : next
+    })
+  }, [matchedSessions])
 
   const quickPaths = useMemo(() => {
     if (!workspaces) return []
@@ -444,7 +457,7 @@ export function ProjectModal({
           deviceId,
           rootPath: cleanRoot,
           enableBot,
-          collectExisting: true,
+          collectExisting: false,
           defaultPermission,
           ...(effectiveDefaultModeId ? { defaultModeId: effectiveDefaultModeId } : {}),
           autonomyMode,
@@ -461,6 +474,11 @@ export function ProjectModal({
             ...(docMode === 'existing' && effectiveDocPath ? { docPath: effectiveDocPath } : {}),
           }),
         })
+        if (selectedExistingIds.size > 0) {
+          for (const sid of selectedExistingIds) {
+            await projectsApi.setSessionProject(sid, { projectId: res.project.id, pin: 'manual' }).catch(() => undefined)
+          }
+        }
         if (res.project.botAgentId) {
           saveBotAvatar({ id: res.project.botAgentId, name: botName.trim() || cleanName }, avatar)
           if (selectedMcpIds.length > 0) {
@@ -693,6 +711,52 @@ export function ProjectModal({
                     agents: deviceAgents.map((a) => a.name).join(' · ') || t('projects.modal.noDeviceAgents'),
                   })}
                 </span>
+              </div>
+            )}
+
+            {mode === 'create' && matchedSessions.length > 0 && (
+              <div className="prj-collect-box">
+                <div className="prj-collect-head">
+                  <span className="prj-collect-title">
+                    {t('projects.modal.collectPickTitle', { n: selectedExistingIds.size, total: matchedSessions.length })}
+                  </span>
+                  <button
+                    type="button"
+                    className="prj-collect-toggle"
+                    disabled={busy}
+                    onClick={() => {
+                      if (selectedExistingIds.size === matchedSessions.length) setSelectedExistingIds(new Set())
+                      else setSelectedExistingIds(new Set(matchedSessions.map((s) => s.id)))
+                    }}
+                  >
+                    {selectedExistingIds.size === matchedSessions.length ? t('chat.import.clearSel') : t('chat.import.selectAll')}
+                  </button>
+                </div>
+                <div className="prj-collect-list">
+                  {matchedSessions.map((s) => {
+                    const ag = agents.data.find((a) => a.id === s.agentId)
+                    const checked = selectedExistingIds.has(s.id)
+                    return (
+                      <label key={s.id} className="prj-collect-row">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={busy}
+                          onChange={(ev) => {
+                            setSelectedExistingIds((cur) => {
+                              const next = new Set(cur)
+                              if (ev.target.checked) next.add(s.id)
+                              else next.delete(s.id)
+                              return next
+                            })
+                          }}
+                        />
+                        <span className="prj-collect-name clamp-1">{sessionTitle(s.title, t)}</span>
+                        {ag && <span className="prj-collect-agent">{ag.name}</span>}
+                      </label>
+                    )
+                  })}
+                </div>
               </div>
             )}
           </div>

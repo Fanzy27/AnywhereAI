@@ -5,6 +5,7 @@
 import {
   PROJECT_BOT_TOOLS,
   ProtocolError,
+  deliveryCapabilitiesOf,
   type AgentDecl,
   type CreateProjectInput,
   type NodeHello,
@@ -1467,12 +1468,19 @@ export class ProjectsService {
     const hello = dev?.node_hello as NodeHello | null
     const agents = (hello?.agents ?? [])
       .filter((a) => a.kind !== 'super' && a.kind !== 'server-bot')
-      .map((a) => ({
-        id: a.id,
-        ...(a.name ? { name: a.name } : {}),
-        kind: a.kind,
-        ...(a.state ? { state: a.state } : {}),
-      }))
+      .map((a) => {
+        const delivery = deliveryCapabilitiesOf(a.capabilities)
+        return {
+          id: a.id,
+          ...(a.name ? { name: a.name } : {}),
+          kind: a.kind,
+          ...(a.state ? { state: a.state } : {}),
+          steer: delivery.interrupt,
+          deliveryModes: delivery.modes,
+          askModes: delivery.askModes,
+          stopAndSend: delivery.stopAndSend,
+        }
+      })
 
     const sessRows = (
       await this.db.query<SessionRow & { brief_summary: string | null; rolling_summary: string | null }>(

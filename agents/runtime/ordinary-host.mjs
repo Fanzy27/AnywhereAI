@@ -38,6 +38,19 @@ const ANCHOR=process.env.AA_DSH_INSTALL_ANCHOR||fileURLToPath(new URL('../packag
 // Real provider catalogue (models.mjs): every advertised model + its reasoning-effort levels.
 const discovered=await discoverProviderModels(process.env)
 const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
+const lookupContextWindow=(modelId)=>{
+  const id=typeof modelId==='string'&&modelId!==''?modelId:undefined
+  if(!id)return undefined
+  const hit=discovered.models.find(m=>String(m.id)===id)
+  return Number.isFinite(hit?.contextWindow)&&hit.contextWindow>0?Math.round(hit.contextWindow):undefined
+}
+const readSessionContextWindow=(agent,fallbackModel)=>{
+  try{
+    const cw=agent?.session?.requestContext?.()?.contextWindow
+    if(Number.isFinite(cw)&&cw>0)return Math.round(cw)
+  }catch{}
+  return lookupContextWindow(fallbackModel)
+}
 const vault=process.env.AA_VAULT||join(process.env.AA_HOME||process.env.DSH_HOME,'vault')
 const emit=message=>{if(process.connected)process.send(message)}
 const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map(),pendingObserve=new Map()
@@ -118,11 +131,12 @@ try {
         setApprovalPolicy(agent.session,'ask')
         if(hasModeIntent(p))applyDshMode(ctx,agent,p)
         const modeState=readDshModeState(ctx,agent)
+        const contextWindow=readSessionContextWindow(agent,wantModel)
         bindings.set(p.platformSessionId,sessionId);owned.add(sessionId)
-        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{})}
+        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})}
       }else if(message.method==='models'){
         const held=selections.get(p.platformSessionId)
-        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),model:held?.model??model,...(held?.effort?{effort:held.effort}:{}),canSwitch:true,source:discovered.source}
+        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{}),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),model:held?.model??model,...(held?.effort?{effort:held.effort}:{}),canSwitch:true,source:discovered.source}
       }else if(message.method==='configure'){
         const sessionId=nativeFor(p.platformSessionId)
         const held=selections.get(p.platformSessionId)??{model}
@@ -132,7 +146,8 @@ try {
         if(p.model!==undefined||p.effort!==undefined){
           await controller.selectModel({sessionId,provider,model:nextModel,...(nextEffort?{reasoningEffort:nextEffort}:{})})
           selections.set(p.platformSessionId,{model:nextModel,...(nextEffort?{effort:nextEffort}:{})})
-          out={model:nextModel,...(nextEffort?{effort:nextEffort}:{})}
+          const cw=lookupContextWindow(nextModel)
+          out={model:nextModel,...(nextEffort?{effort:nextEffort}:{}),...(cw!==undefined?{contextWindow:cw}:{})}
         }
         const modeIntent=hasModeIntent(p)
         if(p.permissionMode!==undefined||modeIntent){

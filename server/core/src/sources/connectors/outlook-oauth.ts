@@ -152,17 +152,28 @@ async function discoverOutlookFolders(
     onRefresh,
   )
   const skip = new Set(['deleteditems', 'junkemail', 'drafts', 'outbox'])
-  const subjects: SourceSubject[] = (foldersRes.value ?? [])
-    .filter((f) => !skip.has((f.wellKnownName || f.displayName || '').toLowerCase()))
-    .map((f) => ({
-      id: `outlook:folder:${f.id}`,
-      kind: 'mailbox',
-      label: f.displayName || f.wellKnownName || f.id,
-    }))
+  const valid = (foldersRes.value ?? []).filter(
+    (f) => !skip.has((f.wellKnownName || f.displayName || '').toLowerCase()),
+  )
+  // Keep Inbox first so default mode:'all' always picks Inbox reliably.
+  valid.sort((a, b) => {
+    const aInbox = (a.wellKnownName || a.displayName || '').toLowerCase() === 'inbox' ? 0 : 1
+    const bInbox = (b.wellKnownName || b.displayName || '').toLowerCase() === 'inbox' ? 0 : 1
+    return aInbox - bInbox
+  })
+  const subjects: SourceSubject[] = valid.map((f) => ({
+    id: `outlook:folder:${f.id}`,
+    kind: 'mailbox',
+    label: f.displayName || f.wellKnownName || f.id,
+  }))
   return {
     email: me.mail || me.userPrincipalName || me.displayName || str(config.email) || 'Outlook',
     subjects,
   }
+}
+
+function folderIdFromSubjectId(subjectId: string): string {
+  return subjectId.startsWith('outlook:folder:') ? subjectId.slice('outlook:folder:'.length) : subjectId
 }
 
 export const outlookOAuthConnector: CloudConnector = {
@@ -187,10 +198,11 @@ export const outlookOAuthConnector: CloudConnector = {
       ctx.fetchFn,
       onRefresh,
     )
+    const inbox = subjects.find((s) => s.label.toLowerCase() === 'inbox') ?? subjects[0]
     const enabled =
       ctx.monitoring.mode === 'all'
-        ? subjects.slice(0, 1)
-        : ctx.monitoring.targets.filter((t) => t.enabled && t.id.startsWith('outlook:folder:'))
+        ? (inbox ? [inbox] : [])
+        : ctx.monitoring.targets.filter((t) => t.enabled && (t.id.startsWith('outlook:folder:') || !t.id.includes(':')))
 
     const cursors: Record<string, string> = { ...(ctx.state.cursors ?? {}) }
     const events: NormalizedEvent[] = []
@@ -198,7 +210,7 @@ export const outlookOAuthConnector: CloudConnector = {
 
     for (const target of enabled) {
       if (ctx.signal.aborted) break
-      const folderId = target.id.slice('outlook:folder:'.length)
+      const folderId = folderIdFromSubjectId(target.id)
       const prevIso = cursors[folderId] || ''
       const params = new URLSearchParams({
         $top: String(top),

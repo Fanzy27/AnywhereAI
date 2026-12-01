@@ -2,11 +2,13 @@
  * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
-import { memo, useCallback, useContext, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Activity, Pencil, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
-import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { fetchAttachmentBlobUrl, invalidateAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
+import { getHub } from '../../lib/api/hub'
+import { loadDraftBlob } from '../chat/draftBlobStore'
 import { StateDot, UserMessageBubble, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
@@ -102,46 +104,127 @@ export const ChatTimeDivider = memo(function ChatTimeDivider({ at }: { at: numbe
 })
 
 function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: (url: string, name: string) => void }) {
+  const { toast } = useStore()
+  const t = useT()
+  const isImg = isImageAttachment(a)
   const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const [previewBroken, setPreviewBroken] = useState(false)
   const [failed, setFailed] = useState(false)
-  const isImg = a.kind === 'image'
+  const [retried, setRetried] = useState(false)
+  const localUrlRef = useRef<string | null>(null)
+
+  const setOwnedLocalUrl = useCallback((next: string | null) => {
+    if (localUrlRef.current && localUrlRef.current !== next && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(localUrlRef.current)
+    }
+    localUrlRef.current = next
+  }, [])
+
+  useEffect(() => () => { setOwnedLocalUrl(null) }, [setOwnedLocalUrl])
 
   useEffect(() => {
+    setOwnedLocalUrl(null)
+    setBlobUrl(null)
+    setPreviewBroken(false)
     setFailed(false)
-  }, [a.id, a.ref, a.preview])
+    setRetried(false)
+  }, [a.id, a.ref, a.preview, setOwnedLocalUrl])
 
   useEffect(() => {
-    if (!isImg || a.preview || (!a.ref && !a.id)) return
+    if (!isImg) return
+    const hasUsablePreview = Boolean(a.preview) && !previewBroken
+    if (hasUsablePreview) return
     let dead = false
     setFailed(false)
-    void fetchAttachmentBlobUrl(a.id, a.ref)
-      .then((u) => { if (!dead) setBlobUrl(u) })
-      .catch(() => { if (!dead) setFailed(true) })
-    return () => { dead = true }
-  }, [isImg, a.preview, a.ref, a.id])
+    const canFetchLive = Boolean(a.ref || (getHub() && a.id))
+    if (canFetchLive) {
+      void fetchAttachmentBlobUrl(a.id, a.ref)
+        .then((u) => { if (!dead) setBlobUrl(u) })
+        .catch(() => { if (!dead) setFailed(true) })
+    } else if (a.id) {
+      void loadDraftBlob(a.id).then((rec) => {
+        if (dead) return
+        if (!rec || typeof URL.createObjectURL !== 'function') { setFailed(true); return }
+        const localUrl = URL.createObjectURL(rec.blob)
+        setOwnedLocalUrl(localUrl)
+        setBlobUrl(localUrl)
+      })
+    } else {
+      setFailed(true)
+    }
+    return () => {
+      dead = true
+      setOwnedLocalUrl(null)
+    }
+  }, [isImg, a.preview, previewBroken, a.ref, a.id, setOwnedLocalUrl])
 
-  const src = !failed ? (a.preview || blobUrl) : null
+  const src = !failed ? ((!previewBroken && a.preview) || blobUrl) : null
+
+  const handleImgError = () => {
+    if (!previewBroken && a.preview) {
+      setPreviewBroken(true)
+      return
+    }
+    if (!retried && (a.ref || (getHub() && a.id))) {
+      setRetried(true)
+      invalidateAttachmentBlobUrl(a.id)
+      void fetchAttachmentBlobUrl(a.id, a.ref)
+        .then((u) => { setFailed(false); setBlobUrl(u) })
+        .catch(() => setFailed(true))
+      return
+    }
+    setFailed(true)
+  }
+
   const handleClick = async () => {
     if (isImg && src) {
       onPreview(src, a.name)
       return
     }
-    if (!a.ref && !a.id) return
+    const canFetchLive = Boolean(a.ref || (getHub() && a.id))
+    if (!canFetchLive) {
+      if (isImg) {
+        const rec = await loadDraftBlob(a.id)
+        if (rec && typeof URL.createObjectURL === 'function') {
+          const url = URL.createObjectURL(rec.blob)
+          setOwnedLocalUrl(url)
+          setFailed(false)
+          setBlobUrl(url)
+          onPreview(url, a.name)
+          return
+        }
+        toast(t('cx.att.imgLoadFailed'), { tone: 'danger' })
+      }
+      return
+    }
     try {
+      if (isImg && failed) invalidateAttachmentBlobUrl(a.id)
       const url = await fetchAttachmentBlobUrl(a.id, a.ref)
-      if (isImg) { onPreview(url, a.name); return }
+      if (isImg) {
+        setFailed(false)
+        setBlobUrl(url)
+        onPreview(url, a.name)
+        return
+      }
       const link = document.createElement('a')
       link.href = url
       link.download = a.name || 'attachment'
       document.body.appendChild(link)
       link.click()
       link.remove()
-    } catch { /* ignore */ }
+    } catch {
+      toast(t(isImg ? 'cx.att.imgLoadFailed' : 'cx.att.downloadFailed'), { tone: 'danger' })
+    }
   }
 
   return (
-    <button type="button" className="cx-att-chip cx-att-link" onClick={() => void handleClick()} title={a.name}>
-      {src ? <img src={src} alt={a.name} onError={() => setFailed(true)} /> : <FileText size={13} aria-hidden />}
+    <button
+      type="button"
+      className={cx('cx-att-chip cx-att-link', isImg && src && 'is-image', isImg && failed && 'is-error')}
+      onClick={() => void handleClick()}
+      title={isImg && failed ? `${a.name} — ${t('cx.att.imgLoadFailed')}` : a.name}
+    >
+      {src ? <img src={src} alt={a.name} onError={handleImgError} /> : <FileText size={13} aria-hidden />}
       <span className="clamp-1">{a.name}</span>
     </button>
   )
@@ -210,13 +293,13 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
     <div className="chat-msg chat-msg-you" data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
       <UserMessageBubble className="cx-user-bubble">
         {n.attachments?.length ? (
-          <div className="cx-att-row">
+          <div className={cx('cx-att-row', !n.text && 'is-only')}>
             {n.attachments.map((a) => (
               <TranscriptAttachment key={a.id} a={a} onPreview={(url, name) => setPreview({ url, name })} />
             ))}
           </div>
         ) : null}
-        <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} />
+        {n.text ? <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /> : null}
       </UserMessageBubble>
       <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
         {preview && <img src={preview.url} alt={preview.name} className="cx-att-lightbox" />}

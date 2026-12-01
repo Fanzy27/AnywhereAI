@@ -50,11 +50,19 @@ export type ProjectStreamEvent = {
   at?: number
 }
 
+export type AgentPreferencesUpdatedEvent = {
+  type: 'agent_preferences_updated'
+  deviceId: string
+  agentId: string
+  at?: number
+}
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
 type McpChangedListener = (ev: McpChangedEvent) => void
 type ProjectListener = (ev: ProjectStreamEvent) => void
+type AgentPreferencesListener = (ev: AgentPreferencesUpdatedEvent) => void
 export type ResetListener = (seq?: number) => void
 
 const FRAME_TYPES = [
@@ -70,6 +78,7 @@ const FRAME_TYPES = [
   'project_updated',
   'project_archived',
   'project_status_updated',
+  'agent_preferences_updated',
   'closing',
 ] as const
 const OFFLINE_AFTER = 5
@@ -104,6 +113,7 @@ export class ClientEventStream {
   private readonly inboxListeners = new Set<() => void>()
   private readonly mcpListeners = new Set<McpChangedListener>()
   private readonly projectListeners = new Set<ProjectListener>()
+  private readonly agentPrefListeners = new Set<AgentPreferencesListener>()
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
@@ -235,6 +245,8 @@ export class ClientEventStream {
   subscribeMcpChanged(fn: McpChangedListener): () => void { this.mcpListeners.add(fn); return () => { this.mcpListeners.delete(fn) } }
   /** The hub says a project was created, updated, archived, or reported a new statusSummary. */
   subscribeProjects(fn: ProjectListener): () => void { this.projectListeners.add(fn); return () => { this.projectListeners.delete(fn) } }
+  /** The hub says an agent's persisted session defaults (permission / mode / model / effort) changed. */
+  subscribeAgentPreferences(fn: AgentPreferencesListener): () => void { this.agentPrefListeners.add(fn); return () => { this.agentPrefListeners.delete(fn) } }
   /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
   subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
@@ -385,6 +397,16 @@ export class ClientEventStream {
         ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
       }
       for (const fn of this.projectListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'agent_preferences_updated') {
+      const ev: AgentPreferencesUpdatedEvent = {
+        type: 'agent_preferences_updated',
+        deviceId: msg.deviceId,
+        agentId: msg.agentId,
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.agentPrefListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed') return

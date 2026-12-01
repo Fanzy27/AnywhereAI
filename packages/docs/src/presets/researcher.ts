@@ -1,8 +1,9 @@
 import { defaultNavText } from '../navDoc.ts'
 import { F3, md, type PackDef } from './types.ts'
-import { journalSeed, memorySeed, projectSeed } from './shared.ts'
+import { LIFE_NAV_ENTRY, journalSeed, lifeSeed, memorySeed, projectSeed } from './shared.ts'
 
 const jr = journalSeed()
+const lf = lifeSeed()
 const mem = memorySeed()
 const pj = projectSeed('first-paper', { zh: '我的第一篇论文', en: 'My first paper' }, { zh: '写清这篇论文要回答的问题和截止日期。', en: 'State the question this paper answers and its deadline.' })
 
@@ -63,13 +64,17 @@ export const researcher: PackDef = {
   name: { zh: '研究者', en: 'Researcher' },
   description: { zh: '课题与实验归项目，外部文献归知识库；首页突出本周截止、在读与顶层项目。', en: 'Research topics & experiments in Projects, external papers in Knowledge; home highlights deadlines, reading and top-level projects.' },
   persona: { zh: '写论文、做实验、追文献的人：研究生、博士后、研究员。', en: 'People who write papers, run experiments and follow the literature.' },
-  nav: { zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }]) },
+  nav: {
+    zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+    en: defaultNavText('en', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),
+  },
   home: { zh: homeZh, en: homeEn },
   tree: [
     ...mem.tree,
     { path: 'knowledge', type: 'folder', title: { zh: '知识库', en: 'Knowledge' } },
     { path: 'knowledge/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'knowledge/reading-list', type: 'note', title: { zh: '阅读清单', en: 'Reading list' } },
+    ...lf.tree,
     ...jr.tree,
     ...pj.tree,
   ],
@@ -77,6 +82,7 @@ export const researcher: PackDef = {
     ...mem.docs,
     'knowledge/AGENTS.md': { zh: knowledgeGuideZh, en: knowledgeGuideEn },
     'knowledge/reading-list': { zh: readingZh, en: readingEn },
+    ...lf.docs,
     ...jr.docs,
     ...pj.docs,
   },

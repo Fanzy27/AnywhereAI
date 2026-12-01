@@ -5,13 +5,18 @@
  * Integrates seamlessly with `WindowBarContent` and `useWindowBarPanel` so TopStrip divider & resize stay intact.
  */
 import { useMemo, useRef, useState } from 'react'
-import { Check, Maximize2, Minimize2, Shield, X } from 'lucide-react'
+import { Archive, Check, FolderMinus, ListChecks, Maximize2, Minimize2, Shield, X } from 'lucide-react'
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useLang, useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { Dot, IconButton, cx, platformIcon } from '../../ui'
+import { Button, Dot, IconButton, cx, platformIcon } from '../../ui'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { projectsApi } from '../../lib/api/projects'
+import { errText } from '../live/errors'
 import { useLiveProjectBoard } from '../live/useLive'
 import { sessionTitle } from '../chat/sessionTitle'
 import './workbench.css'
@@ -26,6 +31,7 @@ export function ProjectInspector({
   devices,
   visible,
   onOpenSettings,
+  onSessionsChanged,
   go,
 }: {
   project: ProjectView
@@ -34,15 +40,20 @@ export function ProjectInspector({
   devices: readonly Device[]
   visible: boolean
   onOpenSettings: (project: ProjectView) => void
+  onSessionsChanged?: () => void
   go: PageProps['go']
 }) {
   const t = useT()
   const lang = useLang()
+  const { toast } = useStore()
   const panelRef = useRef<HTMLElement>(null)
   useWindowBarPanel(panelRef)
   const [tab, setTab] = useState<ProjectInspectorTab>('sessions')
   const [filter, setFilter] = useState<SessionFilter>('all')
   const [expanded, setExpanded] = useState(false)
+  const [manageMode, setManageMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [mutating, setMutating] = useState(false)
 
   const board = useLiveProjectBoard(project.id, visible)
   const liveProject = board.data?.project ?? project
@@ -103,6 +114,62 @@ export function ProjectInspector({
     if (filter === 'waiting') return childSessions.filter((s) => s.state === 'waiting_user' || s.pendingCount > 0)
     return childSessions
   }, [childSessions, filter])
+
+  const importedDeviceSessions = useMemo(
+    () => childSessions.filter((s) => s.startedBy === 'device'),
+    [childSessions],
+  )
+
+  const toggleSelect = (sid: string) => {
+    setSelectedIds((cur) => {
+      const next = new Set(cur)
+      if (next.has(sid)) next.delete(sid)
+      else next.add(sid)
+      return next
+    })
+  }
+
+  const removeSessions = async (ids: readonly string[], action: 'detach' | 'archive') => {
+    if (mutating || ids.length === 0) return
+    setMutating(true)
+    let ok = 0
+    let fail = 0
+    let lastErr = ''
+    try {
+      for (const sid of ids) {
+        try {
+          if (action === 'detach') {
+            await projectsApi.setSessionProject(sid, { projectId: null, pin: 'detached' })
+          } else {
+            await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/archive`, {})
+          }
+          ok++
+        } catch (e) {
+          fail++
+          lastErr = errText(t, isApiError(e) ? e.code : 'E_INTERNAL')
+        }
+      }
+      if (ok > 0) {
+        toast(
+          action === 'detach'
+            ? t('projects.inspector.detachedToast', { n: ok })
+            : t('projects.inspector.archivedToast', { n: ok }),
+          { tone: fail > 0 ? 'default' : 'ok' },
+        )
+        setSelectedIds((cur) => {
+          const next = new Set(cur)
+          for (const id of ids) next.delete(id)
+          return next
+        })
+        await board.refresh().catch(() => undefined)
+        onSessionsChanged?.()
+      } else if (lastErr) {
+        toast(lastErr, { tone: 'danger' })
+      }
+    } finally {
+      setMutating(false)
+    }
+  }
 
   const deviceAgentNames = useMemo(() => {
     const fromBoard = board.data?.agents.map((a) => a.name ?? a.id).filter(Boolean) ?? []
@@ -186,23 +253,88 @@ export function ProjectInspector({
               <p className="prj-insp-summary">{summaryText}</p>
             </div>
 
-            <div className="prj-insp-filters" role="group" aria-label={t('projects.inspector.filterLabel')}>
-              {([
-                ['all', t('projects.inspector.filterAll')],
-                ['running', t('projects.inspector.filterRunning')],
-                ['waiting', t('projects.inspector.filterWaiting')],
-              ] as const).map(([k, label]) => (
+            <div className="prj-insp-filters-row">
+              <div className="prj-insp-filters" role="group" aria-label={t('projects.inspector.filterLabel')}>
+                {([
+                  ['all', t('projects.inspector.filterAll')],
+                  ['running', t('projects.inspector.filterRunning')],
+                  ['waiting', t('projects.inspector.filterWaiting')],
+                ] as const).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={cx('prj-insp-chip', filter === k && 'is-active')}
+                    aria-pressed={filter === k}
+                    onClick={() => setFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {childSessions.length > 0 && (
                 <button
-                  key={k}
                   type="button"
-                  className={cx('prj-insp-chip', filter === k && 'is-active')}
-                  aria-pressed={filter === k}
-                  onClick={() => setFilter(k)}
+                  className={cx('prj-insp-manage-btn', manageMode && 'is-active')}
+                  onClick={() => {
+                    setManageMode((v) => {
+                      if (v) setSelectedIds(new Set())
+                      return !v
+                    })
+                  }}
                 >
-                  {label}
+                  <ListChecks size={13} aria-hidden />
+                  <span>{manageMode ? t('common.done') : t('projects.inspector.manage')}</span>
                 </button>
-              ))}
+              )}
             </div>
+
+            {manageMode && childSessions.length > 0 && (
+              <div className="prj-insp-bulk-bar">
+                <div className="prj-insp-bulk-picks">
+                  <button
+                    type="button"
+                    className="prj-insp-bulk-link"
+                    disabled={mutating}
+                    onClick={() => {
+                      if (selectedIds.size === filteredSessions.length) setSelectedIds(new Set())
+                      else setSelectedIds(new Set(filteredSessions.map((s) => s.id)))
+                    }}
+                  >
+                    {selectedIds.size === filteredSessions.length ? t('chat.import.clearSel') : t('chat.import.selectAll')}
+                  </button>
+                  {importedDeviceSessions.length > 0 && (
+                    <button
+                      type="button"
+                      className="prj-insp-bulk-link"
+                      disabled={mutating}
+                      onClick={() => setSelectedIds(new Set(importedDeviceSessions.map((s) => s.id)))}
+                    >
+                      {t('projects.inspector.selectImported', { n: importedDeviceSessions.length })}
+                    </button>
+                  )}
+                </div>
+                <div className="prj-insp-bulk-actions">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={FolderMinus}
+                    disabled={mutating || selectedIds.size === 0}
+                    onClick={() => void removeSessions([...selectedIds], 'detach')}
+                  >
+                    {t('projects.inspector.bulkDetach', { n: selectedIds.size })}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    icon={Archive}
+                    disabled={mutating || selectedIds.size === 0}
+                    onClick={() => void removeSessions([...selectedIds], 'archive')}
+                  >
+                    {t('projects.inspector.bulkArchive', { n: selectedIds.size })}
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <div className="prj-insp-list">
               {filteredSessions.length === 0 ? (
@@ -210,39 +342,81 @@ export function ProjectInspector({
               ) : (
                 filteredSessions.map((s) => {
                   const waiting = s.state === 'waiting_user' || s.pendingCount > 0
+                  const checked = selectedIds.has(s.id)
                   const byLabel = s.startedBy === 'chief'
                     ? t('projects.inspector.byKeeper')
                     : s.startedBy === 'device'
                       ? t('chat.by.device')
                       : t('chat.by.you')
                   return (
-                    <button
+                    <div
                       key={s.id}
-                      type="button"
-                      className={cx('prj-insp-session', waiting && 'is-waiting')}
-                      onClick={() => go('chat', s.id)}
+                      className={cx('prj-insp-session', waiting && 'is-waiting', checked && 'is-selected')}
                     >
-                      <div className="prj-insp-session-top">
-                        <span className="prj-insp-session-title">{sessionTitle(s.title, t)}</span>
-                        <span className="prj-insp-session-time">{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</span>
-                      </div>
-                      <div className="prj-insp-session-meta">
-                        <span>{s.agentName}</span>
-                        <span>·</span>
-                        <span>{byLabel}</span>
-                        {s.state === 'running' && (
-                          <>
-                            <span>·</span>
-                            <span className="prj-insp-state-run">{t('chat.s.running')}</span>
-                          </>
+                      {manageMode && (
+                        <input
+                          type="checkbox"
+                          className="prj-insp-session-check"
+                          checked={checked}
+                          disabled={mutating}
+                          aria-label={sessionTitle(s.title, t)}
+                          onChange={() => toggleSelect(s.id)}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="prj-insp-session-main"
+                        onClick={() => {
+                          if (manageMode) toggleSelect(s.id)
+                          else go('chat', s.id)
+                        }}
+                      >
+                        <div className="prj-insp-session-top">
+                          <span className="prj-insp-session-title">{sessionTitle(s.title, t)}</span>
+                          <span className="prj-insp-session-time">{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</span>
+                        </div>
+                        <div className="prj-insp-session-meta">
+                          <span>{s.agentName}</span>
+                          <span>·</span>
+                          <span>{byLabel}</span>
+                          {s.state === 'running' && (
+                            <>
+                              <span>·</span>
+                              <span className="prj-insp-state-run">{t('chat.s.running')}</span>
+                            </>
+                          )}
+                        </div>
+                        {(s.preview || waiting) && (
+                          <div className={cx('prj-insp-session-preview', waiting && 'is-waiting')}>
+                            {waiting && !s.preview ? t('chat.s.waiting') : s.preview}
+                          </div>
                         )}
-                      </div>
-                      {(s.preview || waiting) && (
-                        <div className={cx('prj-insp-session-preview', waiting && 'is-waiting')}>
-                          {waiting && !s.preview ? t('chat.s.waiting') : s.preview}
+                      </button>
+                      {!manageMode && (
+                        <div className="prj-insp-session-acts">
+                          <button
+                            type="button"
+                            className="prj-insp-row-act"
+                            title={t('projects.menu.detachSession')}
+                            aria-label={t('projects.menu.detachSession')}
+                            disabled={mutating}
+                            onClick={(e) => { e.stopPropagation(); void removeSessions([s.id], 'detach') }}
+                          >
+                            <FolderMinus size={13} aria-hidden />
+                          </button>
+                          <button
+                            type="button"
+                            className="prj-insp-row-act is-danger"
+                            title={t('projects.inspector.archiveSession')}
+                            aria-label={t('projects.inspector.archiveSession')}
+                            disabled={mutating}
+                            onClick={(e) => { e.stopPropagation(); void removeSessions([s.id], 'archive') }}
+                          >
+                            <Archive size={13} aria-hidden />
+                          </button>
                         </div>
                       )}
-                    </button>
+                    </div>
                   )
                 })
               )}

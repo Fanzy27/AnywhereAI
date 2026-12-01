@@ -135,3 +135,63 @@ test('queue: get and update modify queued text and increment revision; missing i
   assert.equal(q.update('77777777-7777-4777-8777-000000000001', 'nope'), false)
   assert.equal(q.get('77777777-7777-4777-8777-000000000001'), undefined)
 })
+
+test('queue delivery semantics: interrupt steers when steer=true, rejects E_INTERRUPT_UNSUPPORTED when steer=false (never silent queue), and supports explicit stopAndSend', async () => {
+  // 1) Idle + when='interrupt' immediately prompts (no spurious queuing)
+  const qIdle = new SessionQueue()
+  const idleSess = makeSession({ state: 'idle', canSteer: false })
+  const rIdle = await qIdle.deliver({ text: 'start immediately', when: 'interrupt', inputId: '88888888-8888-4888-8888-000000000001' }, idleSess)
+  assert.equal(rIdle.landed, 'prompt')
+  assert.equal(rIdle.mode, 'interrupt')
+  assert.deepEqual(idleSess.prompts, ['start immediately'])
+
+  // 2) Running + canSteer=true (Claude/Codex) + when='interrupt' -> real steer, no cancel
+  let steerCancels = 0
+  const steerSess = makeSession({ state: 'running', canSteer: true })
+  steerSess.cancel = async () => { steerCancels++ }
+  const qSteer = new SessionQueue()
+  const rSteer = await qSteer.deliver({ text: 'redirect mid-turn', when: 'interrupt', inputId: '88888888-8888-4888-8888-000000000002' }, steerSess)
+  assert.equal(rSteer.landed, 'steer')
+  assert.equal(rSteer.mode, 'interrupt')
+  assert.equal(rSteer.interrupted, true)
+  assert.deepEqual(steerSess.steers, ['redirect mid-turn'])
+  assert.equal(steerCancels, 0, 'steer=true agent must steer instead of cancelling')
+
+  // 3) Running + canSteer=false (Antigravity) + when='interrupt' without stopAndSend -> E_INTERRUPT_UNSUPPORTED, NEVER queued or cancelled
+  let agyCancels = 0
+  const agySess = makeSession({ state: 'running', canSteer: false })
+  agySess.cancel = async () => { agyCancels++ }
+  const qAgy = new SessionQueue()
+  const rAgy = await qAgy.deliver({ text: 'urgent reminder', when: 'interrupt', inputId: '88888888-8888-4888-8888-000000000003' }, agySess)
+  assert.equal(rAgy.landed, 'rejected')
+  assert.equal(rAgy.code, 'E_INTERRUPT_UNSUPPORTED')
+  assert.equal(qAgy.size(), 0, 'must NOT silently queue when interrupt is unsupported')
+  assert.equal(agyCancels, 0, 'must NOT silently cancel without stopAndSend=true')
+
+  // 4) Running + canSteer=false + explicit after_turn -> queues normally without cancelling
+  const rQueue = await qAgy.deliver({ text: 'queued follow-up', when: 'after_turn', inputId: '88888888-8888-4888-8888-000000000004' }, agySess)
+  assert.equal(rQueue.landed, 'queue')
+  assert.equal(rQueue.mode, 'queue')
+  assert.equal(qAgy.size(), 1)
+  assert.equal(agyCancels, 0)
+
+  // 5) Running + canSteer=false + explicit stopAndSend=true -> cancels current turn and places message at queue front
+  const rStopSend = await qAgy.deliver({ text: 'stop and do this first', when: 'interrupt', stopAndSend: true, inputId: '88888888-8888-4888-8888-000000000005' }, agySess)
+  assert.equal(rStopSend.landed, 'queue')
+  assert.equal(rStopSend.mode, 'interrupt')
+  assert.equal(rStopSend.interrupted, true)
+  assert.equal(rStopSend.stopAndSent, true)
+  assert.equal(agyCancels, 1)
+  assert.equal(qAgy.size(), 2)
+  assert.equal(qAgy.peek()?.text, 'stop and do this first', 'stopAndSend entry jumps ahead of normal queued items')
+  assert.equal(qAgy.peek()?.interruptRequested, true)
+
+  // 6) Flushing drained items MUST bump queue revision so Hub accepts the emptied queue snapshot
+  const revBeforeFlush = qAgy.rev()
+  const agyIdle = makeSession({ state: 'idle', canSteer: false })
+  const flushed = await qAgy.flush(agyIdle)
+  assert.equal(flushed, 2)
+  assert.equal(qAgy.size(), 0)
+  assert.deepEqual(agyIdle.prompts, ['stop and do this first', 'queued follow-up'])
+  assert.ok(qAgy.rev() > revBeforeFlush, 'drain/flush must increment queue revision so Hub does not drop the updated queue')
+})

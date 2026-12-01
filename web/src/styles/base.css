@@ -22,7 +22,7 @@ code, kbd, pre { font-family: var(--mono); }
 :focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 42%, transparent); outline-offset: 2px; border-radius: var(--r-control); }
 ::selection { background: color-mix(in srgb, var(--terra) 20%, transparent); }
 :root[data-accent]:not([data-accent="ink"]) ::selection { background: color-mix(in srgb, var(--accent) 20%, transparent); }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; pointer-events: none; }
 .muted { color: var(--text-2); }
 .faint { color: var(--text-3); }
 .num { font-variant-numeric: tabular-nums; }

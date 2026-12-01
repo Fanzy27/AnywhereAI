@@ -54,6 +54,9 @@ export class ChiefService {
     this.proactivity = new ProactivitySettings(o.hub.db, o.log, this.now)
     this.rules = new Rules(o.hub.db, o.log, this.now)
     this.wakes = new ChiefWakes(o.hub.db, o.log, this.now, this.proactivity)
+    this.proactivity.onChange(async (next) => {
+      await this.wakes.reconcileQuietQueue(next)
+    })
     this.events.setSink((ev) => {
       const track = (p: Promise<unknown>): void => {
         const wrapped = p.then(() => undefined, () => undefined)

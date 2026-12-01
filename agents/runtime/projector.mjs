@@ -5,7 +5,7 @@ import { nativeQuestionReply, canonicalizeToolStart, deriveDiffs, boundText } fr
 const KNOWN_EVENT_TYPES = new Set([
   'user/message', 'turn/start', 'assistant/message', 'assistant/attempt', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
   'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end',
-  'command/run', 'command/done', 'plan/mode',
+  'command/run', 'command/done', 'plan/mode', 'request/context',
 ])
 /**
  * DSH core + plugin events that are runtime bookkeeping, not conversation:
@@ -15,7 +15,7 @@ const KNOWN_EVENT_TYPES = new Set([
  * requests; rendering each one as a row (the old fallback) spammed the transcript.
  */
 const QUIET_EVENT_TYPES = new Set([
-  'step/start', 'step/end', 'request/header', 'request/context', 'system/message', 'developer/message',
+  'step/start', 'step/end', 'request/header', 'system/message', 'developer/message',
   'session/end-seed', 'agent/inbox/spliced', 'model/selection', 'sandbox/mode', 'agent-preset/selected',
   'job/registered', 'job/settled', 'image/offload',
   'session/title', 'session/title-llm-request', 'todo/write', 'working-directory/change',
@@ -53,18 +53,29 @@ export function attachmentsOf(content) {
   const out = []
   for (const b of content) {
     if (!b || typeof b !== 'object') continue
-    if (b.type === 'image' && b.attachment && typeof b.attachment === 'object') {
-      const att = b.attachment
-      const id = String(att.attachmentId ?? att.id ?? `img-${out.length + 1}`).slice(0, 200)
-      const name = String(att.name || 'image').slice(0, 500)
-      const size = typeof att.bytes === 'number' && att.bytes >= 0 ? att.bytes : (typeof att.size === 'number' && att.size >= 0 ? att.size : undefined)
-      out.push({
-        id,
-        name,
-        kind: 'image',
-        ...(typeof att.mediaType === 'string' && att.mediaType !== '' ? { mediaType: att.mediaType.slice(0, 100) } : {}),
-        ...(size !== undefined ? { size } : {}),
-      })
+    if (b.type === 'image') {
+      if (b.attachment && typeof b.attachment === 'object') {
+        const att = b.attachment
+        const id = String(att.attachmentId ?? att.id ?? `img-${out.length + 1}`).slice(0, 200)
+        const name = String(att.name || 'image').slice(0, 500)
+        const size = typeof att.bytes === 'number' && att.bytes >= 0 ? att.bytes : (typeof att.size === 'number' && att.size >= 0 ? att.size : undefined)
+        out.push({
+          id,
+          name,
+          kind: 'image',
+          ...(typeof att.mediaType === 'string' && att.mediaType !== '' ? { mediaType: att.mediaType.slice(0, 100) } : {}),
+          ...(size !== undefined ? { size } : {}),
+        })
+      } else if (typeof b.data === 'string' || typeof b.mediaType === 'string' || typeof b.url === 'string') {
+        const id = String(b.id ?? `img-${out.length + 1}`).slice(0, 200)
+        const name = String(b.name || 'image').slice(0, 500)
+        out.push({
+          id,
+          name,
+          kind: 'image',
+          ...(typeof b.mediaType === 'string' && b.mediaType !== '' ? { mediaType: b.mediaType.slice(0, 100) } : {}),
+        })
+      }
     } else if (b.type === 'file' && b.attachment && typeof b.attachment === 'object') {
       const att = b.attachment
       const id = String(att.attachmentId ?? att.id ?? `file-${out.length + 1}`).slice(0, 200)
@@ -107,6 +118,18 @@ function extractCleanedUserText(content, maxStripCount) {
   return out
 }
 const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
+const finiteNonNeg=(v)=>{const n=Number(v);return Number.isFinite(n)&&n>=0?n:0}
+const finitePos=(v)=>{const n=Number(v);return Number.isFinite(n)&&n>0?Math.round(n):undefined}
+function extractAssistantUsage(d){
+  if(d?.usage&&typeof d.usage==='object')return d.usage
+  if(Array.isArray(d?.stream)){
+    for(let i=d.stream.length-1;i>=0;i--){
+      const chunk=d.stream[i]
+      if(chunk?.type==='usage'&&chunk.usage&&typeof chunk.usage==='object')return chunk.usage
+    }
+  }
+  return undefined
+}
 export class DshProjector {
   constructor(emit) {
     this.emit = emit; this.attempt = undefined; this.text = ''; this.reasoning = ''
@@ -122,6 +145,8 @@ export class DshProjector {
     this.suppressedCommandIds = new Set()
     /** Last projected planMode from `plan/mode` events. */
     this.lastPlanMode = undefined
+    /** Latest context window size from `request/context` or host session seed. */
+    this.contextWindow = undefined
     /** Current DSH turn (from `turn/start`); used to keep native attempt ids unique across turns. */
     this.turn = 0
     /** Unknown event types already reported for this session: one row per kind, never one per occurrence. */
@@ -152,6 +177,10 @@ export class DshProjector {
   }
   syncPlanMode(planMode) {
     if (typeof planMode === 'boolean') this.lastPlanMode = planMode
+  }
+  syncContextWindow(contextWindow) {
+    const cw = finitePos(contextWindow)
+    if (cw !== undefined) this.contextWindow = cw
   }
   notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
@@ -220,8 +249,9 @@ export class DshProjector {
         })
         return
       }
-      if (rawInput !== '' || nativeAtts.length > 0) {
-        const expected = source === undefined || source === 'user' ? this.expectedInput : undefined
+      const pendingExpected = source === undefined || source === 'user' ? this.expectedInput : undefined
+      if (rawInput !== '' || nativeAtts.length > 0 || (pendingExpected?.attachments?.length ?? 0) > 0) {
+        const expected = pendingExpected
         if (expected) this.expectedInput = undefined
         let matched = expected !== undefined && (expected.text === rawInput || expected.text.trim() === rawInput.trim())
         let resolvedInput = rawInput
@@ -251,15 +281,45 @@ export class DshProjector {
         })
       }
     }
+    if (event.type === 'request/context') {
+      this.syncContextWindow(d.contextWindow)
+      return
+    }
     if (event.type === 'turn/start') { this.running = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
     if (event.type === 'assistant/message') {
       const id = this.messageId || String(this.turn) + ':' + String(d.message?.id ?? `dsh-${event.seq ?? this.lastSeq}`)
       this.reconcile(textOf(d.message?.content), this.text, 'text_delta', id)
       this.reconcile(textOf(d.message?.content, 'reasoning'), this.reasoning, 'reasoning', id)
       this.text = ''; this.reasoning = ''; this.attempt = undefined; this.messageId = ''
-      if (d.usage) {
-        const u = d.usage
-        this.emit({ kind: 'usage', usage: { tokens: { input: Number(u.inputTokens ?? 0), output: Number(u.outputTokens ?? 0), ...(u.cacheReadTokens ? { cacheRead: Number(u.cacheReadTokens) } : {}), ...(u.cacheWriteTokens ? { cacheWrite: Number(u.cacheWriteTokens) } : {}) } } })
+      const u = extractAssistantUsage(d)
+      if (u) {
+        const input = finiteNonNeg(u.inputTokens)
+        const output = finiteNonNeg(u.outputTokens)
+        const cacheRead = finiteNonNeg(u.cacheReadTokens)
+        const cacheWrite = finiteNonNeg(u.cacheWriteTokens)
+        const reasoning = finiteNonNeg(u.reasoningTokens)
+        // DSH TokenUsage counts are disjoint: inputTokens excludes cached reads/writes,
+        // so prompt occupancy matches DSH token-meter's `inputTokens + cacheReadTokens + cacheWriteTokens`.
+        const contextTokens = input + cacheRead + cacheWrite
+        const cw = finitePos(d.contextWindow) ?? finitePos(this.contextWindow)
+        const percent = cw !== undefined && contextTokens > 0
+          ? Math.min(100, Math.round((contextTokens / cw) * 1000) / 10)
+          : null
+        if (contextTokens > 0 || output > 0) {
+          this.emit({
+            kind: 'usage',
+            usage: {
+              ...(contextTokens > 0 ? { context: { tokens: contextTokens, contextWindow: cw ?? null, percent } } : {}),
+              tokens: {
+                input,
+                output,
+                ...(reasoning > 0 ? { reasoning } : {}),
+                ...(cacheRead > 0 ? { cacheRead } : {}),
+                ...(cacheWrite > 0 ? { cacheWrite } : {}),
+              },
+            },
+          })
+        }
       }
     }
     if (event.type === 'assistant/attempt' && this.attempt !== undefined) { this.notice('E_DSH_ATTEMPT_FAILED'); this.attempt = undefined; this.text = ''; this.reasoning = '' }

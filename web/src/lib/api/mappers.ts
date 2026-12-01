@@ -3,11 +3,11 @@
  * Hub shapes: GET /devices, /agents, /sessions (server/core/src/http/server.ts); SessionMeta in packages/protocol/src/session.ts.
  */
 import type {
-  Agent, AgentState, Device, DeviceState, InboxItem, McpEligibleAgent, Platform,
+  Agent, AgentPreferences, AgentState, Device, DeviceState, InboxItem, McpEligibleAgent, Platform,
   ProjectAutonomyMode, ProjectBoard, ProjectPermission, ProjectPin, ProjectStats, ProjectStatus, ProjectStatusMeta, ProjectView,
   Session, Task, TaskState, Tier,
 } from '../../data/types'
-import type { AgentModeDecl, SessionMeta, SlashCommandDecl } from './protocol'
+import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, DeliveryMode, SessionMeta, SlashCommandDecl } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
@@ -28,7 +28,7 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; compact?: boolean; steer?: boolean; commands?: boolean; skills?: boolean; planMode?: boolean } }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -77,16 +77,55 @@ export type { HubBotEntry }
 export function mapMcpEligibleAgents(bots: readonly HubBotEntry[], monitorAgentId?: string | null): McpEligibleAgent[] {
   return filterEligibleMcpBots(bots, monitorAgentId)
 }
+function parseAgentPreferences(raw: unknown): AgentPreferences | undefined {
+  if (!isObj(raw)) return undefined
+  const permRaw = str(raw.permissionMode)
+  const permissionMode = permRaw === 'read' || permRaw === 'write' || permRaw === 'full' ? permRaw : undefined
+  const modeId = str(raw.modeId)
+  const model = str(raw.model)
+  const effort = str(raw.effort)
+  const updatedAt = num(raw.updatedAt)
+  if (!permissionMode && !modeId && !model && !effort) return undefined
+  return {
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(modeId ? { modeId } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+  }
+}
+
+export function deriveAgentDelivery(a: Pick<HubAgent, 'capabilities' | 'delivery'>): AgentDeliveryCapabilities {
+  if (a.delivery && Array.isArray(a.delivery.modes)) return a.delivery
+  const interrupt = a.capabilities?.steer === true
+  const queue = a.capabilities?.queue?.supported !== false
+  const askModes: AskMode[] = []
+  for (const m of a.capabilities?.ask ?? []) {
+    if (!askModes.includes(m)) askModes.push(m)
+  }
+  if (!askModes.includes('digest')) askModes.push('digest')
+  const modes: DeliveryMode[] = [
+    ...(interrupt ? (['interrupt'] as const) : []),
+    ...(queue ? (['queue'] as const) : []),
+    'ask',
+  ]
+  return { modes, interrupt, queue, ask: true, askModes, stopAndSend: !interrupt }
+}
+
 export function mapAgent(a: HubAgent): Agent {
   const rt = a.engine?.runtime ?? 'agent'
   const kind: Agent['kind'] = a.kind === 'device-bot' ? 'device-bot' : a.kind === 'external' ? 'external' : a.kind === 'server-bot' ? 'server-bot' : a.kind === 'super' ? 'super' : 'cli'
   const fallbackRole = [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' ')
+  const preferences = parseAgentPreferences(a.preferences)
+  const defaultPermission = preferences?.permissionMode ?? a.defaultPermission
+  const delivery = (a.delivery || a.capabilities) ? deriveAgentDelivery(a) : undefined
   return {
     id: uiAgentId(a.deviceId, a.id), name: a.name ?? rt, role: a.role ?? fallbackRole, kind, deviceId: a.deviceId, ...(a.deviceName ? { deviceName: a.deviceName } : {}),
     ...(a.projectId ? { projectId: a.projectId } : {}),
     // Older/partial `/agents` payloads omit deviceOnline; only an explicit false means offline.
     state: a.deviceOnline === false ? 'offline' : (READINESS[a.state] ?? 'idle'),
-    ...(a.defaultPermission ? { defaultPermission: a.defaultPermission } : {}),
+    ...(defaultPermission ? { defaultPermission } : {}),
+    ...(preferences ? { preferences } : {}),
     // Engine id (`claude`, `codex`, `dsh`, `antigravity`, …): the key into the native permission-mode table.
     ...(a.engine?.runtime ? { runtime: a.engine.runtime } : {}),
     // Display-only: the model the device says the agent currently runs. The *switchable* choices come from
@@ -95,6 +134,7 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.fork ? { fork: a.capabilities.fork } : {}),
     ...(a.capabilities?.compact !== undefined ? { compact: a.capabilities.compact } : {}),
     ...(a.capabilities?.steer !== undefined ? { steer: a.capabilities.steer } : {}),
+    ...(delivery ? { askModes: delivery.askModes, delivery } : {}),
     ...(a.capabilities?.commands !== undefined ? { commands: a.capabilities.commands } : {}),
     ...(a.capabilities?.skills !== undefined ? { skills: a.capabilities.skills } : {}),
     ...(a.capabilities?.planMode !== undefined ? { planMode: a.capabilities.planMode } : {}),
@@ -288,15 +328,15 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
       id: `acc:${a.id}`,
       kind: 'confirm',
       urgency: 'pending',
-      title: a.summary?.trim() || a.proposalId,
-      why: '',
-      impact: [],
+      title: a.title?.trim() || a.summary?.trim() || a.proposalId || a.id,
+      why: a.context?.trim() || a.summary?.trim() || '',
+      impact: a.criteria ?? [],
       external: false,
       reversible: true,
       confidence: 'sure',
-      source: { source: a.proposalId, at, quote: a.summary ?? '' },
+      source: { source: a.ownerName ?? a.projectName ?? a.proposalId ?? 'Anywhere', at, quote: a.summary ?? '' },
       createdAt: at,
-      agentId: '',
+      agentId: a.ownerAgentId ?? '',
     })
   }
   return out

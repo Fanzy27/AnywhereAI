@@ -8,6 +8,16 @@ import { getHub } from './hub'
 
 export type ReportKind = 'morning_brief' | 'evening_brief' | 'daily_digest' | 'weekly_review' | 'monthly_review'
 export type ReportScopeKind = 'daily' | 'weekly' | 'monthly'
+export type ReportHandoffStatus =
+  | 'acked'
+  | 'delivered'
+  | 'pending'
+  | 'deferred'
+  | 'expired'
+  | 'failed'
+  | 'dropped'
+  | 'skipped'
+  | 'missing'
 
 export interface DocUpdateRef {
   path: string
@@ -15,7 +25,17 @@ export interface DocUpdateRef {
   change_summary?: string
 }
 
-export interface ReportWorkerRun {
+export interface ReportHandoffFields {
+  handoffWakeId?: number | null
+  handoffStatus?: ReportHandoffStatus | null
+  handoffError?: string | null
+  handoffAttempts?: number
+  handoffAvailableAt?: number | null
+  handoffAckedAt?: number | null
+  canRetryHandoff?: boolean
+}
+
+export interface ReportWorkerRun extends ReportHandoffFields {
   id: string
   reportKind: ReportKind
   periodKey: string
@@ -42,7 +62,7 @@ export interface ReportWorkerSummary {
   runs: ReportWorkerRun[]
 }
 
-export interface RecentReportItem {
+export interface RecentReportItem extends ReportHandoffFields {
   id: string
   scopeKey: string
   scopeKind: ReportScopeKind
@@ -57,6 +77,10 @@ export interface RecentReportItem {
   startedAt: number
   deliveredAt: number | null
   error: string | null
+}
+
+export async function retryReportHandoff(runId: string): Promise<{ ok: true; run_id: string; wake_id: number; handoff_status: string }> {
+  return hubClient.post<{ ok: true; run_id: string; wake_id: number; handoff_status: string }>(`/api/v1/reports/${encodeURIComponent(runId)}/retry-handoff`)
 }
 
 export async function fetchReportWorkers(filter: {

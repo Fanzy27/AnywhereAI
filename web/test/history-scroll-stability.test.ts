@@ -285,3 +285,266 @@ test('sessionStore: revealOlder awaits in-flight prefetchOlder without duplicate
     else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage })
   }
 })
+
+test('sessionStore: LRU eviction re-hydrates full persisted window + carry, and applySnapshot never flips hasMoreBefore=false back to true', async () => {
+  const kv = new Map<string, string>()
+  const origStorage = (globalThis as { localStorage?: unknown }).localStorage
+  const origWindow = (globalThis as { window?: unknown }).window
+  const origFetch = globalThis.fetch
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { dispatchEvent: () => true, addEventListener: () => {}, removeEventListener: () => {} },
+  })
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => kv.get(k) ?? null,
+      setItem: (k: string, v: string) => { kv.set(k, v) },
+      removeItem: (k: string) => { kv.delete(k) },
+      clear: () => { kv.clear() },
+      key: (i: number) => [...kv.keys()][i] ?? null,
+      get length() { return kv.size },
+    },
+  })
+
+  try {
+    const sid = 'ses_lru_cache'
+    let s = 1
+    const allEvents: any[] = []
+    for (let t = 1; t <= 12; t++) {
+      allEvents.push({ sessionId: sid, seq: s++, kind: 'user_message', input: `q${t}`, inputId: `u_${t}`, evidence: 'acknowledged', agentPath: [], receivedAt: 1_700_000_000_000 + s * 100 })
+      allEvents.push({ sessionId: sid, seq: s++, kind: 'turn_started', turn: t, agentPath: [], receivedAt: 1_700_000_000_000 + s * 100 })
+      for (let d = 0; d < 50; d++) {
+        allEvents.push({ sessionId: sid, seq: s++, kind: 'text_delta', text: 'x', messageId: `m_${t}`, agentPath: [], receivedAt: 1_700_000_000_000 + s * 100 })
+      }
+      allEvents.push({ sessionId: sid, seq: s++, kind: 'turn_ended', turn: t, outcome: { kind: 'completed' }, agentPath: [], receivedAt: 1_700_000_000_000 + s * 100 })
+    }
+
+    let historyCalls = 0
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const u = new URL(url)
+      if (u.pathname.endsWith('/snapshot')) {
+        const limit = Number(u.searchParams.get('limit') ?? '500')
+        const slice = allEvents.slice(-limit)
+        return new Response(JSON.stringify({
+          session: { id: sid, agentId: 'agent-1', title: 'LRU Cache', state: 'idle', startedBy: 'you', writes: true, createdAt: 1_700_000_000_000, lastAt: 1_700_000_099_000, lastSeq: allEvents[allEvents.length - 1]!.seq },
+          events: slice,
+          asOfSeq: allEvents[allEvents.length - 1]!.seq,
+          cursor: `seq:${allEvents[allEvents.length - 1]!.seq}`,
+          hasMoreBefore: slice[0]!.seq > allEvents[0]!.seq,
+          oldestOrderSeq: slice[0]!.seq,
+          pendingRequests: [],
+          serverTime: Date.now(),
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (u.pathname.endsWith('/history')) {
+        historyCalls++
+        const before = Number(u.searchParams.get('beforeOrderSeq'))
+        const limit = Number(u.searchParams.get('limit') ?? '500')
+        const slice = allEvents.filter((e) => e.seq < before).slice(-limit)
+        const hasMore = slice.length > 0 && slice[0]!.seq > allEvents[0]!.seq
+        return new Response(JSON.stringify({
+          sessionId: sid,
+          events: slice,
+          hasMore,
+          nextBeforeOrderSeq: hasMore ? slice[0]!.seq : null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+
+    const { store, setHub, clearHub, stableHubKey } = await loadStoreBundle('lru-cache-hydration')
+    const hub = { url: 'http://hub.local', token: 'tok_lru_cache' }
+    setHub(hub)
+    const hk = stableHubKey(hub)
+
+    // 1. Open session and scroll all the way to seq 1 (all 12 turns revealed)
+    await store.ensureSnapshot(hk, sid, { history: false })
+    while (store.storeGet(hk, sid)!.hasMoreBefore) {
+      await store.revealOlder(hk, sid)
+    }
+    const beforeEvict = store.storeGet(hk, sid)!
+    assert.equal(beforeEvict.events[0]!.seq, 1, 'loaded down to seq 1')
+    assert.equal(beforeEvict.hasMoreBefore, false)
+    assert.equal(beforeEvict.events.length, allEvents.length)
+
+    // 2. Evict `ses_lru_cache` from in-memory LRU by touching > STORE_LRU other sessions
+    for (let i = 0; i < store.STORE_LRU + 5; i++) {
+      store.storeEnsure(hk, `other_ses_${i}`)
+    }
+    assert.equal(store.storeGet(hk, sid), undefined, 'session was evicted from memory LRU')
+
+    // 3. Re-enter session: hydrateFromCache MUST restore ALL 12 turns (seq 1..end) and applySnapshot MUST keep hasMoreBefore=false!
+    const historyCallsBeforeReopen = historyCalls
+    await store.hydrateFromCache(hk, sid)
+    const afterHydrate = store.storeGet(hk, sid)!
+    assert.equal(afterHydrate.events.length, allEvents.length, 'evicted session must re-hydrate full cached history from local storage')
+    assert.equal(afterHydrate.events[0]!.seq, 1)
+    assert.equal(afterHydrate.hasMoreBefore, false)
+
+    await store.ensureSnapshot(hk, sid, { history: false })
+    const afterRevalidate = store.storeGet(hk, sid)!
+    assert.equal(afterRevalidate.events.length, allEvents.length, 'snapshot revalidation must preserve all cached turns')
+    assert.equal(afterRevalidate.hasMoreBefore, false, 'snapshot with snap.hasMoreBefore=true must NOT flip cached hasMoreBefore=false back to true')
+    assert.equal(historyCalls, historyCallsBeforeReopen, 'reopening a fully cached session must make 0 /history requests')
+
+    store.storeClear()
+    clearHub()
+  } finally {
+    globalThis.fetch = origFetch
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow })
+    if (origStorage === undefined) delete (globalThis as { localStorage?: unknown }).localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage })
+  }
+})
+
+test('sessionStore: first open loads full latest turn query (>3000 events) and revealOlder pages strictly by turns (5 full turns >4000 events)', async () => {
+  const kv = new Map<string, string>()
+  const origStorage = (globalThis as { localStorage?: unknown }).localStorage
+  const origWindow = (globalThis as { window?: unknown }).window
+  const origFetch = globalThis.fetch
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { dispatchEvent: () => true, addEventListener: () => {}, removeEventListener: () => {} },
+  })
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => kv.get(k) ?? null,
+      setItem: (k: string, v: string) => { kv.set(k, v) },
+      removeItem: (k: string) => { kv.delete(k) },
+      clear: () => { kv.clear() },
+      key: (i: number) => [...kv.keys()][i] ?? null,
+      get length() { return kv.size },
+    },
+  })
+
+  try {
+    // Session 1: single giant running turn with 3,400 events (query at seq 1, far beyond 4 pages = 2,500 events!)
+    const sidHuge = 'ses_huge_latest_turn'
+    const hugeEvents: any[] = [
+      { sessionId: sidHuge, seq: 1, kind: 'user_message', input: 'HUGE-OPENING-QUERY', inputId: 'u_huge_1', evidence: 'acknowledged', agentPath: [], receivedAt: 1_700_000_000_000 },
+      { sessionId: sidHuge, seq: 2, kind: 'turn_started', turn: 1, agentPath: [], receivedAt: 1_700_000_000_100 },
+    ]
+    for (let seq = 3; seq <= 3400; seq++) {
+      hugeEvents.push({ sessionId: sidHuge, seq, kind: 'text_delta', text: 't', messageId: 'm_huge', agentPath: [], receivedAt: 1_700_000_000_000 + seq })
+    }
+
+    // Session 2: 12 heavy turns of 850 events each (~10,200 events total; 5 turns = 4,250 events > old 1600/2400 cap!)
+    const sidHeavy = 'ses_heavy_turns'
+    const heavyEvents: any[] = []
+    let seq = 1
+    for (let t = 1; t <= 12; t++) {
+      heavyEvents.push({ sessionId: sidHeavy, seq: seq++, kind: 'user_message', input: `HEAVY-Q-${t}`, inputId: `uh_${t}`, evidence: 'acknowledged', agentPath: [], receivedAt: 1_700_000_000_000 + seq })
+      heavyEvents.push({ sessionId: sidHeavy, seq: seq++, kind: 'turn_started', turn: t, agentPath: [], receivedAt: 1_700_000_000_000 + seq })
+      for (let d = 0; d < 847; d++) {
+        heavyEvents.push({ sessionId: sidHeavy, seq: seq++, kind: 'text_delta', text: 'w', messageId: `mh_${t}`, agentPath: [], receivedAt: 1_700_000_000_000 + seq })
+      }
+      heavyEvents.push({ sessionId: sidHeavy, seq: seq++, kind: 'turn_ended', turn: t, outcome: { kind: 'completed' }, agentPath: [], receivedAt: 1_700_000_000_000 + seq })
+    }
+
+    // Session 3: snapshot boundary lands right on `turn_started` (1 seq after `user_message` of Turn 6)
+    const sidBoundary = 'ses_boundary_query'
+    const boundaryEvents: any[] = []
+    let bseq = 1
+    for (let t = 1; t <= 10; t++) {
+      boundaryEvents.push({ sessionId: sidBoundary, seq: bseq++, kind: 'user_message', input: `BOUNDARY-Q-${t}`, inputId: `ub_${t}`, evidence: 'acknowledged', agentPath: [], receivedAt: 1_700_000_000_000 + bseq })
+      boundaryEvents.push({ sessionId: sidBoundary, seq: bseq++, kind: 'turn_started', turn: t, agentPath: [], receivedAt: 1_700_000_000_000 + bseq })
+      for (let d = 0; d < 97; d++) {
+        boundaryEvents.push({ sessionId: sidBoundary, seq: bseq++, kind: 'text_delta', text: 'b', messageId: `mb_${t}`, agentPath: [], receivedAt: 1_700_000_000_000 + bseq })
+      }
+      boundaryEvents.push({ sessionId: sidBoundary, seq: bseq++, kind: 'turn_ended', turn: t, outcome: { kind: 'completed' }, agentPath: [], receivedAt: 1_700_000_000_000 + bseq })
+    }
+    // Note: each turn is 100 events (Turn 6: user_message=501, turn_started=502..600; Turn 10 ends at 1000).
+    // Add 1 trailing event at seq 1001 so last 500 events are seq 502..1001 — starting right at Turn 6's `turn_started`!
+    boundaryEvents.push({ sessionId: sidBoundary, seq: bseq++, kind: 'state_changed', state: 'idle', agentPath: [], receivedAt: 1_700_000_000_000 + bseq })
+
+    const db: Record<string, any[]> = {
+      [sidHuge]: hugeEvents,
+      [sidHeavy]: heavyEvents,
+      [sidBoundary]: boundaryEvents,
+    }
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const u = new URL(url)
+      const parts = u.pathname.split('/')
+      const sid = decodeURIComponent(parts[parts.length - 2] ?? '')
+      const all = db[sid] ?? []
+      if (u.pathname.endsWith('/snapshot')) {
+        const limit = Number(u.searchParams.get('limit') ?? '500')
+        const slice = all.slice(-limit)
+        return new Response(JSON.stringify({
+          session: { id: sid, agentId: 'agent-1', title: sid, state: 'idle', startedBy: 'you', writes: true, createdAt: 1_700_000_000_000, lastAt: 1_700_000_099_000, lastSeq: all[all.length - 1]!.seq },
+          events: slice,
+          asOfSeq: all[all.length - 1]!.seq,
+          cursor: `seq:${all[all.length - 1]!.seq}`,
+          hasMoreBefore: slice[0]!.seq > all[0]!.seq,
+          oldestOrderSeq: slice[0]!.seq,
+          pendingRequests: [],
+          serverTime: Date.now(),
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (u.pathname.endsWith('/history')) {
+        const before = Number(u.searchParams.get('beforeOrderSeq'))
+        const limit = Number(u.searchParams.get('limit') ?? '500')
+        const slice = all.filter((e) => e.seq < before).slice(-limit)
+        const hasMore = slice.length > 0 && slice[0]!.seq > all[0]!.seq
+        return new Response(JSON.stringify({
+          sessionId: sid,
+          events: slice,
+          hasMore,
+          nextBeforeOrderSeq: hasMore ? slice[0]!.seq : null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+
+    const { store, setHub, clearHub, stableHubKey } = await loadStoreBundle('turn-based-paging')
+    const hub = { url: 'http://hub.local', token: 'tok_turn_based' }
+    setHub(hub)
+    const hk = stableHubKey(hub)
+
+    // 1. Huge single running turn (3,400 events): opening query MUST be loaded on first open!
+    await store.ensureSnapshot(hk, sidHuge, { history: false })
+    const hugeEntry = store.storeGet(hk, sidHuge)!
+    assert.equal(hugeEntry.events[0]!.seq, 1, 'huge running turn must backfill all the way to seq 1')
+    assert.equal(hugeEntry.events[0]!.kind, 'user_message')
+    assert.equal((hugeEntry.events[0] as any).input, 'HUGE-OPENING-QUERY')
+    assert.equal(hugeEntry.hasMoreBefore, false)
+
+    // 2. Heavy multi-turn session (850 events/turn): opening block = 5 full turns (~4,250 events), and revealOlder loads 5 MORE full turns (~4,250 events)!
+    await store.ensureSnapshot(hk, sidHeavy, { history: false })
+    const heavyEntry = store.storeGet(hk, sidHeavy)!
+    const openUsers = heavyEntry.events.filter((e) => e.kind === 'user_message').map((e) => (e as any).input)
+    assert.deepEqual(openUsers, ['HEAVY-Q-8', 'HEAVY-Q-9', 'HEAVY-Q-10', 'HEAVY-Q-11', 'HEAVY-Q-12'], 'opening window must contain 5 complete turns including oldest query')
+    assert.equal(heavyEntry.events[0]!.kind, 'user_message')
+
+    const revRes = await store.revealOlder(hk, sidHeavy)
+    assert.equal(revRes, 'revealed')
+    const afterRevealUsers = heavyEntry.events.filter((e) => e.kind === 'user_message').map((e) => (e as any).input)
+    assert.deepEqual(
+      afterRevealUsers,
+      ['HEAVY-Q-3', 'HEAVY-Q-4', 'HEAVY-Q-5', 'HEAVY-Q-6', 'HEAVY-Q-7', 'HEAVY-Q-8', 'HEAVY-Q-9', 'HEAVY-Q-10', 'HEAVY-Q-11', 'HEAVY-Q-12'],
+      'revealOlder must load 5 FULL turns (4,250 events), never stopping at an old 1,600/2,400 event cap',
+    )
+    assert.equal(heavyEntry.events[0]!.kind, 'user_message')
+
+    // 3. Snapshot boundary right on `turn_started` (1 seq after Turn 6 user_message): first open MUST grab Turn 6 user_message too!
+    await store.ensureSnapshot(hk, sidBoundary, { history: false })
+    const boundaryEntry = store.storeGet(hk, sidBoundary)!
+    assert.equal(boundaryEntry.events[0]!.kind, 'user_message', 'snapshot landing on turn_started must pull 1 probe page to include its preceding user_message')
+    assert.equal((boundaryEntry.events[0] as any).input, 'BOUNDARY-Q-6')
+
+    store.storeClear()
+    clearHub()
+  } finally {
+    globalThis.fetch = origFetch
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow })
+    if (origStorage === undefined) delete (globalThis as { localStorage?: unknown }).localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origStorage })
+  }
+})

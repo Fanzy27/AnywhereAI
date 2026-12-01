@@ -5,7 +5,7 @@
  * session-message-queue.md, Apache-2.0).
  */
 import { randomUUID } from 'node:crypto'
-import { QUEUE_LIMIT, type DeliverWhen, type InputAttachment, type InputOrigin } from '@anywhereai/protocol'
+import { QUEUE_LIMIT, type DeliverWhen, type DeliveryMode, type InputAttachment, type InputOrigin } from '@anywhereai/protocol'
 import type { AdapterSession, LocalAttachment } from './adapters/index.ts'
 
 export type AttachmentPreparer = (attachments?: readonly InputAttachment[]) => Promise<readonly LocalAttachment[] | undefined>
@@ -16,12 +16,20 @@ export interface QueueEntry {
   text: string
   attachments?: InputAttachment[]
   when: DeliverWhen
+  stopAndSend?: boolean
   origin?: InputOrigin
   interruptRequested?: boolean
   enqueuedAt: number
 }
 
-export interface DeliverDecision { landed: 'prompt' | 'steer' | 'queue' | 'rejected'; code?: string; reason?: string }
+export interface DeliverDecision {
+  landed: 'prompt' | 'steer' | 'queue' | 'rejected'
+  mode?: DeliveryMode
+  interrupted?: boolean
+  stopAndSent?: boolean
+  code?: string
+  reason?: string
+}
 
 export class SessionQueue {
   private revision = 0
@@ -33,6 +41,16 @@ export class SessionQueue {
     if (this.items.some((i) => i.inputId === inputId || (entry.clientMessageId !== undefined && i.clientMessageId === entry.clientMessageId))) return { status: 'duplicate' }
     if (this.items.length >= QUEUE_LIMIT) return { status: 'full' }
     this.items.push({ ...entry, inputId, enqueuedAt: Date.now() })
+    this.revision++
+    return { status: 'queued' }
+  }
+
+  /** Insert at the front of the queue (used by explicit `stopAndSend` so the interrupting input runs next). */
+  enqueueFront(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string; clientMessageId?: string }): { status: 'queued' | 'duplicate' | 'full' } {
+    const inputId = entry.inputId ?? randomUUID()
+    if (this.items.some((i) => i.inputId === inputId || (entry.clientMessageId !== undefined && i.clientMessageId === entry.clientMessageId))) return { status: 'duplicate' }
+    if (this.items.length >= QUEUE_LIMIT) return { status: 'full' }
+    this.items.unshift({ ...entry, inputId, enqueuedAt: Date.now() })
     this.revision++
     return { status: 'queued' }
   }
@@ -57,7 +75,11 @@ export class SessionQueue {
     return true
   }
 
-  drain(): QueueEntry | undefined { return this.items.shift() }
+  drain(): QueueEntry | undefined {
+    const item = this.items.shift()
+    if (item !== undefined) this.revision++
+    return item
+  }
   peek(): QueueEntry | undefined { return this.items[0] }
   size(): number { return this.items.length }
   rev(): number { return this.revision }
@@ -72,24 +94,64 @@ export class SessionQueue {
     const inputId = entry.inputId ?? randomUUID()
     const when = entry.when
     const idle = session.state() === 'idle'
-    if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle')) {
+    if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle' || when === 'interrupt')) {
       const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
       await session.prompt(inputId, entry.text, entry.origin, local)
-      return { landed: 'prompt' }
+      return {
+        landed: 'prompt',
+        ...(when === 'interrupt' ? { mode: 'interrupt' as const } : (when === 'after_turn' || when === 'when_idle') ? { mode: 'queue' as const } : {}),
+      }
+    }
+    if (!idle && when === 'interrupt') {
+      if (session.canSteer() && session.steer !== undefined) {
+        const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+        const ok = await session.steer(inputId, entry.text, entry.origin, local)
+        if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
+        if (session.state() === 'idle') {
+          await session.prompt(inputId, entry.text, entry.origin, local)
+          return { landed: 'prompt', mode: 'interrupt' }
+        }
+        if (entry.stopAndSend !== true) {
+          return {
+            landed: 'rejected',
+            mode: 'interrupt',
+            code: 'steer_rejected',
+            reason: 'Agent refused mid-turn interrupt while running; use queue (after_turn/when_idle), side-channel ask, or explicit stopAndSend.',
+          }
+        }
+      } else if (entry.stopAndSend !== true) {
+        // Never silently queue or silently cancel when mid-turn interrupt is unsupported (steer=false).
+        return {
+          landed: 'rejected',
+          mode: 'interrupt',
+          code: 'E_INTERRUPT_UNSUPPORTED',
+          reason: 'This agent does not support mid-turn interrupt (steer=false). Use queue (after_turn/when_idle), side-channel ask, or stopAndSend=true to stop the current turn first.',
+        }
+      }
+      // Explicit stopAndSend path: cancel the running turn first, then deliver immediately or at queue front.
+      if (session.cancel !== undefined) {
+        await session.cancel()
+      }
+      if (session.state() === 'idle') {
+        const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+        await session.prompt(inputId, entry.text, entry.origin, local)
+        return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
+      }
+      const r = this.enqueueFront({ ...entry, inputId, when: 'now', interruptRequested: true })
+      if (r.status === 'duplicate') return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
+      if (r.status === 'full') return { landed: 'rejected', mode: 'interrupt', code: 'queue_full', reason: 'queue limit reached' }
+      return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
     }
     if (!idle && when === 'now' && session.canSteer() && session.steer !== undefined) {
       const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
-      const ok = await session.steer!(inputId, entry.text, entry.origin, local)
-      if (ok) return { landed: 'steer' }
+      const ok = await session.steer(inputId, entry.text, entry.origin, local)
+      if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
     }
-    if (!idle && when === 'interrupt' && session.cancel !== undefined) {
-      await session.cancel()
-    }
-    if (when === 'interrupt' || when === 'now' || when === 'after_turn' || when === 'when_idle') {
-      const r = this.enqueue({ ...entry, inputId, when: when === 'interrupt' ? 'now' : when })
-      if (r.status === 'duplicate') return { landed: 'queue' }
-      if (r.status === 'full') return { landed: 'rejected', code: 'queue_full', reason: 'queue limit reached' }
-      return { landed: 'queue' }
+    if (when === 'now' || when === 'after_turn' || when === 'when_idle') {
+      const r = this.enqueue({ ...entry, inputId, when })
+      if (r.status === 'duplicate') return { landed: 'queue', mode: 'queue' }
+      if (r.status === 'full') return { landed: 'rejected', mode: 'queue', code: 'queue_full', reason: 'queue limit reached' }
+      return { landed: 'queue', mode: 'queue' }
     }
     return { landed: 'rejected', code: 'unsupported', reason: `when=${when} not supported` }
   }

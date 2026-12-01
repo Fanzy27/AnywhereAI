@@ -8,7 +8,7 @@
 
 import { renderMemorySeedDoc } from '../../../../packages/docs/src/docSchemas.ts'
 
-export type TemplateId = 'note' | 'project' | 'project-log' | 'project-decisions' | 'daily' | 'person' | 'paper' | 'memory' | 'guide' | 'blank'
+export type TemplateId = 'note' | 'project' | 'project-log' | 'project-decisions' | 'daily' | 'person' | 'area' | 'paper' | 'memory' | 'guide' | 'blank'
 
 export interface DocTemplate {
   id: TemplateId
@@ -65,6 +65,13 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
     body: (title, date) => `${frontmatter('person', date, ['summary: '])}# ${title}\n\n## 基本信息\n\n- 身份 / 关系：\n- 联系方式：\n- 沟通偏好：\n\n## 最近互动\n\n- ${date}：\n\n## 关注与协作\n\n- \n\n## 待跟进\n\n- [ ] 下次沟通要跟进的事\n`,
   },
   {
+    id: 'area',
+    type: 'area',
+    labelKey: 'docs.tpl.area',
+    descKey: 'docs.tpl.area.desc',
+    body: (title, date) => `${frontmatter('area', date, ['summary: '])}# ${title}\n\n## 长期标准\n\n- 核心目标与底线标准：\n\n## 近期记录\n\n- ${date}：\n\n## 关联\n\n- [[life/overview|生活总览]]\n`,
+  },
+  {
     id: 'paper',
     type: 'paper',
     labelKey: 'docs.tpl.paper',
@@ -113,8 +120,10 @@ export function suggestedTemplatesFor(docPath: string): readonly DocTemplate[] {
     order = ['paper', 'note', 'project']
   } else if (top === 'people') {
     order = ['person', 'note']
+  } else if (top === 'life' || top === 'areas') {
+    order = ['area', 'note', 'daily']
   } else {
-    order = ['note', 'project', 'paper', 'person', 'project-log', 'project-decisions']
+    order = ['note', 'project', 'area', 'paper', 'person', 'project-log', 'project-decisions']
   }
   return order.map((id) => templateById(id))
 }

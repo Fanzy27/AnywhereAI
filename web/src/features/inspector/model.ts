@@ -14,7 +14,7 @@
  */
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { foldEvents, toolArgsView, toolDiffs, type AgentEvent, type Transcript } from '../../lib/agentEvents'
-import { subagentCallOf, formatAgentName } from '../../../../packages/protocol/src/tool-semantics'
+import { subagentCallOf, formatAgentName, composeFileDiffs, countDiffLines } from '../../../../packages/protocol/src/tool-semantics'
 
 type ToolDiff = ReturnType<typeof toolDiffs>[number]
 
@@ -385,6 +385,39 @@ export function entryStatus(entry: Pick<SubagentEntry, 'activity' | 'status'>): 
   return statusFromActivity(entry.activity) ?? entry.status ?? 'inactive'
 }
 
+/**
+ * Stable signature over ONLY the events that can change the live subagent catalog.
+ * Ignores root text/thought deltas, usage, state/idle transitions (including process crash exits),
+ * and error notices so passive `/subagents` refreshes never form a feedback loop with crashed processes.
+ */
+export function subagentRefreshSignature(events: readonly AgentEvent[]): string {
+  let count = 0
+  let lastAt = 0
+  let lastType = ''
+  const agentToolIds = new Set<string>()
+  for (const ev of events) {
+    let relevant = false
+    if (ev.agentPath && ev.agentPath.length > 0) {
+      relevant = true
+    } else if (ev.t === 'agent.link' || ev.t === 'task.start' || ev.t === 'task.update' || ev.t === 'task.end') {
+      relevant = true
+    } else if (ev.t === 'tool.start' && subagentCallOf(ev.name, ev.input) !== undefined) {
+      agentToolIds.add(ev.callId)
+      relevant = true
+    } else if (ev.t === 'tool.update' && ev.status !== undefined && agentToolIds.has(ev.callId)) {
+      relevant = true
+    } else if (ev.t === 'turn.end' && ev.reason === 'done') {
+      relevant = true
+    }
+    if (relevant) {
+      count++
+      lastAt = ev.at ?? 0
+      lastType = ev.t
+    }
+  }
+  return `${count}:${lastAt}:${lastType}`
+}
+
 /** Markdown files render as Markdown; files with a known grammar render as highlighted code; everything else is text. */
 export type PreviewKind = 'markdown' | 'code' | 'text'
 
@@ -424,39 +457,14 @@ export interface SessionFileChange {
   at: number
 }
 
-function lineCount(text: string | null | undefined): number {
-  if (!text) return 0
-  return text.split('\n').length
-}
-
-function diffLineStats(d: ToolDiff): { added: number; removed: number } {
-  const oldLines = d.oldText ? d.oldText.split('\n') : []
-  const newLines = d.newText ? d.newText.split('\n') : []
-  if (oldLines.length === 0) return { added: newLines.length, removed: 0 }
-  if (newLines.length === 0) return { added: 0, removed: oldLines.length }
-  let prefix = 0
-  const minLen = Math.min(oldLines.length, newLines.length)
-  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++
-  let suffix = 0
-  while (
-    suffix < minLen - prefix &&
-    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-  ) {
-    suffix++
-  }
-  return {
-    added: Math.max(0, newLines.length - prefix - suffix),
-    removed: Math.max(0, oldLines.length - prefix - suffix),
-  }
-}
-
 /**
- * Aggregate every Edit / Write / Patch diff emitted in the current session (including subagent lanes)
+ * Aggregate every applied Edit / Write / Patch diff emitted in the current session (including subagent lanes)
  * into a deduplicated, most-recently-edited-first list for the Changes tab.
+ * Excludes failed/stopped edits and composes chained per-file snapshots so counts match `TurnDiffRollup`.
  */
 export function deriveSessionChanges(events: readonly AgentEvent[]): SessionFileChange[] {
   const tr = foldEvents(events)
-  const byPath = new Map<string, SessionFileChange>()
+  const rawByPath = new Map<string, { diffs: ToolDiff[]; at: number }>()
   const visit = (nodes: Transcript['nodes']) => {
     for (const n of nodes) {
       if (n.k === 'agent') {
@@ -464,30 +472,43 @@ export function deriveSessionChanges(events: readonly AgentEvent[]): SessionFile
         continue
       }
       if (n.k !== 'tool') continue
+      if (n.status === 'failed' || n.status === 'stopped') continue
       const diffs = toolDiffs(n)
       for (const d of diffs) {
         const p = d.path?.trim()
         if (!p) continue
-        const stats = diffLineStats(d)
-        const existing = byPath.get(p)
+        const existing = rawByPath.get(p)
         if (existing) {
           existing.diffs.push(d)
-          existing.added += stats.added
-          existing.removed += stats.removed
           existing.at = Math.max(existing.at, n.at)
         } else {
-          byPath.set(p, {
-            path: p,
-            isNew: lineCount(d.oldText) === 0 && lineCount(d.newText) > 0,
-            added: stats.added,
-            removed: stats.removed,
-            diffs: [d],
-            at: n.at,
-          })
+          rawByPath.set(p, { diffs: [d], at: n.at })
         }
       }
     }
   }
   visit(tr.nodes)
-  return [...byPath.values()].sort((a, b) => b.at - a.at)
+  const out: SessionFileChange[] = []
+  for (const [path, entry] of rawByPath) {
+    const diffs = composeFileDiffs(entry.diffs)
+    let added = 0
+    let removed = 0
+    for (const d of diffs) {
+      const stats = countDiffLines(d)
+      added += stats.added
+      removed += stats.removed
+    }
+    const first = diffs[0]
+    if (added === 0 && removed === 0 && first?.oldText !== null) continue
+    const isNew = first !== undefined && (first.oldText === null || (first.oldText === '' && first.newText.length > 0))
+    out.push({
+      path,
+      isNew,
+      added,
+      removed,
+      diffs,
+      at: entry.at,
+    })
+  }
+  return out.sort((a, b) => b.at - a.at)
 }

@@ -503,6 +503,9 @@ export class SourceConnectorManager {
           if (tested.accountLabel) accountLabel = tested.accountLabel
         }
       }
+      if (provider === 'google' && discoveredSubjects.length === 0) {
+        discoveredSubjects = [{ id: 'gmail:label:INBOX', kind: 'mailbox', label: 'INBOX' }]
+      }
 
       if (session.sourceId) {
         // Re-authenticate an existing source directly without sending raw tokens to the browser.

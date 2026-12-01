@@ -34,7 +34,7 @@ $ANDROID_HOME/build-tools/35.0.0/apksigner sign \
   --out app/build/outputs/apk/release/AnywhereAI-android-signed.apk /tmp/aa.apk
 ```
 
-Current artifact: `mobile/dist/AnywhereAI-android-3.5.apk` (versionCode 26, versionName 3.5,
+Current artifact: `mobile/dist/AnywhereAI-android-3.6.apk` (versionCode 27, versionName 3.6,
 minSdk 23, targetSdk 35, debug/WebView inspection disabled in release).
 The personal signing keystore lives outside this repository; future updates must use the same key.
 

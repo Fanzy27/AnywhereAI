@@ -29,6 +29,7 @@ import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { setupValue, type ScanAgent } from '../../lib/setup'
 import { SshRelayForm } from './SshRelayForm'
+import type { ImportSessionLaunchOpts } from './ImportSession'
 import './chat-ext.css'
 
 type Tab = 'create' | 'add' | 'remote'
@@ -40,7 +41,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   /** Refresh the chat page's live agents/sessions after a create (awaited before navigating into the new session). */
   onCreated?: () => void | Promise<void>
   /** Open the external Agent session importer directly from this modal. */
-  onImportSessions?: () => void
+  onImportSessions?: (opts?: ImportSessionLaunchOpts) => void
 }) {
   const t = useT()
   const { toast } = useStore()
@@ -103,11 +104,22 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
     if (!window.aaSetup || connecting || chosen.length === 0) return
     setConnecting(true); setScanError('')
     try {
+      const newlyAdded = [...chosen]
       const keep = scan.filter((a) => a.selected).map((a) => a.id)
-      await setupValue(window.aaSetup.enableAgents({ ids: [...keep, ...chosen] }))
-      toast(t('chat.bot.addAgent.connectedToast', { n: chosen.length }))
+      await setupValue(window.aaSetup.enableAgents({ ids: [...keep, ...newlyAdded] }))
+      const st = await window.aaSetup.status().catch(() => null)
+      const localDeviceId = st?.ok ? st.value.deviceId : undefined
+      toast(t('chat.bot.addAgent.connectedToast', { n: newlyAdded.length }))
       await scanLocal()
       await agents.refresh()
+      if (onImportSessions) {
+        onClose()
+        onImportSessions({
+          ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+          ...(newlyAdded.length === 1 ? { agentId: newlyAdded[0] } : {}),
+          afterAgentConnect: true,
+        })
+      }
     } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setConnecting(false) }
   }
 
@@ -301,10 +313,17 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
             active={open && tab === 'remote'}
             onCancel={onClose}
             onOpenDevices={() => { onClose(); go('settings', 'devices') }}
-            onConnected={async () => {
+            onConnected={async (info) => {
               await Promise.all([devices.refresh(), agents.refresh()]).catch(() => undefined)
               try { await onCreated?.() } catch { /* live hooks catch up */ }
               onClose()
+              if (onImportSessions && info && info.newlyAddedAgents.length > 0) {
+                onImportSessions({
+                  ...(info.deviceId ? { deviceId: info.deviceId } : {}),
+                  ...(info.newlyAddedAgents.length === 1 ? { agentId: info.newlyAddedAgents[0] } : {}),
+                  afterAgentConnect: true,
+                })
+              }
             }}
           />
         )}

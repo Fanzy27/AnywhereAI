@@ -349,6 +349,8 @@ export default {
   "docs.tpl.daily.desc": "Focus (<=3) + zero-friction notes + evening wrap-up & tomorrow.",
   "docs.tpl.person": "Person",
   "docs.tpl.person.desc": "Basics, recent contact, focus & collaboration, follow-ups.",
+  "docs.tpl.area": "Life / Area",
+  "docs.tpl.area.desc": "Ongoing personal life or responsibility area: standards, recent notes, and links.",
   "docs.tpl.paper": "Paper",
   "docs.tpl.paper.desc": "One-line summary / metadata / insight notes / relevance.",
   "docs.tpl.memory": "Memory",

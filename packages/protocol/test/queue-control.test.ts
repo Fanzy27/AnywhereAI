@@ -2,10 +2,16 @@ import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   METHODS,
+  DeliverParamsSchema,
+  DeliverResultSchema,
   QueueEditParamsSchema,
   QueueEditResultSchema,
   QueueSteerParamsSchema,
   QueueSteerResultSchema,
+  deliveryCapabilitiesOf,
+  httpStatusOf,
+  isKnownErrorCode,
+  isRetryable,
   parseRequest,
   parseResult,
 } from '../src/index.ts'
@@ -61,5 +67,54 @@ describe('queue edit / steer protocol contracts', () => {
 
     const resBad = parseResult('node.session.queue_steer', { steered: true, landed: 'invalid' })
     assert.ok(!resBad.ok)
+  })
+
+  test('deliveryCapabilitiesOf derives explicit interrupt/queue/ask modes for steer=false vs steer=true agents', () => {
+    const agy = deliveryCapabilitiesOf({ steer: false, queue: { supported: true, durable: false }, ask: [] })
+    assert.deepEqual(agy.modes, ['queue', 'ask'])
+    assert.equal(agy.interrupt, false)
+    assert.equal(agy.queue, true)
+    assert.equal(agy.ask, true)
+    assert.deepEqual(agy.askModes, ['digest'])
+    assert.equal(agy.stopAndSend, true)
+
+    const claude = deliveryCapabilitiesOf({ steer: true, queue: { supported: true, durable: false }, ask: [] })
+    assert.deepEqual(claude.modes, ['interrupt', 'queue', 'ask'])
+    assert.equal(claude.interrupt, true)
+    assert.equal(claude.stopAndSend, false)
+    assert.deepEqual(claude.askModes, ['digest'])
+
+    const codex = deliveryCapabilitiesOf({ steer: true, queue: { supported: true, durable: false }, ask: ['fork', 'snapshot'] })
+    assert.deepEqual(codex.modes, ['interrupt', 'queue', 'ask'])
+    assert.deepEqual(codex.askModes, ['fork', 'snapshot', 'digest'])
+  })
+
+  test('E_INTERRUPT_UNSUPPORTED error code and explicit delivery result fields validate cleanly', () => {
+    assert.equal(isKnownErrorCode('E_INTERRUPT_UNSUPPORTED'), true)
+    assert.equal(httpStatusOf('E_INTERRUPT_UNSUPPORTED'), 422)
+    assert.equal(isRetryable('E_INTERRUPT_UNSUPPORTED'), false)
+
+    const p = DeliverParamsSchema.parse({
+      sessionId: 'ses_1',
+      inputId: UUID_1,
+      text: 'stop and redirect',
+      when: 'interrupt',
+      stopAndSend: true,
+    })
+    assert.equal(p.stopAndSend, true)
+
+    const r = DeliverResultSchema.parse({
+      sessionId: 'ses_1',
+      inputId: UUID_1,
+      landed: 'rejected',
+      queued: false,
+      mode: 'interrupt',
+      supportedModes: ['queue', 'ask'],
+      fallbackActions: ['queue', 'ask', 'stop_and_send'],
+      code: 'E_INTERRUPT_UNSUPPORTED',
+      reason: 'steer=false',
+    })
+    assert.equal(r.code, 'E_INTERRUPT_UNSUPPORTED')
+    assert.deepEqual(r.supportedModes, ['queue', 'ask'])
   })
 })

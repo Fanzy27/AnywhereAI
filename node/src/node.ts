@@ -8,7 +8,7 @@ import { join, isAbsolute, dirname, basename } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp,
@@ -199,6 +199,8 @@ interface Rec {
   title?: string
   /** How many engine-model title requests this session already spent (max 2; never loops). */
   titleAsked?: number
+  /** Non-zero exit recorded on the last adapter crash; cleared on the next explicit open/turn. */
+  lastCrashExit?: { code: number | null; reason?: string; at: number }
 }
 
 /** Trim a model-proposed title: no quotes/markdown, one line, reasonable length. Undefined = unusable. */
@@ -353,6 +355,13 @@ function fitCommandsAndModesBudget(
 
 const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, planMode: r.meta.planMode, modeId: r.meta.modeId, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker })
 const WorkspaceState = z.object({ permissionMode: z.enum(['read', 'write', 'full']), recentProjects: z.array(z.string().min(1).max(4096)).max(20) })
+const AppliedPrefsState = z.object({
+  version: z.literal(1),
+  applied: z.record(z.string(), z.object({
+    model: z.string().min(1).max(200).optional(),
+    effort: z.string().min(1).max(100).optional(),
+  })),
+})
 /** One browse level never materializes more directories than the protocol's `WorkspaceBrowseResultSchema` allows. */
 const WORKSPACE_BROWSE_LIMIT = 2_000
 /** Breadcrumb chain bound of the same schema. */
@@ -408,8 +417,9 @@ export class DeviceNode {
   private readonly openEventTrackers = new Map<string, { sawCommandsUpdated: boolean; sawCommandsUpdatedWithModes: boolean; sawModeChanged: boolean }>()
   /** Coalesces concurrent `ensureOpen` calls per session so eager resume never races another open. */
   private readonly openingSessions = new Map<string, Promise<AdapterSession>>()
-  /** Last model/effort an adapter actually applied per agent (the runtime fact shown as "current"). */
+  /** Last model/effort an adapter actually applied per agent (persisted in agent-prefs.json so catalog survives restarts). */
   private readonly applied = new Map<string, { model?: string; effort?: string }>()
+  private readonly appliedPrefsFile: string
   private lastPresenceActive: boolean | undefined
   private lastActivityAt: number | undefined
   private _latestMcpSync: NodeMcpSyncParams | null = null
@@ -423,8 +433,17 @@ export class DeviceNode {
     this.ownership = new ProviderOwnershipJournal(o.stateDir, this.bootId)
     this.sessionsFile = join(o.stateDir, 'sessions.json')
     this.workspaceFile = join(o.stateDir, 'workspaces.json')
+    this.appliedPrefsFile = join(o.stateDir, 'agent-prefs.json')
     const workspaces = WorkspaceState.safeParse(readJsonFile(this.workspaceFile))
     this.workspace = workspaces.success ? workspaces.data : { permissionMode: o.defaultPermission ?? 'full', recentProjects: [] }
+    const savedApplied = AppliedPrefsState.safeParse(readJsonFile(this.appliedPrefsFile))
+    if (savedApplied.success) {
+      for (const [aid, entry] of Object.entries(savedApplied.data.applied)) {
+        if (entry.model || entry.effort) {
+          this.applied.set(aid, { ...(entry.model ? { model: entry.model } : {}), ...(entry.effort ? { effort: entry.effort } : {}) })
+        }
+      }
+    }
     const devFile = join(o.stateDir, 'device.json')
     const saved = readJsonFile(devFile) as { id?: string } | undefined
     this.localId = o.device.id ?? saved?.id ?? `dev_${randomUUID()}`
@@ -521,6 +540,7 @@ export class DeviceNode {
         }).filter((e) => e.id !== '')
         return {
           id: m.id, ...(m.name ? { name: m.name } : {}),
+          ...(typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
           ...(decls.length > 0 ? { efforts: decls } : {}),
           ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         }
@@ -639,7 +659,9 @@ export class DeviceNode {
       if (p.cwd && normalizedItem.cwd !== normalizeImportedCwd(p.cwd)) return
       const key = `${normalizedItem.agentId}\u0000${normalizedItem.engineRef}`
       const prev = byKey.get(key)
-      const linked = this.lineage.sessionFor(normalizedItem.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === normalizedItem.engineRef && r.meta.state !== 'archived')?.meta.id
+      const lineageSid = this.lineage.sessionFor(normalizedItem.engineRef)
+      const lineageActive = lineageSid && this.recs.get(lineageSid)?.meta.state !== 'archived' ? lineageSid : undefined
+      const linked = lineageActive ?? [...this.recs.values()].find((r) => r.meta.engineRef === normalizedItem.engineRef && r.meta.state !== 'archived')?.meta.id
       if (!prev) {
         byKey.set(key, { ...normalizedItem, ...(linked ? { importedSessionId: linked } : {}) })
         return
@@ -1128,6 +1150,22 @@ export class DeviceNode {
     if (this.link.state() === 'online') void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
   }
 
+  private recordApplied(agentId: string, patch: { model?: string | null | undefined; effort?: string | null | undefined }): void {
+    if (patch.model === undefined && patch.effort === undefined) return
+    const prev = this.applied.get(agentId) ?? {}
+    const nextModel = patch.model === undefined ? prev.model : (patch.model ?? undefined)
+    const nextEffort = patch.effort === undefined
+      ? (patch.model !== undefined && patch.model !== prev.model ? undefined : prev.effort)
+      : (patch.effort ?? undefined)
+    if (nextModel === undefined && nextEffort === undefined) {
+      this.applied.delete(agentId)
+    } else {
+      this.applied.set(agentId, { ...(nextModel !== undefined ? { model: nextModel } : {}), ...(nextEffort !== undefined ? { effort: nextEffort } : {}) })
+    }
+    this.catalogCache.delete(agentId)
+    writeFileAtomic(this.appliedPrefsFile, JSON.stringify({ version: 1, applied: Object.fromEntries(this.applied) }))
+  }
+
   // ── lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
   private discoveryIntervalMs(): number {
     if (this.o.discoveryIntervalMs !== undefined) return this.o.discoveryIntervalMs
@@ -1282,13 +1320,17 @@ export class DeviceNode {
     const d = this.o.discovery
     if (d === undefined) return []
     const out: DiscoveredSession[] = []
-    if (d.claude) out.push(...scanClaudeSessions({ root: d.claude, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) }))
-    const codexSeen = new Set<string>()
-    for (const root of [d.codex, d.codexDesktop].filter((r): r is string => Boolean(r))) {
-      for (const s of scanCodexSessions({ root, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) })) {
-        if (codexSeen.has(s.engineRef)) continue
-        codexSeen.add(s.engineRef)
-        out.push(s)
+    const hasClaude = this.o.agents.some((a) => a.adapter.kind === 'claude' || a.id === 'claude' || a.id === 'claude-acp')
+    if (d.claude && hasClaude) out.push(...scanClaudeSessions({ root: d.claude, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) }))
+    const hasCodex = this.o.agents.some((a) => a.adapter.kind === 'codex' || a.id === 'codex' || a.id === 'codex-acp')
+    if (hasCodex) {
+      const codexSeen = new Set<string>()
+      for (const root of [d.codex, d.codexDesktop].filter((r): r is string => Boolean(r))) {
+        for (const s of scanCodexSessions({ root, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) })) {
+          if (codexSeen.has(s.engineRef)) continue
+          codexSeen.add(s.engineRef)
+          out.push(s)
+        }
       }
     }
     const scanHome = d.homeDir ?? this.o.homeDir
@@ -1337,7 +1379,8 @@ export class DeviceNode {
 
   private async runSyncDiscoveredPass(): Promise<number> {
     if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
-    const isBaselineInit = this.o.discovery.includePreexisting !== true && !this.discoveryBaseline.isInitialized()
+    const activeAgentIds = this.o.agents.map((a) => a.id)
+    const isBaselineInit = this.o.discovery.includePreexisting !== true && this.discoveryBaseline.hasUninitializedAgents(activeAgentIds)
     const allDiscovered: SessionMeta[] = []
     const discoveredByKey = new Map<string, SessionMeta>()
     const fileByKey = new Map<string, string>()
@@ -1453,7 +1496,7 @@ export class DeviceNode {
       const evalCandidates = allDiscovered
         .filter((m): m is SessionMeta & { engineRef: string } => typeof m.engineRef === 'string' && m.engineRef !== '')
         .map((m) => ({ meta: m, agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt }))
-      const result = this.discoveryBaseline.evaluate(evalCandidates, ownedRefs)
+      const result = this.discoveryBaseline.evaluate(evalCandidates, ownedRefs, Date.now(), activeAgentIds)
       if (result.initialized) {
         this.reconcileActiveExternalWatchers()
         return 0
@@ -1719,6 +1762,7 @@ export class DeviceNode {
 
   private async doEnsureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
     if (r.session !== undefined && r.session.state() !== 'closed') return r.session
+    r.lastCrashExit = undefined
     // If resuming a Codex Desktop thread (~/.codex) while the CLI runs on a separate CODEX_HOME (e.g. ~/.codex-gw),
     // ensure the rollout + SQLite row exist in the CLI's home before `thread/resume`.
     const d = this.o.discovery
@@ -1979,12 +2023,21 @@ export class DeviceNode {
       case 'user_message': this.setState(r, 'running'); break
       case 'app_request': this.setState(r, 'waiting_user'); break
       case 'turn_ended': {
+        r.lastCrashExit = undefined
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle')
         this.syncNativeSession(r)
         void r.queue.flush(r.session!, (atts) => this.attachments.prepare(r.meta.id, atts)).then(() => { r.meta.queued = r.queue.size(); this.pushQueue(r); if (r.session?.state() === 'running') this.setState(r, 'running') })
         break
       }
-      case 'exited': this.setState(r, 'idle'); break
+      case 'exited': {
+        if (d.agentPath.length === 0) {
+          const code = typeof d.code === 'number' ? d.code : null
+          const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim() : undefined
+          r.lastCrashExit = code === 0 && reason === undefined ? undefined : { code, ...(reason ? { reason } : {}), at: Date.now() }
+        }
+        this.setState(r, 'idle')
+        break
+      }
       default: break
     }
     this.maybePresence()
@@ -2055,6 +2108,7 @@ export class DeviceNode {
         status: 'queued',
         position,
         when: q.when,
+        ...(q.interruptRequested ? { interruptRequested: true } : {}),
         ...(q.origin ? { origin: q.origin } : {}),
         preview: (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? '')).slice(0, 200),
         enqueuedAt: q.enqueuedAt,
@@ -2261,7 +2315,16 @@ export class DeviceNode {
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
-        const resolvedPermission = p.permissionMode !== undefined ? nextPermission : (watcher.permissionMode ?? nextPermission)
+        const resolvedPlanMode = typeof cfgRes?.planMode === 'boolean'
+          ? cfgRes.planMode
+          : typeof watcher.planMode === 'boolean'
+            ? watcher.planMode
+            : nextPlanMode
+        const resolvedModeId = cleanModeId(cfgRes?.modeId) ?? watcher.modeId ?? nextModeId
+        const impliedInPlaceTier = !isSuper && p.permissionMode === undefined && watcher.permissionMode === undefined && resolvedPlanMode !== true && resolvedModeId !== undefined
+          ? (tierForNativeMode(r.agent.kind, resolvedModeId) ?? tierForNativeMode(r.agent.adapter.kind, resolvedModeId))
+          : undefined
+        const resolvedPermission = p.permissionMode !== undefined ? nextPermission : (watcher.permissionMode ?? impliedInPlaceTier ?? nextPermission)
         const permChanged = resolvedPermission !== oldPermission
         const explicitPermChanged = p.permissionMode !== undefined && nextPermission !== oldPermission
         const acceptedInPlace = cfgRes?.hotSwitched !== false && (!explicitPermChanged || cfgRes?.hotSwitched === true)
@@ -2276,12 +2339,6 @@ export class DeviceNode {
           delete nextMeta.model; delete nextMeta.effort; delete nextMeta.planMode; delete nextMeta.modeId
           if (nextModel !== undefined) nextMeta.model = nextModel
           if (nextEffort !== undefined) nextMeta.effort = nextEffort
-          const resolvedPlanMode = typeof cfgRes?.planMode === 'boolean'
-            ? cfgRes.planMode
-            : typeof watcher.planMode === 'boolean'
-              ? watcher.planMode
-              : nextPlanMode
-          const resolvedModeId = cleanModeId(cfgRes?.modeId) ?? watcher.modeId ?? nextModeId
           if (resolvedPlanMode !== undefined) nextMeta.planMode = resolvedPlanMode
           if (resolvedModeId !== undefined) nextMeta.modeId = resolvedModeId
           if (cfgRes?.availableModes !== undefined) {
@@ -2289,8 +2346,7 @@ export class DeviceNode {
             if (modes !== undefined) nextMeta.availableModes = modes
           }
           r.meta = nextMeta
-          this.applied.set(r.meta.agentId, { ...(nextModel !== undefined ? { model: nextModel } : {}), ...(nextEffort !== undefined ? { effort: nextEffort } : {}) })
-          this.catalogCache.delete(r.meta.agentId)
+          this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
           this.persist()
           if (!watcher.sawModeChanged && (resolvedPlanMode !== prevPlanMode || resolvedModeId !== prevModeId || permChanged)) {
             this.nodeEvent(r, {
@@ -2336,8 +2392,7 @@ export class DeviceNode {
         this.activeModeWatchers.delete(r.meta.id)
       }
       if (!writes) this.leases.releaseBySession(r.meta.id)
-      this.applied.set(r.meta.agentId, { ...(nextModel !== undefined ? { model: nextModel } : {}), ...(nextEffort !== undefined ? { effort: nextEffort } : {}) })
-      this.catalogCache.delete(r.meta.agentId)
+      this.recordApplied(r.meta.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
       if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || reopenPermission !== oldPermission)) {
@@ -2590,7 +2645,9 @@ export class DeviceNode {
         r.off?.(); await r.session.close(); r.session = undefined
       }
       try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) { if (p.writes) this.leases.releaseBySession(id); if (existing === undefined) this.recs.delete(id); throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed') }
-      if (p.model !== undefined || p.effort !== undefined) { this.applied.set(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) }); this.catalogCache.delete(p.agentId) }
+      if (p.model !== undefined || p.effort !== undefined) {
+        this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
+      }
       this.persist()
       // A programmatic read-only session must not overwrite the user's saved
       // permission preference. Explicit changes use node.session.configure.
@@ -2606,6 +2663,7 @@ export class DeviceNode {
             text: p.text,
             when: p.when,
             inputId: p.inputId,
+            ...(p.stopAndSend === true ? { stopAndSend: true } : {}),
             ...(p.attachments?.length ? { attachments: p.attachments } : {}),
             ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
             ...(p.origin ? { origin: p.origin } : {}),
@@ -2615,7 +2673,22 @@ export class DeviceNode {
         )
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
-        return { sessionId: p.sessionId, inputId: p.inputId, landed: d.landed, queued: d.landed === 'queue', ...(d.code ? { code: d.code } : {}), ...(d.reason ? { reason: d.reason } : {}) }
+        const deliveryCaps = deliveryCapabilitiesOf(r.agent.adapter.capabilities())
+        return {
+          sessionId: p.sessionId,
+          inputId: p.inputId,
+          landed: d.landed,
+          queued: d.landed === 'queue',
+          ...(d.mode ? { mode: d.mode } : {}),
+          ...(d.interrupted ? { interrupted: true } : {}),
+          ...(d.stopAndSent ? { stopAndSent: true } : {}),
+          supportedModes: deliveryCaps.modes,
+          ...(d.landed === 'rejected' && (d.code === 'E_INTERRUPT_UNSUPPORTED' || d.code === 'steer_rejected')
+            ? { fallbackActions: ['queue', 'ask', 'stop_and_send'] as const }
+            : {}),
+          ...(d.code ? { code: d.code } : {}),
+          ...(d.reason ? { reason: d.reason } : {}),
+        }
       } catch (e) {
         // A runtime-side stable code (e.g. E_SESSION_ARCHIVED for a stopped worker session) must reach the hub
         // instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
@@ -2697,6 +2770,9 @@ export class DeviceNode {
       await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
       this.leases.releaseBySession(r.meta.id)
       r.meta.writes = false
+      if (r.meta.engineRef) {
+        this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
+      }
       this.setState(r, 'archived')
       this.persist()
       return { archived: true }
@@ -2758,6 +2834,14 @@ export class DeviceNode {
     }) as never)
     L.handle('node.subagent.list', (async (p: ParamsOf<'node.subagent.list'>) => {
       const r = this.rec(p.sessionId)
+      // Passive inspector subagent polling must never respawn an already-crashed process in a loop.
+      if ((r.session === undefined || r.session.state() === 'closed') && r.lastCrashExit !== undefined) {
+        throw new ProtocolError(
+          'E_SUBAGENT_UNAVAILABLE',
+          r.lastCrashExit.reason ? `session exited (${r.lastCrashExit.reason})` : 'session exited abnormally',
+          { sessionId: p.sessionId } as never,
+        )
+      }
       let s: AdapterSession
       try { s = await this.ensureOpen(r) } catch (e) { throw new ProtocolError('E_SUBAGENT_UNAVAILABLE', e instanceof Error ? e.message : 'session open failed', { sessionId: p.sessionId } as never) }
       if (typeof s.listSubagents !== 'function') return { supported: false, subagents: [] }

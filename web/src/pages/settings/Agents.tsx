@@ -25,7 +25,7 @@ import { mcpWireAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
 import { isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
-import { ImportSessionModal } from '../../features/chat/ImportSession'
+import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { useLiveAgents, useLiveDevices, useLiveSessions } from '../../features/live/useLive'
 import { ensureSnapshot } from '../../features/live/sessionStore'
@@ -64,7 +64,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
   const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
   const [importOpen, setImportOpen] = useState(false)
+  const [importLaunch, setImportLaunch] = useState<ImportSessionLaunchOpts>({})
   const [remoteOpen, setRemoteOpen] = useState(false)
+  const [savedSelectedIds, setSavedSelectedIds] = useState<string[]>([])
 
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [busy, setBusy] = useState(false)
@@ -90,7 +92,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const refresh = async () => {
     if (!window.aaSetup) return
     try {
-      setScan(await setupValue(window.aaSetup.scanAgents()))
+      const list = await setupValue(window.aaSetup.scanAgents())
+      setScan(list)
+      setSavedSelectedIds(list.filter((a) => a.selected).map((a) => a.id))
     } catch {
       setError(t('chat.init.failed'))
     }
@@ -123,11 +127,21 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     if (!window.aaSetup || busy) return
     setBusy(true); setError('')
     try {
+      const prevSet = new Set(savedSelectedIds)
       const ids = scan.filter((a) => a.installed && a.selected).map((a) => a.id)
+      const newlyAdded = ids.filter((id) => !prevSet.has(id))
       await setupValue(window.aaSetup.enableAgents({ ids }))
       await refresh()
       await liveAgents.refresh()
       toast(t('first.agents.connected', { n: ids.length }), { tone: 'ok' })
+      if (liveOn && newlyAdded.length > 0) {
+        setImportLaunch({
+          ...(localDeviceId ? { deviceId: localDeviceId } : {}),
+          ...(newlyAdded.length === 1 ? { agentId: newlyAdded[0] } : {}),
+          afterAgentConnect: true,
+        })
+        setImportOpen(true)
+      }
     } catch {
       setError(t('chat.init.failed'))
     } finally {
@@ -281,6 +295,16 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                       ? <StatusLabel state={a.state} kind="agent" />
                       : <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />}
                     {(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}
+                    {(a.delivery !== undefined || a.steer !== undefined) && (
+                      <>
+                        <span>·</span>
+                        <span data-agent-delivery={(a.delivery?.interrupt ?? a.steer) ? 'interrupt,queue,ask' : 'queue,ask'}>
+                          {(a.delivery?.interrupt ?? a.steer)
+                            ? t('settings.agents.delivery.full')
+                            : t('settings.agents.delivery.noInterrupt')}
+                        </span>
+                      </>
+                    )}
                   </span>
                 </span>
                 {mcpEligible && (
@@ -527,11 +551,20 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       {liveOn && (
         <ImportSessionModal
           open={importOpen}
-          onClose={() => setImportOpen(false)}
+          initialDeviceId={importLaunch.deviceId}
+          initialAgentId={importLaunch.agentId}
+          afterAgentConnect={importLaunch.afterAgentConnect}
+          onClose={() => { setImportOpen(false); setImportLaunch({}) }}
           onImported={(sid) => {
             void liveSessions.refresh().then(async () => {
               if (hub) await ensureSnapshot(hubKey(hub), sid).catch(() => undefined)
               go?.('chat', sid)
+            })
+          }}
+          onBatchImported={(sids) => {
+            void liveSessions.refresh().then(async () => {
+              if (hub && sids[0]) await ensureSnapshot(hubKey(hub), sids[0]).catch(() => undefined)
+              if (sids[0]) go?.('chat', sids[0])
             })
           }}
         />
@@ -541,8 +574,16 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
         <SshRelayModal
           open={remoteOpen}
           onClose={() => setRemoteOpen(false)}
-          onConnected={async () => {
+          onConnected={async (info) => {
             await Promise.all([liveDevices.refresh(), liveAgents.refresh()]).catch(() => undefined)
+            if (liveOn && info && info.newlyAddedAgents.length > 0) {
+              setImportLaunch({
+                ...(info.deviceId ? { deviceId: info.deviceId } : {}),
+                ...(info.newlyAddedAgents.length === 1 ? { agentId: info.newlyAddedAgents[0] } : {}),
+                afterAgentConnect: true,
+              })
+              setImportOpen(true)
+            }
           }}
         />
       )}

@@ -42,7 +42,7 @@ export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'can
 export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): ExtNotice[] {
   const out: ExtNotice[] = []
   for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title })
-  for (const a of data.acceptances) out.push({ key: `ext:acc:${a.id}`, kind: 'acceptance', title: (a.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) })
+  for (const a of data.acceptances) out.push({ key: `ext:acc:${a.id}`, kind: 'acceptance', title: (a.title ?? a.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) })
   for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title })
   return out.filter((n) => seen[n.key] === undefined)
 }

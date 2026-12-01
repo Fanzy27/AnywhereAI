@@ -204,14 +204,14 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   {
     type: 'area',
     role: 'entity',
-    pathPattern: 'areas/<slug>',
+    pathPattern: 'life/<slug>',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('area'),
     optionalSections: [
       { zh: '长期标准', en: 'Standards' },
       { zh: '关联项目', en: 'Projects' },
     ],
-    purpose: { zh: '无截止日期的长期责任领域', en: 'Ongoing area of responsibility (no end date)' },
+    purpose: { zh: '无截止日期的长期生活/责任领域', en: 'Ongoing life or responsibility area (no end date)' },
     cognitiveRule: {
       zh: '区分「有终点的项目」与「持续维护的领域」，用领域页聚合旗下项目与底线标准',
       en: 'Separate finite projects from ongoing responsibilities; aggregate related projects and standing criteria here',

@@ -199,10 +199,10 @@ export const ProposalSchema = looseObject({
 })
 export type Proposal = z.infer<typeof ProposalSchema>
 
-/** Anywhere's assessment result for one task candidate (`proposal_assess`). */
+/** Anywhere's assessment result for one task candidate or standalone proposal (`proposal_create`). */
 export const AssessmentDraft = z
   .object({
-    candidateId: Id,
+    candidateId: Id.optional(),
     feasible: z.boolean(),
     target: ProposalTarget.optional(),
     reason: z.string().max(2000).default(''),
@@ -216,19 +216,54 @@ export const AssessmentDraft = z
   .strict()
 export type AssessmentDraft = z.infer<typeof AssessmentDraft>
 
+export const AcceptanceDocLinkSchema = z
+  .object({
+    path: z.string().min(1).max(400),
+    title: z.string().max(200).optional(),
+  })
+  .strict()
+export type AcceptanceDocLink = z.infer<typeof AcceptanceDocLinkSchema>
+
+export const AcceptanceReplySchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    by: z.enum(['user', 'agent']),
+    action: z.enum(['reply', 'accept', 'reject', 'update']).optional(),
+    text: z.string().min(1).max(4000),
+    createdAt: EpochMs,
+  })
+  .strict()
+export type AcceptanceReply = z.infer<typeof AcceptanceReplySchema>
+
 export const AcceptanceStatus = z.enum(['pending', 'accepted', 'rejected'])
 export const AcceptanceSchema = looseObject({
   id: Id,
-  proposalId: Id,
+  proposalId: Id.optional(),
   taskId: Id.optional(),
   status: AcceptanceStatus,
+  title: z.string().max(500).optional(),
+  context: z.string().max(8000).optional(),
+  criteria: z.array(z.string().max(2000)).max(50).optional(),
   summary: z.string().max(20000).optional(),
   diff: z.json().optional(),
   evidence: z.json().optional(),
+  projectId: Id.optional(),
+  projectName: z.string().max(200).optional(),
+  projectSlug: z.string().max(160).optional(),
+  projectDocPath: z.string().max(400).optional(),
+  sessionId: Id.optional(),
+  sessionTitle: z.string().max(500).optional(),
+  docs: z.array(AcceptanceDocLinkSchema).max(20).optional(),
+  ownerAgentId: Id.optional(),
+  ownerSessionId: Id.optional(),
+  ownerName: z.string().max(200).optional(),
+  replies: z.array(AcceptanceReplySchema).max(100).optional(),
   decidedBy: z.enum(['user', 'system']).optional(),
   decidedAt: EpochMs.optional(),
   reason: z.string().max(2000).optional(),
+  decisionNote: z.string().max(2000).optional(),
   createdAt: EpochMs,
+  updatedAt: EpochMs.optional(),
 })
 export type Acceptance = z.infer<typeof AcceptanceSchema>
 
@@ -342,3 +377,10 @@ export const ProposalDecision = z.object({
   /** approve: optional target override (e.g. switching from project_bot to direct_cli new/reuse within project bounds) */
   target: ProposalTarget.optional(),
 })
+
+export const AcceptanceDecision = z.object({
+  action: z.enum(['accept', 'reject', 'reply']),
+  reason: z.string().max(2000).optional(),
+  note: z.string().max(2000).optional(),
+})
+export type AcceptanceDecisionInput = z.infer<typeof AcceptanceDecision>

@@ -259,13 +259,19 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       })
     }
     for (const a of ext.data.acceptances) {
+      const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
+      const meta = [a.projectName ?? proj?.name, a.ownerName].filter(Boolean).join(' · ')
+        || (a.proposalId ? shortId(a.proposalId) : '')
+      const title = a.title?.trim()
+        || a.summary?.trim()
+        || (a.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }) : t('inbox.extract.group.acceptances'))
       out.push({
         key: `acc:${a.id}`,
         group: 'acceptances',
         blocking: false,
         kindLabel: t('inbox.extract.group.acceptances'),
-        meta: shortId(a.proposalId),
-        title: a.summary?.trim() || t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }),
+        meta,
+        title,
         time: relTime(new Date(a.createdAt).toISOString(), lang),
         acceptance: a,
       })
@@ -675,7 +681,15 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 </div>
               </Card>
             ) : (
-              <AcceptanceCard key={activeEntry.acceptance.id} acceptance={activeEntry.acceptance} onChanged={ext.refresh} emphasized />
+              <AcceptanceCard
+                key={activeEntry.acceptance.id}
+                acceptance={activeEntry.acceptance}
+                onChanged={ext.refresh}
+                onOpenProject={(pid) => go('chat', `project:${pid}`)}
+                onOpenSession={(sid) => go('chat', sid)}
+                onOpenDoc={(path) => go('docs', path)}
+                emphasized
+              />
             )}
           </div>
         </section>
@@ -769,7 +783,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 <ExtractionSection
                   data={ext.data}
                   refresh={refreshExtAndSessions}
+                  onOpenProject={(pid) => go('chat', `project:${pid}`)}
                   onOpenSession={(sid) => go('chat', sid)}
+                  onOpenDoc={(path) => go('docs', path)}
                   selectedIds={selectedBatchKeys}
                   onToggleSelect={toggleBatchSelect}
                   isEligible={isBatchEligibleCandidate}

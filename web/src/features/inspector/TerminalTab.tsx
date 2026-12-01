@@ -74,9 +74,10 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     }).catch(() => { if (!closed) { setStatus('error'); setError('E_TERMINAL_UNAVAILABLE') } })
     const input = screen.onData((data) => { if (!closed) void bridge.input({ id, data }).catch(() => undefined) })
     sendLineRef.current = (cmd: string) => { if (!closed) void bridge.input({ id, data: `${cmd}\r` }).catch(() => undefined) }
-    window.addEventListener('pagehide', () => { void bridge.close({ id }).catch(() => undefined) })
+    const hide = () => { void bridge.close({ id }).catch(() => undefined) }
+    window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; sendLineRef.current = null; offData(); offExit(); observer.disconnect(); input.dispose(); void bridge.close({ id }).catch(() => undefined)
+      closed = true; sendLineRef.current = null; offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
       screen.dispose(); terminal.current = null; fit.current = null
     }
   }, [mode, sessionId, attempt, cwd])
@@ -148,6 +149,9 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       screen.dispose(); terminal.current = null; fit.current = null
     }
   }, [sessionId, attempt, mode])
+  useEffect(() => {
+    setHandedOff(false)
+  }, [sessionId, attempt, mode, handoff?.command])
   useEffect(() => { if (visible) { fit.current?.fit(); terminal.current?.focus() } }, [visible])
   const runHandoff = useCallback(() => {
     if (!handoff || !sendLineRef.current) return

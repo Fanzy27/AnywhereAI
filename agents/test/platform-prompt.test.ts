@@ -23,7 +23,7 @@ test('chief contract carries the document system, vault overview, platform tools
     'task_candidate', '决策前必须先去文档库查阅相关信息', 'candidate_resolve', 'candidate_to_todo', 'proposal_create',
     'memory.md', 'vault-atlas:start', '## 目标', '## 下一步', '## 待办', '## 近期日志', '## 今日重点', '## 记录', 'E_SECTION_MISSING',
     '写待办必建详情文档并做链接', '[[路径|详情]]', '## 背景与说明', '## 验收条件', '回复保持极简', '含知识/文档沉淀',
-    'session_outline', 'session_read', 'session_grep', '定期报告转述', 'report_handoff', '简洁易读、结论前置', '250–600 字', '主动浓缩去重', '[[worker:ses_xxx|',
+    'session_outline', 'session_read', 'session_grep', '定期报告转述', 'report_handoff', '按项目 / 主线分组', '350–750 字', '主动整理浓缩去重', '[[worker:ses_xxx|',
     'project_dispatch', 'project_sessions', '托管项目（Managed Projects，有项目管家）', '纯目录项目（Plain Projects，无管理 Bot）', 'project_escalation',
     // Item 3A: progressive disclosure 3-step ladder
     '逐级展开三步梯', 'agent_digest(detail="head"|"entries")', '(session, turn, char_offset)',
@@ -40,6 +40,8 @@ test('chief contract carries the document system, vault overview, platform tools
     'E_AGENT_TODO_DONE', 'state=review', '<!-- todo:td_xxx state=review',
     // Concise todo title + user/agent-facing detail docs without internal analysis narration
     '只保留简短可扫读的标题', '严禁写入系统分析过程或内部判断话术', '不会写入待办详情文档',
+    // Inbox acceptance & standalone proposal capabilities
+    'review_request', '无需**关联外部信息源候选', '无需**先有 `tk_*` 平台任务',
   ]) assert.ok(text.includes(needle), 'missing ' + needle)
   assert.ok(!text.includes('严禁敷衍压缩'), 'chief contract must not over-correct against conciseness')
   assert.ok(text.includes('/srv/vault'))
@@ -111,7 +113,7 @@ test('role instructions point at the system-prompt contract and the real Vault p
   for (const needle of [
     '/srv/vault', '定期报告员', '早间简报严格只读', '禁止修改 Vault 之外的任何路径',
     '[托管折叠]', '[纯目录项目 · 不折叠]',
-    'session_outline', 'session_read', 'session_grep', 'mcp__anywhere__report_deliver', '文档存档与聊天简报明确分层', '250–600 字',
+    'session_outline', 'session_read', 'session_grep', 'mcp__anywhere__report_deliver', '文档存档与聊天简报明确分层', '按项目 / 主线分节', '350–750 字',
   ]) assert.ok(reporterContractText.includes(needle), 'reporter contract missing ' + needle)
   assert.ok(!reporterContractText.includes('绝不能只写两三句话敷衍'), 'reporter contract must not push essay-length handoffs')
 
@@ -158,9 +160,20 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
     '待办行本身只保留 ≤25 字简短标题', '不写系统分析过程',
     // Forwarding contract & non-interruption guidance for Project Bot
     'Anywhere 转发项目任务时往往只给原始诉求与背景线索', '绝不要用 `agent_send` 仅作进度询问', 'when="after_turn"',
+    // Inbox review_request capability for Project Bot
+    'mcp__anywhere__review_request', '18 个授权工具', '接受 / 驳回 / 回复',
+    // Historical session keyword search, prefer-continue, and exploration-summary reuse across different topics on the same chain
+    '派单前必先按关键词检索项目历史会话，优先复用合适会话续话（不限于同主题）',
+    'project_sessions(query="<模块/文件名/链路关键词>", include_archived=true)',
+    '找到合适会话时优先续话',
+    'recommended_action="continue_session"',
+    '无合适可续会话时才开启新执行会话，且派单必须带上相关探索摘要',
+    '碰过哪些文件（`files_touched`）',
+    'reuse_sessions=["ses_xxx"]',
   ]) {
     assert.ok(bound.includes(needle), 'bound projectBotContract missing ' + needle)
   }
+  assert.ok(!bound.includes('复用已有同主题执行会话'), 'projectBotContract must not restrict session reuse to same-topic only')
 
   // Item 6 fallback: accepts `id` when `projectId` is absent
   const withFallbackId = mod.projectBotContract('/srv/vault', {
@@ -190,6 +203,9 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
   assert.ok(roleText.includes('AnywhereAI'))
   assert.ok(roleText.includes('project_todo_add'))
   assert.ok(roleText.includes('project_escalate'))
+  assert.ok(roleText.includes('按关键词检索本项目历史会话'))
+  assert.ok(roleText.includes('优先续话'))
+  assert.ok(roleText.includes('碰过的文件与已有结论'))
 
   for (const invalidDocPath of ['/', '.md', '///', '  /  ', 'projects/AGENTS.md', 'projects/_module.md']) {
     const text = mod.projectBotContract('/srv/vault', {

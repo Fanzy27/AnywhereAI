@@ -15,7 +15,7 @@ import { hubClient } from './index'
 import { hubKey, useHub } from './hub'
 
 export interface EffortDecl { id: string; name?: string }
-export interface ModelDecl { id: string; name?: string; efforts?: { id: string; name?: string }[]; defaultEffort?: string }
+export interface ModelDecl { id: string; name?: string; contextWindow?: number; efforts?: { id: string; name?: string }[]; defaultEffort?: string }
 export interface AgentCatalog {
   agentId: string
   /** Models the device really offers; empty = the catalogue could not be read (no guessing). */
@@ -67,9 +67,11 @@ export function parseModelDecl(raw: unknown): ModelDecl | null {
   if (!id) return null
   const efforts = parseEfforts(raw.efforts)
   const defaultEffort = str(raw.defaultEffort)
+  const cw = typeof raw.contextWindow === 'number' && Number.isFinite(raw.contextWindow) && raw.contextWindow > 0 ? Math.round(raw.contextWindow) : undefined
   return {
     id,
     ...(str(raw.name) ? { name: str(raw.name)! } : {}),
+    ...(cw !== undefined ? { contextWindow: cw } : {}),
     ...(efforts ? { efforts } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
   }

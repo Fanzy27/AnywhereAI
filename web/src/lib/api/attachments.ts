@@ -10,9 +10,117 @@ import type { UserAttachment } from '../agentEvents'
 const MAX_COMPRESS_BYTES = 1_048_576
 const MAX_IMAGE_DIM = 2048
 const BLOB_LRU_MAX = 100
+const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000
+
+const IMAGE_EXT_TO_MIME: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+}
+
+const MIME_TO_IMAGE_EXT: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+}
+
+const INLINE_RASTER_IMAGE_MIMES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+
+function extOf(name: string | undefined): string {
+  if (!name) return ''
+  const slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'))
+  const base = slash >= 0 ? name.slice(slash + 1) : name
+  const dot = base.lastIndexOf('.')
+  return dot >= 0 ? base.slice(dot).toLowerCase() : ''
+}
+
+/** Resolve a file's MIME type with safe image extension fallback when browsers/WebViews report empty or generic MIME. */
+export function inferAttachmentMediaType(file: { type?: string; name?: string }): string {
+  const raw = (file.type ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  if (raw && raw !== 'application/octet-stream') return raw
+  const mapped = IMAGE_EXT_TO_MIME[extOf(file.name)]
+  if (mapped) return mapped
+  return raw || 'application/octet-stream'
+}
+
+/** True when a picked/dropped/pasted File represents an image (by MIME or safe image extension). */
+export function isImageFile(file: { type?: string; name?: string }): boolean {
+  return inferAttachmentMediaType(file).startsWith('image/')
+}
+
+/** True when a transcript/draft attachment should render as an inline image (never SVG). */
+export function isImageAttachment(att: { kind?: string; mediaType?: string; name?: string }): boolean {
+  const mt = inferAttachmentMediaType({ type: att.mediaType, name: att.name })
+  if (mt === 'image/svg+xml') return false
+  if (att.kind === 'image') return true
+  return mt.startsWith('image/')
+}
+
+/** Ensure nameless clipboard/mobile images receive a filename with extension so downstream adapters & downloads work. */
+export function normalizeAttachmentName(rawName: string | undefined, mediaType: string, kind: 'image' | 'file' | 'paste'): string {
+  const trimmed = (rawName ?? '').trim()
+  if (trimmed) return trimmed
+  if (kind === 'image') {
+    const ext = MIME_TO_IMAGE_EXT[mediaType.toLowerCase()]
+    return ext ? `image.${ext}` : 'image.png'
+  }
+  return kind === 'paste' ? 'paste.txt' : 'file'
+}
+
+/** Extract files from ClipboardEvent / DragEvent DataTransfer, falling back to `items` when `files` is empty (common for pasted images). */
+export function extractFilesFromDataTransfer(dt: DataTransfer | null | undefined): File[] {
+  if (!dt) return []
+  if (dt.files && dt.files.length > 0) return Array.from(dt.files)
+  const out: File[] = []
+  const items = dt.items
+  if (!items || items.length === 0) return out
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (!it || it.kind !== 'file') continue
+    const f = it.getAsFile()
+    if (f) out.push(f)
+  }
+  return out
+}
 
 const blobUrlCache = new Map<string, string>()
 const blobInflight = new Map<string, Promise<string>>()
+
+export function invalidateAttachmentBlobUrl(
+  id: string,
+  client: { connection(): { url: string; token: string } } = hubClient,
+): void {
+  let cacheKey: string
+  try {
+    cacheKey = `${client.connection().url}\u0000${id}`
+  } catch {
+    return
+  }
+  const existing = blobUrlCache.get(cacheKey)
+  if (existing) {
+    blobUrlCache.delete(cacheKey)
+    if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(existing)
+  }
+}
 
 function setBlobLru(key: string, url: string): void {
   if (blobUrlCache.has(key)) {
@@ -88,13 +196,14 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
 }
 
 /**
- * Compress large raster images (> 1 MiB or > 2048px) to WebP (fallback JPEG) at 0.85 quality.
- * Skips non-images and animated GIFs (`image/gif`).
+ * Compress large raster images (> 1 MiB or > 2048px) and transcode browser-decodable non-inline formats
+ * (e.g. HEIC on Safari/iOS, BMP, TIFF, AVIF) to WebP (fallback JPEG) at 0.85 quality.
+ * Skips non-images, animated GIFs (`image/gif`), and blocked SVGs (`image/svg+xml`).
  */
 export async function compressImageIfNeeded(file: File): Promise<{ blob: Blob; mediaType: string; name: string }> {
-  const name = file.name || 'image'
-  const type = file.type || 'application/octet-stream'
-  if (!type.startsWith('image/') || type === 'image/gif' || typeof document === 'undefined') {
+  const type = inferAttachmentMediaType(file)
+  const name = normalizeAttachmentName(file.name, type, type.startsWith('image/') ? 'image' : 'file')
+  if (!type.startsWith('image/') || type === 'image/gif' || type === 'image/svg+xml' || typeof document === 'undefined') {
     return { blob: file, mediaType: type, name }
   }
   const decoded = await loadImageDimensions(file)
@@ -103,7 +212,8 @@ export async function compressImageIfNeeded(file: File): Promise<{ blob: Blob; m
   }
   try {
     const maxSide = Math.max(decoded.width, decoded.height)
-    if (file.size <= MAX_COMPRESS_BYTES && maxSide <= MAX_IMAGE_DIM) {
+    const needsTranscode = !INLINE_RASTER_IMAGE_MIMES.has(type)
+    if (!needsTranscode && file.size <= MAX_COMPRESS_BYTES && maxSide <= MAX_IMAGE_DIM) {
       return { blob: file, mediaType: type, name }
     }
     const scale = maxSide > MAX_IMAGE_DIM ? MAX_IMAGE_DIM / maxSide : 1
@@ -124,7 +234,7 @@ export async function compressImageIfNeeded(file: File): Promise<{ blob: Blob; m
       outType = 'image/jpeg'
       ext = 'jpg'
     }
-    if (!out || (out.size >= file.size && maxSide <= MAX_IMAGE_DIM)) {
+    if (!out || (!needsTranscode && out.size >= file.size && maxSide <= MAX_IMAGE_DIM)) {
       return { blob: file, mediaType: type, name }
     }
     return { blob: out, mediaType: outType, name: replaceExt(name, ext) }
@@ -138,6 +248,7 @@ export interface UploadAttachmentOptions {
   kind: 'image' | 'file' | 'paste'
   mediaType?: string
   sessionId?: string
+  timeoutMs?: number
   onProgress?: (pct: number) => void
   signal?: AbortSignal
   client?: { connection(): { url: string; token: string }; urlOf(path: string): string }
@@ -174,6 +285,7 @@ export async function uploadAttachment(file: File | Blob, opts: UploadAttachment
       opts.signal?.addEventListener('abort', onAbort, { once: true })
 
       xhr.open('POST', uploadUrl, true)
+      xhr.timeout = opts.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS
       xhr.setRequestHeader('authorization', `Bearer ${token}`)
       xhr.setRequestHeader('content-type', mediaType)
       xhr.setRequestHeader('x-attachment-name', encodeURIComponent(opts.name))

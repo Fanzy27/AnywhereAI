@@ -116,13 +116,43 @@ export interface Proposal {
   updatedAt: number
 }
 
+export interface AcceptanceDocLink {
+  path: string
+  title?: string
+}
+
+export interface AcceptanceReply {
+  id: string
+  by: 'user' | 'agent'
+  action?: 'reply' | 'accept' | 'reject' | 'update'
+  text: string
+  createdAt: number
+}
+
 export interface Acceptance {
   id: string
-  proposalId: string
+  proposalId?: string
   taskId?: string
   status: AcceptanceStatus
+  title?: string
+  context?: string
+  criteria?: string[]
   summary?: string
+  projectId?: string
+  projectName?: string
+  projectSlug?: string
+  projectDocPath?: string
+  sessionId?: string
+  sessionTitle?: string
+  docs?: AcceptanceDocLink[]
+  ownerAgentId?: string
+  ownerSessionId?: string
+  ownerName?: string
+  replies?: AcceptanceReply[]
+  decisionNote?: string
+  reason?: string
   createdAt: number
+  updatedAt?: number
 }
 
 export interface CandidateDiff { added: string[]; removed: string[] }
@@ -257,7 +287,7 @@ export interface ProposalDecisionBody {
 }
 /** `ok:false` + `code` = approved but dispatch failed (worker retries); the proposal is still approved. */
 export interface ProposalDecisionResult { ok: boolean; proposal: Proposal | null; code?: string }
-export interface AcceptanceDecisionBody { action: 'accept' | 'reject'; reason?: string; note?: string }
+export interface AcceptanceDecisionBody { action: 'accept' | 'reject' | 'reply'; reason?: string; note?: string }
 
 // ── runtime guards ─────────────────────────────────────────────────────────────────────────────────────────
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
@@ -469,15 +499,75 @@ export function parseProposal(raw: unknown): Proposal | undefined {
   }
 }
 
+function parseAcceptanceDocs(raw: unknown): AcceptanceDocLink[] {
+  const out: AcceptanceDocLink[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (typeof item === 'string') {
+      const path = item.trim().replace(/^\/+/, '').replace(/\.md$/i, '')
+      if (!path || seen.has(path)) continue
+      seen.add(path)
+      out.push({ path })
+    } else if (isObj(item)) {
+      const path = str(item.path)?.replace(/^\/+/, '').replace(/\.md$/i, '')
+      if (!path || seen.has(path)) continue
+      seen.add(path)
+      const title = str(item.title)
+      out.push({ path, ...(title ? { title } : {}) })
+    }
+  }
+  return out
+}
+
+function parseAcceptanceReplies(raw: unknown): AcceptanceReply[] {
+  const out: AcceptanceReply[] = []
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const id = str(item.id)
+    const by = item.by === 'user' || item.by === 'agent' ? item.by : undefined
+    const text = str(item.text)
+    const createdAt = num(item.createdAt)
+    const action = item.action === 'reply' || item.action === 'accept' || item.action === 'reject' || item.action === 'update' ? item.action : undefined
+    if (!id || !by || !text || createdAt === undefined) continue
+    out.push({ id, by, text, createdAt, ...(action ? { action } : {}) })
+  }
+  return out
+}
+
 export function parseAcceptance(raw: unknown): Acceptance | undefined {
   if (!isObj(raw)) return undefined
-  const id = str(raw.id), proposalId = str(raw.proposalId), status = acceptanceStatusOf(raw.status)
-  if (!id || !proposalId || !status) return undefined
+  const id = str(raw.id), status = acceptanceStatusOf(raw.status)
+  const proposalId = str(raw.proposalId)
+  const title = str(raw.title)
+  const summary = str(raw.summary)
+  if (!id || !status || (!proposalId && !title && !summary)) return undefined
+  const criteria = arr(raw.criteria).filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
+  const docs = parseAcceptanceDocs(raw.docs)
+  const replies = parseAcceptanceReplies(raw.replies)
   return {
-    id, proposalId, status,
+    id,
+    status,
+    ...(proposalId ? { proposalId } : {}),
     ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
-    ...(str(raw.summary) ? { summary: str(raw.summary) as string } : {}),
+    ...(title ? { title } : {}),
+    ...(str(raw.context) ? { context: str(raw.context) as string } : {}),
+    ...(criteria.length > 0 ? { criteria } : {}),
+    ...(summary ? { summary } : {}),
+    ...(str(raw.projectId) ? { projectId: str(raw.projectId) as string } : {}),
+    ...(str(raw.projectName) ? { projectName: str(raw.projectName) as string } : {}),
+    ...(str(raw.projectSlug) ? { projectSlug: str(raw.projectSlug) as string } : {}),
+    ...(str(raw.projectDocPath) ? { projectDocPath: str(raw.projectDocPath) as string } : {}),
+    ...(str(raw.sessionId) ? { sessionId: str(raw.sessionId) as string } : {}),
+    ...(str(raw.sessionTitle) ? { sessionTitle: str(raw.sessionTitle) as string } : {}),
+    ...(docs.length > 0 ? { docs } : {}),
+    ...(str(raw.ownerAgentId) ? { ownerAgentId: str(raw.ownerAgentId) as string } : {}),
+    ...(str(raw.ownerSessionId) ? { ownerSessionId: str(raw.ownerSessionId) as string } : {}),
+    ...(str(raw.ownerName) ? { ownerName: str(raw.ownerName) as string } : {}),
+    ...(replies.length > 0 ? { replies } : {}),
+    ...(str(raw.decisionNote) ? { decisionNote: str(raw.decisionNote) as string } : {}),
+    ...(str(raw.reason) ? { reason: str(raw.reason) as string } : {}),
     createdAt: num(raw.createdAt) ?? 0,
+    ...(num(raw.updatedAt) !== undefined ? { updatedAt: num(raw.updatedAt) as number } : {}),
   }
 }
 

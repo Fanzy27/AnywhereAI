@@ -239,6 +239,10 @@ async function listGmailSubjects(
   return { email: profile.emailAddress || str(config.email) || 'Gmail', subjects }
 }
 
+function labelIdFromSubjectId(subjectId: string): string {
+  return subjectId.startsWith('gmail:label:') ? subjectId.slice('gmail:label:'.length) : subjectId
+}
+
 export const gmailOAuthConnector: CloudConnector = {
   provider: 'gmail_oauth',
 
@@ -255,10 +259,11 @@ export const gmailOAuthConnector: CloudConnector = {
   async syncOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResult> {
     const onRefresh = (patch: Record<string, unknown>) => ctx.updateSecret(patch)
     const { email, subjects } = await listGmailSubjects(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+    const inbox = subjects.filter((s) => s.id === 'gmail:label:INBOX')
     const enabled =
       ctx.monitoring.mode === 'all'
-        ? subjects.filter((s) => s.id === 'gmail:label:INBOX')
-        : ctx.monitoring.targets.filter((t) => t.enabled && t.id.startsWith('gmail:label:'))
+        ? (inbox.length > 0 ? inbox : [{ id: 'gmail:label:INBOX', kind: 'mailbox' as const, label: 'INBOX' }])
+        : ctx.monitoring.targets.filter((t) => t.enabled && (t.id.startsWith('gmail:label:') || !t.id.includes(':')))
 
     const cursors: Record<string, string> = { ...(ctx.state.cursors ?? {}) }
     const events: NormalizedEvent[] = []
@@ -266,7 +271,7 @@ export const gmailOAuthConnector: CloudConnector = {
 
     for (const target of enabled) {
       if (ctx.signal.aborted) break
-      const labelId = target.id.slice('gmail:label:'.length)
+      const labelId = labelIdFromSubjectId(target.id)
       const prevMs = Number(cursors[labelId] || '0')
       const qs = new URLSearchParams({
         labelIds: labelId,

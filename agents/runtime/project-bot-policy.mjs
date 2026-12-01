@@ -6,7 +6,7 @@
 //     and no host path whitelist (Vault Markdown edits are still validated/synced by `vault-observer.mjs`, same as Chief).
 //   - Device filesystem tools (`fs.list` / `fs.read` / `fs.write`, etc.) are accessed through `mcp__anywhere__device_tools`
 //     and `mcp__anywhere__device_call` on the bound project device (or host device), at any absolute path.
-//   - It may interact with the user via `ask_user` / `ask_user_question`, call its 16 granted `mcp__anywhere__*` tools,
+//   - It may interact with the user via `ask_user` / `ask_user_question`, call its 18 granted `mcp__anywhere__*` tools,
 //     and call explicitly bound third-party user MCP tools.
 //   - Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools remain denied via
 //     `tools.restrict({ allow })`, `llm/stream` filtering, and `tools/pre-execute`.
@@ -26,10 +26,12 @@ export const PROJECT_BOT_MCP_TOOLS = new Set([
   'mcp__anywhere__session_outline',
   'mcp__anywhere__session_read',
   'mcp__anywhere__session_grep',
+  'mcp__anywhere__agent_ask',
   'mcp__anywhere__agent_send',
   'mcp__anywhere__session_open',
   'mcp__anywhere__agent_stop',
   'mcp__anywhere__proposal_create',
+  'mcp__anywhere__review_request',
   'mcp__anywhere__project_status_update',
   'mcp__anywhere__project_todo_add',
   'mcp__anywhere__project_escalate',
@@ -72,7 +74,7 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 const SEARCH_LIST_TOOLS = new Set(['glob', 'grep', 'ls', 'list', 'find', 'search'])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 16 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 18 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export const PROJECT_BOT_READ_ONLY_VAULT_REASON =
   '项目管家只能读取文档库（Vault）内非 sealed 目录的文档，禁止读取 sealed/ 或 Vault 之外的任意路径。'

@@ -714,3 +714,54 @@ test('Unified composer modeControl deduplicates Plan Mode and resolves native de
   assert.equal(pl.permissionEngineOf({ id: 'acp-gemini', name: 'Gemini CLI', engine: { runtime: 'acp' } }), 'gemini')
   assert.equal(pl.permissionEngineOf({ id: 'acp-other', name: 'Custom ACP', engine: { runtime: 'acp' } }), undefined)
 })
+
+test('Chat image attachment helpers: MIME inference, SVG safety, clipboard items fallback, and clear error limits', async () => {
+  const att = await loadTs<typeof import('../src/lib/api/attachments.ts')>('../src/lib/api/attachments.ts')
+  const { errText } = await loadTs<typeof import('../src/features/live/errors.ts')>('../src/features/live/errors.ts')
+
+  // Empty / generic MIME falls back safely by image extension
+  assert.equal(att.inferAttachmentMediaType({ type: '', name: 'IMG_001.JPG' }), 'image/jpeg')
+  assert.equal(att.inferAttachmentMediaType({ type: 'application/octet-stream', name: 'shot.avif' }), 'image/avif')
+  assert.equal(att.inferAttachmentMediaType({ type: 'image/png; charset=utf-8', name: 'a.png' }), 'image/png')
+  assert.equal(att.inferAttachmentMediaType({ type: '', name: 'notes.txt' }), 'application/octet-stream')
+
+  assert.equal(att.isImageFile({ type: '', name: 'photo.heic' }), true)
+  assert.equal(att.isImageFile({ type: 'image/webp', name: '' }), true)
+  assert.equal(att.isImageFile({ type: 'text/plain', name: 'readme.txt' }), false)
+
+  // isImageAttachment recognizes inferred images and excludes SVG from inline <img> rendering
+  assert.equal(att.isImageAttachment({ kind: 'file', mediaType: 'image/jpeg', name: 'photo.jpg' }), true)
+  assert.equal(att.isImageAttachment({ kind: 'file', mediaType: '', name: 'photo.png' }), true)
+  assert.equal(att.isImageAttachment({ kind: 'image', mediaType: 'image/svg+xml', name: 'icon.svg' }), false)
+  assert.equal(att.isImageAttachment({ kind: 'file', mediaType: 'text/plain', name: 'a.txt' }), false)
+
+  // Nameless pasted/mobile images get deterministic extension-bearing filenames
+  assert.equal(att.normalizeAttachmentName('', 'image/png', 'image'), 'image.png')
+  assert.equal(att.normalizeAttachmentName('   ', 'image/jpeg', 'image'), 'image.jpg')
+  assert.equal(att.normalizeAttachmentName('shot.webp', 'image/webp', 'image'), 'shot.webp')
+
+  // Clipboard / DnD extraction falls back to DataTransfer.items when files is empty
+  const fakeImg = new File([new Uint8Array([137, 80, 78, 71])], 'clip.png', { type: 'image/png' })
+  const fromItems = att.extractFilesFromDataTransfer({
+    files: [] as unknown as FileList,
+    items: [
+      { kind: 'string', getAsFile: () => null },
+      { kind: 'file', getAsFile: () => fakeImg },
+    ] as unknown as DataTransferItemList,
+  } as DataTransfer)
+  assert.equal(fromItems.length, 1)
+  assert.equal(fromItems[0]!.name, 'clip.png')
+
+  // Clear size & format limits in both en and zh
+  const tEnChat = makeT(enChat)
+  const tZhChat = makeT(zhChat)
+  const tEnLive = makeT(enLive)
+  const tZhLive = makeT(zhLive)
+
+  assert.match(tEnChat('cx.att.tooBig', { name: 'big.png', max: '10 MB' }), /big\.png.*10 MB/i)
+  assert.match(tZhChat('cx.att.tooBig', { name: 'big.png', max: '10 MB' }), /big\.png.*10 MB/)
+  assert.match(errText(tEnLive, 'E_PAYLOAD_TOO_LARGE'), /10 MB/i)
+  assert.match(errText(tZhLive, 'E_PAYLOAD_TOO_LARGE'), /10 MB/)
+  assert.match(errText(tEnLive, 'E_VALIDATION', { mime: 'image/svg+xml', reason: 'blocked_mime' }), /PNG\/JPG\/WebP/i)
+  assert.match(errText(tZhLive, 'E_VALIDATION', { mime: 'image/svg+xml', reason: 'blocked_mime' }), /PNG\/JPG\/WebP/)
+})

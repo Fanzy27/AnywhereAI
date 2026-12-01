@@ -1,11 +1,12 @@
 /** Human-operated terminal registry. Uses Microsoft node-pty (MIT); lifecycle/cursor transport is own work. */
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { basename, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import type { IPty } from 'node-pty'
 import { ProtocolError, type TerminalInfo, type TerminalReadResult } from '@anywhereai/protocol'
+import { getSearchDirs } from './adapters/env.ts'
 
 const LIMIT = 8
 const BUFFER_CHUNKS = 256
@@ -49,6 +50,18 @@ export class TerminalRegistry {
     const source = this.options.env ?? process.env
     const env: Record<string, string> = {}
     for (const key of ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'SystemRoot', 'COMSPEC', 'PATHEXT']) if (source[key]) env[key] = source[key]!
+    // Because the PTY intentionally skips shell profile scripts (`-f` / `--norc`), enrich PATH with the same
+    // agent & toolchain install directories (e.g. ~/.gemini/bin for `agy`, ~/.local/bin for `claude`/`codex`)
+    // that the node uses for CLI discovery, while keeping explicit source PATH entries first.
+    const sourcePathKey = Object.keys(source).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
+    const enrichedPath = getSearchDirs(this.options.homeDir, {
+      basePath: source[sourcePathKey] ?? '',
+      includeShellPath: true,
+      existingOnly: true,
+    })
+    if (enrichedPath.length > 0) {
+      env[process.platform === 'win32' ? sourcePathKey : 'PATH'] = enrichedPath.join(delimiter)
+    }
     Object.assign(env, { HOME: this.options.homeDir, USERPROFILE: this.options.homeDir, TERM: 'xterm-256color', COLORTERM: 'truecolor', ANYWHEREAI_TERMINAL: randomUUID() })
     let pty: IPty
     const shellArgs = process.platform === 'win32' ? ['-NoLogo', '-NoProfile'] : basename(shell).startsWith('zsh') ? ['-f', '-i'] : basename(shell).startsWith('bash') ? ['--noprofile', '--norc', '-i'] : ['-i']

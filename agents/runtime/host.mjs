@@ -47,6 +47,19 @@ const ANCHOR = process.env.AA_DSH_INSTALL_ANCHOR || fileURLToPath(new URL('../pa
 const discovered=await discoverProviderModels(process.env)
 const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
 const bareModel=(ref)=>bareModelOf(provider,ref)
+const lookupContextWindow=(modelId)=>{
+  const id=bareModel(modelId)??(typeof modelId==='string'&&modelId!==''?modelId:undefined)
+  if(!id)return undefined
+  const hit=discovered.models.find(m=>String(m.id)===id)
+  return Number.isFinite(hit?.contextWindow)&&hit.contextWindow>0?Math.round(hit.contextWindow):undefined
+}
+const readSessionContextWindow=(agent,fallbackModel)=>{
+  try{
+    const cw=agent?.session?.requestContext?.()?.contextWindow
+    if(Number.isFinite(cw)&&cw>0)return Math.round(cw)
+  }catch{}
+  return lookupContextWindow(fallbackModel)
+}
 const role=process.env.AA_DSH_ROLE==='agent'?'agent':'chief'
 const vault=process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_HOME,'vault')
 const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set(),pendingObserve=new Map()
@@ -247,7 +260,10 @@ if (role === 'agent') {
       await mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
-    const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
+    const botMcpCfg=(typeof bot?.id==='string'&&bot.id!==''&&bot.id!==chief.id&&bot.name!=='Chief')
+      ? {...mcpConfig,headers:{...(mcpConfig.headers??{}),'x-anywhere-bot-id':bot.id}}
+      : mcpConfig
+    const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:botMcpCfg,requiredTool:ANYWHERE_MCP_TOOL})
     await mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
     return mounted
   }
@@ -393,9 +409,10 @@ if (role === 'agent') {
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
+            const contextWindow=readSessionContextWindow(workerAgent,targetReporter.model??model)
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:targetReporter.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-            value={engineRef:workerSessionId,botId:targetReporter.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
+            value={engineRef:workerSessionId,botId:targetReporter.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})}
             await refresh()
           }else{
             const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:requestedBotId,monitorAgentId})
@@ -424,9 +441,10 @@ if (role === 'agent') {
             const wantPlan=targetPlanFromParams(p)
             if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
             const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
+            const contextWindow=readSessionContextWindow(workerAgent,workerBot.model??model)
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-            value={engineRef:workerSessionId,botId:workerBot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
+            value={engineRef:workerSessionId,botId:workerBot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})}
             await refresh()
           }
         }else{
@@ -445,7 +463,8 @@ if (role === 'agent') {
         const agent=mounted?.agent??(await resolveLiveAgent(ctx,sessionId).catch(()=>undefined))
         if(agent&&hasModeIntent(p))applyDshMode(ctx,agent,p,{lockPermissions})
         const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
-        value={engineRef:sessionId,botId:bot.id,...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{})};await refresh()
+        const contextWindow=readSessionContextWindow(agent,bot.model??p.model??model)
+        value={engineRef:sessionId,botId:bot.id,...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{}),...(contextWindow!==undefined?{contextWindow}:{})};await refresh()
         }
       }else if(message.method==='models'){
         // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
@@ -453,7 +472,7 @@ if (role === 'agent') {
         const held=bindings.get(p.platformSessionId)
         const state=await api('state',{locale:'zh'})
         const bot=selectBot({bots:state.bots,chief,binding:held,botId:p.botId,engineRef:p.engineRef})
-        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:discovered.source}
+        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{}),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:discovered.source}
       }else if(message.method==='configure'){
         let selectedBot
         if(p.botId!==undefined||p.engineRef!==undefined){
@@ -470,8 +489,9 @@ if (role === 'agent') {
         if(Object.keys(patch).length>0){
           await api('update-bot',{id:botId,...patch})
           const held=bindings.get(p.platformSessionId)
-          if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId})
-          nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
+          const cw=p.model!==undefined?lookupContextWindow(p.model===null?model:p.model):undefined
+          if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId,...(cw!==undefined?{contextWindow:cw}:{})})
+          nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{}),...(cw!==undefined?{contextWindow:cw}:{})}
         }
         if(hasModeIntent(p)){
           const targetSessionId=resolveConfigureTargetSessionId({bindings,platformSessionId:p.platformSessionId,selectedBot,chiefId})

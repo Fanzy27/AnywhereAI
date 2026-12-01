@@ -36,8 +36,9 @@ function ask(sid, call) {
 rl.on('line', async (line) => {
   const msg = JSON.parse(line)
   if (msg.id !== undefined && !msg.method) { const w = waiting.get(msg.id); waiting.delete(msg.id); w?.(msg.result); return }
-  if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false } } })
+  if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: { resume: {} } } } })
   else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-1', modes: { currentModeId: 'default', availableModes: MODES.map((id) => ({ id, name: id })) } } })
+  else if (msg.method === 'session/resume') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId, modes: { currentModeId: 'default', availableModes: MODES.map((id) => ({ id, name: id })) } } })
   else if (msg.method === 'session/set_mode') {
     if (!MODES.includes(msg.params.modeId)) { send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown mode' } }); return }
     mode = msg.params.modeId
@@ -176,6 +177,18 @@ test('antigravity turbo mode: maps to wire auto + full tier, stays turbo across 
     const turn2 = await runTurn(s, 'list files')
     assert.match(turn2.reply, /^mode=default /)
     assert.deepEqual(turn2.cards.map((c) => c.callId), ['call_ls', 'call_cat'])
+  } finally { await adapter.dispose?.(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('antigravity resume in full tier without explicit modeId restores logical turbo over wire default/auto', async () => {
+  const { dir, adapter } = setup()
+  try {
+    const s = await adapter.open({ sessionId: 'ses_resume_full', cwd: dir, engineRef: 'agy-existing-1', mode: 'full' })
+    const sMeta = s as unknown as { modeId?: string }
+    assert.equal(sMeta.modeId, 'turbo', 'resumed full-tier session must restore logical turbo instead of staying on wire default')
+    const { reply, cards } = await runTurn(s, 'list files')
+    assert.match(reply, /^mode=auto /)
+    assert.equal(cards.length, 0)
   } finally { await adapter.dispose?.(); rmSync(dir, { recursive: true, force: true }) }
 })
 

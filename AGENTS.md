@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-01
-- **阶段**：项目配置 Markdown 双向同步（`type: project-config`）、项目管家路由指引最高优先级与 MCP 工具默认参数联动、Antigravity `turbo` 全权模式与 `ProjectModal` 原生选择器修复、Inspector 浏览器工作区与多格式文件预览、全平台默认权限切换为 `full`、Android 3.5 同步。
+- **阶段**：跨端配置持久化与通知增强迭代：迁移 `0054`–`0057`（历史上下文用量回填、Agent 默认偏好表 `agent_preferences`、Inbox 首等验收卡 `inbox_acceptances`、可配置免打扰队列 `push_quiet_queue`）、Nginx 26 MiB 附件上限、Android 3.6 同步。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-01 | （本次） | 迁移 `0053_project_default_mode_and_full_perm.sql`：全平台默认权限档位升级为完全访问（`full`），Antigravity 新增 `turbo` 全权模式并修复 `ProjectModal` 原生模型/思考档位/权限选择器；新增 `type: project-config` 项目配置 Markdown 文档（`config.md`）与 Postgres/UI/项目管家双向同步；强化项目管家与 Chief 提示词及 MCP schema 热刷新；新增 Inspector 多标签浏览器工作区、文件/URL 链接跳转与 PDF/Mermaid 查看器、Node/Chief 文件访问与 ripgrep Linux 兼容回退，以及 Android 3.5（versionCode 26）打包同步。 |
+| 2026-12-01 | （本次） | 新增迁移 `0054_backfill_context_usage.sql`（历史上下文 token 用量回填）、`0055_agent_preferences.sql`（每 Agent/设备权限/模式/模型/思考档位持久偏好）、`0056_inbox_acceptances.sql`（收件箱一等验收卡与多轮回复路由）、`0057_quiet_hours.sql`（免打扰开关、分类放行及 Push 延后投递队列）；补充信源引导与多连接器/OAuth 增强、Nginx 26m 附件体上限及 Android 3.6（versionCode 27）打包同步。 |
+| 2026-12-01 | 433d465 | 迁移 `0053_project_default_mode_and_full_perm.sql`：全平台默认权限档位升级为完全访问（`full`），Antigravity 新增 `turbo` 全权模式并修复 `ProjectModal` 原生模型/思考档位/权限选择器；新增 `type: project-config` 项目配置 Markdown 文档（`config.md`）与 Postgres/UI/项目管家双向同步；强化项目管家与 Chief 提示词及 MCP schema 热刷新；新增 Inspector 多标签浏览器工作区、文件/URL 链接跳转与 PDF/Mermaid 查看器、Node/Chief 文件访问与 ripgrep Linux 兼容回退，以及 Android 3.5（versionCode 26）打包同步。 |
 | 2026-11-30 | c0ebfd6 | 迁移 `0052_session_last_read.sql` 支持跨端未读红点同步；新增统一权限模式目录与 ACP 权限透传、Chief `turn_done` 轮次防打断延迟、外部会话实时增量同步与断隙自愈、AllTodos/Pickers 与移动端 UI 增强，以及 Android 3.4（versionCode 25）打包同步。 |
 | 2026-11-30 | 09a65ea | 外部会话轮次原子导入与项目归因修复、ACP 工具路径与子代理语义映射、Monitor 候选与待办详情拆分布局（notes/acceptance）、Hub/Chief/SSH 远程文件系统增强及 Android 3.3（versionCode 24）打包同步。 |
 | 2026-11-30 | 894e04a | 合入近期更新并完成开源前清理：统一原生模式/权限与斜杠命令面板、L1 Digest AI 摘要/向量混合检索迁移 `0051`、MCP 应用与监控抽屉/Projects/SSH Relay/桌面端引导更新、Android 3.2（versionCode 23）构建配置同步，以及去除敏感信息与内部运行报告。 |

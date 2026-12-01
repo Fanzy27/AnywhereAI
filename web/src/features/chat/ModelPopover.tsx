@@ -67,7 +67,7 @@ export function ModelPopover({
   canSwitch?: boolean
   disabled?: boolean
   note?: string
-  usage?: { used: number; window: number }
+  usage?: { used: number; window: number; estimated?: boolean }
   onSelectModel?: (id: string) => void
   onSelectEffort?: (id: string) => void
   onCompact?: () => void
@@ -197,14 +197,17 @@ export function ModelPopover({
   }, [open, activeSub, cardShift, models.length, efforts.length])
 
   const pct = hasUsage ? Math.min(100, Math.round((usage!.used / usage!.window) * 100)) : 0
+  const usedLabel = hasUsage
+    ? `${usage!.estimated && usage!.used > 0 ? '~' : ''}${fmtTokens(usage!.used)}`
+    : ''
   const contextSummary = hasUsage
     ? usage!.used > 0
-      ? `${fmtTokens(usage!.used)} / ${fmtTokens(usage!.window)}`
+      ? `${usedLabel} / ${fmtTokens(usage!.window)}`
       : fmtTokens(usage!.window)
     : ''
   const showTopSection = hasUsage || efforts.length > 0
 
-  if (!modelName && !models.length) return null
+  if (!modelName && !models.length && !hasUsage && !efforts.length && !note) return null
 
   return (
     <div className="cx-mp" ref={wrapRef}>
@@ -213,8 +216,8 @@ export function ModelPopover({
         className={cx('cx-mp-trigger', open && 'is-open', !interactive && 'is-static')}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`${t('cx.pref.model')}: ${modelName}${effortName ? ` · ${effortName}` : ''}`}
-        title={note || `${modelName}${effortName ? ` · ${effortName}` : ''}`}
+        aria-label={`${t('cx.pref.model')}: ${modelName || contextSummary}${effortName ? ` · ${effortName}` : ''}`}
+        title={note || `${modelName || contextSummary}${effortName ? ` · ${effortName}` : ''}`}
         disabled={!interactive}
         onClick={() => {
           if (open) closeAll()
@@ -224,7 +227,7 @@ export function ModelPopover({
           }
         }}
       >
-        <span className="cx-mp-trigger-model">{modelName || '—'}</span>
+        <span className="cx-mp-trigger-model">{modelName || (hasUsage ? contextSummary : '—')}</span>
         {effortName && <span className="cx-mp-trigger-effort">{effortName}</span>}
         {interactive && <ChevronDown size={13} className={cx('cx-mp-trigger-chev', open && 'is-open')} aria-hidden />}
       </button>
@@ -374,7 +377,7 @@ export function ModelPopover({
               {activeSub === 'context' && hasUsage && (
                 <div className="cx-mp-ctx-box">
                   <div className="cx-mp-ctx-stat">
-                    <span>{t('cx.pref.contextUsed', { used: fmtTokens(usage!.used), total: fmtTokens(usage!.window), pct })}</span>
+                    <span>{t('cx.pref.contextUsed', { used: usedLabel, total: fmtTokens(usage!.window), pct })}</span>
                   </div>
                   <div className="cx-mp-ctx-bar" aria-hidden>
                     <div className={cx('cx-mp-ctx-fill', pct > 80 && 'is-hot')} style={{ width: `${pct}%` }} />

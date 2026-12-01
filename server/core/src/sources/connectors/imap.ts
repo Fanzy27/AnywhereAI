@@ -356,7 +356,7 @@ class ImapClient {
       const m = item.line.match(/^\*\s+LIST\s+\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$/i)
       if (!m) continue
       const flags = m[1] || ''
-      if (/\\Noselect/i.test(flags)) continue
+      if (/\\(Noselect|Trash|Junk|Drafts)/i.test(flags)) continue
       let rawName = (m[2] || '').trim()
       if (rawName.startsWith('"') && rawName.endsWith('"')) {
         rawName = rawName.slice(1, -1).replace(/\\(["\\])/g, '$1')
@@ -365,7 +365,13 @@ class ImapClient {
       seen.add(rawName)
       out.push({ rawName, label: decodeImapUtf7(rawName) })
     }
-    if (!seen.has('INBOX')) out.unshift({ rawName: 'INBOX', label: 'INBOX' })
+    const inboxIdx = out.findIndex((f) => f.rawName.toUpperCase() === 'INBOX')
+    if (inboxIdx < 0) {
+      out.unshift({ rawName: 'INBOX', label: 'INBOX' })
+    } else if (inboxIdx > 0) {
+      const [inbox] = out.splice(inboxIdx, 1)
+      if (inbox) out.unshift(inbox)
+    }
     return out
   }
 
@@ -439,8 +445,13 @@ function resolveImapParams(config: Record<string, unknown>, secret: Record<strin
   const port = num(config.port, preset?.port ?? 993)
   const useTls = config.tls === undefined ? (preset?.tls ?? true) : Boolean(config.tls)
   const username = str(config.username) || str(secret.username)
-  const password = str(secret.password) || str(secret.appPassword) || str(secret.accessToken)
   const authMode = str(config.authMode, 'password')
+  const rawPass = str(secret.password) || str(secret.appPassword) || str(secret.accessToken)
+  // Google/QQ/163 display 16-char app passwords in space-separated groups; strip whitespace so pasting works directly.
+  const password =
+    authMode !== 'oauth2' && (presetId === 'gmail' || presetId === 'qq' || presetId === 'netease163')
+      ? rawPass.replace(/\s+/g, '')
+      : rawPass
   const rejectUnauthorized = config.rejectUnauthorized === undefined ? true : Boolean(config.rejectUnauthorized)
   return { host, port, useTls, username, password, authMode, rejectUnauthorized }
 }
@@ -474,9 +485,12 @@ async function syncImapOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResu
     const subjects = folders.map((f) => mailboxSubject(f.rawName, f.label))
 
     const fresh = await ctx.reload()
+    const inboxSubjects = subjects.filter(
+      (s) => s.id.toUpperCase() === 'EMAIL:FOLDER:INBOX' || s.label.toUpperCase() === 'INBOX',
+    )
     const enabled: SourceSubject[] =
       fresh.monitoring.mode === 'all'
-        ? subjects.filter((s) => s.id === 'email:folder:INBOX')
+        ? (inboxSubjects.length > 0 ? inboxSubjects : [{ id: 'email:folder:INBOX', kind: 'mailbox', label: 'INBOX' }])
         : fresh.monitoring.targets.filter((t) => t.enabled).map(({ id, kind, label }) => ({ id, kind, label }))
 
     const cursors: Record<string, string> = { ...(fresh.state.cursors ?? {}) }

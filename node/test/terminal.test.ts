@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { TerminalRegistry } from '../src/terminal.ts'
+import { buildRemoteTerminalCommand } from '../src/remote/ssh-transport.ts'
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 async function until(fn: () => boolean, label: string) { for (let i = 0; i < 100; i++) { if (fn()) return; await wait(20) } throw new Error('timeout: ' + label) }
@@ -48,4 +49,50 @@ test('shell profile scripts are never executed; closeAll kills each active PTY',
     await wait(60); assert.equal(existsSync(join(root, 'profile-was-run')), false)
     await registry.closeAll(); await until(() => !alive(one.pid) && !alive(two.pid), 'both PTYs closed')
   } finally { await registry.closeAll(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('real PTY enriches sparse GUI PATH so agent CLIs (agy/claude/codex) resume without command-not-found', async () => {
+  if (process.platform === 'win32') return
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-terminal-path-')))
+  const workDir = join(root, 'proj-a')
+  const geminiBin = join(root, '.gemini', 'bin')
+  const localBin = join(root, '.local', 'bin')
+  mkdirSync(workDir, { recursive: true })
+  mkdirSync(geminiBin, { recursive: true })
+  mkdirSync(localBin, { recursive: true })
+  const agyShim = join(geminiBin, 'agy')
+  const codexShim = join(localBin, 'codex')
+  writeFileSync(agyShim, '#!/bin/sh\nprintf "AGY_OK cwd=%s args=%s\\n" "$PWD" "$*"\n')
+  writeFileSync(codexShim, '#!/bin/sh\nprintf "CODEX_OK cwd=%s args=%s\\n" "$PWD" "$*"\n')
+  chmodSync(agyShim, 0o755)
+  chmodSync(codexShim, 0o755)
+
+  const shell = existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/bash'
+  const registry = new TerminalRegistry({ homeDir: root, shell, env: { PATH: '/usr/bin:/bin' } })
+  const target = { terminalId: 'term_cli', sessionId: 'ses_cli', ownerId: 'owner_cli' }
+  try {
+    registry.open({ ...target, cwd: root, cols: 120, rows: 24 })
+    let cursor = 0, output = ''
+    const collect = () => {
+      const result = registry.read({ ...target, after: cursor })
+      for (const chunk of result.chunks) { output += chunk.data; cursor = chunk.seq }
+      return output
+    }
+    registry.input({ ...target, inputId: 'in_agy', data: `cd '${workDir}' && agy --conversation 'conv-abc-123'\r` })
+    await until(() => collect().includes(`AGY_OK cwd=${workDir} args=--conversation conv-abc-123`), 'agy resume output')
+    registry.input({ ...target, inputId: 'in_codex', data: `cd '${workDir}' && codex resume 'thr-xyz-789'\r` })
+    await until(() => collect().includes(`CODEX_OK cwd=${workDir} args=resume thr-xyz-789`), 'codex resume output')
+    assert.ok(!output.includes('command not found'), 'must never emit command not found')
+  } finally {
+    await registry.closeAll()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('buildRemoteTerminalCommand preserves remote agent bin dirs and learned PATH before login shell exec', () => {
+  const cmd = buildRemoteTerminalCommand("/srv/my's repo", ['/custom/bin'])
+  assert.ok(cmd.includes('$HOME/.gemini/bin'), 'includes ~/.gemini/bin for remote agy')
+  assert.ok(cmd.includes('$HOME/.local/bin'), 'includes ~/.local/bin for remote claude/codex')
+  assert.ok(cmd.includes(`'/custom/bin'`), 'includes learned remote dirs')
+  assert.ok(cmd.includes(`cd '/srv/my'\\''s repo' && exec "\${SHELL:-/bin/sh}" -l`))
 })

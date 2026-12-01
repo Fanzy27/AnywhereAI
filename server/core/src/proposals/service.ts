@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto'
 import {
-  ProposalTarget, type AssessmentDraft as Assessment, type EvidenceRef, type Proposal, type SideEffect,
+  ProposalTarget, type Acceptance, type AcceptanceDocLink, type AcceptanceReply, type AssessmentDraft as Assessment, type EvidenceRef, type Proposal, type SideEffect,
 } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -521,7 +521,7 @@ export async function decideProposal(deps: DecideProposalDeps, id: string, input
   return dispatched.ok ? { ok: true, proposal: proposalView(latest) } : { ok: true, proposal: proposalView(latest), code: dispatched.code }
 }
 
-// ── delivery acceptance (gate 2) ────────────────────────────────────────────────────────────────────────────
+// ── delivery & Super Agent acceptance cards ─────────────────────────────────────────────────────────────────
 
 /** Automatic acceptance needs: reversible side effects only, low risk, a non-empty result and a completed turn. */
 export function autoAcceptable(p: { side_effects: SideEffect[]; risk: string }, summary: string): boolean {
@@ -529,12 +529,317 @@ export function autoAcceptable(p: { side_effects: SideEffect[]; risk: string }, 
   if (p.risk !== 'low') return false
   return p.side_effects.every((e) => e.kind === 'doc_write')
 }
-export interface AcceptanceRow { id: string; proposal_id: string; task_id: string | null; status: string; summary: string | null; diff: unknown; evidence: unknown; decided_by: string | null; decided_at: number | null; reason: string | null; created_at: number }
+
+export interface AcceptanceRow {
+  id: string
+  proposal_id: string | null
+  task_id: string | null
+  status: string
+  title: string | null
+  context: string | null
+  criteria: unknown
+  summary: string | null
+  diff: unknown
+  evidence: unknown
+  project_id: string | null
+  session_id: string | null
+  docs: unknown
+  owner_agent_id: string | null
+  owner_session_id: string | null
+  owner_name: string | null
+  replies: unknown
+  decided_by: string | null
+  decided_at: number | null
+  reason: string | null
+  decision_note?: string | null
+  idempotency_key?: string | null
+  created_at: number
+  updated_at?: number | null
+  // Enriched columns from LEFT JOINs
+  prop_title?: string | null
+  prop_goal?: string | null
+  prop_done_when?: unknown
+  prop_target?: ProposalTarget | null
+  proj_name?: string | null
+  proj_slug?: string | null
+  proj_doc_path?: string | null
+  proj_bot_session_id?: string | null
+  sess_title?: string | null
+  sess_privacy?: string | null
+  task_sessions?: unknown
+  owner_sess_id?: string | null
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim().slice(0, 2_000)).slice(0, 50)
+}
+
+function normalizeDocLinks(raw: unknown): AcceptanceDocLink[] {
+  if (!Array.isArray(raw)) return []
+  const out: AcceptanceDocLink[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const clean = item.trim().replace(/^\/+/, '').replace(/\.md$/i, '')
+      if (!clean || clean.toLowerCase().startsWith('sealed/') || clean.toLowerCase() === 'sealed' || seen.has(clean)) continue
+      seen.add(clean)
+      out.push({ path: clean.slice(0, 400) })
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>
+      const clean = typeof o['path'] === 'string' ? o['path'].trim().replace(/^\/+/, '').replace(/\.md$/i, '') : ''
+      if (!clean || clean.toLowerCase().startsWith('sealed/') || clean.toLowerCase() === 'sealed' || seen.has(clean)) continue
+      seen.add(clean)
+      const title = typeof o['title'] === 'string' && o['title'].trim() !== '' ? o['title'].trim().slice(0, 200) : undefined
+      out.push({ path: clean.slice(0, 400), ...(title !== undefined ? { title } : {}) })
+    }
+    if (out.length >= 20) break
+  }
+  return out
+}
+
+function normalizeReplies(raw: unknown): AcceptanceReply[] {
+  if (!Array.isArray(raw)) return []
+  const out: AcceptanceReply[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const id = typeof o['id'] === 'string' && o['id'] !== '' ? o['id'] : undefined
+    const by = o['by'] === 'user' || o['by'] === 'agent' ? o['by'] : undefined
+    const text = typeof o['text'] === 'string' && o['text'].trim() !== '' ? o['text'].trim() : undefined
+    const createdAt = typeof o['createdAt'] === 'number' && Number.isFinite(o['createdAt']) ? o['createdAt'] : undefined
+    const action = o['action'] === 'reply' || o['action'] === 'accept' || o['action'] === 'reject' || o['action'] === 'update' ? o['action'] : undefined
+    if (!id || !by || !text || createdAt === undefined) continue
+    out.push({ id, by, text, createdAt, ...(action !== undefined ? { action } : {}) })
+  }
+  return out.slice(-100)
+}
+
+export function acceptanceView(r: AcceptanceRow): Acceptance {
+  const title = (r.title?.trim() || r.prop_title?.trim() || undefined)?.slice(0, 500)
+  const context = (r.context?.trim() || (r.prop_goal && r.prop_goal.trim() !== '' && r.prop_goal.trim() !== title ? r.prop_goal.trim() : '') || undefined)?.slice(0, 8_000)
+  const ownCriteria = normalizeStringList(r.criteria)
+  const criteria = ownCriteria.length > 0 ? ownCriteria : normalizeStringList(r.prop_done_when)
+  const projectId = r.project_id ?? r.prop_target?.projectId ?? undefined
+  const taskSessions = Array.isArray(r.task_sessions) ? r.task_sessions.filter((x): x is string => typeof x === 'string' && x !== '') : []
+  const sessionId = r.session_id ?? taskSessions[0] ?? undefined
+  const sessionTitle = r.sess_privacy === undefined || r.sess_privacy === null || r.sess_privacy === 'normal'
+    ? (r.sess_title && r.sess_title.trim() !== '' ? r.sess_title.trim() : undefined)
+    : undefined
+  const docs = normalizeDocLinks(r.docs)
+  const ownerAgentId = r.owner_agent_id ?? r.prop_target?.botAgentId ?? undefined
+  const ownerSessionId = r.owner_session_id ?? r.proj_bot_session_id ?? r.owner_sess_id ?? undefined
+  const ownerName = r.owner_name?.trim() || (ownerAgentId ? (r.proj_name ? `${r.proj_name} 管家` : ownerAgentId) : 'Anywhere')
+  const replies = normalizeReplies(r.replies)
+  return {
+    id: r.id,
+    ...(r.proposal_id !== null && r.proposal_id !== undefined ? { proposalId: r.proposal_id } : {}),
+    ...(r.task_id !== null && r.task_id !== undefined ? { taskId: r.task_id } : {}),
+    status: r.status as Acceptance['status'],
+    ...(title !== undefined ? { title } : {}),
+    ...(context !== undefined ? { context } : {}),
+    ...(criteria.length > 0 ? { criteria } : {}),
+    ...(r.summary !== null && r.summary !== undefined ? { summary: r.summary } : {}),
+    ...(r.evidence !== null && r.evidence !== undefined ? { evidence: r.evidence as Acceptance['evidence'] } : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
+    ...(r.proj_name ? { projectName: r.proj_name } : {}),
+    ...(r.proj_slug ? { projectSlug: r.proj_slug } : {}),
+    ...(r.proj_doc_path ? { projectDocPath: r.proj_doc_path } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(sessionTitle !== undefined ? { sessionTitle } : {}),
+    ...(docs.length > 0 ? { docs } : {}),
+    ...(ownerAgentId !== undefined ? { ownerAgentId } : {}),
+    ...(ownerSessionId !== undefined ? { ownerSessionId } : {}),
+    ...(ownerName ? { ownerName } : {}),
+    ...(replies.length > 0 ? { replies } : {}),
+    ...(r.decided_by === 'user' || r.decided_by === 'system' ? { decidedBy: r.decided_by } : {}),
+    ...(r.decided_at !== null && r.decided_at !== undefined ? { decidedAt: Number(r.decided_at) } : {}),
+    ...(r.reason ? { reason: r.reason } : {}),
+    ...(r.decision_note ? { decisionNote: r.decision_note } : {}),
+    createdAt: Number(r.created_at),
+    ...(r.updated_at !== null && r.updated_at !== undefined ? { updatedAt: Number(r.updated_at) } : {}),
+  }
+}
+
+const ACCEPTANCE_SELECT = `
+  SELECT a.*,
+         p.title AS prop_title,
+         p.goal AS prop_goal,
+         p.done_when AS prop_done_when,
+         p.target AS prop_target,
+         pr.name AS proj_name,
+         pr.slug AS proj_slug,
+         pr.doc_path AS proj_doc_path,
+         pr.bot_session_id AS proj_bot_session_id,
+         s.title AS sess_title,
+         s.privacy AS sess_privacy,
+         t.session_ids AS task_sessions,
+         os.id AS owner_sess_id
+    FROM acceptances a
+    LEFT JOIN proposals p ON p.id = a.proposal_id
+    LEFT JOIN tasks t ON t.id = COALESCE(a.task_id, p.task_id)
+    LEFT JOIN projects pr ON pr.id = COALESCE(a.project_id, p.target->>'projectId')
+    LEFT JOIN sessions s ON s.id = COALESCE(a.session_id, t.session_ids->>0)
+    LEFT JOIN LATERAL (
+      SELECT id FROM sessions
+       WHERE agent_id = COALESCE(a.owner_agent_id, p.target->>'botAgentId', 'chief')
+         AND kind = 'normal' AND worker = false AND state <> 'archived'
+       ORDER BY last_at DESC LIMIT 1
+    ) os ON true
+`
+
+export async function getAcceptanceView(db: Db, id: string): Promise<Acceptance | undefined> {
+  const row = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} WHERE a.id = $1`, [id])).rows[0]
+  return row ? acceptanceView(row) : undefined
+}
+
+export interface CreateAcceptanceInput {
+  title: string
+  summary: string
+  context?: string | undefined
+  criteria?: string[] | undefined
+  evidence?: unknown[] | undefined
+  taskId?: string | null | undefined
+  projectId?: string | null | undefined
+  sessionId?: string | null | undefined
+  docs?: AcceptanceDocLink[] | undefined
+  ownerAgentId?: string | null | undefined
+  ownerSessionId?: string | null | undefined
+  ownerName?: string | null | undefined
+  idempotencyKey?: string | null | undefined
+}
+
+/** Create a standalone or task-linked acceptance card directly from Chief / Super Agent / Project Bot. */
+export async function createAcceptance(
+  db: Db,
+  input: CreateAcceptanceInput,
+  now = Date.now(),
+  opts?: { push?: PushService | undefined },
+): Promise<{ acceptance: Acceptance; created: boolean }> {
+  const idemp = input.idempotencyKey?.trim() || null
+  if (idemp !== null) {
+    const existing = (await db.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
+    if (existing) {
+      const view = await getAcceptanceView(db, existing.id)
+      if (view) return { acceptance: view, created: false }
+    }
+  }
+  const id = newId('acc')
+  const title = input.title.trim().slice(0, 500)
+  const summary = input.summary.trim().slice(0, 20_000)
+  const context = input.context?.trim() ? input.context.trim().slice(0, 8_000) : null
+  const criteria = normalizeStringList(input.criteria ?? [])
+  const docs = normalizeDocLinks(input.docs ?? [])
+  const evidence = input.evidence !== undefined ? JSON.stringify(input.evidence) : null
+
+  const r = await db.query<{ id: string }>(
+    `INSERT INTO acceptances(
+       id, proposal_id, task_id, status, title, context, criteria, summary, evidence,
+       project_id, session_id, docs, owner_agent_id, owner_session_id, owner_name,
+       replies, idempotency_key, created_at, updated_at
+     ) VALUES ($1,NULL,$2,'pending',$3,$4,$5::jsonb,$6,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,'[]'::jsonb,$14,$15,$15)
+     ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [
+      id,
+      input.taskId ?? null,
+      title,
+      context,
+      JSON.stringify(criteria),
+      summary,
+      evidence,
+      input.projectId ?? null,
+      input.sessionId ?? null,
+      JSON.stringify(docs),
+      input.ownerAgentId ?? null,
+      input.ownerSessionId ?? null,
+      input.ownerName ?? null,
+      idemp,
+      now,
+    ],
+  )
+  const insertedId = r.rows[0]?.id
+  if (!insertedId && idemp !== null) {
+    const existing = (await db.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
+    if (existing) {
+      const view = await getAcceptanceView(db, existing.id)
+      if (view) return { acceptance: view, created: false }
+    }
+  }
+  const finalId = insertedId ?? id
+  inboxBus.emit()
+  opts?.push?.dispatchAsync({
+    payload: {
+      title: `待验收：${title}`.slice(0, 120),
+      body: summary.slice(0, 200),
+      kind: 'task_review',
+      tag: `acc:${finalId}`,
+      url: `#/inbox/${finalId}`,
+      priority: 80,
+      ts: now,
+    },
+    dedupeKey: `push:acc:${finalId}`,
+    urgency: 'high',
+  })
+  const view = (await getAcceptanceView(db, finalId)) as Acceptance
+  return { acceptance: view, created: true }
+}
+
+export interface UpdateAcceptanceInput {
+  title?: string | undefined
+  context?: string | undefined
+  criteria?: string[] | undefined
+  summary?: string | undefined
+  docs?: AcceptanceDocLink[] | undefined
+  sessionId?: string | undefined
+  agentReply?: string | undefined
+}
+
+/** Update an existing pending acceptance card (e.g. after addressing a user reply) and notify inbox subscribers. */
+export async function updateAcceptance(
+  db: Db,
+  id: string,
+  patch: UpdateAcceptanceInput,
+  now = Date.now(),
+): Promise<Acceptance | undefined> {
+  const cur = (await db.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1`, [id])).rows[0]
+  if (!cur || cur.status !== 'pending') return undefined
+  const replies = normalizeReplies(cur.replies)
+  const replyText = patch.agentReply?.trim() || patch.summary?.trim()
+  if (replyText) {
+    replies.push({ id: newId('rep'), by: 'agent', action: 'update', text: replyText.slice(0, 4_000), createdAt: now })
+  }
+  await db.query(
+    `UPDATE acceptances
+        SET title = COALESCE($2, title),
+            context = COALESCE($3, context),
+            criteria = COALESCE($4::jsonb, criteria),
+            summary = COALESCE($5, summary),
+            docs = COALESCE($6::jsonb, docs),
+            session_id = COALESCE($7, session_id),
+            replies = $8::jsonb,
+            updated_at = $9
+      WHERE id = $1 AND status = 'pending'`,
+    [
+      id,
+      patch.title !== undefined ? patch.title.trim().slice(0, 500) : null,
+      patch.context !== undefined ? patch.context.trim().slice(0, 8_000) : null,
+      patch.criteria !== undefined ? JSON.stringify(normalizeStringList(patch.criteria)) : null,
+      patch.summary !== undefined ? patch.summary.trim().slice(0, 20_000) : null,
+      patch.docs !== undefined ? JSON.stringify(normalizeDocLinks(patch.docs)) : null,
+      patch.sessionId ?? null,
+      JSON.stringify(replies.slice(-100)),
+      now,
+    ],
+  )
+  inboxBus.emit()
+  return getAcceptanceView(db, id)
+}
 
 /** Create the pending delivery card for every proposal whose task reached review/failed. Idempotent. */
 export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Promise<number> {
-  const rows = (await deps.db.query<ProposalRow & { task_state: string; task_result: string | null; task_evidence: unknown }>(
-    `SELECT p.*, t.state AS task_state, t.result AS task_result, t.evidence AS task_evidence
+  const rows = (await deps.db.query<ProposalRow & { task_state: string; task_result: string | null; task_evidence: unknown; task_sessions: unknown }>(
+    `SELECT p.*, t.state AS task_state, t.result AS task_result, t.evidence AS task_evidence, t.session_ids AS task_sessions
        FROM proposals p JOIN tasks t ON t.id = p.task_id
       WHERE p.status IN ('dispatched','running') AND t.state IN ('review','failed')`)).rows
   let created = 0
@@ -545,61 +850,251 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
     // Auto-accept (user's choice at approval time): only for reversible document writes, low risk and a real result.
     if (p.acceptance_mode === 'auto' && autoAcceptable(p, summary)) {
       await deps.tasks.accept(p.task_id as string, Array.isArray(p.task_evidence) ? (p.task_evidence as unknown[]) : [], summary || undefined)
-      await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='system', decided_at=$2, reason='自动验收（提案声明的条件满足）' WHERE proposal_id=$1 AND status='pending'`, [p.id, now])
+      await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='system', decided_at=$2, reason='自动验收（提案声明的条件满足）', updated_at=$2 WHERE proposal_id=$1 AND status='pending'`, [p.id, now])
       await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [p.id, now])
       deps.events?.emit({ kind: 'task_done', ...(p.task_id !== null ? { taskId: p.task_id } : {}), summary: `proposal ${p.id} "${p.title}" accepted automatically`.slice(0, 1_000) })
       deps.hub.analytics?.recordAcceptanceDecision({ proposalId: p.id, taskId: p.task_id, action: 'auto_accept', by: 'system', reason: '自动验收（提案声明的条件满足）', at: now })
       inboxBus.emit()
       continue
     }
+    const taskSessions = Array.isArray(p.task_sessions) ? p.task_sessions.filter((x): x is string => typeof x === 'string' && x !== '') : []
+    const projectId = p.target.projectId ?? null
+    const ownerAgentId = p.target.botAgentId ?? null
+    let ownerSessionId: string | null = null
+    let ownerName: string | null = ownerAgentId ? null : 'Anywhere'
+    if (projectId && ownerAgentId) {
+      const proj = (await deps.db.query<{ name: string; bot_session_id: string | null }>(
+        `SELECT name, bot_session_id FROM projects WHERE id=$1`,
+        [projectId],
+      )).rows[0]
+      if (proj) {
+        ownerSessionId = proj.bot_session_id
+        ownerName = `${proj.name} 管家`
+      }
+    }
     const accId = newId('acc')
     const r = await deps.db.query(
-      `INSERT INTO acceptances(id, proposal_id, task_id, status, summary, evidence, created_at) VALUES ($1,$2,$3,'pending',$4,$5::jsonb,$6)
+      `INSERT INTO acceptances(
+         id, proposal_id, task_id, status, title, context, criteria, summary, evidence,
+         project_id, session_id, owner_agent_id, owner_session_id, owner_name, created_at, updated_at
+       ) VALUES ($1,$2,$3,'pending',$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$14)
        ON CONFLICT (proposal_id) WHERE status='pending' DO NOTHING`,
-      [accId, p.id, p.task_id, summary, JSON.stringify(p.task_evidence ?? null), now])
+      [
+        accId, p.id, p.task_id, p.title.slice(0, 500),
+        p.goal.trim() !== '' ? p.goal.slice(0, 8_000) : null,
+        JSON.stringify(p.done_when ?? []),
+        summary, JSON.stringify(p.task_evidence ?? null),
+        projectId, taskSessions[0] ?? null, ownerAgentId, ownerSessionId, ownerName, now,
+      ])
     if ((r.rowCount ?? 0) > 0) {
       created++
       deps.hub.analytics?.recordAcceptanceCreated({ acceptanceId: accId, proposalId: p.id, taskId: p.task_id, summary, createdAt: now })
+      deps.hub.push?.dispatchAsync({
+        payload: {
+          title: `待验收：${p.title}`.slice(0, 120),
+          body: (summary || p.goal).slice(0, 200),
+          kind: 'task_review',
+          tag: `acc:${accId}`,
+          url: `#/inbox/${accId}`,
+          priority: 80,
+          ts: now,
+        },
+        dedupeKey: `push:acc:${accId}`,
+        urgency: 'high',
+      })
     }
   }
   if (created > 0) inboxBus.emit()
   return created
 }
 
-export interface DecideAcceptanceInput { action: 'accept' | 'reject'; reason?: string | undefined; note?: string | undefined }
-export async function decideAcceptance(deps: DecideProposalDeps, id: string, input: DecideAcceptanceInput, now = Date.now()): Promise<{ ok: boolean; code?: string }> {
-  const acc = (await deps.db.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1`, [id])).rows[0]
-  if (acc === undefined) return { ok: false, code: 'E_NOT_FOUND' }
-  if (acc.status !== 'pending') return { ok: false, code: 'E_CANDIDATE_DECIDED' }
-  const prop = await getProposalRow(deps.db, acc.proposal_id)
-  if (prop === undefined) return { ok: false, code: 'E_NOT_FOUND' }
-  const note = (input.note ?? '').trim().slice(0, 2000)
-  if (input.action === 'accept') {
-    if (prop.task_id !== null) await deps.tasks.accept(prop.task_id, Array.isArray(acc.evidence) ? (acc.evidence as unknown[]).filter((x) => x !== null) : [], acc.summary ?? undefined)
-    await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3 WHERE id=$1`, [id, now, note === '' ? null : note])
-    await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [prop.id, now])
-    deps.events?.emit({ kind: 'task_done', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" accepted by the user; delivery reviewed${note !== '' ? `. User's reply: ${note}` : ''}`.slice(0, 1_000) })
-    deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'accept', by: 'user', note: note === '' ? null : note, at: now })
-  } else {
-    if (prop.task_id !== null) await deps.db.query(`UPDATE tasks SET state='failed', updated_at=$2 WHERE id=$1`, [prop.task_id, now])
-    const why = (note !== '' ? note : (input.reason ?? '')).slice(0, 2000)
-    await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4 WHERE id=$1`, [id, now, why, note === '' ? null : note])
-    await deps.db.query(`UPDATE proposals SET status='failed', rejection_reason=$2, updated_at=$3 WHERE id=$1`, [prop.id, why, now])
-    deps.events?.emit({ kind: 'task_failed', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" was rejected at delivery: ${why.slice(0, 300)}`.slice(0, 1_000) })
-    deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'reject', by: 'user', note: note === '' ? null : note, reason: why === '' ? null : why, at: now })
+export async function enqueueAcceptanceActionWake(
+  hub: Hub,
+  acc: Acceptance,
+  action: 'accept' | 'reject' | 'reply',
+  opts: { note?: string; reason?: string; replyId?: string; now?: number },
+): Promise<{ wakeId?: number | undefined; wakeEnqueued: boolean; targetAgentId: string | null }> {
+  const targetAgentId = acc.ownerAgentId ?? null
+  if (!hub.wakes) return { wakeEnqueued: false, targetAgentId }
+  const now = opts.now ?? Date.now()
+  const title = acc.title ?? (acc.proposalId ? `提案 ${acc.proposalId}` : acc.id)
+  const note = (opts.note ?? '').trim()
+  const reason = (opts.reason ?? '').trim()
+  const replyContent = note || reason
+  const actionHeader = action === 'accept'
+    ? `[用户在收件箱验收通过 · acceptance=${acc.id}]`
+    : action === 'reject'
+      ? `[用户在收件箱驳回了验收 · acceptance=${acc.id}]`
+      : `[用户在收件箱回复了待验收事项 · acceptance=${acc.id}]`
+  const actionLabel = action === 'accept'
+    ? '接受通过'
+    : action === 'reject'
+      ? '驳回退回'
+      : '仅回复（该验收卡仍处于待验收状态，用户尚未点通过或驳回）'
+  const lines: string[] = [
+    actionHeader,
+    `标题：${title}`,
+  ]
+  if (acc.projectId) {
+    lines.push(`关联项目：${acc.projectName ?? acc.projectId} (${acc.projectId})`)
   }
-  inboxBus.emit()
-  return { ok: true }
+  if (acc.sessionId) {
+    lines.push(`关联会话：${acc.sessionTitle ? `${acc.sessionTitle} (${acc.sessionId})` : acc.sessionId}`)
+  }
+  if (acc.docs && acc.docs.length > 0) {
+    lines.push(`关联文档：${acc.docs.map((d) => (d.title ? `[[${d.path}|${d.title}]]` : `[[${d.path}]]`)).join('、')}`)
+  }
+  if (acc.taskId) lines.push(`关联任务：${acc.taskId}`)
+  if (acc.proposalId) lines.push(`关联提案：${acc.proposalId}`)
+  if (acc.criteria && acc.criteria.length > 0 && action !== 'accept') {
+    lines.push(`原验收标准：\n${acc.criteria.map((c) => `- ${c}`).join('\n')}`)
+  }
+  if (acc.summary && acc.summary.trim() !== '') {
+    lines.push(`原验收结果摘要：${acc.summary.trim().slice(0, 500)}`)
+  }
+  lines.push(`用户动作：${actionLabel}`)
+  if (action === 'accept') {
+    lines.push(`用户回复：${replyContent || '（未附额外留言）'}`)
+    lines.push('请知悉并在对话中自然简短回应用户；若用户留言提出了补充要求或后续事项，请直接跟进处理。')
+  } else if (action === 'reject') {
+    lines.push(`驳回意见/回复：${replyContent || '（未写具体原因）'}`)
+    lines.push('请根据用户驳回意见及时回应并跟进返工、派单修复或向用户澄清；完成后可再次调用 review_request 发起新的验收卡。')
+  } else {
+    lines.push(`用户回复内容：${replyContent}`)
+    lines.push(`请直接回应用户的问题或意见；若已补充修改，也可调用 review_request(acceptance="${acc.id}", ...) 更新该待验收卡结果。`)
+  }
+
+  const dedupeKey = action === 'reply'
+    ? `acceptance_decided:${acc.id}:reply:${opts.replyId ?? String(now)}`
+    : `acceptance_decided:${acc.id}:${action}`
+
+  const res = await hub.wakes.enqueueWithResult({
+    kind: 'acceptance_decided',
+    priority: 90,
+    dedupeKey,
+    text: lines.join('\n'),
+    targetAgentId,
+    payload: {
+      acceptanceId: acc.id,
+      action,
+      ...(note ? { note } : {}),
+      ...(reason ? { reason } : {}),
+      ...(opts.replyId ? { replyId: opts.replyId } : {}),
+      title,
+      ...(acc.projectId ? { projectId: acc.projectId } : {}),
+      ...(acc.sessionId ? { sessionId: acc.sessionId } : {}),
+      ...(acc.docs && acc.docs.length > 0 ? { docs: acc.docs } : {}),
+      ...(acc.taskId ? { taskId: acc.taskId } : {}),
+      ...(acc.proposalId ? { proposalId: acc.proposalId } : {}),
+      ownerAgentId: targetAgentId,
+      ...(acc.ownerSessionId ? { ownerSessionId: acc.ownerSessionId } : {}),
+      bypassQuiet: true,
+    },
+  })
+  return { wakeId: res.id, wakeEnqueued: res.id !== undefined, targetAgentId }
 }
 
-export async function listAcceptances(db: Db, f: { status?: string | undefined; limit: number }): Promise<{ id: string; proposalId: string; taskId?: string; status: string; summary?: string; createdAt: number }[]> {
+export interface DecideAcceptanceInput { action: 'accept' | 'reject' | 'reply'; reason?: string | undefined; note?: string | undefined }
+export interface DecideAcceptanceResult {
+  ok: boolean
+  code?: string
+  acceptance?: Acceptance
+  wakeId?: number | undefined
+  wakeEnqueued?: boolean
+  targetAgentId?: string | null
+}
+
+export async function decideAcceptance(deps: DecideProposalDeps, id: string, input: DecideAcceptanceInput, now = Date.now()): Promise<DecideAcceptanceResult> {
+  const accRow = (await deps.db.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1`, [id])).rows[0]
+  if (accRow === undefined) return { ok: false, code: 'E_NOT_FOUND' }
+  if (accRow.status !== 'pending') return { ok: false, code: 'E_CANDIDATE_DECIDED' }
+  const accBefore = (await getAcceptanceView(deps.db, id)) as Acceptance
+
+  const note = (input.note ?? '').trim().slice(0, 2000)
+  const replies = normalizeReplies(accRow.replies)
+
+  if (input.action === 'reply') {
+    if (note === '') return { ok: false, code: 'E_VALIDATION' }
+    const replyId = newId('rep')
+    replies.push({ id: replyId, by: 'user', action: 'reply', text: note, createdAt: now })
+    await deps.db.query(
+      `UPDATE acceptances SET replies=$2::jsonb, decision_note=$3, updated_at=$4 WHERE id=$1 AND status='pending'`,
+      [id, JSON.stringify(replies.slice(-100)), note, now],
+    )
+    inboxBus.emit()
+    const updated = (await getAcceptanceView(deps.db, id)) ?? accBefore
+    const wake = await enqueueAcceptanceActionWake(deps.hub, updated, 'reply', { note, replyId, now })
+    return { ok: true, acceptance: updated, ...wake }
+  }
+
+  const prop = accRow.proposal_id !== null ? await getProposalRow(deps.db, accRow.proposal_id) : undefined
+  if (accRow.proposal_id !== null && prop === undefined) return { ok: false, code: 'E_NOT_FOUND' }
+  const why = (note !== '' ? note : (input.reason ?? '').trim()).slice(0, 2000)
+  const replyId = newId('rep')
+  if (why !== '') {
+    replies.push({ id: replyId, by: 'user', action: input.action, text: why, createdAt: now })
+  }
+
+  if (input.action === 'accept') {
+    if (prop !== undefined) {
+      if (prop.task_id !== null) await deps.tasks.accept(prop.task_id, Array.isArray(accRow.evidence) ? (accRow.evidence as unknown[]).filter((x) => x !== null) : [], accRow.summary ?? undefined)
+      await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, updated_at=$2 WHERE id=$1`, [id, now, note === '' ? null : note, JSON.stringify(replies.slice(-100))])
+      await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [prop.id, now])
+      deps.events?.emit({ kind: 'task_done', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" accepted by the user; delivery reviewed${note !== '' ? `. User's reply: ${note}` : ''}`.slice(0, 1_000) })
+      deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'accept', by: 'user', note: note === '' ? null : note, at: now })
+    } else {
+      if (accRow.task_id !== null) {
+        const evidence = Array.isArray(accRow.evidence) && accRow.evidence.length > 0
+          ? (accRow.evidence as unknown[]).filter((x) => x !== null)
+          : ['user accepted from inbox']
+        await deps.tasks.accept(accRow.task_id, evidence, note || accRow.summary || undefined).catch(() => undefined)
+        deps.events?.emit({ kind: 'task_done', taskId: accRow.task_id, summary: `task ${accRow.task_id} "${accBefore.title ?? accRow.task_id}" accepted by user${note !== '' ? `. User's reply: ${note}` : ''}`.slice(0, 1_000) })
+      }
+      await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, updated_at=$2 WHERE id=$1`, [id, now, note === '' ? null : note, JSON.stringify(replies.slice(-100))])
+      deps.hub.analytics?.recordTaskReviewDecision({
+        acceptanceId: id,
+        taskId: accRow.task_id,
+        title: accBefore.title ?? null,
+        decision: 'accept',
+        note: note === '' ? null : note,
+        ...(accBefore.sessionId ? { sessionIds: [accBefore.sessionId] } : {}),
+        at: now,
+      })
+    }
+  } else {
+    if (prop !== undefined) {
+      if (prop.task_id !== null) await deps.db.query(`UPDATE tasks SET state='failed', updated_at=$2 WHERE id=$1`, [prop.task_id, now])
+      await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, why, note === '' ? null : note, JSON.stringify(replies.slice(-100))])
+      await deps.db.query(`UPDATE proposals SET status='failed', rejection_reason=$2, updated_at=$3 WHERE id=$1`, [prop.id, why, now])
+      deps.events?.emit({ kind: 'task_failed', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" was rejected at delivery: ${why.slice(0, 300)}`.slice(0, 1_000) })
+      deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'reject', by: 'user', note: note === '' ? null : note, reason: why === '' ? null : why, at: now })
+    } else {
+      if (accRow.task_id !== null) {
+        await deps.tasks.update(accRow.task_id, { state: 'running', ...(why !== '' ? { result: why } : {}) }).catch(() => undefined)
+      }
+      await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, why, note === '' ? null : note, JSON.stringify(replies.slice(-100))])
+      deps.hub.analytics?.recordTaskReviewDecision({
+        acceptanceId: id,
+        taskId: accRow.task_id,
+        title: accBefore.title ?? null,
+        decision: 'reject',
+        note: why === '' ? null : why,
+        ...(accBefore.sessionId ? { sessionIds: [accBefore.sessionId] } : {}),
+        at: now,
+      })
+    }
+  }
+  inboxBus.emit()
+  const updated = (await getAcceptanceView(deps.db, id)) ?? accBefore
+  const wake = await enqueueAcceptanceActionWake(deps.hub, updated, input.action, { note, reason: why, replyId, now })
+  return { ok: true, acceptance: updated, ...wake }
+}
+
+export async function listAcceptances(db: Db, f: { status?: string | undefined; limit: number }): Promise<Acceptance[]> {
   const args: unknown[] = []
   let where = ''
-  if (f.status !== undefined) { args.push(f.status); where = `WHERE status = $${String(args.length)}` }
+  if (f.status !== undefined) { args.push(f.status); where = `WHERE a.status = $${String(args.length)}` }
   args.push(Math.min(Math.max(f.limit, 1), 100))
-  return (await db.query<AcceptanceRow>(`SELECT * FROM acceptances ${where} ORDER BY created_at DESC LIMIT $${String(args.length)}`, args)).rows.map((r) => ({
-    id: r.id, proposalId: r.proposal_id, ...(r.task_id !== null ? { taskId: r.task_id } : {}), status: r.status,
-    ...(r.summary !== null ? { summary: r.summary } : {}), createdAt: r.created_at,
-  }))
+  return (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} ${where} ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.created_at DESC LIMIT $${String(args.length)}`, args)).rows.map(acceptanceView)
 }
 

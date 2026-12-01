@@ -9,6 +9,129 @@ const SEED_DATE = '2026-11-18'
 const folder = (path: string, zh: string, en: string): PackNode => ({ path, type: 'folder', title: { zh, en } })
 type Part = { tree: PackNode[]; docs: Record<string, L10n> }
 
+/** Canonical `system/nav` mounted entry for the shared `life/` category across all starter packs. */
+export const LIFE_NAV_ENTRY = {
+  dir: 'life',
+  label: '生活',
+  label_en: 'Life',
+  icon: 'heart',
+  order: 70,
+  area: 'life',
+} as const
+
+/** `life/`: shared personal life category (guide + overview + health + routines). Included in every starter pack. */
+export function lifeSeed(): Part {
+  const guideZh = md(
+    '---', 'type: guide', 'created: 2026-11-18', '---',
+    '# life/AGENTS.md · 生活目录规则', '',
+    '> 先读根 `AGENTS.md`。这里放工作与学习之外的长期生活板块与日常安排（健康、作息、居家、财务、出行、兴趣与清单）。', '',
+    '- 按主题一篇一档，文件名用小写英文（如 `life/health`、`life/finance`、`life/travel`、`life/routines`）；持续维护的长期领域用 `type: area`，一次性计划或清单用 `type: note`，frontmatter 必须带 `type` 与 `created`，建议带一句 `summary`。',
+    '- 健康、财务等偏私密记录建议在 frontmatter 标注 `zone: personal`（高度敏感内容放 `sealed/`）；严禁在文档中存放密码、银行卡号、证件号等凭据。',
+    '- 只在用户明确要求时写入真实待办（`- [ ]`）或同步日程，不要把生活备忘自动写成日程事件。',
+  )
+  const guideEn = md(
+    '---', 'type: guide', 'created: 2026-11-18', '---',
+    '# life/AGENTS.md · Life rules', '',
+    '> Read the root `AGENTS.md` first. Ongoing personal life areas and everyday plans outside work or study live here (health, routines, home, finance, travel, hobbies, wishlists).', '',
+    '- One topic per document using lowercase English names (e.g. `life/health`, `life/finance`, `life/travel`, `life/routines`); use `type: area` for ongoing life domains and `type: note` for plans or checklists. Frontmatter requires `type` and `created` (plus an optional `summary`).',
+    '- Mark sensitive health or finance notes with `zone: personal` (or keep strictly private records in `sealed/`); never store passwords, card numbers, or ID numbers.',
+    '- Add real to-dos (`- [ ]`) or calendar events only when the user explicitly asks; keep everyday notes separate from the calendar.',
+  )
+  const overviewZh = md(
+    '---', 'type: area', 'created: 2026-11-18', 'summary: 个人生活总览：健康作息、日常计划与各类长期生活板块的入口。', '---',
+    '# 生活总览', '',
+    '## 长期标准',
+    '- 把工作/学习之外的重要生活事务收进 `life/`，保持轻维护、可随时查阅。',
+    '- 按需扩展子文档，例如财务预算（`life/finance`）、出行攻略（`life/travel`）、居家事务（`life/home`）或兴趣清单。', '',
+    '## 生活板块',
+    '- [[life/health|健康与作息]]：睡眠、运动节奏、体检与饮食偏好。',
+    '- [[life/routines|日常与计划]]：周期性生活事项、出行准备与心愿清单。', '',
+    '## 关联',
+    '- [[memory|记忆与文档地图]]',
+    '- [[life/health|健康与作息]]',
+    '- [[life/routines|日常与计划]]',
+  )
+  const overviewEn = md(
+    '---', 'type: area', 'created: 2026-11-18', 'summary: Overview of personal life areas: health, routines, and ongoing home/personal docs.', '---',
+    '# Life overview', '',
+    '## Standards',
+    '- Keep personal life domains outside work and study in `life/`, light to maintain and easy to revisit.',
+    '- Add focused notes whenever needed: finance (`life/finance`), travel (`life/travel`), home (`life/home`), or hobbies.', '',
+    '## Life areas',
+    '- [[life/health|Health & wellness]]: sleep, exercise rhythm, checkups, and diet notes.',
+    '- [[life/routines|Routines & plans]]: recurring household rhythms, travel packing, and personal lists.', '',
+    '## Links',
+    '- [[memory|Memory & vault atlas]]',
+    '- [[life/health|Health & wellness]]',
+    '- [[life/routines|Routines & plans]]',
+  )
+  const healthZh = md(
+    '---', 'type: area', 'created: 2026-11-18', 'zone: personal', 'summary: 健康、睡眠、运动与年度体检等长期关注项。', '---',
+    '# 健康与作息', '',
+    '## 长期标准',
+    '- 睡眠与作息：记录适合自己的作息目标与恢复习惯。',
+    '- 运动节奏：记录偏好的运动方式与每周频率。',
+    '- 体检与健康提醒：记录体检周期、过敏项或需留意的指标。', '',
+    '## 近期记录',
+    '- 按日期追加体检摘要、运动里程碑或身体状态变化（无需事无巨细）。', '',
+    '## 关联',
+    '- [[life/overview|生活总览]]',
+  )
+  const healthEn = md(
+    '---', 'type: area', 'created: 2026-11-18', 'zone: personal', 'summary: Standing goals and notes for sleep, exercise, and health checkups.', '---',
+    '# Health & wellness', '',
+    '## Standards',
+    '- Sleep & energy: note your preferred schedule and recovery habits.',
+    '- Exercise rhythm: record activities you enjoy and a sustainable weekly cadence.',
+    '- Checkups & care: track annual checkup windows, allergies, or key reminders.', '',
+    '## Recent notes',
+    '- Append brief dated entries for checkups, workouts, or notable changes.', '',
+    '## Links',
+    '- [[life/overview|Life overview]]',
+  )
+  const routinesZh = md(
+    '---', 'type: note', 'created: 2026-11-18', 'summary: 日常周期事项、居家杂务、出行清单与生活心愿。', '---',
+    '# 日常与计划', '',
+    '## 核心结论',
+    '集中记录需要定期照顾或反复复用的生活清单，让琐事不占脑容量。', '',
+    '## 展开',
+    '- 周期事项：房租/水电、订阅续费、证件有效期与家庭纪念日备忘。',
+    '- 出行与采购：常备行李清单、常买居家物品或待体验餐厅/书影音。',
+    '- 近期想法：周末安排、短途旅行或想培养的新习惯。', '',
+    '## 关联',
+    '- [[life/overview|生活总览]]',
+    '- [[life/health|健康与作息]]',
+  )
+  const routinesEn = md(
+    '---', 'type: note', 'created: 2026-11-18', 'summary: Recurring household rhythms, checklists, travel prep, and personal ideas.', '---',
+    '# Routines & plans', '',
+    '## Key takeaway',
+    'Keep recurring errands and reusable personal checklists in one place so daily details stay out of working memory.', '',
+    '## Details',
+    '- Recurring upkeep: utilities, subscriptions, document renewals, and family dates.',
+    '- Travel & essentials: reusable packing lists, household staples, and books/places to try.',
+    '- Upcoming ideas: weekend plans, trips, or habits worth experimenting with.', '',
+    '## Links',
+    '- [[life/overview|Life overview]]',
+    '- [[life/health|Health & wellness]]',
+  )
+  return {
+    tree: [
+      folder('life', '生活', 'Life'),
+      { path: 'life/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
+      { path: 'life/overview', type: 'area', title: { zh: '生活总览', en: 'Life overview' } },
+      { path: 'life/health', type: 'area', title: { zh: '健康与作息', en: 'Health & wellness' }, zone: 'personal' },
+      { path: 'life/routines', type: 'note', title: { zh: '日常与计划', en: 'Routines & plans' } },
+    ],
+    docs: {
+      'life/AGENTS.md': { zh: guideZh, en: guideEn },
+      'life/overview': { zh: overviewZh, en: overviewEn },
+      'life/health': { zh: healthZh, en: healthEn },
+      'life/routines': { zh: routinesZh, en: routinesEn },
+    },
+  }
+}
+
 /** `memory.md`: long-term user memory + auto-maintained Vault Atlas. Included in every starter pack. */
 export function memorySeed(): Part {
   const date = SEED_DATE

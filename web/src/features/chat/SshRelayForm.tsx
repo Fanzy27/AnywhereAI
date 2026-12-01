@@ -41,6 +41,12 @@ function sshHostSubtitle(h: SshHostEntry): string {
   return h.source && h.source !== 'config' ? h.source : ''
 }
 
+export interface SshRelayConnectedInfo {
+  relayId: string
+  deviceId?: string
+  newlyAddedAgents: string[]
+}
+
 export function SshRelayForm({
   active,
   onConnected,
@@ -50,7 +56,7 @@ export function SshRelayForm({
 }: {
   /** Whether the form is currently visible (triggers ~/.ssh/config scan & state reset). */
   active: boolean
-  onConnected: () => void | Promise<void>
+  onConnected: (info?: SshRelayConnectedInfo) => void | Promise<void>
   onCancel?: () => void
   onOpenDevices?: () => void
   cancelLabel?: string
@@ -182,23 +188,30 @@ export function SshRelayForm({
       const mergedAgents = matchedRelay
         ? [...new Set([...matchedRelay.agents, ...selectedAgents])]
         : selectedAgents
+      const prevAgents = new Set(matchedRelay?.agents ?? [])
+      const effectiveAgents = mergedAgents.length > 0 ? mergedAgents : ['claude', 'codex']
+      const newlyAddedAgents = effectiveAgents.filter((id) => !prevAgents.has(id))
       const added = await setupValue(window.aaRemote.add({
         displayName: displayName.trim() || host.trim(),
         host: host.trim(),
         ...(user.trim() ? { user: user.trim() } : {}),
         ...(port.trim() ? { port: Number(port) } : {}),
         ...(identityFile.trim() ? { identityFile: identityFile.trim() } : {}),
-        agents: mergedAgents.length > 0 ? mergedAgents : ['claude', 'codex'],
+        agents: effectiveAgents,
         autoConnect,
         ...(lastProbe ? { lastProbe } : {}),
       }))
+      let connectedDeviceId = (added as { deviceId?: string }).deviceId
       if (probe?.ok || matchedRelay) {
-        await setupValue(window.aaRemote.connect({ id: added.id }))
+        const connRes = await setupValue(window.aaRemote.connect({ id: added.id }))
+        if (connRes && typeof connRes === 'object' && typeof (connRes as { deviceId?: unknown }).deviceId === 'string') {
+          connectedDeviceId = (connRes as { deviceId: string }).deviceId
+        }
         toast(t('settings.relay.connected', { name: added.displayName }), { tone: 'ok' })
       } else {
         toast(t('settings.relay.saved', { name: added.displayName }), { tone: 'ok' })
       }
-      await onConnected()
+      await onConnected({ relayId: added.id, ...(connectedDeviceId ? { deviceId: connectedDeviceId } : {}), newlyAddedAgents })
     } catch (e) {
       setErr(e instanceof Error ? e.message : t('settings.relay.connectFailed'))
     } finally {
@@ -444,7 +457,7 @@ export function SshRelayModal({
 }: {
   open: boolean
   onClose: () => void
-  onConnected: () => void | Promise<void>
+  onConnected: (info?: SshRelayConnectedInfo) => void | Promise<void>
 }) {
   const t = useT()
   return (
@@ -452,8 +465,8 @@ export function SshRelayModal({
       <SshRelayForm
         active={open}
         onCancel={onClose}
-        onConnected={async () => {
-          await onConnected()
+        onConnected={async (info) => {
+          await onConnected(info)
           onClose()
         }}
       />

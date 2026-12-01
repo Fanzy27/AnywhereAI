@@ -503,6 +503,98 @@ test('IMAP / Gmail connector: read-only EXAMINE, Modified UTF-7, RFC2047 Chinese
   }
 })
 
+test('IMAP / Gmail connector: accepts mode:all default inbox, strips App Password spaces & filters Spam/Trash/Drafts', async () => {
+  const imapServer = net.createServer((sock) => {
+    sock.write('* OK Mock IMAP4rev1 Ready\r\n')
+    let buf = ''
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      let idx = buf.indexOf('\r\n')
+      while (idx >= 0) {
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 2)
+        const sp = line.indexOf(' ')
+        const tag = line.slice(0, sp)
+        const cmd = line.slice(sp + 1)
+        if (/^LOGIN /i.test(cmd)) {
+          if (cmd.includes('"abcdefghijklmnop"')) sock.write(`${tag} OK LOGIN completed\r\n`)
+          else sock.write(`${tag} NO Invalid credentials\r\n`)
+        } else if (/^LIST /i.test(cmd)) {
+          sock.write('* LIST (\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"\r\n')
+          sock.write('* LIST (\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"\r\n')
+          sock.write('* LIST (\\HasNoChildren \\Drafts) "/" "[Gmail]/Drafts"\r\n')
+          sock.write('* LIST (\\HasNoChildren) "/" "INBOX"\r\n')
+          sock.write(`${tag} OK LIST completed\r\n`)
+        } else if (/^EXAMINE /i.test(cmd)) {
+          sock.write('* 1 EXISTS\r\n')
+          sock.write('* OK [UIDVALIDITY 888] UIDs valid\r\n')
+          sock.write('* OK [UIDNEXT 2] Predicted next UID\r\n')
+          sock.write(`${tag} OK [READ-ONLY] EXAMINE completed\r\n`)
+        } else if (/^UID SEARCH ALL/i.test(cmd)) {
+          sock.write('* SEARCH 1\r\n')
+          sock.write(`${tag} OK SEARCH completed\r\n`)
+        } else if (/^UID FETCH 1 /i.test(cmd)) {
+          const raw = 'From: alice@example.com\r\nSubject: Default Inbox Sync\r\nDate: Mon, 01 Dec 2026 02:00:00 +0800\r\n\r\nHello from INBOX.'
+          const lit = Buffer.from(raw, 'utf8')
+          sock.write(`* 1 FETCH (UID 1 BODY[] {${lit.length}}\r\n`)
+          sock.write(lit)
+          sock.write(')\r\n')
+          sock.write(`${tag} OK FETCH completed\r\n`)
+        } else if (/^LOGOUT/i.test(cmd)) {
+          sock.write('* BYE logging out\r\n')
+          sock.write(`${tag} OK LOGOUT completed\r\n`)
+          sock.end()
+        } else {
+          sock.write(`${tag} OK\r\n`)
+        }
+        idx = buf.indexOf('\r\n')
+      }
+    })
+  })
+  await new Promise<void>((r) => imapServer.listen(0, '127.0.0.1', r))
+  const port = (imapServer.address() as { port: number }).port
+
+  try {
+    const tested = await env.http('POST', '/api/v1/sources/connectors/test', {
+      body: {
+        provider: 'imap',
+        config: { preset: 'gmail', host: '127.0.0.1', port, tls: false, username: 'alice@gmail.com' },
+        secret: { password: 'abcd efgh ijkl mnop' },
+      },
+    })
+    assert.equal(tested.status, 200)
+    assert.equal(tested.body.ok, true)
+    assert.deepEqual(tested.body.subjects, [{ id: 'email:folder:INBOX', kind: 'mailbox', label: 'INBOX' }])
+
+    const created = await env.http('POST', '/api/v1/sources', {
+      body: {
+        kind: 'email',
+        name: 'Gmail · alice@gmail.com',
+        connectionMode: 'cloud',
+        placement: 'cloud',
+        provider: 'imap',
+        connectorConfig: { preset: 'gmail', host: '127.0.0.1', port, tls: false, username: 'alice@gmail.com', pollIntervalMs: 60_000 },
+        connectorSecret: { password: 'abcd efgh ijkl mnop' },
+        monitoring: { mode: 'all', targets: [] },
+      },
+    })
+    assert.equal(created.status, 201)
+    const srcId = created.body.source.id as string
+
+    await waitFor(async () => {
+      const evs = await env.http('GET', `/api/v1/sources/${srcId}/events`)
+      return evs.body.events.length === 1
+    })
+    const evs = await env.http('GET', `/api/v1/sources/${srcId}/events`)
+    assert.equal(evs.body.events[0].title, 'Default Inbox Sync')
+    assert.equal(evs.body.events[0].text, 'Hello from INBOX.')
+
+    await env.http('DELETE', `/api/v1/sources/${srcId}`)
+  } finally {
+    await new Promise<void>((r) => imapServer.close(() => r()))
+  }
+})
+
 test('Telegram, Slack Socket Mode, and Discord Gateway connectors ingest real-time events', async () => {
   // 1) Telegram mock
   let tgServed = false

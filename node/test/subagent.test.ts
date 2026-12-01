@@ -18,19 +18,21 @@ import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 const ENTRY = { id: 'child-1', label: 'explore auth', mode: 'continuable' as const, activity: 'inactive' as const, parentId: 'native-S1', depth: 1, hasChildren: false }
 
-function sessionFor(sessionId: string, hooks: { list?: () => Promise<SubagentListOutcome>; prompt?: (i: SubagentPromptInput) => Promise<{ messageId?: string }> }): AdapterSession {
+function sessionFor(sessionId: string, hooks: { list?: () => Promise<SubagentListOutcome>; prompt?: (i: SubagentPromptInput) => Promise<{ messageId?: string }>; onCreated?: (ctl: { emitter: DraftEmitter; markClosed: () => void }) => void }): AdapterSession {
   const emitter = new DraftEmitter(sessionId)
+  let closed = false
+  hooks.onCreated?.({ emitter, markClosed: () => { closed = true } })
   return {
     sessionId, engineRef: () => 'native-' + sessionId, whenEngineRef: async () => 'native-' + sessionId,
-    state: () => 'idle', canSteer: () => false, activeTasks: () => 0, pendingRequests: () => 0,
+    state: () => (closed ? 'closed' : 'idle'), canSteer: () => false, activeTasks: () => 0, pendingRequests: () => 0,
     onEvent: (cb) => emitter.onEvent(cb),
-    prompt: async () => undefined, cancel: async () => undefined, answer: async () => false, close: async () => undefined,
+    prompt: async () => undefined, cancel: async () => undefined, answer: async () => false, close: async () => { closed = true },
     ...(hooks.list ? { listSubagents: hooks.list } : {}),
     ...(hooks.prompt ? { promptSubagent: hooks.prompt } : {}),
   }
 }
 
-async function setup(hooks: { list?: () => Promise<SubagentListOutcome>; prompt?: (i: SubagentPromptInput) => Promise<{ messageId?: string }>; /** first N opens succeed, later ones fail */ failOpensAfter?: number } = {}) {
+async function setup(hooks: { list?: () => Promise<SubagentListOutcome>; prompt?: (i: SubagentPromptInput) => Promise<{ messageId?: string }>; /** first N opens succeed, later ones fail */ failOpensAfter?: number; onCreated?: (ctl: { emitter: DraftEmitter; markClosed: () => void }) => void } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-subagent-')))
   const homeDir = join(root, 'home'); mkdirSync(homeDir)
   const workspace = join(root, 'workspace'); mkdirSync(workspace)
@@ -155,4 +157,25 @@ test('prompt: the host error code survives (not-resumable, unavailable); unknown
       await assert.rejects(hub.call('node.subagent.prompt', { sessionId: 'S1', childId: 'child-1', text: 'hi' }), (e: any) => e.code === expected, `${expected} preserved`)
     } finally { await node.stop(); await hub.close() }
   }
+})
+
+test('list: a crashed session (non-zero exited) is NOT respawned by passive subagent polling until explicitly reopened', async () => {
+  const ctls: Array<{ emitter: DraftEmitter; markClosed: () => void }> = []
+  const { hub, node, opens, workspace } = await setup({ onCreated: (ctl) => { ctls.push(ctl) } })
+  try {
+    await openSession(hub, workspace)
+    assert.equal(opens.length, 1)
+    // Simulate CLI process exiting immediately with code 2 (e.g., DS policy CLI error).
+    ctls[0]!.markClosed()
+    ctls[0]!.emitter.emit({ kind: 'exited', code: 2, reason: 'DS policy: Unrecognized CLI option' })
+    // Passive node.subagent.list must fail fast with E_SUBAGENT_UNAVAILABLE and NOT spawn a new process.
+    await assert.rejects(hub.call('node.subagent.list', { sessionId: 'S1' }), (e: any) => e.code === 'E_SUBAGENT_UNAVAILABLE')
+    await assert.rejects(hub.call('node.subagent.list', { sessionId: 'S1' }), (e: any) => e.code === 'E_SUBAGENT_UNAVAILABLE')
+    assert.equal(opens.length, 1, 'passive subagent polling must not respawn a crashed process')
+    // An explicit user send reopens the session and clears the crash guard.
+    await hub.call('node.session.send', { sessionId: 'S1', inputId: '00000000-0000-4000-8000-000000000099', text: 'retry' })
+    assert.equal(opens.length, 2, 'explicit send reopens the session')
+    const out = await hub.call('node.subagent.list', { sessionId: 'S1' })
+    assert.deepEqual(out, { supported: false, subagents: [] })
+  } finally { await node.stop(); await hub.close() }
 })

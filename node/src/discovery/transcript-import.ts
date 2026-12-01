@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import {
   boundText,
   canonicalizeToolStart,
+  compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
   LIMITS,
@@ -216,21 +217,30 @@ export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft 
         raw['content'] = parts
       }
       if (Array.isArray(raw['diff'])) {
+        const compacted: Array<{ path: string; oldText: string | null; newText: string }> = []
+        for (const d of (raw['diff'] as unknown[])
+          .filter((x): x is Record<string, unknown> => isObj(x) && typeof x['path'] === 'string' && typeof x['newText'] === 'string')) {
+          if (compacted.length >= MAX_IMPORT_DIFF_FILES) break
+          const path = String(d['path']).slice(0, 4_096)
+          const rawOld = typeof d['oldText'] === 'string' ? d['oldText'] : null
+          const rawNew = String(d['newText'])
+          for (const h of compactDiffToHunks({ path, oldText: rawOld, newText: rawNew })) {
+            if (compacted.length >= MAX_IMPORT_DIFF_FILES) break
+            compacted.push(h)
+          }
+        }
         let remaining = MAX_IMPORT_DIFF_TOTAL
         const diffs: Array<{ path: string; oldText: string | null; newText: string }> = []
-        for (const d of (raw['diff'] as unknown[])
-          .filter((x): x is Record<string, unknown> => isObj(x) && typeof x['path'] === 'string' && typeof x['newText'] === 'string')
-          .slice(0, MAX_IMPORT_DIFF_FILES)) {
-          const path = String(d['path']).slice(0, 4_096)
+        for (const d of compacted) {
           const oldBudget = Math.min(MAX_IMPORT_DIFF_SIDE, Math.max(0, Math.floor(remaining / 2)))
-          const oldText = typeof d['oldText'] === 'string'
-            ? (oldBudget > 0 ? clamp(d['oldText'], oldBudget) ?? '' : '')
+          const oldText = d.oldText !== null
+            ? (oldBudget > 0 ? clamp(d.oldText, oldBudget) ?? '' : '')
             : null
           if (oldText !== null) remaining -= utf8ByteLength(oldText)
           const newBudget = Math.min(MAX_IMPORT_DIFF_SIDE, Math.max(0, remaining))
-          const newText = newBudget > 0 ? clamp(d['newText'], newBudget) ?? '' : ''
+          const newText = newBudget > 0 ? clamp(d.newText, newBudget) ?? '' : ''
           remaining -= utf8ByteLength(newText)
-          diffs.push({ path, oldText, newText })
+          diffs.push({ path: d.path, oldText, newText })
         }
         raw['diff'] = diffs
       }
@@ -902,6 +912,29 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           }
         }
       }
+      const rawUsage = isObj(msg['usage']) ? msg['usage'] : undefined
+      if (rawUsage) {
+        const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0)
+        const inp = num(rawUsage['input_tokens'])
+        const out = num(rawUsage['output_tokens'])
+        const cacheCreate = num(rawUsage['cache_creation_input_tokens'])
+        const cacheRead = num(rawUsage['cache_read_input_tokens'])
+        const ctxTokens = inp + cacheCreate + cacheRead
+        if (ctxTokens > 0) {
+          emit({
+            kind: 'usage',
+            usage: {
+              context: { tokens: ctxTokens, contextWindow: null, percent: null },
+              tokens: {
+                input: ctxTokens,
+                output: out,
+                ...(cacheRead > 0 ? { cacheRead } : {}),
+                ...(cacheCreate > 0 ? { cacheWrite: cacheCreate } : {}),
+              },
+            },
+          }, at)
+        }
+      }
       const cls = classifyClaudeAssistantLifecycle(msg)
       if (cls !== undefined) turnLifecycle = cls
     }
@@ -1124,6 +1157,31 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
           if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
           emit({ kind: 'reasoning', content: { kind: 'text', text: txt } }, at)
           turnLifecycle = 'working'
+        }
+      } else if (pType === 'token_count') {
+        const info = isObj(payload['info']) ? payload['info'] : undefined
+        const lastUsage = info && isObj(info['last_token_usage'])
+          ? info['last_token_usage']
+          : info && isObj(info['total_token_usage'])
+            ? info['total_token_usage']
+            : undefined
+        if (lastUsage) {
+          const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined)
+          const input = num(lastUsage['input_tokens']) ?? 0
+          const output = num(lastUsage['output_tokens']) ?? 0
+          const cached = num(lastUsage['cached_input_tokens'])
+          const total = num(lastUsage['total_tokens']) ?? (input + output > 0 ? input + output : undefined)
+          const win = num(info?.['model_context_window']) ?? null
+          if (total !== undefined && total > 0) {
+            const pct = win !== null && win > 0 ? Math.round((total / win) * 1000) / 10 : null
+            emit({
+              kind: 'usage',
+              usage: {
+                tokens: { input, output, ...(cached && cached > 0 ? { cached } : {}) },
+                context: { tokens: total, contextWindow: win, percent: pct },
+              },
+            }, at)
+          }
         }
       }
       continue

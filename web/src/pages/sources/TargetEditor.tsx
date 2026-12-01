@@ -5,6 +5,7 @@ import { useT } from '../../lib/i18n'
 import { displayLabel } from '../../lib/labels'
 import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
 import { AutoGrowTextarea, Button, SelectField, cx } from '../../ui'
+import { isInboxSubject, targetIdGuidance } from './sourceGuidance'
 
 const SUBJECTS: SubjectKind[] = [
   'person',
@@ -37,12 +38,14 @@ export function TargetEditor({
   onChange,
   manual,
   kind,
+  provider,
   compact,
 }: {
   value: MonitorTarget[]
   onChange(v: MonitorTarget[]): void
   manual?: boolean
   kind: SourceKind
+  provider?: string
   compact?: boolean
 }) {
   const t = useT()
@@ -50,6 +53,7 @@ export function TargetEditor({
   const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({})
   const [id, setId] = useState('')
   const [label, setLabel] = useState('')
+  const guidance = targetIdGuidance(kind, provider)
   const [subjectKind, setSubjectKind] = useState<SubjectKind>(
     kind === 'wechat'
       ? 'person'
@@ -135,6 +139,26 @@ export function TargetEditor({
           {show && (
             <div className="sources-manual-target">
               <p>{t('sources.manualTargetHint')}</p>
+              {(kind === 'email' || kind === 'outlook') && !value.some((v) => isInboxSubject(v)) && (
+                <div className="sources-manual-quick">
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setSubjectKind('mailbox')
+                      if (!label.trim()) setLabel('INBOX')
+                      setId(
+                        provider === 'gmail_oauth'
+                          ? 'gmail:label:INBOX'
+                          : kind === 'outlook'
+                            ? 'outlook:folder:Inbox'
+                            : 'email:folder:INBOX',
+                      )
+                    }}
+                  >
+                    {t('sources.quickFillInbox')}
+                  </Button>
+                </div>
+              )}
               <div className="sources-field">
                 <span>{t('sources.targetType')}</span>
                 <SelectField
@@ -152,6 +176,7 @@ export function TargetEditor({
                   value={label}
                   maxLength={200}
                   onChange={(e) => setLabel(e.target.value)}
+                  placeholder={t(guidance.labelPlaceholderKey)}
                 />
               </label>
               <label>
@@ -161,8 +186,9 @@ export function TargetEditor({
                   value={id}
                   maxLength={300}
                   onChange={(e) => setId(e.target.value)}
-                  placeholder={kind === 'wechat' ? 'wechat:group:…' : ''}
+                  placeholder={guidance.placeholder}
                 />
+                <small className="sources-field-hint">{t(guidance.hintKey)}</small>
               </label>
               <Button
                 disabled={

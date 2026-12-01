@@ -12,11 +12,11 @@ import type { Effort, PermissionMode } from '../../lib/agentAdapter'
 export interface SessionPrefs { model?: string; effort: Effort; permission: PermissionMode; plan: boolean }
 export interface QueuedMsg { id: string; text: string; attachments?: UserAttachment[] }
 export interface Draft { text: string; attachments: UserAttachment[] }
-interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; unread: Record<string, true> }
+interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
 
 const KEY = 'anywhereai.chat.v2'
 const MAX_EVENTS = 600
-const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, unread: {} })
+const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, agentPrefs: {}, unread: {} })
 
 export function serializeDraftForStorage(d: Draft): Draft {
   return {
@@ -44,12 +44,13 @@ function load(): Persisted {
     const v = JSON.parse(localStorage.getItem(KEY) || '{}') as Partial<Persisted>
     const events = Object.fromEntries(Object.entries(v.events ?? {}).map(([k, list]) => [k, sealInterrupted(list)]))
     const drafts = Object.fromEntries(Object.entries(v.drafts ?? {}).map(([k, d]) => [k, normalizeLoadedDraft(d)]))
-    return { ...empty(), ...v, events, drafts }
+    const agentPrefs = v.agentPrefs && typeof v.agentPrefs === 'object' ? v.agentPrefs : {}
+    return { ...empty(), ...v, events, drafts, agentPrefs }
   } catch { return empty() }
 }
 export const defaultPrefs = (writes: boolean): SessionPrefs => ({ effort: 'medium', permission: writes ? 'full' : 'read', plan: false })
 
-export interface RunTarget { kind: 'cli' | 'plain'; name: string; plainReply: (prompt: string) => string; writes: boolean }
+export interface RunTarget { kind: 'cli' | 'plain'; name: string; plainReply: (prompt: string) => string; writes: boolean; agentId?: string }
 
 export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: string) => RunTarget | undefined; busyElsewhere: (sid: string) => boolean; onTouch: (sid: string) => void; baseEvents: (sid: string) => AgentEvent[] }) {
   const [data, setData] = useState<Persisted>(load)
@@ -81,7 +82,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
 
   const start = useCallback((sid: string, text: string, attachments?: UserAttachment[]) => {
     const tg = opts.current.target(sid); if (!tg) return
-    const prefs = dataRef.current.prefs[sid] ?? defaultPrefs(tg.writes)
+    const prefs = dataRef.current.prefs[sid] ?? (tg.agentId ? dataRef.current.agentPrefs[tg.agentId] : undefined) ?? defaultPrefs(tg.writes)
     const turn = (turns.current.get(sid) ?? foldEvents(eventsOf(sid)).turn) + 1
     turns.current.set(sid, turn)
     const now = Date.now()
@@ -124,7 +125,15 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
   }, [setQueue])
 
   const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => ({ ...d, drafts: { ...d.drafts, [sid]: dr } })), [])
-  const setPrefs = useCallback((sid: string, writes: boolean, patch: Partial<SessionPrefs>) => setData((d) => ({ ...d, prefs: { ...d.prefs, [sid]: { ...(d.prefs[sid] ?? defaultPrefs(writes)), ...patch } } })), [])
+  const setPrefs = useCallback((sid: string, writes: boolean, patch: Partial<SessionPrefs>, agentId?: string) => setData((d) => {
+    const base = d.prefs[sid] ?? (agentId ? d.agentPrefs[agentId] : undefined) ?? defaultPrefs(writes)
+    const next: SessionPrefs = { ...base, ...patch }
+    return {
+      ...d,
+      prefs: { ...d.prefs, [sid]: next },
+      ...(agentId ? { agentPrefs: { ...d.agentPrefs, [agentId]: next } } : {}),
+    }
+  }), [])
   const markRead = useCallback((sid: string) => setData((d) => (d.unread[sid] ? { ...d, unread: Object.fromEntries(Object.entries(d.unread).filter(([k]) => k !== sid)) } : d)), [])
   const markResult = useCallback((sid: string, messageId: string, on: boolean) => emit(sid, { t: 'result', messageId, on, at: Date.now() }), [emit])
   const compact = useCallback((sid: string) => {

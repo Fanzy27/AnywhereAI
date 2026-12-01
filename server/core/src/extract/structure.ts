@@ -19,6 +19,7 @@ const DIR_DEFAULTS: Record<string, { label: string; purpose: string }> = {
   people: { label: '人物', purpose: '联系人、团队成员与合作对象的档案和往来记录' },
   knowledge: { label: '知识库', purpose: '跨项目复用的通用笔记、他人论文卡片（knowledge/papers/）、阅读清单与运行手册' },
   research: { label: '研究与论文', purpose: '论文阅读、调研笔记与研究资料（兼容目录；新文献建议放 knowledge/papers/）' },
+  life: { label: '生活', purpose: '个人生活板块与日常安排（健康作息、居家、财务、出行与长期生活清单）' },
   areas: { label: '长期领域', purpose: '持续维护的个人/工作领域文档' },
   journal: { label: '日记与复盘', purpose: '按日/周/月分片的日记与复盘（journal/YYYY/MM/YYYY-MM-DD）' },
   calendar: { label: '日程', purpose: '按月组织的日程安排（calendar/YYYY-MM）' },
@@ -91,7 +92,7 @@ export function zoneOf(path: string): 'journal' | 'knowledge' | 'inbox' | 'proje
   if (root === 'projects') return 'project'
   if (root === 'people') return 'people'
   if (root === 'calendar') return 'calendar'
-  if (root === 'areas') return 'areas'
+  if (root === 'life' || root === 'areas') return 'areas'
   return 'other'
 }
 
@@ -334,10 +335,10 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
     if (!(CORE_DIRS as readonly string[]).includes(top)) extraDirs.add(top)
   }
   const orderedDirNames: string[] = [
-    ...['projects', 'people', 'inbox', 'knowledge', 'research', 'areas', 'journal', 'calendar', 'system'].filter(
+    ...['projects', 'people', 'inbox', 'knowledge', 'life', 'research', 'areas', 'journal', 'calendar', 'system'].filter(
       (d) => (CORE_DIRS as readonly string[]).includes(d) || docCountByDir.has(d) || mountedMap.has(d) || guides[`${d}/AGENTS.md`] !== undefined,
     ),
-    ...[...extraDirs].filter((d) => !['knowledge', 'research', 'areas'].includes(d)).sort(),
+    ...[...extraDirs].filter((d) => !['knowledge', 'life', 'research', 'areas'].includes(d)).sort(),
   ]
   const dirs: StructureDir[] = orderedDirNames.map((dir) => {
     const mountedLabel = mountedMap.get(dir)

@@ -1,8 +1,9 @@
 import { defaultNavText } from '../navDoc.ts'
 import { F3, md, type PackDef } from './types.ts'
-import { journalSeed, memorySeed } from './shared.ts'
+import { LIFE_NAV_ENTRY, journalSeed, lifeSeed, memorySeed } from './shared.ts'
 
 const jr = journalSeed()
+const lf = lifeSeed()
 const mem = memorySeed()
 
 const homeZh = md(
@@ -62,7 +63,10 @@ export const student: PackDef = {
   name: { zh: '学生', en: 'Student' },
   description: { zh: '课表、作业、笔记；首页突出本周截止。', en: 'Timetable, assignments, notes; home highlights this week’s deadlines.' },
   persona: { zh: '在校学生：上课、交作业、准备考试。', en: 'Students in school: classes, homework, exams.' },
-  nav: { zh: defaultNavText('zh', [{ dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]) },
+  nav: {
+    zh: defaultNavText('zh', [LIFE_NAV_ENTRY, { dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]),
+    en: defaultNavText('en', [LIFE_NAV_ENTRY, { dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]),
+  },
   home: { zh: homeZh, en: homeEn },
   tree: [
     ...mem.tree,
@@ -70,12 +74,14 @@ export const student: PackDef = {
     { path: 'courses/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'courses/timetable', type: 'note', title: { zh: '课表', en: 'Timetable' } },
     { path: 'courses/assignments', type: 'tasks', title: { zh: '作业', en: 'Assignments' } },
+    ...lf.tree,
     ...jr.tree,
   ],
   docs: {
     ...mem.docs,
     'courses/AGENTS.md': { zh: courseGuideZh, en: courseGuideEn },
     'courses/timetable': { zh: ttZh, en: ttEn }, 'courses/assignments': { zh: asZh, en: asEn },
+    ...lf.docs,
     ...jr.docs,
   },
 }

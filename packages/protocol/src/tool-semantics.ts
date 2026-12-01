@@ -350,6 +350,260 @@ export function deriveDiffs(name: string, input: unknown): DerivedDiff[] {
   return out
 }
 
+// ── exact diff line counting, snapshot composition, and whole-file hunk compaction ────────────────────────────────────
+const MAX_COUNT_MYERS_D = 2_000
+const MAX_HUNK_MYERS_D = 512
+const MAX_HUNK_MYERS_LINES = 12_000
+
+/** Split diff text into lines using POSIX terminator rules (a single trailing `\n` terminates the last line). */
+export function splitDiffLines(text: string | null | undefined): string[] {
+  if (!text) return []
+  return (text.endsWith('\n') ? text.slice(0, -1) : text).split('\n')
+}
+
+function trimCommonEnds(oldLines: readonly string[], newLines: readonly string[]): {
+  prefix: number
+  suffix: number
+  aLen: number
+  bLen: number
+} {
+  const n = oldLines.length
+  const m = newLines.length
+  const minLen = Math.min(n, m)
+  let prefix = 0
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++
+  let suffix = 0
+  while (suffix < minLen - prefix && oldLines[n - 1 - suffix] === newLines[m - 1 - suffix]) suffix++
+  return { prefix, suffix, aLen: n - prefix - suffix, bLen: m - prefix - suffix }
+}
+
+/**
+ * Count exact added/removed lines for a `DerivedDiff` using common prefix/suffix trimming + bounded Myers O((N+M)D)
+ * shortest edit script, falling back to a true line-multiset difference (never returning the whole file length).
+ */
+export function countDiffLines(diff: Pick<DerivedDiff, 'oldText' | 'newText'>): { added: number; removed: number } {
+  const oldLines = splitDiffLines(diff.oldText)
+  const newLines = splitDiffLines(diff.newText)
+  if (oldLines.length === 0) return { added: newLines.length, removed: 0 }
+  if (newLines.length === 0) return { added: 0, removed: oldLines.length }
+
+  const { prefix, aLen, bLen } = trimCommonEnds(oldLines, newLines)
+  if (aLen === 0 && bLen === 0) return { added: 0, removed: 0 }
+  if (aLen === 0) return { added: bLen, removed: 0 }
+  if (bLen === 0) return { added: 0, removed: aLen }
+
+  const maxD = Math.min(aLen + bLen, MAX_COUNT_MYERS_D)
+  if (Math.abs(aLen - bLen) <= maxD) {
+    const offset = maxD + 1
+    const v = new Int32Array(2 * maxD + 3).fill(-1)
+    v[offset + 1] = 0
+    for (let d = 0; d <= maxD; d++) {
+      for (let k = -d; k <= d; k += 2) {
+        const fromRight = k !== -d ? v[offset + k - 1]! : -1
+        const fromDown = d === 0 || k !== d ? v[offset + k + 1]! : -1
+        const candRight = fromRight >= 0 && fromRight < aLen ? fromRight + 1 : -1
+        const candDown = fromDown >= 0 && fromDown - k <= bLen ? fromDown : -1
+        let x = candDown >= candRight ? candDown : candRight
+        if (x < 0) {
+          v[offset + k] = -1
+          continue
+        }
+        let y = x - k
+        while (x < aLen && y < bLen && oldLines[prefix + x] === newLines[prefix + y]) {
+          x++
+          y++
+        }
+        v[offset + k] = x
+        if (x === aLen && y === bLen) {
+          return {
+            added: (d + bLen - aLen) >> 1,
+            removed: (d + aLen - bLen) >> 1,
+          }
+        }
+      }
+    }
+  }
+
+  // Linear-time multiset fallback when a single diff exceeds MAX_COUNT_MYERS_D edits
+  const counts = new Map<string, number>()
+  for (let i = 0; i < aLen; i++) {
+    const line = oldLines[prefix + i]!
+    counts.set(line, (counts.get(line) ?? 0) + 1)
+  }
+  let shared = 0
+  for (let j = 0; j < bLen; j++) {
+    const line = newLines[prefix + j]!
+    const c = counts.get(line)
+    if (c !== undefined && c > 0) {
+      shared++
+      counts.set(line, c - 1)
+    }
+  }
+  return { added: bLen - shared, removed: aLen - shared }
+}
+
+/**
+ * Compose consecutive diffs for the SAME file path when they form an exact snapshot chain (`prev.newText === next.oldText`)
+ * or consecutive whole-file writes (`prev.oldText === null && next.oldText === null`), eliminating double-counted churn.
+ */
+export function composeFileDiffs<T extends DerivedDiff>(diffs: readonly T[]): T[] {
+  const out: T[] = []
+  for (const d of diffs) {
+    const prev = out[out.length - 1]
+    if (prev && ((d.oldText !== null && prev.newText === d.oldText) || (prev.oldText === null && d.oldText === null))) {
+      out[out.length - 1] = { ...prev, newText: d.newText }
+    } else {
+      out.push(d)
+    }
+  }
+  return out
+}
+
+/**
+ * Compact a whole-file `{ path, oldText, newText }` diff (such as ACP `ContentBlock::Diff`) into focused hunks
+ * with `context` surrounding unchanged lines so large files do not bloat wire frames or lose mid-file edits when clamped.
+ */
+export function compactDiffToHunks(diff: DerivedDiff, context = 3): DerivedDiff[] {
+  if (diff.oldText === null) return [diff]
+  const oldLines = splitDiffLines(diff.oldText)
+  const newLines = splitDiffLines(diff.newText)
+  const { prefix, suffix, aLen, bLen } = trimCommonEnds(oldLines, newLines)
+  if (aLen === 0 && bLen === 0) return []
+  if (oldLines.length <= 2 * context + 1 && newLines.length <= 2 * context + 1) return [diff]
+
+  const trimmedSlice = (): DerivedDiff => {
+    const preStart = Math.max(0, prefix - context)
+    const oldEnd = oldLines.length - Math.max(0, suffix - context)
+    const newEnd = newLines.length - Math.max(0, suffix - context)
+    return {
+      path: diff.path,
+      oldText: oldLines.slice(preStart, oldEnd).join('\n'),
+      newText: newLines.slice(preStart, newEnd).join('\n'),
+    }
+  }
+
+  if (aLen === 0 || bLen === 0) return [trimmedSlice()]
+
+  const maxD = Math.min(aLen + bLen, MAX_HUNK_MYERS_D)
+  if (aLen + bLen > MAX_HUNK_MYERS_LINES || Math.abs(aLen - bLen) > maxD) {
+    return [trimmedSlice()]
+  }
+
+  const offset = maxD + 1
+  const v = new Int32Array(2 * maxD + 3).fill(-1)
+  v[offset + 1] = 0
+  const trace: Int32Array[] = []
+  let finalD = -1
+
+  outer: for (let d = 0; d <= maxD; d++) {
+    const snap = new Int32Array(2 * d + 1).fill(-1)
+    for (let k = -d; k <= d; k += 2) {
+      const fromRight = k !== -d ? v[offset + k - 1]! : -1
+      const fromDown = d === 0 || k !== d ? v[offset + k + 1]! : -1
+      const candRight = fromRight >= 0 && fromRight < aLen ? fromRight + 1 : -1
+      const candDown = fromDown >= 0 && fromDown - k <= bLen ? fromDown : -1
+      let x = candDown >= candRight ? candDown : candRight
+      if (x < 0) {
+        v[offset + k] = -1
+        continue
+      }
+      let y = x - k
+      while (x < aLen && y < bLen && oldLines[prefix + x] === newLines[prefix + y]) {
+        x++
+        y++
+      }
+      v[offset + k] = x
+      snap[k + d] = x
+      if (x === aLen && y === bLen) {
+        trace.push(snap)
+        finalD = d
+        break outer
+      }
+    }
+    trace.push(snap)
+  }
+
+  if (finalD < 0) return [trimmedSlice()]
+
+  // Backtrack Myers trace into ordered edit ops over the trimmed middle region
+  type Op = { kind: 'eq' | 'del' | 'add'; line: string }
+  const revOps: Op[] = []
+  let x = aLen
+  let y = bLen
+  for (let d = finalD; d > 0; d--) {
+    const k = x - y
+    const prev = trace[d - 1]!
+    const prevRight = k - 1 >= -(d - 1) && k - 1 <= d - 1 ? prev[(k - 1) + (d - 1)]! : -1
+    const prevDown = k + 1 >= -(d - 1) && k + 1 <= d - 1 ? prev[(k + 1) + (d - 1)]! : -1
+    const candRight = prevRight >= 0 && prevRight < aLen ? prevRight + 1 : -1
+    const candDown = prevDown >= 0 && prevDown - k <= bLen ? prevDown : -1
+    if (candDown >= candRight) {
+      const prevX = prevDown
+      const prevY = prevX - (k + 1)
+      while (x > prevX && y > prevY + 1) {
+        x--
+        y--
+        revOps.push({ kind: 'eq', line: oldLines[prefix + x]! })
+      }
+      revOps.push({ kind: 'add', line: newLines[prefix + prevY]! })
+      x = prevX
+      y = prevY
+    } else {
+      const prevX = prevRight
+      const prevY = prevX - (k - 1)
+      while (x > prevX + 1 && y > prevY) {
+        x--
+        y--
+        revOps.push({ kind: 'eq', line: oldLines[prefix + x]! })
+      }
+      revOps.push({ kind: 'del', line: oldLines[prefix + prevX]! })
+      x = prevX
+      y = prevY
+    }
+  }
+  while (x > 0 && y > 0) {
+    x--
+    y--
+    revOps.push({ kind: 'eq', line: oldLines[prefix + x]! })
+  }
+  revOps.reverse()
+
+  // Split ops into hunks whenever a run of > 2 * context equal lines separates two changes
+  const hunks: DerivedDiff[] = []
+  let curOld: string[] = oldLines.slice(Math.max(0, prefix - context), prefix)
+  let curNew: string[] = curOld.slice()
+  let eqRun: string[] = []
+
+  for (const op of revOps) {
+    if (op.kind === 'eq') {
+      eqRun.push(op.line)
+    } else {
+      if (eqRun.length > 0) {
+        if (eqRun.length > 2 * context) {
+          const tail = eqRun.slice(0, context)
+          curOld.push(...tail)
+          curNew.push(...tail)
+          hunks.push({ path: diff.path, oldText: curOld.join('\n'), newText: curNew.join('\n') })
+          const lead = eqRun.slice(eqRun.length - context)
+          curOld = lead.slice()
+          curNew = lead.slice()
+        } else {
+          curOld.push(...eqRun)
+          curNew.push(...eqRun)
+        }
+        eqRun = []
+      }
+      if (op.kind === 'del') curOld.push(op.line)
+      else curNew.push(op.line)
+    }
+  }
+  const trailing = oldLines.slice(oldLines.length - suffix, oldLines.length - suffix + Math.min(suffix, context))
+  curOld.push(...trailing)
+  curNew.push(...trailing)
+  hunks.push({ path: diff.path, oldText: curOld.join('\n'), newText: curNew.join('\n') })
+  return hunks
+}
+
 /**
  * Single canonical producer normalizer shared by DSH `projector.mjs`, Node adapters, and `web-bridge.ts`:
  * resolves toolKind, human title, file locations, and MCP server/tool once at the boundary.
