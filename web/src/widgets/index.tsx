@@ -267,7 +267,7 @@ export function WidgetInbox({ go }: { go: PageProps['go'] }) {
           <Pill>{t('home.inbox.pending', { n: pending.length })}</Pill>
         )}
       </div>
-      {blocking.slice(0, 2).map((item) => (
+      {[...blocking, ...pending].slice(0, 2).map((item) => (
         <button key={item.id} className="wb-inbox-row" onClick={() => go('inbox', item.id)}>
           <span className="wb-inbox-title">{item.title}</span>
           <span className="wb-inbox-why">{item.why}</span>

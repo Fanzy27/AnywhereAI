@@ -26,7 +26,7 @@ test('ACP launch registry exposes 22 built-in specs including gemini, antigravit
   assert.deepEqual(getAcpAgentSpec('antigravity')!.args({ mode: 'full', remote: true }), ['acp', '--dangerously-skip-permissions'])
   assert.equal(getAcpAgentSpec('kimi')!.dialect?.permissionModes?.full, 'auto')
   assert.equal(getAcpAgentSpec('kimi')!.dialect?.permissionModes?.write, 'yolo')
-  assert.equal(getAcpAgentSpec('codebuddy')!.dialect?.permissionModes?.full, 'fullAccess')
+  assert.equal(getAcpAgentSpec('codebuddy')!.dialect?.permissionModes?.full, 'bypassPermissions')
   assert.equal(getAcpAgentSpec('qwen-code')!.dialect?.permissionModes?.full, 'yolo')
 })
 

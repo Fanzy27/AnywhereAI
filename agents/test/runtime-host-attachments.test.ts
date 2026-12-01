@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 // @ts-expect-error production runtime is plain ESM
-import { buildCommandSubmittedAttachments, buildPromptContent, resolveRasterImage, sendPromptWithAttachments } from '../runtime/host-attachments.mjs'
+import { buildCommandSubmittedAttachments, buildPromptContent, formatAttachmentReference, isUnsupportedImageError, mapDshCommandErrorCode, resolveRasterImage, sendPromptWithAttachments, sniffRasterMime } from '../runtime/host-attachments.mjs'
 
 async function collectStream(iterable: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<Buffer> {
   const chunks: Buffer[] = []
@@ -71,6 +71,8 @@ test('raster images use base64Image or localPath and strip data URL prefixes', a
       { type: 'text', text: 'inspect both images' },
       { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'inline.png' },
       { type: 'image', mediaType: 'image/jpeg', data: rawJpg.toString('base64'), name: 'photo.jpg' },
+      { type: 'text', text: '[Attached image: inline.png (image/png, attachment_id=a1)]' },
+      { type: 'text', text: `[Attached image: photo.jpg (image/jpeg, attachment_id=a2) at ${imgPath}]` },
     ])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -110,6 +112,10 @@ test('non-image files (.pdf, .ts, .json, .zip) and non-raster images (heic, svg)
       { type: 'file', receiptId: 'rcpt-2' },
       { type: 'file', receiptId: 'rcpt-3' },
       { type: 'file', receiptId: 'rcpt-4' },
+      { type: 'text', text: `[Attached file: spec.pdf (application/pdf, attachment_id=f1) at ${pdfPath}]` },
+      { type: 'text', text: `[Attached file: index.ts (text/typescript, attachment_id=f2) at ${tsPath}]` },
+      { type: 'text', text: `[Attached image: live.heic (image/heic, attachment_id=f3) at ${heicPath}]` },
+      { type: 'text', text: `[Attached image: icon.svg (image/svg+xml, attachment_id=f4) at ${svgPath}]` },
     ])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -183,7 +189,7 @@ test('missing or unreadable localPath degrades gracefully to descriptive text wi
 
   assert.deepEqual(res, { accepted: true })
   assert.deepEqual(promptCalls[0]!.content, [
-    { type: 'text', text: '[Attached file: gone.pdf (unavailable on host)]' },
+    { type: 'text', text: '[Attached file: gone.pdf (application/pdf, attachment_id=missing-1, unavailable on host)]' },
   ])
 })
 
@@ -268,3 +274,146 @@ if (hasRealAttachmentStore) {
     }
   })
 }
+
+test('sniffRasterMime corrects mismatched MIME/extension before DSH image admission', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-host-att-sniff-'))
+  try {
+    const fakePngPath = join(dir, 'actually-jpeg.png')
+    const rawJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+    writeFileSync(fakePngPath, rawJpg)
+
+    assert.equal(sniffRasterMime(rawJpg), 'image/jpeg')
+    assert.equal(sniffRasterMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'image/png')
+    assert.equal(sniffRasterMime(Buffer.from('GIF89a')), 'image/gif')
+    assert.equal(sniffRasterMime(Buffer.from('RIFF\x00\x00\x00\x00WEBP')), 'image/webp')
+
+    const fromDisk = await resolveRasterImage({
+      id: 'att_mismatch',
+      name: 'actually-jpeg.png',
+      kind: 'image',
+      mediaType: 'image/png',
+      localPath: fakePngPath,
+    })
+    assert.equal(fromDisk?.mediaType, 'image/jpeg')
+
+    const fromB64 = await resolveRasterImage({
+      id: 'att_mismatch_b64',
+      name: 'actually-jpeg.png',
+      kind: 'image',
+      mediaType: 'image/png',
+      base64Image: rawJpg.toString('base64'),
+    })
+    assert.equal(fromB64?.mediaType, 'image/jpeg')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('sendPromptWithAttachments degrades cleanly across image -> file -> text-path even when sharp or fileUploads fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-host-att-3tier-'))
+  try {
+    const pngPath = join(dir, 'shot.png')
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    writeFileSync(pngPath, pngBytes)
+
+    // Case 1: Model is text-only AND fileUploads.uploadStream throws ATTACHMENT_WRITE_FAILED (e.g. ProtectSystem=strict)
+    const brokenFileUploadsCtx = {
+      get(name: string) {
+        if (name === 'fileUploads') {
+          return {
+            async uploadStream() {
+              throw Object.assign(new Error('EROFS: read-only file system during fsync'), {
+                details: { reason: 'ATTACHMENT_WRITE_FAILED' },
+              })
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    const calls1: Array<{ content: Array<{ type: string; text?: string }> }> = []
+    const controller1 = {
+      async prompt(req: { content: Array<{ type: string; text?: string }> }) {
+        calls1.push(req)
+        if (calls1.length === 1) {
+          throw Object.assign(new Error('Model "deepseek-flash" does not support image input.'), {
+            code: 'session/attachment-invalid',
+            details: { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
+          })
+        }
+        return { accepted: true }
+      },
+    }
+    const res1 = await sendPromptWithAttachments({
+      ctx: brokenFileUploadsCtx,
+      controller: controller1,
+      sessionId: 'dsh-chief',
+      requestId: 'req-ro',
+      text: '把截图转给 Mac 上的 Claude',
+      attachments: [{ id: 'att_abc123', name: 'shot.png', kind: 'image', mediaType: 'image/png', localPath: pngPath }],
+    })
+    assert.deepEqual(res1, { accepted: true })
+    assert.equal(calls1.length, 2)
+    assert.deepEqual(calls1[1]!.content, [
+      { type: 'text', text: '把截图转给 Mac 上的 Claude' },
+      { type: 'text', text: `[Attached image: shot.png (image/png, attachment_id=att_abc123) at ${pngPath}]` },
+    ])
+
+    // Case 2: Tier 1 fails with missing sharp / INVALID_IMAGE, Tier 2 file receipt fails with FILE_NOT_STAGED -> Tier 3 pure text-path succeeds
+    const { ctx: okUploadCtx } = makeMockCtx()
+    const calls2: Array<{ content: Array<{ type: string; text?: string; receiptId?: string }> }> = []
+    const controller2 = {
+      async prompt(req: { content: Array<{ type: string; text?: string; receiptId?: string }> }) {
+        calls2.push(req)
+        if (calls2.length === 1) {
+          throw Object.assign(new Error('Could not load the "sharp" module using the linux-x64 runtime'), {
+            code: 'session/attachment-invalid',
+            details: { reason: 'INVALID_IMAGE' },
+          })
+        }
+        if (calls2.length === 2) {
+          throw Object.assign(new Error('file receipt rejected'), {
+            code: 'session/attachment-invalid',
+            details: { reason: 'FILE_NOT_STAGED' },
+          })
+        }
+        return { accepted: true }
+      },
+    }
+    const res2 = await sendPromptWithAttachments({
+      ctx: okUploadCtx,
+      controller: controller2,
+      sessionId: 'dsh-chief',
+      requestId: 'req-3tier',
+      text: 'forward this',
+      attachments: [{ id: 'att_xyz789', name: 'shot.png', kind: 'image', mediaType: 'image/png', localPath: pngPath }],
+    })
+    assert.deepEqual(res2, { accepted: true })
+    assert.equal(calls2.length, 3)
+    assert.equal(calls2[0]!.content.some((p) => p.type === 'image'), true)
+    assert.equal(calls2[1]!.content.some((p) => p.type === 'file'), true)
+    assert.deepEqual(calls2[2]!.content, [
+      { type: 'text', text: 'forward this' },
+      { type: 'text', text: `[Attached image: shot.png (image/png, attachment_id=att_xyz789) at ${pngPath}]` },
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('isUnsupportedImageError and mapDshCommandErrorCode cover DSH attachment & session errors cleanly', () => {
+  assert.equal(isUnsupportedImageError({ details: { reason: 'IMAGE_TYPE_MISMATCH' } }), true)
+  assert.equal(isUnsupportedImageError({ details: { reason: 'ATTACHMENT_WRITE_FAILED' } }), true)
+  assert.equal(isUnsupportedImageError({ code: 'session/attachment-invalid', message: 'bad' }), true)
+  assert.equal(isUnsupportedImageError(new Error('Could not load the "sharp" module')), true)
+  assert.equal(isUnsupportedImageError(new Error('unrelated network timeout')), false)
+
+  assert.equal(mapDshCommandErrorCode({ code: 'session/not-found' }), 'E_SESSION_NOT_FOUND')
+  assert.equal(mapDshCommandErrorCode({ code: 'session/attachment-invalid' }), 'E_INPUT_REJECTED')
+  assert.equal(mapDshCommandErrorCode({ code: 'E_CONFLICT' }), 'E_CONFLICT')
+  assert.equal(mapDshCommandErrorCode({ code: 'unknown/err' }, 'E_DSH_COMMAND_FAILED'), 'E_DSH_COMMAND_FAILED')
+  assert.equal(
+    formatAttachmentReference({ id: 'att_1', name: 'pic.png', kind: 'image', mediaType: 'image/png', localPath: '/tmp/a/pic.png' }, { readable: true }),
+    '[Attached image: pic.png (image/png, attachment_id=att_1) at /tmp/a/pic.png]',
+  )
+})

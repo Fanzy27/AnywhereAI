@@ -8,11 +8,13 @@ import { existsSync, readFileSync, appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { SessionEventDraftSchema, utf8ByteLength, type SessionEventDraft } from '@anywhereai/protocol'
 import { writeFileAtomic } from '../fsutil.ts'
+import { sanitizeSessionEventDraft } from './sanitize.ts'
 
 export interface OutboxEntry { sessionId: string; draft: SessionEventDraft }
 export interface OutboxOptions { file?: string | undefined; maxBytes?: number; maxEntries?: number }
 
-const keyOf = (d: SessionEventDraft): string => `${d.sessionId}|${d.source?.streamId ?? ''}|${String(d.source?.seq)}|${String(d.source?.index ?? 0)}`
+export const outboxEventKey = (d: SessionEventDraft): string => `${d.sessionId}|${d.source?.streamId ?? ''}|${String(d.source?.seq)}|${String(d.source?.index ?? 0)}`
+const keyOf = outboxEventKey
 
 export class Outbox {
   private entries: OutboxEntry[] = []
@@ -33,14 +35,20 @@ export class Outbox {
   private load(file: string): void {
     let text = ''
     try { text = readFileSync(file, 'utf8') } catch { return }
+    let cleanedOnLoad = false
     for (const line of text.split('\n')) {
       if (line.trim() === '') continue
       try {
         const rec = JSON.parse(line) as unknown
         const p = SessionEventDraftSchema.safeParse(rec)
-        if (p.success && p.data.source !== undefined) this.push(p.data, false)
+        if (p.success && p.data.source !== undefined) {
+          const clean = sanitizeSessionEventDraft(p.data)
+          if (clean !== p.data) cleanedOnLoad = true
+          this.push(clean, false)
+        }
       } catch { /* a torn last line after a crash is dropped */ }
     }
+    if (cleanedOnLoad) this.rewrite()
   }
 
   private push(draft: SessionEventDraft, persist: boolean): boolean {
@@ -78,12 +86,22 @@ export class Outbox {
   }
 
   /** Next batch (same session, in order) up to `max` entries and optional UTF-8 JSON byte budget without removing it. */
-  nextBatch(max: number, maxBytes?: number): { sessionId: string; drafts: SessionEventDraft[] } | undefined {
-    const first = this.entries[0]
-    if (first === undefined || max <= 0) return undefined
+  nextBatch(
+    max: number,
+    maxBytes?: number,
+    skipSessions?: ReadonlySet<string>,
+  ): { sessionId: string; drafts: SessionEventDraft[] } | undefined {
+    if (max <= 0) return undefined
+    const startIdx = skipSessions && skipSessions.size > 0
+      ? this.entries.findIndex((e) => !skipSessions.has(e.sessionId))
+      : 0
+    if (startIdx < 0) return undefined
+    const first = this.entries[startIdx]
+    if (first === undefined) return undefined
     const drafts: SessionEventDraft[] = []
     let bytes = 2 // JSON array brackets `[]`
-    for (const e of this.entries) {
+    for (let i = startIdx; i < this.entries.length; i++) {
+      const e = this.entries[i]!
       if (e.sessionId !== first.sessionId) break
       const itemBytes = maxBytes !== undefined ? utf8ByteLength(JSON.stringify(e.draft)) : 0
       const nextBytes = bytes + itemBytes + (drafts.length > 0 ? 1 : 0)
@@ -120,6 +138,83 @@ export class Outbox {
   size(): number { return this.entries.length }
   dropped(): number { return this.droppedCount }
   approxBytes(): number { return this.bytes }
+
+  /** Number of undelivered events currently queued for `sessionId`. */
+  countForSession(sessionId: string): number {
+    let n = 0
+    for (const e of this.entries) if (e.sessionId === sessionId) n++
+    return n
+  }
+
+  hasSession(sessionId: string): boolean {
+    return this.entries.some((e) => e.sessionId === sessionId)
+  }
+
+  /** Distinct session ids that currently have undelivered events in this outbox (bounded). */
+  sessionIds(max = 500): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const e of this.entries) {
+      if (seen.has(e.sessionId)) continue
+      seen.add(e.sessionId)
+      out.push(e.sessionId)
+      if (out.length >= max) break
+    }
+    return out
+  }
+
+  /** Remove all undelivered events for one permanently rejected session so other sessions are never head-of-line blocked. */
+  dropSession(sessionId: string): number {
+    const before = this.entries.length
+    const keep = this.entries.filter((e) => e.sessionId !== sessionId)
+    const removed = before - keep.length
+    if (removed > 0) {
+      this.entries = keep
+      this.keys = new Set(keep.map((e) => keyOf(e.draft)))
+      this.bytes = keep.reduce((n, e) => n + JSON.stringify(e.draft).length + 1, 0)
+      this.droppedCount += removed
+      this.rewrite()
+    }
+    return removed
+  }
+
+  /** Quarantine poison event(s) to a sibling `.dead.jsonl` file and remove them from the live queue so subsequent events can drain. */
+  quarantine(
+    drafts: readonly SessionEventDraft[],
+    meta: { reason: string; code?: string | undefined; message?: string | undefined },
+  ): number {
+    if (drafts.length === 0) return 0
+    if (this.file !== undefined) {
+      try {
+        const deadFile = this.file.endsWith('.jsonl')
+          ? `${this.file.slice(0, -6)}.dead.jsonl`
+          : `${this.file}.dead.jsonl`
+        mkdirSync(dirname(deadFile), { recursive: true })
+        const at = Date.now()
+        const payload = drafts
+          .map((draft) => JSON.stringify({
+            quarantinedAt: at,
+            reason: meta.reason,
+            ...(meta.code !== undefined ? { code: meta.code } : {}),
+            ...(meta.message !== undefined ? { message: meta.message } : {}),
+            draft,
+          }))
+          .join('\n') + '\n'
+        appendFileSync(deadFile, payload, { mode: 0o600 })
+      } catch { /* dead-letter I/O errors must never block unblocking the live outbox */ }
+    }
+    const gone = new Set(drafts.map(keyOf))
+    const before = this.entries.length
+    this.entries = this.entries.filter((e) => !gone.has(keyOf(e.draft)))
+    const removed = before - this.entries.length
+    if (removed > 0) {
+      for (const g of gone) this.keys.delete(g)
+      this.bytes = this.entries.reduce((n, e) => n + JSON.stringify(e.draft).length + 1, 0)
+      this.droppedCount += removed
+      this.rewrite()
+    }
+    return removed
+  }
 
   private rewrite(): void {
     if (this.file === undefined) return

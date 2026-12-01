@@ -66,10 +66,15 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await push.init()
   // Durable presence: a restart must not look like every device just went offline (bugfix-contract §3.8).
   await hub.loadPresence()
-  const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets }, {
+  // Startup self-heal: reconcile historical stuck sessions whose device has already been offline past threshold (or has no device).
+  await hub.reconcileStaleSessions({ startupOnlyOffline: true }).catch((err: unknown) => {
+    log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup stale session reconciliation failed')
+  })
+  const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets, reconcileSessions: () => hub.reconcileStaleSessions() }, {
     sources: true, dataDir: cfg.AA_DATA_DIR, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
     idempotencyTtlHours: cfg.AA_IDEMPOTENCY_TTL_HOURS, pairingRetentionHours: cfg.AA_PAIRING_RETENTION_HOURS, ledgerTtlDays: cfg.AA_LEDGER_TTL_DAYS,
     sseReplay: { retentionHours: cfg.AA_SSE_REPLAY_RETENTION_HOURS, maxRows: cfg.AA_SSE_REPLAY_MAX_ROWS },
+    reconcileIntervalMs: Math.min(120_000, cfg.AA_MAINT_INTERVAL_MS),
   })
   await maint.runAll()
   maint.start()

@@ -75,6 +75,8 @@ export function buildCodexUserInputs(
     const isImg = att.kind === 'image' || att.mediaType?.toLowerCase().startsWith('image/') === true
     if (isImg && att.localPath) {
       images.push({ type: 'localImage', path: att.localPath })
+      const note = `[Attached image: ${att.name} at ${att.localPath}]`
+      enriched = enriched ? `${enriched}\n${note}` : note
     } else {
       const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
@@ -649,10 +651,18 @@ class CodexSession implements AdapterSession {
 
   close(): Promise<void> {
     clearTimeout(this.idleTimer)
+    const wasRunning = this.turnId !== undefined
     this.dead = true
+    this.turnId = undefined
     for (const r of this.idWaiters.splice(0)) r(undefined)
-    for (const fn of this.pending.values()) fn(undefined)
+    for (const [reqId, fn] of this.pending) {
+      this.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      fn(undefined)
+    }
     this.pending.clear()
+    if (wasRunning) {
+      this.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+    }
     this.content.clear()
     this.host.forget(this)
     return Promise.resolve()
@@ -919,8 +929,17 @@ class CodexHost {
         this.clearUnrouted()
         this.retired.clear()
         for (const t of [...this.threads, ...this.children.values()]) {
+          const wasRunning = t.turnId !== undefined
           t.dead = true
           t.turnId = undefined
+          for (const [reqId, fn] of t.pending) {
+            t.emit({ kind: 'app_request_cancelled', requestId: reqId })
+            fn(undefined)
+          }
+          t.pending.clear()
+          if (wasRunning) {
+            t.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'runtime_exited', reason: err.message } })
+          }
           t.emit({ kind: 'exited', code: null, reason: err.message })
         }
         this.children.clear()

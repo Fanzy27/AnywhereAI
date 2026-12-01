@@ -103,8 +103,23 @@
 
 /* Right open pure-white review canvas (frameless editorial view — NO boxed card inside a white void) */
 .inbox-stage {
-  flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain;
+  flex: 1; min-width: 360px; overflow-y: auto; overscroll-behavior: contain;
   background: var(--surface); padding: 28px 36px 56px;
+}
+.inbox-split .cx-inspector {
+  width: var(--inbox-inspector-w, clamp(360px, 34vw, 480px));
+  border-left-color: var(--line);
+}
+.inbox-split .cx-inspector:not(.orca-sidebar-expanded) {
+  flex-shrink: 1; min-width: 300px;
+}
+.inbox-stage.is-hidden-by-inspector { display: none; }
+.inbox-split .cx-inspector.orca-sidebar-expanded,
+.inbox-split .orca-sidebar.orca-sidebar-expanded {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  border-left: 0;
 }
 .inbox-stage-inner { max-width: 660px; margin: 0 auto; }
 .inbox-stage-inner > .card,

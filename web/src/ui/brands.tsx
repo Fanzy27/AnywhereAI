@@ -42,11 +42,23 @@ import whatsapp from './brands/whatsapp.svg?raw'
 import imessage from './brands/imessage.svg?raw'
 import dingtalk from './brands/dingtalk.svg?raw'
 import wecom from './brands/wecom.svg?raw'
+import cursor from './brands/cursor.svg?raw'
+import gemini from './brands/gemini.svg?raw'
+import copilot from './brands/copilot.svg?raw'
+import opencode from './brands/opencode.svg?raw'
+import kimi from './brands/kimi.svg?raw'
+import qwen from './brands/qwen.svg?raw'
+import cline from './brands/cline.svg?raw'
+import mistral from './brands/mistral.svg?raw'
+import jetbrains from './brands/jetbrains.svg?raw'
+import minimax from './brands/minimax.svg?raw'
+import codebuddy from './brands/codebuddy.svg?raw'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
 export type Brand = 'anywhere' | 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu' | 'windows' | 'obsidian'
   | 'gmail' | 'google' | 'microsoft' | 'slack' | 'discord' | 'telegram' | 'qq' | 'whatsapp' | 'imessage' | 'dingtalk' | 'wecom'
+  | 'cursor' | 'gemini' | 'copilot' | 'opencode' | 'kimi' | 'qwen' | 'cline' | 'mistral' | 'jetbrains' | 'minimax' | 'codebuddy'
 
 /** `mono` follows `currentColor` (avatars, dark mode); `color` is the vendor's own colour mark where one exists. */
 const SVG: Record<Brand, { mono: string; color?: string }> = {
@@ -74,6 +86,17 @@ const SVG: Record<Brand, { mono: string; color?: string }> = {
   imessage: { mono: imessage },
   dingtalk: { mono: dingtalk },
   wecom: { mono: wecom },
+  cursor: { mono: cursor },
+  gemini: { mono: gemini },
+  copilot: { mono: copilot },
+  opencode: { mono: opencode },
+  kimi: { mono: kimi },
+  qwen: { mono: qwen },
+  cline: { mono: cline },
+  mistral: { mono: mistral },
+  jetbrains: { mono: jetbrains },
+  minimax: { mono: minimax },
+  codebuddy: { mono: codebuddy },
 }
 
 /** Display names for accessible labels and titles. */
@@ -83,6 +106,8 @@ export const BRAND_NAME: Record<Brand, string> = {
   apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat', feishu: 'Feishu', windows: 'Windows', obsidian: 'Obsidian',
   gmail: 'Gmail', google: 'Google', microsoft: 'Microsoft', slack: 'Slack', discord: 'Discord', telegram: 'Telegram', qq: 'QQ',
   whatsapp: 'WhatsApp', imessage: 'iMessage', dingtalk: 'DingTalk', wecom: 'WeCom',
+  cursor: 'Cursor', gemini: 'Gemini', copilot: 'GitHub Copilot', opencode: 'OpenCode', kimi: 'Kimi',
+  qwen: 'Qwen', cline: 'Cline', mistral: 'Mistral', jetbrains: 'JetBrains', minimax: 'MiniMax', codebuddy: 'CodeBuddy',
 }
 
 export function BrandIcon({ brand, size = 16, variant = 'color', className, style, title }: {
@@ -100,16 +125,34 @@ export function BrandIcon({ brand, size = 16, variant = 'color', className, styl
 }
 
 /** Which vendor an agent runs on: device CLIs and their engines. Platform agents (super, server Bots) return null. */
-export function brandOfAgent(agent: { id?: string; name?: string; kind?: string; model?: string } | undefined): Brand | null {
+export function brandOfAgent(agent: { id?: string; name?: string; kind?: string; model?: string; runtime?: string } | undefined): Brand | null {
   if (!agent) return null
   if (agent.kind === 'super' || /^anywhere$/i.test((agent.name ?? '').trim())) return 'anywhere'
   if (agent.kind === 'server-bot') return null
-  const s = `${agent.id ?? ''} ${agent.name ?? ''} ${agent.model ?? ''}`.toLowerCase()
-  if (/claude/.test(s)) return 'claude'
-  if (/codex/.test(s)) return 'codex'
-  if (/\bdsh\b|deepseek/.test(s)) return 'deepseek'
-  if (/gemini|antigravity|\bagy\b/.test(s)) return 'google'
-  if (/copilot/.test(s)) return 'microsoft'
+  // Match agent identity (id, name, runtime) first so a Cursor/OpenCode session running a Claude or Gemini model
+  // still renders its own CLI brand icon instead of switching to Claude/Gemini.
+  const ident = `${agent.id ?? ''} ${agent.name ?? ''} ${agent.runtime ?? ''}`.toLowerCase()
+  const matchIdent = (s: string): Brand | null => {
+    if (/\bcursor\b|cursor-agent/.test(s)) return 'cursor'
+    if (/codebuddy/.test(s)) return 'codebuddy'
+    if (/opencode/.test(s)) return 'opencode'
+    if (/copilot/.test(s)) return 'copilot'
+    if (/\bkimi\b/.test(s)) return 'kimi'
+    if (/\bqwen\b|qwen-code/.test(s)) return 'qwen'
+    if (/\bcline\b/.test(s)) return 'cline'
+    if (/mistral|\bvibe\b/.test(s)) return 'mistral'
+    if (/\bjunie\b|jetbrains/.test(s)) return 'jetbrains'
+    if (/minimax|\bmcode\b/.test(s)) return 'minimax'
+    if (/antigravity|\bagy\b/.test(s)) return 'google'
+    if (/gemini/.test(s)) return 'gemini'
+    if (/claude/.test(s)) return 'claude'
+    if (/codex/.test(s)) return 'codex'
+    if (/\bdsh\b|deepseek/.test(s)) return 'deepseek'
+    return null
+  }
+  const byIdent = matchIdent(ident)
+  if (byIdent) return byIdent
+  if (agent.model) return matchIdent(agent.model.toLowerCase())
   return null
 }
 

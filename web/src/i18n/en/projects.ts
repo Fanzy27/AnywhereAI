@@ -2,6 +2,13 @@
 export default {
   "projects.sidebar.title": "Projects",
   "projects.sidebar.keeper": "Project Keeper",
+  "projects.sidebar.keepersGroup": "Project Keepers",
+  "projects.sidebar.keepersGroupHint": "Dedicated project keepers — click to jump straight into chat",
+  "projects.sidebar.projectOwner": "Project: {name}",
+  "projects.sidebar.keepersShowMore": "Show {n} more keepers",
+  "projects.sidebar.keepersShowLess": "Show fewer keepers",
+  "projects.sidebar.keepersMoreShort": "More",
+  "projects.sidebar.keepersShowLessShort": "Less",
   "projects.sidebar.route": "Route",
   "projects.sidebar.otherSessions": "Other sessions",
   "projects.sidebar.create": "New project",

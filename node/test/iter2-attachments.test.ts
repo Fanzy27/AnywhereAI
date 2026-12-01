@@ -123,22 +123,23 @@ test('Adapters format LocalAttachment[] genuinely (Claude, Codex, ACP, OAR)', as
     localPath: '/tmp/isolated/spec.pdf',
   }
 
-  // Claude
+  // Claude: carries BOTH native base64 image block AND target-device localPath so the agent can view or script-process it
   const claudeBlocks = buildClaudeUserContent('Analyze', [img, pdf])
   assert.deepEqual(claudeBlocks, [
-    { type: 'text', text: 'Analyze\n[Attachment: spec.pdf (/tmp/isolated/spec.pdf)]' },
+    { type: 'text', text: 'Analyze\n[Attachment: pic.png (/tmp/isolated/pic.png)]\n[Attachment: spec.pdf (/tmp/isolated/spec.pdf)]' },
     { type: 'image', source: { type: 'base64', media_type: 'image/png', data: img.base64Image } },
   ])
 
-  // Codex
+  // Codex: carries BOTH native localImage block AND target-device localPath note
   const codexInputs = buildCodexUserInputs('Analyze', [img, pdf])
   assert.deepEqual(codexInputs, [
-    { type: 'text', text: 'Analyze\n[Attached file: spec.pdf at /tmp/isolated/spec.pdf]', text_elements: [] },
+    { type: 'text', text: 'Analyze\n[Attached image: pic.png at /tmp/isolated/pic.png]\n[Attached file: spec.pdf at /tmp/isolated/spec.pdf]', text_elements: [] },
     { type: 'localImage', path: '/tmp/isolated/pic.png' },
   ])
 
   // ACP (with image support vs without)
   assert.deepEqual(buildAcpPromptBlocks('', [img], true), [
+    { type: 'text', text: '[Attached image: pic.png at /tmp/isolated/pic.png]' },
     { type: 'image', mimeType: 'image/png', data: img.base64Image },
   ])
   assert.deepEqual(buildAcpPromptBlocks('Look', [img], false), [

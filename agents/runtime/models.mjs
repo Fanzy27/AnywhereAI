@@ -26,12 +26,30 @@ export function modelListCandidates(baseUrl) {
   return [...new Set(out)]
 }
 
+function extractInputModalities(entry) {
+  const candidates = [
+    entry.input_modalities,
+    entry.inputModalities,
+    entry.architecture?.input_modalities,
+    entry.modalities,
+  ]
+  for (const raw of candidates) {
+    if (!Array.isArray(raw)) continue
+    const filtered = [...new Set(raw.filter((m) => m === 'text' || m === 'image'))]
+    if (filtered.length > 0) return filtered
+  }
+  if (entry.capabilities?.vision === true || entry.vision === true) {
+    return ['text', 'image']
+  }
+  return undefined
+}
+
 /** Map one provider model entry onto DSH's model config (and our catalogue shape). */
 export function mapProviderModel(entry) {
   if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id) return undefined
   const levels = Array.isArray(entry.effort?.supported_levels) ? entry.effort.supported_levels.filter((l) => typeof l === 'string' && l) : []
   const efforts = levels.map((id) => ({ id, name: titleCase(id) }))
-  const input = Array.isArray(entry.input_modalities) ? entry.input_modalities.filter((m) => m === 'text' || m === 'image') : undefined
+  const input = extractInputModalities(entry)
   return {
     id: entry.id,
     name: typeof entry.name === 'string' && entry.name ? entry.name : entry.id,
@@ -54,11 +72,29 @@ export function configuredEfforts(env = process.env) {
   return { efforts: levels.map((id) => ({ id, name: titleCase(id) })), defaultEffort: levels.includes(wanted) ? wanted : levels[0] }
 }
 
+/**
+ * Optional input modalities declared for the configured model (`AA_MODEL_INPUT_MODALITIES=text,image` or `text`)
+ * when a custom gateway omits modality metadata from `/models`.
+ */
+export function configuredInputModalities(env = process.env) {
+  const raw = String(env.AA_MODEL_INPUT_MODALITIES || '').split(',').map((s) => s.trim().toLowerCase()).filter((m) => m === 'text' || m === 'image')
+  if (raw.length === 0) return undefined
+  return [...new Set(raw)]
+}
+
 function withConfiguredEfforts(models, env) {
   const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
   const extra = configuredEfforts(env)
-  if (!id || !extra) return models
-  return models.map((m) => (m.id === id && !(Array.isArray(m.efforts) && m.efforts.length) ? { ...m, ...extra } : m))
+  const extraInput = configuredInputModalities(env)
+  if (!id || (!extra && !extraInput)) return models
+  return models.map((m) => {
+    if (m.id !== id) return m
+    return {
+      ...m,
+      ...(extra && !(Array.isArray(m.efforts) && m.efforts.length) ? extra : {}),
+      ...(extraInput && !(Array.isArray(m.input) && m.input.length) ? { input: extraInput } : {}),
+    }
+  })
 }
 
 /** Parse an explicit user-selected model list (`AA_MODEL_LIST=a,b,c`) when present. */

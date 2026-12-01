@@ -66,6 +66,10 @@ export function buildClaudeUserContent(
         type: 'image',
         source: { type: 'base64', media_type: mt, data: att.base64Image },
       })
+      if (att.localPath) {
+        const note = `[Attachment: ${att.name} (${att.localPath})]`
+        enriched = enriched ? `${enriched}\n${note}` : note
+      }
     } else {
       const note = att.localPath ? `[Attachment: ${att.name} (${att.localPath})]` : `[Attachment: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
@@ -1083,6 +1087,7 @@ export class ClaudeSdkSession implements AdapterSession {
   async close(): Promise<void> {
     if (this.dead) return
     clearTimeout(this.idleTimer)
+    const wasRunning = this.running
     this.dead = true
     this.running = false
     this.resolveEngineId(undefined)
@@ -1092,6 +1097,9 @@ export class ClaudeSdkSession implements AdapterSession {
     }
     this.pending.clear()
     this.activeTaskIds.clear()
+    if (wasRunning) {
+      this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+    }
     this.inbox.close()
     try { this.queryHandle?.close() } catch { /* ignore */ }
     this.queryHandle = undefined

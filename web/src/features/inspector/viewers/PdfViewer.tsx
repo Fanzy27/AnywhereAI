@@ -41,7 +41,8 @@ const RANGE_CHUNK_BYTES = 393_216
 const PAGE_WIDTH_REFIT_SETTLE_MS = 140
 
 export interface PdfRangeSource {
-  sessionId: string
+  sessionId?: string
+  deviceId?: string
   path: string
   size: number
 }
@@ -60,9 +61,12 @@ function createHubRangeTransport(
 ): pdfjsLib.PDFDataRangeTransport {
   let aborted = false
   const abortController = new AbortController()
+  const target = source.deviceId
+    ? { kind: 'device' as const, deviceId: source.deviceId }
+    : (source.sessionId ?? '')
   class HubRangeTransport extends pdfjsLib.PDFDataRangeTransport {
     override requestDataRange(begin: number, end: number): void {
-      void fetchSessionFileRange(source.sessionId, source.path, begin, end, abortController.signal)
+      void fetchSessionFileRange(target, source.path, begin, end, abortController.signal)
         .then((chunk) => {
           if (!aborted) this.onDataRange(begin, chunk)
         })

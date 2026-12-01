@@ -34,23 +34,28 @@ export function WindowBarContent({ slot, children }: { slot: Slot; children: Rea
   return active && target ? createPortal(children, target) : null
 }
 
-/** Align the window-bar divider to the actual panel, including user resizing and window geometry. */
-export function useWindowBarPanel(ref: RefObject<HTMLElement | null>) {
+/** Align the window-bar divider to the actual panel, including user resizing, expand/restore, and window geometry. */
+export function useWindowBarPanel(ref: RefObject<HTMLElement | null>, layoutKey?: string | number | boolean) {
   const active = useActivePage()
   const { reportPanel } = useContext(WindowBarContext)
   const owner = useRef(Symbol('window-panel'))
+  const measure = useCallback(() => {
+    const element = ref.current
+    if (!active || !element) return
+    const rect = element.getBoundingClientRect()
+    reportPanel(owner.current, rect.width > 0 ? Math.max(0, window.innerWidth - rect.left) : null)
+  }, [active, ref, reportPanel])
   useLayoutEffect(() => {
     const element = ref.current
     if (!active || !element) return
     const id = owner.current
-    const update = () => {
-      const rect = element.getBoundingClientRect()
-      reportPanel(id, rect.width > 0 ? Math.max(0, window.innerWidth - rect.left) : null)
-    }
-    update()
-    const observer = new ResizeObserver(update)
+    measure()
+    const observer = new ResizeObserver(measure)
     observer.observe(element)
-    window.addEventListener('resize', update)
-    return () => { observer.disconnect(); window.removeEventListener('resize', update); reportPanel(id, null) }
-  }, [active, ref, reportPanel])
+    window.addEventListener('resize', measure)
+    return () => { observer.disconnect(); window.removeEventListener('resize', measure); reportPanel(id, null) }
+  }, [active, ref, reportPanel, measure])
+  useLayoutEffect(() => {
+    measure()
+  }, [measure, layoutKey])
 }

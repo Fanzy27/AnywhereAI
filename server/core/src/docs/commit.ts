@@ -338,8 +338,8 @@ function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, a
           code: 'E_AGENT_TODO_DONE',
           line,
           params: { path, todoId: t.id },
-          expected: 'agents do not mark open todos as done (only the user checks off completed todos)',
-          fix: 'keep `- [ ]` and set `state=review` (with an optional `result="..."`) so the user can review and check it off',
+          expected: 'agents cannot mark open todos as done directly; the only legitimate way for an agent to complete a todo is to submit an acceptance card via review_request(todo=...) and get user approval',
+          fix: `keep \`- [ ]\` (optionally with \`state=review\`) and call \`review_request(todo="${t.id}", title=..., context=..., criteria=..., result=...)\`; once the user accepts in Inbox, the platform automatically marks the todo done`,
         })
       }
     }
@@ -352,12 +352,15 @@ function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, a
     if (reportedLines.has(ln)) continue
     const { comment } = splitTail(m[4]!, 'todo')
     if (comment?.fields?.state === 'done' && (m[2] === ' ' || !beforeBody || openById.has(comment.id ?? ''))) {
+      const tid = comment.id ?? ''
       out.push({
         code: 'E_AGENT_TODO_DONE',
         line: ln,
-        params: { path, todoId: comment.id ?? '' },
-        expected: 'agents do not set todo state=done (only the user marks a todo done)',
-        fix: 'use `state=review` (with an optional `result="..."`) instead of `state=done`',
+        params: { path, todoId: tid },
+        expected: 'agents cannot set todo state=done directly; the only legitimate way to complete a todo is via review_request(todo=...) accepted by the user',
+        fix: tid
+          ? `keep \`- [ ]\` (or \`state=review\`) and call \`review_request(todo="${tid}", title=..., context=..., criteria=..., result=...)\` so the user's acceptance automatically marks it done`
+          : 'keep `- [ ]` (or `state=review`) and call `review_request(todo="<todo_id>", ...)` so the user\'s acceptance automatically marks it done',
       })
     }
   }

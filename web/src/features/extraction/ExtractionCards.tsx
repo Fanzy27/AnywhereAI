@@ -6,35 +6,46 @@
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { FileText, Folder, MessageSquare, Quote } from 'lucide-react'
+import { CheckSquare, ExternalLink, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
+import { openExternal } from '../../lib/native'
 import { AutoGrowTextarea, BotAvatar, Button, Card, Check_, SelectField, Skeleton, cx, isQuietCatAgent } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
   visibleDedupeHits,
-  type Acceptance, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
+  type Acceptance, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
   type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
+import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
 import { wireAgentId } from '../../lib/api/mappers'
 import { collectProjectBotIds, isDeviceExecutionAgent } from '../chat/botUi'
 import { permissionEngineOf, permissionView } from '../chat/permissionLabel'
+import { FileTypeIcon } from '../inspector/fileIcons'
+import { baseName } from '../inspector/model'
+import { openFileKey } from '../inspector/useInspector'
+import { fetchDeviceImageBlobUrl } from '../inspector/viewers/fileLoader'
+import { docSync } from '../live/docSync'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
 
-export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, selectedIds, onToggleSelect, isEligible }: {
+export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, onOpenFile, onOpenLink, onPreviewImage, activeFileKey, selectedIds, onToggleSelect, isEligible }: {
   data: ExtractionInboxData
   refresh: () => Promise<void>
   onOpenSession?: (sessionId: string) => void
   onOpenProject?: (projectId: string) => void
   onOpenDoc?: (docPath: string) => void
+  onOpenFile?: (file: AcceptanceFileLink) => void
+  onOpenLink?: (url: string) => void
+  onPreviewImage?: (image: AcceptanceImage, resolvedSrc?: string) => void
+  activeFileKey?: string | null
   selectedIds?: ReadonlySet<string>
   onToggleSelect?: (candidateId: string) => void
   isEligible?: (c: Candidate) => boolean
@@ -44,12 +55,15 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
   const taskCandidates = taskCandidatesOf(data)
   const failedTaskCandidates = failedTaskCandidatesOf(data)
   const confirmations = data.confirmations ?? []
+  const blockers = data.acceptances.filter((a) => a.cardKind === 'blocker')
+  const acceptances = data.acceptances.filter((a) => a.cardKind !== 'blocker')
   // An approved proposal whose dispatch failed leaves the pending list (status=approved) but must keep its explanation:
   // remember it here so the poll cannot make the failure disappear silently.
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const lingering = dispatchNotices.filter((n) => !data.proposals.some((p) => p.id === n.id))
-  const count = candidates.length + taskCandidates.length + failedTaskCandidates.length + data.proposals.length + data.acceptances.length + confirmations.length
-  if (count === 0 && lingering.length === 0) return null
+  const sourceCount = candidates.length + taskCandidates.length + failedTaskCandidates.length + data.proposals.length + confirmations.length + lingering.length
+  const count = sourceCount + blockers.length + acceptances.length
+  if (count === 0) return null
   const ackNotice = (id: string): void => {
     setDispatchNotices((list) => list.filter((n) => n.id !== id))
     void refresh()
@@ -59,19 +73,75 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
   }
   return (
     <section className="ext-section" aria-label={t('inbox.extract.section')}>
-      <div className="ext-section-head">
-        <div className="row gap-2" style={{ alignItems: 'baseline' }}>
-          <h2>{t('inbox.extract.section')}</h2>
-          <span className="inbox-count">{t('inbox.extract.count', { n: count })}</span>
+      {blockers.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.blockers')} count={blockers.length}>
+          {blockers.map((a) => (
+            <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}>
+              <AcceptanceCard
+                acceptance={a}
+                onChanged={refresh}
+                onOpenProject={onOpenProject}
+                onOpenSession={onOpenSession}
+                onOpenDoc={onOpenDoc}
+                onOpenFile={onOpenFile}
+                onOpenLink={onOpenLink}
+                onPreviewImage={onPreviewImage}
+                activeFileKey={activeFileKey}
+                emphasized
+              />
+            </div>
+          ))}
+        </ExtGroup>
+      )}
+      {acceptances.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.acceptances')} count={acceptances.length}>
+          {acceptances.map((a) => (
+            <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}>
+              <AcceptanceCard
+                acceptance={a}
+                onChanged={refresh}
+                onOpenProject={onOpenProject}
+                onOpenSession={onOpenSession}
+                onOpenDoc={onOpenDoc}
+                onOpenFile={onOpenFile}
+                onOpenLink={onOpenLink}
+                onPreviewImage={onPreviewImage}
+                activeFileKey={activeFileKey}
+              />
+            </div>
+          ))}
+        </ExtGroup>
+      )}
+      {sourceCount > 0 && (
+        <div className="ext-section-head">
+          <div className="row gap-2" style={{ alignItems: 'baseline' }}>
+            <h2>{t('inbox.extract.section')}</h2>
+            <span className="inbox-count">{t('inbox.extract.count', { n: sourceCount })}</span>
+          </div>
+          <p className="ext-sub">{t('inbox.extract.sub')}</p>
         </div>
-        <p className="ext-sub">{t('inbox.extract.sub')}</p>
-      </div>
+      )}
       {confirmations.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.confirmations')} count={confirmations.length}>
           {confirmations.map((c) => (
             <div key={c.id} id={`live-inbox-conf:${c.id}`} tabIndex={-1}>
               <SessionConfirmCard confirmation={c} onChanged={refresh} onOpenSession={onOpenSession} />
             </div>
+          ))}
+        </ExtGroup>
+      )}
+      {(data.proposals.length > 0 || lingering.length > 0) && (
+        <ExtGroup title={t('inbox.extract.group.proposals')} count={data.proposals.length + lingering.length}>
+          {data.proposals.map((p) => <div key={p.id} id={`live-inbox-prop:${p.id}`} tabIndex={-1}><TaskProposalCard proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} /></div>)}
+          {lingering.map((n) => (
+            <Card as="article" key={n.id} className="ext-card" aria-label={n.title}>
+              <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
+              <h3 className="ext-title">{n.title}</h3>
+              <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: n.code })}</p>
+              <div className="ext-actions">
+                <Button size="sm" variant="ghost" onClick={() => ackNotice(n.id)}>{t('inbox.extract.proposal.dispatchAck')}</Button>
+              </div>
+            </Card>
           ))}
         </ExtGroup>
       )}
@@ -108,36 +178,6 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
             {taskCandidates.map((c) => <li key={c.id}>{c.title}</li>)}
           </ul>
         </Card>
-      )}
-      {(data.proposals.length > 0 || lingering.length > 0) && (
-        <ExtGroup title={t('inbox.extract.group.proposals')} count={data.proposals.length + lingering.length}>
-          {data.proposals.map((p) => <div key={p.id} id={`live-inbox-prop:${p.id}`} tabIndex={-1}><TaskProposalCard proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} /></div>)}
-          {lingering.map((n) => (
-            <Card as="article" key={n.id} className="ext-card" aria-label={n.title}>
-              <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
-              <h3 className="ext-title">{n.title}</h3>
-              <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: n.code })}</p>
-              <div className="ext-actions">
-                <Button size="sm" variant="ghost" onClick={() => ackNotice(n.id)}>{t('inbox.extract.proposal.dispatchAck')}</Button>
-              </div>
-            </Card>
-          ))}
-        </ExtGroup>
-      )}
-      {data.acceptances.length > 0 && (
-        <ExtGroup title={t('inbox.extract.group.acceptances')} count={data.acceptances.length}>
-          {data.acceptances.map((a) => (
-            <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}>
-              <AcceptanceCard
-                acceptance={a}
-                onChanged={refresh}
-                onOpenProject={onOpenProject}
-                onOpenSession={onOpenSession}
-                onOpenDoc={onOpenDoc}
-              />
-            </div>
-          ))}
-        </ExtGroup>
       )}
     </section>
   )
@@ -834,15 +874,154 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   )
 }
 
-/* ---------------- delivery & Super Agent acceptance card ---------------- */
+/* ---------------- delivery acceptance & unified blocker/user-input card ---------------- */
 const SUMMARY_CLAMP = 280
 const CONTEXT_CLAMP = 280
+
+function linkDisplayLabel(url: string, explicitTitle?: string): string {
+  if (explicitTitle?.trim()) return explicitTitle.trim()
+  try {
+    const u = new URL(url)
+    const path = u.pathname && u.pathname !== '/' ? u.pathname : ''
+    return `${u.host}${path}`
+  } catch {
+    return url
+  }
+}
+
+function AcceptanceImageThumb({
+  image,
+  deviceOnline,
+  deviceName,
+  onPreview,
+}: {
+  image: AcceptanceImage
+  deviceOnline: boolean
+  deviceName?: string
+  onPreview?: (image: AcceptanceImage, resolvedSrc?: string) => void
+}) {
+  const t = useT()
+  const isDevice = Boolean(image.deviceId && image.path)
+  const label = image.title?.trim() || image.caption?.trim() || (image.path ? baseName(image.path) : image.url ?? t('inbox.extract.acceptance.images'))
+  const [src, setSrc] = useState<string | null>(() => (!isDevice && !image.attachmentId && image.url ? image.url : null))
+  const [loading, setLoading] = useState<boolean>(() => Boolean((isDevice && deviceOnline) || image.attachmentId))
+  const [failedCode, setFailedCode] = useState<string | null>(() => (isDevice && !deviceOnline ? 'E_DEVICE_OFFLINE' : null))
+
+  useEffect(() => {
+    let cancelled = false
+    if (image.deviceId && image.path) {
+      if (!deviceOnline) {
+        setSrc(null)
+        setLoading(false)
+        setFailedCode('E_DEVICE_OFFLINE')
+        return
+      }
+      setLoading(true)
+      setFailedCode(null)
+      void fetchDeviceImageBlobUrl(image.deviceId, image.path, image.mimeType || 'image/png')
+        .then((url) => {
+          if (cancelled) return
+          setSrc(url)
+          setLoading(false)
+          setFailedCode(null)
+        })
+        .catch((e) => {
+          if (cancelled) return
+          setSrc(null)
+          setLoading(false)
+          setFailedCode(isApiError(e) ? e.code : 'E_FILE_UNREADABLE')
+        })
+      return () => { cancelled = true }
+    }
+    if (image.attachmentId) {
+      setLoading(true)
+      setFailedCode(null)
+      void fetchAttachmentBlobUrl(image.attachmentId)
+        .then((url) => {
+          if (cancelled) return
+          setSrc(url)
+          setLoading(false)
+          setFailedCode(null)
+        })
+        .catch((e) => {
+          if (cancelled) return
+          setSrc(null)
+          setLoading(false)
+          setFailedCode(isApiError(e) ? e.code : 'E_NOT_FOUND')
+        })
+      return () => { cancelled = true }
+    }
+    if (image.url) {
+      setSrc(image.url)
+      setLoading(false)
+      setFailedCode(null)
+      return
+    }
+    setSrc(null)
+    setLoading(false)
+    setFailedCode('E_NOT_FOUND')
+    return undefined
+  }, [image.deviceId, image.path, image.attachmentId, image.url, image.mimeType, deviceOnline])
+
+  const captionText = image.caption?.trim() || image.title?.trim() || (image.path ? baseName(image.path) : undefined)
+  const subMeta = isDevice ? (deviceName || image.deviceName || image.deviceId) : undefined
+
+  return (
+    <figure className="ext-img-card" data-testid="acceptance-image-card">
+      <button
+        type="button"
+        className="ext-img-btn"
+        aria-label={`${t('inbox.extract.acceptance.imagePreview')}：${label}`}
+        title={image.path ? `${subMeta ? `${subMeta} · ` : ''}${image.path}` : (image.url ?? label)}
+        onClick={() => onPreview?.(image, src ?? undefined)}
+      >
+        {loading ? (
+          <span className="ext-img-state">
+            <Loader2 size={16} className="cx-spin" aria-hidden />
+            <span>{t('inbox.extract.acceptance.imageLoading')}</span>
+          </span>
+        ) : failedCode || !src ? (
+          <span className="ext-img-state is-error">
+            <ImageIcon size={18} aria-hidden />
+            <span>
+              {failedCode === 'E_DEVICE_OFFLINE'
+                ? t('inbox.extract.acceptance.deviceOffline')
+                : failedCode && failedCode !== 'E_FILE_UNREADABLE'
+                  ? errText(t, failedCode)
+                  : t('inbox.extract.acceptance.imageUnavailable')}
+            </span>
+          </span>
+        ) : (
+          <img
+            src={src}
+            alt={label}
+            className="ext-img-el"
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setFailedCode('E_FILE_UNREADABLE')}
+          />
+        )}
+      </button>
+      {(captionText || subMeta) && (
+        <figcaption className="ext-img-cap">
+          {captionText && <span className="ext-img-cap-text">{captionText}</span>}
+          {subMeta && <span className="ext-img-cap-meta">{subMeta}</span>}
+        </figcaption>
+      )}
+    </figure>
+  )
+}
+
 export function AcceptanceCard({
   acceptance,
   onChanged,
   onOpenProject,
   onOpenSession,
   onOpenDoc,
+  onOpenFile,
+  onOpenLink,
+  onPreviewImage,
+  activeFileKey,
   emphasized,
 }: {
   acceptance: Acceptance
@@ -850,14 +1029,22 @@ export function AcceptanceCard({
   onOpenProject?: (projectId: string) => void
   onOpenSession?: (sessionId: string) => void
   onOpenDoc?: (docPath: string) => void
+  onOpenFile?: (file: AcceptanceFileLink) => void
+  onOpenLink?: (url: string) => void
+  onPreviewImage?: (image: AcceptanceImage, resolvedSrc?: string) => void
+  activeFileKey?: string | null
   emphasized?: boolean
 }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const liveDevices = useLiveDevices()
+  const deviceById = useMemo(() => new Map(liveDevices.data.map((d) => [d.id, d])), [liveDevices.data])
+  const isBlocker = acceptance.cardKind === 'blocker'
   const [expanded, setExpanded] = useState(false)
   const [contextExpanded, setContextExpanded] = useState(false)
   const [rejecting, setRejecting] = useState(false)
+  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null)
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState<'accept' | 'reject' | 'reply' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -869,15 +1056,28 @@ export function AcceptanceCard({
   const projectName = acceptance.projectName ?? linkedProject?.name
   const ownerLabel = acceptance.ownerName ?? 'Anywhere'
   const cardTitle = acceptance.title?.trim()
-    || (acceptance.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) }) : t('inbox.extract.group.acceptances'))
+    || (isBlocker
+      ? (acceptance.actionNeeded?.trim() || t('inbox.extract.group.blockers'))
+      : (acceptance.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) }) : t('inbox.extract.group.acceptances')))
   const contextText = acceptance.context?.trim() ?? ''
   const contextLong = contextText.length > CONTEXT_CLAMP
   const contextShown = contextExpanded || !contextLong ? contextText : `${contextText.slice(0, CONTEXT_CLAMP)}…`
+  const actionNeededText = acceptance.actionNeeded?.trim() ?? ''
+  const usageHintText = acceptance.usageHint?.trim() ?? ''
+  const options = acceptance.options ?? []
+  const allowCustomInput = acceptance.allowCustomInput !== false
+  const sensitiveInput = acceptance.sensitiveInput === true
   const criteria = acceptance.criteria ?? []
   const summary = acceptance.summary ?? ''
   const long = summary.length > SUMMARY_CLAMP
   const shown = expanded || !long ? summary : `${summary.slice(0, SUMMARY_CLAMP)}…`
+  const linkedTodos = acceptance.todos ?? []
+  const linkedFiles = acceptance.files ?? []
+  const linkedUrls = acceptance.links ?? []
+  const linkedImages = acceptance.images ?? []
   const replies = acceptance.replies ?? []
+  const latestReply = replies.length > 0 ? replies[replies.length - 1] : undefined
+  const hasNewAgentReply = latestReply?.by === 'agent'
 
   // Combine explicit linked docs (+ project doc as a fallback when no explicit docs were attached)
   const docLinks = useMemo(() => {
@@ -896,19 +1096,45 @@ export function AcceptanceCard({
     || (docLinks.length > 0 && onOpenDoc),
   )
 
+  const blockerNeedsValue = isBlocker && (
+    options.length > 0
+    || sensitiveInput
+    || acceptance.blockerKind === 'credential'
+    || acceptance.blockerKind === 'input'
+    || acceptance.blockerKind === 'decision'
+  )
+
   const decide = async (action: 'accept' | 'reject' | 'reply'): Promise<void> => {
     if (busy) return
     const trimmed = note.trim()
     if (action === 'reply' && trimmed === '') {
-      setError('E_VALIDATION')
+      setError('E_VALIDATION_REPLY')
+      return
+    }
+    if (isBlocker && action === 'accept' && blockerNeedsValue && !selectedOptionId && trimmed === '') {
+      setError('E_VALIDATION_BLOCKER')
       return
     }
     setBusy(action); setError(null)
     try {
-      await decideAcceptance(acceptance.id, { action, ...(trimmed ? { note: trimmed } : {}) })
+      const res = await decideAcceptance(acceptance.id, {
+        action,
+        ...(isBlocker && action === 'accept' && selectedOptionId ? { optionId: selectedOptionId } : {}),
+        ...(trimmed ? { note: trimmed } : {}),
+      })
       if (action === 'reply') {
         setNote('')
         toast(t('inbox.extract.acceptance.replySent', { owner: ownerLabel }), { tone: 'ok' })
+      } else if (isBlocker) {
+        setNote('')
+        setSelectedOptionId(null)
+        toast(
+          t(action === 'accept' ? 'inbox.extract.blocker.submitted' : 'inbox.extract.blocker.cancelled', { owner: ownerLabel }),
+          { tone: 'ok' },
+        )
+      } else if (action === 'accept' && res.completedTodos && res.completedTodos.length > 0) {
+        void docSync.hydrate()
+        toast(t('inbox.extract.acceptance.acceptedWithTodos', { n: res.completedTodos.length }), { tone: 'ok' })
       } else {
         toast(t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'), { tone: 'ok' })
       }
@@ -917,11 +1143,27 @@ export function AcceptanceCard({
   }
 
   return (
-    <Card as="article" className="ext-card" aria-label={cardTitle} data-testid={`acceptance-card-${acceptance.id}`}>
+    <Card
+      as="article"
+      className="ext-card"
+      aria-label={cardTitle}
+      data-testid={isBlocker ? `blocker-card-${acceptance.id}` : `acceptance-card-${acceptance.id}`}
+      data-card-id={acceptance.id}
+      data-card-kind={isBlocker ? 'blocker' : 'acceptance'}
+    >
       <div className="ext-meta">
-        <span className="ext-kind">{t('inbox.extract.group.acceptances')}</span>
+        {isBlocker && <span className="ext-se-dot" aria-hidden />}
+        <span className="ext-kind">{t(isBlocker ? 'inbox.extract.group.blockers' : 'inbox.extract.group.acceptances')}</span>
+        {isBlocker && (
+          <span className="ext-low">{t(`inbox.extract.blocker.kind.${acceptance.blockerKind ?? 'input'}`)}</span>
+        )}
         <span>{t('inbox.extract.acceptance.fromOwner', { owner: ownerLabel })}</span>
-        {acceptance.proposalId && <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>}
+        {hasNewAgentReply && (
+          <span className="ext-agent-badge" data-testid={`agent-replied-badge-${acceptance.id}`}>
+            {t('inbox.extract.acceptance.newAgentReply', { owner: ownerLabel })}
+          </span>
+        )}
+        {!isBlocker && acceptance.proposalId && <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>}
         <span className="ext-time">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
       </div>
       <h3 className="ext-title">{cardTitle}</h3>
@@ -979,9 +1221,147 @@ export function AcceptanceCard({
         </div>
       )}
 
+      {!isBlocker && linkedTodos.length > 0 && (
+        <div className="ext-block" data-testid={`acceptance-todos-${acceptance.id}`}>
+          <div className="eyebrow">{t('inbox.extract.acceptance.linkedTodos')}</div>
+          <div className="ext-todo-list">
+            {linkedTodos.map((td) => (
+              <button
+                key={td.todoId}
+                type="button"
+                className="ext-todo-chip"
+                disabled={!onOpenDoc}
+                title={td.docPath}
+                onClick={() => onOpenDoc?.(td.docPath)}
+              >
+                <CheckSquare size={13} aria-hidden />
+                <span>{td.text?.trim() || td.todoId}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {linkedFiles.length > 0 && (
+        <div className="ext-block" data-testid={`acceptance-files-${acceptance.id}`}>
+          <div className="eyebrow">{t('inbox.extract.acceptance.files')}</div>
+          <div className="ext-file-list">
+            {linkedFiles.map((f) => {
+              const dev = deviceById.get(f.deviceId)
+              const devName = f.deviceName ?? dev?.name ?? f.deviceId
+              const devOnline = dev ? dev.state !== 'offline' : true
+              const fileKey = openFileKey({ path: f.path, deviceId: f.deviceId })
+              const isOpen = activeFileKey === fileKey
+              const label = f.title?.trim() || baseName(f.path)
+              return (
+                <button
+                  key={fileKey}
+                  type="button"
+                  data-testid="acceptance-file-item"
+                  data-file-path={f.path}
+                  data-device-id={f.deviceId}
+                  aria-current={isOpen ? 'true' : undefined}
+                  title={`${devName} · ${f.path}`}
+                  className={cx('ext-file-row', isOpen && 'is-active')}
+                  onClick={() => onOpenFile?.({ ...f, deviceName: devName })}
+                >
+                  <FileTypeIcon name={baseName(f.path)} size={15} />
+                  <span className="ext-file-main">
+                    <span className="ext-file-top">
+                      <span className="ext-file-title">{label}</span>
+                      <span className={cx('ext-file-dev', !devOnline && 'is-offline')}>
+                        {devName}
+                        {!devOnline ? ` · ${t('inbox.extract.acceptance.deviceOffline')}` : ''}
+                      </span>
+                    </span>
+                    <span className="ext-file-path">{f.path}</span>
+                    {f.description && <span className="ext-file-desc">{f.description}</span>}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {linkedUrls.length > 0 && (
+        <div className="ext-block" data-testid={`acceptance-links-${acceptance.id}`}>
+          <div className="eyebrow">{t('inbox.extract.acceptance.linksSection')}</div>
+          <div className="ext-url-list">
+            {linkedUrls.map((l) => {
+              const label = linkDisplayLabel(l.url, l.title)
+              return (
+                <div key={l.url} className="ext-url-wrap">
+                  <a
+                    href={l.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="acceptance-link-item"
+                    className="ext-url-row"
+                    title={l.url}
+                    onClick={(e) => {
+                      if (onOpenLink) {
+                        e.preventDefault()
+                        onOpenLink(l.url)
+                      }
+                    }}
+                  >
+                    <Globe size={14} aria-hidden />
+                    <span className="ext-url-main">
+                      <span className="ext-url-title">{label}</span>
+                      <span className="ext-url-href">{l.url}</span>
+                      {l.description && <span className="ext-file-desc">{l.description}</span>}
+                    </span>
+                    <ExternalLink size={12} className="ext-url-ic" aria-hidden />
+                  </a>
+                  {onOpenLink && (
+                    <button
+                      type="button"
+                      className="ext-url-ext-btn"
+                      aria-label={t('inbox.extract.acceptance.openExternalLink')}
+                      title={t('inbox.extract.acceptance.openExternalLink')}
+                      onClick={() => openExternal(l.url)}
+                    >
+                      <ExternalLink size={13} aria-hidden />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {linkedImages.length > 0 && (
+        <div className="ext-block" data-testid={`acceptance-images-${acceptance.id}`}>
+          <div className="eyebrow">{t('inbox.extract.acceptance.images')}</div>
+          <div className="ext-img-grid">
+            {linkedImages.map((img, idx) => {
+              const dev = img.deviceId ? deviceById.get(img.deviceId) : undefined
+              const devOnline = dev ? dev.state !== 'offline' : true
+              const devName = img.deviceName ?? dev?.name
+              const key = img.deviceId && img.path
+                ? `dev:${img.deviceId}:${img.path}`
+                : img.attachmentId
+                  ? `att:${img.attachmentId}`
+                  : `url:${img.url ?? String(idx)}`
+              return (
+                <AcceptanceImageThumb
+                  key={key}
+                  image={img}
+                  deviceOnline={devOnline}
+                  deviceName={devName}
+                  onPreview={onPreviewImage}
+                />
+              )
+            })}
+          </div>
+        </div>
+      )}
+
       {contextText !== '' && (
         <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.acceptance.context')}</div>
+          <div className="eyebrow">{t(isBlocker ? 'inbox.extract.blocker.stuckAt' : 'inbox.extract.acceptance.context')}</div>
           <p className="ext-summary" style={{ whiteSpace: 'pre-wrap' }}>{contextShown}</p>
           {contextLong && (
             <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
@@ -991,33 +1371,82 @@ export function AcceptanceCard({
         </div>
       )}
 
-      {criteria.length > 0 && (
+      {isBlocker && actionNeededText !== '' && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.blocker.actionNeeded')}</div>
+          <p className="ext-blocker-need">{actionNeededText}</p>
+        </div>
+      )}
+
+      {isBlocker && usageHintText !== '' && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.blocker.usageHint')}</div>
+          <p className="ext-summary" style={{ whiteSpace: 'pre-wrap' }}>{usageHintText}</p>
+        </div>
+      )}
+
+      {isBlocker && options.length > 0 && !rejecting && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.blocker.options')}</div>
+          <div className="ext-opt-list" role="radiogroup" aria-label={t('inbox.extract.blocker.options')}>
+            {options.map((opt) => {
+              const selected = selectedOptionId === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={busy !== null}
+                  data-testid={`blocker-opt-${opt.id}`}
+                  className={cx('ext-opt-btn', selected && 'is-selected')}
+                  onClick={() => {
+                    setSelectedOptionId((cur) => (cur === opt.id && allowCustomInput ? null : opt.id))
+                    if (error === 'E_VALIDATION_BLOCKER') setError(null)
+                  }}
+                >
+                  <strong>{opt.label}</strong>
+                  {opt.hint && <span>{opt.hint}</span>}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {!isBlocker && criteria.length > 0 && (
         <div className="ext-block">
           <div className="eyebrow">{t('inbox.extract.acceptance.criteria')}</div>
           <ul className="ext-list">{criteria.map((c, i) => <li key={i}>{c}</li>)}</ul>
         </div>
       )}
 
-      <div className="ext-block">
-        <div className="eyebrow">{t('inbox.extract.acceptance.result')}</div>
-        {summary
-          ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')} style={{ whiteSpace: 'pre-wrap' }}>{shown}</p>
-          : <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>}
-        {long && (
-          <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-            {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
-          </button>
-        )}
-      </div>
+      {!isBlocker && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.acceptance.result')}</div>
+          {summary
+            ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')} style={{ whiteSpace: 'pre-wrap' }}>{shown}</p>
+            : <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>}
+          {long && (
+            <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+            </button>
+          )}
+        </div>
+      )}
 
       {replies.length > 0 && (
-        <div className="ext-block">
+        <div className="ext-block" data-testid={`card-replies-${acceptance.id}`}>
           <div className="eyebrow">{t('inbox.extract.acceptance.replies')}</div>
           <div className="ext-replies">
             {replies.map((rep) => (
               <div key={rep.id} className={cx('ext-reply-row', rep.by === 'user' ? 'is-user' : 'is-agent')}>
                 <div className="ext-reply-head">
-                  <span>{rep.by === 'user' ? t('inbox.extract.acceptance.replyByUser') : t('inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}</span>
+                  <span>
+                    {rep.by === 'user'
+                      ? t('inbox.extract.acceptance.replyByUser')
+                      : t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
+                  </span>
                   <span className="ext-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
                 </div>
                 <p className="ext-reply-body">{rep.text}</p>
@@ -1029,21 +1458,95 @@ export function AcceptanceCard({
 
       {error && (
         <p className="ext-error" role="alert">
-          {error === 'E_VALIDATION' && note.trim() === ''
+          {error === 'E_VALIDATION_REPLY'
             ? t('inbox.extract.acceptance.replyRequired')
-            : t('inbox.extract.acceptance.error', { error: errText(t, error) })}
+            : error === 'E_VALIDATION_BLOCKER'
+              ? t('inbox.extract.blocker.inputRequired')
+              : t('inbox.extract.acceptance.error', { error: errText(t, error) })}
         </p>
       )}
-      <div className="ext-note">
-        <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>{t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}</label>
-        <AutoGrowTextarea id={`ext-acc-note-${acceptance.id}`} className="input ext-reason" minRows={2} maxLength={2000}
-          placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')}
-          value={note} disabled={busy !== null} onChange={(e) => { setNote(e.target.value); if (error === 'E_VALIDATION') setError(null) }} />
-      </div>
+
+      {(!isBlocker || allowCustomInput || rejecting) && (
+        <div className="ext-note">
+          <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>
+            {isBlocker
+              ? t(
+                  rejecting
+                    ? 'inbox.extract.blocker.cancelReason'
+                    : sensitiveInput
+                      ? 'inbox.extract.blocker.sensitiveLabel'
+                      : options.length > 0
+                        ? 'inbox.extract.blocker.inputOptionalLabel'
+                        : 'inbox.extract.blocker.inputLabel',
+                )
+              : t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}
+          </label>
+          {isBlocker && sensitiveInput && !rejecting ? (
+            <>
+              <input
+                id={`ext-acc-note-${acceptance.id}`}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                data-testid={`blocker-sensitive-input-${acceptance.id}`}
+                className="input ext-secret-input"
+                placeholder={t('inbox.extract.blocker.sensitivePlaceholder')}
+                value={note}
+                disabled={busy !== null}
+                onChange={(e) => {
+                  setNote(e.target.value)
+                  if (error === 'E_VALIDATION_BLOCKER' || error === 'E_VALIDATION_REPLY') setError(null)
+                }}
+              />
+              <p className="ext-secret-hint"><Lock size={12} aria-hidden />{t('inbox.extract.blocker.sensitiveHint')}</p>
+            </>
+          ) : (
+            <AutoGrowTextarea
+              id={`ext-acc-note-${acceptance.id}`}
+              className="input ext-reason"
+              minRows={2}
+              maxLength={2000}
+              placeholder={
+                isBlocker
+                  ? t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.blocker.inputPlaceholder')
+                  : t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')
+              }
+              value={note}
+              disabled={busy !== null}
+              onChange={(e) => {
+                setNote(e.target.value)
+                if (error === 'E_VALIDATION_REPLY' || error === 'E_VALIDATION_BLOCKER') setError(null)
+              }}
+            />
+          )}
+        </div>
+      )}
+
       {rejecting ? (
         <div className="ext-actions">
-          <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.acceptance.rejectConfirm')}</Button>
+          <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>
+            {busy === 'reject' ? t('common.loading') : t(isBlocker ? 'inbox.extract.blocker.cancelConfirm' : 'inbox.extract.acceptance.rejectConfirm')}
+          </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(false)}>{t('common.cancel')}</Button>
+        </div>
+      ) : isBlocker ? (
+        <div className="ext-actions">
+          <Button
+            size="sm"
+            variant={emphasized ? 'primary' : 'secondary'}
+            disabled={busy !== null || (blockerNeedsValue && !selectedOptionId && note.trim() === '')}
+            onClick={() => void decide('accept')}
+          >
+            {busy === 'accept' ? t('common.loading') : t('inbox.extract.blocker.submit')}
+          </Button>
+          {allowCustomInput && !sensitiveInput && (
+            <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
+              {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.reply')}
+            </Button>
+          )}
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>
+            {t('inbox.extract.blocker.cancel')}
+          </Button>
         </div>
       ) : (
         <div className="ext-actions">

@@ -1,5 +1,5 @@
-.app { display: grid; grid-template-columns: var(--sidebar-w) 1fr; grid-template-rows: auto 1fr; height: 100dvh; background: var(--bg); }
-.app-compact { grid-template-columns: var(--sidebar-w-compact) 1fr; }
+.app { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); grid-template-rows: auto 1fr; height: 100dvh; background: var(--bg); }
+.app-compact { grid-template-columns: var(--sidebar-w-compact) minmax(0, 1fr); }
 .app-phone { display: flex; flex-direction: column; grid-template-columns: none; grid-template-rows: none; }
 
 /* sidebar (Orca-matched #f5f5f5 rail + crisp #0a0a0a active/hover ink) */
@@ -23,7 +23,7 @@
 
 /* content */
 .content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.body { display: flex; flex: 1; min-height: 0; }
+.body { display: flex; flex: 1; min-width: 0; min-height: 0; }
 /* The main area is a stack of page slots (keep-alive). It never scrolls itself: each slot is its own scroller, which is
    what keeps a hidden page's scroll position alive. */
 .main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
@@ -99,12 +99,12 @@
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
 .topstrip .strip-title { font-size: var(--fs-ui); font-weight: 500; letter-spacing: -.005em; color: var(--text); min-width: 0; }
 .topstrip .strip-actions {
-  display: flex; align-items: center; gap: 3px; flex: none; margin-left: auto; height: 100%;
+  display: flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; height: 100%;
 }
 .topstrip .strip-slot { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip[data-panel-open="on"] .strip-panel {
   width: max(30px, calc(var(--strip-panel-width) - var(--tb-r) - var(--s2)));
-  height: 100%; flex: none; justify-content: flex-end; border-left: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  max-width: 100%; height: 100%; flex: 0 1 auto; justify-content: flex-end; border-left: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
 }
 .topstrip .strip-panel { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip .strip-panel-tabs { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; overflow: hidden; }

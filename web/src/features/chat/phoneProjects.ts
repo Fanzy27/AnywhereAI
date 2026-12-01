@@ -3,8 +3,7 @@
  * Zero React dependencies — unit-tested directly by `web/test/projects-m5.test.ts`.
  */
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
-import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
-import { computeProjectSidebarModel } from './projectSidebar'
+import { computeProjectSidebarModel, findProjectBotAgent } from './projectSidebar'
 import { isNonNormalPrivacy } from './sessionPreview'
 
 export type PhoneFilterMode = 'all' | 'projects' | 'standalone'
@@ -75,18 +74,8 @@ export function agentDeviceLabel(
   return raw
 }
 
-function findBotAgent(project: ProjectView, agents: readonly Agent[]): Agent | undefined {
-  if (!project.hasBot || !project.botAgentId) return undefined
-  const botDev = project.botDeviceId ?? project.deviceId
-  const uiKey = botDev ? uiAgentId(botDev, project.botAgentId) : project.botAgentId
-  return agents.find(
-    (a) =>
-      a.id === uiKey
-      || a.id === project.botAgentId
-      || a.projectId === project.id
-      || (a.deviceId ? wireAgentId(a.deviceId, a.id) === project.botAgentId : false),
-  )
-}
+const findBotAgent = (project: ProjectView, agents: readonly Agent[]): Agent | undefined =>
+  findProjectBotAgent(project, agents)
 
 export function shortDeviceName(project: Pick<ProjectView, 'deviceName' | 'deviceId'>): string {
   const raw = (project.deviceName ?? project.deviceId ?? '').trim()

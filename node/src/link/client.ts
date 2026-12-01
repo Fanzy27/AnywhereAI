@@ -17,7 +17,7 @@ import {
   decodeFrame, encodeFrame, parseRequest, parseResult, makeError, ProtocolError, describeFrame,
   type Frame, type NodeHello, type SessionEventDraft, type ErrorObject, type HelloResult, type PairResult, type DeviceInfo, type MethodName, type NotificationName,
 } from '@anywhereai/protocol'
-import { Outbox } from './outbox.ts'
+import { Outbox, outboxEventKey } from './outbox.ts'
 import { backoffDelay } from './backoff.ts'
 import { sanitizeSessionEventDraft } from './sanitize.ts'
 import type { TokenStore } from './token-store.ts'
@@ -41,6 +41,8 @@ export interface HubLinkOptions {
   onCursors?: (cursors: HelloResult['cursors']) => void
   /** Called after each successful hello with the whole result (used to adopt the hub's node-revision watermark). */
   onHello?: (result: HelloResult) => void
+  /** Called after `flush()` delivers queued outbox batches and empties the outbox. */
+  onOutboxDrained?: (sessionIds: string[]) => void
   onState?: (s: LinkState) => void
   onRevoked?: () => void
   /** Test hook: extra WebSocket options. */
@@ -71,7 +73,12 @@ export class HubLink {
   private nextSocketId = 0
   private inflight = new Set<string>()
   private unsent: Settled[] = []
-  private flushing = false
+  private flushPromise: Promise<void> | undefined
+  private notFoundAttempts = new Map<string, { count: number; firstAt: number }>()
+  private internalErrors = new Map<string, { count: number; firstAt: number; ackSeq: number; probedBisect: boolean }>()
+  private singleInternalErrors = new Map<string, { count: number; firstAt: number; ackSeq: number; provenHealthy: boolean }>()
+  private sessionStalledSince = new Map<string, number>()
+  private appendAckSeq = 0
   private hello_: HelloResult | undefined
   private helloRevision = 0
   private stopped = false
@@ -127,6 +134,7 @@ export class HubLink {
     clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer); clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
     this.flushAttempt = 0
+    this.sessionStalledSince.clear()
     this.failPending(new ProtocolError('E_DEVICE_OFFLINE', 'link stopped'))
     const ws = this.ws
     this.ws = undefined
@@ -175,6 +183,10 @@ export class HubLink {
     }
     this.attempt = 0
     this.flushAttempt = 0
+    this.notFoundAttempts.clear()
+    this.internalErrors.clear()
+    this.singleInternalErrors.clear()
+    this.sessionStalledSince.clear()
     clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
     this.setState('online')
@@ -201,6 +213,7 @@ export class HubLink {
     clearInterval(this.hbTimer)
     clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
+    this.sessionStalledSince.clear()
     this.failPending(new ProtocolError('E_OUTCOME_UNKNOWN', 'connection lost; outcome must be verified'))
     if (this.stopped || this.st === 'revoked') return
     this.scheduleReconnect()
@@ -280,29 +293,111 @@ export class HubLink {
     this.flushRetryTimer.unref()
   }
 
-  /** Re-run the outbox against the hub (also called after hello). */
+  /** Re-run the outbox against the hub (also called after hello). Concurrent callers await the in-flight pass. */
   async flush(): Promise<void> {
-    if (this.flushing || this.st !== 'online') return
-    this.flushing = true
+    if (this.flushPromise !== undefined) return this.flushPromise
+    if (this.st !== 'online') return
+    const p = this.runFlush().finally(() => {
+      if (this.flushPromise === p) this.flushPromise = undefined
+      if (!this.stopped && this.st === 'online' && this.outbox.size() > 0 && this.flushRetryTimer === undefined) {
+        void this.flush()
+      }
+    })
+    this.flushPromise = p
+    return p
+  }
+
+  /** Milliseconds a session's outbox flush has been stalled while online (0 when healthy/draining). */
+  outboxStalledMs(sessionId: string, now = Date.now()): number {
+    if (this.st !== 'online' || !this.outbox.hasSession(sessionId)) return 0
+    const since = this.sessionStalledSince.get(sessionId)
+    return since === undefined ? 0 : Math.max(0, now - since)
+  }
+
+  private markSessionStalled(sessionId: string, now: number): void {
+    if (!this.sessionStalledSince.has(sessionId)) this.sessionStalledSince.set(sessionId, now)
+  }
+
+  private async runFlush(): Promise<void> {
+    if (this.st !== 'online') return
     clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
     let batchMax: number = LIMITS.maxBatchEvents
     let batchBytes: number = OUTBOX_BATCH_MAX_BYTES
     let retryNeeded = false
+    const drainedSessions = new Set<string>()
+    const deferredSessions = new Set<string>()
     try {
       for (;;) {
-        const batch = this.outbox.nextBatch(batchMax, batchBytes)
-        if (batch === undefined) {
-          this.flushAttempt = 0
+        const rawBatch = this.outbox.nextBatch(batchMax, batchBytes, deferredSessions)
+        if (rawBatch === undefined) {
+          if (!retryNeeded) this.flushAttempt = 0
           break
         }
+        // If the head draft already failed individually with E_INTERNAL, probe it alone first rather than re-bisecting.
+        const headDraft = rawBatch.drafts[0]!
+        const batch = rawBatch.drafts.length > 1 && this.singleInternalErrors.has(outboxEventKey(headDraft))
+          ? { sessionId: rawBatch.sessionId, drafts: [headDraft] }
+          : rawBatch
         try {
           await this.request('core.events.append', { sessionId: batch.sessionId, events: batch.drafts })
           this.outbox.ack(batch.drafts)
+          this.appendAckSeq += 1
+          this.notFoundAttempts.delete(batch.sessionId)
+          this.internalErrors.delete(batch.sessionId)
+          this.sessionStalledSince.delete(batch.sessionId)
+          for (const d of batch.drafts) this.singleInternalErrors.delete(outboxEventKey(d))
+          drainedSessions.add(batch.sessionId)
           this.flushAttempt = 0
           batchMax = LIMITS.maxBatchEvents
           batchBytes = OUTBOX_BATCH_MAX_BYTES
         } catch (e) {
+          if (e instanceof ProtocolError && e.code === 'E_FORBIDDEN') {
+            // Permanent per-session authorization rejection: drop only this session's drafts so sibling sessions flush.
+            const removed = this.outbox.dropSession(batch.sessionId)
+            this.notFoundAttempts.delete(batch.sessionId)
+            this.internalErrors.delete(batch.sessionId)
+            this.sessionStalledSince.delete(batch.sessionId)
+            this.log('error', 'hub permanently rejected outbox session; dropped to unblock outbox', {
+              sessionId: batch.sessionId,
+              code: e.code,
+              dropped: removed,
+              message: e.message,
+            })
+            batchMax = LIMITS.maxBatchEvents
+            batchBytes = OUTBOX_BATCH_MAX_BYTES
+            continue
+          }
+          if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+            // A brand-new session can emit early adapter events (e.g. `commands_updated`/`mode_changed`) milliseconds
+            // BEFORE Hub finishes `store.upsertSession` after `node.session.open`. Defer this session within the
+            // current pass (so sibling sessions STILL flush immediately with ZERO head-of-line blocking!), retry over
+            // a short grace window, and only drop once repeated attempts confirm the session is truly gone.
+            const now = Date.now()
+            const prev = this.notFoundAttempts.get(batch.sessionId) ?? { count: 0, firstAt: now }
+            const next = { count: prev.count + 1, firstAt: prev.firstAt }
+            this.notFoundAttempts.set(batch.sessionId, next)
+            if ((next.count >= 4 && now - next.firstAt >= 3_000) || next.count >= 6) {
+              const removed = this.outbox.dropSession(batch.sessionId)
+              this.notFoundAttempts.delete(batch.sessionId)
+              this.internalErrors.delete(batch.sessionId)
+              this.sessionStalledSince.delete(batch.sessionId)
+              this.log('error', 'hub permanently rejected missing outbox session; dropped to unblock outbox', {
+                sessionId: batch.sessionId,
+                code: e.code,
+                attempts: next.count,
+                dropped: removed,
+                message: e.message,
+              })
+            } else {
+              this.markSessionStalled(batch.sessionId, now)
+              deferredSessions.add(batch.sessionId)
+              retryNeeded = true
+            }
+            batchMax = LIMITS.maxBatchEvents
+            batchBytes = OUTBOX_BATCH_MAX_BYTES
+            continue
+          }
           if (e instanceof ProtocolError && e.code === 'E_VALIDATION') {
             // Never drop valid sibling events (e.g. tool_call_input / app_request) when one draft in the batch is invalid:
             // bisect down to the single offending draft so only that record is dropped and logged with full diagnostics.
@@ -319,6 +414,10 @@ export class HubLink {
               ...(e.details !== undefined ? { details: e.details } : {}),
             })
             this.outbox.ack(batch.drafts)
+            if (bad) this.singleInternalErrors.delete(outboxEventKey(bad))
+            this.internalErrors.delete(batch.sessionId)
+            this.sessionStalledSince.delete(batch.sessionId)
+            drainedSessions.add(batch.sessionId)
             batchMax = LIMITS.maxBatchEvents
             batchBytes = OUTBOX_BATCH_MAX_BYTES
             continue
@@ -332,22 +431,110 @@ export class HubLink {
               batchMax = Math.max(1, Math.floor(batch.drafts.length / 2))
               continue
             }
+            const bad = batch.drafts[0]
             this.log('error', 'oversized outbox event exceeds maxFrameBytes; dropped', {
               sessionId: batch.sessionId,
-              kind: batch.drafts[0]?.kind,
+              kind: bad?.kind,
             })
             this.outbox.ack(batch.drafts)
+            if (bad) this.singleInternalErrors.delete(outboxEventKey(bad))
+            this.internalErrors.delete(batch.sessionId)
+            this.sessionStalledSince.delete(batch.sessionId)
+            drainedSessions.add(batch.sessionId)
+            batchMax = LIMITS.maxBatchEvents
+            batchBytes = OUTBOX_BATCH_MAX_BYTES
+            continue
+          }
+          if (e instanceof ProtocolError && e.code === 'E_INTERNAL' && this.st === 'online') {
+            // Isolate per-session E_INTERNAL failures so one poisoned event/session can never head-of-line block
+            // sibling sessions on the same device. Never drop during a hub-wide DB outage: only quarantine a single
+            // isolated event after repeated failures when another append succeeded strictly after it started failing.
+            const now = Date.now()
+            const prev = this.internalErrors.get(batch.sessionId) ?? { count: 0, firstAt: now, ackSeq: this.appendAckSeq, probedBisect: false }
+            const next = { count: prev.count + 1, firstAt: prev.firstAt, ackSeq: prev.ackSeq, probedBisect: prev.probedBisect }
+            this.internalErrors.set(batch.sessionId, next)
+            this.markSessionStalled(batch.sessionId, now)
+            const hubHealthySinceFail = this.appendAckSeq > next.ackSeq
+
+            if (batch.drafts.length > 1 && (hubHealthySinceFail || (next.count >= 2 && !next.probedBisect))) {
+              batchMax = Math.max(1, Math.floor(batch.drafts.length / 2))
+              continue
+            }
+
+            if (batch.drafts.length === 1) {
+              next.probedBisect = true
+              const bad = batch.drafts[0]!
+              const badKey = outboxEventKey(bad)
+              const prevSingle = this.singleInternalErrors.get(badKey) ?? { count: 0, firstAt: now, ackSeq: this.appendAckSeq, provenHealthy: false }
+              const provenHealthy = prevSingle.provenHealthy
+                || this.appendAckSeq > prevSingle.ackSeq
+                || this.appendAckSeq > next.ackSeq
+              const nextSingle = { count: prevSingle.count + 1, firstAt: prevSingle.firstAt, ackSeq: prevSingle.ackSeq, provenHealthy }
+              this.singleInternalErrors.set(badKey, nextSingle)
+              if (nextSingle.provenHealthy && nextSingle.count >= 3) {
+                this.outbox.quarantine(batch.drafts, {
+                  reason: 'repeated_internal_error_while_hub_healthy',
+                  code: e.code,
+                  message: e.message,
+                })
+                this.singleInternalErrors.delete(badKey)
+                this.internalErrors.delete(batch.sessionId)
+                this.sessionStalledSince.delete(batch.sessionId)
+                drainedSessions.add(batch.sessionId)
+                this.log('error', 'hub repeatedly failed with E_INTERNAL on single outbox event while healthy; quarantined to unblock outbox', {
+                  sessionId: batch.sessionId,
+                  kind: bad.kind,
+                  source: bad.source,
+                  attempts: nextSingle.count,
+                  message: e.message,
+                })
+                batchMax = LIMITS.maxBatchEvents
+                batchBytes = OUTBOX_BATCH_MAX_BYTES
+                continue
+              }
+            }
+
+            if (next.count === 1 || next.count % 5 === 0) {
+              this.log('warn', 'hub returned E_INTERNAL for outbox batch; deferring session to avoid blocking siblings', {
+                sessionId: batch.sessionId,
+                attempts: next.count,
+                batchSize: batch.drafts.length,
+                firstKind: batch.drafts[0]?.kind,
+                firstSource: batch.drafts[0]?.source,
+                message: e.message,
+              })
+            }
+            deferredSessions.add(batch.sessionId)
+            retryNeeded = true
             batchMax = LIMITS.maxBatchEvents
             batchBytes = OUTBOX_BATCH_MAX_BYTES
             continue
           }
           // Transient error (e.g. E_TIMEOUT while link is still online): keep events in outbox and retry with backoff.
+          if (this.st === 'online') {
+            this.markSessionStalled(batch.sessionId, Date.now())
+            if (this.flushAttempt === 0 || this.flushAttempt % 5 === 0) {
+              this.log('warn', 'outbox append failed; will retry', {
+                sessionId: batch.sessionId,
+                code: e instanceof ProtocolError ? e.code : 'UNKNOWN',
+                message: e instanceof Error ? e.message : String(e),
+                batchSize: batch.drafts.length,
+                firstKind: batch.drafts[0]?.kind,
+                firstSource: batch.drafts[0]?.source,
+              })
+            }
+          }
           retryNeeded = true
           break
         }
       }
     } finally {
-      this.flushing = false
+      if (this.st === 'online' && drainedSessions.size > 0) {
+        const fullyDrained = [...drainedSessions].filter((sid) => !this.outbox.hasSession(sid))
+        if (fullyDrained.length > 0) {
+          try { this.o.onOutboxDrained?.(fullyDrained) } catch { /* ignore */ }
+        }
+      }
       if (retryNeeded && this.st === 'online' && this.outbox.size() > 0) {
         this.scheduleFlushRetry()
       }
@@ -385,7 +572,17 @@ export class HubLink {
   private respond(ws: WebSocket, id: string, ok: false, error: ErrorObject): void
   private respond(ws: WebSocket, id: string, ok: boolean, payload: unknown): void {
     if (ws.readyState !== WebSocket.OPEN) return
-    try { ws.send(encodeFrame(ok ? { type: 'response', id, ok: true, result: payload as never } : { type: 'response', id, ok: false, error: payload as ErrorObject })) } catch (e) { this.log('error', 'respond failed', { error: String((e as Error).message) }) }
+    try {
+      ws.send(encodeFrame(ok ? { type: 'response', id, ok: true, result: payload as never } : { type: 'response', id, ok: false, error: payload as ErrorObject }))
+    } catch (e) {
+      const errMsg = String((e as Error).message)
+      this.log('error', 'respond failed', { id, ok, error: errMsg })
+      if (ok && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(encodeFrame({ type: 'response', id, ok: false, error: makeError('E_INTERNAL', `response encode failed: ${errMsg}`) }))
+        } catch { /* ignore secondary failure */ }
+      }
+    }
   }
 
   private async handleRequest(ws: WebSocket, f: Extract<Frame, { type: 'request' }>): Promise<void> {

@@ -485,3 +485,76 @@ test('DshProjector preserves pure-image user messages with direct image content 
     assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
   }
 })
+
+test('DshProjector strips host-injected attachment path/id notes on both live turns and reconnect replays', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  const wireImg = { id: 'att_abc123', name: 'shot.png', kind: 'image', mediaType: 'image/png', size: 512, ref: '/api/v1/attachments/att_abc123' }
+
+  // Live text-only fallback turn: DSH user/message carries user text + trailing host-injected reference block
+  p.expectInput('inp-live', '转发给 Mac Claude', { kind: 'user' }, [wireImg])
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: {
+      id: 'u-live',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: '转发给 Mac Claude' },
+        { type: 'text', text: '[Attached image: shot.png (image/png, attachment_id=att_abc123) at /var/lib/anywhereai-chief/home/attachments/ses_1/att_abc123_shot.png]' },
+      ],
+    },
+  })
+
+  // Live pure-image turn (empty user text) with native image + trailing host-injected reference block
+  p.expectInput('inp-img-only', '', { kind: 'user' }, [wireImg])
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: {
+      id: 'u-img-only',
+      source: { kind: 'user' },
+      content: [
+        { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'shot.png' },
+        { type: 'text', text: '[Attached image: shot.png (image/png, attachment_id=att_abc123) at /var/lib/anywhereai-chief/home/attachments/ses_1/att_abc123_shot.png]' },
+      ],
+    },
+  })
+
+  // Reconnect replay (no expectedInput) of text-only fallback message: strips raw path line AND recovers Hub attachment ref
+  p.event({
+    type: 'user/message',
+    seq: 3,
+    data: {
+      id: 'u-replay',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: '看看这张图' },
+        { type: 'text', text: '[Attached image: shot.png (image/png, attachment_id=att_abc123) at /var/lib/anywhereai-chief/home/attachments/ses_1/att_abc123_shot.png]' },
+      ],
+    },
+  })
+
+  const userMsgs = events.filter((e) => e.kind === 'user_message')
+  assert.equal(userMsgs.length, 3)
+
+  assert.equal(userMsgs[0]!.input, '转发给 Mac Claude')
+  assert.equal(userMsgs[0]!.inputId, 'inp-live')
+  assert.equal(userMsgs[0]!.evidence, 'acknowledged')
+  assert.deepEqual(userMsgs[0]!.attachments, [wireImg])
+
+  assert.equal(userMsgs[1]!.input, '')
+  assert.equal(userMsgs[1]!.inputId, 'inp-img-only')
+  assert.equal(userMsgs[1]!.evidence, 'acknowledged')
+  assert.deepEqual(userMsgs[1]!.attachments, [wireImg])
+
+  assert.equal(userMsgs[2]!.input, '看看这张图')
+  assert.deepEqual(userMsgs[2]!.attachments, [
+    { id: 'att_abc123', name: 'shot.png', kind: 'image', mediaType: 'image/png', ref: '/api/v1/attachments/att_abc123' },
+  ])
+
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})

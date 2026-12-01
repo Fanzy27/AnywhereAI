@@ -269,6 +269,10 @@ test('projectsApi wraps CRUD/bot/collect/board endpoints and maps Project error 
     const zhMsg = errText(tZh, caught.code, caught.details)
     assert.ok(!enMsg.includes('Request failed ('), `generic fallback in en for ${ec.code}`)
     assert.ok(!zhMsg.includes('操作失败（'), `generic fallback in zh for ${ec.code}`)
+    if (ec.code === 'E_BUDGET') {
+      assert.equal(enMsg.includes('20/day'), false, 'E_BUDGET en text must not mention removed 20/day todo cap')
+      assert.equal(zhMsg.includes('20 条'), false, 'E_BUDGET zh text must not mention removed 20/day todo cap')
+    }
   }
 })
 

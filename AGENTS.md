@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-01
-- **阶段**：跨端配置持久化与通知增强迭代：迁移 `0054`–`0057`（历史上下文用量回填、Agent 默认偏好表 `agent_preferences`、Inbox 首等验收卡 `inbox_acceptances`、可配置免打扰队列 `push_quiet_queue`）、Nginx 26 MiB 附件上限、Android 3.6 同步。
+- **阶段**：统一收件箱验收/阻塞卡片与交付物迁移 `0058`–`0059`、三方合并 `merge3` 与会话终态对账 `session-reconcile`、Chief 跨设备附件转发与 Linux sharp 兼容、Inspector 会话/PDF 隔离与 Android 3.9 同步。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-01 | （本次） | 新增迁移 `0054_backfill_context_usage.sql`（历史上下文 token 用量回填）、`0055_agent_preferences.sql`（每 Agent/设备权限/模式/模型/思考档位持久偏好）、`0056_inbox_acceptances.sql`（收件箱一等验收卡与多轮回复路由）、`0057_quiet_hours.sql`（免打扰开关、分类放行及 Push 延后投递队列）；补充信源引导与多连接器/OAuth 增强、Nginx 26m 附件体上限及 Android 3.6（versionCode 27）打包同步。 |
+| 2026-12-01 | （本次） | 新增迁移 `0058_inbox_cards_and_todos.sql`（统一收件箱验收/阻塞卡片与待办联动完成）、`0059_acceptance_artifacts.sql`（验收交付物文件/链接/图片）；新增 `packages/docs/merge3.ts` 三方合并与并发待办保护、`session-reconcile` 会话终态对账与启动 `eagerResume` 容错、Chief 跨设备附件转发与 `install-server.sh` Linux `@img/sharp` 兼容、Inspector 面板会话/PDF 样式隔离与错误边界、品牌图标及 Android 3.9（versionCode 30）打包同步。 |
+| 2026-12-01 | 30fc290 | 新增迁移 `0054_backfill_context_usage.sql`（历史上下文 token 用量回填）、`0055_agent_preferences.sql`（每 Agent/设备权限/模式/模型/思考档位持久偏好）、`0056_inbox_acceptances.sql`（收件箱一等验收卡与多轮回复路由）、`0057_quiet_hours.sql`（免打扰开关、分类放行及 Push 延后投递队列）；补充信源引导与多连接器/OAuth 增强、Nginx 26m 附件体上限及 Android 3.6（versionCode 27）打包同步。 |
 | 2026-12-01 | 433d465 | 迁移 `0053_project_default_mode_and_full_perm.sql`：全平台默认权限档位升级为完全访问（`full`），Antigravity 新增 `turbo` 全权模式并修复 `ProjectModal` 原生模型/思考档位/权限选择器；新增 `type: project-config` 项目配置 Markdown 文档（`config.md`）与 Postgres/UI/项目管家双向同步；强化项目管家与 Chief 提示词及 MCP schema 热刷新；新增 Inspector 多标签浏览器工作区、文件/URL 链接跳转与 PDF/Mermaid 查看器、Node/Chief 文件访问与 ripgrep Linux 兼容回退，以及 Android 3.5（versionCode 26）打包同步。 |
 | 2026-11-30 | c0ebfd6 | 迁移 `0052_session_last_read.sql` 支持跨端未读红点同步；新增统一权限模式目录与 ACP 权限透传、Chief `turn_done` 轮次防打断延迟、外部会话实时增量同步与断隙自愈、AllTodos/Pickers 与移动端 UI 增强，以及 Android 3.4（versionCode 25）打包同步。 |
 | 2026-11-30 | 09a65ea | 外部会话轮次原子导入与项目归因修复、ACP 工具路径与子代理语义映射、Monitor 候选与待办详情拆分布局（notes/acceptance）、Hub/Chief/SSH 远程文件系统增强及 Android 3.3（versionCode 24）打包同步。 |

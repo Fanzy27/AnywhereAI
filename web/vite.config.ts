@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { cpSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createScopePdfjsCssPlugin } from './scripts/pdfjs-css-scope'
 // base './' lets the same build load from file:// (Electron) and the Capacitor WebView as well as a web server.
 // server.fs.allow: web/src shims re-export ../packages/docs/src (the shared @anywhereai/docs sources, no install step needed), so the dev server may read the platform root.
 // alias zod: packages/protocol/src (imported by src/lib/api/protocol.ts) resolves `zod` from web/node_modules even when platform/node_modules is absent.
@@ -64,6 +65,7 @@ function pdfjsAssetsPlugin(): Plugin {
 export default defineConfig({
   base: './',
   plugins: [react(), pdfjsAssetsPlugin()],
+  css: { postcss: { plugins: [createScopePdfjsCssPlugin()] } },
   resolve: { alias: { zod: fileURLToPath(new URL('./node_modules/zod', import.meta.url)) } },
   server: { port: 5180, fs: { allow: ['..'] }, ...(hub ? { proxy: { '/api': { target: hub, changeOrigin: false }, '/healthz': { target: hub } } } : {}) },
 })

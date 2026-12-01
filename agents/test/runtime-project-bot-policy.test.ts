@@ -14,9 +14,10 @@ const protocolProject = await import('../../packages/protocol/src/project.ts' as
   PROJECT_BOT_MCP_TOOLS: readonly string[]
 }
 
-test('PROJECT_BOT_MCP_TOOLS matches exact 18 tools in @anywhereai/protocol', () => {
+test('PROJECT_BOT_MCP_TOOLS matches exact 19 tools in @anywhereai/protocol', () => {
   assert.equal(PROJECT_BOT_MCP_TOOL, 'mcp__anywhere__project_board')
-  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 18)
+  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 19)
+  assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__inbox_request'))
   assert.deepEqual([...PROJECT_BOT_MCP_TOOLS].sort(), [...protocolProject.PROJECT_BOT_MCP_TOOLS].sort())
   assert.deepEqual(
     [...PROJECT_BOT_MCP_TOOLS].map((t) => t.replace('mcp__anywhere__', '')).sort(),
@@ -24,7 +25,7 @@ test('PROJECT_BOT_MCP_TOOLS matches exact 18 tools in @anywhereai/protocol', () 
   )
 })
 
-test('isProjectBotToolAllowed permits 18 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
+test('isProjectBotToolAllowed permits 19 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
   for (const ok of [
     ...PROJECT_BOT_NATIVE_READ_TOOLS,
     ...PROJECT_BOT_NATIVE_WRITE_TOOLS,

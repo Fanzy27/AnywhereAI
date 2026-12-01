@@ -1,7 +1,8 @@
 /**
  * Phone (iOS-first) chat chrome — 「我想找哪个助手/项目说话，或直接进入该项目里的哪个会话？」
- *  - PhoneChatList: Messages-style list — large title (+ FolderPlus & SquarePen), search, global Agent avatar rail
- *    (no Project Bots), 3-way segmented filter (`全部 / 项目 / 其他`), Managed & Plain Project rows, standalone sessions.
+ *  - PhoneChatList: Messages-style list — large title (+ FolderPlus & SquarePen), search, top Agent/Bot avatar rail
+ *    (global Bots, separated Project Keepers with project tags & overflow folding, device CLIs), 3-way segmented filter
+ *    (`全部 / 项目 / 其他`), Managed & Plain Project rows, standalone sessions.
  *  - PhoneProjectDetail: Level 2 pushed Project Detail (`< 对话` | `<Project> · <Device>` | `⋯` ActionSheet),
  *    pinned Keeper card (managed) or quiet plain caption, child sessions, sticky bottom dock (<=1 primary button).
  *  - PhonePush / PhoneConvBar / PhoneActionSheet: full-screen slide-in + edge-swipe back.
@@ -16,6 +17,7 @@ import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
 import { isBot, isProjectBotAgent } from '../../features/chat/botUi'
+import { collectProjectKeepers, PHONE_KEEPER_PREVIEW_LIMIT, sliceProjectKeepers, type ProjectKeeperEntry } from '../../features/chat/projectSidebar'
 import { agentDeviceLabel, buildPhoneProjectActions, collectPhoneRunningSessions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
 import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { sessionTitle } from '../../features/chat/sessionTitle'
@@ -24,13 +26,17 @@ import { createPortal } from 'react-dom'
 import './phone-chat.css'
 
 /* ---------- agent identity ---------- */
-export function agentTone(agent?: Agent): string {
+export function agentTone(agent?: Partial<Pick<Agent, 'id' | 'name' | 'kind' | 'role'>>): string {
   if (!agent) return 'tone-slate'
   if (agent.kind === 'super') return 'tone-chief'
-  const id = (agent.id + ' ' + agent.name).toLowerCase()
+  const id = ((agent.id ?? '') + ' ' + (agent.name ?? '')).toLowerCase()
+  if (/\bcursor\b|cursor-agent/.test(id)) return 'tone-cursor'
+  if (id.includes('antigravity') || /\bagy\b/.test(id) || id.includes('gemini')) return 'tone-google'
+  if (id.includes('codebuddy')) return 'tone-codebuddy'
   if (id.includes('claude')) return 'tone-claude'
   if (id.includes('codex')) return 'tone-codex'
   if (id.includes('dsh')) return 'tone-dsh'
+  if (id.includes('qwen') || id.includes('kimi') || id.includes('copilot')) return 'tone-teal'
   if (isQuietCatAgent(agent)) return `tone-cat-${resolveBotAvatar(agent).tone}`
   if (agent.kind === 'server-bot') return 'tone-teal'
   if (agent.kind === 'device-bot') return 'tone-green'
@@ -73,6 +79,8 @@ export function PhoneChatList({
   online = true,
   onCreateProject,
   onPickProject,
+  onPickProjectKeeper,
+  initialKeepersExpanded,
 }: {
   agents: Agent[]; sessions: Session[]; allSessions?: readonly Session[]; unread: Record<string, boolean>; previews: Record<string, string>
   liveOn?: boolean; noDeviceAgent?: Agent | null; onDismissNoDevice?: () => void
@@ -91,14 +99,27 @@ export function PhoneChatList({
   online?: boolean
   onCreateProject?: () => void
   onPickProject?: (projectId: string) => void
+  onPickProjectKeeper?: (entry: ProjectKeeperEntry) => void
+  initialKeepersExpanded?: boolean
 }) {
   const t = useT(); const lang = useLang(); const { devices } = useStore()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<PhoneFilterMode>('all')
+  const [keepersExpanded, setKeepersExpanded] = useState(() => initialKeepersExpanded ?? false)
   const active = useMemo(() => sessions.filter((s) => s.state !== 'archived'), [sessions])
   const allActive = useMemo(() => (allSessions ?? sessions).filter((s) => s.state !== 'archived'), [allSessions, sessions])
   const railAgents = useMemo(() => sortPhoneRailAgents(agents.filter((a) => !isProjectBotAgent(a, projectBotIds))), [agents, projectBotIds])
+  const railBots = useMemo(() => railAgents.filter((a) => isBot(a)), [railAgents])
+  const railDeviceAgents = useMemo(() => railAgents.filter((a) => !isBot(a)), [railAgents])
   const lookupAgents = allAgents ?? agents
+  const projectKeepers = useMemo(
+    () => collectProjectKeepers({ projects, agents: lookupAgents, sessions: allActive }),
+    [projects, lookupAgents, allActive],
+  )
+  const keeperSlice = useMemo(
+    () => sliceProjectKeepers(projectKeepers, { limit: PHONE_KEEPER_PREVIEW_LIMIT, expanded: keepersExpanded }),
+    [projectKeepers, keepersExpanded],
+  )
   const model = useMemo(
     () =>
       computePhoneChatListModel({
@@ -131,6 +152,29 @@ export function PhoneChatList({
   const deviceOf = (a?: Agent) => (a?.deviceId ? devices.find((d) => d.id === a.deviceId) : undefined) ?? (a ? devices.find((d) => a.id.startsWith(d.id + ':')) : undefined)
   const showSegmented = projects.length > 0 || Boolean(onCreateProject)
   const showSectionHeaders = filter === 'all' && model.projectRows.length > 0 && model.standaloneRows.length > 0 && (model.projectRows.length + model.standaloneRows.length) > 7
+  const renderRailAgent = (a: Agent) => {
+    const dev = deviceOf(a)
+    const devState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
+    const offline = a.state === 'offline' || devState === 'offline'
+    const bot = isBot(a)
+    const devLabel = agentDeviceLabel(a, devices)
+    const shortName = a.name.split(' · ').pop() || a.name
+    const isRunning = !offline && runningAgent(a)
+    const isWaiting = !offline && waitingAgent(a)
+    return (
+      <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onClick={() => onPickAgent(a)}
+        aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}`}>
+        <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
+          <AgentGlyph agent={a} size={24} />
+          <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? (bot ? 'is-busy is-running' : 'is-running') : isWaiting ? 'is-busy' : 'is-on')} />
+        </span>
+        <span className="ph-agent-name">{shortName}</span>
+        {isRunning
+          ? <span className="ph-agent-live">{t('chat.s.running')}</span>
+          : devLabel && <span className="ph-agent-device">{devLabel}</span>}
+      </button>
+    )
+  }
 
   return (
     <nav className="ph-chat-list" aria-label={t('chat.list.label')}>
@@ -155,29 +199,79 @@ export function PhoneChatList({
         {q && <button type="button" className="ph-search-clear" aria-label={t('common.close')} onClick={() => setQ('')}><X size={14} strokeWidth={2.4} /></button>}
       </label>
       {!q && <div className="ph-agents" role="list" aria-label={t('chat.agents')}>
-        {railAgents.map((a) => {
-          const dev = deviceOf(a)
-          const devState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
-          const offline = a.state === 'offline' || devState === 'offline'
-          const bot = isBot(a)
-          const devLabel = agentDeviceLabel(a, devices)
-          const shortName = a.name.split(' · ').pop() || a.name
-          const isRunning = !offline && runningAgent(a)
-          const isWaiting = !offline && waitingAgent(a)
+        {railBots.map(renderRailAgent)}
+        {projectKeepers.length > 0 && railBots.length > 0 && <span className="ph-agents-sep" aria-hidden />}
+        {keeperSlice.visible.map((entry) => {
+          const { project, botAgent, displayState, sessionId } = entry
+          const keeperLabel = entry.keeperName || `${project.name} ${t('projects.modal.keeperSuffix')}`
+          const offline = displayState === 'offline'
+          const isRunning = !offline && displayState === 'working'
+          const isWaiting = !offline && displayState === 'waiting_user'
+          const avatarAgent = botAgent ?? { id: project.botAgentId ?? project.id, kind: 'server-bot' as const, name: keeperLabel, role: '项目管家' }
           return (
-            <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onClick={() => onPickAgent(a)}
-              aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}`}>
-              <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
-                <AgentGlyph agent={a} size={24} />
-                <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? (bot ? 'is-busy is-running' : 'is-running') : isWaiting ? 'is-busy' : 'is-on')} />
+            <button
+              key={`keeper:${project.id}`}
+              type="button"
+              role="listitem"
+              className="ph-agent ph-agent-keeper"
+              data-project-keeper={project.id}
+              data-running={isRunning ? 'true' : undefined}
+              onClick={() => {
+                if (onPickProjectKeeper) onPickProjectKeeper(entry)
+                else if (sessionId) onPick(sessionId)
+                else if (botAgent) onPickAgent(botAgent)
+                else onPickProject?.(project.id)
+              }}
+              aria-label={`${keeperLabel} · ${t('projects.sidebar.projectOwner', { name: project.name })}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}${offline ? ' · ' + t('status.agent.offline') : ''}`}
+            >
+              <span className={cx('ph-avatar is-keeper', agentTone(avatarAgent), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
+                <BotAvatar agent={avatarAgent} size={24} />
+                <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? 'is-busy is-running' : isWaiting ? 'is-busy' : 'is-on')} />
               </span>
-              <span className="ph-agent-name">{shortName}</span>
-              {isRunning
-                ? <span className="ph-agent-live">{t('chat.s.running')}</span>
-                : devLabel && <span className="ph-agent-device">{devLabel}</span>}
+              <span className="ph-agent-name">{keeperLabel}</span>
+              <span className={cx('ph-agent-project', isRunning && 'is-running')}>
+                {isRunning
+                  ? <Loader2 size={9} className="ph-spin-ok" aria-hidden />
+                  : <Folder size={9} strokeWidth={1.9} aria-hidden />}
+                <span>{project.name}</span>
+              </span>
             </button>
           )
         })}
+        {keeperSlice.hiddenCount > 0 && (
+          <button
+            type="button"
+            role="listitem"
+            className="ph-agent ph-agent-keeper-toggle"
+            aria-expanded={false}
+            aria-label={t('projects.sidebar.keepersShowMore', { n: keeperSlice.hiddenCount })}
+            onClick={() => setKeepersExpanded(true)}
+          >
+            <span className="ph-avatar is-keeper tone-keeper-more">
+              <span className="ph-keeper-more-n">+{keeperSlice.hiddenCount}</span>
+            </span>
+            <span className="ph-agent-name">{t('projects.sidebar.keepersMoreShort')}</span>
+            <span className="ph-agent-device">{t('projects.sidebar.keepersGroup')}</span>
+          </button>
+        )}
+        {keepersExpanded && keeperSlice.canFold && (
+          <button
+            type="button"
+            role="listitem"
+            className="ph-agent ph-agent-keeper-toggle"
+            aria-expanded={true}
+            aria-label={t('projects.sidebar.keepersShowLess')}
+            onClick={() => setKeepersExpanded(false)}
+          >
+            <span className="ph-avatar is-keeper tone-keeper-more">
+              <ChevronLeft size={18} strokeWidth={1.9} aria-hidden />
+            </span>
+            <span className="ph-agent-name">{t('projects.sidebar.keepersShowLessShort')}</span>
+            <span className="ph-agent-device">{t('projects.sidebar.keepersGroup')}</span>
+          </button>
+        )}
+        {projectKeepers.length > 0 && railDeviceAgents.length > 0 && <span className="ph-agents-sep" aria-hidden />}
+        {railDeviceAgents.map(renderRailAgent)}
         <button type="button" role="listitem" className="ph-agent" onClick={onAddBot} aria-label={t('chat.bot.add')}>
           <span className="ph-avatar tone-add"><Plus size={24} strokeWidth={1.9} aria-hidden /></span>
           <span className="ph-agent-name">{t('chat.ph.new')}</span>

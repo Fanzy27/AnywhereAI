@@ -162,7 +162,7 @@ export default {
   "live.err.validation.withDetail": "请求参数校验未通过：{detail}",
   "live.err.E_DOC_NOT_FOUND": "找不到指定的关联项目文档",
   "live.err.E_WAITING_LOOP": "目标会话正在等待用户确认，无法自动回环",
-  "live.err.E_BUDGET": "已达到每日项目待办追加上限（20 条/天）",
+  "live.err.E_BUDGET": "操作预算已用尽，请稍后再试",
   "live.err.attachment.blockedMime": "出于安全限制，不支持上传「{mime}」类型文件（图片请使用 PNG/JPG/WebP/GIF/AVIF/HEIC）",
   "live.err.attachment.unsupportedMime": "不支持「{mime}」文件类型（图片请使用 PNG/JPG/WebP/GIF/AVIF/HEIC）",
   "live.err.attachment.emptyBody": "无法上传空文件",

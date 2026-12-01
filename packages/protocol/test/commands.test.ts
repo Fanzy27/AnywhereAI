@@ -319,4 +319,26 @@ describe('command & mode events + web-bridge round-trip', () => {
       assert.equal(roundTripped.args, longArgs)
     }
   })
+
+  test('permissionCatalogFor normalizes acp:<dialect> runtimes and covers Cursor, CodeBuddy, and generic ACP fallback', async () => {
+    const pm = await import('../src/permission-modes.ts')
+    assert.equal(pm.normalizePermissionEngine('acp:cursor'), 'cursor')
+    assert.equal(pm.normalizePermissionEngine('acp:antigravity'), 'antigravity')
+    assert.equal(pm.normalizePermissionEngine('claude-code'), 'claude')
+
+    const cursorCat = pm.permissionCatalogFor('acp:cursor')
+    assert.equal(cursorCat?.engine, 'cursor')
+    assert.equal(pm.nativeModeForTier('acp:cursor', 'read'), 'plan')
+    assert.equal(pm.nativeModeForTier('acp:cursor', 'write'), 'agent')
+    assert.equal(pm.nativeModeForTier('acp:cursor', 'full'), 'yolo')
+    assert.equal(pm.tierForNativeMode('acp:cursor', 'ask'), 'read')
+    assert.equal(pm.tierForNativeMode('acp:cursor', 'agent'), 'write')
+    assert.equal(pm.tierForNativeMode('acp:cursor', 'yolo'), 'full')
+
+    assert.equal(pm.permissionCatalogFor('acp:antigravity')?.engine, 'antigravity')
+    assert.equal(pm.nativeModeForTier('acp:codebuddy', 'full'), 'bypassPermissions')
+    assert.equal(pm.nativeModeForTier('acp:kimi', 'full'), 'auto')
+    assert.equal(pm.permissionCatalogFor('acp:opencode')?.engine, 'acp')
+    assert.equal(pm.permissionCatalogFor('acp:custom-bot')?.engine, 'acp')
+  })
 })

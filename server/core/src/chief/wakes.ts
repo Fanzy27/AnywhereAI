@@ -520,12 +520,30 @@ export class ChiefWakes {
       && await this.settings.modelTurnsToday(settings) >= settings.maxModelTurnsPerDay
     return this.db.tx(async (c) => {
       const now = this.now()
-      // Detect if the user is actively conversing with the Chief right now so low-priority background wakes do not interrupt mid-flow.
-      const chiefActiveRow = (await c.query<{ id: string; state: string; last_at: number }>(
-        `SELECT id, state, last_at FROM sessions WHERE agent_id='chief' AND state IN ('running', 'idle', 'waiting_user') ORDER BY last_at DESC LIMIT 1`,
+      // Detect if the user is actively conversing with the Super Agent (Chief) right now:
+      // 1) Whenever Super Agent is mid-session (`running`, `waiting_user`, or has user messages queued), EVERY incoming
+      //    system wake (regardless of priority or kind) must stay queued and never interrupt or splice into the active turn.
+      // 2) When idle shortly after a human user message (90s window), defer low-priority background nudges.
+      const chiefActiveRow = (await c.query<{ id: string; state: string; queued_count: number; last_at: number }>(
+        `SELECT s.id, s.state, COALESCE(s.queued_count, 0) AS queued_count, s.last_at
+           FROM sessions s
+           LEFT JOIN devices d ON d.id = s.device_id
+          WHERE (
+              s.agent_id = 'chief'
+              OR EXISTS (
+                SELECT 1
+                  FROM jsonb_array_elements(COALESCE(d.node_hello->'agents', '[]'::jsonb)) ag
+                 WHERE ag->>'id' = s.agent_id AND ag->>'kind' = 'super'
+              )
+            )
+            AND s.kind = 'normal' AND s.worker = false
+            AND s.state IN ('running', 'idle', 'waiting_user')
+          ORDER BY CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END, s.last_at DESC
+          LIMIT 1`,
       )).rows[0]
-      const chiefMidTurn = chiefActiveRow?.state === 'running'
-      let chiefBusy = chiefMidTurn
+      const chiefInSession = chiefActiveRow !== undefined
+        && (chiefActiveRow.state === 'running' || chiefActiveRow.state === 'waiting_user' || Number(chiefActiveRow.queued_count ?? 0) > 0)
+      let chiefBusy = chiefInSession
       if (!chiefBusy && chiefActiveRow !== undefined) {
         // Only treat an idle Chief session as "actively chatting" when a human user message (not a background receipt/notice)
         // happened within the last 90s; fall back to `last_at` when a synthetic test session has no event rows.
@@ -646,27 +664,49 @@ export class ChiefWakes {
           }
         }
 
-        // Defer low-priority proactive nudges while the user is actively chatting with Chief or Chief is mid-turn;
-        // also defer `turn_done` dispatch receipts while Chief or a Project Bot is mid-turn so a background session-end
-        // event never splices into or interrupts an active user turn.
+        // Queue ALL system messages while the Super Agent (or targeted Bot) is in an active session (`running`,
+        // `waiting_user`, or draining queued user inputs) — regardless of priority, kind, or retry flag — so incoming
+        // system wakes never interrupt or splice into an active turn. Once the turn finishes, `releaseBusyDeferred()`
+        // immediately releases these queued wakes.
         if (rowTarget === null) {
-          if (kind === 'turn_done' && chiefMidTurn) {
-            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
+          if (chiefInSession) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET status='pending',
+                      available_at=$1,
+                      lease_until=NULL,
+                      payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('sessionBusyDeferred', true)
+                WHERE id=$2`,
+              [now + 5_000, id],
+            )
             continue
           }
-          if (priority < 80 && !forceRetry && (kind === 'project_escalation' || kind === 'report_handoff' || kind === 'quiet_digest' ? chiefMidTurn : chiefBusy)) {
-            const deferMs = chiefMidTurn ? 20_000 : 90_000
-            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
+          if (priority < 80 && !forceRetry && kind !== 'turn_done' && kind !== 'project_escalation' && kind !== 'report_handoff' && kind !== 'quiet_digest' && chiefBusy) {
+            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 90_000, id])
             continue
           }
         }
         if (rowTarget !== null) {
-          const botRow = (await c.query<{ id: string; state: string }>(
-            `SELECT id, state FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+          const botRow = (await c.query<{ id: string; state: string; queued_count: number }>(
+            `SELECT id, state, COALESCE(queued_count, 0) AS queued_count
+               FROM sessions
+              WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived'
+              ORDER BY CASE WHEN state IN ('running', 'waiting_user') OR COALESCE(queued_count, 0) > 0 THEN 0 ELSE 1 END, last_at DESC
+              LIMIT 1`,
             [rowTarget],
           )).rows[0]
-          if (botRow?.state === 'running' && (priority < 85 || kind === 'turn_done')) {
-            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
+          const botInSession = botRow !== undefined
+            && (botRow.state === 'running' || botRow.state === 'waiting_user' || Number(botRow.queued_count ?? 0) > 0)
+          if (botInSession) {
+            await c.query(
+              `UPDATE chief_wakes
+                  SET status='pending',
+                      available_at=$1,
+                      lease_until=NULL,
+                      payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('sessionBusyDeferred', true)
+                WHERE id=$2`,
+              [now + 5_000, id],
+            )
             continue
           }
           // Short grace window after a human user message to a Project Bot so a concurrent `turn_done` wake does not
@@ -685,15 +725,101 @@ export class ChiefWakes {
           }
         }
 
-        await c.query(`UPDATE chief_wakes SET status='delivered', attempts=attempts+1, claimed_at=$1, lease_until=$2 WHERE id=$3`, [now, now + 60_000, id])
+        await c.query(
+          `UPDATE chief_wakes
+              SET status='delivered',
+                  attempts=attempts+1,
+                  claimed_at=$1,
+                  lease_until=$2,
+                  payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred'
+            WHERE id=$3`,
+          [now, now + 60_000, id],
+        )
+        const cleanPayload = { ...payload }
+        delete cleanPayload['sessionBusyDeferred']
         return {
           id, kind, text: String(row['text']), priority,
-          hidden: Boolean(row['hidden']), payload, targetAgentId: rowTarget, attempts: Number(row['attempts']) + 1,
+          hidden: Boolean(row['hidden']), payload: cleanPayload, targetAgentId: rowTarget, attempts: Number(row['attempts']) + 1,
           createdAt: Number(row['created_at']),
         }
       }
       return undefined
     })
+  }
+
+  /**
+   * Re-queue a just-claimed wake without counting an attempt when the runtime reports the target session
+   * became busy mid-flight (split-second race before Hub DB reflected `running`).
+   */
+  async deferBusy(id: number, deferMs = 5_000): Promise<void> {
+    const now = this.now()
+    await this.db.query(
+      `UPDATE chief_wakes
+          SET status='pending',
+              attempts=GREATEST(attempts - 1, 0),
+              available_at=$1,
+              lease_until=NULL,
+              payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('sessionBusyDeferred', true)
+        WHERE id=$2 AND status='delivered'`,
+      [now + Math.max(500, deferMs), id],
+    )
+  }
+
+  /**
+   * Immediately release pending wakes that were deferred solely because the target agent was mid-session.
+   * Never releases quiet-hours deferred wakes (`quietDeferred=true`).
+   */
+  async releaseBusyDeferred(targetAgentId: string | null, opts?: { alsoGlobal?: boolean }): Promise<number> {
+    const now = this.now()
+    let isSuper = targetAgentId === null || targetAgentId === 'chief' || opts?.alsoGlobal === true
+    if (!isSuper && targetAgentId) {
+      const sup = (await this.db.query<{ n: string }>(
+        `SELECT 1::text AS n FROM devices d
+          WHERE EXISTS (
+            SELECT 1 FROM jsonb_array_elements(COALESCE(d.node_hello->'agents', '[]'::jsonb)) ag
+             WHERE ag->>'id' = $1 AND ag->>'kind' = 'super'
+          ) LIMIT 1`,
+        [targetAgentId],
+      )).rows[0]
+      if (sup !== undefined) isSuper = true
+    }
+    if (isSuper && targetAgentId && targetAgentId !== 'chief') {
+      const r = await this.db.query(
+        `UPDATE chief_wakes
+            SET available_at = LEAST(available_at, $1::bigint),
+                payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred'
+          WHERE status = 'pending'
+            AND (target_agent_id IS NULL OR target_agent_id = $2)
+            AND COALESCE(payload->>'sessionBusyDeferred', 'false') = 'true'
+            AND COALESCE(payload->>'quietDeferred', 'false') <> 'true'`,
+        [now, targetAgentId],
+      )
+      return r.rowCount ?? 0
+    }
+    if (isSuper) {
+      const r = await this.db.query(
+        `UPDATE chief_wakes
+            SET available_at = LEAST(available_at, $1::bigint),
+                payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred'
+          WHERE status = 'pending'
+            AND target_agent_id IS NULL
+            AND COALESCE(payload->>'sessionBusyDeferred', 'false') = 'true'
+            AND COALESCE(payload->>'quietDeferred', 'false') <> 'true'`,
+        [now],
+      )
+      return r.rowCount ?? 0
+    }
+    const r = await this.db.query(
+      `UPDATE chief_wakes
+          SET available_at = LEAST(available_at, $1::bigint),
+              payload = COALESCE(payload, '{}'::jsonb) - 'sessionBusyDeferred'
+        WHERE status = 'pending'
+          AND target_agent_id = $2
+          AND COALESCE(payload->>'sessionBusyDeferred', 'false') = 'true'
+          AND COALESCE(payload->>'quietDeferred', 'false') <> 'true'`,
+      [now, targetAgentId],
+    )
+    return r.rowCount ?? 0
   }
 
   async ack(id: number, ok: boolean, error?: string): Promise<WakeRow | undefined> {

@@ -40,6 +40,7 @@ export class ChiefService {
   private readonly cfg: Config
   private readonly log: Log
   private readonly states = new Map<string, string>()
+  private readonly busySessions = new Set<string>()
   private readonly stuck = new Set<string>()
   private timer: ReturnType<typeof setInterval> | undefined
   private offs: (() => void)[] = []
@@ -94,7 +95,7 @@ export class ChiefService {
     await this.digest.backfillHeads()
     await recoverDispatches(this.hub, this.events, this.ledger)
     this.offs.push(this.digest.attach())
-    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind) }))
+    this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued) }))
     this.offs.push(this.hub.onOnlineChange((id, online) => {
       const job = this.onDevice(id, online); this.deviceJobs.add(job)
       void job.finally(() => this.deviceJobs.delete(job))
@@ -186,15 +187,27 @@ export class ChiefService {
     void job.finally(() => this.receiptJobs.delete(job))
   }
 
-  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined): void {
+  private onMeta(id: string, state: string, privacy: string, title: string, kind: string | undefined, agentId?: string, queued?: number): void {
     if (kind === 'ask-fork') return
     const prev = this.states.get(id)
+    const wasBusy = this.busySessions.has(id)
+    const nowBusy = state === 'running' || state === 'waiting_user' || (queued ?? 0) > 0
     this.states.set(id, state)
-    if (this.states.size > 50_000) this.states.clear()
+    if (nowBusy) this.busySessions.add(id)
+    else this.busySessions.delete(id)
+    if (this.states.size > 50_000) {
+      this.states.clear()
+      this.busySessions.clear()
+    }
     if (state === 'waiting_user' && prev !== 'waiting_user') {
       this.events.emit({ kind: 'approval_waiting', sessionId: id, summary: `a session is waiting for an answer${privacy === 'normal' && title ? `: ${title}` : ''}`.slice(0, 1_000), details: { privacy } })
     }
     if (state !== 'running') this.stuck.delete(id)
+    if (state === 'idle' && (wasBusy || prev === 'running' || prev === 'waiting_user') && !nowBusy && agentId) {
+      const release = this.wakes.releaseBusyDeferred(agentId).then(() => undefined, () => undefined)
+      this.wakeJobs.add(release)
+      void release.finally(() => this.wakeJobs.delete(release))
+    }
   }
 
   private async onDevice(deviceId: string, online: boolean): Promise<void> {
@@ -230,6 +243,9 @@ export class ChiefService {
     for (const r of rows) {
       if (r.device_id !== null && !this.hub.isOnline(r.device_id)) continue
       if (this.stuck.has(r.id)) continue
+      // Before alerting that a session is stuck, verify with the device and reconcile if it already finished or died.
+      const settled = await this.hub.reconcileStaleSession(r.id, { now: this.now() }).catch(() => false)
+      if (settled) continue
       this.stuck.add(r.id); n++
       const foldTarget = r.bot_agent_id && r.id !== r.bot_session_id ? r.bot_agent_id : undefined
       this.events.emit({

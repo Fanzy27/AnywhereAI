@@ -29,6 +29,16 @@ export class HostChannel {
           } else p.resolve(message.value)
         }
       }
+      if (message.type === 'vault-observation' && typeof message.requestId === 'string') {
+        let claimed = false
+        const wrapped = { ...message, __claimVaultObservation: () => { claimed = true } }
+        onMessage(wrapped)
+        for (const listener of this.listeners) listener(wrapped)
+        if (!claimed) {
+          this.send({ type: 'vault-observation-result', requestId: message.requestId, ok: true, unclaimed: true })
+        }
+        return
+      }
       onMessage(message)
       for (const listener of this.listeners) listener(message)
     })

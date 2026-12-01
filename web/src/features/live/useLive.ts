@@ -268,7 +268,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
     const offPresence = stream.subscribePresence(schedule)
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
       schedule()
     })
     return () => {
@@ -321,7 +321,7 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
     })
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
       schedule()
     })
     return () => {
@@ -392,7 +392,7 @@ export interface LiveSession {
   ask: (question: string, mode?: 'auto' | 'fork' | 'snapshot' | 'digest') => Promise<SessionAskResponse>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
-  steerQueued: (inputId: string) => Promise<void>
+  steerQueued: (inputId: string) => Promise<{ steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean } | void>
   stop: (dropQueue?: boolean) => Promise<void>
   archive: () => Promise<void>
   retry: () => void
@@ -568,13 +568,18 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   }, [hk, id])
   const steerQueued = useCallback(async (inputId: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
-    const r = await hubClient.post<{ ok?: boolean; steered?: boolean; landed?: 'prompt' | 'steer'; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}/steer`, {})
-    if (!hk) return
-    if (r?.queue) storeSetQueue(hk, id, r.queue)
-    else {
-      const cur = storeGet(hk, id)?.queue
-      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
+    const r = await hubClient.post<{ ok?: boolean; steered?: boolean; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId?: string; queue?: SessionQueueState }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}/steer`,
+      { stopIfUnsupported: true },
+    )
+    if (hk) {
+      if (r?.queue) storeSetQueue(hk, id, r.queue)
+      else {
+        const cur = storeGet(hk, id)?.queue
+        if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
+      }
     }
+    return r
   }, [hk, id])
   const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])

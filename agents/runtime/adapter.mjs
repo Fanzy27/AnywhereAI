@@ -182,11 +182,14 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     }
     const route=routes.get(message.id),s=route? sessions.get(route.sessionId):undefined
     if(!s){
-      if(message.type==='vault-observation'&&typeof message.requestId==='string')channel.send?.({type:'vault-observation-result',requestId:message.requestId,ok:true})
+      if(message.type==='vault-observation'&&typeof message.requestId==='string'&&typeof message.__claimVaultObservation!=='function'){
+        channel.send?.({type:'vault-observation-result',requestId:message.requestId,ok:true})
+      }
       if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}
       return
     }
     if(message.type==='vault-observation'){
+      message.__claimVaultObservation?.()
       const replySync = (payload) => {
         if (typeof message.requestId === 'string') {
           channel.send?.({ type: 'vault-observation-result', requestId: message.requestId, ...payload })
@@ -194,10 +197,26 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       if(!observeVault){replySync({ok:true});return}
       void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{
-        const failed=Array.isArray(result?.results)?result.results.filter(r=>r&&!r.ok):[]
+        const resultsList=Array.isArray(result?.results)?result.results:[]
+        const failed=resultsList.filter(r=>r&&!r.ok)
         if(failed.length===0){
           s.vaultFeedbackCount=0
-          replySync({ok:true})
+          const mergedPaths=[]
+          const mergedBodies={}
+          for(let i=0;i<resultsList.length;i++){
+            const r=resultsList[i]
+            if(!r||!r.ok||r.merged!==true)continue
+            const path=r.revisions?.[0]?.path??r.unchanged?.[0]??message.writes?.[i]?.path
+            if(typeof path==='string'&&path){
+              mergedPaths.push(path)
+              if(typeof r.mergedBody==='string')mergedBodies[path]=r.mergedBody
+            }
+          }
+          replySync({
+            ok:true,
+            accepted:Number(result?.accepted??0),
+            ...(mergedPaths.length>0?{mergedPaths,mergedBodies}:{}),
+          })
           return
         }
         const feedback=formatVaultValidationFeedback(failed)
@@ -218,7 +237,18 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }).catch((error)=>{
         const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK')
         console.error('E_DSH_VAULT_SYNC',detail)
-        replySync({ok:true,syncError:detail})
+        const hasWrites=Array.isArray(message.writes)&&message.writes.length>0
+        if(hasWrites&&typeof message.requestId==='string'){
+          replySync({
+            ok:false,
+            code:detail,
+            paths:message.writes.map(w=>w?.path).filter(p=>typeof p==='string'&&p),
+            feedback:`[Anywhere 文档同步失败] 本次 Vault 文档写入未能同步到文档库（${detail}），尚未生效，请重试或检查连接状态。`,
+            syncError:detail,
+          })
+        }else{
+          replySync({ok:true,syncError:detail})
+        }
         s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text:detail})
       })
       return

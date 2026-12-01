@@ -370,7 +370,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
     }
   })
 
-  test('project_todo_add: bound detail doc + revert, unbound inbox/tasks @project + marker roundtrip, strict schema, agent_access & 20/day budget cap', async () => {
+  test('project_todo_add: bound detail doc + revert, unbound inbox/tasks @project + marker roundtrip, strict schema, agent_access, unlimited daily adds & duplicate-submit protection', async () => {
     let nowMs = Date.UTC(2026, 10, 29, 10, 0, 0) // 18:00 Asia/Shanghai
     const env = await makeEnv({}, { chiefNow: () => nowMs, docNow: () => nowMs })
     try {
@@ -395,6 +395,16 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       })
       const boundToken = provBound.body.token as string
 
+      // Tool schema metadata must no longer advertise a 20/day/project cap
+      const boundToolsRes = await env.http('POST', '/api/v1/mcp', {
+        token: boundToken,
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+      })
+      assert.equal(boundToolsRes.status, 200)
+      const todoToolMeta = (boundToolsRes.body?.result?.tools ?? []).find((t: any) => t.name === 'project_todo_add')
+      assert.ok(todoToolMeta)
+      assert.equal(String(todoToolMeta.description ?? '').includes('20/day'), false)
+
       // Strict schema rejects edit/delete fields
       const badEdit = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Hack', todo_id: 'td_1', done: true })
       assert.equal(badEdit.ok, false)
@@ -412,13 +422,36 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(addBound.doc_path, 'projects/bound-app')
       assert.ok(addBound.changeset_id)
       assert.ok(String(addBound.detail_doc).startsWith('projects/bound-app/'))
-      assert.equal(addBound.remaining_today, 19)
+      assert.equal(addBound.remaining_today, undefined)
+
+      // Duplicate submission with the same request_id + same params replays cleanly without writing a second todo
+      const replayBound = await mcpCall(env, boundToken, 'project_todo_add', {
+        text: 'Add streaming metrics',
+        due: '2026-12-05',
+        prio: 'high',
+        notes: 'Track latency p95 across workers.',
+        acceptance: ['p95 metric exported'],
+        request_id: 'todo_b_1',
+      })
+      assert.equal(replayBound.ok, true, JSON.stringify(replayBound))
+      assert.equal(replayBound.replayed, true)
+      assert.equal(replayBound.todo_id, addBound.todo_id)
+      assert.equal(replayBound.detail_doc, addBound.detail_doc)
+
+      // Reusing the same request_id with different params is rejected with E_CONFLICT
+      const conflictBound = await mcpCall(env, boundToken, 'project_todo_add', {
+        text: 'Different title with reused key',
+        request_id: 'todo_b_1',
+      })
+      assert.equal(conflictBound.ok, false)
+      assert.equal(conflictBound.code, 'E_CONFLICT')
 
       const boundDocRes = await env.http('GET', '/api/v1/docs/projects/bound-app')
       assert.equal(boundDocRes.status, 200)
       assert.ok(boundDocRes.body.doc.body.includes('第一项具体任务'), 'existing todo untouched')
       assert.ok(boundDocRes.body.doc.body.includes('```query\ntasks project=self\n```'), 'query block preserved')
       const parsedBound = parseTodos('projects/bound-app', boundDocRes.body.doc.body, { defaultProject: 'bound-app' })
+      assert.equal(parsedBound.filter((t) => t.text === 'Add streaming metrics').length, 1, 'replayed request must not write two copies')
       const addedItem = parsedBound.find((t) => t.id === addBound.todo_id)
       assert.ok(addedItem)
       assert.equal(addedItem.text, 'Add streaming metrics')
@@ -429,6 +462,78 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(revRes.status, 200)
       const afterRev = await env.http('GET', '/api/v1/docs/projects/bound-app')
       assert.equal(afterRev.body.doc.body.includes('Add streaming metrics'), false)
+
+      // Duplicate submission WITHOUT request_id: sequential & concurrent retries do not write two copies
+      const noReq1 = await mcpCall(env, boundToken, 'project_todo_add', {
+        text: 'Dedupe without request id',
+        prio: 'medium',
+        notes: 'Ensure double-submit without request_id writes once.',
+      })
+      assert.equal(noReq1.ok, true, JSON.stringify(noReq1))
+      assert.equal(noReq1.replayed, undefined)
+      const noReq2 = await mcpCall(env, boundToken, 'project_todo_add', {
+        text: 'Dedupe without request id',
+        prio: 'medium',
+        notes: 'Ensure double-submit without request_id writes once.',
+      })
+      assert.equal(noReq2.ok, true, JSON.stringify(noReq2))
+      assert.equal(noReq2.replayed, true)
+      assert.equal(noReq2.todo_id, noReq1.todo_id)
+      assert.equal(noReq2.detail_doc, noReq1.detail_doc)
+      const boundAfterNoReq = parseTodos(
+        'projects/bound-app',
+        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
+        { defaultProject: 'bound-app' },
+      )
+      assert.equal(boundAfterNoReq.filter((t) => t.text === 'Dedupe without request id').length, 1)
+
+      // Reverting a no-request_id todo allows re-adding the same payload immediately
+      const revNoReq = await env.http('POST', `/api/v1/docs/revert/${noReq1.changeset_id}`)
+      assert.equal(revNoReq.status, 200)
+      const noReqAfterRev = await mcpCall(env, boundToken, 'project_todo_add', {
+        text: 'Dedupe without request id',
+        prio: 'medium',
+        notes: 'Ensure double-submit without request_id writes once.',
+      })
+      assert.equal(noReqAfterRev.ok, true, JSON.stringify(noReqAfterRev))
+      assert.equal(noReqAfterRev.replayed, undefined)
+      assert.notEqual(noReqAfterRev.todo_id, noReq1.todo_id)
+
+      // Concurrent duplicate submission without request_id is serialized and writes only once
+      const [concA, concB] = await Promise.all([
+        mcpCall(env, boundToken, 'project_todo_add', { text: 'Concurrent retry guard', prio: 'high' }),
+        mcpCall(env, boundToken, 'project_todo_add', { text: 'Concurrent retry guard', prio: 'high' }),
+      ])
+      assert.equal(concA.ok, true, JSON.stringify(concA))
+      assert.equal(concB.ok, true, JSON.stringify(concB))
+      assert.equal(concA.todo_id, concB.todo_id)
+      assert.equal([concA.replayed === true, concB.replayed === true].filter(Boolean).length, 1)
+      const boundAfterConc = parseTodos(
+        'projects/bound-app',
+        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
+        { defaultProject: 'bound-app' },
+      )
+      assert.equal(boundAfterConc.filter((t) => t.text === 'Concurrent retry guard').length, 1)
+
+      // Explicit distinct request_ids can still create separate todos even with the same text
+      const explicit1 = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Repeated check', request_id: 'todo_exp_1' })
+      const explicit2 = await mcpCall(env, boundToken, 'project_todo_add', { text: 'Repeated check', request_id: 'todo_exp_2' })
+      assert.equal(explicit1.ok, true)
+      assert.equal(explicit2.ok, true)
+      assert.notEqual(explicit1.todo_id, explicit2.todo_id)
+
+      // Bound project can exceed 20 todos in the same day with zero E_BUDGET rejection
+      for (let i = 1; i <= 22; i++) {
+        const r = await mcpCall(env, boundToken, 'project_todo_add', { text: `Bound batch todo ${i}`, request_id: `todo_b_batch_${i}` })
+        assert.equal(r.ok, true, `bound item ${i} failed: ${JSON.stringify(r)}`)
+        assert.equal(r.remaining_today, undefined)
+      }
+      const boundAfterBatch = parseTodos(
+        'projects/bound-app',
+        (await env.http('GET', '/api/v1/docs/projects/bound-app')).body.doc.body,
+        { defaultProject: 'bound-app' },
+      )
+      assert.equal(boundAfterBatch.filter((t) => t.text.startsWith('Bound batch todo ')).length, 22)
 
       // 2) Unbound project (doc_path === null) -> inbox/tasks with @project(<slug>) & <!-- from:project-bot:<prjId> -->
       const cUnbound = await env.http('POST', '/api/v1/projects', {
@@ -456,6 +561,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       })
       assert.equal(addUnbound.ok, true, JSON.stringify(addUnbound))
       assert.equal(addUnbound.doc_path, 'inbox/tasks')
+      assert.equal(addUnbound.remaining_today, undefined)
       assert.ok(
         typeof addUnbound.detail_doc === 'string' &&
           addUnbound.detail_doc.startsWith('inbox/tasks/') &&
@@ -493,20 +599,23 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(blockedAccess.code, 'E_FORBIDDEN')
       await env.db.query(`UPDATE documents SET agent_access = 'open' WHERE path = 'inbox/tasks'`)
 
-      // 20/day/project cap (already used 1 on unbound-app, add 19 more -> 21st fails with E_BUDGET)
-      for (let i = 2; i <= 20; i++) {
+      // Same project can add >20 todos in the same day with no daily budget limit (already added 1 -> add 24 more = 25 total)
+      for (let i = 2; i <= 25; i++) {
         const r = await mcpCall(env, unboundToken, 'project_todo_add', { text: `Batch todo ${i}`, request_id: `todo_cap_${i}` })
         assert.equal(r.ok, true, `item ${i} failed: ${JSON.stringify(r)}`)
+        assert.equal(r.remaining_today, undefined)
       }
-      const capHit = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Item 21', request_id: 'todo_cap_21' })
-      assert.equal(capHit.ok, false)
-      assert.equal(capHit.code, 'E_BUDGET')
+      const inboxAfter25 = parseTodos('inbox/tasks', (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc.body)
+      assert.equal(inboxAfter25.filter((t) => t.project === 'unbound-app').length, 25)
 
-      // Advance chiefNow past local midnight (Asia/Shanghai) -> resets cap
-      nowMs = Date.UTC(2026, 10, 30, 1, 0, 0) // next day 09:00 Asia/Shanghai
-      const nextDayOk = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Next day item', request_id: 'todo_cap_next' })
-      assert.equal(nextDayOk.ok, true, JSON.stringify(nextDayOk))
-      assert.equal(nextDayOk.remaining_today, 19)
+      // Advancing past dedupe window (>60s) lets an identical no-request_id submission create a fresh todo
+      const timed1 = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Windowed item' })
+      assert.equal(timed1.ok, true)
+      nowMs += 61_000
+      const timed2 = await mcpCall(env, unboundToken, 'project_todo_add', { text: 'Windowed item' })
+      assert.equal(timed2.ok, true)
+      assert.equal(timed2.replayed, undefined)
+      assert.notEqual(timed2.todo_id, timed1.todo_id)
 
       dev1.close()
     } finally {

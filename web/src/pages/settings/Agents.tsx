@@ -10,7 +10,7 @@ import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, Ar
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
-import { AgentTile, AutoGrowTextarea, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, cx } from '../../ui'
+import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, brandOfAgent, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
@@ -358,6 +358,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           <div className="settings-cli-list">
             {installedScan.map((a) => {
               const dshLocked = a.id === 'dsh' && a.configured && !!a.selected
+              const brand = brandOfAgent({ id: a.id, name: a.name, kind: 'cli' })
               return (
                 <div key={a.id} className={cx('settings-cli-row', !a.installed && 'is-absent')} style={{ gap: 10 }}>
                   <label className="row grow gap-2" style={{ alignItems: 'center', minWidth: 0, cursor: a.installed ? 'pointer' : 'default' }}>
@@ -367,6 +368,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                       disabled={!a.installed || busy || dshLocked}
                       onChange={(e) => setScan((s) => s.map((x) => x.id === a.id ? { ...x, selected: e.target.checked } : x))}
                     />
+                    <span className="row" style={{ width: 18, height: 18, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} aria-hidden>
+                      {brand ? <BrandIcon brand={brand} size={16} /> : <Terminal size={15} />}
+                    </span>
                     <span className="grow stack" style={{ minWidth: 0 }}>
                       <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                         <span className="clamp-1">{a.name}{a.version ? ` · ${a.version}` : ''}</span>
@@ -408,19 +412,25 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               </button>
               {showAbsent && (
                 <div className="settings-collapse-body stack gap-2">
-                  {absentScan.map((a) => (
-                    <div key={a.id} className="row between gap-3" style={{ padding: '6px 4px', alignItems: 'flex-start' }}>
-                      <div className="grow stack gap-1" style={{ minWidth: 0 }}>
-                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <span style={{ fontWeight: 500 }}>{a.name}</span>
-                          {a.transport === 'acp' && <Pill>ACP</Pill>}
-                          {a.command && <code className="settings-hint" style={{ fontSize: 12 }}>{a.command}</code>}
+                  {absentScan.map((a) => {
+                    const brand = brandOfAgent({ id: a.id, name: a.name, kind: 'cli' })
+                    return (
+                      <div key={a.id} className="row between gap-3" style={{ padding: '6px 4px', alignItems: 'flex-start' }}>
+                        <div className="grow stack gap-1" style={{ minWidth: 0 }}>
+                          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <span className="row" style={{ width: 16, height: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} aria-hidden>
+                              {brand ? <BrandIcon brand={brand} size={15} /> : <Terminal size={14} />}
+                            </span>
+                            <span style={{ fontWeight: 500 }}>{a.name}</span>
+                            {a.transport === 'acp' && <Pill>ACP</Pill>}
+                            {a.command && <code className="settings-hint" style={{ fontSize: 12 }}>{a.command}</code>}
+                          </div>
+                          {a.installHint && <span className="settings-hint" style={{ fontSize: 12 }}>{a.installHint}</span>}
                         </div>
-                        {a.installHint && <span className="settings-hint" style={{ fontSize: 12 }}>{a.installHint}</span>}
+                        <span className="settings-hint">{t('chat.init.absent')}</span>
                       </div>
-                      <span className="settings-hint">{t('chat.init.absent')}</span>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>

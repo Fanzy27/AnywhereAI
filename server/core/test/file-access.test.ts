@@ -6,7 +6,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { ADMIN, makeEnv, TestDevice, type Env } from './helpers.ts'
 
-let env: Env, dev: TestDevice
+let env: Env, dev: TestDevice, devId: string
 
 let readCalls: any[] = []
 let listCalls: any[] = []
@@ -22,6 +22,7 @@ let mutateOnSecondChunk = false
 before(async () => {
   env = await makeEnv()
   const p = await env.pairDevice('fa')
+  devId = p.deviceId
   dev = new TestDevice(env, p.token, 'fa')
   dev.handlers.set('node.file.read', (params: any) => { readCalls.push(params); if (readError) throw Object.assign(new Error('read failed'), readError); return readReply })
   dev.handlers.set('node.file.list', (params: any) => { listCalls.push(params); if (listError) throw Object.assign(new Error('list failed'), listError); return listReply })
@@ -163,4 +164,124 @@ test('GET /files/stat, /files/chunk, and /files/raw stream multi-chunk binary PD
   const dirRes = await env.http('GET', '/api/v1/sessions/fs1/files/raw?path=' + encodeURIComponent('/repo/dir'))
   assert.equal(dirRes.status, 400)
   assert.equal(dirRes.body.error.code, 'E_VALIDATION')
+})
+
+test('Project Bot session file routes forward project paths to the project bound device while keeping bot-host cwd paths on the bot host', async () => {
+  reset()
+  const p2 = await env.pairDevice('fa-project-mac')
+  const projDev = new TestDevice(env, p2.token, 'fa-project-mac')
+  const projListCalls: any[] = []
+  const projReadCalls: any[] = []
+  const projStatCalls: any[] = []
+  projDev.handlers.set('node.file.list', (params: any) => {
+    projListCalls.push(params)
+    return { path: params.path, entries: [{ name: 'README.md', kind: 'file' }], truncated: false }
+  })
+  projDev.handlers.set('node.file.read', (params: any) => {
+    projReadCalls.push(params)
+    return { path: params.path, text: '# Project README', bytes: 16, truncated: false }
+  })
+  projDev.handlers.set('node.file.stat', (params: any) => {
+    projStatCalls.push(params)
+    return { path: params.path, kind: 'file', size: 16, mtimeMs: 1_700_000_000_000, mimeType: 'text/markdown' }
+  })
+  await projDev.connect()
+  try {
+    // Bot session runs on `dev` (server bot host), while project lives on `projDev` (bound user device).
+    await dev.upsertSession('ses_proj_bot', { cwd: '/srv/bot-workspace', title: 'Alpha Keeper' })
+    const now = Date.now()
+    await env.hub.db.query(
+      `INSERT INTO projects(id, name, slug, device_id, root_path, bot_agent_id, bot_device_id, bot_session_id, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,$9)`,
+      ['prj_fa_1', 'Alpha', 'alpha', p2.deviceId, '/Users/dev/alpha', 'bot_alpha', devId, 'ses_proj_bot', now],
+    )
+
+    // 1. `.` resolves to project's root_path on the project's bound device (`projDev`).
+    const dotList = await env.http('GET', '/api/v1/sessions/ses_proj_bot/files/list?path=.')
+    assert.equal(dotList.status, 200, JSON.stringify(dotList.body))
+    assert.equal(dotList.body.path, '/Users/dev/alpha')
+    assert.deepEqual(projListCalls, [{ path: '/Users/dev/alpha' }])
+    assert.equal(listCalls.length, 0, 'bot host device should not be queried for project root')
+
+    // 2. Reading & statting a project file routes to `projDev`.
+    const projRead = await env.http('GET', '/api/v1/sessions/ses_proj_bot/files?path=' + encodeURIComponent('/Users/dev/alpha/README.md'))
+    assert.equal(projRead.status, 200, JSON.stringify(projRead.body))
+    assert.equal(projRead.body.text, '# Project README')
+    assert.deepEqual(projReadCalls, [{ path: '/Users/dev/alpha/README.md' }])
+
+    const projStat = await env.http('GET', '/api/v1/sessions/ses_proj_bot/files/stat?path=' + encodeURIComponent('/Users/dev/alpha/README.md'))
+    assert.equal(projStat.status, 200, JSON.stringify(projStat.body))
+    assert.deepEqual(projStatCalls, [{ path: '/Users/dev/alpha/README.md' }])
+
+    // 3. Paths explicitly inside the bot host's own cwd stay on the bot host (`dev`).
+    const botRead = await env.http('GET', '/api/v1/sessions/ses_proj_bot/files?path=' + encodeURIComponent('/srv/bot-workspace/note.md'))
+    assert.equal(botRead.status, 200, JSON.stringify(botRead.body))
+    assert.deepEqual(readCalls, [{ path: '/srv/bot-workspace/note.md' }])
+  } finally {
+    await env.hub.db.query(`DELETE FROM projects WHERE id = $1`, ['prj_fa_1'])
+    projDev.close()
+  }
+})
+
+test('GET /devices/:id/files* provides read-only multi-device preview (stat/raw/Range/list) with path & device permission guards', async () => {
+  reset()
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8])
+  binaryFiles.set('/exports/report.png', { buf: pngBytes, mtimeMs: 1_700_000_000_555, mimeType: 'image/png' })
+  readReply = { path: '/exports/summary.md', text: '# Exported Report', bytes: 17, truncated: false }
+  listReply = { path: '/exports', entries: [{ name: 'summary.md', kind: 'file' }, { name: 'report.png', kind: 'file' }], truncated: false }
+
+  // 1. Text read & directory list directly by deviceId (no session required)
+  const textRes = await env.http('GET', `/api/v1/devices/${devId}/files?path=${encodeURIComponent('/exports/summary.md')}`)
+  assert.equal(textRes.status, 200, JSON.stringify(textRes.body))
+  assert.equal(textRes.body.text, '# Exported Report')
+  assert.deepEqual(readCalls, [{ path: '/exports/summary.md' }])
+
+  const listRes = await env.http('GET', `/api/v1/devices/${devId}/files/list?path=${encodeURIComponent('/exports')}`)
+  assert.equal(listRes.status, 200, JSON.stringify(listRes.body))
+  assert.equal(listRes.body.entries.length, 2)
+
+  // 2. Stat + raw binary stream + Range 206 + security headers
+  const statRes = await env.http('GET', `/api/v1/devices/${devId}/files/stat?path=${encodeURIComponent('/exports/report.png')}`)
+  assert.equal(statRes.status, 200)
+  assert.equal(statRes.body.mimeType, 'image/png')
+
+  const rawRes = await fetch(`${env.base}/api/v1/devices/${devId}/files/raw?path=${encodeURIComponent('/exports/report.png')}`, {
+    headers: { authorization: `Bearer ${ADMIN}` },
+  })
+  assert.equal(rawRes.status, 200)
+  assert.equal(rawRes.headers.get('content-type'), 'image/png')
+  assert.equal(rawRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(rawRes.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+  assert.equal(Buffer.compare(Buffer.from(await rawRes.arrayBuffer()), pngBytes), 0)
+
+  const rangeRes = await fetch(`${env.base}/api/v1/devices/${devId}/files/raw?path=${encodeURIComponent('/exports/report.png')}`, {
+    headers: { authorization: `Bearer ${ADMIN}`, range: 'bytes=0-7' },
+  })
+  assert.equal(rangeRes.status, 206)
+  assert.equal(Buffer.compare(Buffer.from(await rangeRes.arrayBuffer()), pngBytes.subarray(0, 8)), 0)
+
+  // 3. Path traversal & relative paths rejected at hub before touching device
+  const trav = await env.http('GET', `/api/v1/devices/${devId}/files?path=${encodeURIComponent('/exports/../etc/passwd')}`)
+  assert.equal(trav.status, 400)
+  assert.equal(trav.body.error.code, 'E_VALIDATION')
+
+  const rel = await env.http('GET', `/api/v1/devices/${devId}/files/stat?path=${encodeURIComponent('relative/secret.txt')}`)
+  assert.equal(rel.status, 400)
+  assert.equal(rel.body.error.code, 'E_VALIDATION')
+
+  // 4. Device-side permission denial passes through as 403 E_FORBIDDEN
+  readError = { code: 'E_FORBIDDEN' }
+  const denied = await env.http('GET', `/api/v1/devices/${devId}/files?path=${encodeURIComponent('/root/.ssh/id_rsa')}`)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.body.error.code, 'E_FORBIDDEN')
+
+  // 5. Unknown device -> 404; offline device -> 503 E_DEVICE_OFFLINE
+  const unknown = await env.http('GET', `/api/v1/devices/dev_missing/files/stat?path=${encodeURIComponent('/exports/report.png')}`)
+  assert.equal(unknown.status, 404)
+  assert.equal(unknown.body.error.code, 'E_NOT_FOUND')
+
+  const offPair = await env.pairDevice('fa-offline')
+  const offRes = await env.http('GET', `/api/v1/devices/${offPair.deviceId}/files/stat?path=${encodeURIComponent('/exports/report.png')}`)
+  assert.equal(offRes.status, 503)
+  assert.equal(offRes.body.error.code, 'E_DEVICE_OFFLINE')
 })

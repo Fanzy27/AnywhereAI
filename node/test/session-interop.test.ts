@@ -25,6 +25,7 @@ import { resolveAntigravityAppDataDir, getAcpAgentSpec } from '../src/adapters/a
 import { createAcpAdapter } from '../src/adapters/acp.ts'
 import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
 import { DeviceNode } from '../src/node.ts'
+import { createDeviceManager } from '../src/manager.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { LIMITS, parseResult, utf8ByteLength } from '@anywhereai/protocol'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
@@ -561,7 +562,7 @@ rl.on('line', (line) => {
   }
 })
 
-test('first-install discovery baseline skips pre-existing sessions until new turns arrive, auto-syncs post-install sessions, and DeviceNode auto-adopts dev: sessions', async () => {
+test('first-install discovery baseline keeps pre-existing sessions excluded even on new turns, auto-syncs post-install sessions, and DeviceNode auto-adopts dev: sessions', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-baseline-node-'))
   const hub = await FakeHub.start()
   hub.pairCodes.add('pair-code-1234')
@@ -641,24 +642,35 @@ test('first-install discovery baseline skips pre-existing sessions until new tur
     assert.equal(await node.syncDiscovered(), 0)
     assert.equal(hub.synced.length, 0)
 
-    // 3. New post-install session + old session receiving a new turn -> BOTH auto-synced, untouched old session stays ignored!
+    // 3. Brand-new post-install session auto-syncs; unselected pre-existing session stays excluded EVEN IF it gets a new turn!
     const afterInstall = (node.discoveryBaseline.installedAt() ?? Date.now()) + 5_000
     remoteSessions = [
-      remoteSessions[0]!, // untouched
-      { ...remoteSessions[1]!, lastAt: afterInstall }, // old session got a new turn!
+      remoteSessions[0]!, // untouched pre-existing
+      { ...remoteSessions[1]!, lastAt: afterInstall }, // pre-existing unselected session got a new turn -> MUST NOT auto-import!
       { agentId: 'antigravity', engine: 'antigravity', engineRef: 'brand-new-1', title: 'Brand new session', cwd: workDir, lastAt: afterInstall + 1_000, createdAt: afterInstall + 1_000, canImportHistory: true },
     ]
     const syncedCount = await node.syncDiscovered()
-    assert.equal(syncedCount, 2)
+    assert.equal(syncedCount, 1)
     assert.equal(hub.synced.length, 1)
-    const syncedRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef).sort()
-    assert.deepEqual(syncedRefs, ['brand-new-1', 'old-awakened'])
+    const syncedRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
+    assert.deepEqual(syncedRefs, ['brand-new-1'])
 
     // 4. Subsequent scan with no further changes: 0 redundant syncs
     assert.equal(await node.syncDiscovered(), 0)
 
-    // 5. Auto-adopting a `dev:antigravity:...` session on send/configure/commands must NEVER throw E_SESSION_NOT_FOUND
-    const devSid = 'dev:antigravity:old-awakened'
+    // 5. Once user manually imports `old-awakened`, subsequent external turns DO sync incrementally
+    node.discoveryBaseline.markImported('antigravity', 'old-awakened', afterInstall)
+    remoteSessions = [
+      remoteSessions[0]!,
+      { ...remoteSessions[1]!, lastAt: afterInstall + 5_000 },
+      remoteSessions[2]!,
+    ]
+    assert.equal(await node.syncDiscovered(), 1)
+    const manualSyncRefs = (hub.synced[1] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
+    assert.deepEqual(manualSyncRefs, ['old-awakened'])
+
+    // 6. Auto-adopting a `dev:antigravity:...` session on send/configure/commands must NEVER throw E_SESSION_NOT_FOUND
+    const devSid = 'dev:antigravity:brand-new-1'
     const cmds = await hub.call('node.session.commands', { sessionId: devSid })
     assert.equal(cmds.sessionId, devSid)
     const cfg = await hub.call('node.session.configure', { sessionId: devSid, title: 'Renamed external' })
@@ -1331,7 +1343,7 @@ test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_cal
   }
 })
 
-test('DiscoveryBaselineStore: per-agent first-import suppresses historical flood while preserving post-import auto-sync and archive suppression', () => {
+test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessions permanently, prevents markImported race, handles disconnect reset, and auto-syncs post-import sessions', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-per-agent-baseline-'))
   try {
     const file = join(dir, 'baseline.json')
@@ -1346,7 +1358,7 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical flood
     assert.equal(store.isAgentInitialized('codex'), false)
 
     // Step 2: Days later at T1, user connects `codex` for the FIRST time; codex has 3 historical sessions created AFTER T0!
-    const t1 = t0 + 86_400_000
+    const t1 = t0 + 86_400_000 + 600 // intentionally mid-second (600ms) to test SQLite second-precision createdAt
     assert.equal(store.hasUninitializedAgents(['dsh', 'codex']), true)
     const codexHistory = [
       { agentId: 'codex', engineRef: 'hist-1', createdAt: t0 + 10_000, lastAt: t0 + 20_000 },
@@ -1366,28 +1378,36 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical flood
     const quiet = store.evaluate(codexHistory, new Set(), t1 + 5_000, ['dsh', 'codex'])
     assert.deepEqual(quiet.toSync, [])
 
-    // Step 4: After T1, user creates a brand-new codex session AND sends a new turn in manually imported `hist-2`
+    // Step 4: After T1:
+    //  - `hist-1` (unselected historical) gets a new external turn -> MUST STILL stay excluded!
+    //  - `hist-2` (manually imported) gets a new turn -> MUST sync!
+    //  - `hist-capped` (unseen old session beyond earlier scan cap, createdAt <= t1) gets a new turn -> MUST stay excluded!
+    //  - `new-after-import` (brand-new session created after T1) -> MUST auto-sync!
+    //  - `new-same-sec` (brand-new Codex SQLite session created in same second as T1 with sec-precision createdAt) -> MUST auto-sync!
     const t2 = t1 + 30_000
+    const t1SecFloor = Math.floor(t1 / 1_000) * 1_000
     const nextPass = store.evaluate(
       [
-        codexHistory[0]!, // untouched unselected history -> MUST stay excluded
-        { ...codexHistory[1]!, lastAt: t2 }, // selected & imported history got a new turn -> syncs
+        { ...codexHistory[0]!, lastAt: t2 }, // unselected history updated externally -> MUST stay excluded!
+        { ...codexHistory[1]!, lastAt: t2 }, // manually imported history got a new turn -> syncs
         codexHistory[2]!, // untouched unselected history -> MUST stay excluded
-        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 }, // new session -> auto-syncs!
+        { agentId: 'codex', engineRef: 'hist-capped', createdAt: t0 + 1_000, lastAt: t2 }, // old session missed cap, updated later -> MUST stay excluded!
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 }, // brand-new session -> auto-syncs!
+        { agentId: 'codex', engineRef: 'new-same-sec', createdAt: t1SecFloor, lastAt: t1 + 2_000 }, // same-second truncated createdAt -> auto-syncs!
       ],
       new Set(),
       t2 + 1_000,
       ['dsh', 'codex'],
     )
-    assert.deepEqual(nextPass.toSync.map((x) => x.engineRef).sort(), ['hist-2', 'new-after-import'])
+    assert.deepEqual(nextPass.toSync.map((x) => x.engineRef).sort(), ['hist-2', 'new-after-import', 'new-same-sec'])
     store.commitSynced(nextPass.toSync, t2 + 1_000)
 
-    // Step 5: User archives `hist-2` -> markArchived moves it back to ignored so it won't resurrect on next scan
+    // Step 5: User archives `hist-2` -> markArchived moves it back to ignored so it NEVER resurrects (even on newer turns)
     store.markArchived('codex', 'hist-2', t2, t2 + 2_000)
     const afterArchive = store.evaluate(
       [
-        codexHistory[0]!,
-        { ...codexHistory[1]!, lastAt: t2 },
+        { ...codexHistory[0]!, lastAt: t2 + 5_000 },
+        { ...codexHistory[1]!, lastAt: t2 + 5_000 },
         codexHistory[2]!,
         { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 },
       ],
@@ -1397,10 +1417,212 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical flood
     )
     assert.deepEqual(afterArchive.toSync, [])
 
-    // Step 6: Reload from disk -> per-agent watermarks survive restart
+    // Step 6: Race condition check — user connects `claude` and manually imports ONE session BEFORE `claude`'s first evaluate() completes!
+    // `markImported` MUST NOT prematurely initialize `agents['claude']`; clock-skewed historical sessions must still be ignored!
+    const t3 = t2 + 20_000
+    const skewedRemoteTs = t3 + 300_000
+    store.markImported('claude', 'c-hist-selected', t3 - 10_000)
+    assert.equal(store.isAgentInitialized('claude'), false, 'markImported must not prematurely initialize an uninitialized agent')
+    assert.equal(store.hasUninitializedAgents(['dsh', 'codex', 'claude']), true)
+    const firstClaudePass = store.evaluate(
+      [
+        { agentId: 'claude', engineRef: 'c-hist-selected', createdAt: t0, lastAt: t3 - 10_000 },
+        { agentId: 'claude', engineRef: 'c-hist-skewed', createdAt: t0, lastAt: skewedRemoteTs },
+      ],
+      new Set(),
+      t3,
+      ['dsh', 'codex', 'claude'],
+    )
+    assert.deepEqual(firstClaudePass.initializedAgents, ['claude'])
+    assert.deepEqual(firstClaudePass.toSync, [])
+    assert.equal(store.isAgentInitialized('claude'), true)
+    // Subsequent turn on manually selected `c-hist-selected` syncs; `c-hist-skewed` stays excluded even if updated
+    const claudeFollowup = store.evaluate(
+      [
+        { agentId: 'claude', engineRef: 'c-hist-selected', createdAt: t0, lastAt: t3 + 5_000 },
+        { agentId: 'claude', engineRef: 'c-hist-skewed', createdAt: t0, lastAt: skewedRemoteTs + 5_000 },
+      ],
+      new Set(),
+      t3 + 10_000,
+      ['dsh', 'codex', 'claude'],
+    )
+    assert.deepEqual(claudeFollowup.toSync.map((x) => x.engineRef), ['c-hist-selected'])
+
+    // Step 7: User disconnects `codex`, creates `while-disconnected` externally, then reconnects `codex`
+    assert.equal(store.resetAgent('codex'), true)
+    assert.equal(store.isAgentInitialized('codex'), false)
+    assert.equal(store.hasUninitializedAgents(['dsh', 'codex', 'claude']), true)
+    const t4 = t3 + 60_000
+    const reconnectPass = store.evaluate(
+      [
+        { agentId: 'codex', engineRef: 'while-disconnected', createdAt: t3 + 30_000, lastAt: t3 + 40_000 },
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t4 - 1_000 }, // already synced before disconnect!
+      ],
+      new Set(),
+      t4,
+      ['dsh', 'codex', 'claude'],
+    )
+    assert.deepEqual(reconnectPass.initializedAgents, ['codex'])
+    assert.deepEqual(reconnectPass.toSync, [], 'reconnecting codex must NOT auto-import sessions created while disconnected')
+    // Next scan after reconnect: `while-disconnected` stays ignored even if updated; previously-synced `new-after-import` resumes incremental sync; brand-new post-reconnect session auto-syncs!
+    const t5 = t4 + 10_000
+    const postReconnect = store.evaluate(
+      [
+        { agentId: 'codex', engineRef: 'while-disconnected', createdAt: t3 + 30_000, lastAt: t5 },
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t4 - 1_000 },
+        { agentId: 'codex', engineRef: 'brand-new-after-reconnect', createdAt: t5, lastAt: t5 },
+      ],
+      new Set(),
+      t5 + 1_000,
+      ['dsh', 'codex', 'claude'],
+    )
+    assert.deepEqual(
+      postReconnect.toSync.map((x) => x.engineRef).sort(),
+      ['brand-new-after-reconnect', 'new-after-import'],
+    )
+
+    // Step 8: Reload from disk -> per-agent watermarks survive restart
     const reloaded = new DiscoveryBaselineStore(file)
     assert.equal(reloaded.isAgentInitialized('codex'), true)
-    assert.equal(reloaded.isAgentInitialized('claude'), false)
+    assert.equal(reloaded.isAgentInitialized('claude'), true)
+    assert.equal(reloaded.isAgentInitialized('gemini'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not claude) and honors baseline exclusion + post-import auto-sync', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-claude-acp-sync-'))
+  const homeDir = join(dir, 'home')
+  const claudeRoot = join(homeDir, '.claude')
+  const projDir = join(claudeRoot, 'projects', '-Users-dev-proj')
+  const stateDir = join(dir, 'state')
+  const workDir = join(dir, 'work')
+  mkdirSync(projDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-code-cacp-1')
+
+  const oldTs = new Date(Date.now() - 120_000).toISOString()
+  const oldFile = join(projDir, 'old-cacp-1.jsonl')
+  writeFileSync(
+    oldFile,
+    [
+      JSON.stringify({ type: 'user', sessionId: 'old-cacp-1', cwd: workDir, timestamp: oldTs, message: { role: 'user', content: 'Old pre-existing prompt' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'old-cacp-1', cwd: workDir, timestamp: oldTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Old reply' }] } }),
+    ].join('\n') + '\n',
+  )
+
+  const fakeClaudeAcp: AgentAdapter = {
+    kind: 'acp:claude-acp',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true, transport: 'acp', commands: true }),
+    open: async () => { throw new Error('unused') },
+    dispose: async () => {},
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(dir, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(dir, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'ClaudeAcpMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'claude-acp', name: 'Claude Code (ACP)', adapter: fakeClaudeAcp }],
+    discovery: { claude: claudeRoot, homeDir, autoSync: true },
+    discoveryIntervalMs: 0,
+  })
+
+  try {
+    await node.link.pair('pair-code-cacp-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+    await new Promise((r) => setTimeout(r, 150))
+
+    assert.equal(node.discoveryBaseline.isAgentInitialized('claude-acp'), true)
+    assert.equal(hub.synced.length, 0, 'pre-existing claude-acp session must not auto-import')
+
+    // Pre-existing unselected session receives a new turn -> MUST STILL NOT auto-import!
+    const afterTs = new Date((node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 5_000).toISOString()
+    writeFileSync(
+      oldFile,
+      [
+        JSON.stringify({ type: 'user', sessionId: 'old-cacp-1', cwd: workDir, timestamp: oldTs, message: { role: 'user', content: 'Old pre-existing prompt' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'old-cacp-1', cwd: workDir, timestamp: oldTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Old reply' }] } }),
+        JSON.stringify({ type: 'user', sessionId: 'old-cacp-1', cwd: workDir, timestamp: afterTs, message: { role: 'user', content: 'Follow-up in old session' } }),
+      ].join('\n') + '\n',
+    )
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(hub.synced.length, 0)
+
+    // Brand-new session created after import -> MUST auto-sync under `agentId: 'claude-acp'`!
+    const newTs = new Date((node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 10_000).toISOString()
+    writeFileSync(
+      join(projDir, 'new-cacp-2.jsonl'),
+      [
+        JSON.stringify({ type: 'user', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'user', content: 'Brand new prompt' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'New reply' }] } }),
+      ].join('\n') + '\n',
+    )
+    assert.equal(await node.syncDiscovered(), 1)
+    assert.equal(hub.synced.length, 1)
+    const synced = hub.synced[0] as { agentId: string; sessions: Array<{ id: string; agentId: string; engineRef: string }> }
+    assert.equal(synced.agentId, 'claude-acp')
+    assert.equal(synced.sessions.length, 1)
+    assert.equal(synced.sessions[0]!.id, 'dev:claude-acp:new-cacp-2')
+    assert.equal(synced.sessions[0]!.agentId, 'claude-acp')
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('createDeviceManager.resetDiscoveryAgent clears only the target agent watermark on disk while preserving synced sessions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-mgr-reset-baseline-'))
+  try {
+    const userDataDir = join(dir, 'userData')
+    const homeDir = join(dir, 'home')
+    mkdirSync(userDataDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    const mgr = createDeviceManager({
+      userDataDir,
+      homeDir,
+      appVersion: '0.1.0',
+      platform: process.platform,
+      agents: [],
+    })
+    const nodeStateDir = join(mgr.storage.resolve().home.path, 'node')
+    mkdirSync(nodeStateDir, { recursive: true })
+    const baselinePath = join(nodeStateDir, 'discovery-baseline.json')
+    const store = new DiscoveryBaselineStore(baselinePath)
+    const t0 = 1_700_000_000_000
+    store.evaluate(
+      [
+        { agentId: 'claude', engineRef: 'c-old', createdAt: t0 - 10_000, lastAt: t0 - 5_000 },
+        { agentId: 'codex', engineRef: 'x-old', createdAt: t0 - 10_000, lastAt: t0 - 5_000 },
+      ],
+      new Set(),
+      t0,
+      ['claude', 'codex'],
+    )
+    store.markImported('claude', 'c-old', t0 - 5_000)
+
+    assert.equal(mgr.resetDiscoveryAgent('claude'), true)
+    assert.equal(mgr.resetDiscoveryAgent('claude'), false)
+
+    const after = new DiscoveryBaselineStore(baselinePath)
+    assert.equal(after.isAgentInitialized('claude'), false)
+    assert.equal(after.isAgentInitialized('codex'), true)
+    assert.equal(after.syncedLastAt('claude', 'c-old'), t0 - 5_000)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

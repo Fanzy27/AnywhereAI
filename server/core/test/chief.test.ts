@@ -136,13 +136,13 @@ test('agent_send: delivered to an idle session; request_id idempotent; E_WAITING
   const sid = await newSession()
   const received: unknown[] = []
   dev.handlers.set('node.session.send', (p: any) => { received.push(p); return { sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false } })
-  const r1 = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'do work', when: 'now', request_id: 'rqs-1' })
+  const r1 = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'do work', when: 'after_turn', request_id: 'rqs-1' })
   assert.equal(r1.ok, true); assert.equal((r1 as any).landed, 'prompt'); assert.equal((r1 as any).new_session, false)
   assert.equal(received.length, 1)
-  const r2 = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'do work', when: 'now', request_id: 'rqs-1' })
+  const r2 = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'do work', when: 'after_turn', request_id: 'rqs-1' })
   assert.equal(r2.ok, true); assert.equal((r2 as any).replayed, true); assert.equal(received.length, 1, 'idempotent: second call not sent')
   // different params => E_CONFLICT
-  const rc = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'different', when: 'now', request_id: 'rqs-1' })
+  const rc = await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'different', when: 'after_turn', request_id: 'rqs-1' })
   assert.equal(rc.ok, false); assert.equal((rc as any).code, 'E_CONFLICT')
   // E_WAITING_LOOP: session A sent to session B, then tries to send to A from B
   const sA = await newSession(); const sB = await newSession()
@@ -274,7 +274,7 @@ test('chief_board: within cap, deterministic hash, online device appears', async
 test('ledger: intent written before delivery, outcome after; visible via GET /api/v1/ledger', async () => {
   const sid = await newSession()
   dev.handlers.set('node.session.send', (p: any) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false }))
-  await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'check status', when: 'now', request_id: 'rql-led' })
+  await call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'check status', when: 'after_turn', request_id: 'rql-led' })
   const r = await env.http('GET', `/api/v1/ledger?session=${sid}`, { token: clientToken })
   assert.equal(r.status, 200)
   const kinds = r.body.entries.map((x: any) => x.kind)
@@ -318,7 +318,7 @@ test('device tier: none blocks all tools; read allows reads but blocks act tools
     const askR = await router().call('agent_ask', { session: sid, question: 'x?', mode: 'digest', request_id: `rqtier-ask-${tier}` }, principal())
     if (!expectAsk) { assert.equal(askR.ok, false); assert.equal((askR as any).code, 'E_FORBIDDEN') } else assert.equal(askR.ok, true)
     dev.handlers.set('node.session.send', (p: any) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false }))
-    const sendR = await router().call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'go', when: 'now', request_id: `rqtier-send-${tier}` }, principal())
+    const sendR = await router().call('agent_send', { agent: 'ag1', device: devId, session: sid, message: 'go', when: 'after_turn', request_id: `rqtier-send-${tier}` }, principal())
     if (!expectSend) { assert.equal(sendR.ok, false); assert.equal((sendR as any).code, 'E_FORBIDDEN') } else assert.equal(sendR.ok, true)
   }
   // restore

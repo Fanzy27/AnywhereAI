@@ -27,8 +27,8 @@ test('chief contract carries the document system, vault overview, platform tools
     'project_dispatch', 'project_sessions', '托管项目（Managed Projects，有项目管家）', '纯目录项目（Plain Projects，无管理 Bot）', 'project_escalation',
     // Item 3A: progressive disclosure 3-step ladder
     '逐级展开三步梯', 'agent_digest(detail="head"|"entries")', '(session, turn, char_offset)',
-    // Issue 1: clear agent_ask vs agent_send distinction (non-interrupting side-channel question)
-    '旁路提问必须用 `agent_ask`', '严禁用 `agent_send` 做旁路提问', 'when="after_turn"', 'when="when_idle"', '严禁随意使用 `when="now"` 或 `when="interrupt"` 打断正在执行的 Agent',
+    // Issue 1: clear two-tool agent_ask (side-channel) vs agent_send (queue-only, never interrupts; stop first via agent_stop)
+    '旁路会话（`agent_ask`', '严禁用 `agent_send` 做旁路提问', '发送消息（`agent_send`，仅支持排队版，绝不打断之前的会话）', 'when="after_turn"', 'when="when_idle"', '必须自己先调用 `agent_stop` 停下对应的 Agent，再用 `agent_send`',
     // Issue 2: mandatory Managed Project routing, direct-dispatch exemption record, and forwarding without inventing details/todos
     '即使由用户直接向你提出', '只转发任务，不编造验收条件或代加待办', 'bypass_project_bot_reason', '留下豁免记录', '彻底避免双重派单',
     '== Managed Projects ==', 'project_dispatch(project, goal, context, candidate=..., request_id)',
@@ -40,8 +40,9 @@ test('chief contract carries the document system, vault overview, platform tools
     'E_AGENT_TODO_DONE', 'state=review', '<!-- todo:td_xxx state=review',
     // Concise todo title + user/agent-facing detail docs without internal analysis narration
     '只保留简短可扫读的标题', '严禁写入系统分析过程或内部判断话术', '不会写入待办详情文档',
-    // Inbox acceptance & standalone proposal capabilities
-    'review_request', '无需**关联外部信息源候选', '无需**先有 `tk_*` 平台任务',
+    // Inbox acceptance, blocker/user-input card, todo auto-completion rule & multi-turn replies
+    'review_request', 'inbox_request', '无需**关联外部信息源候选', '无需**先有 `tk_*` 平台任务',
+    '合法把待办标记为完成的唯一方式', 'review_request(acceptance="acc_xxx", reply="...", ...)',
   ]) assert.ok(text.includes(needle), 'missing ' + needle)
   assert.ok(!text.includes('严禁敷衍压缩'), 'chief contract must not over-correct against conciseness')
   assert.ok(text.includes('/srv/vault'))
@@ -158,10 +159,12 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
     '提示词注入或钓鱼垃圾载荷', '不要为此无故调用 `project_todo_add` 或 `project_escalate`',
     // Concise todo title + user/agent-facing details
     '待办行本身只保留 ≤25 字简短标题', '不写系统分析过程',
-    // Forwarding contract & non-interruption guidance for Project Bot
-    'Anywhere 转发项目任务时往往只给原始诉求与背景线索', '绝不要用 `agent_send` 仅作进度询问', 'when="after_turn"',
-    // Inbox review_request capability for Project Bot
-    'mcp__anywhere__review_request', '18 个授权工具', '接受 / 驳回 / 回复',
+    // Forwarding contract & two-tool inter-agent rules for Project Bot
+    'Anywhere 转发项目任务时往往只给原始诉求与背景线索', '绝不要用 `agent_send` 仅作进度询问', '旁路会话（`mcp__anywhere__agent_ask`）', '发送消息（`mcp__anywhere__agent_send`，只支持排队版）', 'when="after_turn"', '必须先自己调用 `mcp__anywhere__agent_stop` 停下对应的 Agent，再用 `agent_send`',
+    // Inbox review_request, inbox_request, todo completion rule & multi-turn reply capabilities for Project Bot
+    'mcp__anywhere__review_request', 'mcp__anywhere__inbox_request', '19 个授权工具', '接受 / 驳回 / 回复',
+    '合法将待办标记为完成的唯一方式', 'review_request(acceptance="acc_xxx", reply="你的回应内容", ...)',
+    'inbox_request(card="acc_xxx", reply="...", ...)', '严禁把任何真实密钥、Token 或密码明文写进卡片文本字段',
     // Historical session keyword search, prefer-continue, and exploration-summary reuse across different topics on the same chain
     '派单前必先按关键词检索项目历史会话，优先复用合适会话续话（不限于同主题）',
     'project_sessions(query="<模块/文件名/链路关键词>", include_archived=true)',
@@ -263,5 +266,50 @@ test('routingHint highest priority, project default agent/model/effort/mode, con
     '强模型并开启高思考档位',
   ]) {
     assert.ok(chief.includes(needle), `chief contract missing: ${needle}`)
+  }
+})
+
+test('both Chief (Super Agent) and Project Bot enforce manager role boundary: no task decisions or implementation methods, preserve boundary constraints, and coexist with historical exploration reuse', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const pbot = mod.projectBotContract('/srv/vault', {
+    projectId: 'prj_demo_1',
+    name: 'DemoProj',
+    slug: 'demo-proj',
+    docPath: 'projects/demo-proj',
+  })
+  const chiefRole = mod.roleInstructions('chief', '/srv/vault')
+  const pbotRole = mod.roleInstructions('project-bot', '/srv/vault', { name: 'DemoProj' })
+
+  const sharedBoundaryNeedles = [
+    '管理者权责边界：不做任务决策、不设计实施方法',
+    '给足任务背景',
+    '结果层面的完成标准',
+    '具体排查顺序、分析方法、技术选型与产出组织方式，全部由执行 Agent 结合现场自行决定',
+    '不要出现具体实施步骤',
+    '不要代定分析口径 / 指标公式 / 归因流程',
+    '不要硬规定产出文件清单或指定文件名',
+    '边界类约束必须保留（边界 ≠ 方法）',
+    '不动无关文件',
+    '不对外发送消息',
+    '不删数据',
+    '与历史会话探索复用的关系（并存不冲突）',
+  ]
+
+  for (const [label, text] of [['chief', chief], ['project-bot', pbot]] as const) {
+    for (const needle of sharedBoundaryNeedles) {
+      assert.ok(text.includes(needle), `${label} contract missing role boundary needle: ${needle}`)
+    }
+    assert.ok(!text.includes('拆解步骤'), `${label} contract must not instruct writing step-by-step plans into dispatches/todos`)
+  }
+
+  // Coexistence with Project Bot historical session keyword search & exploration reuse
+  assert.ok(pbot.includes('派单前必先按关键词检索项目历史会话'))
+  assert.ok(pbot.includes('历史探索摘要仅作客观背景参考，不限制执行 Agent 自行判断实施方法'))
+
+  // Both short roleInstructions mirror the same boundary consistently
+  for (const [label, text] of [['chief roleInstructions', chiefRole], ['project-bot roleInstructions', pbotRole]] as const) {
+    assert.ok(text.includes('不设计实施方法') || text.includes('不替执行 Agent 设计实施方法'), `${label} missing no-method rule`)
+    assert.ok(text.includes('不写具体步骤、分析口径或产出文件清单'), `${label} missing dispatch-content prohibition`)
+    assert.ok(text.includes('具体做法由执行 Agent 自行判断'), `${label} missing executor-autonomy rule`)
   }
 })

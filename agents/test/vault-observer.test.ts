@@ -1,7 +1,8 @@
 /** Native read of a guide must become a guide receipt even when the provider omits blank lines from its window. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { realpathSync } from 'node:fs'
@@ -112,4 +113,94 @@ test('tools/post-execute warns immediately via additionalContexts when an AGENTS
   assert.ok(Array.isArray(decision.additionalContexts) && decision.additionalContexts.length === 1)
   assert.match(decision.additionalContexts[0], /AGENTS\.md/)
   assert.match(decision.additionalContexts[0], /offset=6/)
+})
+
+test('whole-file write attaches lastSeen base from prior read and syncs Core mergedBodies back to disk', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-observer-base-')))
+  mkdirSync(join(root, 'projects'), { recursive: true })
+  const file = join(root, 'projects', 'anywhereai.md')
+  const v1 = '---\ntype: project\ncreated: 2026-12-01\n---\n# AnywhereAI\n\n## 现状\nv1\n\n## 待办\n- [ ] t0 <!-- todo:td_0 by=agent -->\n'
+  const v2Disk = v1.replace('- [ ] t0 <!-- todo:td_0 by=agent -->', '- [ ] t0 <!-- todo:td_0 by=agent -->\n- [ ] t1 <!-- todo:td_1 by=agent -->')
+  const staleWrite = v1.replace('v1', 'v1-edited')
+  const merged = v2Disk.replace('v1', 'v1-edited')
+  writeFileSync(file, v1)
+
+  let postExec: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  const ctx = { on: (name: string, fn: any) => { if (name === 'tools/post-execute') postExec = fn } }
+  const observed: any[] = []
+  mod.installVaultObserver(ctx, {
+    root,
+    emit: () => {},
+    requestObserve: async (payload: any) => {
+      observed.push(payload)
+      return { ok: true, accepted: 1, mergedPaths: ['projects/anywhereai'], mergedBodies: { 'projects/anywhereai': merged } }
+    },
+  })
+
+  // 1) Agent reads projects/anywhereai.md (v1)
+  await postExec!(
+    { name: 'read', callId: 'r-proj', agent: { id: 'pbot' } },
+    { isError: false, value: { path: file, lines: v1.split('\n').map((text, i) => ({ number: i + 1, text })) } },
+    async () => ({ kind: 'allow' }),
+  )
+
+  // 2) Concurrent tool appends todo t1 onto disk (v2Disk), then agent overwrites with stale whole-file `write`
+  writeFileSync(file, v2Disk)
+  writeFileSync(file, staleWrite)
+  const decision = await postExec!(
+    { name: 'write', callId: 'w-proj', agent: { id: 'pbot' } },
+    { isError: false, value: { path: file, operation: 'update', before: v2Disk, after: staleWrite } },
+    async () => ({ kind: 'allow' }),
+  ) as any
+
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].writes[0].path, 'projects/anywhereai')
+  assert.equal(observed[0].writes[0].body, staleWrite)
+  assert.equal(observed[0].writes[0].base_body, v1, 'whole-file write must use lastSeen read body, not overwritten disk before')
+  assert.equal(observed[0].writes[0].base_body_hash, createHash('sha256').update(v1).digest('hex'))
+  assert.equal(readFileSync(file, 'utf8'), merged, 'merged body from Core is synced back to disk')
+  assert.ok(Array.isArray(decision.additionalContexts) && decision.additionalContexts.some((c: string) => c.includes('三方合并')))
+})
+
+test('targeted edit carries exact result.value.before (and falls back to tools/pre-execute snapshot when before is omitted)', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-observer-edit-')))
+  mkdirSync(join(root, 'projects'), { recursive: true })
+  const file = join(root, 'projects', 'anywhereai.md')
+  const v1 = '---\ntype: project\ncreated: 2026-12-01\n---\n# AnywhereAI\n\n## 现状\nalpha\n'
+  const v2 = v1.replace('alpha', 'beta')
+  writeFileSync(file, v1)
+
+  let preExec: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  let postExec: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  const ctx = {
+    on: (name: string, fn: any) => {
+      if (name === 'tools/pre-execute') preExec = fn
+      if (name === 'tools/post-execute') postExec = fn
+    },
+  }
+  const observed: any[] = []
+  mod.installVaultObserver(ctx, {
+    root,
+    emit: () => {},
+    requestObserve: async (payload: any) => { observed.push(payload); return { ok: true, accepted: 1 } },
+  })
+
+  // Case A: edit without value.before -> falls back to pre-execute snapshot
+  const execA = { name: 'edit', callId: 'e-1', agent: { id: 'pbot' }, arguments: { file_path: file } }
+  await preExec!(execA, async () => ({ kind: 'allow' }))
+  writeFileSync(file, v2)
+  await postExec!(execA, { isError: false, value: { path: file } }, async () => ({ kind: 'allow' }))
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].writes[0].body, v2)
+  assert.equal(observed[0].writes[0].base_body, v1)
+  assert.equal(observed[0].writes[0].base_body_hash, createHash('sha256').update(v1).digest('hex'))
+
+  // Case B: edit with explicit value.before/after (even if disk already changed underneath)
+  const v3 = v2.replace('beta', 'gamma')
+  const execB = { name: 'edit', callId: 'e-2', agent: { id: 'pbot' }, arguments: { file_path: file } }
+  await postExec!(execB, { isError: false, value: { path: file, before: v2, after: v3 } }, async () => ({ kind: 'allow' }))
+  assert.equal(observed.length, 2)
+  assert.equal(observed[1].writes[0].body, v3)
+  assert.equal(observed[1].writes[0].base_body, v2)
+  assert.equal(observed[1].writes[0].base_body_hash, createHash('sha256').update(v2).digest('hex'))
 })

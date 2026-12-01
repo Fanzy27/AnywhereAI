@@ -18,8 +18,11 @@
   border-left: 1px solid var(--line-soft, var(--line));
 }
 .page.chat .orca-sidebar.orca-sidebar-expanded {
-  /* Leave the conversation 360px (it used to get 80px and wrap every word one character per line). */
-  width: min(980px, calc(100vw - var(--sidebar-w-compact) - var(--chat-list-w, 224px) - 360px));
+  /* Fullscreen sidebar mode hides the conversation pane and takes the full workspace width. */
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  border-left: 0;
 }
 
 .orca-sidebar-body {
@@ -543,6 +546,7 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -664,6 +668,7 @@
 
 .orca-fe-preview-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   display: flex;
@@ -1328,13 +1333,18 @@
   gap: 8px;
   height: 32px;
   min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
   flex: none;
   padding: 0 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-top: 1px solid var(--line-soft, var(--line));
   background: var(--surface);
   font-size: 11px;
   color: var(--text-3);
 }
+.orca-viewer-bar::-webkit-scrollbar { display: none; }
 .orca-viewer-group {
   display: inline-flex;
   align-items: center;
@@ -1388,12 +1398,16 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
 .orca-pdf-stage {
   position: relative;
   flex: 1;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   background: color-mix(in srgb, var(--surface-2, var(--bg)) 72%, var(--line));
@@ -1405,10 +1419,22 @@
   position: absolute;
   inset: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   outline: none;
   padding: 8px 0;
+  color-scheme: inherit;
 }
-.orca-pdf-scroller .pdfViewer .page {
+/* Isolate PDF.js `.page` elements from AnywhereAI's global `.page` rules (`shell.css` max-width: 1040px,
+ * padding: var(--s6), display: flex, gap; `phone.css` padding) so high-magnification pages keep their
+ * exact intrinsic aspect ratio and canvas/textLayer alignment. */
+.orca-pdf-shell .orca-pdf-scroller .pdfViewer .page,
+.orca-pdf-shell .orca-pdf-scroller .pdfViewer.removePageBorders .page {
+  display: block;
+  box-sizing: content-box;
+  max-width: none;
+  min-width: 0;
+  padding: 0;
+  gap: 0;
   margin: 0 auto 10px auto;
   border: none;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
@@ -1791,6 +1817,7 @@
 .orca-modal-preview {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   height: min(74vh, 680px);
   min-height: 360px;
   margin: -6px -4px 0;

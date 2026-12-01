@@ -19,7 +19,8 @@ import { browserAvailable } from '../../lib/browserNative'
 import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
 import { baseName } from './model'
-import type { DirEntry, InspectorStore, OpenFile } from './useInspector'
+import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
+import { errText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
 import { RichFilePreview } from './viewers/RichFilePreview'
 
@@ -88,9 +89,10 @@ interface TreeRow {
 }
 
 /** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
-function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: OpenFile }) {
+export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
   const t = useT()
   const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
+  const fileKey = openFileKey(file)
   const classified = useMemo(() => classifyFileKind(file.path, file.mimeType), [file.path, file.mimeType])
   const effectiveKind = file.viewerKind ?? classified.kind
   const canToggleSource = hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0
@@ -100,46 +102,50 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
   // Reset to Preview when switching files; jump straight to Source when a specific line is requested on dual-mode text.
   useEffect(() => {
     setViewMode(file.line !== undefined && canToggleSource ? 'source' : 'preview')
-  }, [file.path, file.line, canToggleSource])
+  }, [fileKey, file.line, canToggleSource])
 
   const hasRenderablePayload = Boolean(file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary')
 
   return (
-    <div className="cx-file-view orca-fe-preview" data-path={file.path} data-source={file.source}>
+    <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
       <div className="orca-fe-preview-bar">
-        <button
-          type="button"
-          className="orca-fe-back-btn"
-          onClick={() => store.setActiveFile(null)}
-          aria-label={t('wb.fe.backToTree')}
-          title={t('wb.fe.backToTree')}
-        >
-          <ChevronLeft size={14} aria-hidden />
-          <span>{t('wb.act.explorer')}</span>
-        </button>
+        {!hideBack && (
+          <button
+            type="button"
+            className="orca-fe-back-btn"
+            onClick={() => store.setActiveFile(null)}
+            aria-label={t('wb.fe.backToTree')}
+            title={t('wb.fe.backToTree')}
+          >
+            <ChevronLeft size={14} aria-hidden />
+            <span>{t('wb.act.explorer')}</span>
+          </button>
+        )}
 
         <div className="orca-fe-open-pills" role="tablist" aria-label={t('insp.files.list')}>
           {store.files.map((item) => {
-            const active = item.path === file.path
-            const name = baseName(item.path)
+            const itemKey = openFileKey(item)
+            const active = itemKey === fileKey
+            const name = item.title?.trim() || baseName(item.path)
+            const tip = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
             return (
-              <span key={item.path} className={cx('orca-fe-pill', active && 'is-active')}>
+              <span key={itemKey} className={cx('orca-fe-pill', active && 'is-active')}>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  title={item.path}
+                  title={tip}
                   className="orca-fe-pill-main"
-                  onClick={() => store.setActiveFile(item.path)}
+                  onClick={() => store.setActiveFile(itemKey)}
                 >
-                  <FileTypeIcon name={name} size={12} />
+                  <FileTypeIcon name={baseName(item.path)} size={12} />
                   <span>{name}</span>
                 </button>
                 <button
                   type="button"
                   className="orca-fe-pill-x"
                   aria-label={t('insp.files.close', { name })}
-                  onClick={() => store.closeFile(item.path)}
+                  onClick={() => store.closeFile(itemKey)}
                 >
                   <X size={11} aria-hidden />
                 </button>
@@ -167,7 +173,7 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
             aria-label={t('wb.fe.refresh')}
             title={t('wb.fe.refresh')}
             disabled={file.loading}
-            onClick={() => store.reloadFile(file.path)}
+            onClick={() => store.reloadFile(fileKey)}
           >
             <RefreshCw size={12} className={cx(file.loading && 'cx-spin')} aria-hidden />
           </button>
@@ -177,7 +183,7 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
             className="orca-icon-btn"
             aria-label={t('wb.preview.download')}
             title={t('wb.preview.download')}
-            onClick={() => { void store.downloadFile(file.path) }}
+            onClick={() => { void store.downloadFile(fileKey) }}
           >
             <Download size={13} aria-hidden />
           </button>
@@ -186,6 +192,9 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
 
       <div className="orca-fe-preview-meta">
         <div className="orca-fe-preview-path-row">
+          {file.deviceName && (
+            <span className="orca-fe-size-pill" title={file.deviceId}>{file.deviceName}</span>
+          )}
           <span className="orca-fe-preview-path" title={file.path}>
             {file.path}
             {file.line !== undefined ? `:${file.line}` : ''}
@@ -195,11 +204,13 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
             {sourceLabel(file, t)}
           </span>
         </div>
-        {file.description && file.source === 'agent' && (
+        {file.description && (
           <p className="orca-fe-preview-desc">{file.description}</p>
         )}
         {file.error && !hasRenderablePayload && (
-          <p className="orca-fe-preview-err" role="alert">{t('insp.files.unreadable')}</p>
+          <p className="orca-fe-preview-err" role="alert">
+            {file.error === 'E_FILE_UNREADABLE' ? t('insp.files.unreadable') : `${t('insp.files.unreadable')}（${errText(t, file.error)}）`}
+          </p>
         )}
       </div>
 
@@ -221,8 +232,12 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
               truncated={file.truncated}
               line={file.line}
               viewMode={viewMode}
-              onDownload={() => { void store.downloadFile(file.path) }}
-              onOpenLinkedFile={store.openFile}
+              onDownload={() => { void store.downloadFile(fileKey) }}
+              onOpenLinkedFile={(req) => store.openFile({
+                ...req,
+                ...(file.deviceId ? { deviceId: file.deviceId } : {}),
+                ...(file.deviceName ? { deviceName: file.deviceName } : {}),
+              })}
               onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
             />
           )}
@@ -319,12 +334,13 @@ export function FilesTab({
   }, [store.changes])
 
   const latestPresented = useMemo(() => {
-    const byPath = new Map<string, (typeof store.presented)[number]>()
+    const byKey = new Map<string, (typeof store.presented)[number]>()
     for (const item of store.presented) {
-      const prev = byPath.get(item.path)
-      if (!prev || item.at >= prev.at) byPath.set(item.path, item)
+      const k = openFileKey(item)
+      const prev = byKey.get(k)
+      if (!prev || item.at >= prev.at) byKey.set(k, item)
     }
-    return [...byPath.values()]
+    return [...byKey.values()]
   }, [store.presented])
 
   const jumpToRoot = useCallback((nextPath: string) => {
@@ -448,12 +464,15 @@ export function FilesTab({
   const filteredPresented = useMemo(() => {
     if (!query) return latestPresented
     return latestPresented.filter((item) =>
-      item.path.toLowerCase().includes(query) || (item.description?.toLowerCase().includes(query) ?? false),
+      item.path.toLowerCase().includes(query)
+      || (item.title?.toLowerCase().includes(query) ?? false)
+      || (item.deviceName?.toLowerCase().includes(query) ?? false)
+      || (item.description?.toLowerCase().includes(query) ?? false),
     )
   }, [latestPresented, query])
 
   // If a file is actively selected in preview, show the clean Orca File Preview pane.
-  const activeFile = store.activePath ? store.files.find((file) => file.path === store.activePath) : undefined
+  const activeFile = store.activePath ? store.files.find((file) => openFileKey(file) === store.activePath) : undefined
   if (activeFile) {
     return <OrcaFilePreviewPane store={store} file={activeFile} />
   }
@@ -643,19 +662,21 @@ export function FilesTab({
             {(viewMode === 'delivered' || deliveredOpen) && (
               <ul className="orca-fe-delivered-list" role="list">
                 {filteredPresented.map((item) => {
-                  const name = baseName(item.path)
+                  const itemKey = openFileKey(item)
+                  const name = item.title?.trim() || baseName(item.path)
+                  const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
                   return (
-                    <li key={`${item.toolId}:${item.path}`}>
+                    <li key={`${item.toolId}:${itemKey}`}>
                       <button
                         type="button"
                         className="orca-fe-delivered-row"
-                        title={item.path}
-                        onClick={() => store.openPresented(item.path)}
+                        title={pathHint}
+                        onClick={() => store.openPresented(itemKey)}
                       >
-                        <FileTypeIcon name={name} size={14} />
+                        <FileTypeIcon name={baseName(item.path)} size={14} />
                         <span className="orca-fe-delivered-main">
                           <span className="orca-fe-delivered-name">{name}</span>
-                          <span className="orca-fe-delivered-path">{item.path}</span>
+                          <span className="orca-fe-delivered-path">{pathHint}</span>
                           {item.description !== undefined && (
                             <span className="orca-fe-delivered-desc">{item.description}</span>
                           )}
@@ -688,24 +709,26 @@ export function FilesTab({
             {openEditorsOpen && (
               <ul className="orca-fe-open-list" role="list">
                 {store.files.map((item) => {
-                  const name = baseName(item.path)
+                  const itemKey = openFileKey(item)
+                  const name = item.title?.trim() || baseName(item.path)
+                  const pathHint = item.deviceName ? `${item.deviceName} · ${item.path}` : item.path
                   return (
-                    <li key={item.path} className="orca-fe-open-item">
+                    <li key={itemKey} className="orca-fe-open-item">
                       <button
                         type="button"
                         className="orca-fe-open-row"
-                        title={item.path}
-                        onClick={() => store.setActiveFile(item.path)}
+                        title={pathHint}
+                        onClick={() => store.setActiveFile(itemKey)}
                       >
-                        <FileTypeIcon name={name} size={14} />
+                        <FileTypeIcon name={baseName(item.path)} size={14} />
                         <span className="orca-fe-row-name">{name}</span>
-                        <span className="orca-fe-row-hint">{item.path}</span>
+                        <span className="orca-fe-row-hint">{pathHint}</span>
                       </button>
                       <button
                         type="button"
                         className="orca-fe-open-close"
                         aria-label={t('insp.files.close', { name })}
-                        onClick={() => store.closeFile(item.path)}
+                        onClick={() => store.closeFile(itemKey)}
                       >
                         <X size={11} aria-hidden />
                       </button>

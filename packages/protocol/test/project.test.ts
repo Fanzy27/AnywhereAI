@@ -17,8 +17,8 @@ import {
 } from '../src/index.ts'
 
 describe('@anywhereai/protocol project mechanism schemas', () => {
-  test('PROJECT_BOT_TOOLS has the exact 18 tool names and mcp__anywhere__ counterparts', () => {
-    assert.equal(PROJECT_BOT_TOOLS.length, 18)
+  test('PROJECT_BOT_TOOLS has the exact 19 tool names and mcp__anywhere__ counterparts', () => {
+    assert.equal(PROJECT_BOT_TOOLS.length, 19)
     assert.deepEqual([...PROJECT_BOT_TOOLS], [
       'project_board',
       'project_sessions',
@@ -35,17 +35,19 @@ describe('@anywhereai/protocol project mechanism schemas', () => {
       'agent_stop',
       'proposal_create',
       'review_request',
+      'inbox_request',
       'project_status_update',
       'project_todo_add',
       'project_escalate',
     ])
-    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 18)
+    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 19)
     assert.equal(PROJECT_BOT_MCP_TOOLS[0], 'mcp__anywhere__project_board')
     assert.equal(PROJECT_BOT_MCP_TOOLS[2], 'mcp__anywhere__device_tools')
     assert.equal(PROJECT_BOT_MCP_TOOLS[3], 'mcp__anywhere__device_call')
     assert.equal(PROJECT_BOT_MCP_TOOLS[9], 'mcp__anywhere__agent_ask')
     assert.equal(PROJECT_BOT_MCP_TOOLS[14], 'mcp__anywhere__review_request')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[17], 'mcp__anywhere__project_escalate')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[15], 'mcp__anywhere__inbox_request')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[18], 'mcp__anywhere__project_escalate')
   })
 
   test('CreateProjectInputSchema defaults autonomyMode=auto_low_risk and defaultPermission=full', () => {

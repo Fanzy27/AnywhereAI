@@ -781,8 +781,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       installed: a.installed,
       ...(a.path ? { path: a.path } : {}),
       selected: (data.agentIds ?? []).includes(a.id),
-      readiness: a.installed ? 'ready' : 'unavailable',
-      configured: a.installed,
+      readiness: !a.installed ? 'unavailable' : a.signedIn === 'no' ? 'needs_login' : 'ready',
+      configured: a.installed && a.signedIn !== 'no',
+      ...(a.signedIn && a.signedIn !== 'unknown' ? { signedIn: a.signedIn } : {}),
       transport: 'acp',
       ...(a.custom ? { custom: true } : {}),
       ...(a.loginHint ? { loginHint: a.loginHint } : {}),
@@ -1173,7 +1174,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const scans = await scanAgents();
     if (i.ids.some((id) => !scans.find((s) => s.id === id && s.installed)))
       throw new Error("E_AGENT_UNAVAILABLE");
+    const prevIds = Array.isArray(data.agentIds) ? [...data.agentIds] : [];
     data.agentIds = [...new Set(data.model ? ['dsh', ...i.ids] : i.ids)];
+    const removedIds = prevIds.filter((id) => id !== 'dsh' && !data.agentIds.includes(id));
     data.nativeAgents ??= {};
     for (const id of i.ids.filter(id => id === 'claude' || id === 'codex')) {
       const native = nativeAgentConfig(app.getPath('home'), id);
@@ -1182,6 +1185,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     save();
     const manager = await getManager();
     await stopManager();
+    for (const removedId of removedIds) {
+      try { manager.resetDiscoveryAgent?.(removedId); } catch {}
+    }
     currentAdapters = await adapters();
     if (data.device) { await manager.start(); await waitOnline(manager); }
     else if (data.mode === "remote") throw new Error("E_PAIRING_REQUIRED");
@@ -1201,9 +1207,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (data.nativeAgents) delete data.nativeAgents[id];
     save();
     await stopManager();
+    const manager = await getManager();
+    try { manager.resetDiscoveryAgent?.(id); } catch {}
     currentAdapters = await adapters();
     if (data.device) {
-      const manager = await getManager();
       await manager.start();
       await waitOnline(manager);
       return { status: manager.status(), agents: await scanAgents() };
@@ -1238,9 +1245,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     save();
     if (wasConnected) {
       await stopManager();
+      const manager = await getManager();
+      try { manager.resetDiscoveryAgent?.(id); } catch {}
       currentAdapters = await adapters();
       if (data.device) {
-        const manager = await getManager();
         await manager.start();
         await waitOnline(manager);
       }

@@ -43,7 +43,7 @@ export function resolveComposerModeState(input: {
       const readPref = ['read-only', 'readonly', 'plan', 'default', 'ask', 'approve']
       activeModeId = readPref.find((id) => list.some((m) => m.id === id)) ?? list[0]!.id
     } else {
-      const writePref = ['auto', 'acceptEdits', 'workspace-write', 'accept-edits', 'autoEdit', 'default']
+      const writePref = ['auto', 'acceptEdits', 'workspace-write', 'accept-edits', 'autoEdit', 'agent', 'default']
       activeModeId = writePref.find((id) => list.some((m) => m.id === id)) ?? list[0]!.id
     }
   } else {
@@ -57,6 +57,8 @@ export function resolveComposerModeState(input: {
       activeModeId = 'acceptEdits'
     } else if (list.some((m) => m.id === 'accept-edits')) {
       activeModeId = 'accept-edits'
+    } else if (list.some((m) => m.id === 'agent')) {
+      activeModeId = 'agent'
     } else if (list.some((m) => m.id === 'default')) {
       activeModeId = 'default'
     } else {
@@ -145,9 +147,12 @@ export function modeLabelKeyOf(mode: AgentModeDecl): string | undefined {
     case 'smart_approve':
     case 'auto-medium':
       return 'cx.mode.auto'
+    case 'agent':
+      return 'cx.mode.agent'
     case 'code':
       return 'cx.mode.code'
     case 'ask':
+      return /q&a|no edits|read-only/i.test(mode.description ?? '') ? 'cx.mode.ask' : 'cx.mode.askBeforeEdits'
     case 'approve':
       return 'cx.mode.askBeforeEdits'
     case 'architect':
@@ -195,9 +200,12 @@ export function modeDescKeyOf(mode: AgentModeDecl): string | undefined {
     case 'smart_approve':
     case 'auto-medium':
       return 'cx.mode.auto.desc'
+    case 'agent':
+      return 'cx.mode.agent.desc'
     case 'code':
       return 'cx.mode.code.desc'
     case 'ask':
+      return /q&a|no edits|read-only/i.test(mode.description ?? '') ? 'cx.mode.ask.desc' : 'cx.mode.askBeforeEdits.desc'
     case 'approve':
       return 'cx.mode.askBeforeEdits.desc'
     case 'architect':

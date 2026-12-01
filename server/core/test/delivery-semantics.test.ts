@@ -168,6 +168,19 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
       }
       return { sessionId: p.sessionId, inputId: p.inputId, landed: 'queue', queued: true, mode: 'queue' }
     })
+    const queueSteers: Array<{ sessionId: string; inputId: string; stopIfUnsupported?: boolean }> = []
+    dev.handlers.set('node.session.queue_steer', (p: any) => {
+      queueSteers.push(p)
+      const agentId = sessionAgents.get(p.sessionId)
+      const canSteer = agentId === 'claude' || agentId === 'codex'
+      if (canSteer) {
+        return { steered: true, landed: 'steer', interrupted: true, queue: { sessionId: p.sessionId, revision: 1, items: [] } }
+      }
+      if (p.stopIfUnsupported === true) {
+        return { steered: true, landed: 'stop_and_send', interrupted: true, stopAndSent: true, queue: { sessionId: p.sessionId, revision: 1, items: [] } }
+      }
+      return { steered: false, code: 'unsupported' }
+    })
     dev.handlers.set('node.session.fork', (p: any) => {
       forks.push(p)
       return { forkRef: 'fork_' + p.sessionId }
@@ -326,7 +339,26 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     assert.equal((await env.hub.store.require('ses_agy_user')).last_seq, seqBeforeAsk, 'ask never writes to main timeline')
 
     // 4) REST API on Claude & Codex (steer=true) running sessions:
-    //  4a) Claude interrupt -> real steer
+    //  4-default) Omitting mode & when while running defaults to QUEUE (never auto-interrupts even on steer=true!)
+    const restClaudeDefault = await env.http('POST', '/api/v1/sessions/ses_claude_run/messages', {
+      body: { text: 'follow up after current turn by default', clientMessageId: 'cm_cl_default_q' },
+    })
+    assert.equal(restClaudeDefault.status, 202)
+    assert.equal(restClaudeDefault.body.landed, 'queue')
+    assert.equal(restClaudeDefault.body.mode, 'queue')
+    assert.equal(sends.at(-1)?.when, 'after_turn')
+
+    //  4-steer-queued) Explicit interrupt on a queued item via /queue/:inputId/steer supports stopIfUnsupported for steer=false
+    const steerAgyQueued = await env.http('POST', '/api/v1/sessions/ses_agy_user/queue/11111111-1111-4111-8111-111111111111/steer', {
+      body: { stopIfUnsupported: true },
+    })
+    assert.equal(steerAgyQueued.status, 200)
+    assert.equal(steerAgyQueued.body.steered, true)
+    assert.equal(steerAgyQueued.body.landed, 'stop_and_send')
+    assert.equal(steerAgyQueued.body.stopAndSent, true)
+    assert.equal(queueSteers.at(-1)?.stopIfUnsupported, true)
+
+    //  4a) Claude explicit interrupt -> real steer
     const restClaudeInt = await env.http('POST', '/api/v1/sessions/ses_claude_run/messages', {
       body: { text: 'switch to plan B immediately', mode: 'interrupt', clientMessageId: 'cm_cl_int_1' },
     })
@@ -355,19 +387,30 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     assert.equal(asks.length, 1)
     assert.equal((await env.hub.store.require('ses_codex_run')).last_seq, seqCodexBefore)
 
-    // 5) Project Bot (项目管家) MCP scenarios (the original reported bug!):
-    //  5a) Project Bot sends reminder to running Antigravity WITHOUT explicit queue (default when='now') -> E_INTERRUPT_UNSUPPORTED (NO silent queuing!)
+    // 5) Inter-agent MCP tools: two clear tools — side-channel `agent_ask` & queue-only `agent_send`:
+    //  5a) Default agent_send to running Antigravity queues cleanly without interrupting and returns an agent_stop hint
     const botAgyDefault = await mcpCall(env, botToken, 'agent_send', {
       session: 'ses_agy_chief',
-      message: '提醒：请顺手检查边界条件',
+      message: '这一轮结束后再检查边界条件',
       request_id: 'bot_agy_default_1',
     })
-    assert.equal(botAgyDefault.ok, false)
-    assert.equal(botAgyDefault.code, 'E_INTERRUPT_UNSUPPORTED')
-    assert.deepEqual((botAgyDefault.details as any).supported_modes, ['queue', 'ask'])
-    assert.equal((botAgyDefault.details as any).can_stop_and_send, true)
+    assert.equal(botAgyDefault.ok, true, JSON.stringify(botAgyDefault))
+    assert.equal(botAgyDefault.landed, 'queue')
+    assert.equal(botAgyDefault.mode, 'queue')
+    assert.match(String(botAgyDefault.hint ?? ''), /agent_stop/)
 
-    //  5b) Project Bot sends explicit mode='interrupt' to running Antigravity -> E_INTERRUPT_UNSUPPORTED
+    //  5b) Default agent_send to running Claude (even steer=true!) is ALSO queue-only and never interrupts
+    const botClaudeDefault = await mcpCall(env, botToken, 'agent_send', {
+      session: 'ses_claude_run',
+      message: '完成后顺手跑一下类型检查',
+      request_id: 'bot_claude_default_1',
+    })
+    assert.equal(botClaudeDefault.ok, true, JSON.stringify(botClaudeDefault))
+    assert.equal(botClaudeDefault.landed, 'queue')
+    assert.equal(botClaudeDefault.mode, 'queue')
+    assert.equal(sends.at(-1)?.when, 'after_turn')
+
+    //  5c) Passing interrupt flags (mode='interrupt', when='interrupt', or stop_and_send=true) to agent_send is rejected with E_VALIDATION instructing agent_stop first
     const botAgyInt = await mcpCall(env, botToken, 'agent_send', {
       session: 'ses_agy_chief',
       message: '请立即打断',
@@ -375,44 +418,41 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
       request_id: 'bot_agy_int_1',
     })
     assert.equal(botAgyInt.ok, false)
-    assert.equal(botAgyInt.code, 'E_INTERRUPT_UNSUPPORTED')
+    assert.equal(botAgyInt.code, 'E_VALIDATION')
+    assert.match(String(botAgyInt.message ?? ''), /agent_stop/)
 
-    //  5c) Project Bot sends explicit mode='queue' (after_turn) to running Antigravity -> succeeds cleanly!
-    const botAgyQueue = await mcpCall(env, botToken, 'agent_send', {
-      session: 'ses_agy_chief',
-      message: '这一轮结束后再跑下测试',
-      mode: 'queue',
-      request_id: 'bot_agy_q_1',
-    })
-    assert.equal(botAgyQueue.ok, true, JSON.stringify(botAgyQueue))
-    assert.equal(botAgyQueue.landed, 'queue')
-    assert.equal(botAgyQueue.mode, 'queue')
-
-    //  5d) Project Bot sends explicit stop_and_send=true on Chief-started Antigravity -> succeeds with stop_and_sent=true
     const botAgyStopSend = await mcpCall(env, botToken, 'agent_send', {
       session: 'ses_agy_chief',
       message: '停掉当前轮，先修 P0',
-      mode: 'interrupt',
       stop_and_send: true,
       request_id: 'bot_agy_ss_1',
     })
-    assert.equal(botAgyStopSend.ok, true, JSON.stringify(botAgyStopSend))
-    assert.equal(botAgyStopSend.stop_and_sent, true)
-    assert.equal(botAgyStopSend.interrupted, true)
+    assert.equal(botAgyStopSend.ok, false)
+    assert.equal(botAgyStopSend.code, 'E_VALIDATION')
+    assert.match(String(botAgyStopSend.message ?? ''), /agent_stop/)
 
-    //  5e) Project Bot CANNOT use stop_and_send=true to forcibly kill a USER-started Antigravity session
-    const botAgyUserStopSend = await mcpCall(env, botToken, 'agent_send', {
-      session: 'ses_agy_user',
-      message: '强停用户会话',
-      mode: 'interrupt',
-      stop_and_send: true,
-      request_id: 'bot_agy_user_ss_1',
+    const botWhenInterrupt = await mcpCall(env, botToken, 'agent_send', {
+      session: 'ses_claude_run',
+      message: '立即切方案',
+      when: 'interrupt',
+      request_id: 'bot_claude_when_int_1',
     })
-    assert.equal(botAgyUserStopSend.ok, false)
-    assert.equal(botAgyUserStopSend.code, 'E_INTERRUPT_UNSUPPORTED')
-    assert.equal((botAgyUserStopSend.details as any).can_stop_and_send, false)
+    assert.equal(botWhenInterrupt.ok, false)
+    assert.equal(botWhenInterrupt.code, 'E_VALIDATION')
+    assert.match(String(botWhenInterrupt.message ?? ''), /agent_stop/)
 
-    //  5f) Project Bot uses agent_ask on its own running Antigravity session -> read-only digest succeeds, zero timeline change
+    //  5d) Explicit when='when_idle' on agent_send queues with when_idle cleanly
+    const botAgyIdleQueue = await mcpCall(env, botToken, 'agent_send', {
+      session: 'ses_agy_chief',
+      message: '空闲后再跑回归测试',
+      when: 'when_idle',
+      request_id: 'bot_agy_idle_1',
+    })
+    assert.equal(botAgyIdleQueue.ok, true, JSON.stringify(botAgyIdleQueue))
+    assert.equal(botAgyIdleQueue.landed, 'queue')
+    assert.equal(sends.at(-1)?.when, 'when_idle')
+
+    //  5e) Project Bot uses side-channel agent_ask on its own running Antigravity session -> read-only digest succeeds, zero timeline change
     const botAskOwn = await mcpCall(env, botToken, 'agent_ask', {
       session: 'ses_agy_chief',
       question: '现在做到哪一步了？',
@@ -422,7 +462,7 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     assert.equal(botAskOwn.ok, true, JSON.stringify(botAskOwn))
     assert.equal(botAskOwn.mode_used, 'digest')
 
-    //  5g) Project Bot CANNOT agent_ask another project's session -> E_FORBIDDEN
+    //  5f) Project Bot CANNOT agent_ask another project's session -> E_FORBIDDEN
     const botAskCross = await mcpCall(env, botToken, 'agent_ask', {
       session: 'ses_other_proj',
       question: '偷看别的项目',
@@ -431,18 +471,6 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     })
     assert.equal(botAskCross.ok, false)
     assert.equal(botAskCross.code, 'E_FORBIDDEN')
-
-    //  5h) Project Bot sends mode='interrupt' to running Claude (steer=true) -> real steer succeeds!
-    const botClaudeInt = await mcpCall(env, botToken, 'agent_send', {
-      session: 'ses_claude_run',
-      message: '请立即切到新方案',
-      mode: 'interrupt',
-      request_id: 'bot_claude_int_1',
-    })
-    assert.equal(botClaudeInt.ok, true, JSON.stringify(botClaudeInt))
-    assert.equal(botClaudeInt.landed, 'steer')
-    assert.equal(botClaudeInt.interrupted, true)
-    assert.equal(botClaudeInt.mode, 'interrupt')
 
     // 6) Existing wake / project_dispatch pipeline to a busy steer=false Project Bot still works seamlessly!
     if (project1.botSessionId) {

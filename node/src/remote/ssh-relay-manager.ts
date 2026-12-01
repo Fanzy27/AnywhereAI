@@ -17,6 +17,7 @@ import { fileTokenStore, type TokenStore } from '../link/token-store.ts'
 import { createRegisteredAdapter } from '../adapters/registry.ts'
 import { getAcpAgentSpec, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import { readJsonFile, writeFileAtomic } from '../fsutil.ts'
+import { DiscoveryBaselineStore } from '../discovery/baseline.ts'
 import { SshTransport, validateSshTarget, type RemoteHostProbeResult, type SshTargetConfig } from './ssh-transport.ts'
 import { buildRemoteDeviceTools, createRemoteAttachmentStager, createRemoteDiscoveryBridge, createRemoteFsBridge, RemoteTerminalRegistry } from './ssh-remote-fs.ts'
 
@@ -148,6 +149,16 @@ export class SshRelayManager {
     })
   }
 
+  private resetRelayDiscoveryAgents(relayId: string, removedAgentIds: readonly string[]): void {
+    if (removedAgentIds.length === 0) return
+    const act = this.active.get(relayId)
+    const baseline = act?.node.discoveryBaseline
+      ?? new DiscoveryBaselineStore(join(this.o.stateDir, 'hosts', relayId, 'discovery-baseline.json'))
+    for (const aid of removedAgentIds) {
+      baseline.resetAgent(aid)
+    }
+  }
+
   private tokenStoreFor(relayId: string): TokenStore {
     const dir = join(this.o.stateDir, 'hosts', relayId)
     mkdirSync(dir, { recursive: true })
@@ -246,9 +257,12 @@ export class SshRelayManager {
       if (validated.port !== undefined) existing.port = validated.port
       if (validated.identityFile) existing.identityFile = validated.identityFile
       if (validated.sshConfigPath) existing.sshConfigPath = validated.sshConfigPath
+      const prevAgents = [...existing.agents]
       existing.agents = input.replaceAgents === true
         ? requestedAgents
         : [...new Set([...existing.agents, ...requestedAgents])]
+      const removedAgents = prevAgents.filter((aid) => !existing.agents.includes(aid))
+      if (removedAgents.length > 0) this.resetRelayDiscoveryAgents(existing.id, removedAgents)
       if (input.autoConnect !== undefined) existing.autoConnect = input.autoConnect
       if (input.lastProbe) existing.lastProbe = input.lastProbe
       this.saveProfiles()
@@ -288,8 +302,10 @@ export class SshRelayManager {
       ...(patch.autoConnect !== undefined ? { autoConnect: patch.autoConnect } : {}),
     }
     validateSshTarget(this.toTarget(next))
+    const removedAgents = cur.agents.filter((aid) => !next.agents.includes(aid))
     this.profiles[idx] = next
     this.saveProfiles()
+    if (removedAgents.length > 0) this.resetRelayDiscoveryAgents(id, removedAgents)
     return this.list().find((x) => x.id === id)!
   }
 

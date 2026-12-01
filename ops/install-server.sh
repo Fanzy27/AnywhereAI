@@ -232,6 +232,31 @@ if [ -n "$CHIEF_BUNDLE" ]; then
       fi
     fi
   fi
+  # Ensure Linux @img/sharp native binaries are present for multimodal image decoding (macOS bundles only carry darwin-arm64).
+  if [ "$DRY_RUN" = 0 ] && [ -f "$CHIEF_DIR/node_modules/sharp/package.json" ]; then
+    SHARP_PKG_DIR="$CHIEF_DIR/node_modules/@img/sharp-linux-$ARCH"
+    if [ ! -d "$SHARP_PKG_DIR/lib" ]; then
+      SHARP_VER=$("$NODE_BIN" -e 'try{const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));const k="@img/sharp-linux-"+process.argv[2];console.log((p.optionalDependencies&&p.optionalDependencies[k])||p.version||"")}catch{}' "$CHIEF_DIR/node_modules/sharp/package.json" "$ARCH" 2>/dev/null || true)
+      VIPS_VER=$("$NODE_BIN" -e 'try{const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));const k="@img/sharp-libvips-linux-"+process.argv[2];console.log((p.optionalDependencies&&p.optionalDependencies[k])||"")}catch{}' "$CHIEF_DIR/node_modules/sharp/package.json" "$ARCH" 2>/dev/null || true)
+      if [ -n "$SHARP_VER" ]; then
+        SHARP_TMP=$(mktemp -d)
+        SHARP_TGZ=$(cd "$SHARP_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@img/sharp-linux-$ARCH@$SHARP_VER" --silent 2>/dev/null | tail -n 1 || true)
+        if [ -n "$SHARP_TGZ" ] && [ -f "$SHARP_TMP/$SHARP_TGZ" ]; then
+          mkdir -p "$SHARP_PKG_DIR"
+          tar -xzf "$SHARP_TMP/$SHARP_TGZ" -C "$SHARP_PKG_DIR" --strip-components=1 2>/dev/null || true
+        fi
+        if [ -n "$VIPS_VER" ]; then
+          VIPS_PKG_DIR="$CHIEF_DIR/node_modules/@img/sharp-libvips-linux-$ARCH"
+          VIPS_TGZ=$(cd "$SHARP_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@img/sharp-libvips-linux-$ARCH@$VIPS_VER" --silent 2>/dev/null | tail -n 1 || true)
+          if [ -n "$VIPS_TGZ" ] && [ -f "$SHARP_TMP/$VIPS_TGZ" ]; then
+            mkdir -p "$VIPS_PKG_DIR"
+            tar -xzf "$SHARP_TMP/$VIPS_TGZ" -C "$VIPS_PKG_DIR" --strip-components=1 2>/dev/null || true
+          fi
+        fi
+        rm -rf "$SHARP_TMP"
+      fi
+    fi
+  fi
   run ln -sfn "$CHIEF_DIR" "$ROOT/chief/current"
   [ "$DRY_RUN" = 1 ] || chown -R "$SERVICE_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
   say "chief runtime installed; set $STATE_DIR/chief.env (AA_HUB_URL/AA_HOME/model) and enable anywhereai-chief"

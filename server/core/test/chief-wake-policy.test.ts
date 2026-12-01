@@ -288,6 +288,66 @@ test('wake reliability regressions: cross-target cap isolation, per-project esca
     const tzResp = await env.http('GET', '/api/v1/proactivity', { token: pPair.deviceToken })
     assert.equal(tzResp.status, 200)
     assert.equal(tzResp.body.settings?.timezone, 'Asia/Shanghai')
+
+    // 6) ALL system messages to Super Agent (even priority >= 80: acceptance_decided 90, reminder_due 80, critical task_candidate 90)
+    //    must queue while Super Agent is running, waiting_user, or draining queued user inputs, and drain immediately once idle!
+    await env.db.query(
+      `INSERT INTO sessions(id,agent_id,state,kind,worker,title,privacy,created_at,last_at,queued_count)
+       VALUES('ses_chief_live','chief','running','normal',false,'Anywhere','normal',$1,$1,0)`,
+      [dayNow],
+    )
+    const accWakeId = await wakes.enqueue({ kind: 'acceptance_decided', priority: 90, text: 'user accepted card', dedupeKey: 'chief-busy-acc' })
+    const remWakeId = await wakes.enqueue({ kind: 'reminder_due', priority: 80, text: 'meeting in 5m', dedupeKey: 'chief-busy-rem' })
+    const critWakeId = await wakes.enqueue({ kind: 'task_candidate', priority: 90, text: 'P0 incident', dedupeKey: 'chief-busy-crit', payload: { urgency: 'critical', forceRetry: true } })
+    assert.ok(accWakeId && remWakeId && critWakeId)
+
+    // While running: NONE of the wakes may claim; daily-digest/run also defers cleanly
+    assert.equal(await wakes.claim({ targetAgentId: null }), undefined, 'running Super Agent must queue ALL incoming system wakes regardless of priority')
+    const dailyBusy = await env.http('POST', '/api/v1/daily-digest/run', { token: pPair.deviceToken })
+    assert.equal(dailyBusy.status, 200)
+    assert.equal(dailyBusy.body.ok, false)
+    assert.equal(dailyBusy.body.deferred, true)
+    assert.equal(dailyBusy.body.reason, 'chief_busy')
+
+    // Verify busy-deferred flag is recorded and attempts remained 0
+    const accRow = (await env.db.query<{ status: string; attempts: number; payload: Record<string, unknown> }>(
+      `SELECT status, attempts, payload FROM chief_wakes WHERE id=$1`,
+      [accWakeId],
+    )).rows[0]!
+    assert.equal(accRow.status, 'pending')
+    assert.equal(accRow.attempts, 0)
+    assert.equal(accRow.payload.sessionBusyDeferred, true)
+
+    // Still queued while waiting_user or idle with queued user inputs
+    await env.db.query(`UPDATE sessions SET state='waiting_user' WHERE id='ses_chief_live'`)
+    await wakes.releaseBusyDeferred('chief')
+    assert.equal(await wakes.claim({ targetAgentId: null }), undefined, 'waiting_user Super Agent must keep wakes queued')
+
+    await env.db.query(`UPDATE sessions SET state='idle', queued_count=1 WHERE id='ses_chief_live'`)
+    await wakes.releaseBusyDeferred('chief')
+    assert.equal(await wakes.claim({ targetAgentId: null }), undefined, 'Super Agent with queued user inputs must keep wakes queued')
+
+    // Once Super Agent transitions to idle with queued_count=0, releaseBusyDeferred immediately makes queued wakes claimable
+    await env.db.query(`UPDATE sessions SET state='idle', queued_count=0, last_at=$1 WHERE id='ses_chief_live'`, [dayNow - 120_000])
+    const released = await wakes.releaseBusyDeferred('chief')
+    assert.ok(released >= 3, `expected >= 3 wakes released, got ${released}`)
+
+    const claimed1 = await wakes.claim({ targetAgentId: null })
+    assert.ok(claimed1 && [accWakeId, critWakeId].includes(claimed1.id))
+    // Runtime split-second race fallback: ack with { ok: false, defer: true } re-queues without penalizing attempts
+    const deferResp = await env.http('POST', `/api/v1/chief/wakes/${claimed1.id}/ack`, {
+      token: pPair.deviceToken,
+      body: { ok: false, error: 'session_busy', defer: true },
+    })
+    assert.equal(deferResp.status, 200)
+    assert.equal(deferResp.body.deferred, true)
+    const afterDefer = (await env.db.query<{ status: string; attempts: number; payload: Record<string, unknown> }>(
+      `SELECT status, attempts, payload FROM chief_wakes WHERE id=$1`,
+      [claimed1.id],
+    )).rows[0]!
+    assert.equal(afterDefer.status, 'pending')
+    assert.equal(afterDefer.attempts, 0, 'defer: true must not consume an attempt')
+    assert.equal(afterDefer.payload.sessionBusyDeferred, true)
   } finally {
     await env.close()
     await stopShared()

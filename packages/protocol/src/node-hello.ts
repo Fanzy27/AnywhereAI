@@ -118,6 +118,16 @@ export const PathsPolicySchema = looseObject({
 })
 export type PathsPolicy = z.infer<typeof PathsPolicySchema>
 
+/** Live active session reported by a device during `core.hello` for immediate reconnect reconciliation. */
+export const LiveSessionReportSchema = looseObject({
+  sessionId: Id,
+  state: z.enum(['running', 'waiting_user']),
+  engineRef: z.string().max(500).optional(),
+  startedBy: z.enum(['you', 'chief', 'device']).optional(),
+  pendingRequests: z.number().int().min(0).optional(),
+})
+export type LiveSessionReport = z.infer<typeof LiveSessionReportSchema>
+
 export const NodeHelloSchema = looseObject({
   device: DeviceInfoSchema,
   presence: PresenceSchema,
@@ -127,6 +137,10 @@ export const NodeHelloSchema = looseObject({
   /** Increases whenever the declaration changes; the hub keeps the highest. */
   revision: Seq,
   workspaceDefaults: looseObject({ cwd: z.string().max(4096), permissionMode:z.enum(['read','write','full']), recentProjects:z.array(z.string().max(4096)).max(20) }).optional(),
+  /** Currently running / waiting sessions on this device at handshake time (additive; absent on older nodes). */
+  activeSessions: z.array(LiveSessionReportSchema).max(500).optional(),
+  /** Session ids that still have undelivered events queued in this device's persistent outbox. */
+  pendingOutboxSessions: z.array(Id).max(500).optional(),
   /** Free-form, non-secret node build info. */
   meta: JsonObject.optional(),
 })

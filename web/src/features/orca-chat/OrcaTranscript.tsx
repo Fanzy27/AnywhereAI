@@ -242,12 +242,56 @@ function findVisibleAnchors(sc: HTMLDivElement, inner: HTMLDivElement): ScrollAn
   }
 }
 
+interface TurnClosureInfo {
+  reason: 'done' | 'cancelled' | 'error' | 'overflow'
+  toolCount: number
+  durationSec?: number
+}
+
+const SPECIFIC_RECONCILE_NOTICE_CODES = new Set([
+  'E_SESSION_RECONCILED',
+  'E_RUNTIME_EXITED',
+  'E_RUNTIME_RESTARTED',
+  'E_DEVICE_OFFLINE',
+])
+
+function TurnClosureFooter({ closure }: { closure: TurnClosureInfo }) {
+  const t = useT()
+  const label = closure.reason === 'cancelled'
+    ? t('cx.turn.interruptedNoSummary')
+    : closure.reason === 'error'
+      ? t('cx.turn.failedNoSummary')
+      : closure.reason === 'overflow'
+        ? t('cx.notice.overflow')
+        : closure.toolCount > 0
+          ? t('cx.turn.completedNoSummaryWithTools', { tools: closure.toolCount })
+          : t('cx.turn.completedNoSummary')
+  const duration = closure.durationSec !== undefined && closure.durationSec > 0
+    ? (closure.durationSec >= 60
+      ? t('cx.turn.duration.minutes', { m: Math.floor(closure.durationSec / 60), s: closure.durationSec % 60 })
+      : t('cx.turn.duration.seconds', { s: closure.durationSec }))
+    : undefined
+  const dotCls = closure.reason === 'error' ? 'is-error' : closure.reason === 'cancelled' ? 'is-stopped' : 'is-done'
+  return (
+    <div
+      className={cx('cx-turn-closure', closure.reason === 'error' && 'is-error', closure.reason === 'cancelled' && 'is-stopped')}
+      role="status"
+      data-turn-closure={closure.reason}
+    >
+      <span className={cx('orca-turn-dot', dotCls)} aria-hidden />
+      <span className="cx-turn-closure-text">{label}</span>
+      {duration && <span className="cx-turn-closure-dur">{duration}</span>}
+    </div>
+  )
+}
+
 interface RenderBlockProps {
   b: Block
   groupIndex: number
   isLastBlock: boolean
   headerTurn: number | undefined
   turnMeta: FoldedTranscript['turns'][number] | undefined
+  closure: TurnClosureInfo | undefined
   foldable: boolean
   collapsed: boolean
   tailId: string | undefined
@@ -272,11 +316,12 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
   ) : null
+  const footer = closure !== undefined ? <TurnClosureFooter closure={closure} /> : null
 
   if (b.k === 'proc') {
     return (
@@ -293,6 +338,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
             onOpenUrl={onOpenUrl}
           />
         )}
+        {footer}
       </div>
     )
   }
@@ -332,6 +378,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
               go={go}
             />
           )}
+          {footer}
         </div>
       )
     }
@@ -395,6 +442,9 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.isLastBlock === b.isLastBlock
   && a.headerTurn === b.headerTurn
   && a.turnMeta === b.turnMeta
+  && a.closure?.reason === b.closure?.reason
+  && a.closure?.toolCount === b.closure?.toolCount
+  && a.closure?.durationSec === b.closure?.durationSec
   && a.foldable === b.foldable
   && a.collapsed === b.collapsed
   && a.tailId === b.tailId
@@ -516,6 +566,11 @@ export function OrcaTranscript({
       const n = nodes[i]!
       if (n.k === 'doc') continue
       if (n.k === 'info' && !n.goal) continue
+      // Collapse a generic synthetic "Stopped" notice when an immediate reconciliation notice explains the reason.
+      if (n.k === 'notice' && n.tone === 'stopped') {
+        const next = nodes[i + 1]
+        if (next && next.k === 'notice' && next.code && SPECIFIC_RECONCILE_NOTICE_CODES.has(next.code)) continue
+      }
       if (isProcessNode(n)) {
         const last = raw[raw.length - 1]
         const lastTurn = last?.k === 'proc' ? turnOfBlock(last) : undefined
@@ -550,6 +605,61 @@ export function OrcaTranscript({
     for (const n of nodes) if (isProcessNode(n) && 'turn' in n) set.add(n.turn)
     return set
   }, [nodes])
+
+  // For any finished turn that produced NO final assistant reply text (and has no explicit trailing notice),
+  // attach a crisp closure footer to its last block so the transcript never looks stuck mid-work.
+  const turnClosures = useMemo(() => {
+    const lastBlockByTurn = new Map<number, Block>()
+    const toolCountByTurn = new Map<number, number>()
+    const hasNoticeByTurn = new Set<number>()
+    let curTurn: number | undefined
+    for (const b of blocks) {
+      if (b.k === 'proc') {
+        const tNo = turnOfBlock(b)
+        if (tNo !== undefined) {
+          curTurn = tNo
+          lastBlockByTurn.set(tNo, b)
+          let count = toolCountByTurn.get(tNo) ?? 0
+          for (const pn of b.nodes) {
+            if (pn.k === 'tool' || pn.k === 'agent') count++
+          }
+          toolCountByTurn.set(tNo, count)
+        }
+        continue
+      }
+      const n = b.n
+      if (n.k === 'user' || n.k === 'hub') {
+        curTurn = undefined
+        continue
+      }
+      if (n.k === 'notice') {
+        if (curTurn !== undefined) hasNoticeByTurn.add(curTurn)
+        continue
+      }
+      const tNo = turnOfBlock(b)
+      if (tNo !== undefined) {
+        curTurn = tNo
+        if (n.k === 'assistant') lastBlockByTurn.set(tNo, b)
+      }
+    }
+    const map = new Map<Block, TurnClosureInfo>()
+    for (const [tNo, block] of lastBlockByTurn) {
+      const meta = turns[tNo]
+      if (!meta || meta.endedAt === undefined) continue
+      if (tails.has(tNo)) continue
+      if (hasNoticeByTurn.has(tNo)) continue
+      const reason = meta.reason ?? 'done'
+      const durationSec = meta.endedAt > meta.startedAt
+        ? Math.max(1, Math.round((meta.endedAt - meta.startedAt) / 1000))
+        : undefined
+      map.set(block, {
+        reason,
+        toolCount: toolCountByTurn.get(tNo) ?? 0,
+        ...(durationSec !== undefined ? { durationSec } : {}),
+      })
+    }
+    return map
+  }, [blocks, turns, tails])
 
   const turnsRef = useRef(turns); turnsRef.current = turns
   const chiefRef = useRef(chiefSession); chiefRef.current = chiefSession
@@ -1167,6 +1277,7 @@ export function OrcaTranscript({
           isLastBlock={b === lastBlock}
           headerTurn={hTurn}
           turnMeta={metaTurn !== undefined ? turns[metaTurn] : undefined}
+          closure={turnClosures.get(b)}
           foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
           collapsed={bTurn >= 0 ? isTurnCollapsed(bTurn) : false}
           tailId={b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined}

@@ -18,6 +18,7 @@ import { VaultReplica } from './vault-replica.ts'
 import { DshHost, type DshHostOptions } from './dsh/host.ts'
 import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { readLocationsFile } from './locations/store.ts'
+import { DiscoveryBaselineStore } from './discovery/baseline.ts'
 
 export const PairInputSchema = z.object({ code: z.string().min(8).max(512), hubUrl: z.string().url().max(2048).optional() })
 const HubFile = z.object({ hubUrl: z.string() })
@@ -132,6 +133,12 @@ export function createDeviceManager(o: ManagerOptions) {
       const wasRunning = node !== undefined, hadDsh = dsh?.state() === 'ready'
       await this.stop()
       try { return await storage.move(input) } finally { if (wasRunning) await this.start().catch(() => undefined); if (hadDsh) await this.dshStart().catch(() => undefined) }
+    },
+    /** Forget an agent's discovery baseline watermark on disconnect so reconnecting does not auto-import sessions created while disconnected. */
+    resetDiscoveryAgent(agentId: string): boolean {
+      if (!agentId) return false
+      if (node !== undefined) return node.discoveryBaseline.resetAgent(agentId)
+      return new DiscoveryBaselineStore(join(stateDir(), 'discovery-baseline.json')).resetAgent(agentId)
     },
     locationsFile: () => readLocationsFile(o.userDataDir),
   }

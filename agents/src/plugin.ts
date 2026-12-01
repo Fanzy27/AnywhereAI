@@ -53,6 +53,10 @@ export async function apply(ctx: DshCtx, config: PluginConfig = {}): Promise<voi
   })
   logger?.info(`anywhere-bridge: active (${describeConfig(resolved)})`)
 
+  ctx.on('session/event', ((session: { id: string }, event: SessionEventLike) => {
+    bridge.onSessionEvent(session.id, event)
+  }) as never)
+
   ctx.on('agent/created', (async ({ agent }: { agent: DshAgent }) => {
     try { await bridge.onAgentCreated(agent) } catch (error) { logger?.warn(`anywhere-bridge: agent/created failed: ${String(error)}`) }
   }) as never)

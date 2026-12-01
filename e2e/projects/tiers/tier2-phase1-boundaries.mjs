@@ -1759,7 +1759,7 @@ export function registerTests(registry) {
     id: 't2-f10-01',
     tier: 2,
     feature: 10,
-    name: '21st project_todo_add in same day returns E_BUDGET while other project remains independent',
+    name: 'project_todo_add allows >20 todos in same day while deduplicating repeated submissions',
     tags: ['phase1', 'm3', 'f10', 'boundary'],
     async run({ makeEnv, assert }) {
       const env = await makeEnv({ devices: 1 })
@@ -1783,10 +1783,25 @@ export function registerTests(registry) {
       const botA = await env.tokens.provisionProjectBot(chief.token, managedA.botAgentId, prjA.id)
       const botB = await env.tokens.provisionProjectBot(chief.token, managedB.botAgentId, prjB.id)
 
-      for (let i = 1; i <= 20; i++) {
-        await botA.mcp.expectToolOk('project_todo_add', { text: `Todo ${i}` })
+      for (let i = 1; i <= 25; i++) {
+        const res = await botA.mcp.expectToolOk('project_todo_add', { text: `Todo ${i}`, request_id: `e2e_todo_${i}` })
+        assert.equal(res.remaining_today, undefined)
       }
-      await botA.mcp.expectToolError('project_todo_add', { text: 'Todo 21' }, 'E_BUDGET')
+      // Duplicate submission with same request_id replays and does not write a second copy
+      const dupWithReq = await botA.mcp.expectToolOk('project_todo_add', { text: 'Todo 25', request_id: 'e2e_todo_25' })
+      assert.equal(dupWithReq.replayed, true)
+      // Duplicate submission without request_id also does not write a second copy
+      const noReq1 = await botA.mcp.expectToolOk('project_todo_add', { text: 'No-req duplicate check' })
+      const noReq2 = await botA.mcp.expectToolOk('project_todo_add', { text: 'No-req duplicate check' })
+      assert.equal(noReq2.replayed, true)
+      assert.equal(noReq2.todo_id, noReq1.todo_id)
+
+      const alphaDoc = (await env.http.get('/api/v1/docs/projects/alpha')).body.doc.body
+      assert.equal(alphaDoc.split('Todo 25').length - 1, 1)
+      assert.equal(alphaDoc.split('No-req duplicate check').length - 1, 1)
+      assert.ok(alphaDoc.includes('Todo 21'))
+      assert.ok(alphaDoc.includes('Todo 25'))
+
       await botB.mcp.expectToolOk('project_todo_add', { text: 'Beta Todo 1' })
     },
   })

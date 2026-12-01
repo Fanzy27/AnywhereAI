@@ -51,9 +51,9 @@ describe('queue edit / steer protocol contracts', () => {
     assert.ok(!badUuid.ok && badUuid.error.code === 'E_VALIDATION')
   })
 
-  test('queue_steer params and result schemas validate landed and optional queue snapshot', () => {
+  test('queue_steer params and result schemas validate landed, stopIfUnsupported, and optional queue snapshot', () => {
     const reqOk = parseRequest(
-      { type: 'request', id: 's1', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1 } },
+      { type: 'request', id: 's1', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1, stopIfUnsupported: true } },
       'hub_to_device',
     )
     assert.ok(reqOk.ok)
@@ -61,9 +61,19 @@ describe('queue edit / steer protocol contracts', () => {
     const resOk = parseResult('node.session.queue_steer', {
       steered: true,
       landed: 'steer',
+      interrupted: true,
       queue: { sessionId: 'ses_1', revision: 4, items: [] },
     })
     assert.ok(resOk.ok)
+
+    const resStopSend = parseResult('node.session.queue_steer', {
+      steered: true,
+      landed: 'stop_and_send',
+      interrupted: true,
+      stopAndSent: true,
+      queue: { sessionId: 'ses_1', revision: 5, items: [] },
+    })
+    assert.ok(resStopSend.ok)
 
     const resBad = parseResult('node.session.queue_steer', { steered: true, landed: 'invalid' })
     assert.ok(!resBad.ok)

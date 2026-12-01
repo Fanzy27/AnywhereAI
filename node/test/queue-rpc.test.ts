@@ -182,6 +182,20 @@ test('node.session.queue_steer handles steer success, steer_rejected, unsupporte
     // 4. Unknown inputId -> not_queued
     const missRes = await s.hub.call('node.session.queue_steer', { sessionId: 'QS3', inputId: U(99) })
     assert.equal(missRes.steered, false); assert.equal(missRes.code, 'not_queued')
+
+    // 5. Running + !canSteer + stopIfUnsupported=true -> cancels current turn and promotes the chosen item ahead of earlier items
+    await s.hub.call('node.session.open', { agentId: 'no-steer', mode: 'new', cwd: s.work, writes: false, sessionId: 'QS4' })
+    await s.hub.call('node.session.send', { sessionId: 'QS4', inputId: U(40), text: 'turn 1', when: 'now' })
+    await s.hub.call('node.session.send', { sessionId: 'QS4', inputId: U(41), text: 'queued first', when: 'after_turn' })
+    await s.hub.call('node.session.send', { sessionId: 'QS4', inputId: U(42), text: 'interrupt second now', when: 'after_turn' })
+    const stopSendRes = await s.hub.call('node.session.queue_steer', { sessionId: 'QS4', inputId: U(42), stopIfUnsupported: true })
+    assert.equal(stopSendRes.steered, true)
+    assert.equal(stopSendRes.interrupted, true)
+    assert.equal(stopSendRes.stopAndSent, true)
+    assert.equal(stopSendRes.landed, 'prompt')
+    assert.equal(stopSendRes.queue.items.length, 1)
+    assert.equal(stopSendRes.queue.items[0].inputId, U(41))
+    assert.equal(noSteerStub.prompts.at(-1), 'interrupt second now')
   } finally {
     await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true })
   }

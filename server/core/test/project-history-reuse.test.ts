@@ -263,10 +263,21 @@ test('project_dispatch surfaces different-topic same-chain exploration summaries
   const botMsg = delivered.slice(beforeLen).find((m) => m.sessionId === botSessionId)
   assert.ok(botMsg, 'project_dispatch must deliver message to Project Bot')
   assert.ok(botMsg.text.includes('【相关历史探索摘要'), 'dispatched task must surface related historical exploration summary')
+  assert.ok(botMsg.text.includes('不要预设实施步骤、分析口径或产出文件清单，具体做法由执行 Agent 自行判断'), 'project_dispatch must reinforce manager role boundary')
+  assert.ok(botMsg.text.includes('仅作参考，不限制执行 Agent 自行决定做法'), 'related exploration hint must stay non-prescriptive')
   assert.ok(botMsg.text.includes('ses_daily_quiet'))
   assert.ok(botMsg.text.includes('server/core/src/chief/wakes.ts'))
   assert.ok(botMsg.text.includes('deferForQuiet'))
   assert.ok(botMsg.text.includes('可优先续话'))
+
+  // Verify MCP tool descriptions for agent_send & project_dispatch align on the role boundary
+  const tools = env.core.chief.router.list()
+  const sendDesc = tools.find((t) => t.name === 'agent_send')?.description ?? ''
+  const dispDesc = tools.find((t) => t.name === 'project_dispatch')?.description ?? ''
+  assert.match(sendDesc, /do NOT prescribe implementation steps, analysis methodology, or output file lists/)
+  assert.match(sendDesc, /let the executing agent decide how to execute/)
+  assert.match(dispDesc, /do NOT invent detailed acceptance criteria \(`done_when`\), implementation steps, analysis methodology, or output file lists/)
+  assert.match(dispDesc, /let the executing agent decide how to execute/)
 })
 
 test('Project Bot prefers continuing suitable session; when opening a new session, dispatch context carries exploration summaries without duplication', async () => {

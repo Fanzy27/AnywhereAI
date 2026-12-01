@@ -160,24 +160,16 @@ test('errText maps E_INTERRUPT_UNSUPPORTED cleanly in zh and en', async () => {
   assert.match(enMsg, /does not support mid-turn interrupt/i)
 })
 
-test('Composer SSR renders explicit 3-mode delivery bar & unsupported-interrupt actions for Antigravity vs Claude/Codex', async () => {
+test('Composer SSR keeps busy composer clean without the legacy delivery-mode bar and defaults busy submit to queue', async () => {
   const mod = await loadInlineTsx<{
-    renderBusyComposer: (opts: { agentLabel: string; canSteer: boolean; showBlocked?: boolean }) => string
+    renderBusyComposer: (opts: { agentLabel: string; canSteer: boolean; text?: string }) => string
   }>(`
     import React from 'react'
     import { renderToStaticMarkup } from 'react-dom/server'
     import { StoreProvider } from './src/lib/store'
     import { Composer } from './src/features/chat/Composer'
 
-    export function renderBusyComposer({ agentLabel, canSteer, showBlocked }: { agentLabel: string; canSteer: boolean; showBlocked?: boolean }) {
-      const caps = {
-        modes: canSteer ? ['interrupt', 'queue', 'ask'] as const : ['queue', 'ask'] as const,
-        interrupt: canSteer,
-        queue: true,
-        ask: true,
-        askModes: canSteer ? ['fork', 'snapshot', 'digest'] as const : ['digest'] as const,
-        stopAndSend: !canSteer,
-      }
+    export function renderBusyComposer({ agentLabel, canSteer, text = 'remind now' }: { agentLabel: string; canSteer: boolean; text?: string }) {
       return renderToStaticMarkup(
         <StoreProvider>
           <Composer
@@ -185,22 +177,15 @@ test('Composer SSR renders explicit 3-mode delivery bar & unsupported-interrupt 
             agentLabel={agentLabel}
             cli
             sessionId="ses_test_delivery"
-            draft={{ text: 'remind now', attachments: [] }}
+            draft={{ text, attachments: [] }}
             onDraft={() => {}}
             prefs={{ model: 'm1', effort: 'medium', permission: 'full', plan: false }}
             onPrefs={() => {}}
             busy
             canSteer={canSteer}
-            deliveryCaps={{
-              ...caps,
-              modes: [...caps.modes],
-              askModes: [...caps.askModes],
-            }}
             disabled={false}
             notes={[]}
             onSend={() => {}}
-            onAsk={() => {}}
-            interruptBlockedNotice={showBlocked ? { text: 'remind now', attachments: [] } : null}
             onStop={() => {}}
             onCommand={() => {}}
           />
@@ -209,21 +194,52 @@ test('Composer SSR renders explicit 3-mode delivery bar & unsupported-interrupt 
     }
   `)
 
-  const agyHtml = mod.renderBusyComposer({ agentLabel: 'Antigravity', canSteer: false, showBlocked: true })
-  assert.match(agyHtml, /data-delivery-bar="true"/)
-  assert.match(agyHtml, /data-delivery-caps="queue,ask"/)
-  assert.match(agyHtml, /data-delivery-mode="interrupt"[^>]*data-supported="false"/)
-  assert.match(agyHtml, /data-delivery-mode="queue"[^>]*data-supported="true"/)
-  assert.match(agyHtml, /data-delivery-mode="ask"[^>]*data-supported="true"/)
-  assert.match(agyHtml, /data-interrupt-unsupported="true"/)
-  assert.match(agyHtml, /data-action="stop-and-send"/)
-  assert.match(agyHtml, /data-action="use-queue"/)
-  assert.match(agyHtml, /data-action="use-ask"/)
+  for (const html of [
+    mod.renderBusyComposer({ agentLabel: 'Antigravity', canSteer: false }),
+    mod.renderBusyComposer({ agentLabel: 'Claude Code', canSteer: true }),
+  ]) {
+    assert.doesNotMatch(html, /data-delivery-bar="true"/)
+    assert.doesNotMatch(html, /cx-delivery-bar/)
+    assert.doesNotMatch(html, /data-interrupt-unsupported="true"/)
+    assert.match(html, /aria-label="(?:Add to queue|加入队列)"/)
+  }
 
-  const claudeHtml = mod.renderBusyComposer({ agentLabel: 'Claude Code', canSteer: true })
-  assert.match(claudeHtml, /data-delivery-bar="true"/)
-  assert.match(claudeHtml, /data-delivery-caps="interrupt,queue,ask"/)
-  assert.match(claudeHtml, /data-delivery-mode="interrupt"[^>]*data-supported="true"/)
-  assert.match(claudeHtml, /data-active-mode="interrupt"/)
-  assert.doesNotMatch(claudeHtml, /data-interrupt-unsupported="true"/)
+  const emptyBusyHtml = mod.renderBusyComposer({ agentLabel: 'Claude Code', canSteer: true, text: '' })
+  assert.doesNotMatch(emptyBusyHtml, /data-delivery-bar="true"/)
+  assert.match(emptyBusyHtml, /is-stop/)
+})
+
+test('QueueDock SSR renders Cursor-style Queued Messages card with header, count, subtitle, collapse toggle, and interrupt/edit/remove actions', async () => {
+  const mod = await loadInlineTsx<{ renderQueueDock: (supportsDirectSteer: boolean) => string }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { StoreProvider } from './src/lib/store'
+    import { QueueDock } from './src/features/chat/docks'
+
+    export function renderQueueDock(supportsDirectSteer: boolean) {
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <QueueDock
+            items={[{ id: 'q_1', text: '你好' }, { id: 'q_2', text: '顺便跑一下测试' }]}
+            canSteer
+            supportsDirectSteer={supportsDirectSteer}
+            onEdit={() => {}}
+            onRemove={() => {}}
+            onSteer={() => {}}
+          />
+        </StoreProvider>
+      )
+    }
+  `)
+
+  const html = mod.renderQueueDock(false)
+  assert.match(html, /data-queue-card="true"/)
+  assert.match(html, /class="cx-queue-title"/)
+  assert.match(html, /class="cx-queue-count"[^>]*>2<\/span>/)
+  assert.match(html, /class="cx-queue-sub/)
+  assert.match(html, /aria-expanded="true"/)
+  assert.match(html, /你好/)
+  assert.match(html, /data-queue-action="interrupt"/, 'explicit interrupt button must be available for steer=false queued items via stop-and-send')
+  assert.match(html, /data-queue-action="edit"/)
+  assert.match(html, /data-queue-action="remove"/)
 })

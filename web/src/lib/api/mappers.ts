@@ -287,6 +287,23 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
       agentId,
     })
   }
+  for (const a of ext.acceptances.filter((x) => x.cardKind === 'blocker')) {
+    const at = iso(a.createdAt || 0)
+    out.push({
+      id: `acc:${a.id}`,
+      kind: 'question',
+      urgency: 'blocking',
+      title: a.title?.trim() || a.actionNeeded?.trim() || a.context?.trim() || a.id,
+      why: a.actionNeeded?.trim() || a.context?.trim() || '',
+      impact: [],
+      external: false,
+      reversible: true,
+      confidence: 'sure',
+      source: { source: a.ownerName ?? a.projectName ?? 'Anywhere', at, quote: a.actionNeeded ?? a.context ?? '' },
+      createdAt: at,
+      agentId: a.ownerAgentId ?? '',
+    })
+  }
   for (const pr of ext.proposals) {
     const at = iso(pr.createdAt || 0)
     const agentId = pr.target.deviceId && pr.target.agentId ? uiAgentId(pr.target.deviceId, pr.target.agentId) : (pr.target.agentId ?? '')
@@ -322,7 +339,7 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
       agentId: '',
     })
   }
-  for (const a of ext.acceptances) {
+  for (const a of ext.acceptances.filter((x) => x.cardKind !== 'blocker')) {
     const at = iso(a.createdAt || 0)
     out.push({
       id: `acc:${a.id}`,

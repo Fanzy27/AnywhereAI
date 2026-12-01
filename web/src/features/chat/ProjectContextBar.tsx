@@ -3,7 +3,7 @@
  *  - Project Bot view: Quiet Cat avatar + BotName · Device: …/Root · [Shield] scope · [Doc] · [+ New Session]
  *  - Project Child Session view: 📁 ProjectName › Title · Agent @ Device · [Back to Project Bot | Plain-dir badge]
  */
-import { FileText, Folder, Plus, Shield } from 'lucide-react'
+import { FileText, Folder, Plus, Settings, Shield } from 'lucide-react'
 import type { Agent, Device, DeviceState, ProjectView, Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { BotAvatar, Dot } from '../../ui'
@@ -84,6 +84,15 @@ export function ProjectContextBar({
           >
             <Plus size={13} strokeWidth={1.9} aria-hidden />
             <span>{t('chat.new.button')}</span>
+          </button>
+          <button
+            type="button"
+            className="chat-ctx-btn"
+            onClick={() => onOpenProjectSettings(botProject)}
+            title={t('projects.menu.settings')}
+            aria-label={t('projects.menu.settings')}
+          >
+            <Settings size={13} strokeWidth={1.75} aria-hidden />
           </button>
         </div>
       </header>

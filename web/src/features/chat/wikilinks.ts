@@ -128,6 +128,9 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_DSH_VAULT_SYNC') return 'cx.notice.vaultSync'
   if (code === 'E_DSH_PENDING_SYNC') return 'cx.notice.pendingSync'
   if (code === 'E_RUNTIME_RESTARTED') return 'cx.notice.restarted'
+  if (code === 'E_RUNTIME_EXITED') return 'cx.notice.runtimeExited'
+  if (code === 'E_SESSION_RECONCILED') return 'cx.notice.reconciled'
+  if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
   return undefined
 }

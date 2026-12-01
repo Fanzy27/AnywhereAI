@@ -8,7 +8,7 @@
  *  read    : head + entries with filters, FTS over query/reply text (application-layer tokenizer hook, substring fallback), freshness (fresh/stale/degraded).
  * No network calls: summarisation is a pluggable `Summarizer` (default truncation).
  */
-import { ProtocolError, LIMITS, nativeQuestionReply, type ParamsOf, type ResultOf, type DigestEntry } from '@anywhereai/protocol'
+import { ProtocolError, LIMITS, nativeQuestionReply, sanitizePgText, sanitizePgValue, type ParamsOf, type ResultOf, type DigestEntry } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -395,6 +395,7 @@ export class DigestService {
         continue
       }
       if (e.kind === 'turn_ended') this.enqueue(c.sessionId, () => this.capture(c.sessionId, e.seq))
+      else if (e.kind === 'exited') this.enqueue(c.sessionId, () => this.onRootExited(c.sessionId, e.seq))
       else if (e.kind === 'turn_started') this.enqueue(c.sessionId, () => this.setLive(c.sessionId, e.receivedAt, typeof e.input === 'string' ? e.input : undefined, true))
       else if (e.kind === 'user_message' && typeof e.input === 'string' && !nativeQuestionReply(e.input)) this.enqueue(c.sessionId, () => this.setLive(c.sessionId, e.receivedAt, e.input as string, false))
     }
@@ -405,7 +406,8 @@ export class DigestService {
 
   // ── head ──────────────────────────────────────────────────────────────────────────────────────────────────
   /** Create / refresh the head from the sessions row (the hub's session row is authoritative for every mirrored field). */
-  private async upsertHead(sessionId: string, patch: { lastTurnAt?: number | undefined; lastEventSeq?: number | undefined; turnCount?: number | undefined; digestState?: 'fresh' | 'stale' | 'degraded' | undefined; brief?: string | undefined; rolling?: string | undefined; topics?: string[] | undefined; clearLive?: boolean | undefined } = {}): Promise<void> {
+  private async upsertHead(sessionId: string, rawPatch: { lastTurnAt?: number | undefined; lastEventSeq?: number | undefined; turnCount?: number | undefined; digestState?: 'fresh' | 'stale' | 'degraded' | undefined; brief?: string | undefined; rolling?: string | undefined; topics?: string[] | undefined; clearLive?: boolean | undefined } = {}): Promise<void> {
+    const patch = sanitizePgValue(rawPatch)
     await this.d.db.query(
       `INSERT INTO session_digest_head AS h (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, project_id, privacy, state, turn_count, last_turn_at, last_event_seq, digest_state, brief_summary, rolling_summary, topics)
        SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.project_id, s.privacy, s.state, GREATEST(s.turn_count, COALESCE($8::int, 0)), $2::bigint, COALESCE($3::bigint, 0), COALESCE($4::text, 'fresh'), $9::text, $5::text, $6::jsonb
@@ -458,7 +460,7 @@ export class DigestService {
     const s = await this.d.store.getRow(sessionId)
     if (!s || s.kind === 'ask-fork' || s.worker === true) return
     await this.upsertHead(sessionId)
-    const q = query === undefined ? null : truncateText(scrubText(query).text, L.querySummary)
+    const q = query === undefined ? null : sanitizePgText(truncateText(scrubText(query).text, L.querySummary))
     await this.d.db.query(
       `UPDATE session_digest_head h SET live_since = CASE WHEN $4::boolean THEN $2::bigint ELSE COALESCE(h.live_since, $2::bigint) END,
               live_query = CASE WHEN s.privacy = 'normal' THEN COALESCE($3::text, h.live_query) ELSE NULL END
@@ -482,13 +484,13 @@ export class DigestService {
   // ── building entries (shared by capture / push / pull) ────────────────────────────────────────────────────
   private async build(privacy: string, raw: RawEntry): Promise<BuiltEntry> {
     const base: BuiltEntry = {
-      turn: raw.turn, source: raw.source, queryOrigin: raw.queryOrigin ? raw.queryOrigin.slice(0, 200) : null, queryText: null, querySummary: null, replyText: '', replySummary: null,
-      replyLen: 0, replyTruncated: false, outcome: raw.outcome, filesTouched: null, toolsUsed: raw.toolsUsed ?? null, startedAt: raw.startedAt ?? null, endedAt: raw.endedAt ?? null,
-      tokens: raw.tokens ?? null, turnRef: raw.turnRef ?? null, redacted: false, ftsTokens: '', degraded: false,
+      turn: raw.turn, source: raw.source, queryOrigin: raw.queryOrigin ? sanitizePgText(raw.queryOrigin).slice(0, 200) : null, queryText: null, querySummary: null, replyText: '', replySummary: null,
+      replyLen: 0, replyTruncated: false, outcome: raw.outcome, filesTouched: null, toolsUsed: raw.toolsUsed ? sanitizePgValue(raw.toolsUsed) : null, startedAt: raw.startedAt ?? null, endedAt: raw.endedAt ?? null,
+      tokens: raw.tokens ? sanitizePgValue(raw.tokens) : null, turnRef: raw.turnRef ? sanitizePgValue(raw.turnRef) : null, redacted: false, ftsTokens: '', degraded: false,
     }
     if (privacy !== 'normal') return base                       // metadata only: outcome, times, tool counts
     let redacted = false
-    const clean = (s: string): string => { const r = scrubText(s); if (r.changed) redacted = true; return r.text }
+    const clean = (s: string): string => { const r = scrubText(sanitizePgText(s)); if (r.changed) redacted = true; return r.text }
     const q = clean(raw.queryText ?? '')
     const rt = clean(raw.replyText ?? '')
     const qCap = headTail(q, Math.min(L.queryText, DB_QUERY_TEXT_MAX), 0.3)
@@ -518,6 +520,63 @@ export class DigestService {
       [sessionId, e.turn, e.turnRef === null ? null : JSON.stringify(e.turnRef), e.queryOrigin, e.queryText, e.querySummary, e.replyText, e.replySummary, e.replyLen, e.replyTruncated, e.outcome,
         e.filesTouched ? JSON.stringify(e.filesTouched) : null, e.toolsUsed ? JSON.stringify(e.toolsUsed) : null, e.startedAt, e.endedAt, e.tokens ? JSON.stringify(e.tokens) : null, e.redacted, e.source, e.ftsTokens])
     return (r.rowCount ?? 0) > 0
+  }
+
+  /** When a root `exited` arrives without a preceding `turn_ended`, capture any unclosed open turn and clear live status. */
+  private async onRootExited(sessionId: string, exitSeq: number): Promise<void> {
+    const s = await this.d.store.getRow(sessionId)
+    if (!s || s.kind === 'ask-fork' || s.worker === true) return
+    const prev = (await this.d.db.query<{ seq: number | null }>(
+      `SELECT max(seq) AS seq FROM session_events WHERE session_id=$1 AND seq < $2 AND kind='turn_ended' AND agent_path='[]'::jsonb`, [sessionId, exitSeq])).rows[0]?.seq ?? 0
+    const fold = new TurnFold()
+    let exitCode: unknown
+    let after = prev
+    for (;;) {
+      const page = (await this.d.db.query<{ seq: number; kind: string; payload: Record<string, unknown>; received_at: number }>(
+        `SELECT seq, kind, payload, received_at FROM session_events WHERE session_id=$1 AND seq > $2 AND seq <= $3 AND agent_path='[]'::jsonb ORDER BY seq ASC LIMIT 2000`, [sessionId, after, exitSeq])).rows
+      for (const r of page) {
+        if (r.kind === 'exited') exitCode = r.payload['code']
+        fold.feed({ seq: r.seq, kind: r.kind, payload: r.payload, agentPath: [], receivedAt: r.received_at } satisfies TurnEvent)
+      }
+      if (page.length < 2000) break
+      after = page[page.length - 1]?.seq ?? exitSeq
+    }
+    const f = fold.result(undefined, { allowUnclosed: true })
+    if (!f || !f.hasContent) {
+      await this.upsertHead(sessionId, { clearLive: true })
+      return
+    }
+    const ordinal = ((await this.d.db.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM session_digest_entry WHERE session_id=$1`, [sessionId])).rows[0]?.n ?? 0)
+    const entry = await this.build(s.privacy, {
+      turn: ordinal,
+      source: 'live',
+      queryOrigin: f.queryOrigin,
+      queryText: f.queryText,
+      replyText: f.reply?.text ?? '',
+      replyLen: f.reply?.len ?? 0,
+      replyTruncated: f.reply?.truncated ?? false,
+      outcome: exitCode === 0 ? 'done' : 'interrupted',
+      filesTouched: f.files.total > 0 ? f.files : undefined,
+      toolsUsed: Object.keys(f.toolsUsed).length > 0 ? f.toolsUsed : undefined,
+      startedAt: f.startedAt,
+      endedAt: f.endedAt ?? this.now(),
+      turnRef: Object.fromEntries(Object.entries(f.turnRef).filter(([, v]) => v !== undefined)),
+    })
+    const inserted = await this.insertEntry(sessionId, entry)
+    if (inserted) await this.compactSessionEntries(sessionId, s.privacy)
+    const summaries = s.privacy === 'normal' ? await this.computeRollingAndBrief(sessionId) : {}
+    await this.upsertHead(sessionId, {
+      lastTurnAt: entry.endedAt ?? this.now(),
+      lastEventSeq: exitSeq,
+      ...(summaries.brief !== undefined ? { brief: summaries.brief } : {}),
+      ...(summaries.rolling !== undefined ? { rolling: summaries.rolling } : {}),
+      clearLive: true,
+    })
+    if (inserted) {
+      this.stats.captured++
+      this.emitEntry(s, entry)
+    }
   }
 
   // ── capture (turn_ended) ──────────────────────────────────────────────────────────────────────────────────

@@ -4,8 +4,8 @@
  * (zero port forwarding, zero remote daemon) and registers the remote server as its own device in AnywhereAI.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { Check, ChevronDown, Search, Server, X } from 'lucide-react'
-import { Button, Overlay, cx } from '../../ui'
+import { Check, ChevronDown, Search, Server, Terminal, X } from 'lucide-react'
+import { BrandIcon, Button, Overlay, brandOfAgent, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
@@ -401,6 +401,7 @@ export function SshRelayForm({
                   <span className="field-label">{t('settings.relay.detectedAgents', { n: installedProbed.length })}</span>
                   {installedProbed.map((a) => {
                     const alreadyConnected = Boolean(matchedRelay?.agents.includes(a.id))
+                    const brand = brandOfAgent({ id: a.id, name: a.name, kind: 'cli' })
                     return (
                       <label key={a.id} className="relay-probe-agent">
                         <input
@@ -409,6 +410,9 @@ export function SshRelayForm({
                           disabled={alreadyConnected || connecting}
                           onChange={(e) => setSelectedAgents((cur) => e.target.checked ? [...cur, a.id] : cur.filter((x) => x !== a.id))}
                         />
+                        <span className="row" style={{ width: 16, height: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }} aria-hidden>
+                          {brand ? <BrandIcon brand={brand} size={15} /> : <Terminal size={14} />}
+                        </span>
                         <span>
                           {a.name}{a.version ? ` · ${a.version}` : ''}
                           {alreadyConnected ? <span className="muted"> · {t('settings.relay.agentAlreadyConnected')}</span> : null}

@@ -906,7 +906,7 @@ def scan_antigravity_store(app_dir, store_id, label):
             con = sqlite3.connect('file:' + dbp + '?mode=ro', uri=True, timeout=2.0)
             cols = {r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}
             if 'conversation_id' in cols:
-                sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'status', 'not_fully_idle', 'killed') if c in cols]
+                sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'created_time', 'created_at', 'start_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'status', 'not_fully_idle', 'killed') if c in cols]
                 wh = []
                 if 'parent_conversation_id' in cols: wh.append("COALESCE(parent_conversation_id, '') = ''")
                 if 'nesting_depth' in cols: wh.append('COALESCE(nesting_depth, 0) = 0')
@@ -941,6 +941,7 @@ def scan_antigravity_store(app_dir, store_id, label):
                                 if not cwd and root_fb:
                                     cwd = root_fb
                         except Exception: pass
+                    db_created = to_ms(d.get('created_time')) or to_ms(d.get('created_at')) or to_ms(d.get('start_time'))
                     db_last = to_ms(d.get('last_modified_time'))
                     tf_mtime = None
                     if tf:
@@ -952,7 +953,9 @@ def scan_antigravity_store(app_dir, store_id, label):
                     emit({
                         'agentId': 'antigravity', 'engine': 'antigravity', 'engineRef': cid,
                         'title': clip(d.get('title') or d.get('preview') or '(untitled)'),
-                        'cwd': cwd, 'lastAt': eff_last or None,
+                        'cwd': cwd,
+                        **({'createdAt': db_created} if db_created else {}),
+                        'lastAt': eff_last or None,
                         **({'externalState': ext_state} if ext_state else {}),
                         'sourceStore': store_id, 'sourceLabel': label,
                         'file': tf, 'importKind': 'antigravity' if tf else '',

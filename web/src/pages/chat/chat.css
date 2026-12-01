@@ -1,5 +1,5 @@
 /* Chat — de-noised: space and type do the grouping; colour only for status and the one primary action. */
-.page.chat { display: flex; flex-direction: row; height: 100%; max-width: none; padding: 0; gap: 0; }
+.page.chat { display: flex; flex-direction: row; width: 100%; min-width: 0; height: 100%; max-width: none; padding: 0; gap: 0; overflow: hidden; }
 
 /* ---- Unified sidebar column (Agents + Pinned + Projects/Sessions in one seamless scroll flow) ---- */
 .chat-list { width: 224px; flex: none; background: var(--bg); border-right: 1px solid var(--line); overflow: hidden; overscroll-behavior: contain; padding: 8px 6px 12px 8px; display: flex; flex-direction: column; gap: 0; }
@@ -51,12 +51,34 @@
 .chat-device-head .dot { width: 6px; height: 6px; }
 .chat-device-agents { display: flex; flex-direction: column; gap: 1px; }
 
+/* Collapsible Project Keepers subgroup in the top-left Bot area (distinct from Chief / global Bots above) */
+.chat-keeper-group { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.chat-keeper-group.has-bots { margin-top: 4px; padding-top: 4px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
+.chat-keeper-head-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.chat-keeper-head-meta .chat-pending { min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; line-height: 16px; }
+.chat-keeper-list { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.chat-keeper-row { align-items: center; padding: 4px 8px 4px 20px; min-height: 40px; }
+.chat-keeper-avatar { align-self: center; }
+.chat-keeper-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 1px; }
+.chat-keeper-l1 { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: 6px; font-size: 12.5px; line-height: 17px; font-weight: 400; color: var(--text); }
+.chat-keeper-l1 .chat-pending { min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; line-height: 16px; }
+.chat-keeper-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-keeper-name.is-unread { font-weight: 600; }
+.chat-keeper-l2 { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; line-height: 15px; color: var(--text-3); }
+.chat-keeper-proj-ic { flex: none; color: var(--text-3); opacity: .85; }
+.chat-keeper-proj-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-keeper-more { display: flex; align-items: center; width: 100%; min-width: 0; min-height: 26px; padding: 2px 8px 2px 22px; border: 0; border-radius: 7px; background: none; color: var(--text-3); font: inherit; font-size: 11.5px; line-height: 16px; text-align: left; cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
+.chat-keeper-more span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-keeper-more:hover { background: color-mix(in srgb, var(--text) 4.5%, transparent); color: var(--text-2); }
+.chat-keeper-more.has-sel { background: var(--surface-3); color: var(--text); }
+.chat-keeper-more:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 /* ---- Bot marker: a small outlined label, not a colour block (DESIGN §5.1) ---- */
 .chat-bot-badge { display: inline-flex; flex: none; align-items: center; height: 14px; margin-left: 4px; padding: 0 4px; border: 1px solid var(--line-strong); border-radius: var(--r-pill); color: var(--text-3); font-size: 9.5px; font-weight: 400; letter-spacing: .04em; line-height: 1; }
 .chat-session-preview .chat-bot-badge { height: 13px; margin-left: 4px; vertical-align: 1px; }
 .chat-session-section { display: flex; flex: none; flex-direction: column; min-height: 0; }
 /* Agents + Pinned + Projects/Sessions share one unified quiet scroll area (hover/scroll-only scrollbar). */
-.chat-sessions-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
+.chat-sessions-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
 .chat-sessions-all { list-style: none; display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; }
 .chat-pinned-section { padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .chat-section-toggle { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }

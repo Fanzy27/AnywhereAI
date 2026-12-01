@@ -152,12 +152,19 @@ export const QueueEditResultSchema = looseObject({
 })
 export type QueueEditResult = z.infer<typeof QueueEditResultSchema>
 
-/** Immediately promote a still-queued input (`node.session.queue_steer`): prompt if idle, else steer if supported. */
-export const QueueSteerParamsSchema = looseObject({ sessionId: Id, inputId: Uuid })
+/** Immediately promote a still-queued input (`node.session.queue_steer`): prompt if idle, steer if supported, or cancel+send when `stopIfUnsupported` is true. */
+export const QueueSteerParamsSchema = looseObject({
+  sessionId: Id,
+  inputId: Uuid,
+  /** Explicit user interrupt click: when runtime cannot steer mid-turn (steer=false or steer rejected), cancel current turn and send this queued item next. */
+  stopIfUnsupported: z.boolean().optional(),
+})
 export type QueueSteerParams = z.infer<typeof QueueSteerParamsSchema>
 export const QueueSteerResultSchema = looseObject({
   steered: z.boolean(),
-  landed: z.enum(['prompt', 'steer']).optional(),
+  landed: z.enum(['prompt', 'steer', 'stop_and_send']).optional(),
+  interrupted: z.boolean().optional(),
+  stopAndSent: z.boolean().optional(),
   code: z.string().max(60).optional(),
   queue: SessionQueueStateSchema.optional(),
 })

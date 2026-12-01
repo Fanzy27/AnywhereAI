@@ -695,6 +695,47 @@ await ok('extraction: standalone Super Agent / Project Bot acceptances parse tit
   assert.equal(parsed.ownerAgentId, 'bot_alpha')
   assert.equal(parsed.replies?.length, 1)
   assert.equal(X.parseAcceptance({ id: 'acc_empty', status: 'pending' }), undefined)
+
+  // Unified blocker / user-input card + linked todo acceptance parsing
+  const blocker = X.parseAcceptance({
+    id: 'acc_blk_1',
+    cardKind: 'blocker',
+    blockerKind: 'credential',
+    status: 'pending',
+    title: '缺少平台配置',
+    context: '阶段一拉取数据时返回 401',
+    actionNeeded: '请选择方案或填入环境配置',
+    usageHint: '用于完成阶段一脚本拉取',
+    options: [
+      { id: 'opt_1', label: '使用测试环境', hint: '切换到 staging 端点' },
+      { id: 'opt_2', label: '跳过该步骤' },
+    ],
+    allowCustomInput: true,
+    sensitiveInput: true,
+    createdAt: 120,
+  })
+  assert.ok(blocker)
+  assert.equal(blocker.cardKind, 'blocker')
+  assert.equal(blocker.blockerKind, 'credential')
+  assert.equal(blocker.actionNeeded, '请选择方案或填入环境配置')
+  assert.equal(blocker.usageHint, '用于完成阶段一脚本拉取')
+  assert.equal(blocker.options?.length, 2)
+  assert.equal(blocker.options?.[0]?.hint, '切换到 staging 端点')
+  assert.equal(blocker.sensitiveInput, true)
+
+  const withTodos = X.parseAcceptance({
+    id: 'acc_td_1',
+    status: 'accepted',
+    title: '完成登录改造',
+    summary: '测试通过',
+    todos: [{ todoId: 'td_1', docPath: 'projects/alpha', text: '补齐限流改造' }],
+    completedTodos: [{ todoId: 'td_1', docPath: 'projects/alpha', changesetId: 'cs_1', completedAt: 140 }],
+    createdAt: 130,
+  })
+  assert.ok(withTodos)
+  assert.equal(withTodos.cardKind, 'acceptance')
+  assert.deepEqual(withTodos.todos, [{ todoId: 'td_1', docPath: 'projects/alpha', text: '补齐限流改造' }])
+  assert.deepEqual(withTodos.completedTodos, [{ todoId: 'td_1', docPath: 'projects/alpha', changesetId: 'cs_1', completedAt: 140 }])
 })
 await ok('extraction: E_ANALYSIS_UNAVAILABLE messages map to a concrete cause for the source page', () => {
   assert.equal(X.analysisUnavailableReason('source is paused'), 'paused')
@@ -1269,6 +1310,30 @@ await ok('extraction notifications: proposals, acceptances and document candidat
   const t = (k, p = {}) => `${k}|${JSON.stringify(p)}`
   assert.match(PN.extNotification(t, [fresh[0]]).body, /inbox\.notify\.ext\.body/)
   assert.match(PN.extNotification(t, fresh).body, /inbox\.notify\.ext\.more.*"n":3/)
+
+  // Blocker card gets kind='blocker', and a subsequent agent reply on a seen card emits a fresh 'reply' notice
+  const withBlockerAndReply = {
+    candidates: [],
+    proposals: [],
+    acceptances: [
+      {
+        id: 'a1',
+        title: '完成改造',
+        ownerName: 'Alpha 管家',
+        replies: [
+          { id: 'rep_u1', by: 'user', action: 'reply', text: '压测数据呢？', createdAt: 10 },
+          { id: 'rep_a1', by: 'agent', action: 'reply', text: '已补充 P99 延迟 18ms', createdAt: 20 },
+        ],
+      },
+      { id: 'b1', cardKind: 'blocker', title: '需要确认部署环境' },
+    ],
+  }
+  const nextFresh = PN.newExtractionItems({ 'ext:acc:a1': 1 }, withBlockerAndReply)
+  assert.deepEqual(nextFresh.map((x) => [x.key, x.kind]), [
+    ['ext:acc:a1:rep:rep_a1', 'reply'],
+    ['ext:acc:b1', 'blocker'],
+  ])
+  assert.deepEqual(PN.newExtractionItems({ 'ext:acc:a1': 1, 'ext:acc:a1:rep:rep_a1': 1, 'ext:acc:b1': 1 }, withBlockerAndReply), [])
 })
 
 await ok('parseProposal keeps the decision note and the model / effort chosen for the new session', async () => {
@@ -2125,6 +2190,37 @@ await ok('usage: token-only usage never fabricates used=0, real context grows ac
   const incoming = [{ sessionId: sid, seq: 5, kind: 'usage', agentPath: [], receivedAt: 1000, usage: { context: { tokens: 20_000, contextWindow: null, percent: null }, tokens: { input: 1200, output: 300, cacheRead: 18_800 } } }]
   const merged = SS.mergeSessionEvents(cached, incoming)
   assert.equal(merged[0]?.usage?.context?.tokens, 20_000)
+})
+
+await ok('acceptance artifacts: parseAcceptance preserves valid files/links/images and strips unsafe URLs and traversal paths', () => {
+  const parsed = EX.parseAcceptance({
+    id: 'acc_art_1',
+    status: 'pending',
+    title: '报告与截图待验收',
+    files: [
+      { deviceId: 'dev_mac', deviceName: 'Mac', path: '/Users/dev/report.md', title: '报告' },
+      { deviceId: 'dev_mac', path: '/Users/dev/../etc/passwd' },
+      { deviceId: 'dev_mac', path: 'relative/path.md' },
+    ],
+    links: [
+      { url: 'http://localhost:3000/app', title: '本地网站' },
+      { url: 'javascript:alert(1)', title: 'bad' },
+      { url: 'http://user:pass@localhost:3000', title: 'creds' },
+    ],
+    images: [
+      { deviceId: 'dev_mac', path: '/Users/dev/shot.png', caption: '截图' },
+      { attachmentId: 'att_1' },
+      { url: 'https://example.com/ok.png' },
+      { url: 'javascript:alert(1)' },
+    ],
+    createdAt: 1_700_000_000_000,
+  })
+  assert.ok(parsed)
+  assert.equal(parsed.files?.length, 1)
+  assert.equal(parsed.files?.[0]?.path, '/Users/dev/report.md')
+  assert.equal(parsed.links?.length, 1)
+  assert.equal(parsed.links?.[0]?.url, 'http://localhost:3000/app')
+  assert.equal(parsed.images?.length, 3)
 })
 
 console.log(`\n${n} checks passed`)

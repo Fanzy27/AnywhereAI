@@ -5,14 +5,14 @@
  * there is no second visual/interaction path here anymore.
  */
 import { useState } from 'react'
-import { CornerDownRight } from 'lucide-react'
-import { Check, Lock, Pencil, Trash2 } from '../../ui/icons'
+import { ArrowRight } from 'lucide-react'
+import { Check, ChevronDown, Lock, Pencil, Trash2 } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { TodoSessionChip } from '../todo-launch'
-import { Button } from '../../ui'
+import { Button, cx } from '../../ui'
 import type { QueuedMsg } from './useChatRuns'
 import { DecisionPanel, type DecisionHandlers, type DockUi } from './decisionCards'
 import './chat-ext.css'
@@ -46,40 +46,98 @@ export function GenericPendingDock({ id, ui }: { id: string; ui?: DockUi }) {
   return <DecisionPanel item={{ kind: 'unknown', id }} surface="dock" handlers={{ ui: () => ui }} />
 }
 
-/** Queued messages: edit, remove, or send into the running turn as guidance. */
-export function QueueDock({ items, canSteer, onEdit, onRemove, onSteer }: { items: QueuedMsg[]; canSteer: boolean; onEdit: (id: string, text: string) => void; onRemove: (id: string) => void; onSteer: (id: string) => void }) {
+/** Queued messages card (Cursor-style): stacked above the composer; defaults to sending after the active turn, with explicit interrupt-and-send (`→`), edit (`✎`), and remove (`🗑`). */
+export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit, onRemove, onSteer }: {
+  items: QueuedMsg[]
+  canSteer: boolean
+  supportsDirectSteer?: boolean
+  onEdit: (id: string, text: string) => void
+  onRemove: (id: string) => void
+  onSteer: (id: string) => void
+}) {
   const t = useT()
   const [editing, setEditing] = useState<string | null>(null)
   const [val, setVal] = useState('')
+  const [collapsed, setCollapsed] = useState(false)
   if (!items.length) return null
+  const interruptLabel = t('cx.queue.interruptNow')
+  const interruptHint = supportsDirectSteer ? t('cx.queue.interruptNowHint') : t('cx.queue.stopAndSendHint')
   return (
-    <ul className="cx-queue" aria-label={t('cx.queue.label', { n: items.length })}>
-      {items.map((q) => (
-        <li key={q.id} className="cx-queue-row">
-          <CornerDownRight size={14} aria-hidden className="faint" />
-          {editing === q.id
-            ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    const next = val.trim()
-                    if (next && next !== q.text) onEdit(q.id, next)
-                    setEditing(null)
-                  }
-                  if (e.key === 'Escape') setEditing(null)
-                }}
-                onBlur={() => {
-                  const next = val.trim()
-                  if (next && next !== q.text) onEdit(q.id, next)
-                  setEditing(null)
-                }} />
-            : <span className="clamp-1 grow" title={q.text}>{q.text}</span>}
-          <span className="cx-queue-tag">{t('chat.queued.short')}</span>
-          {canSteer && <button type="button" className="cx-queue-btn" onClick={() => onSteer(q.id)}>{t('cx.queue.steer')}</button>}
-          <button type="button" className="cx-icon" aria-label={t('cx.queue.edit')} onClick={() => { setEditing(q.id); setVal(q.text) }}><Pencil size={14} aria-hidden /></button>
-          <button type="button" className="cx-icon" aria-label={t('cx.queue.remove')} onClick={() => onRemove(q.id)}><Trash2 size={14} aria-hidden /></button>
-        </li>
-      ))}
-    </ul>
+    <div className="cx-queue-wrap">
+      <section className={cx('cx-queue-card', collapsed && 'is-collapsed')} aria-label={t('cx.queue.label', { n: items.length })} data-queue-card="true">
+        <button
+          type="button"
+          className="cx-queue-head"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? t('cx.queue.expand') : t('cx.queue.collapse')}
+          onClick={() => setCollapsed((v) => !v)}
+        >
+          <span className="cx-queue-title">{t('cx.queue.title')}</span>
+          <span className="cx-queue-count" aria-hidden>{items.length}</span>
+          <span className="cx-queue-sub clamp-1">{t('cx.queue.subtitle')}</span>
+          <span className="grow" />
+          <ChevronDown size={15} strokeWidth={1.8} aria-hidden className={cx('cx-queue-chev', collapsed && 'is-collapsed')} />
+        </button>
+        {!collapsed && (
+          <ul className="cx-queue-list">
+            {items.map((q) => (
+              <li key={q.id} className="cx-queue-row" data-queue-item={q.id}>
+                {editing === q.id
+                  ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          const next = val.trim()
+                          if (next && next !== q.text) onEdit(q.id, next)
+                          setEditing(null)
+                        }
+                        if (e.key === 'Escape') setEditing(null)
+                      }}
+                      onBlur={() => {
+                        const next = val.trim()
+                        if (next && next !== q.text) onEdit(q.id, next)
+                        setEditing(null)
+                      }} />
+                  : <span className="cx-queue-text clamp-1 grow" title={q.text}>{q.text}</span>}
+                <div className="cx-queue-actions">
+                  {canSteer && (
+                    <button
+                      type="button"
+                      className="cx-queue-act is-interrupt"
+                      data-queue-action="interrupt"
+                      aria-label={interruptLabel}
+                      title={interruptHint}
+                      onClick={() => onSteer(q.id)}
+                    >
+                      <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cx-queue-act"
+                    data-queue-action="edit"
+                    aria-label={t('cx.queue.edit')}
+                    title={t('cx.queue.edit')}
+                    onClick={() => { setEditing(q.id); setVal(q.text) }}
+                  >
+                    <Pencil size={14} strokeWidth={1.7} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    className="cx-queue-act is-remove"
+                    data-queue-action="remove"
+                    aria-label={t('cx.queue.remove')}
+                    title={t('cx.queue.remove')}
+                    onClick={() => onRemove(q.id)}
+                  >
+                    <Trash2 size={14} strokeWidth={1.7} aria-hidden />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
   )
 }
 

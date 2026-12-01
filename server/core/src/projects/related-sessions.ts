@@ -458,7 +458,7 @@ export function formatRelatedExplorationContext(
     opts.heading ?? '【相关历史探索摘要（复用已有摸排，避免从头探索）】',
   ]
   if (opts.includeContinueHint) {
-    lines.push('提示：以下项目历史会话可能碰过同一块代码或业务链路（即使原主题不同）；若存在状态合适且上下文兼容的会话请优先直接续话，否则新开会话时请将相关「碰过的文件 + 已有结论」带入派单上下文。')
+    lines.push('提示：以下项目历史会话可能碰过同一块代码或业务链路（即使原主题不同）；若存在状态合适且上下文兼容的会话请优先直接续话，否则新开会话时请将相关「碰过的文件 + 已有结论」作为客观背景带入派单上下文（仅作参考，不限制执行 Agent 自行决定做法）。')
   }
   for (const s of sessions.slice(0, 3)) {
     const filesText = s.filesTouched.length > 0 ? s.filesTouched.slice(0, 6).join(', ') : '（未记录）'

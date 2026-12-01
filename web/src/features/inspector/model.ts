@@ -44,12 +44,17 @@ export interface SubagentListResult {
   subagents: SubagentEntry[]
 }
 
-/** What a tool row or chat link hands the panel when a file path is clicked (content is optional: the panel fetches live bytes). */
+/** What a tool row, chat link, or acceptance deliverable hands the panel when a file is clicked (panel fetches live bytes). */
 export interface FileOpenRequest {
   path: string
   text?: string
   eof?: boolean
   line?: number
+  /** Optional explicit device ID for direct device-level read-only file preview (e.g. acceptance cards). */
+  deviceId?: string
+  deviceName?: string
+  title?: string
+  description?: string
 }
 
 /** A file the agent read/opened: `{path,text,eof}` is the component API a future live device read can fill too. */
@@ -195,7 +200,11 @@ const PRESENT_LIKE = /^(?:present|present_files?|present_file|presentFile|delive
 export interface PresentedFile {
   path: string
   description?: string
-  /** The presenting tool call; one panel entry per call+path. */
+  /** Optional human-friendly title and device attribution (used by acceptance card deliverables). */
+  title?: string
+  deviceId?: string
+  deviceName?: string
+  /** The presenting tool call (or synthetic card source); one panel entry per call+path. */
   toolId: string
   at: number
 }

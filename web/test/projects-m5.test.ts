@@ -7,7 +7,7 @@
  * 5. Docs `<!-- from:project-bot:<id> -->` splitHidden/joinHidden + `parseBlocks` + Markdown `.docs-ab` SSR
  * 6. Deep-links (`prj~<id>`, `project:<id>`), `phoneProjects.ts` helpers & `phoneImmersive`
  * 7. Real JSX + CSS-mocked SSR renders via esbuild + react-dom/server:
- *    - `PhoneChatList` (FolderPlus, 3-tab filter, Managed BotAvatar + badge vs Plain Folder, rail excludes Project Bots)
+ *    - `PhoneChatList` (FolderPlus, 3-tab filter, Managed BotAvatar + badge vs Plain Folder, separated Project Keeper rail shortcuts)
  *    - `PhoneProjectDetail` (Managed pinned Keeper + 2 pills vs Plain quiet caption, <=1 primary CTA, PhoneActionSheet)
  *    - `AboutPanel` (linkedProject workdir, projectSessions, agent revision undo button)
  *    - `AgentRow` / `AgentDetail` / `ReassignList` (Console Keeper label, real docScope, Bot exclusion)
@@ -793,9 +793,11 @@ test('SSR PhoneChatList & PhoneProjectDetail satisfy Feature 23 layout and <=1 p
   assert.ok(listHtml.includes('role="tablist"'), '3-way segmented filter rendered')
   assert.ok(listHtml.includes('项目 (2)'), 'project count shown in segmented filter')
   assert.ok(listHtml.includes('ph-proj-badge'), 'pending approval badge rendered')
-  // Rail must exclude Project Bot 'AnywhereAI Bot'
+  // Rail keeps global Bots first and surfaces Project Bot 'AnywhereAI Bot' in a separated Project Keeper shortcut with visible project ownership
   const railSlice = listHtml.split('<div class="ph-agents"')[1]?.split('</div>')[0] ?? ''
-  assert.equal(railSlice.includes('AnywhereAI Bot'), false, 'Project Bot excluded from top phone rail')
+  assert.ok(railSlice.includes('ph-agents-sep'), 'Project Keepers separated from global Bots / device CLIs in top phone rail')
+  assert.ok(railSlice.includes('data-project-keeper="prj_m"') && railSlice.includes('AnywhereAI Bot'), 'Project Bot surfaced as dedicated shortcut in top phone rail')
+  assert.ok(railSlice.includes('ph-agent-project') && railSlice.includes('AnywhereAI'), 'Project Bot shortcut displays owning project name')
 
   const managedHtml = ui.renderManagedDetail()
   assert.ok(managedHtml.includes('ph-proj-bot-card'), 'Managed detail renders pinned Keeper card')

@@ -29,6 +29,8 @@ export interface BridgeHost {
   agentOf(sessionId: string): Promise<AgentLike | undefined>
   /** Optional durable flush after enqueuing a wake into the runtime inbox (dsh: sessions.flush). */
   flushSession?(agent: AgentLike): Promise<void>
+  /** Optional runtime check for whether a session is currently mid-turn. */
+  isSessionBusy?(sessionId: string): boolean
 }
 
 export interface Logger {
@@ -79,9 +81,11 @@ export class AnywhereBridge {
   private dailyBusy = false
   private wakeTimer: ReturnType<typeof setInterval> | undefined
   private wakeBusy = false
+  private readonly activeSessions = new Set<string>()
+  private readonly pendingMessages = new Map<string, Array<{ text: string; kind: string; count: number; stat: 'wake' | 'daily' }>>()
   streamState: 'idle' | 'connecting' | 'open' | 'closed' | 'error' = 'idle'
   /** Counters for tests and diagnostics (no content). */
-  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
+  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, wakesDeferredBusy: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
 
   constructor(options: BridgeOptions) {
     this.config = options.config
@@ -269,6 +273,72 @@ export class AnywhereBridge {
     }, abort.signal)
   }
 
+  /** Track active turns so incoming system messages always queue instead of splicing into a live turn. */
+  onSessionEvent(sessionId: string, event: { type?: string }): void {
+    if (event.type === 'turn/start') {
+      this.activeSessions.add(sessionId)
+      return
+    }
+    if (event.type === 'turn/end') {
+      this.activeSessions.delete(sessionId)
+      const q = this.pendingMessages.get(sessionId)
+      if (q && q.length > 0) {
+        const next = q.shift()!
+        if (q.length === 0) this.pendingMessages.delete(sessionId)
+        this.delivering = this.delivering.then(() => this.flushPendingMessage(sessionId, next))
+        return
+      }
+      if (this.config.wakeTransport === 'queue' && this.abort !== undefined && !this.abort.signal.aborted) {
+        void this.wakeTick()
+      }
+    }
+  }
+
+  private isSessionBusy(sessionId: string): boolean {
+    return this.activeSessions.has(sessionId) || this.host.isSessionBusy?.(sessionId) === true
+  }
+
+  private enqueuePendingMessage(sessionId: string, item: { text: string; kind: string; count: number; stat: 'wake' | 'daily' }): void {
+    let q = this.pendingMessages.get(sessionId)
+    if (q === undefined) {
+      q = []
+      this.pendingMessages.set(sessionId, q)
+    }
+    q.push(item)
+  }
+
+  private async flushPendingMessage(sessionId: string, item: { text: string; kind: string; count: number; stat: 'wake' | 'daily' }): Promise<void> {
+    if (this.isSessionBusy(sessionId)) {
+      let q = this.pendingMessages.get(sessionId)
+      if (q === undefined) {
+        q = []
+        this.pendingMessages.set(sessionId, q)
+      }
+      q.unshift(item)
+      return
+    }
+    try {
+      const agent = await this.host.agentOf(sessionId)
+      if (agent === undefined) {
+        if (item.stat === 'daily') this.stats.dailySkipped += 1
+        else this.stats.wakesDropped += item.count
+        return
+      }
+      agent.followup(this.host.makeMessage(item.text, item.kind))
+      if (typeof this.host.flushSession === 'function') {
+        await this.host.flushSession(agent).catch((error: unknown) => {
+          this.log.warn(`anywhere-bridge: session flush after queued message failed: ${error instanceof Error ? error.message : 'error'}`)
+        })
+      }
+      if (item.stat === 'daily') this.stats.dailyDelivered += 1
+      else this.stats.wakesDelivered += item.count
+    } catch (error) {
+      if (item.stat === 'daily') this.stats.dailySkipped += 1
+      else this.stats.wakesDropped += item.count
+      this.log.warn(`anywhere-bridge: queued message delivery failed: ${error instanceof Error ? error.message : 'error'}`)
+    }
+  }
+
   async stop(): Promise<void> {
     this.wake.dispose()
     if (this.dailyTimer !== undefined) { clearInterval(this.dailyTimer); this.dailyTimer = undefined }
@@ -278,17 +348,25 @@ export class AnywhereBridge {
     await this.loop
     this.abort = undefined
     this.loop = undefined
+    this.activeSessions.clear()
+    this.pendingMessages.clear()
     this.streamState = 'idle'
   }
 
   /** Poll the Core schedule; deliver a due hidden prompt to the Chief's normal session. */
   private async dailyTick(): Promise<void> {
     if (this.dailyBusy || this.abort?.signal.aborted === true) return
+    const chiefIds = this.locator.chiefSessionIds()
+    if (chiefIds.some((sid) => this.isSessionBusy(sid))) return
     this.dailyBusy = true
     try {
       const r = await this.hub.dailyRun(this.abort?.signal)
       if (typeof r.prompt !== 'string' || r.prompt === '') return
       for (const sessionId of this.locator.chiefSessionIds()) {
+        if (this.isSessionBusy(sessionId)) {
+          this.enqueuePendingMessage(sessionId, { text: r.prompt, kind: DAILY_DIGEST_SOURCE_KIND, count: 1, stat: 'daily' })
+          return
+        }
         const agent = await this.host.agentOf(sessionId)
         if (agent === undefined) continue
         agent.followup(this.host.makeMessage(r.prompt, DAILY_DIGEST_SOURCE_KIND))
@@ -308,6 +386,11 @@ export class AnywhereBridge {
 
   private async deliverNow(text: string, events: HubEvent[]): Promise<void> {
     for (const sessionId of this.locator.chiefSessionIds()) {
+      if (this.isSessionBusy(sessionId)) {
+        this.enqueuePendingMessage(sessionId, { text, kind: EVENT_SOURCE_KIND, count: events.length, stat: 'wake' })
+        this.stats.wakesDeferredBusy += events.length
+        return
+      }
       try {
         const agent = await this.host.agentOf(sessionId)
         if (agent === undefined) continue
@@ -353,6 +436,16 @@ export class AnywhereBridge {
         const sessionIds = target === ''
           ? this.locator.chiefSessionIds()
           : (this.locator.botSessionIds?.(target) ?? [])
+
+        // Runtime safety net: if the target session is currently mid-turn locally (split-second race before
+        // Core's DB saw `running`), re-queue the wakes cleanly without interrupting the active turn.
+        if (sessionIds.some((sid) => this.isSessionBusy(sid))) {
+          for (const w of group) {
+            await this.hub.ackWake(w.id, false, 'session_busy', this.abort?.signal, { defer: true })
+          }
+          this.stats.wakesDeferredBusy += group.length
+          continue
+        }
 
         let delivered = false
         for (const sessionId of sessionIds) {

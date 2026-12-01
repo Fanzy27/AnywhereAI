@@ -14,7 +14,7 @@ import { terminalRoutes } from './terminals.ts'
 import {
   ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, fileMimeTypeForPath,
-  type AgentCapabilities, type ErrorObject, type JsonValue, type StreamMsg,
+  type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { AnswerInput } from '../hub/hub.ts'
@@ -76,6 +76,7 @@ const AgentStopQuery = z.object({ deviceId: Id.optional() })
 const AgentStopBody = z.object({ deviceId: Id.optional(), dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
 const QueueItemParam = z.object({ id: Id, inputId: z.uuid() })
 const QueueEditBody = z.object({ text: LongText.min(1) })
+const QueueSteerBody = z.object({ stopIfUnsupported: z.boolean().optional() }).default({})
 const TasksQuery = z.object({ state: TaskStateSchema.optional(), open: z.enum(['true', 'false']).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) })
 /** `POST /sessions/:id/subagents/:childId/messages` (inspector panel, 2026-11-22 contract §1): one human continuation. */
 const SubagentMessageBody = z.object({ text: LongText.min(1), delivery: z.enum(['queue', 'steer']).default('queue'), clientMessageId: Id.optional() })
@@ -713,41 +714,30 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     return r
   })
 
-  // ── read-only file access for the inspector panel ───────────────────────────────────────────────────────────
-  /** Read one file from the session's device for the right-hand reader. */
-  app.get('/api/v1/sessions/:id/files', async (req) => {
-    await clientAuth(req)
-    const { id } = parse(IdParam, req.params)
-    const q = parse(z.object({ path: z.string().min(1).max(4_000), maxBytes: z.coerce.number().int().min(1).max(1_048_576).optional() }), req.query)
-    return hub.readFile(id, q.path, q.maxBytes)
+  // ── read-only file access for the inspector panel (session-scoped & device-scoped) ──────────────────────────
+  const FileReadQuery = z.object({ path: z.string().min(1).max(4_000), maxBytes: z.coerce.number().int().min(1).max(1_048_576).optional() })
+  const FilePathQuery = z.object({ path: z.string().min(1).max(4_000) })
+  const FileChunkQuery = z.object({
+    path: z.string().min(1).max(4_000),
+    offset: z.coerce.number().int().min(0).default(0),
+    length: z.coerce.number().int().min(1).max(FILE_CHUNK_MAX_BYTES).default(FILE_CHUNK_DEFAULT_BYTES),
   })
-  /** Stat one file or directory on the session's device (size, mtime, kind, MIME). */
-  app.get('/api/v1/sessions/:id/files/stat', async (req) => {
-    await clientAuth(req)
-    const { id } = parse(IdParam, req.params)
-    const q = parse(z.object({ path: z.string().min(1).max(4_000) }), req.query)
-    return hub.statFile(id, q.path)
+  const FileRawQuery = z.object({
+    path: z.string().min(1).max(4_000),
+    download: z.enum(['0', '1', 'true', 'false']).optional(),
   })
-  /** Read one binary range `[offset, offset+length)` from the session's device as base64 (Orca chunked preview). */
-  app.get('/api/v1/sessions/:id/files/chunk', async (req) => {
-    await clientAuth(req)
-    const { id } = parse(IdParam, req.params)
-    const q = parse(z.object({
-      path: z.string().min(1).max(4_000),
-      offset: z.coerce.number().int().min(0).default(0),
-      length: z.coerce.number().int().min(1).max(FILE_CHUNK_MAX_BYTES).default(FILE_CHUNK_DEFAULT_BYTES),
-    }), req.query)
-    return hub.readFileChunk(id, q.path, q.offset, q.length)
-  })
-  /** Stream raw file bytes with HTTP Range (206 Partial Content) support for PDF/image/audio/video/download previews. */
-  app.get('/api/v1/sessions/:id/files/raw', async (req, reply) => {
-    await clientAuth(req)
-    const { id } = parse(IdParam, req.params)
-    const q = parse(z.object({
-      path: z.string().min(1).max(4_000),
-      download: z.enum(['0', '1', 'true', 'false']).optional(),
-    }), req.query)
-    const stat = await hub.statFile(id, q.path)
+
+  /** Shared raw file streamer with HTTP Range (206), `nosniff`, and sandboxed CSP for both session & device routes. */
+  const streamRawFile = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    q: z.output<typeof FileRawQuery>,
+    ops: {
+      stat: (path: string) => Promise<ResultOf<'node.file.stat'>>
+      readChunk: (path: string, offset: number, length: number) => Promise<ResultOf<'node.file.read_chunk'>>
+    },
+  ) => {
+    const stat = await ops.stat(q.path)
     if (stat.kind !== 'file') {
       throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: stat.path })
     }
@@ -813,7 +803,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
     // Pull the first chunk eagerly BEFORE setting binary headers so device/permission errors become clean JSON HTTP errors.
     const firstLen = Math.min(chunkCap, spanLength)
-    const firstChunk = await hub.readFileChunk(id, stat.path, start, firstLen)
+    const firstChunk = await ops.readChunk(stat.path, start, firstLen)
     const firstBuf = Buffer.from(firstChunk.contentBase64, 'base64')
     const firstSlice = firstBuf.length > spanLength ? firstBuf.subarray(0, spanLength) : firstBuf
     const singleReply = firstSlice.length >= spanLength || firstChunk.eof
@@ -842,7 +832,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       let remaining = spanLength - firstSlice.length
       while (remaining > 0) {
         const len = Math.min(chunkCap, remaining)
-        const chunk = await hub.readFileChunk(id, stat.path, cursor, len)
+        const chunk = await ops.readChunk(stat.path, cursor, len)
         if (chunk.size !== totalSize || chunk.mtimeMs !== stat.mtimeMs) {
           throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: stat.path })
         }
@@ -856,13 +846,85 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       }
     })())
     return reply.send(stream)
+  }
+
+  /** Read one file from the session's device for the right-hand reader. */
+  app.get('/api/v1/sessions/:id/files', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileReadQuery, req.query)
+    return hub.readFile(id, q.path, q.maxBytes)
+  })
+  /** Stat one file or directory on the session's device (size, mtime, kind, MIME). */
+  app.get('/api/v1/sessions/:id/files/stat', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FilePathQuery, req.query)
+    return hub.statFile(id, q.path)
+  })
+  /** Read one binary range `[offset, offset+length)` from the session's device as base64 (Orca chunked preview). */
+  app.get('/api/v1/sessions/:id/files/chunk', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileChunkQuery, req.query)
+    return hub.readFileChunk(id, q.path, q.offset, q.length)
+  })
+  /** Stream raw file bytes with HTTP Range (206 Partial Content) support for PDF/image/audio/video/download previews. */
+  app.get('/api/v1/sessions/:id/files/raw', async (req, reply) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileRawQuery, req.query)
+    return streamRawFile(req, reply, q, {
+      stat: (path) => hub.statFile(id, path),
+      readChunk: (path, offset, length) => hub.readFileChunk(id, path, offset, length),
+    })
   })
   /** List one directory so the owner can open a file in the panel. */
   app.get('/api/v1/sessions/:id/files/list', async (req) => {
     await clientAuth(req)
     const { id } = parse(IdParam, req.params)
-    const q = parse(z.object({ path: z.string().min(1).max(4_000) }), req.query)
+    const q = parse(FilePathQuery, req.query)
     return hub.listFiles(id, q.path)
+  })
+
+  // ── device-level read-only file access (reused by acceptance cards & multi-device sidebar preview) ───────────
+  /** Read one text file directly from a paired device (read-only, existing path permissions apply). */
+  app.get('/api/v1/devices/:id/files', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileReadQuery, req.query)
+    return hub.readDeviceFile(id, q.path, q.maxBytes)
+  })
+  /** Stat one file or directory directly on a paired device (read-only). */
+  app.get('/api/v1/devices/:id/files/stat', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FilePathQuery, req.query)
+    return hub.statDeviceFile(id, q.path)
+  })
+  /** Read one binary chunk directly from a paired device (read-only). */
+  app.get('/api/v1/devices/:id/files/chunk', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileChunkQuery, req.query)
+    return hub.readDeviceFileChunk(id, q.path, q.offset, q.length)
+  })
+  /** Stream raw file bytes directly from a paired device with Range 206 + sandboxed CSP (read-only). */
+  app.get('/api/v1/devices/:id/files/raw', async (req, reply) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FileRawQuery, req.query)
+    return streamRawFile(req, reply, q, {
+      stat: (path) => hub.statDeviceFile(id, path),
+      readChunk: (path, offset, length) => hub.readDeviceFileChunk(id, path, offset, length),
+    })
+  })
+  /** List one directory directly on a paired device (read-only). */
+  app.get('/api/v1/devices/:id/files/list', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(FilePathQuery, req.query)
+    return hub.listDeviceFiles(id, q.path)
   })
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ───────────────────────────────────────────
   /** Read-only child-session catalog of one session; an engine that cannot list subagents is a 200 `{supported:false}`. */
@@ -901,7 +963,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ? 'interrupt'
       : b.mode === 'queue'
         ? (b.when === 'when_idle' ? 'when_idle' : 'after_turn')
-        : (b.when ?? 'now')
+        : (b.when ?? 'after_turn')
     const r = await hub.deliver(id, {
       text: b.text,
       when: effectiveWhen,
@@ -948,8 +1010,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.post('/api/v1/sessions/:id/queue/:inputId/steer', async (req) => {
     const p = await clientAuth(req, 'write')
     const { id, inputId } = parse(QueueItemParam, req.params)
-    const r = await hub.steerQueuedInput(id, inputId)
-    await hub.auth.audit(p, 'session.queue_steer', 'session', id, { inputId, ...(r.landed ? { landed: r.landed } : {}) })
+    const b = parse(QueueSteerBody, req.body ?? {})
+    const r = await hub.steerQueuedInput(id, inputId, { ...(b.stopIfUnsupported !== undefined ? { stopIfUnsupported: b.stopIfUnsupported } : {}) })
+    await hub.auth.audit(p, 'session.queue_steer', 'session', id, { inputId, ...(r.landed ? { landed: r.landed } : {}), ...(r.stopAndSent ? { stopAndSent: true } : {}) })
     return r
   })
   app.post('/api/v1/sessions', async (req, reply) => {

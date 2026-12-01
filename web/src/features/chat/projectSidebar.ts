@@ -3,10 +3,25 @@
  * Zero React dependencies — directly unit-tested by `web/test/projects-m4.test.ts`.
  */
 import type { Agent, AgentState, Device, DeviceState, ProjectView, Session } from '../../data/types'
+import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 import { chatListSessions, collectProjectBotIds } from './botUi'
 
 export type SidebarGroupMode = 'project' | 'all' | 'agent'
 export type SidebarFilterMode = 'active' | 'all' | 'archived'
+
+export const DESKTOP_KEEPER_PREVIEW_LIMIT = 3
+export const PHONE_KEEPER_PREVIEW_LIMIT = 3
+
+export interface ProjectKeeperEntry {
+  project: ProjectView
+  botAgent?: Agent
+  botSession?: Session
+  keeperName?: string
+  projectName: string
+  displayState: AgentState
+  pendingCount: number
+  sessionId?: string
+}
 
 export interface ProjectSidebarGroup {
   project: ProjectView
@@ -210,4 +225,100 @@ export function resolveBotDisplayState(
     return 'working'
   }
   return agent.state
+}
+
+/** Resolve the live `Agent` entity backing a Managed Project's Keeper Bot, matching projectId, UI-prefixed, and raw wire IDs. */
+export function findProjectBotAgent(
+  project: Pick<ProjectView, 'id' | 'hasBot' | 'botAgentId' | 'botDeviceId' | 'deviceId'>,
+  agents: readonly Agent[],
+): Agent | undefined {
+  if (!project.hasBot) return undefined
+  const botDev = project.botDeviceId ?? project.deviceId
+  const uiKey = project.botAgentId && botDev ? uiAgentId(botDev, project.botAgentId) : project.botAgentId
+  return agents.find(
+    (a) =>
+      (Boolean(a.projectId) && a.projectId === project.id)
+      || (Boolean(project.botAgentId) && (
+        a.id === uiKey
+        || a.id === project.botAgentId
+        || (a.deviceId ? wireAgentId(a.deviceId, a.id) === project.botAgentId : false)
+      )),
+  )
+}
+
+/**
+ * Collect shortcut entries for all active Managed Projects' Keepers, ordered consistently with the Projects sidebar.
+ * Pure helper shared by Desktop `SessionList` and Mobile `PhoneChatList`.
+ */
+export function collectProjectKeepers(opts: {
+  projects: readonly ProjectView[]
+  agents: readonly Agent[]
+  sessions: readonly Session[]
+}): ProjectKeeperEntry[] {
+  const { projects, agents, sessions } = opts
+  const activeSessions = sessions.filter((s) => s.state !== 'archived')
+  const sessionById = new Map(activeSessions.map((s) => [s.id, s]))
+
+  return projects
+    .filter((p) => p.status !== 'archived' && p.hasBot && Boolean(p.botSessionId || p.botAgentId))
+    .slice()
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.name.localeCompare(b.name))
+    .map((project) => {
+      const botAgent = findProjectBotAgent(project, agents)
+      const botSession = (project.botSessionId ? sessionById.get(project.botSessionId) : undefined)
+        ?? (botAgent
+          ? activeSessions
+              .filter((s) => s.agentId === botAgent.id)
+              .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+          : undefined)
+      const baseAgentState: AgentState = botAgent?.state ?? 'idle'
+      const displayState = resolveBotDisplayState({ state: baseAgentState }, botSession)
+      const pendingCount = botSession?.pendingCount
+        ? botSession.pendingCount
+        : (displayState === 'waiting_user' ? 1 : 0)
+      return {
+        project,
+        botAgent,
+        botSession,
+        keeperName: botAgent?.name?.trim() || undefined,
+        projectName: project.name,
+        displayState,
+        pendingCount,
+        sessionId: project.botSessionId ?? botSession?.id,
+      }
+    })
+}
+
+/**
+ * Progressive folding for long Project Keeper lists:
+ * only folds when at least 2 entries would be hidden (avoids a "+1 more" control taking the same space as the item itself).
+ */
+export function sliceProjectKeepers<T extends Pick<ProjectKeeperEntry, 'project' | 'sessionId' | 'botAgent'>>(
+  keepers: readonly T[],
+  opts: {
+    limit: number
+    expanded: boolean
+    selectedSessionId?: string
+    selectedAgentId?: string
+  },
+): {
+  visible: T[]
+  hiddenCount: number
+  selectedInHidden: boolean
+  canFold: boolean
+} {
+  const { limit, expanded, selectedSessionId, selectedAgentId } = opts
+  const canFold = keepers.length > limit + 1
+  if (expanded || !canFold) {
+    return { visible: keepers.slice(), hiddenCount: 0, selectedInHidden: false, canFold }
+  }
+  const visible = keepers.slice(0, limit)
+  const hidden = keepers.slice(limit)
+  const selectedInHidden = hidden.some((k) =>
+    Boolean(
+      (selectedSessionId && (k.sessionId === selectedSessionId || k.project.botSessionId === selectedSessionId))
+      || (selectedAgentId && k.botAgent?.id === selectedAgentId),
+    ),
+  )
+  return { visible, hiddenCount: hidden.length, selectedInHidden, canFold }
 }

@@ -15,6 +15,7 @@ import {
   createRemoteAttachmentStager,
 } from '../src/remote/index.ts'
 import { DeviceNode } from '../src/node.ts'
+import { DiscoveryBaselineStore } from '../src/discovery/baseline.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
 import { createRegisteredAdapter } from '../src/adapters/registry.ts'
@@ -706,5 +707,59 @@ child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
     )
   } finally {
     rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SshRelayManager resets per-agent discovery baseline when removing agents via update or replaceAgents', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-ssh-baseline-reset-'))
+  try {
+    const mgr = new SshRelayManager({
+      stateDir: dir,
+      appVersion: '0.1.0',
+      getHubUrl: () => undefined,
+      getLocalDeviceId: () => undefined,
+      requestPairingCode: async () => 'unused',
+    })
+    const added = mgr.add({
+      displayName: 'dev-box',
+      host: 'dev-box.example',
+      agents: ['claude', 'codex'],
+    })
+    const hostDir = join(dir, 'hosts', added.id)
+    mkdirSync(hostDir, { recursive: true })
+    const baselineFile = join(hostDir, 'discovery-baseline.json')
+    const store = new DiscoveryBaselineStore(baselineFile)
+    const t0 = 1_700_000_000_000
+    store.evaluate(
+      [
+        { agentId: 'claude', engineRef: 'c-1', createdAt: t0 - 10_000, lastAt: t0 - 5_000 },
+        { agentId: 'codex', engineRef: 'x-1', createdAt: t0 - 10_000, lastAt: t0 - 5_000 },
+      ],
+      new Set(),
+      t0,
+      ['claude', 'codex'],
+    )
+    store.markImported('codex', 'x-1', t0 - 5_000)
+    assert.equal(store.isAgentInitialized('claude'), true)
+    assert.equal(store.isAgentInitialized('codex'), true)
+
+    // Removing `codex` via update() resets ONLY `codex`'s agent watermark (preserving `claude` and synced `x-1`)
+    mgr.update(added.id, { agents: ['claude'] })
+    const afterUpdate = new DiscoveryBaselineStore(baselineFile)
+    assert.equal(afterUpdate.isAgentInitialized('claude'), true)
+    assert.equal(afterUpdate.isAgentInitialized('codex'), false)
+    assert.equal(afterUpdate.syncedLastAt('codex', 'x-1'), t0 - 5_000)
+
+    // Removing `claude` via add({ replaceAgents: true }) resets `claude` as well
+    mgr.add({
+      displayName: 'dev-box',
+      host: 'dev-box.example',
+      agents: ['codex'],
+      replaceAgents: true,
+    })
+    const afterReplace = new DiscoveryBaselineStore(baselineFile)
+    assert.equal(afterReplace.isAgentInitialized('claude'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -13,6 +13,9 @@ import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, nodeHello, TestDevice, openSse, waitFor, type Env } from './helpers.ts'
 import { PROJECT_BOT_TOOLS } from '@anywhereai/protocol'
+import { requiredGuides } from '@anywhereai/docs'
+import { commit } from '../src/docs/commit.ts'
+import { markGuideRead } from '../src/docs/guides.ts'
 import { AnywhereBridge, type AgentLike, type BridgeHost } from '../../../agents/src/bridge.ts'
 import { StaticChiefLocator } from '../../../agents/src/locator.ts'
 import { resolveConfig } from '../../../agents/src/config.ts'
@@ -525,6 +528,615 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       dev1.close()
     } finally {
       await bridge?.stop()
+      await env.close()
+    }
+  })
+
+  test('Project Bot unified inbox_request blocker/user-input card: secret scrubbing, options, multi-turn reply, submit wake, and sensitive redaction', async () => {
+    const env = await makeEnv()
+    let bridge: AnywhereBridge | undefined
+    try {
+      let botSeq = 0
+      const p1 = await env.pairDevice('blk-dev-1')
+      const dev1 = new TestDevice(env, p1.token, 'blk-dev-1')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere')]
+      wireDeviceHandlers(dev1, { nextBotId: () => `bot_blk_${++botSeq}` })
+      await dev1.connect()
+
+      await dev1.upsertSession('ses_chief_main', { agentId: 'chief', startedBy: 'you', title: 'Anywhere 主助理' })
+
+      const cAlpha = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/tag-analyze', name: 'tag_analyze', slug: 'tag-analyze', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cAlpha.status, 201, JSON.stringify(cAlpha.body))
+      const alpha = cAlpha.body.project
+
+      const cBeta = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/other', name: 'Other', slug: 'other', enableBot: true, docMode: 'none', defaultAgentId: 'claude' },
+      })
+      assert.equal(cBeta.status, 201)
+      const beta = cBeta.body.project
+
+      await dev1.upsertSession('ses_tag_phase1', { agentId: 'claude', cwd: '/work/tag-analyze', startedBy: 'chief', title: '阶段一数据拉取' })
+      await dev1.upsertSession('ses_other_exec', { agentId: 'claude', cwd: '/work/other', startedBy: 'chief', title: 'Other 任务' })
+
+      const chiefToken = await pairChiefToken(env)
+      const provAlpha = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: alpha.botAgentId, projectId: alpha.id },
+      })
+      assert.equal(provAlpha.status, 200, JSON.stringify(provAlpha.body))
+      const alphaBotToken = provAlpha.body.token as string
+
+      // 1) Verify Project Bot tools/list includes inbox_request (same exact PROJECT_BOT_TOOLS)
+      const listed = await mcpList(env, alphaBotToken)
+      assert.equal(listed.length, PROJECT_BOT_TOOLS.length)
+      assert.ok(listed.includes('inbox_request'), 'Project Bot must be granted inbox_request')
+      assert.ok(listed.includes('review_request'), 'Project Bot must be granted review_request')
+
+      // 2) Isolation checks on inbox_request
+      const crossProj = await mcpCall(env, alphaBotToken, 'inbox_request', {
+        title: '越权测试',
+        context: '跨项目',
+        action_needed: '不应通过',
+        project: beta.id,
+      })
+      assert.equal(crossProj.ok, false)
+      assert.equal(crossProj.code, 'E_FORBIDDEN')
+
+      const crossSess = await mcpCall(env, alphaBotToken, 'inbox_request', {
+        title: '越权会话测试',
+        context: '跨项目会话',
+        action_needed: '不应通过',
+        session: 'ses_other_exec',
+      })
+      assert.equal(crossSess.ok, false)
+      assert.equal(crossSess.code, 'E_FORBIDDEN')
+
+      // 3) Watch real SSE inbox_changed while Project Bot sends blocker card (also verify secret pattern scrubbing!)
+      const clientTok = (await env.pairDevice('blk-web-client', 'client', 'write')).token
+      const sse = await openSse(`${env.base}/api/v1/client/events`, clientTok)
+
+      const fakeLeakedToken = 'sk-' + 'testFakeSecretValue1234567890abcdef'
+      const createBlk = await mcpCall(env, alphaBotToken, 'inbox_request', {
+        kind: 'credential',
+        title: '阶段一拉取缺少自进化平台访问配置',
+        context: `阶段一脚本调用平台接口返回 401（示例旧串 ${fakeLeakedToken} 必须被脱敏），目前停在数据拉取前。`,
+        action_needed: '请选择下一步方式，或填写测试环境账号标识让我继续拉取阶段一数据。',
+        usage: '用于执行阶段一分析脚本并生成报告，不会对外发送。',
+        options: [
+          { id: 'opt_staging', label: '先用 staging 公共只读配置跑通', detail: '不依赖个人凭据，先验证阶段一逻辑' },
+          { id: 'opt_pause', label: '先暂停阶段一，等我稍后在设备端配置好' },
+        ],
+        allow_custom_input: true,
+        session: 'ses_tag_phase1',
+        docs: ['projects/tag-analyze'],
+        request_id: 'blk-tag-001',
+      })
+      assert.equal(createBlk.ok, true, JSON.stringify(createBlk))
+      assert.equal(createBlk.created, true)
+      const blkId = createBlk.card_id as string
+      assert.ok(blkId.startsWith('acc_'), 'blocker card shares acceptances pipeline')
+
+      await waitFor(() => sse.msgs.some((m) => m.type === 'inbox_changed'), 3000)
+
+      // 4) Verify card content in GET /api/v1/extraction/inbox & confirm zero secret leakage
+      const inboxRes = await env.http('GET', '/api/v1/extraction/inbox')
+      assert.equal(inboxRes.status, 200)
+      const card = (inboxRes.body.acceptances as any[]).find((x) => x.id === blkId)
+      assert.ok(card, 'blocker card must appear in /api/v1/extraction/inbox')
+      assert.equal(card.cardKind, 'blocker')
+      assert.equal(card.blockerKind, 'credential')
+      assert.equal(card.title, '阶段一拉取缺少自进化平台访问配置')
+      assert.equal(card.actionNeeded, '请选择下一步方式，或填写测试环境账号标识让我继续拉取阶段一数据。')
+      assert.equal(card.usageHint, '用于执行阶段一分析脚本并生成报告，不会对外发送。')
+      assert.equal(card.options.length, 2)
+      assert.equal(card.sessionId, 'ses_tag_phase1')
+      assert.equal(card.projectId, alpha.id)
+      assert.equal(card.ownerAgentId, alpha.botAgentId)
+      assert.equal(card.docs.some((d: any) => d.path === 'projects/tag-analyze'), true)
+      assert.equal(JSON.stringify(card).includes(fakeLeakedToken), false, 'raw secret pattern must NEVER land in card')
+
+      // 5) Boot real AnywhereBridge; when woken on user reply, Project Bot replies via inbox_request(card, reply)
+      const botEvents: string[] = []
+      const { host, deliveries } = createRespondingBridgeHost(async (sid, text) => {
+        if (sid === alpha.botSessionId && text.includes('staging 公共配置能覆盖全量标签吗')) {
+          const upd = await mcpCall(env, alphaBotToken, 'inbox_request', {
+            card: blkId,
+            reply: 'staging 公共配置包含 90% 核心标签样本，足够跑通阶段一结构验证。',
+          })
+          assert.equal(upd.ok, true, JSON.stringify(upd))
+          botEvents.push('blocker-replied')
+        } else if (sid === alpha.botSessionId && text.includes('先用 staging 公共只读配置跑通')) {
+          botEvents.push('blocker-resumed')
+        } else if (sid === alpha.botSessionId && text.includes('已安全提交测试口令')) {
+          botEvents.push('sensitive-resumed')
+        }
+      })
+
+      const cfg = resolveConfig({
+        hubUrl: env.base,
+        token: chiefToken,
+        wakeTransport: 'queue',
+        wakeOnEvents: false,
+        wakeTargetAgentId: '*',
+      })!
+      const locator = new StaticChiefLocator(['ses_chief_main'], {
+        botSessions: { [alpha.botAgentId]: [alpha.botSessionId] },
+        projectBotAgentIds: [alpha.botAgentId],
+      })
+      bridge = new AnywhereBridge({ config: cfg, host, locator })
+      bridge.start()
+
+      // 6) User replies with a question -> wakes Project Bot -> Project Bot responds on the SAME card
+      const repRes = await env.http('POST', `/api/v1/acceptances/${blkId}/decide`, {
+        body: { action: 'reply', note: 'staging 公共配置能覆盖全量标签吗？' },
+      })
+      assert.equal(repRes.status, 200, JSON.stringify(repRes.body))
+      assert.equal(repRes.body.acceptance.status, 'pending')
+
+      await waitFor(() => botEvents.includes('blocker-replied'), 6000)
+      assert.equal(deliveries.filter((d) => d.sessionId === 'ses_chief_main').length, 0, 'Chief must NOT be woken')
+
+      const afterBotReply = await env.http('GET', `/api/v1/acceptances/${blkId}`)
+      assert.equal(afterBotReply.body.acceptance.replies.length, 2)
+      assert.equal(afterBotReply.body.acceptance.replies[1].by, 'agent')
+      assert.equal(afterBotReply.body.acceptance.replies[1].action, 'reply')
+      assert.match(afterBotReply.body.acceptance.replies[1].text, /90% 核心标签样本/)
+
+      // 7) User chooses option + note -> submits blocker card -> wakes Project Bot to continue automatically!
+      const badOpt = await env.http('POST', `/api/v1/acceptances/${blkId}/decide`, {
+        body: { action: 'accept', optionId: 'nonexistent_opt' },
+      })
+      assert.equal(badOpt.status, 400, 'invalid optionId must fail with E_VALIDATION')
+
+      const submitRes = await env.http('POST', `/api/v1/acceptances/${blkId}/decide`, {
+        body: { action: 'accept', optionId: 'opt_staging', note: '好的，先按 staging 跑通阶段一' },
+      })
+      assert.equal(submitRes.status, 200, JSON.stringify(submitRes.body))
+      assert.equal(submitRes.body.acceptance.status, 'accepted')
+      assert.equal(submitRes.body.wakeEnqueued, true)
+
+      await waitFor(() => botEvents.includes('blocker-resumed'), 6000)
+      const resumeWake = deliveries.find((d) => d.sessionId === alpha.botSessionId && d.text.includes('先按 staging 跑通阶段一'))
+      assert.ok(resumeWake, 'Project Bot must receive chosen option and note')
+      assert.match(resumeWake.text, /先用 staging 公共只读配置跑通/)
+
+      // 8) Sensitive input card redacts stored card fields so secrets never persist on the card
+      const sensBlk = await mcpCall(env, alphaBotToken, 'inbox_request', {
+        kind: 'credential',
+        title: '提供一次性测试口令',
+        context: '需要一次性测试口令验证沙箱接口',
+        action_needed: '请填写测试口令',
+        usage: '仅用于本次沙箱验证',
+        sensitive: true,
+      })
+      assert.equal(sensBlk.ok, true)
+      const sensId = sensBlk.card_id as string
+      const sensSubmit = await env.http('POST', `/api/v1/acceptances/${sensId}/decide`, {
+        body: { action: 'accept', note: '已安全提交测试口令-demo-one-time-pass' },
+      })
+      assert.equal(sensSubmit.status, 200, JSON.stringify(sensSubmit.body))
+      assert.equal(sensSubmit.body.acceptance.decisionNote, '••••••（已安全提交）')
+      assert.equal(JSON.stringify(sensSubmit.body.acceptance).includes('demo-one-time-pass'), false, 'sensitive submission must NOT remain plaintext on card')
+      await waitFor(() => botEvents.includes('sensitive-resumed'), 6000)
+
+      sse.abort()
+      dev1.close()
+    } finally {
+      await bridge?.stop()
+      await env.close()
+    }
+  })
+
+  test('Acceptance card linked to Vault todo: hard E_AGENT_TODO_DONE rule, multi-turn reply/update, and auto-completion on user accept', async () => {
+    const env = await makeEnv()
+    let bridge: AnywhereBridge | undefined
+    try {
+      let botSeq = 0
+      const p1 = await env.pairDevice('todo-acc-dev-1')
+      const dev1 = new TestDevice(env, p1.token, 'todo-acc-dev-1')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere')]
+      wireDeviceHandlers(dev1, { nextBotId: () => `bot_td_${++botSeq}` })
+      await dev1.connect()
+
+      await dev1.upsertSession('ses_chief_main', { agentId: 'chief', startedBy: 'you', title: 'Anywhere' })
+
+      const cAlpha = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/alpha-td', name: 'AlphaTD', slug: 'alpha-td', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cAlpha.status, 201, JSON.stringify(cAlpha.body))
+      const alpha = cAlpha.body.project
+
+      const cBeta = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/beta-td', name: 'BetaTD', slug: 'beta-td', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cBeta.status, 201, JSON.stringify(cBeta.body))
+      const beta = cBeta.body.project
+
+      const chiefToken = await pairChiefToken(env)
+      const provAlpha = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: alpha.botAgentId, projectId: alpha.id },
+      })
+      assert.equal(provAlpha.status, 200)
+      const alphaBotToken = provAlpha.body.token as string
+
+      const provBeta = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: beta.botAgentId, projectId: beta.id },
+      })
+      assert.equal(provBeta.status, 200)
+      const betaBotToken = provBeta.body.token as string
+
+      // 1) Create an open todo in Alpha and another in Beta via project_todo_add
+      const addAlpha = await mcpCall(env, alphaBotToken, 'project_todo_add', {
+        text: '完成登录限流改造并补全测试',
+        notes: '给登录接口补每分钟限流并跑回归。',
+        acceptance: ['单 IP 超限时明确提示', '全部单测通过'],
+      })
+      assert.equal(addAlpha.ok, true, JSON.stringify(addAlpha))
+      const alphaTodoId = addAlpha.todo_id as string
+      const alphaTodoDoc = addAlpha.doc_path as string
+
+      const addBeta = await mcpCall(env, betaBotToken, 'project_todo_add', {
+        text: 'Beta 独立待办',
+      })
+      assert.equal(addBeta.ok, true, JSON.stringify(addBeta))
+      const betaTodoId = addBeta.todo_id as string
+
+      // 2) Verify hard rule: agent CANNOT directly check off `- [x]` OR set `state=done` on the open todo!
+      const docBefore = await env.http('GET', `/api/v1/docs/${alphaTodoDoc}`)
+      assert.equal(docBefore.status, 200)
+      const bodyBefore = docBefore.body.doc.body as string
+      const revBefore = docBefore.body.doc.revision as number
+      assert.match(bodyBefore, new RegExp(`- \\[ \\][^\\n]*todo:${alphaTodoId}`))
+
+      // Record guide receipts so Stage G passes and Stage C `E_AGENT_TODO_DONE` guard is exercised directly
+      const agentSid = 'ses_agent_todo_e2e'
+      for (const gp of requiredGuides(alphaTodoDoc)) {
+        await markGuideRead(agentSid, agentSid, gp, env.db)
+      }
+
+      const directCheckBody = bodyBefore.replace(
+        new RegExp(`(- \\[) (\\][^\\n]*todo:${alphaTodoId})`),
+        '$1x$2',
+      )
+      const blockCheck = await commit({
+        session: agentSid,
+        lang: 'zh',
+        source: 'agent',
+        description: 'agent tries direct check',
+        writes: [{ path: alphaTodoDoc, body: directCheckBody, base_revision: revBefore }],
+      }, { db: env.db })
+      assert.equal(blockCheck.ok, false)
+      if (!blockCheck.ok) {
+        assert.equal(blockCheck.code, 'E_CORE_LOCKED')
+        const doneIssue = blockCheck.issues[0]?.issues.find((i) => i.code === 'E_AGENT_TODO_DONE')
+        assert.ok(doneIssue, `expected E_AGENT_TODO_DONE, got ${JSON.stringify(blockCheck)}`)
+        assert.match(String(doneIssue.fix ?? ''), /review_request/)
+      }
+
+      const stateDoneBody = bodyBefore.replace(
+        new RegExp(`(todo:${alphaTodoId})([^>]*-->)`),
+        '$1 state=done$2',
+      )
+      const blockStateDone = await commit({
+        session: agentSid,
+        lang: 'zh',
+        source: 'agent',
+        description: 'agent tries state=done',
+        writes: [{ path: alphaTodoDoc, body: stateDoneBody, base_revision: revBefore }],
+      }, { db: env.db })
+      assert.equal(blockStateDone.ok, false)
+      if (!blockStateDone.ok) {
+        assert.equal(blockStateDone.code, 'E_CORE_LOCKED')
+        assert.ok(blockStateDone.issues[0]?.issues.some((i) => i.code === 'E_AGENT_TODO_DONE'))
+      }
+
+      // Marking `state=review` (still `- [ ]`) IS allowed while awaiting acceptance
+      const reviewBody = bodyBefore.replace(
+        new RegExp(`(todo:${alphaTodoId})([^>]*-->)`),
+        '$1 state=review$2',
+      )
+      const allowReview = await commit({
+        session: agentSid,
+        lang: 'zh',
+        source: 'agent',
+        description: 'mark awaiting review',
+        writes: [{ path: alphaTodoDoc, body: reviewBody, base_revision: revBefore }],
+      }, { db: env.db })
+      assert.equal(allowReview.ok, true, JSON.stringify(allowReview))
+
+      // 3) Project Bot cannot link another project's todo
+      const crossTodo = await mcpCall(env, alphaBotToken, 'review_request', {
+        title: '越权关联 Beta 待办',
+        result: '不应该允许',
+        todo: betaTodoId,
+      })
+      assert.equal(crossTodo.ok, false)
+      assert.equal(crossTodo.code, 'E_FORBIDDEN')
+
+      // 4) Project Bot submits acceptance card linked to Alpha's todo
+      const revRes = await mcpCall(env, alphaBotToken, 'review_request', {
+        title: '登录限流改造已完成，请验收',
+        context: '已完成登录接口每分钟限流改造并补齐单测。',
+        criteria: ['单 IP 超限时明确提示', '全部单测通过'],
+        result: '本地 12 条回归测试全部通过。',
+        todo: alphaTodoId,
+      })
+      assert.equal(revRes.ok, true, JSON.stringify(revRes))
+      const accId = revRes.acceptance_id as string
+      assert.equal(revRes.acceptance.todos.length, 1)
+      assert.equal(revRes.acceptance.todos[0].todoId, alphaTodoId)
+      assert.equal(revRes.acceptance.todos[0].docPath, alphaTodoDoc)
+      assert.ok(revRes.acceptance.docs.some((d: any) => d.path === alphaTodoDoc), 'todo doc should be auto-linked')
+
+      // 5) Boot AnywhereBridge; when user asks a follow-up, Bot replies & updates card!
+      const botEvents: string[] = []
+      const { host, deliveries } = createRespondingBridgeHost(async (sid, text) => {
+        if (sid === alpha.botSessionId && text.includes('压测 P99 延迟是多少')) {
+          const upd = await mcpCall(env, alphaBotToken, 'review_request', {
+            acceptance: accId,
+            reply: '压测 500 并发下 P99 延迟为 18ms，已同步更新到验收结果中。',
+            result: '本地 12 条测试全绿；500 并发压测 P99 延迟 18ms，限流提示准确。',
+          })
+          assert.equal(upd.ok, true, JSON.stringify(upd))
+          botEvents.push('replied-and-updated')
+        } else if (sid === alpha.botSessionId && text.includes('系统已自动将关联待办标记为完成')) {
+          botEvents.push('accept-todo-done-wake')
+        }
+      })
+
+      const cfg = resolveConfig({
+        hubUrl: env.base,
+        token: chiefToken,
+        wakeTransport: 'queue',
+        wakeOnEvents: false,
+        wakeTargetAgentId: '*',
+      })!
+      const locator = new StaticChiefLocator(['ses_chief_main'], {
+        botSessions: { [alpha.botAgentId]: [alpha.botSessionId] },
+        projectBotAgentIds: [alpha.botAgentId],
+      })
+      bridge = new AnywhereBridge({ config: cfg, host, locator })
+      bridge.start()
+
+      // 6) User replies with a question -> wakes Bot -> Bot updates card & posts reply -> user sees it in Inbox!
+      const clientTok = (await env.pairDevice('todo-web-client', 'client', 'write')).token
+      const sse = await openSse(`${env.base}/api/v1/client/events`, clientTok)
+
+      const userReply = await env.http('POST', `/api/v1/acceptances/${accId}/decide`, {
+        body: { action: 'reply', note: '压测 P99 延迟是多少？' },
+      })
+      assert.equal(userReply.status, 200, JSON.stringify(userReply.body))
+
+      await waitFor(() => botEvents.includes('replied-and-updated'), 6000)
+      await waitFor(() => sse.msgs.filter((m) => m.type === 'inbox_changed').length >= 2, 4000)
+      sse.abort()
+
+      const inboxMid = await env.http('GET', '/api/v1/extraction/inbox')
+      const midCard = (inboxMid.body.acceptances as any[]).find((x) => x.id === accId)
+      assert.ok(midCard)
+      assert.match(midCard.summary, /P99 延迟 18ms/)
+      assert.equal(midCard.replies.length, 2)
+      assert.equal(midCard.replies[0].by, 'user')
+      assert.equal(midCard.replies[1].by, 'agent')
+      assert.equal(midCard.replies[1].action, 'reply')
+      assert.match(midCard.replies[1].text, /P99 延迟为 18ms/)
+
+      // 7) User clicks ACCEPT -> linked Vault todo automatically flips to `- [x]` (and clears `state=review`)!
+      const accDec = await env.http('POST', `/api/v1/acceptances/${accId}/decide`, {
+        body: { action: 'accept', note: '指标达标，验收通过' },
+      })
+      assert.equal(accDec.status, 200, JSON.stringify(accDec.body))
+      assert.equal(accDec.body.acceptance.status, 'accepted')
+      assert.equal(accDec.body.completedTodos.length, 1)
+      assert.equal(accDec.body.completedTodos[0].todoId, alphaTodoId)
+      assert.equal(accDec.body.completedTodos[0].docPath, alphaTodoDoc)
+      assert.ok(accDec.body.completedTodos[0].changesetId, 'auto-completion must produce an auditable changeset')
+
+      // Verify Vault Markdown doc now has `- [x]` and no lingering `state=review`!
+      const docAfter = await env.http('GET', `/api/v1/docs/${alphaTodoDoc}`)
+      assert.equal(docAfter.status, 200)
+      const bodyAfter = docAfter.body.doc.body as string
+      const todoLine = bodyAfter.split('\n').find((l) => l.includes(`todo:${alphaTodoId}`))
+      assert.ok(todoLine, `todo line missing in ${bodyAfter}`)
+      assert.match(todoLine, /^- \[x\] /, `expected checked-off todo line, got: ${todoLine}`)
+      assert.equal(todoLine.includes('state=review'), false, `state=review should be cleared: ${todoLine}`)
+
+      // Verify Bot receives wake confirming todo auto-completion
+      await waitFor(() => botEvents.includes('accept-todo-done-wake'), 6000)
+      assert.ok(deliveries.some((d) => d.sessionId === alpha.botSessionId && d.text.includes('系统已自动将关联待办标记为完成')))
+
+      // 8) Attempting to submit a new acceptance card for the now-completed todo fails with E_TODO_CLOSED
+      const closedTodo = await mcpCall(env, alphaBotToken, 'review_request', {
+        title: '重复提交已完成待办',
+        result: '不应该允许',
+        todo: alphaTodoId,
+      })
+      assert.equal(closedTodo.ok, false)
+      assert.equal(closedTodo.code, 'E_TODO_CLOSED')
+
+      dev1.close()
+    } finally {
+      await bridge?.stop()
+      await env.close()
+    }
+  })
+
+  test('Acceptance card deliverables: multi-device files (outside Vault), localhost/https links, device+attachment+url images, code-file warning, permission & isolation guards', async () => {
+    const env = await makeEnv()
+    try {
+      let botSeq = 0
+      const p1 = await env.pairDevice('mac-deliverable')
+      const p2 = await env.pairDevice('gpu-deliverable')
+      const dev1 = new TestDevice(env, p1.token, 'mac-deliverable')
+      const dev2 = new TestDevice(env, p2.token, 'gpu-deliverable')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere')]
+      dev2.agents = [cliDecl('codex')]
+      wireDeviceHandlers(dev1, { nextBotId: () => `bot_art_${++botSeq}` })
+      wireDeviceHandlers(dev2, { nextBotId: () => `bot_art_${++botSeq}` })
+      await dev1.connect()
+      await dev2.connect()
+
+      const chiefToken = await pairChiefToken(env)
+
+      // Upload a real PNG image attachment to Hub so we test attachmentId pinning too
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      )
+      const upRes = await fetch(`${env.base}/api/v1/attachments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${chiefToken.length ? (await env.pairDevice('web-att-up', 'client', 'write')).token : ''}`,
+          'content-type': 'image/png',
+          'x-attachment-kind': 'image',
+          'x-attachment-name': 'shot.png',
+        },
+        body: tinyPng,
+      })
+      assert.equal(upRes.status, 201)
+      const attId = ((await upRes.json()) as any).attachment.id as string
+      assert.ok(attId.startsWith('att_'))
+
+      // 1) Chief issues a standalone acceptance card linking files across TWO devices (outside Vault), localhost + https links, and 3 image sources
+      const res = await mcpCall(env, chiefToken, 'review_request', {
+        title: 'Q3 经营分析报告与本地看板已就绪',
+        context: '在 Mac 上生成了报告与截图，在 GPU 机器上导出了明细表，并起好了本地看板。',
+        criteria: ['报告数据准确', '本地站点可访问', '截图展示清晰'],
+        result: '全部产物已生成，点击下方即可查看。',
+        files: [
+          { device: p1.deviceId, path: '/Users/dev/exports/q3-report.md', title: 'Q3 分析报告', description: '含图表与结论' },
+          { device: p2.deviceId, path: '/data/exports/metrics.csv', title: '明细指标表' },
+        ],
+        links: [
+          { url: 'http://localhost:3000/q3', title: '本地部署看板', description: '实时筛选图表' },
+          'https://example.com/preview/q3',
+        ],
+        images: [
+          { device: p1.deviceId, path: '/Users/dev/shots/dashboard.png', caption: '首页截图' },
+          { attachment_id: attId, caption: '上传附件截图' },
+          { url: 'http://127.0.0.1:3000/preview.png', caption: '本地预览图' },
+        ],
+        request_id: 'acc-artifacts-001',
+      })
+      assert.equal(res.ok, true, JSON.stringify(res))
+      assert.equal(res.created, true)
+      assert.equal(res.warnings, undefined, 'deliverable files (md/csv) should not trigger source-code warnings')
+      const accId = res.acceptance_id as string
+
+      // Verify persisted card in GET /api/v1/extraction/inbox has enriched device names & all 3 artifact types
+      const inboxRes = await env.http('GET', '/api/v1/extraction/inbox')
+      assert.equal(inboxRes.status, 200)
+      const card = (inboxRes.body.acceptances as any[]).find((x) => x.id === accId)
+      assert.ok(card)
+      assert.equal(card.files.length, 2)
+      assert.equal(card.files[0].deviceId, p1.deviceId)
+      assert.equal(card.files[0].deviceName, 'mac-deliverable')
+      assert.equal(card.files[0].path, '/Users/dev/exports/q3-report.md')
+      assert.equal(card.files[1].deviceId, p2.deviceId)
+      assert.equal(card.files[1].deviceName, 'gpu-deliverable')
+      assert.equal(card.links.length, 2)
+      assert.equal(card.links[0].url, 'http://localhost:3000/q3')
+      assert.equal(card.links[1].url, 'https://example.com/preview/q3')
+      assert.equal(card.images.length, 3)
+      assert.equal(card.images[0].deviceId, p1.deviceId)
+      assert.equal(card.images[0].deviceName, 'mac-deliverable')
+      assert.equal(card.images[1].attachmentId, attId)
+      assert.equal(card.images[2].url, 'http://127.0.0.1:3000/preview.png')
+
+      // Verify Hub attachment was pinned (`expires_at IS NULL`) so it never expires while card lives
+      const attRow = (await env.hub.db.query<{ expires_at: number | null }>(`SELECT expires_at FROM attachments WHERE id = $1`, [attId])).rows[0]
+      assert.equal(attRow?.expires_at, null)
+
+      // 2) Attaching a source code file triggers a non-blocking warning
+      const codeWarn = await mcpCall(env, chiefToken, 'review_request', {
+        acceptance: accId,
+        reply: '补充了脚本供参考',
+        files: [
+          { device: p1.deviceId, path: '/Users/dev/exports/q3-report.md', title: 'Q3 分析报告' },
+          { device: p1.deviceId, path: '/Users/dev/repo/src/index.ts' },
+        ],
+      })
+      assert.equal(codeWarn.ok, true, JSON.stringify(codeWarn))
+      assert.ok(Array.isArray(codeWarn.warnings) && codeWarn.warnings.some((w: string) => w.includes('index.ts')), JSON.stringify(codeWarn))
+
+      // 3) Security validations: unsafe link schemes, embedded credentials, path traversal, relative paths
+      for (const badLink of ['javascript:alert(1)', 'file:///etc/passwd', 'http://user:secret@localhost:3000']) {
+        const bad = await mcpCall(env, chiefToken, 'review_request', {
+          title: '非法链接',
+          result: '应被拒绝',
+          links: [badLink],
+        })
+        assert.equal(bad.ok, false, `expected reject for link: ${badLink}`)
+        assert.equal(bad.code, 'E_VALIDATION')
+      }
+      for (const badPath of ['../etc/passwd', '/tmp/../etc/passwd', 'relative/report.md']) {
+        const bad = await mcpCall(env, chiefToken, 'review_request', {
+          title: '非法路径',
+          result: '应被拒绝',
+          device: p1.deviceId,
+          files: [badPath],
+        })
+        assert.equal(bad.ok, false, `expected reject for path: ${badPath}`)
+        assert.equal(bad.code, 'E_VALIDATION')
+      }
+
+      // 4) Project Bot isolation: Project Bot on dev1 cannot attach files from dev2, and defaults shorthand paths to dev1
+      const cProj = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/p1', name: 'P1', slug: 'p1-art', enableBot: true, docMode: 'none', defaultAgentId: 'claude' },
+      })
+      assert.equal(cProj.status, 201)
+      const proj = cProj.body.project
+      const prov = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: proj.botAgentId, projectId: proj.id },
+      })
+      const botToken = prov.body.token as string
+
+      const crossDev = await mcpCall(env, botToken, 'review_request', {
+        title: '跨设备文件越权',
+        result: '不应成功',
+        files: [{ device: p2.deviceId, path: '/data/secret.csv' }],
+      })
+      assert.equal(crossDev.ok, false)
+      assert.equal(crossDev.code, 'E_FORBIDDEN')
+
+      // Shorthand string file path defaults to project's bound device (dev1)
+      const ownDev = await mcpCall(env, botToken, 'review_request', {
+        title: '本设备产物',
+        result: '已完成',
+        files: ['/tmp/p1-report.pdf'],
+      })
+      assert.equal(ownDev.ok, true, JSON.stringify(ownDev))
+      assert.equal(ownDev.acceptance.files[0].deviceId, p1.deviceId)
+
+      // 5) Device permission tier check: revoking Chief read tier on dev2 (`none`) blocks attaching dev2 files
+      await env.hub.db.query(
+        `INSERT INTO device_agent_tier(device_id, tier, updated_at) VALUES ($1, 'none', $2)
+         ON CONFLICT (device_id) DO UPDATE SET tier = 'none', updated_at = $2`,
+        [p2.deviceId, Date.now()],
+      )
+      const tierBlocked = await mcpCall(env, chiefToken, 'review_request', {
+        title: '权限已关闭的设备',
+        result: '不应成功',
+        files: [{ device: p2.deviceId, path: '/data/exports/metrics.csv' }],
+      })
+      assert.equal(tierBlocked.ok, false)
+      assert.equal(tierBlocked.code, 'E_FORBIDDEN')
+
+      // 6) User accept enqueues wake including linked files/links/images summary
+      const decRes = await env.http('POST', `/api/v1/acceptances/${accId}/decide`, {
+        body: { action: 'accept', note: '报告与截图已看，通过' },
+      })
+      assert.equal(decRes.status, 200)
+      assert.equal(decRes.body.wakeEnqueued, true)
+
+      dev1.close()
+      dev2.close()
+    } finally {
       await env.close()
     }
   })

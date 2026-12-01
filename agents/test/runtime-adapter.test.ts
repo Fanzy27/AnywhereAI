@@ -804,3 +804,93 @@ test('createDshHost wraps wakes with ds-bot part-switch-safe source.kind=bot + a
   await host.flushSession?.({ id: 'chief-part-1', followup() {}, session: fakeSession } as any)
   assert.deepEqual(flushed, [fakeSession])
 })
+
+test('multi-adapter HostChannel does not let Chief hijack Project Bot vault-observation requestId', async () => {
+  const { EventEmitter } = await import('node:events')
+  const { HostChannel } = await import('../runtime/channel.mjs' as string)
+  const sentToHost: any[] = []
+  const fakeChild = Object.assign(new EventEmitter(), {
+    connected: true,
+    exitCode: null,
+    send(msg: any, cb?: (err?: Error | null) => void) {
+      if (msg?.type === 'request') {
+        const engineRef = msg.params?.botId === 'bot_proj' ? 'native:project-bot' : 'native:chief'
+        queueMicrotask(() => fakeChild.emit('message', { type: 'response', id: msg.id, value: { engineRef } }))
+      } else {
+        sentToHost.push(msg)
+      }
+      cb?.(null)
+      return true
+    },
+    kill() {},
+  })
+  const channel = new HostChannel(fakeChild)
+  fakeChild.emit('message', { type: 'ready' })
+
+  const observedCalls: any[] = []
+  const chiefAdapter = createDshAdapter({
+    channel,
+    DraftEmitter,
+    role: 'chief',
+    observeVault: async (p: any) => { observedCalls.push({ by: 'chief', p }); return { accepted: 1, results: [{ ok: true }] } },
+  })
+  const projectBotAdapter = createDshAdapter({
+    channel,
+    DraftEmitter,
+    role: 'chief',
+    fixedBotId: 'bot_proj',
+    observeVault: async (p: any) => {
+      observedCalls.push({ by: 'project-bot', p })
+      await new Promise((r) => setTimeout(r, 20))
+      return {
+        accepted: 0,
+        results: [{
+          ok: false,
+          code: 'E_CONFLICT',
+          issues: [{ path: 'projects/anywhereai', issues: [{ code: 'E_STALE_BASE', line: 1, expected: 'rev 76', fix: 're-read' }] }],
+        }],
+      }
+    },
+  })
+
+  await chiefAdapter.open({ sessionId: 'ses_chief', cwd: '/tmp/v' })
+  await projectBotAdapter.open({ sessionId: 'ses_pbot', cwd: '/tmp/v' })
+
+  // Host emits vault-observation for the Project Bot's native session
+  fakeChild.emit('message', {
+    type: 'vault-observation',
+    requestId: 'req-pbot-1',
+    id: 'native:project-bot',
+    reads: [],
+    writes: [{ path: 'projects/anywhereai', body: '# stale' }],
+  })
+
+  // Immediately after synchronous dispatch, Chief MUST NOT have replied fake { ok: true }
+  assert.equal(sentToHost.length, 0, 'non-owning Chief adapter must not hijack requestId with premature ok:true')
+
+  // Wait for Project Bot adapter's async observeVault to finish
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(observedCalls.length, 1)
+  assert.equal(observedCalls[0].by, 'project-bot')
+  assert.equal(sentToHost.length, 1)
+  assert.equal(sentToHost[0].type, 'vault-observation-result')
+  assert.equal(sentToHost[0].requestId, 'req-pbot-1')
+  assert.equal(sentToHost[0].ok, false, 'real Core conflict error must reach host instead of being swallowed')
+  assert.equal(sentToHost[0].code, 'E_CONFLICT')
+
+  // Unclaimed observation (unknown native id) still receives a single fallback ack from HostChannel
+  fakeChild.emit('message', {
+    type: 'vault-observation',
+    requestId: 'req-unknown',
+    id: 'native:orphan',
+    reads: [],
+    writes: [],
+  })
+  assert.equal(sentToHost.length, 2)
+  assert.equal(sentToHost[1].requestId, 'req-unknown')
+  assert.equal(sentToHost[1].ok, true)
+  assert.equal(sentToHost[1].unclaimed, true)
+
+  await chiefAdapter.dispose()
+  await projectBotAdapter.dispose()
+})

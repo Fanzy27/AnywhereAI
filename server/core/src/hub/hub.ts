@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../digest/scrub.ts'
@@ -85,11 +85,22 @@ export const isSingleSessionKind = (kind: string): boolean => SINGLE_SESSION_KIN
 function engineIdOfAgentDecl(decl: AgentDecl | undefined): string | undefined {
   if (!decl) return undefined
   const rt = decl.engine?.runtime?.trim().toLowerCase()
-  if (rt && rt !== 'acp') return rt === 'claude-code' ? 'claude' : rt
+  if (rt && rt !== 'acp') {
+    if (rt.startsWith('acp:')) return rt.slice(4) || 'acp'
+    return rt === 'claude-code' ? 'claude' : rt
+  }
   const idTail = decl.id.trim().toLowerCase()
   const name = (decl.name ?? '').toLowerCase()
   if (idTail === 'antigravity' || idTail === 'acp-antigravity' || name.includes('antigravity') || /\bagy\b/.test(name) || name.includes('反重力')) return 'antigravity'
+  if (idTail === 'cursor' || idTail === 'acp-cursor' || name.includes('cursor')) return 'cursor'
+  if (idTail === 'codebuddy' || idTail === 'acp-codebuddy' || name.includes('codebuddy')) return 'codebuddy'
   if (idTail === 'gemini' || idTail === 'acp-gemini' || name.includes('gemini')) return 'gemini'
+  if (idTail === 'kimi' || idTail === 'acp-kimi' || /\bkimi\b/.test(name)) return 'kimi'
+  if (idTail === 'qwen-code' || idTail === 'acp-qwen-code' || name.includes('qwen')) return 'qwen-code'
+  if (idTail === 'goose' || idTail === 'acp-goose' || /\bgoose\b/.test(name)) return 'goose'
+  if (idTail === 'hermes' || idTail === 'acp-hermes' || /\bhermes\b/.test(name)) return 'hermes'
+  if (idTail === 'devin' || idTail === 'acp-devin' || /\bdevin\b/.test(name)) return 'devin'
+  if (idTail === 'droid' || idTail === 'acp-droid' || /\bdroid\b/.test(name)) return 'droid'
   if (idTail === 'claude' || idTail === 'claude-code' || name.includes('claude')) return 'claude'
   if (idTail === 'codex' || name.includes('codex')) return 'codex'
   if (idTail === 'dsh' || name.includes('dsh') || decl.kind === 'super' || decl.kind === 'server-bot') return 'dsh'
@@ -195,16 +206,25 @@ export class Hub {
   /** Serializes proactive background full-imports per device so ACP `session/load` calls don't stampede. */
   private readonly externalAutoImportLanes = new KeyedQueue()
   private readonly externalAutoImportQueued = new Set<string>()
+  /** Single-flight reconciliation map per session so concurrent connect / outbox / stuck / periodic passes never double-close a turn. */
+  private readonly reconcileInFlight = new Map<string, Promise<boolean>>()
+  /** Delayed follow-up timers after connect when a device still had pending outbox items. */
+  private readonly connectReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Digest store (core.digest.push + imported session summary extraction); set by boot, undefined in unit setups that do not need it. */
   digest: {
     push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number>
+    pullFromDevice?(sessionId: string): Promise<unknown>
     extractImportedSession?(
       sessionId: string,
       opts?: { truncated?: boolean },
     ): Promise<{ entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }>
   } | undefined
 
-  vault: { observe(deviceId:string,input:unknown):Promise<{accepted:number;results:unknown[]}> } | undefined
+  vault: {
+    observe(deviceId: string, input: unknown): Promise<{ accepted: number; results: unknown[] }>
+    syncFromDb?(paths?: string[]): Promise<void>
+    readMirrored?(path: string): Promise<{ body: string | null; issue?: { path: string; code: string; issues?: unknown; message?: string } }>
+  } | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */
   reminders: import('../reminders/service.ts').Reminders | undefined
   /** Daily journal automation settings/prompt (2026-11-24). */
@@ -1316,16 +1336,25 @@ export class Hub {
    * slash commands) never permanently disables incremental external transcript syncing!
    */
   private async hasOnlyImportEvents(sessionId: string, engineRef: string): Promise<boolean> {
+    // Only REAL non-import live conversation events disqualify external transcript sync.
+    // Hub-synthesized reconciliation closures (`source_stream IS NULL` with `tool_call_ended` / `text_delta` /
+    // `text_end` / `turn_ended` / `notice` / `app_request_cancelled`) MUST NOT poison an external session and
+    // prevent it from catching up its remaining native transcript pages!
     const nonImport = await this.db.query<{ n: number }>(
       `SELECT 1 AS n
          FROM session_events
         WHERE session_id=$1
-          AND (source_stream IS NULL OR source_stream <> $2)
-          AND kind IN (
-            'user_message', 'turn_started', 'turn_active',
-            'text_delta', 'text_end', 'reasoning',
-            'tool_call_started', 'tool_call_ended',
-            'message', 'app_request'
+          AND (
+            (source_stream IS NOT NULL AND source_stream <> $2 AND kind IN (
+              'user_message', 'turn_started', 'turn_active',
+              'text_delta', 'text_end', 'reasoning',
+              'tool_call_started', 'tool_call_ended',
+              'message', 'app_request'
+            ))
+            OR (source_stream IS NULL AND kind IN (
+              'user_message', 'turn_started', 'turn_active',
+              'tool_call_started', 'message', 'app_request'
+            ))
           )
         LIMIT 1`,
       [sessionId, `import:${engineRef}`],
@@ -1505,6 +1534,7 @@ export class Hub {
     deviceId: string,
     sessionId: string,
     importStream: string,
+    opts: { outcome?: 'completed' | 'aborted' | 'failed'; reason?: string; replyText?: string; endedAt?: number } = {},
   ): Promise<number> {
     const row = await this.store.getRow(sessionId)
     if (!row || row.started_by !== 'device' || !row.engine_ref || row.state === 'archived') return 0
@@ -1515,26 +1545,58 @@ export class Hub {
     const baseSeq = Math.max(0, state.maxSourceSeq)
     const closing: SessionEventDraft[] = []
     let idx = Math.max(1, state.maxSourceIndexAtMaxSeq + 1)
+    const isAbnormal = opts.outcome === 'aborted' || opts.outcome === 'failed'
+    const callResult: 'ok' | 'failed' = isAbnormal ? 'failed' : 'ok'
+    const effectiveEndedAt = opts.endedAt !== undefined && opts.endedAt > 0
+      ? Math.max(opts.endedAt, state.lastReceivedAt)
+      : state.lastReceivedAt
     for (const oc of state.openCalls) {
       closing.push({
         kind: 'tool_call_ended',
         callId: oc.callId,
-        result: 'ok',
+        result: callResult,
         sessionId,
         agentPath: [],
-        receivedAt: Math.max(state.lastReceivedAt, oc.startedAt),
+        receivedAt: Math.max(effectiveEndedAt, oc.startedAt),
+        source: { streamId: importStream, seq: baseSeq, index: idx++ },
+      } as unknown as SessionEventDraft)
+    }
+    if (!isAbnormal && opts.replyText && opts.replyText.trim() !== '') {
+      closing.push({
+        kind: 'text_delta',
+        text: opts.replyText.trim(),
+        sessionId,
+        agentPath: [],
+        receivedAt: effectiveEndedAt,
         source: { streamId: importStream, seq: baseSeq, index: idx++ },
       } as unknown as SessionEventDraft)
     }
     if (state.openTurn || row.turn_active) {
+      const outcome = opts.outcome === 'failed'
+        ? { kind: 'failed' as const, failure: 'runtime_exited' as const, reason: opts.reason ?? 'external runtime exited' }
+        : opts.outcome === 'aborted'
+          ? { kind: 'aborted' as const }
+          : { kind: 'completed' as const }
       closing.push({
         kind: 'turn_ended',
-        outcome: { kind: 'completed' },
+        outcome,
         sessionId,
         agentPath: [],
-        receivedAt: state.lastReceivedAt,
+        receivedAt: effectiveEndedAt,
         source: { streamId: importStream, seq: baseSeq, index: idx++ },
       } as unknown as SessionEventDraft)
+      if (isAbnormal) {
+        closing.push({
+          kind: 'notice',
+          tone: 'warn',
+          code: opts.outcome === 'failed' ? 'E_RUNTIME_EXITED' : 'E_SESSION_RECONCILED',
+          ...(opts.reason ? { text: opts.reason } : {}),
+          sessionId,
+          agentPath: [],
+          receivedAt: effectiveEndedAt,
+          source: { streamId: importStream, seq: baseSeq, index: idx++ },
+        } as unknown as SessionEventDraft)
+      }
     }
     if (closing.length === 0) return 0
     const appended = await this.appendImportChunks(deviceId, sessionId, closing)
@@ -1649,6 +1711,39 @@ export class Hub {
       )).rows
       for (const w of wedged) {
         this.enqueueExternalAutoImport(w.id, deviceId)
+      }
+
+      // Pass A2: catch up already-imported (`last_seq > 0`) external sessions that settled as `cancelled`/`error`
+      // or ended with 0 reply text after their last tool call (e.g. truncated mid-turn before the full tail arrived).
+      const incompleteExternal = (await this.db.query<{ id: string }>(
+        `SELECT s.id
+           FROM sessions s
+          WHERE s.device_id=$1
+            AND s.started_by='device'
+            AND s.engine_ref IS NOT NULL
+            AND s.state='idle'
+            AND s.last_seq > 0
+            AND (
+              s.last_turn_reason IN ('cancelled', 'error')
+              OR NOT EXISTS (
+                SELECT 1 FROM session_events e
+                 WHERE e.session_id = s.id
+                   AND e.kind = 'text_delta'
+                   AND e.agent_path = '[]'::jsonb
+                   AND e.seq > COALESCE((
+                     SELECT MAX(t.seq) FROM session_events t
+                      WHERE t.session_id = s.id
+                        AND t.kind = 'tool_call_started'
+                        AND t.agent_path = '[]'::jsonb
+                   ), 0)
+              )
+            )
+          ORDER BY s.last_at DESC
+          LIMIT 30`,
+        [deviceId],
+      )).rows
+      for (const item of incompleteExternal) {
+        this.enqueueExternalAutoImport(item.id, deviceId)
       }
 
       // Pass B: auto-match unassigned external sessions when the device has active projects
@@ -1990,8 +2085,8 @@ export class Hub {
 
   /**
    * Queue a proactive background full/incremental history import for an auto-synced external session
-   * (triggered when `core.sessions.sync` announces a newly created post-install session, an old session
-   * that received a new turn, or an already-synced session whose external store advanced).
+   * (triggered when `core.sessions.sync` announces a newly created post-import session or an
+   * already-synced/imported session whose external store advanced).
    * Coalesces with `snapshotSession()` via `externalCatchupInFlight` and serializes per device.
    */
   enqueueExternalAutoImport(sessionId: string, deviceId: string): void {
@@ -2038,30 +2133,34 @@ export class Hub {
   ): Promise<Awaited<ReturnType<SessionStore['snapshot']>>> {
     const snap = await this.store.snapshot(sessionId, limit)
     const meta = snap.session
-    if (
-      opts.prefetch
-      || meta.startedBy !== 'device'
-      || !meta.engineRef
-      || !meta.deviceId
-      || !this.isOnline(meta.deviceId)
-    ) {
-      return snap
-    }
-    if (meta.state !== 'idle' && meta.state !== 'running' && meta.state !== 'waiting_user') {
-      return snap
-    }
-    const isActiveExternal = meta.state === 'running' || meta.state === 'waiting_user'
+    if (opts.prefetch) return snap
+
     const now = Date.now()
+    const isActiveSession = meta.state === 'running' || meta.state === 'waiting_user'
+    const canLazyExternalSync = meta.startedBy === 'device'
+      && Boolean(meta.engineRef)
+      && Boolean(meta.deviceId)
+      && this.isOnline(meta.deviceId!)
+      && (meta.state === 'idle' || isActiveSession)
+      && (snap.events.length === 0 || (await this.hasOnlyImportEvents(sessionId, meta.engineRef!)))
+
+    if (!canLazyExternalSync) {
+      // Self-heal stale running/waiting live, mixed, or long-offline sessions when opened in the UI (cooldown 15s).
+      if (isActiveSession && now - (meta.lastAt ?? 0) >= 2 * 60_000) {
+        const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
+        if (now - lastTry >= 15_000) {
+          this.externalCatchupAt.set(sessionId, now)
+          const settled = await this.reconcileStaleSession(sessionId, { now }).catch(() => false)
+          if (settled) return this.store.snapshot(sessionId, limit)
+        }
+      }
+      return snap
+    }
+
     const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
     const isEmpty = snap.events.length === 0
-    const cooldownMs = isActiveExternal ? 2_500 : isEmpty ? 3_000 : 30_000
+    const cooldownMs = isActiveSession ? 2_500 : isEmpty ? 3_000 : 30_000
     if (cooldownMs > 0 && now - lastTry < cooldownMs) return snap
-
-    if (!isEmpty) {
-      // Only auto-catch-up non-empty sessions when every conversation event came from `import:<engineRef>`
-      // (avoids duplicating live turns emitted under a separate `source_stream`, while ignoring metadata probes).
-      if (!(await this.hasOnlyImportEvents(sessionId, meta.engineRef))) return snap
-    }
 
     let task = this.externalCatchupInFlight.get(sessionId)
     if (!task) {
@@ -2132,7 +2231,7 @@ export class Hub {
 
     const MID_TURN_KINDS = new Set([
       'reasoning', 'text_delta', 'text_end',
-      'tool_call_started', 'tool_call_input', 'tool_call_input_delta', 'tool_call_progress',
+      'tool_call_started', 'tool_call_input', 'tool_call_input_delta', 'tool_call_progress', 'tool_call_ended',
     ])
     const maybePrependReopenTurn = async (batch: SessionEventDraft[]): Promise<SessionEventDraft[]> => {
       if (checkedLeadingReopen || batch.length === 0) return batch
@@ -2190,7 +2289,7 @@ export class Hub {
           ...(opts.sourceStore ? { sourceStore: opts.sourceStore } : {}),
           ...(afterSourceSeq !== undefined ? { afterSourceSeq } : {}),
           maxEvents: 300,
-          maxBytes: 550_000,
+          maxBytes: Math.min(550_000, Math.max(16_384, Math.floor(this.cfg.AA_MAX_FRAME_BYTES * 0.6))),
         },
         IMPORT_RPC_TIMEOUT_MS,
       )
@@ -2389,25 +2488,102 @@ export class Hub {
   }
 
   /**
+   * Inspect root events after the latest root `turn_ended` so Hub reconciliation can close dangling open tool calls
+   * and avoid duplicating final assistant reply text if already present in the timeline.
+   */
+  private async inspectOpenRootTurn(
+    sessionId: string,
+    fallbackAt: number,
+  ): Promise<{
+    openCalls: Array<{ callId: string; startedAt: number }>
+    hasReplyAfterLastTool: boolean
+    lastEventAt: number
+  }> {
+    const prevEnd = (await this.db.query<{ seq: string | number | null }>(
+      `SELECT MAX(seq) AS seq FROM session_events WHERE session_id=$1 AND kind='turn_ended' AND agent_path='[]'::jsonb`,
+      [sessionId],
+    )).rows[0]?.seq
+    const afterSeq = prevEnd !== null && prevEnd !== undefined ? Number(prevEnd) : 0
+    const rows = (await this.db.query<{
+      kind: string
+      call_id: string | null
+      text_val: string | null
+      role_val: string | null
+      received_at: string | number
+    }>(
+      `SELECT kind, payload->>'callId' AS call_id, payload->>'text' AS text_val, payload->>'role' AS role_val, received_at
+         FROM session_events
+        WHERE session_id=$1 AND seq > $2 AND agent_path='[]'::jsonb
+        ORDER BY seq ASC
+        LIMIT 5000`,
+      [sessionId, afterSeq],
+    )).rows
+    const openCallMap = new Map<string, number>()
+    let hasReplyAfterLastTool = false
+    let lastEventAt = 0
+    for (const r of rows) {
+      const at = Number(r.received_at)
+      if (Number.isFinite(at) && at > 0) lastEventAt = Math.max(lastEventAt, at)
+      if (r.kind === 'tool_call_started' && r.call_id) {
+        openCallMap.set(r.call_id, Number.isFinite(at) && at > 0 ? at : (lastEventAt || fallbackAt))
+        hasReplyAfterLastTool = false
+      } else if (r.kind === 'tool_call_ended' && r.call_id) {
+        openCallMap.delete(r.call_id)
+      } else if (r.kind === 'turn_started' || r.kind === 'user_message') {
+        hasReplyAfterLastTool = false
+      } else if (r.kind === 'text_delta' && r.text_val && r.text_val.trim() !== '') {
+        hasReplyAfterLastTool = true
+      } else if (r.kind === 'message' && r.role_val === 'agent' && r.text_val && r.text_val.trim() !== '') {
+        hasReplyAfterLastTool = true
+      }
+    }
+    return {
+      openCalls: [...openCallMap.entries()].map(([callId, startedAt]) => ({ callId, startedAt })),
+      hasReplyAfterLastTool,
+      lastEventAt: lastEventAt > 0 ? lastEventAt : fallbackAt,
+    }
+  }
+
+  /**
    * A device runtime process restarted (new node bootId): in-flight turns died with it. Finalize every running/waiting
    * session of that device with an `aborted` turn_ended (and cancel its pending app_requests) so the UI stops and the
    * owner can send the next message. Hub-originated events are appended with `deviceId: null` (no device ownership).
    */
-  async finalizeInterruptedSessions(deviceId: string, reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted'): Promise<number> {
-    const rows = (await this.db.query<{ id: string; started_by: string; engine_ref: string | null; pending_requests: string[] }>(
-      `SELECT id, started_by, engine_ref, pending_requests FROM sessions WHERE device_id=$1 AND state IN ('running','waiting_user')`, [deviceId])).rows
+  async finalizeInterruptedSessions(
+    deviceId: string,
+    reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted',
+    opts: { skipSessionIds?: ReadonlySet<string> } = {},
+  ): Promise<number> {
+    const rows = (await this.db.query<{ id: string; started_by: string; engine_ref: string | null; pending_requests: string[]; last_at: number }>(
+      `SELECT id, started_by, engine_ref, pending_requests, last_at FROM sessions WHERE device_id=$1 AND state IN ('running','waiting_user')`, [deviceId])).rows
     let finalized = 0
     for (const row of rows) {
+      if (opts.skipSessionIds?.has(row.id)) continue
       // Purely-external imported sessions (e.g. running inside Antigravity Desktop / Claude Code / Codex Desktop)
-      // survive an AnywhereAI runtime restart and are reconciled immediately by `reconcileExternalSessionsOnConnect`.
+      // survive an AnywhereAI runtime restart and are reconciled immediately by `reconcileDeviceSessionsOnConnect`.
       if (reason === 'runtime_restarted' && row.started_by === 'device' && row.engine_ref) {
         if (await this.hasOnlyImportEvents(row.id, row.engine_ref)) continue
       }
-      const now = Date.now()
+      const open = await this.inspectOpenRootTurn(row.id, Number(row.last_at) || Date.now()).catch(() => ({
+        openCalls: [] as Array<{ callId: string; startedAt: number }>,
+        hasReplyAfterLastTool: false,
+        lastEventAt: Number(row.last_at) || Date.now(),
+      }))
+      // Anchor synthetic interruption timestamps to the last real activity of the open turn rather than wall-clock
+      // `Date.now()`, so an overnight disconnect/restart never inflates turn duration to hours.
+      const endedAt = open.lastEventAt > 0 ? open.lastEventAt : (Number(row.last_at) || Date.now())
       const drafts: SessionEventDraft[] = [
-        { sessionId: row.id, agentPath: [], kind: 'turn_ended', outcome: { kind: 'aborted' }, receivedAt: now },
-        ...row.pending_requests.map((requestId) => ({ sessionId: row.id, agentPath: [], kind: 'app_request_cancelled' as const, requestId, receivedAt: now })),
-        { sessionId: row.id, agentPath: [], kind: 'notice', tone: 'warn' as const, code: reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE', receivedAt: now },
+        ...open.openCalls.map((c) => ({
+          sessionId: row.id,
+          agentPath: [],
+          kind: 'tool_call_ended' as const,
+          callId: c.callId,
+          result: 'failed' as const,
+          receivedAt: Math.max(endedAt, c.startedAt),
+        })),
+        { sessionId: row.id, agentPath: [], kind: 'turn_ended', outcome: { kind: 'aborted' }, receivedAt: endedAt },
+        ...row.pending_requests.map((requestId) => ({ sessionId: row.id, agentPath: [], kind: 'app_request_cancelled' as const, requestId, receivedAt: endedAt })),
+        { sessionId: row.id, agentPath: [], kind: 'notice', tone: 'warn' as const, code: reason === 'runtime_restarted' ? 'E_RUNTIME_RESTARTED' : 'E_DEVICE_OFFLINE', receivedAt: endedAt },
       ] as SessionEventDraft[]
       try {
         await this.store.append(null, row.id, drafts)
@@ -2420,38 +2596,526 @@ export class Hub {
     return finalized
   }
 
+  /**
+   * Apply an authoritative device status report (or offline staleness decision) to one running/waiting session,
+   * serialized per session via `reconcileInFlight`. Distinguishes normal completion (recovering missed reply text
+   * from native transcript or device digest) from abnormal interruption (closing dangling tools + warning notice).
+   */
+  private applySessionReconciliation(
+    sessionId: string,
+    deviceId: string | null,
+    status: SessionStatusReport,
+    trigger: string,
+  ): Promise<boolean> {
+    const existing = this.reconcileInFlight.get(sessionId)
+    if (existing) return existing
+    const run = (async (): Promise<boolean> => {
+      const row = await this.store.getRow(sessionId)
+      if (!row || (row.state !== 'running' && row.state !== 'waiting_user')) return false
+      if (status.state === 'running' || status.state === 'waiting_user' || status.state === 'flushing') {
+        if (status.source === 'external' && row.started_by === 'device' && row.engine_ref && deviceId) {
+          this.enqueueExternalAutoImport(row.id, deviceId)
+        }
+        return false
+      }
+
+      // 1. Pure external imported sessions: sync remaining transcript tail first so real final reply text and
+      //    deterministic `import:<engineRef>` events are imported before falling back to Hub synthetic closure.
+      if (
+        deviceId
+        && this.isOnline(deviceId)
+        && row.started_by === 'device'
+        && row.engine_ref
+        && (await this.hasOnlyImportEvents(row.id, row.engine_ref))
+      ) {
+        await this.syncExternalSession(row.id).catch((err: unknown) => {
+          this.log.warn({ sessionId: row.id, deviceId, err: err instanceof Error ? err.message : String(err) }, 'external session sync during reconciliation failed')
+        })
+        const afterSync = await this.store.getRow(row.id)
+        if (!afterSync || (afterSync.state !== 'running' && afterSync.state !== 'waiting_user')) {
+          this.log.info({ sessionId: row.id, deviceId, trigger, source: status.source }, 'reconciled external running session via transcript sync')
+          return true
+        }
+        // Still running/waiting after sync (e.g. transcript file pruned/missing or import failed): heal with explicit outcome.
+        const outcome = status.outcome === 'failed' ? 'failed' : status.outcome === 'completed' ? 'completed' : 'aborted'
+        await this.healOpenImportTurnIfNeeded(deviceId, row.id, `import:${row.engine_ref}`, {
+          outcome,
+          ...(status.reason ? { reason: status.reason } : {}),
+          ...(status.replyText ? { replyText: status.replyText } : {}),
+          ...(status.endedAt !== undefined ? { endedAt: status.endedAt } : {}),
+        }).catch(() => undefined)
+        const afterHeal = await this.store.getRow(row.id)
+        if (!afterHeal || (afterHeal.state !== 'running' && afterHeal.state !== 'waiting_user')) {
+          if (this.digest?.extractImportedSession) {
+            await this.digest.extractImportedSession(row.id).catch(() => undefined)
+          }
+          this.log.info({ sessionId: row.id, deviceId, trigger, outcome }, 'reconciled wedged external session via synthetic import closure')
+          return true
+        }
+      }
+
+      // 2. Re-read fresh row right before writing Hub-originated terminal events (guard against races with live append).
+      const fresh = await this.store.getRow(sessionId)
+      if (!fresh || (fresh.state !== 'running' && fresh.state !== 'waiting_user')) return false
+      const open = await this.inspectOpenRootTurn(fresh.id, Number(fresh.last_at) || Date.now()).catch(() => ({
+        openCalls: [] as Array<{ callId: string; startedAt: number }>,
+        hasReplyAfterLastTool: false,
+        lastEventAt: Number(fresh.last_at) || Date.now(),
+      }))
+
+      const isNormalComplete = status.outcome === 'completed'
+      // Prefer the device's authoritative turn end time (from native transcript or digest); if unavailable
+      // (crash/offline reconciliation), anchor to the turn's last real event rather than wall-clock `Date.now()`
+      // so overnight stuck sessions never fabricate multi-hour durations.
+      const endedAt = status.endedAt !== undefined && status.endedAt > 0
+        ? Math.max(status.endedAt, open.lastEventAt)
+        : (open.lastEventAt > 0 ? open.lastEventAt : (Number(fresh.last_at) || Date.now()))
+      const drafts: SessionEventDraft[] = []
+      for (const oc of open.openCalls) {
+        drafts.push({
+          sessionId: fresh.id,
+          agentPath: [],
+          kind: 'tool_call_ended',
+          callId: oc.callId,
+          result: isNormalComplete ? 'ok' : 'failed',
+          receivedAt: Math.max(endedAt, oc.startedAt),
+        } as SessionEventDraft)
+      }
+      if (isNormalComplete && !open.hasReplyAfterLastTool && status.replyText && status.replyText.trim() !== '') {
+        drafts.push({
+          sessionId: fresh.id,
+          agentPath: [],
+          kind: 'text_delta',
+          text: status.replyText.trim(),
+          receivedAt: endedAt,
+        } as SessionEventDraft)
+      }
+      drafts.push({
+        sessionId: fresh.id,
+        agentPath: [],
+        kind: 'turn_ended',
+        outcome: isNormalComplete
+          ? { kind: 'completed' }
+          : status.outcome === 'failed'
+            ? { kind: 'failed', failure: 'runtime_exited', reason: status.reason ?? 'device runtime exited unexpectedly' }
+            : { kind: 'aborted' },
+        receivedAt: endedAt,
+      } as SessionEventDraft)
+      for (const requestId of fresh.pending_requests) {
+        drafts.push({
+          sessionId: fresh.id,
+          agentPath: [],
+          kind: 'app_request_cancelled',
+          requestId,
+          receivedAt: endedAt,
+        } as SessionEventDraft)
+      }
+      if (!isNormalComplete) {
+        const noticeCode = status.reason === 'device_offline_stale'
+          ? 'E_DEVICE_OFFLINE'
+          : status.outcome === 'failed'
+            ? 'E_RUNTIME_EXITED'
+            : 'E_SESSION_RECONCILED'
+        drafts.push({
+          sessionId: fresh.id,
+          agentPath: [],
+          kind: 'notice',
+          tone: 'warn',
+          code: noticeCode,
+          ...(status.reason ? { text: status.reason } : {}),
+          receivedAt: endedAt,
+        } as SessionEventDraft)
+      }
+
+      await this.store.append(null, fresh.id, drafts)
+      if (deviceId && this.isOnline(deviceId) && this.digest?.pullFromDevice) {
+        void this.digest.pullFromDevice(fresh.id).catch(() => undefined)
+      }
+      this.log.info(
+        { sessionId: fresh.id, deviceId, trigger, source: status.source, outcome: status.outcome ?? 'aborted', recoveredReply: Boolean(isNormalComplete && !open.hasReplyAfterLastTool && status.replyText) },
+        'reconciled stuck running/waiting session to idle',
+      )
+      return true
+    })().finally(() => {
+      if (this.reconcileInFlight.get(sessionId) === run) this.reconcileInFlight.delete(sessionId)
+    })
+    this.reconcileInFlight.set(sessionId, run)
+    return run
+  }
+
+  /**
+   * Ask an online device (`node.sessions.status`) for the real runtime/transcript status of its running/waiting
+   * sessions and reconcile any that have already completed or died. Gracefully degrades on older nodes lacking the RPC.
+   */
+  async reconcileRunningSessionsForDevice(
+    deviceId: string,
+    opts: {
+      trigger?: string
+      sessionIds?: readonly string[]
+      skipSessionIds?: ReadonlySet<string>
+      minSilentMs?: number
+      staleFallbackMs?: number
+      now?: number
+    } = {},
+  ): Promise<number> {
+    if (this.shuttingDown || !this.isOnline(deviceId)) return 0
+    const now = opts.now ?? Date.now()
+    const trigger = opts.trigger ?? 'reconcile'
+    const filterIds = opts.sessionIds && opts.sessionIds.length > 0 ? new Set(opts.sessionIds) : undefined
+    const rows = (await this.db.query<{
+      id: string; agent_id: string; engine_ref: string | null; cwd: string | null; started_by: string; turn_count: number; last_at: number; state: string
+    }>(
+      `SELECT id, agent_id, engine_ref, cwd, started_by, turn_count, last_at, state
+         FROM sessions
+        WHERE device_id=$1 AND state IN ('running','waiting_user')
+        ORDER BY last_at DESC
+        LIMIT 200`,
+      [deviceId],
+    )).rows.filter((r) => {
+      if (filterIds && !filterIds.has(r.id)) return false
+      if (opts.skipSessionIds?.has(r.id)) return false
+      if (opts.minSilentMs !== undefined && now - Number(r.last_at) < opts.minSilentMs) return false
+      return true
+    })
+    if (rows.length === 0) return 0
+
+    let statuses: SessionStatusReport[] | undefined
+    try {
+      const res = await this.callDevice(
+        deviceId,
+        'node.sessions.status',
+        {
+          sessions: rows.map((r) => ({
+            sessionId: r.id,
+            agentId: r.agent_id,
+            ...(r.engine_ref ? { engineRef: r.engine_ref } : {}),
+            ...(r.cwd ? { cwd: r.cwd } : {}),
+            startedBy: (r.started_by === 'you' || r.started_by === 'chief' || r.started_by === 'device') ? r.started_by : undefined,
+            turnCount: Number(r.turn_count) || 0,
+            lastAt: Number(r.last_at) || undefined,
+          })),
+        },
+        20_000,
+      )
+      statuses = res.statuses
+    } catch (err) {
+      const code = err instanceof ProtocolError ? err.code : undefined
+      if (code === 'E_UNSUPPORTED_METHOD') {
+        // Older node without `node.sessions.status`: still reconcile external imported sessions via `syncExternalSession`,
+        // and only force-close live sessions if they exceed the explicit long staleness fallback.
+        let fixed = 0
+        for (const r of rows) {
+          if (r.started_by === 'device' && r.engine_ref && (await this.hasOnlyImportEvents(r.id, r.engine_ref))) {
+            await this.syncExternalSession(r.id).catch(() => undefined)
+            const after = await this.store.getRow(r.id)
+            if (after && after.state !== 'running' && after.state !== 'waiting_user') fixed++
+          } else if (opts.staleFallbackMs !== undefined && now - Number(r.last_at) >= opts.staleFallbackMs) {
+            const ok = await this.applySessionReconciliation(
+              r.id,
+              deviceId,
+              { sessionId: r.id, state: 'idle', source: 'none', outcome: 'aborted', reason: 'stale_session_no_activity' },
+              `${trigger}:legacy_stale`,
+            )
+            if (ok) fixed++
+          }
+        }
+        return fixed
+      }
+      this.log.warn({ deviceId, trigger, code, err: err instanceof Error ? err.message : String(err) }, 'node.sessions.status probe failed')
+      return 0
+    }
+
+    const byId = new Map((statuses ?? []).map((s) => [s.sessionId, s]))
+    let reconciled = 0
+    for (const r of rows) {
+      if (this.shuttingDown) break
+      const st = byId.get(r.id)
+      if (!st) continue
+      const changed = await this.applySessionReconciliation(r.id, deviceId, st, trigger).catch((err: unknown) => {
+        this.log.warn({ sessionId: r.id, deviceId, err: err instanceof Error ? err.message : String(err) }, 'session reconciliation failed')
+        return false
+      })
+      if (changed) reconciled++
+    }
+    return reconciled
+  }
+
+  /**
+   * Full connect/reconnect reconciliation triggered right after `core.hello`:
+   * 1. Immediately queries `node.sessions.status` for all running/waiting sessions NOT currently draining outbox.
+   * 2. If `pendingOutboxSessions` were reported in `core.hello`, schedules a bounded follow-up pass in case
+   *    `core.outbox.drained` does not arrive (e.g. outbox events were pruned or dropped).
+   * 3. Runs external session project auto-matching (`reconcileExternalSessionsOnConnect`).
+   */
+  async reconcileDeviceSessionsOnConnect(
+    deviceId: string,
+    opts: {
+      bootChanged?: boolean
+      activeSessions?: readonly LiveSessionReport[] | undefined
+      pendingOutboxSessions?: readonly string[] | undefined
+    } = {},
+  ): Promise<void> {
+    if (this.shuttingDown || !this.isOnline(deviceId)) return
+    const pendingSet = new Set(opts.pendingOutboxSessions ?? [])
+    await this.reconcileRunningSessionsForDevice(deviceId, {
+      trigger: opts.bootChanged ? 'connect_new_boot' : 'connect_reconnect',
+      ...(pendingSet.size > 0 ? { skipSessionIds: pendingSet } : {}),
+    }).catch(() => 0)
+
+    if (pendingSet.size > 0 && !this.shuttingDown && this.isOnline(deviceId)) {
+      const prevTimer = this.connectReconcileTimers.get(deviceId)
+      if (prevTimer) clearTimeout(prevTimer)
+      const timer = setTimeout(() => {
+        this.connectReconcileTimers.delete(deviceId)
+        void this.reconcileRunningSessionsForDevice(deviceId, {
+          trigger: 'connect_outbox_followup',
+          sessionIds: [...pendingSet],
+        }).catch(() => 0)
+      }, 3_500)
+      timer.unref?.()
+      this.connectReconcileTimers.set(deviceId, timer)
+    }
+
+    await this.reconcileExternalSessionsOnConnect(deviceId)
+  }
+
+  /**
+   * Targeted single-session reconciliation (used by `ChiefService.scanStuck` right before firing `agent_stuck`).
+   * Returns `true` if the session is no longer running/waiting (already settled or reconciled just now).
+   */
+  async reconcileStaleSession(
+    sessionId: string,
+    opts: { offlineStaleMs?: number; legacyOnlineStaleMs?: number; now?: number } = {},
+  ): Promise<boolean> {
+    if (this.shuttingDown) return false
+    const now = opts.now ?? Date.now()
+    const offlineStaleMs = opts.offlineStaleMs ?? 60 * 60_000
+    const legacyOnlineStaleMs = opts.legacyOnlineStaleMs ?? 4 * 60 * 60_000
+    const row = await this.store.getRow(sessionId)
+    if (!row || (row.state !== 'running' && row.state !== 'waiting_user')) return true
+    if (row.device_id && this.isOnline(row.device_id)) {
+      await this.reconcileRunningSessionsForDevice(row.device_id, {
+        trigger: 'stuck_probe',
+        sessionIds: [sessionId],
+        staleFallbackMs: legacyOnlineStaleMs,
+        now,
+      })
+      const after = await this.store.getRow(sessionId)
+      return !after || (after.state !== 'running' && after.state !== 'waiting_user')
+    }
+    const offSince = row.device_id ? this.offlineSinceOf(row.device_id) : undefined
+    const staleThreshold = row.device_id === null ? 15 * 60_000 : offlineStaleMs
+    if (
+      now - Number(row.last_at) >= staleThreshold
+      && (row.device_id === null || (offSince !== undefined && now - offSince >= offlineStaleMs))
+    ) {
+      return this.applySessionReconciliation(
+        row.id,
+        row.device_id,
+        {
+          sessionId: row.id,
+          state: 'missing',
+          source: 'none',
+          outcome: 'failed',
+          reason: row.device_id === null ? 'orphan_session_no_device' : 'device_offline_stale',
+          endedAt: Number(row.last_at) || now,
+        },
+        'stuck_offline_stale',
+      )
+    }
+    return false
+  }
+
+  /**
+   * Periodic & startup self-healing sweep across ALL stuck `running`/`waiting_user` sessions in Postgres:
+   * - Online devices (silent >= `onlineIdleMs`, default 2 min): queries `node.sessions.status` to recover completions or mark crashes.
+   * - Offline devices / orphan sessions (silent & offline >= `offlineStaleMs`, default 60 min): heals historical stuck sessions cleanly.
+   */
+  async reconcileStaleSessions(opts: {
+    onlineIdleMs?: number
+    offlineStaleMs?: number
+    legacyOnlineStaleMs?: number
+    startupOnlyOffline?: boolean
+    now?: number
+  } = {}): Promise<number> {
+    if (this.shuttingDown) return 0
+    const now = opts.now ?? Date.now()
+    const onlineIdleMs = opts.onlineIdleMs ?? 2 * 60_000
+    const offlineStaleMs = opts.offlineStaleMs ?? 60 * 60_000
+    const legacyOnlineStaleMs = opts.legacyOnlineStaleMs ?? 4 * 60 * 60_000
+    const rows = (await this.db.query<{
+      id: string; device_id: string | null; last_at: number; state: string
+    }>(
+      `SELECT id, device_id, last_at, state
+         FROM sessions
+        WHERE state IN ('running','waiting_user') AND state <> 'archived'
+        ORDER BY last_at ASC
+        LIMIT 200`,
+    )).rows
+    if (rows.length === 0) return 0
+
+    let reconciled = 0
+    const onlineByDevice = new Map<string, string[]>()
+    for (const r of rows) {
+      if (this.shuttingDown) break
+      if (r.device_id && this.isOnline(r.device_id)) {
+        if (opts.startupOnlyOffline) continue
+        if (now - Number(r.last_at) >= onlineIdleMs) {
+          const list = onlineByDevice.get(r.device_id) ?? []
+          list.push(r.id)
+          onlineByDevice.set(r.device_id, list)
+        }
+        continue
+      }
+      // Offline device or orphan session without device: reconcile once both session inactivity and persisted offline
+      // duration exceed threshold (so a brief Core restart waits for the device to reconnect and recover final replies).
+      const staleThreshold = r.device_id === null ? 15 * 60_000 : offlineStaleMs
+      const offSince = r.device_id ? this.offlineSince.get(r.device_id) : undefined
+      const offlineLongEnough = r.device_id === null
+        ? true
+        : (offSince !== undefined
+          ? now - offSince >= offlineStaleMs
+          : (!opts.startupOnlyOffline && now - this.startedAt >= offlineStaleMs))
+      if (now - Number(r.last_at) >= staleThreshold && offlineLongEnough) {
+        const ok = await this.applySessionReconciliation(
+          r.id,
+          r.device_id,
+          {
+            sessionId: r.id,
+            state: 'missing',
+            source: 'none',
+            outcome: 'failed',
+            reason: r.device_id === null ? 'orphan_session_no_device' : 'device_offline_stale',
+            endedAt: Number(r.last_at) || now,
+          },
+          opts.startupOnlyOffline ? 'startup_offline_stale' : 'periodic_offline_stale',
+        ).catch(() => false)
+        if (ok) reconciled++
+      }
+    }
+
+    for (const [devId, sids] of onlineByDevice) {
+      if (this.shuttingDown) break
+      reconciled += await this.reconcileRunningSessionsForDevice(devId, {
+        trigger: 'periodic',
+        sessionIds: sids,
+        staleFallbackMs: legacyOnlineStaleMs,
+        now,
+      }).catch(() => 0)
+    }
+    return reconciled
+  }
+
   // ── read-only file access for the inspector panel ─────────────────────────────────────────────────────────────
-  /** Read one file from the session's device (the device's workspace/home scopes apply). No retry ledger: read-only. */
-  async readFile(sessionId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
+  /**
+   * Resolve which online device should serve read-only inspector file requests for `sessionId`.
+   * Normal sessions always read from `s.device_id`; Managed Project Bot sessions route project paths
+   * to the project's bound `device_id` (while paths explicitly under the bot host's own cwd stay local to it).
+   */
+  private async resolveFileTarget(sessionId: string, rawPath: string): Promise<{ deviceId: string; path: string }> {
     const s = await this.store.require(sessionId)
+    const proj = (await this.db.query<{ device_id: string; root_path: string }>(
+      `SELECT device_id, root_path FROM projects WHERE bot_session_id = $1 AND status <> 'archived' LIMIT 1`,
+      [sessionId],
+    )).rows[0]
+    if (proj && proj.device_id && proj.device_id !== s.device_id) {
+      const resolvedPath = rawPath.trim() === '.' ? proj.root_path : rawPath
+      const botCwd = s.cwd?.replace(/[\\/]+$/, '')
+      const onBotHost = Boolean(
+        botCwd && (resolvedPath === botCwd || resolvedPath.startsWith(`${botCwd}/`) || resolvedPath.startsWith(`${botCwd}\\`)),
+      )
+      if (!onBotHost) {
+        if (!this.isOnline(proj.device_id)) {
+          throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: proj.device_id })
+        }
+        return { deviceId: proj.device_id, path: resolvedPath }
+      }
+    }
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    return this.callDevice(deviceId, 'node.file.read', { path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
+    return { deviceId, path: rawPath }
+  }
+  /** Validate lexical path rules before forwarding a read-only device file call (the device node re-validates + enforces OS/SSH permissions). */
+  private assertDeviceReadPath(rawPath: string): string {
+    const trimmed = rawPath.trim()
+    if (!trimmed || trimmed.length > 4_000 || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
+      throw new ProtocolError('E_VALIDATION', 'path must be a non-empty device path', { field: 'path' })
+    }
+    if (trimmed.split(/[\\/]+/).includes('..')) {
+      throw new ProtocolError('E_VALIDATION', "path must not contain '..'", { field: 'path' })
+    }
+    const isAbsOrTilde =
+      trimmed.startsWith('/') ||
+      trimmed === '~' ||
+      trimmed.startsWith('~/') ||
+      trimmed.startsWith('~\\') ||
+      /^[A-Za-z]:[\\/]/.test(trimmed)
+    if (!isAbsOrTilde) {
+      throw new ProtocolError('E_VALIDATION', 'path must be an absolute device path or start with ~/', { field: 'path' })
+    }
+    return trimmed
+  }
+
+  /** Verify a paired device exists, is not revoked, and is currently online for read-only file preview. */
+  private async resolveDeviceForRead(deviceId: string): Promise<string> {
+    const row = (await this.db.query<{ id: string; revoked_at: number | null }>(
+      `SELECT id, revoked_at FROM devices WHERE id = $1`,
+      [deviceId],
+    )).rows[0]
+    if (!row) throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId })
+    if (row.revoked_at !== null) throw new ProtocolError('E_FORBIDDEN', 'device is revoked', { deviceId })
+    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    return row.id
+  }
+
+  /** Read one file directly from a paired device (read-only; subject to existing device path permissions). */
+  async readDeviceFile(deviceId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
+    const devId = await this.resolveDeviceForRead(deviceId)
+    const cleanPath = this.assertDeviceReadPath(path)
+    return this.callDevice(devId, 'node.file.read', { path: cleanPath, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
+  }
+
+  /** Stat one file or directory directly on a paired device (read-only; subject to existing device path permissions). */
+  async statDeviceFile(deviceId: string, path: string): Promise<ResultOf<'node.file.stat'>> {
+    const devId = await this.resolveDeviceForRead(deviceId)
+    const cleanPath = this.assertDeviceReadPath(path)
+    return this.callDevice(devId, 'node.file.stat', { path: cleanPath }, 15_000)
+  }
+
+  /** Read one binary range `[offset, offset+length)` directly from a paired device as base64 (read-only). */
+  async readDeviceFileChunk(deviceId: string, path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>> {
+    const devId = await this.resolveDeviceForRead(deviceId)
+    const cleanPath = this.assertDeviceReadPath(path)
+    return this.callDevice(devId, 'node.file.read_chunk', { path: cleanPath, offset, length }, 20_000)
+  }
+
+  /** List one directory directly on a paired device for the right-hand file explorer (read-only). */
+  async listDeviceFiles(deviceId: string, path: string): Promise<ResultOf<'node.file.list'>> {
+    const devId = await this.resolveDeviceForRead(deviceId)
+    const cleanPath = path.trim() === '.' ? '~' : this.assertDeviceReadPath(path)
+    return this.callDevice(devId, 'node.file.list', { path: cleanPath }, 15_000)
+  }
+
+  /** Read one file from the session's device (the device's workspace/home scopes apply). No retry ledger: read-only. */
+  async readFile(sessionId: string, path: string, maxBytes?: number): Promise<ResultOf<'node.file.read'>> {
+    const target = await this.resolveFileTarget(sessionId, path)
+    return this.callDevice(target.deviceId, 'node.file.read', { path: target.path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
   }
   /** Stat one file or directory on the session's device (size, mtime, kind, MIME). Read-only. */
   async statFile(sessionId: string, path: string): Promise<ResultOf<'node.file.stat'>> {
-    const s = await this.store.require(sessionId)
-    const deviceId = s.device_id
-    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    return this.callDevice(deviceId, 'node.file.stat', { path }, 15_000)
+    const target = await this.resolveFileTarget(sessionId, path)
+    return this.callDevice(target.deviceId, 'node.file.stat', { path: target.path }, 15_000)
   }
   /** Read one binary range `[offset, offset+length)` from the session's device as base64. Read-only. */
   async readFileChunk(sessionId: string, path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>> {
-    const s = await this.store.require(sessionId)
-    const deviceId = s.device_id
-    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    return this.callDevice(deviceId, 'node.file.read_chunk', { path, offset, length }, 20_000)
+    const target = await this.resolveFileTarget(sessionId, path)
+    return this.callDevice(target.deviceId, 'node.file.read_chunk', { path: target.path, offset, length }, 20_000)
   }
   /** List one directory for the inspector's file picker. */
   async listFiles(sessionId: string, path: string): Promise<ResultOf<'node.file.list'>> {
-    const s = await this.store.require(sessionId)
-    const deviceId = s.device_id
-    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    return this.callDevice(deviceId, 'node.file.list', { path }, 15_000)
+    const target = await this.resolveFileTarget(sessionId, path)
+    return this.callDevice(target.deviceId, 'node.file.list', { path: target.path }, 15_000)
   }
 
   // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ────────────────────────────────────────────
@@ -2797,16 +3461,32 @@ export class Hub {
     return { ok: true, updated: true, inputId, ...(r.queue ? { queue: r.queue } : {}) }
   }
 
-  /** Promote one still-queued input immediately via prompt (when idle) or steer (when running + capable). */
-  async steerQueuedInput(sessionId: string, inputId: string): Promise<{ ok: true; steered: true; landed?: 'prompt' | 'steer'; inputId: string; queue?: SessionQueueState }> {
+  /** Promote one still-queued input immediately via prompt (when idle), steer (when capable), or cancel+send (`stopIfUnsupported`). */
+  async steerQueuedInput(
+    sessionId: string,
+    inputId: string,
+    opts?: { stopIfUnsupported?: boolean },
+  ): Promise<{ ok: true; steered: true; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
-    const r = await this.callDevice(s.device_id, 'node.session.queue_steer', { sessionId, inputId })
+    const r = await this.callDevice(s.device_id, 'node.session.queue_steer', {
+      sessionId,
+      inputId,
+      ...(opts?.stopIfUnsupported === true ? { stopIfUnsupported: true } : {}),
+    })
     if (!r.steered) throw new ProtocolError('E_CONFLICT', 'cannot steer queued message right now', { code: r.code ?? 'unsupported' })
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
-    return { ok: true, steered: true, ...(r.landed ? { landed: r.landed } : {}), inputId, ...(r.queue ? { queue: r.queue } : {}) }
+    return {
+      ok: true,
+      steered: true,
+      ...(r.landed ? { landed: r.landed } : {}),
+      ...(r.interrupted ? { interrupted: true } : {}),
+      ...(r.stopAndSent ? { stopAndSent: true } : {}),
+      inputId,
+      ...(r.queue ? { queue: r.queue } : {}),
+    }
   }
 
   /** Archive on the device first (it owns the process and the lease), then mark it archived in the hub. */
@@ -2944,7 +3624,7 @@ export class Hub {
         if (res.messageDelivered === true) reply = 'native'
         else {
           try {
-            await this.deliver(sessionId, { text: input.message, when: 'now', origin: { kind: 'user' }, clientMessageId: `cm_reply_${input.idempotencyKey ?? input.requestId}` })
+            await this.deliver(sessionId, { text: input.message, when: 'after_turn', origin: { kind: 'user' }, clientMessageId: `cm_reply_${input.idempotencyKey ?? input.requestId}` })
             reply = 'message'
           } catch (e) {
             this.log.warn({ sessionId, requestId: input.requestId, code: (e as { code?: string }).code }, 'approval reply follow-up failed')
@@ -3172,6 +3852,8 @@ export class Hub {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true
+    for (const t of this.connectReconcileTimers.values()) clearTimeout(t)
+    this.connectReconcileTimers.clear()
     for (const l of this.links.values()) { l.notify('node.hub.closing', { reason: 'shutdown', reconnectAfterMs: 2000 }); l.close(CLOSE.shutdown, 'server shutdown') }
     this.onlineListeners.clear()
     this.fanout.closeAll('shutdown')

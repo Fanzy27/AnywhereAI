@@ -162,7 +162,7 @@ export default {
   "live.err.validation.withDetail": "Validation failed: {detail}",
   "live.err.E_DOC_NOT_FOUND": "The linked project document could not be found",
   "live.err.E_WAITING_LOOP": "Target session is waiting for user approval",
-  "live.err.E_BUDGET": "Daily project todo creation cap reached (20/day)",
+  "live.err.E_BUDGET": "Operation budget exhausted; please try again later",
   "live.err.attachment.blockedMime": "File type “{mime}” is not allowed for security reasons (supported images: PNG/JPG/WebP/GIF/AVIF/HEIC)",
   "live.err.attachment.unsupportedMime": "File type “{mime}” is not supported (supported images: PNG/JPG/WebP/GIF/AVIF/HEIC)",
   "live.err.attachment.emptyBody": "Empty files cannot be uploaded",

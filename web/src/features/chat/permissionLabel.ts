@@ -33,11 +33,22 @@ export type PermissionView = {
 export function permissionEngineOf(agent: { id?: string | undefined; runtime?: string | undefined; name?: string | undefined; kind?: string | undefined } | undefined): string | undefined {
   if (!agent) return undefined
   const rt = agent.runtime?.trim().toLowerCase()
-  if (rt && rt !== 'acp') return rt === 'claude-code' ? 'claude' : rt
+  if (rt && rt !== 'acp') {
+    if (rt.startsWith('acp:')) return rt.slice(4) || 'acp'
+    return rt === 'claude-code' ? 'claude' : rt
+  }
   const idTail = (agent.id ?? '').split(':').pop()?.trim().toLowerCase() ?? ''
   const name = (agent.name ?? '').toLowerCase()
-  if (idTail === 'antigravity' || name.includes('antigravity') || /\bagy\b/.test(name) || name.includes('反重力')) return 'antigravity'
-  if (idTail === 'gemini' || name.includes('gemini')) return 'gemini'
+  if (idTail === 'antigravity' || idTail === 'acp-antigravity' || name.includes('antigravity') || /\bagy\b/.test(name) || name.includes('反重力')) return 'antigravity'
+  if (idTail === 'cursor' || idTail === 'acp-cursor' || name.includes('cursor')) return 'cursor'
+  if (idTail === 'codebuddy' || idTail === 'acp-codebuddy' || name.includes('codebuddy')) return 'codebuddy'
+  if (idTail === 'gemini' || idTail === 'acp-gemini' || name.includes('gemini')) return 'gemini'
+  if (idTail === 'kimi' || idTail === 'acp-kimi' || /\bkimi\b/.test(name)) return 'kimi'
+  if (idTail === 'qwen-code' || idTail === 'acp-qwen-code' || name.includes('qwen')) return 'qwen-code'
+  if (idTail === 'goose' || idTail === 'acp-goose' || /\bgoose\b/.test(name)) return 'goose'
+  if (idTail === 'hermes' || idTail === 'acp-hermes' || /\bhermes\b/.test(name)) return 'hermes'
+  if (idTail === 'devin' || idTail === 'acp-devin' || /\bdevin\b/.test(name)) return 'devin'
+  if (idTail === 'droid' || idTail === 'acp-droid' || /\bdroid\b/.test(name)) return 'droid'
   if (idTail === 'claude' || idTail === 'claude-code' || name.includes('claude')) return 'claude'
   if (idTail === 'codex' || name.includes('codex')) return 'codex'
   if (idTail === 'dsh' || name.includes('dsh') || agent.kind === 'super' || agent.kind === 'server-bot') return 'dsh'

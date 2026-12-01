@@ -194,6 +194,47 @@ export const SessionTranscriptParamsSchema = looseObject({
 })
 export const SessionTranscriptResultSchema = looseObject({ events: z.array(z.json()).max(LIMITS.maxPageEvents), truncated: z.boolean() })
 
+/** Read-only Hub -> Device reconciliation query (`node.sessions.status`) for verifying whether running/waiting sessions are still alive. */
+export const SessionStatusQueryItemSchema = looseObject({
+  sessionId: Id,
+  agentId: Id.optional(),
+  engineRef: z.string().max(500).optional(),
+  cwd: z.string().max(4_096).optional(),
+  startedBy: z.enum(['you', 'chief', 'device']).optional(),
+  turnCount: z.number().int().min(0).optional(),
+  lastAt: EpochMs.optional(),
+})
+export type SessionStatusQueryItem = z.infer<typeof SessionStatusQueryItemSchema>
+
+export const SessionsStatusParamsSchema = looseObject({
+  sessions: z.array(SessionStatusQueryItemSchema).max(200),
+})
+
+export const SessionStatusReportSchema = looseObject({
+  sessionId: Id,
+  /** Authoritative device-side state; `flushing` means events for this session are still draining from the persistent outbox. */
+  state: z.enum(['running', 'waiting_user', 'idle', 'flushing', 'missing']),
+  source: z.enum(['runtime', 'outbox', 'digest', 'transcript', 'external', 'none']),
+  /** Distinguished terminal outcome when the session is no longer running. */
+  outcome: z.enum(['completed', 'aborted', 'failed', 'unknown']).optional(),
+  reason: z.string().max(2_000).optional(),
+  endedAt: EpochMs.optional(),
+  /** Final assistant reply recovered from device digest ledger or native transcript when the live timeline missed it. */
+  replyText: z.string().max(32_000).optional(),
+  /** Completed turn count observed on device (digest ledger or transcript), when known. */
+  digestTurnCount: z.number().int().min(0).optional(),
+  outboxPending: z.number().int().min(0).optional(),
+  pendingRequests: z.number().int().min(0).optional(),
+  engineRef: z.string().max(500).optional(),
+  /** True when the on-disk native transcript exists and may carry newer events to pull via `node.session.import_history`. */
+  hasExternalTranscript: z.boolean().optional(),
+})
+export type SessionStatusReport = z.infer<typeof SessionStatusReportSchema>
+
+export const SessionsStatusResultSchema = looseObject({
+  statuses: z.array(SessionStatusReportSchema).max(200),
+})
+
 // ── device workspaces (2026-11-22 workspace round) ───────────────────────────────────────────────────────────────
 /** Read-only listing of one device directory; `path` absent = the device's default workspace. */
 export const WorkspaceBrowseParamsSchema = looseObject({ path: z.string().max(4_096).optional(), showHidden: z.boolean().optional() })
@@ -299,7 +340,7 @@ export const METHODS = {
   'core.session.upsert': m('device_to_hub', SessionUpsertParamsSchema, SessionUpsertResultSchema, 'device', false),
   'core.sessions.sync': m('device_to_hub', SessionsSyncParamsSchema, SessionsSyncResultSchema, 'device', false),
   'core.digest.push': m('device_to_hub', DigestPushParamsSchema, DigestPushResultSchema, 'device', false),
-  'core.vault.observe': m('device_to_hub', z.object({sessionId:Id,reads:z.array(z.object({path:z.string().min(1).max(512),body:LongText})).max(100).default([]),writes:z.array(z.object({path:z.string().min(1).max(512),body:LongText,base_revision:z.number().int().min(0).optional()})).max(100).default([])}),z.object({accepted:z.number().int(),results:z.array(Json)}),'device',true),
+  'core.vault.observe': m('device_to_hub', z.object({sessionId:Id,reads:z.array(z.object({path:z.string().min(1).max(512),body:LongText})).max(100).default([]),writes:z.array(z.object({path:z.string().min(1).max(512),body:LongText,base_revision:z.number().int().min(0).optional(),base_body_hash:z.string().regex(/^[0-9a-f]{64}$/i).optional(),base_body:LongText.optional()})).max(100).default([])}),z.object({accepted:z.number().int(),results:z.array(Json)}),'device',true),
   'core.source.push': m('device_to_hub', CoreSourcePushParamsSchema, CoreSourcePushResultSchema, 'device', false),
   // hub → device
   'node.workspace.list': m('hub_to_device', z.object({}), z.object({
@@ -324,6 +365,7 @@ export const METHODS = {
   'node.session.command': m('hub_to_device', SessionCommandParamsSchema, SessionCommandResultSchema, 'device', true),
   'node.ping': m('hub_to_device', PingParamsSchema, PingResultSchema, 'device', false),
   'node.session.list': m('hub_to_device', SessionListParamsSchema, SessionListResultSchema, 'device', false),
+  'node.sessions.status': m('hub_to_device', SessionsStatusParamsSchema, SessionsStatusResultSchema, 'device', false),
   'node.session.discover': m('hub_to_device', SessionDiscoverParamsSchema, SessionDiscoverResultSchema, 'device', false),
   'node.session.import_history': m('hub_to_device', SessionImportHistoryParamsSchema, SessionImportHistoryResultSchema, 'device', false),
   'node.session.open': m('hub_to_device', SessionOpenParamsSchema, SessionOpenResultSchema, 'device', true),
@@ -373,6 +415,7 @@ export function isKnownMethod(name: string): name is MethodName { return Object.
 export const NOTIFICATIONS = {
   'core.presence.update': { direction: 'device_to_hub', params: looseObject({ presence: PresenceSchema }) },
   'core.queue.update': { direction: 'device_to_hub', params: SessionQueueStateSchema },
+  'core.outbox.drained': { direction: 'device_to_hub', params: looseObject({ sessionIds: z.array(Id).max(500).optional(), at: EpochMs.optional() }) },
   'node.auth.revoked': { direction: 'hub_to_device', params: AuthRevokedParamsSchema },
   'node.hub.closing': { direction: 'hub_to_device', params: HubClosingParamsSchema },
   'node.session.title_sync': { direction: 'hub_to_device', params: looseObject({ sessionId: Id, title: z.string().min(1).max(500) }) },

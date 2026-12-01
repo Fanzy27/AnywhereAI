@@ -38,9 +38,11 @@ const ACTIVITIES: readonly ActivitySpec[] = [
   { id: 'browser', icon: Globe, labelKey: 'wb.tabs.browser', shortcut: '⌘T' },
 ]
 
-export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceId, cwd, events, go }: {
+export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, go }: {
   store: InspectorStore
   sessionId: string
+  /** Optional alternate session id for remote PTY HTTP transport (defaults to `sessionId`). */
+  terminalSessionId?: string
   /** Optional caller compatibility; all agents use the unified Orca right sidebar natively. */
   engineRef?: string
   sessionEngineRef?: string
@@ -48,20 +50,29 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
   deviceId?: string
   cwd?: string
   events: AgentEvent[]
+  /** Optional subset of sidebar tabs to expose (defaults to all 5 Orca tabs). */
+  tabs?: readonly InspectorTab[]
   go: PageProps['go']
 }) {
   const t = useT()
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
-  useWindowBarPanel(panelRef)
-  const [expanded, setExpanded] = useState(false)
+  const expanded = store.expanded
+  useWindowBarPanel(panelRef, `${store.visible ? 1 : 0}:${expanded ? 1 : 0}`)
   const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null)
   const [browserMountedFor, setBrowserMountedFor] = useState<string | null>(null)
   const [browserNewTabReq, setBrowserNewTabReq] = useState(0)
   const [browserTabCount, setBrowserTabCount] = useState(0)
 
-  const terminalMounted = terminalMountedFor === sessionId || (store.visible && store.tab === 'terminal')
-  const browserMounted = browserMountedFor === sessionId || (store.visible && store.tab === 'browser') || Boolean(store.pendingUrl)
+  const visibleActivities = useMemo(
+    () => (tabs && tabs.length > 0 ? ACTIVITIES.filter((a) => tabs.includes(a.id)) : ACTIVITIES),
+    [tabs],
+  )
+  const hasTab = useCallback((id: InspectorTab) => visibleActivities.some((a) => a.id === id), [visibleActivities])
+  const activeTab: InspectorTab = hasTab(store.tab) ? store.tab : (visibleActivities[0]?.id ?? 'files')
+
+  const terminalMounted = hasTab('terminal') && (terminalMountedFor === sessionId || (store.visible && activeTab === 'terminal'))
+  const browserMounted = hasTab('browser') && (browserMountedFor === sessionId || (store.visible && activeTab === 'browser') || Boolean(store.pendingUrl))
 
   // Remember mounted heavy views for the current session so switching tabs keeps PTY / browser tabs alive.
   useEffect(() => {
@@ -75,10 +86,11 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
   }, [sessionId])
 
   const selectActivity = useCallback((id: InspectorTab) => {
+    if (!hasTab(id)) return
     store.setTab(id)
     if (id === 'terminal') setTerminalMountedFor(sessionId)
     if (id === 'browser') setBrowserMountedFor(sessionId)
-  }, [store, sessionId])
+  }, [hasTab, store, sessionId])
 
   useEffect(() => {
     if (!activePage || !store.visible) return
@@ -86,30 +98,30 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
       const target = event.target as HTMLElement | null
       if (target?.closest('input,textarea,[contenteditable=true]') || document.querySelector('[role=dialog]')) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
-        if (event.key.toLowerCase() === 'p') {
+        if (event.key.toLowerCase() === 'p' && hasTab('files')) {
           event.preventDefault()
           store.setActiveFile(null)
           selectActivity('files')
           window.requestAnimationFrame(() => {
             panelRef.current?.querySelector<HTMLInputElement>('[data-explorer-query-input="files"]')?.focus()
           })
-        } else if (event.key.toLowerCase() === 't') {
+        } else if (event.key.toLowerCase() === 't' && hasTab('browser')) {
           event.preventDefault()
-          if (store.tab === 'browser' && browserMounted) {
+          if (activeTab === 'browser' && browserMounted) {
             setBrowserNewTabReq((n) => n + 1)
           } else {
             selectActivity('browser')
           }
         }
       }
-      if (event.ctrlKey && event.key === '`') {
+      if (event.ctrlKey && event.key === '`' && hasTab('terminal')) {
         event.preventDefault()
         selectActivity('terminal')
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, store, selectActivity, browserMounted])
+  }, [activePage, store, activeTab, hasTab, selectActivity, browserMounted])
 
   const runningSubagents = useMemo(
     () => store.subagents.filter((entry) => entryStatus(entry) === 'running').length,
@@ -134,7 +146,8 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
       ref={panelRef}
       className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded')}
       data-testid={store.visible ? 'inspector' : undefined}
-      data-tab={store.tab}
+      data-tab={activeTab}
+      data-expanded={expanded ? 'true' : 'false'}
       aria-label={t('insp.panel.label')}
       aria-hidden={!store.visible || undefined}
       inert={!store.visible}
@@ -144,9 +157,9 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
         <>
           <WindowBarContent slot="panelTabs">
             <div className="orca-actbar" role="tablist" aria-label={t('wb.orca.rail')}>
-              {ACTIVITIES.map((item, index) => {
+              {visibleActivities.map((item, index) => {
                 const Icon = item.icon
-                const active = store.tab === item.id
+                const active = activeTab === item.id
                 const label = t(item.labelKey)
                 const badge = badgeOf(item.id)
                 const title = item.shortcut ? `${label} (${item.shortcut})` : label
@@ -168,9 +181,9 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
                       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
                       event.preventDefault()
                       const nextIndex = event.key === 'Home' ? 0
-                        : event.key === 'End' ? ACTIVITIES.length - 1
-                          : (index + (event.key === 'ArrowRight' ? 1 : -1) + ACTIVITIES.length) % ACTIVITIES.length
-                      const next = ACTIVITIES[nextIndex]!
+                        : event.key === 'End' ? visibleActivities.length - 1
+                          : (index + (event.key === 'ArrowRight' ? 1 : -1) + visibleActivities.length) % visibleActivities.length
+                      const next = visibleActivities[nextIndex]!
                       selectActivity(next.id)
                       document.getElementById(`orca-act-${next.id}`)?.focus()
                     }}
@@ -195,44 +208,52 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
               size={15}
               icon={expanded ? Minimize2 : Maximize2}
               label={t(expanded ? 'wb.panel.restore' : 'wb.panel.expand')}
-              onClick={() => setExpanded((value) => !value)}
+              aria-pressed={expanded}
+              data-testid="inspector-expand"
+              onClick={store.toggleExpanded}
             />
           </WindowBarContent>
         </>
       )}
 
       <div className="orca-sidebar-body">
-        <div
-          id="orca-panel-files"
-          role="tabpanel"
-          aria-labelledby="orca-act-files"
-          className="orca-sidebar-pane"
-          hidden={store.tab !== 'files'}
-        >
-          {store.tab === 'files' && <FilesTab store={store} cwd={cwd} sessionId={sessionId} visible={store.visible} />}
-        </div>
+        {hasTab('files') && (
+          <div
+            id="orca-panel-files"
+            role="tabpanel"
+            aria-labelledby="orca-act-files"
+            className="orca-sidebar-pane"
+            hidden={activeTab !== 'files'}
+          >
+            {activeTab === 'files' && <FilesTab store={store} cwd={cwd} sessionId={sessionId} visible={store.visible} />}
+          </div>
+        )}
 
-        <div
-          id="orca-panel-changes"
-          role="tabpanel"
-          aria-labelledby="orca-act-changes"
-          className="orca-sidebar-pane"
-          hidden={store.tab !== 'changes'}
-        >
-          {store.tab === 'changes' && <ChangesTab store={store} />}
-        </div>
+        {hasTab('changes') && (
+          <div
+            id="orca-panel-changes"
+            role="tabpanel"
+            aria-labelledby="orca-act-changes"
+            className="orca-sidebar-pane"
+            hidden={activeTab !== 'changes'}
+          >
+            {activeTab === 'changes' && <ChangesTab store={store} />}
+          </div>
+        )}
 
-        <div
-          id="orca-panel-subagents"
-          role="tabpanel"
-          aria-labelledby="orca-act-subagents"
-          className="orca-sidebar-pane"
-          hidden={store.tab !== 'subagents'}
-        >
-          {store.tab === 'subagents' && (
-            <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
-          )}
-        </div>
+        {hasTab('subagents') && (
+          <div
+            id="orca-panel-subagents"
+            role="tabpanel"
+            aria-labelledby="orca-act-subagents"
+            className="orca-sidebar-pane"
+            hidden={activeTab !== 'subagents'}
+          >
+            {activeTab === 'subagents' && (
+              <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+            )}
+          </div>
+        )}
 
         {terminalMounted && (
           <div
@@ -240,16 +261,16 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
             role="tabpanel"
             aria-labelledby="orca-act-terminal"
             className="orca-sidebar-pane"
-            hidden={store.tab !== 'terminal'}
+            hidden={activeTab !== 'terminal'}
           >
             <TerminalTab
               key={sessionId}
-              sessionId={sessionId}
+              sessionId={terminalSessionId ?? sessionId}
               deviceId={deviceId}
               cwd={cwd}
               agentId={agentId}
               sessionEngineRef={sessionEngineRef}
-              visible={store.visible && store.tab === 'terminal'}
+              visible={store.visible && activeTab === 'terminal'}
             />
           </div>
         )}
@@ -260,12 +281,12 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
             role="tabpanel"
             aria-labelledby="orca-act-browser"
             className="orca-sidebar-pane"
-            hidden={store.tab !== 'browser'}
+            hidden={activeTab !== 'browser'}
           >
             <BrowserWorkspace
               key={sessionId}
               sessionId={sessionId}
-              active={store.visible && store.tab === 'browser'}
+              active={store.visible && activeTab === 'browser'}
               pendingUrl={store.pendingUrl}
               newTabReq={browserNewTabReq}
               onTabCountChange={setBrowserTabCount}

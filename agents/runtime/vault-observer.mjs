@@ -1,7 +1,8 @@
 // Observe successful native filesystem tools; no model-facing document tools.
 // DSH read presentation metadata is the evidence that the complete guide was
 // actually returned. Other Markdown writes use normal file tools and fs scan.
-import {readFile,realpath,lstat,chmod} from 'node:fs/promises'
+import {readFile,realpath,lstat,chmod,writeFile,rename,unlink} from 'node:fs/promises'
+import {createHash,randomUUID} from 'node:crypto'
 import {resolve,relative,isAbsolute,sep,dirname,join} from 'node:path'
 export function createVaultObserver({root,sessionOf,observe,notice}) {
  const calls=new Map(),windows=new Map();let lane=Promise.resolve()
@@ -42,28 +43,122 @@ const shellWritePaths=(command,cwd)=>{
  for(const m of command.matchAll(/(?:^|[;&|]\s*)tee\s+(?:-a\s+)?(["']?)([^\s"';&|]+)\1/g))out.push(resolve(base,m[2]))
  return [...new Set(out)]
 }
+const sha256=s=>createHash('sha256').update(s).digest('hex')
+const READ_TOOLS=new Set(['read','read_file','view_file'])
+const WHOLE_WRITE_TOOLS=new Set(['write','write_file'])
+const PATCH_WRITE_TOOLS=new Set(['edit','apply_patch','edit_file','multi_edit','replace_file_content','str_replace_editor'])
+const OBSERVED_TOOLS=new Set([...READ_TOOLS,...WHOLE_WRITE_TOOLS,...PATCH_WRITE_TOOLS])
+const isViewOnlyEditor=exec=>exec?.name==='str_replace_editor'&&(exec?.arguments?.command??exec?.args?.command)==='view'
+const extractArgPaths=exec=>{
+ const args=exec?.arguments??exec?.args
+ if(!args||typeof args!=='object')return []
+ const cwd=typeof args.cwd==='string'&&args.cwd?args.cwd:process.cwd()
+ if(exec?.name==='apply_patch'){
+  return [...String(args.input??'').matchAll(/^\*\*\* (?:Add|Update) File: (.+)$/gm)].map(m=>resolve(cwd,m[1].trim()))
+ }
+ const out=[]
+ for(const k of ['file_path','filePath','path','target_file','TargetFile','filename']){
+  if(typeof args[k]==='string'&&args[k].trim())out.push(resolve(cwd,args[k]))
+ }
+ if(Array.isArray(args.edits)){
+  for(const e of args.edits){
+   if(!e||typeof e!=='object')continue
+   for(const k of ['file_path','filePath','path','target_file','TargetFile','filename']){
+    if(typeof e[k]==='string'&&e[k].trim())out.push(resolve(cwd,e[k]))
+   }
+  }
+ }
+ return [...new Set(out)]
+}
+const atomicWriteVaultFile=async(file,text)=>{
+ const tmp=join(dirname(file),'.aa-'+randomUUID())
+ try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660).catch(()=>{});await rename(tmp,file)}
+ finally{await unlink(tmp).catch(()=>{})}
+}
 export function installVaultObserver(ctx,{root,emit,requestObserve}){
- const reads=new Map(),work=new Set(),handledCalls=new Set()
+ const reads=new Map(),lastSeen=new Map(),preSnapshots=new Map(),work=new Set(),handledCalls=new Set()
  const callKeyOf=exec=>typeof exec?.callId==='string'&&exec.callId?`${exec.agent?.id??''}\0${exec.callId}`:undefined
  const markHandled=key=>{if(!key)return;handledCalls.add(key);if(handledCalls.size>512){const first=handledCalls.values().next().value;if(first!==undefined)handledCalls.delete(first)}}
+ const setLastSeen=(agentId,path,body)=>{
+  if(typeof agentId!=='string'||!agentId||typeof path!=='string'||!path||typeof body!=='string')return
+  const key=agentId+'\0'+path
+  lastSeen.delete(key)
+  lastSeen.set(key,{body,hash:sha256(body)})
+  if(lastSeen.size>256){const first=lastSeen.keys().next().value;if(first!==undefined)lastSeen.delete(first)}
+ }
+ const setPreSnapshot=(key,snap)=>{
+  if(!key||!snap||snap.size===0)return
+  preSnapshots.delete(key)
+  preSnapshots.set(key,snap)
+  if(preSnapshots.size>256){const first=preSnapshots.keys().next().value;if(first!==undefined)preSnapshots.delete(first)}
+ }
 
- const inspectTool=async(exec,result)=>{
+ // Capture pre-edit disk content as a fallback base for tools that do not return `result.value.before`.
+ ctx.on('tools/pre-execute',async(exec,next)=>{
+  try{
+   const name=exec?.name
+   if(typeof exec?.agent?.id==='string'&&(WHOLE_WRITE_TOOLS.has(name)||(PATCH_WRITE_TOOLS.has(name)&&!isViewOnlyEditor(exec)))){
+    const key=callKeyOf(exec)
+    if(key){
+     const canonicalRoot=await realpath(root).catch(()=>undefined)
+     if(canonicalRoot){
+      const snap=new Map()
+      for(const candidate of extractArgPaths(exec)){
+       try{
+        const canonicalFile=await realpath(candidate)
+        const docPath=vaultDocPath(canonicalRoot,canonicalFile)
+        if(!docPath)continue
+        const st=await lstat(canonicalFile)
+        if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
+        const body=await readFile(canonicalFile,'utf8')
+        snap.set(canonicalFile,{body,hash:sha256(body)})
+       }catch{/* new file or outside vault */}
+      }
+      if(snap.size>0)setPreSnapshot(key,snap)
+     }
+    }
+   }
+  }catch{/* never block pre-execute */}
+  return next()
+ })
+
+ const inspectTool=async(exec,result,preSnapMap)=>{
   if(typeof exec.agent?.id!=='string'||(result?.isError&&exec.name!=='apply_patch'))return null
+  const isRead=READ_TOOLS.has(exec.name)||isViewOnlyEditor(exec)
+  const isWholeWrite=WHOLE_WRITE_TOOLS.has(exec.name)
+  const isPatchWrite=!isRead&&PATCH_WRITE_TOOLS.has(exec.name)
+  if(!isRead&&!isWholeWrite&&!isPatchWrite)return null
   const value=result?.value
-  const files=exec.name==='apply_patch'
-    ?(value?.operations??[]).flatMap(op=>(op.changes??[]).filter(c=>c.after!==null).map(c=>c.path))
-    :[value?.path]
-  const readHits=[],writeHits=[],truncatedHints=[]
-  for(const file of new Set(files)){
+  const targets=exec.name==='apply_patch'
+    ?(value?.operations??[]).flatMap(op=>(op.changes??[]).filter(c=>c.after!==null).map(c=>({
+       file:c.path,
+       before:typeof c.before==='string'?c.before:undefined,
+       after:typeof c.after==='string'?c.after:undefined,
+     })))
+    :(()=>{
+       const primary=typeof value?.path==='string'?[value.path]:extractArgPaths(exec)
+       return primary.map(file=>({
+         file,
+         before:typeof value?.before==='string'?value.before:undefined,
+         after:typeof value?.after==='string'?value.after:undefined,
+       }))
+     })()
+  const readHits=[],writeHits=[],truncatedHints=[],seenCanonical=new Set()
+  for(const target of targets){
+    const file=target?.file
     if(typeof file!=='string')continue
     let canonicalRoot,canonicalFile
     try{canonicalRoot=await realpath(root);canonicalFile=await realpath(file)}catch{continue}
+    if(seenCanonical.has(canonicalFile))continue
+    seenCanonical.add(canonicalFile)
     const path=vaultDocPath(canonicalRoot,canonicalFile);if(!path)continue
     let st
     try{st=await lstat(file)}catch{continue}
     if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
-    const body=await readFile(file,'utf8')
-    if(exec.name==='read'){
+    if(isRead){
+      const body=await readFile(file,'utf8')
+      // Record last-seen snapshot for EVERY Vault doc read so a later whole-file `write` carries its true base.
+      setLastSeen(exec.agent.id,path,body)
       if(!path.endsWith('AGENTS.md')||!Array.isArray(value?.lines))continue
       const key=exec.agent.id+'\0'+path,held=reads.get(key)??{body,seen:new Set()}
       if(held.body!==body){held.body=body;held.seen.clear()}
@@ -81,17 +176,31 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
         continue
       }
       readHits.push({path,body})
-    }else if(['write','edit','apply_patch'].includes(exec.name)){
+    }else{
       // Native tools create 0600 files under the Chief's umask. The owning
       // runtime grants the shared Vault group access before Core reads them.
       let directory=canonicalRoot
       for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
       await chmod(canonicalFile,0o660).catch(()=>{})
-      writeHits.push({path,body})
+      const body=typeof target.after==='string'?target.after:await readFile(file,'utf8')
+      const seen=lastSeen.get(exec.agent.id+'\0'+path)
+      const beforeSnap=typeof target.before==='string'?{body:target.before,hash:sha256(target.before)}:undefined
+      const preSnap=preSnapMap?.get(canonicalFile)
+      // Whole-file `write` is composed from what the agent last saw in this session (avoiding clobbering concurrent DB
+      // writes that landed on disk after `read`); targeted `edit`/`apply_patch` diffs apply onto the file's `before`.
+      const base=isWholeWrite?(seen??beforeSnap??preSnap):(beforeSnap??preSnap??seen)
+      writeHits.push({
+        path,
+        file:canonicalFile,
+        body,
+        ...(base?{base_body:base.body,base_body_hash:base.hash}:{}),
+      })
     }
   }
   return {readHits,writeHits,truncatedHints}
  }
+
+ const stripWriteMeta=writes=>writes.map(({file:_file,...rest})=>rest)
 
  const recordShell=async(exec,result)=>{
   if(typeof exec.agent?.id!=='string'||result?.isError)return
@@ -104,7 +213,10 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
      let directory=canonicalRoot
      for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
      await chmod(canonicalFile,0o660).catch(()=>{})
-     const body=await readFile(file,'utf8');emit({type:'vault-observation',id:exec.agent.id,reads:[],writes:[{path,body}]})
+     const body=await readFile(file,'utf8')
+     const seen=lastSeen.get(exec.agent.id+'\0'+path)
+     emit({type:'vault-observation',id:exec.agent.id,reads:[],writes:[{path,body,...(seen?{base_body:seen.body,base_body_hash:seen.hash}:{})}]})
+     setLastSeen(exec.agent.id,path,body)
    }catch{/* not an existing vault file */}
   }
  }
@@ -114,33 +226,56 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
  // never cause a premature assistant reply or a second turn.
  ctx.on('tools/post-execute',async(exec,result,next)=>{
   const name=exec?.name
-  if(!['read','write','edit','apply_patch'].includes(name))return next()
-  let inspected
-  try{inspected=await inspectTool(exec,result)}catch{return next()}
-  if(!inspected)return next()
+  if(!OBSERVED_TOOLS.has(name))return next()
   const key=callKeyOf(exec)
+  const preSnapMap=key?preSnapshots.get(key):undefined
+  if(key)preSnapshots.delete(key)
+  let inspected
+  try{inspected=await inspectTool(exec,result,preSnapMap)}catch{return next()}
+  if(!inspected)return next()
   if(inspected.readHits.length>0||inspected.writeHits.length>0||inspected.truncatedHints.length>0)markHandled(key)
 
+  const extraContexts=[...inspected.truncatedHints]
   if(inspected.readHits.length>0){
     const payload={id:exec.agent.id,reads:inspected.readHits,writes:[]}
     if(typeof requestObserve==='function')await requestObserve(payload,5000).catch(()=>{})
     else emit({type:'vault-observation',...payload})
   }
   if(inspected.writeHits.length>0){
-    const payload={id:exec.agent.id,reads:[],writes:inspected.writeHits}
+    const payload={id:exec.agent.id,reads:[],writes:stripWriteMeta(inspected.writeHits)}
     if(typeof requestObserve==='function'){
-      const obs=await requestObserve(payload,8000).catch(()=>({ok:true}))
-      if(obs&&obs.ok===false&&typeof obs.feedback==='string'&&obs.feedback){
-        return {kind:'block',feedback:[{type:'text',text:obs.feedback}],info:{name:'VaultValidationError',code:obs.code||'E_DOC_INVALID',paths:obs.paths||[]}}
+      const obs=await requestObserve(payload,12000).catch(()=>({
+        ok:false,
+        code:'E_VAULT_SYNC',
+        paths:inspected.writeHits.map(w=>w.path),
+        feedback:'[Anywhere 文档同步失败] 本次 Vault 文档写入未能确认同步到文档库，请重试。',
+      }))
+      if(obs&&obs.ok===false){
+        const text=typeof obs.feedback==='string'&&obs.feedback?obs.feedback:'[Anywhere 文档校验未通过] 本次 Vault 文档写入未生效，请先重新读取最新版本并重试。'
+        return {kind:'block',feedback:[{type:'text',text}],info:{name:'VaultValidationError',code:obs.code||'E_DOC_INVALID',paths:obs.paths||[]}}
+      }
+      for(const hit of inspected.writeHits){
+        const mergedBody=obs?.mergedBodies&&typeof obs.mergedBodies[hit.path]==='string'?obs.mergedBodies[hit.path]:undefined
+        if(mergedBody!==undefined){
+          const currentDisk=await readFile(hit.file,'utf8').catch(()=>undefined)
+          if(currentDisk!==mergedBody)await atomicWriteVaultFile(hit.file,mergedBody).catch(()=>{})
+          setLastSeen(exec.agent.id,hit.path,mergedBody)
+        }else{
+          setLastSeen(exec.agent.id,hit.path,hit.body)
+        }
+      }
+      if(Array.isArray(obs?.mergedPaths)&&obs.mergedPaths.length>0){
+        extraContexts.push(`[Anywhere 提示] 文档 ${obs.mergedPaths.join('、')} 存在并发更新，已自动三方合并并保留双方修改，当前磁盘文件已同步为最新合并版本。`)
       }
     }else{
       emit({type:'vault-observation',...payload})
+      for(const hit of inspected.writeHits)setLastSeen(exec.agent.id,hit.path,hit.body)
     }
   }
   const decision=await next()
-  if(inspected.truncatedHints.length>0){
+  if(extraContexts.length>0){
     const base=decision&&typeof decision==='object'?decision:{kind:'allow'}
-    return {...base,additionalContexts:[...(Array.isArray(base.additionalContexts)?base.additionalContexts:[]),...inspected.truncatedHints]}
+    return {...base,additionalContexts:[...(Array.isArray(base.additionalContexts)?base.additionalContexts:[]),...extraContexts]}
   }
   return decision
  })
@@ -148,13 +283,16 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
  // Fallback for shell redirections and environments where only `tools/result` is emitted.
  const recordFallback=async(exec,result)=>{
   const key=callKeyOf(exec)
+  const preSnapMap=key?preSnapshots.get(key):undefined
+  if(key)preSnapshots.delete(key)
   if(key&&handledCalls.has(key)){handledCalls.delete(key);return}
   const shellArgs=exec.arguments??exec.args
   if(typeof shellArgs?.command==='string'){await recordShell(exec,result);return}
-  const inspected=await inspectTool(exec,result)
+  const inspected=await inspectTool(exec,result,preSnapMap)
   if(!inspected)return
   for(const r of inspected.readHits)emit({type:'vault-observation',id:exec.agent.id,reads:[r],writes:[]})
-  for(const w of inspected.writeHits)emit({type:'vault-observation',id:exec.agent.id,reads:[],writes:[w]})
+  for(const w of stripWriteMeta(inspected.writeHits))emit({type:'vault-observation',id:exec.agent.id,reads:[],writes:[w]})
+  for(const hit of inspected.writeHits)setLastSeen(exec.agent.id,hit.path,hit.body)
  }
  ctx.on('tools/result',(exec,result)=>{const job=recordFallback(exec,result).catch(()=>emit({type:'status',code:'E_DSH_VAULT_OBSERVE'}));work.add(job);void job.finally(()=>work.delete(job))})
  return{idle:()=>Promise.allSettled([...work])}

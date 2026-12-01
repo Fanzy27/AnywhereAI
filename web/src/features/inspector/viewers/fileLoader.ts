@@ -17,6 +17,18 @@ export interface SessionFileStat {
   mimeType?: string
 }
 
+/** Target for read-only file APIs: either a session (default string shorthand) or a specific paired device. */
+export type FileApiTarget =
+  | string
+  | { kind: 'session'; sessionId: string }
+  | { kind: 'device'; deviceId: string }
+
+export function fileApiBase(target: FileApiTarget): string {
+  if (typeof target === 'string') return `/api/v1/sessions/${encodeURIComponent(target)}/files`
+  if (target.kind === 'device') return `/api/v1/devices/${encodeURIComponent(target.deviceId)}/files`
+  return `/api/v1/sessions/${encodeURIComponent(target.sessionId)}/files`
+}
+
 /** 50 MiB whole-file preview ceiling (matches server `FILE_RAW_MAX_BYTES` and Orca's paged preview cap). */
 export const MAX_PREVIEW_BINARY_BYTES = 52_428_800
 /** 10 MiB text/notebook/CSV preview ceiling. */
@@ -25,13 +37,13 @@ export const MAX_PREVIEW_TEXT_BYTES = 10_485_760
 export const PDF_RANGE_THRESHOLD_BYTES = 2 * 1024 * 1024
 
 export async function statSessionFile(
-  sessionId: string,
+  target: FileApiTarget,
   path: string,
   signal?: AbortSignal,
 ): Promise<{ supported: true; stat: SessionFileStat } | { supported: false } | { supported: true; error: string }> {
   try {
     const stat = await hubClient.get<SessionFileStat>(
-      `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/stat`,
+      `${fileApiBase(target)}/stat`,
       { query: { path }, signal, retries: 0 },
     )
     if (!stat || typeof stat.kind !== 'string' || typeof stat.size !== 'number') {
@@ -52,10 +64,10 @@ export async function statSessionFile(
   }
 }
 
-function rawFileUrl(sessionId: string, path: string, download = false): { url: string; token: string } {
+function rawFileUrl(target: FileApiTarget, path: string, download = false): { url: string; token: string } {
   const { token } = hubClient.connection()
   const url = hubClient.urlOf(
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/raw`,
+    `${fileApiBase(target)}/raw`,
     { path, ...(download ? { download: '1' } : {}) },
   )
   return { url, token }
@@ -71,11 +83,11 @@ async function parseErrorCode(res: Response): Promise<string> {
 
 /** Fetch full raw file bytes over authenticated HTTP (`/files/raw`). */
 export async function fetchSessionFileBytes(
-  sessionId: string,
+  target: FileApiTarget,
   path: string,
   signal?: AbortSignal,
 ): Promise<{ bytes: Uint8Array; mimeType: string; size: number }> {
-  const { url, token } = rawFileUrl(sessionId, path, false)
+  const { url, token } = rawFileUrl(target, path, false)
   const res = await fetch(url, {
     method: 'GET',
     headers: { authorization: `Bearer ${token}` },
@@ -93,13 +105,13 @@ export async function fetchSessionFileBytes(
 
 /** Fetch one inclusive byte range `[begin, endExclusive)` over authenticated HTTP `Range` (`206 Partial Content`). */
 export async function fetchSessionFileRange(
-  sessionId: string,
+  target: FileApiTarget,
   path: string,
   begin: number,
   endExclusive: number,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const { url, token } = rawFileUrl(sessionId, path, false)
+  const { url, token } = rawFileUrl(target, path, false)
   const inclusiveEnd = Math.max(begin, endExclusive - 1)
   const res = await fetch(url, {
     method: 'GET',
@@ -119,21 +131,62 @@ export async function fetchSessionFileRange(
 
 /** Create an authenticated object URL (`blob:...`) for binary image/audio/video previews. Caller must revoke it. */
 export async function fetchSessionFileBlobUrl(
-  sessionId: string,
+  target: FileApiTarget,
   path: string,
   fallbackMime: string,
   signal?: AbortSignal,
 ): Promise<{ blobUrl: string; mimeType: string; size: number }> {
-  const { bytes, mimeType, size } = await fetchSessionFileBytes(sessionId, path, signal)
+  const { bytes, mimeType, size } = await fetchSessionFileBytes(target, path, signal)
   const effectiveMime = mimeType && mimeType !== 'application/octet-stream' ? mimeType : fallbackMime
   const blob = new Blob([bytes.buffer as ArrayBuffer], { type: effectiveMime })
   const blobUrl = URL.createObjectURL(blob)
   return { blobUrl, mimeType: effectiveMime, size }
 }
 
-/** Trigger a local browser/Electron download for a session file (binary or text fallback). */
+const DEVICE_IMAGE_LRU_MAX = 64
+const deviceImageCache = new Map<string, string>()
+const deviceImageInflight = new Map<string, Promise<string>>()
+
+/** Fetch a read-only device image over `/api/v1/devices/:id/files/raw` into a cached `blob:` URL (zero token in DOM). */
+export async function fetchDeviceImageBlobUrl(
+  deviceId: string,
+  path: string,
+  fallbackMime = 'image/png',
+): Promise<string> {
+  const { url: hubUrl } = hubClient.connection()
+  const key = `${hubUrl}\u0000${deviceId}\u0000${path}`
+  const hit = deviceImageCache.get(key)
+  if (hit) {
+    deviceImageCache.delete(key)
+    deviceImageCache.set(key, hit)
+    return hit
+  }
+  const inflight = deviceImageInflight.get(key)
+  if (inflight) return inflight
+  const req = fetchSessionFileBlobUrl({ kind: 'device', deviceId }, path, fallbackMime)
+    .then(({ blobUrl }) => {
+      deviceImageCache.set(key, blobUrl)
+      while (deviceImageCache.size > DEVICE_IMAGE_LRU_MAX) {
+        const oldest = deviceImageCache.keys().next().value
+        if (oldest === undefined) break
+        const oldUrl = deviceImageCache.get(oldest)
+        deviceImageCache.delete(oldest)
+        if (oldUrl && typeof URL.revokeObjectURL === 'function') {
+          try { URL.revokeObjectURL(oldUrl) } catch { /* ignore */ }
+        }
+      }
+      return blobUrl
+    })
+    .finally(() => {
+      deviceImageInflight.delete(key)
+    })
+  deviceImageInflight.set(key, req)
+  return req
+}
+
+/** Trigger a local browser/Electron download for a session or device file (binary or text fallback). */
 export async function downloadSessionFile(
-  sessionId: string | undefined,
+  target: FileApiTarget | undefined,
   path: string,
   fallbackText?: string,
   fallbackMime = 'application/octet-stream',
@@ -141,8 +194,8 @@ export async function downloadSessionFile(
   const name = baseName(path) || 'download'
   try {
     let blob: Blob
-    if (sessionId) {
-      const { url, token } = rawFileUrl(sessionId, path, true)
+    if (target) {
+      const { url, token } = rawFileUrl(target, path, true)
       const res = await fetch(url, {
         method: 'GET',
         headers: { authorization: `Bearer ${token}` },

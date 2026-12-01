@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  AcceptanceFileLinkSchema,
+  AcceptanceImageSchema,
+  AcceptanceSchema,
+  AcceptanceUrlLinkSchema,
   CandidateBatchDecision,
   CandidateBatchItemResult,
   CandidateBatchDecideResponse,
   PolicyZone,
   TaskDraft,
   TaskUrgency,
+  isSourceCodeFilePath,
 } from '../src/index.ts'
 
 test('CandidateBatchDecision defaults and bounds', () => {
@@ -99,4 +104,48 @@ test('PolicyZone includes calendar and areas alongside existing zones', () => {
     assert.equal(PolicyZone.safeParse(z).success, true, `expected zone ${z} to parse`)
   }
   assert.equal(PolicyZone.safeParse('sealed').success, false)
+})
+
+test('Acceptance artifacts schemas (files, links, images) and source-code classifier', () => {
+  const file = AcceptanceFileLinkSchema.parse({
+    deviceId: 'dev_mac',
+    deviceName: 'Mac Studio',
+    path: '/Users/dev/reports/q3.md',
+    title: 'Q3 Report',
+    description: 'Generated report outside Vault',
+  })
+  assert.equal(file.deviceId, 'dev_mac')
+  assert.equal(AcceptanceFileLinkSchema.safeParse({ deviceId: 'dev_mac', path: '' }).success, false)
+
+  const link = AcceptanceUrlLinkSchema.parse({
+    url: 'http://localhost:3000/dashboard',
+    title: 'Local preview',
+  })
+  assert.equal(link.url, 'http://localhost:3000/dashboard')
+
+  assert.equal(AcceptanceImageSchema.safeParse({ deviceId: 'dev_mac', path: '/tmp/shot.png', caption: 'Home' }).success, true)
+  assert.equal(AcceptanceImageSchema.safeParse({ attachmentId: 'att_123' }).success, true)
+  assert.equal(AcceptanceImageSchema.safeParse({ url: 'https://example.com/chart.png' }).success, true)
+  assert.equal(AcceptanceImageSchema.safeParse({ caption: 'missing source' }).success, false)
+
+  const acc = AcceptanceSchema.parse({
+    id: 'acc_1',
+    status: 'pending',
+    title: 'Deliverables ready',
+    files: [file],
+    links: [link],
+    images: [{ deviceId: 'dev_mac', path: '/tmp/shot.png' }],
+    createdAt: 1_700_000_000_000,
+  })
+  assert.equal(acc.files?.length, 1)
+  assert.equal(acc.links?.length, 1)
+  assert.equal(acc.images?.length, 1)
+
+  // Source code files are flagged as non-recommended; user-facing deliverables are not
+  for (const codePath of ['/repo/src/app.ts', '/repo/main.py', '/repo/server.go', '/repo/Dockerfile', '/repo/styles.css']) {
+    assert.equal(isSourceCodeFilePath(codePath), true, `expected code file: ${codePath}`)
+  }
+  for (const deliverable of ['/out/report.md', '/out/export.csv', '/out/deck.pdf', '/out/preview.html', '/out/shot.png', '/out/data.xlsx', '/out/analysis.ipynb']) {
+    assert.equal(isSourceCodeFilePath(deliverable), false, `expected deliverable: ${deliverable}`)
+  }
 })

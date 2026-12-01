@@ -290,6 +290,24 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     assertNotProjectBot(p, 'daily-digest/run')
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
+    // Never interrupt an active Super Agent session; wait until idle with an empty user queue before claiming today's run.
+    const busyChief = (await hub.db.query<{ id: string }>(
+      `SELECT s.id
+         FROM sessions s
+         LEFT JOIN devices d ON d.id = s.device_id
+        WHERE (
+            s.agent_id = 'chief'
+            OR EXISTS (
+              SELECT 1
+                FROM jsonb_array_elements(COALESCE(d.node_hello->'agents', '[]'::jsonb)) ag
+               WHERE ag->>'id' = s.agent_id AND ag->>'kind' = 'super'
+            )
+          )
+          AND s.kind = 'normal' AND s.worker = false
+          AND (s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0)
+        LIMIT 1`,
+    )).rows[0]
+    if (busyChief) return { ok: false, deferred: true, reason: 'chief_busy' }
     const r = await hub.dailyDigest.prepareRun()
     return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
   })
@@ -568,7 +586,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
     const caller = await chiefAuth(req)
     const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
-    const b = z.object({ ok: z.boolean(), error: z.string().max(2_000).optional() }).parse(req.body ?? {})
+    const b = z.object({ ok: z.boolean(), error: z.string().max(2_000).optional(), defer: z.boolean().optional() }).parse(req.body ?? {})
     if (caller.kind === 'token' && (caller.projectId !== undefined || caller.agentId !== undefined)) {
       if (!caller.agentId) {
         throw new ProtocolError('E_FORBIDDEN', 'agent token missing agentId')
@@ -582,6 +600,10 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       if (!wakeTarget || wakeTarget.target_agent_id !== caller.agentId) {
         throw new ProtocolError('E_FORBIDDEN', 'agent token may only acknowledge wakes targeted at itself')
       }
+    }
+    if (!b.ok && b.defer === true) {
+      await chief.wakes.deferBusy(id)
+      return { ok: true, deferred: true }
     }
     const wake = await chief.wakes.ack(id, b.ok, b.error)
     // Note: `task_candidate` is intentionally NOT pushed directly to user_notifications before Anywhere vets it

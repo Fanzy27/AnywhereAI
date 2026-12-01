@@ -34,6 +34,8 @@ export type PolicyLevel = 'off' | 'approve' | 'auto_append' | 'auto_all'
 export type PolicyPreset = 'conservative' | 'daily' | 'hands_off'
 export type WindowState = 'closed' | 'processing' | 'done' | 'skipped' | 'failed'
 export type AcceptanceStatus = 'pending' | 'accepted' | 'rejected'
+export type InboxCardKind = 'acceptance' | 'blocker'
+export type BlockerKind = 'credential' | 'permission' | 'decision' | 'input'
 export type PermissionMode = 'read' | 'write' | 'full'
 
 export interface EvidenceRef {
@@ -121,6 +123,51 @@ export interface AcceptanceDocLink {
   title?: string
 }
 
+export interface AcceptanceFileLink {
+  deviceId: string
+  deviceName?: string
+  path: string
+  title?: string
+  description?: string
+  mimeType?: string
+}
+
+export interface AcceptanceUrlLink {
+  url: string
+  title?: string
+  description?: string
+}
+
+export interface AcceptanceImage {
+  deviceId?: string
+  deviceName?: string
+  path?: string
+  attachmentId?: string
+  url?: string
+  title?: string
+  caption?: string
+  mimeType?: string
+}
+
+export interface AcceptanceTodoLink {
+  todoId: string
+  docPath: string
+  text?: string
+}
+
+export interface AcceptanceCompletedTodo {
+  todoId: string
+  docPath: string
+  changesetId?: string
+  completedAt?: number
+}
+
+export interface InboxInputOption {
+  id: string
+  label: string
+  hint?: string
+}
+
 export interface AcceptanceReply {
   id: string
   by: 'user' | 'agent'
@@ -131,11 +178,18 @@ export interface AcceptanceReply {
 
 export interface Acceptance {
   id: string
+  cardKind?: InboxCardKind
+  blockerKind?: BlockerKind
   proposalId?: string
   taskId?: string
   status: AcceptanceStatus
   title?: string
   context?: string
+  actionNeeded?: string
+  usageHint?: string
+  options?: InboxInputOption[]
+  allowCustomInput?: boolean
+  sensitiveInput?: boolean
   criteria?: string[]
   summary?: string
   projectId?: string
@@ -145,6 +199,11 @@ export interface Acceptance {
   sessionId?: string
   sessionTitle?: string
   docs?: AcceptanceDocLink[]
+  files?: AcceptanceFileLink[]
+  links?: AcceptanceUrlLink[]
+  images?: AcceptanceImage[]
+  todos?: AcceptanceTodoLink[]
+  completedTodos?: AcceptanceCompletedTodo[]
   ownerAgentId?: string
   ownerSessionId?: string
   ownerName?: string
@@ -287,7 +346,8 @@ export interface ProposalDecisionBody {
 }
 /** `ok:false` + `code` = approved but dispatch failed (worker retries); the proposal is still approved. */
 export interface ProposalDecisionResult { ok: boolean; proposal: Proposal | null; code?: string }
-export interface AcceptanceDecisionBody { action: 'accept' | 'reject' | 'reply'; reason?: string; note?: string }
+export interface AcceptanceDecisionBody { action: 'accept' | 'reject' | 'reply'; reason?: string; note?: string; optionId?: string }
+export interface AcceptanceDecisionResult { ok: boolean; acceptance?: Acceptance; completedTodos?: AcceptanceCompletedTodo[] }
 
 // ── runtime guards ─────────────────────────────────────────────────────────────────────────────────────────
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
@@ -519,6 +579,111 @@ function parseAcceptanceDocs(raw: unknown): AcceptanceDocLink[] {
   return out
 }
 
+function isSafeHttpUrl(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const u = new URL(trimmed)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return undefined
+    if (u.username || u.password) return undefined
+    return u.href
+  } catch {
+    return undefined
+  }
+}
+
+function isSafeDevicePath(raw: string): boolean {
+  if (!raw || raw.length > 4_000 || raw.includes('\0') || /[\r\n]/.test(raw)) return false
+  if (raw.split(/[\\/]+/).includes('..')) return false
+  return raw.startsWith('/') || raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\') || /^[A-Za-z]:[\\/]/.test(raw)
+}
+
+function parseAcceptanceFiles(raw: unknown): AcceptanceFileLink[] {
+  const out: AcceptanceFileLink[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const deviceId = str(item.deviceId)
+    const path = str(item.path)
+    if (!deviceId || !path || !isSafeDevicePath(path)) continue
+    const key = `${deviceId}\u0000${path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const deviceName = str(item.deviceName)
+    const title = str(item.title)
+    const description = str(item.description)
+    const mimeType = str(item.mimeType)
+    out.push({
+      deviceId,
+      path,
+      ...(deviceName ? { deviceName } : {}),
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+      ...(mimeType ? { mimeType } : {}),
+    })
+  }
+  return out
+}
+
+function parseAcceptanceLinks(raw: unknown): AcceptanceUrlLink[] {
+  const out: AcceptanceUrlLink[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (typeof item === 'string') {
+      const url = isSafeHttpUrl(item)
+      if (!url || seen.has(url)) continue
+      seen.add(url)
+      out.push({ url })
+    } else if (isObj(item)) {
+      const rawUrl = str(item.url)
+      const url = rawUrl ? isSafeHttpUrl(rawUrl) : undefined
+      if (!url || seen.has(url)) continue
+      seen.add(url)
+      const title = str(item.title)
+      const description = str(item.description)
+      out.push({
+        url,
+        ...(title ? { title } : {}),
+        ...(description ? { description } : {}),
+      })
+    }
+  }
+  return out
+}
+
+function parseAcceptanceImages(raw: unknown): AcceptanceImage[] {
+  const out: AcceptanceImage[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const deviceId = str(item.deviceId)
+    const rawPath = str(item.path)
+    const path = rawPath && isSafeDevicePath(rawPath) ? rawPath : undefined
+    const attachmentId = str(item.attachmentId)
+    const rawUrl = str(item.url)
+    const url = rawUrl ? isSafeHttpUrl(rawUrl) : undefined
+    const hasDevice = Boolean(deviceId && path)
+    if (!hasDevice && !attachmentId && !url) continue
+    const key = hasDevice ? `dev:${deviceId!}\u0000${path!}` : attachmentId ? `att:${attachmentId}` : `url:${url!}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const deviceName = hasDevice ? str(item.deviceName) : undefined
+    const title = str(item.title)
+    const caption = str(item.caption)
+    const mimeType = str(item.mimeType)
+    out.push({
+      ...(hasDevice ? { deviceId: deviceId!, path: path! } : {}),
+      ...(deviceName ? { deviceName } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(url ? { url } : {}),
+      ...(title ? { title } : {}),
+      ...(caption ? { caption } : {}),
+      ...(mimeType ? { mimeType } : {}),
+    })
+  }
+  return out
+}
+
 function parseAcceptanceReplies(raw: unknown): AcceptanceReply[] {
   const out: AcceptanceReply[] = []
   for (const item of arr(raw)) {
@@ -534,23 +699,88 @@ function parseAcceptanceReplies(raw: unknown): AcceptanceReply[] {
   return out
 }
 
+function parseInputOptions(raw: unknown): InboxInputOption[] {
+  const out: InboxInputOption[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const id = str(item.id)
+    const label = str(item.label)
+    if (!id || !label || seen.has(id)) continue
+    seen.add(id)
+    const hint = str(item.hint) ?? str(item.detail)
+    out.push({ id, label, ...(hint ? { hint } : {}) })
+  }
+  return out
+}
+
+function parseTodoLinks(raw: unknown): AcceptanceTodoLink[] {
+  const out: AcceptanceTodoLink[] = []
+  const seen = new Set<string>()
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const todoId = str(item.todoId) ?? str(item.id)
+    const docPath = str(item.docPath)
+    if (!todoId || !docPath || seen.has(todoId)) continue
+    seen.add(todoId)
+    const text = str(item.text)
+    out.push({ todoId, docPath, ...(text ? { text } : {}) })
+  }
+  return out
+}
+
+function parseCompletedTodos(raw: unknown): AcceptanceCompletedTodo[] {
+  const out: AcceptanceCompletedTodo[] = []
+  for (const item of arr(raw)) {
+    if (!isObj(item)) continue
+    const todoId = str(item.todoId) ?? str(item.id)
+    const docPath = str(item.docPath)
+    if (!todoId || !docPath) continue
+    const changesetId = str(item.changesetId)
+    const completedAt = num(item.completedAt)
+    out.push({ todoId, docPath, ...(changesetId ? { changesetId } : {}), ...(completedAt !== undefined ? { completedAt } : {}) })
+  }
+  return out
+}
+
+const cardKindOf = (v: unknown): InboxCardKind => (v === 'blocker' ? 'blocker' : 'acceptance')
+const blockerKindOf = (v: unknown): BlockerKind | undefined =>
+  v === 'credential' || v === 'permission' || v === 'decision' || v === 'input' ? v : undefined
+
 export function parseAcceptance(raw: unknown): Acceptance | undefined {
   if (!isObj(raw)) return undefined
   const id = str(raw.id), status = acceptanceStatusOf(raw.status)
   const proposalId = str(raw.proposalId)
   const title = str(raw.title)
+  const context = str(raw.context)
+  const actionNeeded = str(raw.actionNeeded)
   const summary = str(raw.summary)
-  if (!id || !status || (!proposalId && !title && !summary)) return undefined
+  if (!id || !status || (!proposalId && !title && !summary && !context && !actionNeeded)) return undefined
+  const cardKind = cardKindOf(raw.cardKind)
+  const blockerKind = blockerKindOf(raw.blockerKind)
   const criteria = arr(raw.criteria).filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
   const docs = parseAcceptanceDocs(raw.docs)
+  const files = parseAcceptanceFiles(raw.files)
+  const links = parseAcceptanceLinks(raw.links)
+  const images = parseAcceptanceImages(raw.images)
+  const options = parseInputOptions(raw.options)
+  const todos = parseTodoLinks(raw.todos)
+  const completedTodos = parseCompletedTodos(raw.completedTodos)
   const replies = parseAcceptanceReplies(raw.replies)
   return {
     id,
+    cardKind,
+    ...(blockerKind ? { blockerKind } : {}),
     status,
     ...(proposalId ? { proposalId } : {}),
     ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
     ...(title ? { title } : {}),
-    ...(str(raw.context) ? { context: str(raw.context) as string } : {}),
+    ...(context ? { context } : {}),
+    ...(actionNeeded ? { actionNeeded } : {}),
+    ...(str(raw.usageHint) ? { usageHint: str(raw.usageHint) as string } : {}),
+    ...(options.length > 0 ? { options } : {}),
+    ...(typeof raw.allowCustomInput === 'boolean' ? { allowCustomInput: raw.allowCustomInput } : {}),
+    ...(typeof raw.sensitiveInput === 'boolean' ? { sensitiveInput: raw.sensitiveInput } : {}),
     ...(criteria.length > 0 ? { criteria } : {}),
     ...(summary ? { summary } : {}),
     ...(str(raw.projectId) ? { projectId: str(raw.projectId) as string } : {}),
@@ -560,6 +790,11 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
     ...(str(raw.sessionId) ? { sessionId: str(raw.sessionId) as string } : {}),
     ...(str(raw.sessionTitle) ? { sessionTitle: str(raw.sessionTitle) as string } : {}),
     ...(docs.length > 0 ? { docs } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(links.length > 0 ? { links } : {}),
+    ...(images.length > 0 ? { images } : {}),
+    ...(todos.length > 0 ? { todos } : {}),
+    ...(completedTodos.length > 0 ? { completedTodos } : {}),
     ...(str(raw.ownerAgentId) ? { ownerAgentId: str(raw.ownerAgentId) as string } : {}),
     ...(str(raw.ownerSessionId) ? { ownerSessionId: str(raw.ownerSessionId) as string } : {}),
     ...(str(raw.ownerName) ? { ownerName: str(raw.ownerName) as string } : {}),
@@ -978,10 +1213,17 @@ export async function decideProposal(id: string, body: ProposalDecisionBody): Pr
   }
 }
 
-/** Second approval gate: accept or return the delivered result. */
-export async function decideAcceptance(id: string, body: AcceptanceDecisionBody): Promise<boolean> {
+/** Second approval gate: accept, reply to, or return a pending acceptance / blocker card. */
+export async function decideAcceptance(id: string, body: AcceptanceDecisionBody): Promise<AcceptanceDecisionResult> {
   const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/decide`, body)
-  return isObj(raw) && raw.ok === true
+  if (!isObj(raw)) return { ok: false }
+  const acceptance = parseAcceptance(raw.acceptance)
+  const completedTodos = parseCompletedTodos(raw.completedTodos)
+  return {
+    ok: raw.ok === true,
+    ...(acceptance ? { acceptance } : {}),
+    ...(completedTodos.length > 0 ? { completedTodos } : {}),
+  }
 }
 
 /** Approve or reject a Chief request to stop or archive a user-started session. */

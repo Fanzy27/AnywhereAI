@@ -16,7 +16,7 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
-import { sendPromptWithAttachments } from './host-attachments.mjs'
+import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
   applyDshMode,
@@ -54,11 +54,17 @@ const readSessionContextWindow=(agent,fallbackModel)=>{
 const vault=process.env.AA_VAULT||join(process.env.AA_HOME||process.env.DSH_HOME,'vault')
 const emit=message=>{if(process.connected)process.send(message)}
 const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map(),pendingObserve=new Map()
-const requestObserve=(payload,timeoutMs=8000)=>{
+const requestObserve=(payload,timeoutMs=12000)=>{
   if(!process.connected)return Promise.resolve({ok:true,skipped:true})
   const requestId=randomUUID()
   return new Promise(resolve=>{
-    const timer=setTimeout(()=>{pendingObserve.delete(requestId);resolve({ok:true,timedOut:true})},timeoutMs)
+    const timer=setTimeout(()=>{
+      pendingObserve.delete(requestId)
+      const hasWrites=Array.isArray(payload?.writes)&&payload.writes.length>0
+      resolve(hasWrites
+        ? {ok:false,timedOut:true,code:'E_VAULT_SYNC_TIMEOUT',paths:payload.writes.map(w=>w?.path).filter(Boolean),feedback:'[Anywhere 文档同步超时] 本次 Vault 文档写入同步超时，尚未确认生效，请先重新读取文档确认当前内容后再重试。'}
+        : {ok:true,timedOut:true})
+    },timeoutMs)
     timer.unref?.()
     pendingObserve.set(requestId,{resolve,timer})
     emit({type:'vault-observation',requestId,...payload})
@@ -257,7 +263,13 @@ try {
       else if(message.method==='state')value={nativeRequests:pending.snapshot(),runtime:'native-dsh',sessions:[...bindings.values()]}
       else throw new Error('E_DSH_UNKNOWN_COMMAND')
       emit({type:'response',id:message.id,value})
-    }catch(error){const code=error!==null&&typeof error==='object'&&typeof error.code==='string'&&/^E_[A-Z0-9_]+$/.test(error.code)?error.code:'E_DSH_COMMAND_FAILED';emit({type:'response',id:message.id,error:code})}
+    }catch(error){
+      const errMsg=error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)
+      const errDetails=error!==null&&typeof error==='object'&&error.details!==null&&typeof error.details==='object'&&!Array.isArray(error.details)?error.details:undefined
+      console.error(JSON.stringify({level:'error',code:'E_DSH_COMMAND_FAILED',method:message.method,name:error instanceof Error?error.name:'Error',reason:errMsg,...(errDetails?{details:errDetails}:{})}))
+      const code=mapDshCommandErrorCode(error,'E_DSH_COMMAND_FAILED')
+      emit({type:'response',id:message.id,error:code,...(code!=='E_DSH_COMMAND_FAILED'&&errMsg&&errMsg!==code?{errorMessage:errMsg}:{}),...(code!=='E_DSH_COMMAND_FAILED'&&errDetails?{errorDetails:errDetails}:{})})
+    }
   })
   process.once('disconnect',()=>void shutdown());process.once('SIGTERM',()=>void shutdown())
   emit({type:'ready',provider,model,role:'agent',runtime:'native-dsh',mcpTools:[]})

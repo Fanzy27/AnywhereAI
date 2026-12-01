@@ -223,7 +223,11 @@ export function DraftSession({
   }
 
   const offlineReason = !online ? t('chat.netOffline', { name: agent.name }) : !deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined
-  const notes = offlineReason ? [offlineReason] : []
+  const loginNeeded = deviceOnline && agent.state === 'blocked'
+  const notes = [
+    ...(offlineReason ? [offlineReason] : []),
+    ...(loginNeeded ? [t('cx.model.needsLogin')] : []),
+  ]
 
   return (
     <section className="chat-draft" aria-label={t('chat.draft.label', { name: agent.name })}>
@@ -259,7 +263,7 @@ export function DraftSession({
           onStop={() => undefined}
           onCommand={() => undefined}
           catalog={catalog.data ? { ...catalog.data, model: liveModel ?? catalog.data.model, effort: effort ?? catalog.data.effort, loading: catalog.loading } : undefined}
-          catalogNote={!deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : undefined}
+          catalogNote={!deviceOnline ? t('pick.offline') : loginNeeded && !catalog.data?.models.length ? t('cx.model.needsLogin') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : undefined}
           onConfigure={(patch) => {
             const toPersist: AgentPreferencePatch = {}
             if (patch.model !== undefined) {

@@ -42,6 +42,7 @@ import {
   getAcpAgentSpec,
   extraSearchDirsForAcp,
   parseLineModelListing,
+  probeAcpAuthStatus,
   specFromCustomAcp,
   type AcpAgentSpec,
   type AcpDialectHooks,
@@ -87,6 +88,10 @@ export function buildAcpPromptBlocks(
         mimeType: att.mediaType ?? 'image/png',
         data: att.base64Image,
       })
+      if (att.localPath) {
+        const note = `[Attached image: ${att.name} at ${att.localPath}]`
+        enriched = enriched ? `${enriched}\n${note}` : note
+      }
     } else {
       const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
       enriched = enriched ? `${enriched}\n${note}` : note
@@ -494,6 +499,7 @@ class AcpSession implements AdapterSession {
   availableModes: AgentModeDecl[] = []
   modeId: string | undefined
   planMode = false
+  turnEpoch = 0
   private readonly host: AcpHost
 
   constructor(sessionId: string, host: AcpHost) {
@@ -513,6 +519,7 @@ class AcpSession implements AdapterSession {
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('ACP session is closed')
     this.running = true
+    const myEpoch = ++this.turnEpoch
     this.turnTailText = ''
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -520,6 +527,7 @@ class AcpSession implements AdapterSession {
     const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
     void this.host.peer().request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
       (r) => {
+        if (!this.running || this.turnEpoch !== myEpoch) return
         this.running = false
         const stop = (r as { stopReason?: string } | undefined)?.stopReason
         const tailText = this.turnTailText
@@ -537,6 +545,7 @@ class AcpSession implements AdapterSession {
         })
       },
       (e: unknown) => {
+        if (!this.running || this.turnEpoch !== myEpoch) return
         this.running = false
         this.turnTailText = ''
         const reason = e instanceof Error ? e.message : String(e)
@@ -639,10 +648,19 @@ class AcpSession implements AdapterSession {
 
   close(): Promise<void> {
     if (this.dead) return Promise.resolve()
+    const wasRunning = this.running
     this.dead = true
-    for (const entry of this.pending.values()) entry.resolve(null)
+    this.running = false
+    this.turnEpoch++
+    for (const [reqId, entry] of this.pending) {
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      entry.resolve(null)
+    }
     this.pending.clear()
     this.calls.clear()
+    if (wasRunning) {
+      this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+    }
     if (this.acpId !== undefined) {
       try { this.host.peer().notify('session/cancel', { sessionId: this.acpId }) } catch { /* ignore */ }
     }
@@ -715,6 +733,7 @@ class AcpHost {
   cachedCommands: SlashCommandDecl[] = []
   cachedModes: AgentModeDecl[] = []
   listed: Listed = { models: [], rawModels: [], config: [] }
+  private hasPerModelEfforts = false
   forkAdvertised: boolean | undefined
   loadAdvertised = false
   resumeAdvertised = false
@@ -835,13 +854,19 @@ class AcpHost {
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       for (const s of [...this.sessions]) {
+        const wasRunning = s.running
         s.dead = true
         s.running = false
+        s.turnEpoch++
         for (const [reqId, p] of s.pending) {
           s.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
           p.resolve(null)
         }
         s.pending.clear()
+        s.calls.clear()
+        if (wasRunning) {
+          s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'runtime_exited', reason: error.message } })
+        }
         s.emitter.emit({ kind: 'exited', code: null, reason: error.message })
       }
     }
@@ -902,6 +927,7 @@ class AcpHost {
       if (this.listed.models.length === 0 && this.opts.dialect?.probeInitializeCatalog) {
         const initCat = await this.opts.dialect.probeInitializeCatalog(init, rpc).catch(() => undefined)
         if (initCat && initCat.models.length > 0) {
+          this.hasPerModelEfforts = initCat.models.some((m) => Array.isArray(m.efforts) && m.efforts.length > 0)
           this.listed = {
             ...this.listed,
             models: initCat.models,
@@ -960,14 +986,35 @@ class AcpHost {
       return
     }
 
-    const nextModels = rawModels.length > 0 ? rawModels : this.listed.models
+    // Preserve per-model effort lists discovered earlier (e.g. Cursor `cursor/list_available_models`,
+    // Grok `x.ai/models/list`) so a `session/new` response for a single active model never strips or
+    // smears that one model's `thought_level` options across every other model.
+    const prevById = new Map(this.listed.models.map((m) => [m.id, m]))
+    const nextModels = rawModels.length > 0
+      ? rawModels.map((m): ModelInfo => {
+          const prev = prevById.get(m.id)
+          if (!prev) return m
+          return {
+            ...m,
+            ...(prev.contextWindow !== undefined ? { contextWindow: prev.contextWindow } : {}),
+            ...(prev.efforts !== undefined ? { efforts: [...prev.efforts] } : {}),
+            ...(prev.defaultEffort !== undefined ? { defaultEffort: prev.defaultEffort } : {}),
+            ...(prev.default !== undefined ? { default: prev.default } : {}),
+          }
+        })
+      : this.listed.models
     const effortOpt = findOption(nextConfig, 'thought_level') ?? findOption(nextConfig, 'effort')
     const finalModels = effortOpt && (effortOpt.options ?? []).length > 0
-      ? nextModels.map((m) => ({
-          ...m,
-          efforts: (effortOpt.options ?? []).map((o) => o.value),
-          ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
-        }))
+      ? nextModels.map((m) => {
+          if (this.hasPerModelEfforts && rawCurrentModel && m.id !== rawCurrentModel) {
+            return m
+          }
+          return {
+            ...m,
+            efforts: (effortOpt.options ?? []).map((o) => o.value),
+            ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
+          }
+        })
       : nextModels
 
     this.listed = {
@@ -1007,10 +1054,12 @@ class AcpHost {
       }
       const parsed = (agentSpec.parseModelList ?? parseLineModelListing)(stdout)
       if (parsed.length > 0) {
+        const defaultEntry = parsed.find((m) => m.default)
         this.listed = {
           ...this.listed,
           models: parsed,
           ...(this.listed.rawModels.length === 0 ? { rawModels: parsed } : {}),
+          ...(!this.listed.currentModel && defaultEntry ? { currentModel: defaultEntry.id } : {}),
         }
         return true
       }
@@ -1224,8 +1273,16 @@ class AcpHost {
         await this.ensure()
         this.scheduleIdleReclaim()
       } catch { /* ignore */ }
+      if (this.listed.models.length === 0 && agentSpec?.modelListArgs && agentSpec.modelListArgs.length > 0) {
+        await this.probeCommandModels()
+      }
       if (this.listed.models.length === 0 && agentSpec?.fallbackSessionDiscovery && this.canProbeDisposableSession()) {
         await this.probeDisposableSession()
+      }
+      // If an initialize-only CLI (e.g. Cursor) returned no models (such as before `cursor-agent login`) and
+      // no session is open, release the unauthenticated child process immediately so signing in takes effect right away.
+      if (this.listed.models.length === 0 && this.sessions.size === 0 && this.opts.dialect?.probeInitializeCatalog) {
+        await this.close().catch(() => undefined)
       }
       return
     }
@@ -1325,7 +1382,7 @@ class AcpHost {
     if (s.mode === 'full' && fullMode) return fullMode.id
     const dialectMode = this.opts.dialect?.permissionModes?.[s.mode]
     if (dialectMode && !isPlanModeId(dialectMode)) return dialectMode
-    for (const pref of ['default', 'code', 'auto', 'write', 'acceptEdits', 'autoEdit', 'yolo']) {
+    for (const pref of ['default', 'agent', 'code', 'auto', 'write', 'acceptEdits', 'autoEdit', 'yolo']) {
       const m = modes.find((x) => x.id === pref)
       if (m) return m.id
     }
@@ -2078,6 +2135,91 @@ class AcpHost {
       })
     }
 
+    // Structured Cursor AskQuestion extension (`cursor/ask_question`) — NEVER auto-approved even in full mode
+    if (method === 'cursor/ask_question') {
+      if (reqSid && this.sideAskCaptures.has(reqSid)) {
+        return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      }
+      const s = (reqSid ? this.byAcpId(reqSid) : undefined)
+        ?? (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
+      if (!s) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      const rawQuestions = Array.isArray(p?.['questions']) ? p!['questions'] : []
+      const parsedQuestions = rawQuestions.filter(isRec).slice(0, 50).map((q, idx) => {
+        const qId = typeof q['id'] === 'string' && q['id'].trim() ? q['id'].trim().slice(0, 200) : `q_${idx + 1}`
+        const prompt = typeof q['prompt'] === 'string' && q['prompt'].trim() ? q['prompt'].trim() : qId
+        const rawOpts = Array.isArray(q['options']) ? q['options'] : []
+        const opts = rawOpts.filter(isRec).slice(0, 100).map((o, oIdx) => {
+          const oid = typeof o['id'] === 'string' && o['id'].trim() ? o['id'].trim().slice(0, 200) : `opt_${oIdx + 1}`
+          const label = typeof o['label'] === 'string' && o['label'].trim() ? o['label'].trim() : oid
+          return { id: oid, label: clampChars(label, 2_000) }
+        })
+        const allowMultiple = q['allowMultiple'] === true
+        return {
+          id: qId,
+          text: clampChars(prompt, 10_000),
+          options: opts,
+          ...(allowMultiple ? { multi: true } : {}),
+          allowOther: opts.length === 0,
+        }
+      })
+      if (parsedQuestions.length === 0) {
+        return Promise.resolve({ outcome: { outcome: 'skipped', reason: 'No questions provided' } })
+      }
+      const toolCallId = typeof p?.['toolCallId'] === 'string' && p['toolCallId'].trim() ? p['toolCallId'].trim() : undefined
+      const title = typeof p?.['title'] === 'string' && p['title'].trim() ? p['title'].trim() : parsedQuestions[0]!.text
+      const requestId = `acp-cursor-q-${toolCallId ?? randomUUID().slice(0, 8)}-${String(s.pending.size)}`
+      return new Promise((resolve) => {
+        const onAbort = (): void => {
+          if (!s.pending.delete(requestId)) return
+          s.emitter.emit({ kind: 'app_request_cancelled', requestId })
+          resolve({ outcome: { outcome: 'cancelled' } })
+        }
+        ctx.signal.addEventListener('abort', onAbort, { once: true })
+        s.pending.set(requestId, {
+          resolve: (input) => {
+            ctx.signal.removeEventListener('abort', onAbort)
+            if (!input?.answers) {
+              resolve({ outcome: { outcome: 'cancelled' } })
+              return
+            }
+            const answers: Array<{ questionId: string; selectedOptionIds: string[] }> = []
+            for (const q of parsedQuestions) {
+              const rawVal = input.answers[q.id]
+              if (typeof rawVal !== 'string' || !rawVal.trim()) continue
+              let selectedOptionIds: string[] = [rawVal]
+              if (q.multi) {
+                try {
+                  const decoded: unknown = JSON.parse(rawVal)
+                  if (Array.isArray(decoded) && decoded.every((v) => typeof v === 'string')) {
+                    selectedOptionIds = decoded.filter((v) => v.trim().length > 0)
+                  }
+                } catch {
+                  // Single value fallback
+                }
+              }
+              if (selectedOptionIds.length > 0) {
+                answers.push({ questionId: q.id, selectedOptionIds })
+              }
+            }
+            if (answers.length === 0) {
+              resolve({ outcome: { outcome: 'skipped', reason: 'User skipped questions' } })
+              return
+            }
+            resolve({ outcome: { outcome: 'answered', answers } })
+          },
+        })
+        s.emitter.emit({
+          kind: 'app_request',
+          requestId,
+          type: method,
+          requestKind: 'question',
+          action: clampChars(title, 2_000),
+          ...(toolCallId ? { callId: toolCallId.slice(0, 200) } : {}),
+          questions: parsedQuestions,
+        })
+      })
+    }
+
     return Promise.reject({ code: -32601, message: `method not found: ${method}` })
   }
 
@@ -2143,14 +2285,20 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       if (options.remote) {
         const path = await resolveRemoteAcpBinary(spec.command, options)
         if (!path) return { found: false, signedIn: 'unknown' }
-        const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+        const [res, signedIn] = await Promise.all([
+          options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' })),
+          probeAcpAuthStatus(options.agentSpec, path, { ...(spec.env ? { env: spec.env } : {}), remote: options.remote }),
+        ])
         const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
-        return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
+        return { found: true, path, signedIn, ...(version ? { version: version.slice(0, 200) } : {}) }
       }
       const path = resolveLocalAcpBinary(spec.command, options)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
-      const { version } = await probeVersion(path)
-      return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
+      const [{ version }, signedIn] = await Promise.all([
+        probeVersion(path),
+        probeAcpAuthStatus(options.agentSpec, path, { ...(spec.env ? { env: spec.env } : {}) }),
+      ])
+      return { found: true, path, signedIn, ...(version ? { version } : {}) }
     },
     async listModels(): Promise<ModelInfo[]> {
       await host.probeCatalogIfNeeded()
@@ -2444,7 +2592,18 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           mcpServers: [],
           ...(opts.system && opts.system.trim() ? { _meta: { systemPrompt: opts.system } } : {}),
         }
-        reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+        try {
+          reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+        } catch (err) {
+          // If an idle unauthenticated child rejected `session/new` (e.g. Cursor `-32000 Authentication required`),
+          // drop the cached process so a subsequent `cursor-agent login` takes effect immediately.
+          const errCode = (err as { code?: unknown } | undefined)?.code
+          const errMsg = err instanceof Error ? err.message : String(err)
+          if (host.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+            await host.close().catch(() => undefined)
+          }
+          throw err
+        }
         if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
         s.acpId = String(reply['sessionId'])
       }

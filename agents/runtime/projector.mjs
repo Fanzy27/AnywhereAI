@@ -92,19 +92,54 @@ export function attachmentsOf(content) {
   }
   return out
 }
-const HOST_FALLBACK_ATTACHMENT_RE = /^\[Attached (?:image|file): .+ \(unavailable on host\)\]$/
-function extractCleanedUserText(content, maxStripCount) {
-  if (typeof content === 'string') {
-    return maxStripCount > 0 && HOST_FALLBACK_ATTACHMENT_RE.test(content.trim()) ? '' : content
+const HOST_INJECTED_ATTACHMENT_RE = /^\[Attached (image|file): (.+?)(?: \(([^)]+)\))?(?: at (.+))?\]$/
+function parseHostInjectedAttachmentLine(rawLine) {
+  if (typeof rawLine !== 'string') return undefined
+  const line = rawLine.trim()
+  const m = HOST_INJECTED_ATTACHMENT_RE.exec(line)
+  if (!m) return undefined
+  const kind = m[1] === 'image' ? 'image' : 'file'
+  const name = m[2].trim()
+  const meta = m[3] ?? ''
+  const pathPart = m[4] ?? ''
+  const hasAttachmentId = /(?:^|,\s*)attachment_id=([^\s,)]+)/.exec(meta)
+  const hasUnavailable = /(?:^|,\s*)unavailable on host$/.test(meta)
+  // Guard against stripping arbitrary user prose that happens to start with "[Attached file: ...]":
+  // only match lines with our structured markers (`attachment_id=...`, `unavailable on host`, or ` at <path>`).
+  if (!hasAttachmentId && !hasUnavailable && pathPart === '') return undefined
+  const id = hasAttachmentId ? hasAttachmentId[1].trim() : undefined
+  const firstMeta = meta.split(',')[0]?.trim() ?? ''
+  const mediaType = firstMeta && !firstMeta.startsWith('attachment_id=') && firstMeta !== 'unavailable on host' && firstMeta.includes('/')
+    ? firstMeta
+    : undefined
+  return {
+    kind,
+    name: name.slice(0, 500),
+    ...(id ? { id: id.slice(0, 200) } : {}),
+    ...(mediaType ? { mediaType: mediaType.slice(0, 100) } : {}),
   }
-  if (!Array.isArray(content)) return ''
+}
+
+function extractCleanedUserTextAndRefs(content, maxStripCount = 50) {
+  const recovered = []
+  if (typeof content === 'string') {
+    const parsed = maxStripCount > 0 ? parseHostInjectedAttachmentLine(content) : undefined
+    if (parsed) {
+      recovered.push(parsed)
+      return { text: '', recovered }
+    }
+    return { text: content, recovered }
+  }
+  if (!Array.isArray(content)) return { text: '', recovered }
   const skip = new Set()
   let stripped = 0
   for (let i = content.length - 1; i >= 0 && stripped < maxStripCount; i--) {
     const b = content[i]
     if (!b || typeof b !== 'object' || b.type !== 'text') continue
-    if (typeof b.text === 'string' && HOST_FALLBACK_ATTACHMENT_RE.test(b.text.trim())) {
+    const parsed = parseHostInjectedAttachmentLine(b.text)
+    if (parsed) {
       skip.add(i)
+      recovered.unshift(parsed)
       stripped += 1
     } else {
       break
@@ -115,7 +150,7 @@ function extractCleanedUserText(content, maxStripCount) {
     const b = content[i]
     if (!skip.has(i) && b?.type === 'text') out += b.text ?? ''
   }
-  return out
+  return { text: out, recovered }
 }
 const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
 const finiteNonNeg=(v)=>{const n=Number(v);return Number.isFinite(n)&&n>=0?n:0}
@@ -250,19 +285,37 @@ export class DshProjector {
         return
       }
       const pendingExpected = source === undefined || source === 'user' ? this.expectedInput : undefined
-      if (rawInput !== '' || nativeAtts.length > 0 || (pendingExpected?.attachments?.length ?? 0) > 0) {
+      const cleaned = extractCleanedUserTextAndRefs(message.content, pendingExpected?.attachments?.length || 50)
+      if (rawInput !== '' || nativeAtts.length > 0 || cleaned.recovered.length > 0 || (pendingExpected?.attachments?.length ?? 0) > 0) {
         const expected = pendingExpected
         if (expected) this.expectedInput = undefined
         let matched = expected !== undefined && (expected.text === rawInput || expected.text.trim() === rawInput.trim())
         let resolvedInput = rawInput
         if (!matched && expected !== undefined && (expected.attachments?.length ?? 0) > 0) {
-          const cleanedInput = extractCleanedUserText(message.content, expected.attachments.length)
-          if (expected.text === cleanedInput || expected.text.trim() === cleanedInput.trim()) {
+          if (expected.text === cleaned.text || expected.text.trim() === cleaned.text.trim()) {
             matched = true
-            resolvedInput = expected.text === cleanedInput ? cleanedInput : expected.text
+            resolvedInput = expected.text === cleaned.text ? cleaned.text : expected.text
           }
+        } else if (expected === undefined && cleaned.recovered.length > 0) {
+          resolvedInput = cleaned.text
         }
-        const attachments = matched && expected?.attachments?.length ? expected.attachments : nativeAtts
+        const recoveredAtts = cleaned.recovered.map((r, idx) => ({
+          id: r.id ?? `att-ref-${idx + 1}`,
+          name: r.name,
+          kind: r.kind,
+          ...(r.mediaType ? { mediaType: r.mediaType } : {}),
+          ...(r.id && /^att_[A-Za-z0-9_-]+$/.test(r.id) ? { ref: `/api/v1/attachments/${r.id}` } : {}),
+        }))
+        const fallbackAtts = nativeAtts.length > 0
+          ? nativeAtts.map((na, idx) => {
+              const rec = recoveredAtts[idx]
+              if (!na.ref && rec?.ref && (rec.name === na.name || recoveredAtts.length === nativeAtts.length)) {
+                return { ...na, id: rec.id, ref: rec.ref, ...(rec.mediaType && !na.mediaType ? { mediaType: rec.mediaType } : {}) }
+              }
+              return na
+            })
+          : recoveredAtts
+        const attachments = matched && expected?.attachments?.length ? expected.attachments : fallbackAtts
         // Delivery provenance wins (a Chief-sent message carries {kind:'automation',source:'chief'}); otherwise derive it
         // from the engine's own source so hub wake batches and agent-to-agent messages keep their identity.
         const origin = matched && expected?.origin !== undefined ? expected.origin

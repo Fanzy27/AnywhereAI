@@ -354,11 +354,24 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     await client(req, true)
     const id = parse(z.object({ id: Id }), req.params).id
     const body = parse(DecideAcceptanceBody, req.body)
-    const r = await decideAcceptance({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, id, body)
+    const r = await decideAcceptance(
+      {
+        db: hub.db,
+        hub,
+        tasks: d.tasks,
+        ...(log ? { log } : {}),
+        ...(d.events !== undefined ? { events: d.events } : {}),
+        ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}),
+        ...(d.emit !== undefined ? { emit: d.emit } : {}),
+      },
+      id,
+      body,
+    )
     if (!r.ok) throw new ProtocolError((r.code ?? 'E_INTERNAL') as never, 'acceptance decision failed')
     return {
       ok: true,
       ...(r.acceptance !== undefined ? { acceptance: r.acceptance } : {}),
+      ...(r.completedTodos && r.completedTodos.length > 0 ? { completedTodos: r.completedTodos } : {}),
       wakeEnqueued: r.wakeEnqueued === true,
       ...(r.wakeId !== undefined ? { wakeId: r.wakeId } : {}),
       ...(r.targetAgentId !== undefined ? { targetAgentId: r.targetAgentId } : {}),

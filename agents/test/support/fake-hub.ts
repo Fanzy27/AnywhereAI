@@ -45,7 +45,7 @@ export interface FakeHub {
     projectBoardFetches: string[]
     projectBotsFetches: number
     wakePolls: Array<{ targetAgentId: string | null }>
-    wakeAcks: Array<{ id: number; ok: boolean; error?: string }>
+    wakeAcks: Array<{ id: number; ok: boolean; error?: string; defer?: boolean }>
     eventConnects: Array<{ lastEventId: string | undefined }>
   }
   close(): Promise<void>
@@ -129,9 +129,9 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
     const ackMatch = /^\/api\/v1\/chief\/wakes\/([^/]+)\/ack$/.exec(url.pathname)
     if (ackMatch && req.method === 'POST') {
       const id = Number(decodeURIComponent(ackMatch[1]!))
-      const body = JSON.parse(await readBody(req) || '{}') as { ok?: boolean; error?: string }
-      seen.wakeAcks.push({ id, ok: Boolean(body.ok), ...(typeof body.error === 'string' ? { error: body.error } : {}) })
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: true }))
+      const body = JSON.parse(await readBody(req) || '{}') as { ok?: boolean; error?: string; defer?: boolean }
+      seen.wakeAcks.push({ id, ok: Boolean(body.ok), ...(typeof body.error === 'string' ? { error: body.error } : {}), ...(body.defer === true ? { defer: true } : {}) })
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: true, ...(body.defer === true ? { deferred: true } : {}) }))
       return
     }
     if (url.pathname === '/api/v1/chief/events') {

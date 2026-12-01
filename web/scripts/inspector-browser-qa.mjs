@@ -270,8 +270,16 @@ try {
 
   const panel = page.locator('[data-testid="inspector"]')
   const toggle = page.getByRole('button', { name: 'Inspector', exact: true })
+  const expandBtn = page.locator('[data-testid="inspector-expand"]')
   const panelText = () => panel.innerText()
-  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('aa.inspector.v1') || '{}'))
+  const storedFor = (sid) => page.evaluate((id) => {
+    const raw = JSON.parse(localStorage.getItem('aa.inspector.v1') || '{}')
+    const sessions = raw && raw.version === 3 && raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {}
+    const key = Object.keys(sessions).find((k) => k.endsWith('\u0000' + id))
+    if (!key) return null
+    const { hidden, tab, manual, expanded } = sessions[key]
+    return { hidden, tab, manual, expanded }
+  }, sid)
   const actTab = (name) => page.locator('.orca-actbar').getByRole('tab', { name, exact: true })
 
   await check('panel starts hidden; header toggle opens Orca sidebar at 360–400px with single activity bar', async () => {
@@ -286,7 +294,16 @@ try {
     assert.ok(box && box.width >= 360 && box.width <= 400, 'panel width ' + box?.width)
     assert.ok(box && box.x > 800, 'panel sits on the right side (' + box?.x + ')')
     assert.equal(await panel.getAttribute('data-tab'), 'files')
-    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 2 })
+    assert.deepEqual(await storedFor('ses_insp'), { hidden: false, tab: 'files', manual: false, expanded: false })
+    // Fullscreen/expanded mode hides the conversation area so sidebar gets the full workspace width.
+    await expandBtn.click()
+    await waitFor(async () => (await panel.getAttribute('data-expanded')) === 'true', 'expand button enters fullscreen mode')
+    assert.equal(await page.locator('.chat-conv').isVisible(), false, 'conversation pane is hidden in fullscreen sidebar mode')
+    const expandedBox = await panel.boundingBox()
+    assert.ok(expandedBox && expandedBox.width > 800, 'expanded sidebar fills workspace (' + expandedBox?.width + ')')
+    await expandBtn.click()
+    await waitFor(async () => (await panel.getAttribute('data-expanded')) === 'false', 'restore button exits fullscreen mode')
+    assert.equal(await page.locator('.chat-conv').isVisible(), true, 'conversation pane returns after restore')
     // Pure Orca right sidebar: single top activity bar (no legacy DSH wb-tabbar or duplicate rail).
     assert.equal(await page.locator('.wb-tabbar').count(), 0, 'legacy DSH wb-tabbar is removed')
     assert.equal(await page.locator('.orca-wb-rail').count(), 0, 'no duplicate second rail')
@@ -431,10 +448,13 @@ try {
     assert.equal(await panel.locator('.cx-inspector-readonly').count(), 1)
   })
 
-  await check('an engine without the subagent API shows the read-only message and the event-derived list', async () => {
+  await check('switching to another session keeps sidebar isolated (starts closed), and unsupported subagent engine shows read-only list when opened', async () => {
     await page.goto(base + '/#/chat/ses_unsup')
     await page.getByText('Unsupported root answer', { exact: true }).waitFor({ timeout: 15000 })
+    assert.equal(await panel.count(), 0, 'opening sidebar in ses_insp does NOT auto-open sidebar in ses_unsup')
+    await toggle.click()
     await panel.waitFor()
+    await actTab('Subagents').click()
     await waitFor(async () => (await panelText()).includes('Codex helper'), 'event-derived child row')
     assert.ok((await panelText()).includes('This engine does not support talking to subagents'), 'list-level unsupported note')
     await panel.locator('.cx-sub-row', { hasText: 'Codex helper' }).click()
@@ -442,11 +462,11 @@ try {
     assert.equal(await panel.locator('.cx-sub-input').count(), 0, 'unsupported engines never get a composer')
   })
 
-  await check('manual close stays closed for reads; reload keeps the state; a new presentation reopens it', async () => {
-    const tabBefore = (await stored()).tab
+  await check('manual close stays closed for reads; reload keeps per-session state; a new presentation reopens it', async () => {
+    const tabBefore = (await storedFor('ses_unsup')).tab
     await toggle.click()
     assert.equal(await panel.count(), 0)
-    assert.deepEqual(await stored(), { hidden: true, tab: tabBefore, manual: true, workbenchVersion: 2 })
+    assert.deepEqual(await storedFor('ses_unsup'), { hidden: true, tab: tabBefore, manual: true, expanded: false })
     await append('ses_unsup', [
       { kind: 'tool_call_started', callId: 'read_closed', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: 'src/closed.ts' }) },
       { kind: 'tool_call_ended', callId: 'read_closed', result: 'ok', content: [{ type: 'text', text: 'tool-output: closed content' }] },
@@ -460,17 +480,17 @@ try {
     await panel.waitFor()
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'click-path opens the Files tab')
     await waitFor(async () => (await panelText()).includes('device read: closed'), 'clicked file body from the device')
-    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 2 }, 'an explicit open clears the manual-close latch')
+    assert.deepEqual(await storedFor('ses_unsup'), { hidden: false, tab: 'files', manual: false, expanded: false }, 'an explicit open clears the manual-close latch')
     // A manual close stays closed across a reload (no automatic file/tab steal on open).
     await toggle.click()
-    await waitFor(async () => (await stored()).hidden === true, 'hidden state persisted before reload')
+    await waitFor(async () => (await storedFor('ses_unsup'))?.hidden === true, 'hidden state persisted before reload')
     await page.reload()
     await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
     await sleep(700)
     assert.equal(await panel.count(), 0, 'hidden state persisted in localStorage')
     await toggle.click()
     await panel.waitFor()
-    assert.equal(await stored().then((s) => s.hidden), false, 'visible state persisted too')
+    assert.equal((await storedFor('ses_unsup'))?.hidden, false, 'visible state persisted too')
     // A NEW agent delivery (the agent explicitly handing a file over) may reopen the panel.
     await toggle.click()
     await append('ses_unsup', [

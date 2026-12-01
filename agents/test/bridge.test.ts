@@ -376,3 +376,73 @@ test('onPreStep: step >= 2 on non-Chief makes 0 fetchProjectBots calls (even whe
   }
 })
 
+test('busy-session safety net: queue-mode wakes defer with defer=true, SSE wakes & daily digest queue until turn/end', async () => {
+  const hub = await startFakeHub()
+  try {
+    const { host, add } = fakeHost()
+    const chief = add('chief-live')
+    const pbot = add('pbot-idle')
+    const locator = new StaticChiefLocator([chief.id], {
+      botSessions: { ag_pbot_1: [pbot.id] },
+      projectBotAgentIds: ['ag_pbot_1'],
+    })
+
+    // 1) Queue transport: Chief is mid-turn; Chief wakes defer with defer=true while idle Project Bot wakes still deliver
+    const qConfig = resolveConfig({
+      hubUrl: hub.url,
+      token: hub.token,
+      wakeTransport: 'queue',
+      wakeOnEvents: false,
+      injectTime: false,
+    }, {})!
+    const qBridge = new AnywhereBridge({ config: qConfig, host, locator })
+    qBridge.onSessionEvent(chief.id, { type: 'turn/start' })
+
+    hub.enqueueWake({ id: 201, kind: 'acceptance_decided', text: 'User approved card', targetAgentId: null })
+    hub.enqueueWake({ id: 202, kind: 'turn_done', text: 'Child finished', targetAgentId: 'ag_pbot_1' })
+
+    await (qBridge as unknown as { wakeTick(): Promise<void> }).wakeTick()
+    assert.equal(chief.followups.length, 0, 'busy Chief must not receive followup mid-turn')
+    assert.equal(pbot.followups.length, 1, 'idle Project Bot still receives its wake')
+    assert.deepEqual(hub.seen.wakeAcks, [
+      { id: 201, ok: false, error: 'session_busy', defer: true },
+      { id: 202, ok: true },
+    ])
+    assert.equal(qBridge.stats.wakesDeferredBusy, 1)
+
+    // Once Chief turn ends, subsequent wake delivers cleanly
+    qBridge.onSessionEvent(chief.id, { type: 'turn/end' })
+    hub.enqueueWake({ id: 203, kind: 'acceptance_decided', text: 'User approved card (retry)', targetAgentId: null })
+    await (qBridge as unknown as { wakeTick(): Promise<void> }).wakeTick()
+    assert.equal(chief.followups.length, 1)
+    assert.match((chief.followups[0] as { text: string }).text, /User approved card/)
+
+    // 2) SSE wakes + dailyTick while Chief is busy: queue locally and flush in FIFO order on turn/end
+    const sseBridge = new AnywhereBridge({ config: cfg(hub.url, hub.token), host, locator: new StaticChiefLocator([chief.id]) })
+    let dailyCalls = 0
+    const dailyStub = (sseBridge as unknown as { hub: { dailyRun: () => Promise<{ prompt?: string }> } }).hub
+    dailyStub.dailyRun = async () => { dailyCalls += 1; return { prompt: 'Daily journal prompt' } }
+
+    sseBridge.onSessionEvent(chief.id, { type: 'turn/start' })
+    await (sseBridge as unknown as { dailyTick(): Promise<void> }).dailyTick()
+    assert.equal(dailyCalls, 0, 'dailyTick skips while Chief is mid-turn')
+
+    ;(sseBridge as unknown as { deliverWake(text: string, events: unknown[]): void }).deliverWake('Queued SSE event', [{ kind: 'dispatch_receipt' }])
+    await sseBridge.drain()
+    assert.equal(chief.followups.length, 1, 'SSE wake stayed queued during active turn')
+
+    sseBridge.onSessionEvent(chief.id, { type: 'turn/end' })
+    await sseBridge.drain()
+    assert.equal(chief.followups.length, 2, 'queued SSE wake flushed immediately after turn/end')
+    assert.match((chief.followups[1] as { text: string }).text, /Queued SSE event/)
+
+    await (sseBridge as unknown as { dailyTick(): Promise<void> }).dailyTick()
+    assert.equal(dailyCalls, 1)
+    assert.equal(chief.followups.length, 3)
+    assert.match((chief.followups[2] as { text: string }).text, /Daily journal prompt/)
+  } finally {
+    await hub.close()
+  }
+})
+
+

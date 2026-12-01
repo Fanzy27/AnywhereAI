@@ -776,7 +776,7 @@ export default {
   "settings.interop.codexMirror.title": "Mirror Codex sessions to Codex Desktop (~/.codex)",
   "settings.interop.codexMirror.hint": "Safely mirrors rollout logs and thread index rows into ~/.codex without touching config.toml or auth.json.",
   "settings.interop.autoSync.title": "Auto-sync external sessions to sidebar",
-  "settings.interop.autoSync.hint": "On by default: pre-existing sessions are not auto-imported on first install (still available via Import external sessions); any new external session or older session with new turns is automatically full-imported.",
+  "settings.interop.autoSync.hint": "On by default: pre-existing sessions are not auto-imported when connecting an agent (import them manually anytime via Import external sessions; unselected historical sessions are never auto-imported). New external sessions created afterwards are automatically full-imported and synced.",
   "settings.interop.dualCodex": "Dual CODEX_HOME detected; safe interop enabled",
   "settings.relay.add": "Add remote host (SSH Relay)",
   "settings.relay.badge": "SSH Relay",

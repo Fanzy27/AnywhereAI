@@ -82,3 +82,27 @@ test('operator-declared effort levels fill in only for the configured model when
   assert.equal(fallbackCatalogue({ AA_MODEL_ID: 'm', AA_MODEL_EFFORTS: 'low,high', AA_MODEL_EFFORT: 'max' }).models[0].defaultEffort, 'low')
   assert.equal(fallbackCatalogue({ AA_MODEL_ID: 'm' }).models[0].efforts, undefined)
 })
+
+test('custom DeepSeek gateway maps inputModalities for dsh-llm-deepseek and preserves pi-ai input modalities', () => {
+  assert.deepEqual(mapProviderModel({ id: 'm1', inputModalities: ['text', 'image'] }).input, ['text', 'image'])
+  assert.deepEqual(mapProviderModel({ id: 'm2', architecture: { input_modalities: ['text', 'image', 'audio'] } }).input, ['text', 'image'])
+  assert.deepEqual(mapProviderModel({ id: 'm3', capabilities: { vision: true } }).input, ['text', 'image'])
+
+  const deepseekCustom = providerConfig(
+    { AA_MODEL_PROVIDER: 'deepseek', AA_MODEL_BASE_URL: 'https://proxy.example.invalid/v1', AA_MODEL_ID: 'deepseek-flash' },
+    [{ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', input: ['text', 'image'] }],
+  )
+  assert.equal(deepseekCustom.plugin.id, 'llm-deepseek')
+  assert.deepEqual(deepseekCustom.plugin.config.models[0].inputModalities, ['text', 'image'])
+  assert.equal(deepseekCustom.plugin.config.models[0].input, undefined)
+
+  const piAiCustom = providerConfig(
+    { AA_MODEL_PROVIDER: 'openai-compat', AA_MODEL_PROTOCOL: 'openai-completions', AA_MODEL_BASE_URL: 'https://proxy.example.invalid/v1', AA_MODEL_ID: 'deepseek-flash' },
+    [{ id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', input: ['text', 'image'] }],
+  )
+  assert.equal(piAiCustom.plugin.id, 'llm-pi-ai')
+  assert.deepEqual(piAiCustom.plugin.config.providers['anywhere-user'].models[0].input, ['text', 'image'])
+
+  const fallbackWithEnvModalities = fallbackCatalogue({ AA_MODEL_ID: 'deepseek-flash', AA_MODEL_INPUT_MODALITIES: 'text,image' })
+  assert.deepEqual(fallbackWithEnvModalities.models[0].input, ['text', 'image'])
+})

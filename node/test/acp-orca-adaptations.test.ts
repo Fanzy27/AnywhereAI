@@ -10,6 +10,9 @@ import {
   getAcpAgentSpec,
   groupAntigravityModels,
   parseAgyModelListing,
+  parseCodeBuddyAuthStatus,
+  parseCursorAuthStatus,
+  parseCursorModelListing,
   parseKiroModelListing,
   readCursorModelCatalog,
   readGrokModelCatalog,
@@ -293,11 +296,246 @@ rl.on('line', (line) => {
 
 test('createDialectAcpAdapter exposes Orca defaultModes & modelDiscovery across built-in specs', () => {
   assert.equal(getAcpAgentSpec('antigravity')?.modelDiscovery, 'session')
+  assert.equal(getAcpAgentSpec('cursor')?.modelDiscovery, 'initialize')
+  assert.equal(getAcpAgentSpec('codebuddy')?.modelDiscovery, 'session')
+  assert.deepEqual(getAcpAgentSpec('codebuddy')?.dialect?.permissionModes, {
+    read: 'plan',
+    write: 'acceptEdits',
+    full: 'bypassPermissions',
+  })
   assert.equal(getAcpAgentSpec('kiro')?.modelDiscovery, 'command')
   assert.equal(getAcpAgentSpec('kilo')?.modelDiscovery, 'command')
   assert.equal(getAcpAgentSpec('devin')?.modelDiscovery, 'session')
   assert.equal(getAcpAgentSpec('hermes')?.modelDiscovery, 'session')
   assert.equal(getAcpAgentSpec('auggie')?.modelDiscovery, 'session')
   assert.ok(getAcpAgentSpec('antigravity')?.dialect?.defaultModes?.some((m) => m.id === 'plan'))
+  assert.deepEqual(getAcpAgentSpec('cursor')?.dialect?.defaultModes?.map((m) => m.id), ['ask', 'plan', 'agent', 'yolo'])
   assert.ok(createDialectAcpAdapter('antigravity'))
+  assert.ok(createDialectAcpAdapter('cursor'))
+})
+
+test('parseCursorModelListing, parseCursorAuthStatus, and parseCodeBuddyAuthStatus parse CLI outputs accurately', () => {
+  const models = parseCursorModelListing([
+    'Available models',
+    '',
+    'auto - Auto (default)',
+    'claude-4.5-opus - Claude 4.5 Opus (current)',
+    'gpt-5.2 - GPT-5.2',
+    '',
+    'Tip: use --model <id> to switch.',
+  ].join('\n'))
+  assert.deepEqual(models, [
+    { id: 'auto', name: 'Auto', default: true },
+    { id: 'claude-4.5-opus', name: 'Claude 4.5 Opus', default: true },
+    { id: 'gpt-5.2', name: 'GPT-5.2' },
+  ])
+
+  assert.equal(parseCursorAuthStatus({ code: 0, stdout: '{"status":"unauthenticated","isAuthenticated":false}', stderr: '' }), 'no')
+  assert.equal(parseCursorAuthStatus({ code: 0, stdout: '{"status":"authenticated","isAuthenticated":true}', stderr: '' }), 'yes')
+  assert.equal(parseCursorAuthStatus({ code: 0, stdout: 'Not logged in', stderr: '' }), 'no')
+  assert.equal(parseCursorAuthStatus({ code: 0, stdout: '✓ Logged in as dev@example.com', stderr: '' }), 'yes')
+  assert.equal(parseCursorAuthStatus({ code: null, stdout: '', stderr: '', env: { CURSOR_API_KEY: 'key_123' } }), 'yes')
+
+  assert.equal(parseCodeBuddyAuthStatus({ code: 1, stdout: 'Authentication required. Please use /login command', stderr: '' }), 'no')
+  assert.equal(parseCodeBuddyAuthStatus({ code: 0, stdout: 'Logged in as dev@example.com', stderr: '' }), 'yes')
+})
+
+test('Cursor ACP end-to-end: parameterizedModelPicker, per-model efforts preserved across session/new, yolo full mode, and interactive questions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-cursor-acp-'))
+  const fakeCursor = join(dir, 'fake-cursor.mjs')
+  writeFileSync(
+    fakeCursor,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let parameterized = false
+let curModel = 'auto'
+let curEffort = 'high'
+let curMode = 'agent'
+const seenModes = []
+const rl = createInterface({ input: process.stdin })
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    parameterized = m.params?.clientCapabilities?._meta?.parameterizedModelPicker === true
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { list: {} } },
+        authMethods: [{ id: 'cursor_login', name: 'Cursor Login' }],
+      }
+    })
+  } else if (m.method === 'cursor/list_available_models') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        models: [
+          { value: 'auto', name: 'Auto', configOptions: [] },
+          {
+            value: 'claude-4.5-opus', name: 'Claude 4.5 Opus',
+            configOptions: [
+              { id: 'reasoning', category: 'thought_level', currentValue: 'high', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }, { value: 'max', name: 'Max' }] },
+            ],
+          },
+        ],
+      }
+    })
+  } else if (m.method === 'session/new') {
+    const sid = 'cursor-s1'
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessionId: sid,
+        modes: {
+          currentModeId: curMode,
+          availableModes: [
+            { id: 'agent', name: 'Agent', description: 'Full agent capabilities with tool access' },
+            { id: 'plan', name: 'Plan', description: 'Read-only mode for planning and designing before implementation' },
+            { id: 'ask', name: 'Ask', description: 'Q&A mode - no edits or command execution' },
+          ],
+        },
+        models: {
+          currentModelId: curModel,
+          availableModels: [
+            { modelId: 'auto', name: 'Auto' },
+            { modelId: 'claude-4.5-opus', name: 'Claude 4.5 Opus' },
+          ],
+        },
+        configOptions: [
+          { id: 'mode', category: 'mode', currentValue: curMode, options: [{ value: 'agent', name: 'Agent' }, { value: 'plan', name: 'Plan' }, { value: 'ask', name: 'Ask' }] },
+          { id: 'model', category: 'model', currentValue: curModel, options: [{ value: 'auto', name: 'Auto' }, { value: 'claude-4.5-opus', name: 'Claude 4.5 Opus' }] },
+        ],
+      }
+    })
+  } else if (m.method === 'session/set_mode') {
+    if (!['agent', 'plan', 'ask'].includes(m.params.modeId)) {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Invalid mode ID: ' + m.params.modeId } })
+      return
+    }
+    curMode = m.params.modeId
+    seenModes.push(curMode)
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  } else if (m.method === 'session/set_config_option') {
+    if (!parameterized && m.params.configId !== 'model') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Unknown config option: ' + m.params.configId } })
+      return
+    }
+    if (m.params.configId === 'model') curModel = m.params.value
+    if (m.params.configId === 'reasoning') curEffort = m.params.value
+    const opts = [
+      { id: 'mode', category: 'mode', currentValue: curMode, options: [{ value: 'agent' }, { value: 'plan' }, { value: 'ask' }] },
+      { id: 'model', category: 'model', currentValue: curModel, options: [{ value: 'auto', name: 'Auto' }, { value: 'claude-4.5-opus', name: 'Claude 4.5 Opus' }] },
+      ...(curModel === 'claude-4.5-opus'
+        ? [{ id: 'reasoning', category: 'thought_level', currentValue: curEffort, options: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] }]
+        : []),
+    ]
+    send({ jsonrpc: '2.0', id: m.id, result: { configOptions: opts } })
+  } else if (m.method === 'session/prompt') {
+    const sid = m.params.sessionId
+    const promptText = m.params.prompt?.[0]?.text ?? ''
+    if (promptText === 'ask-native') {
+      send({
+        jsonrpc: '2.0', id: 701, method: 'cursor/ask_question', params: {
+          sessionId: sid,
+          toolCallId: 'tc_q1',
+          title: 'Pick target',
+          questions: [{ id: 'q1', prompt: 'Which framework?', options: [{ id: 'react', label: 'React' }, { id: 'vue', label: 'Vue' }], allowMultiple: true }],
+        }
+      })
+    } else if (promptText === 'ask-fallback') {
+      send({
+        jsonrpc: '2.0', id: 702, method: 'session/request_permission', params: {
+          sessionId: sid,
+          toolCall: { toolCallId: 'tc_q2_q0', title: 'Which DB?', kind: 'other' },
+          options: [
+            { optionId: 'pg', name: 'Postgres', kind: 'allow_once' },
+            { optionId: '__ask_question_skip__', name: 'Skip', kind: 'reject_once' },
+          ],
+        }
+      })
+    } else {
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    }
+  } else if (m.id === 701 || m.id === 702) {
+    // Response to server->client request; acknowledge last prompt isn't needed for this assertion
+  } else {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeCursor, 0o755)
+
+  const cursorSpec = getAcpAgentSpec('cursor')!
+  const adapter = createAcpAdapter(
+    { command: process.execPath, args: [fakeCursor] },
+    {
+      dialectId: 'cursor',
+      agentSpec: cursorSpec,
+      dialect: cursorSpec.dialect,
+      directSpawn: true,
+      idleReclaimMs: 0,
+    },
+  )
+
+  try {
+    // 1. Pre-session catalog via cursor/list_available_models + defaultModes without spawning a probe session
+    const [catBefore, cmdsBefore] = await Promise.all([adapter.catalog!(), adapter.listCommands!({ cwd: dir })])
+    assert.equal(catBefore.source, 'runtime')
+    assert.deepEqual(catBefore.models.map((m) => m.id), ['auto', 'claude-4.5-opus'])
+    assert.equal(catBefore.models[0]?.efforts, undefined)
+    assert.deepEqual(catBefore.models[1]?.efforts, ['low', 'high', 'max'])
+    assert.deepEqual(cmdsBefore.modes?.map((m) => m.id), ['ask', 'plan', 'agent', 'yolo'])
+
+    // 2. Open in full mode -> applies wire `agent` + logical `yolo`, no E_ACP_FULL_MODE_UNSUPPORTED,
+    //    AND per-model efforts on `claude-4.5-opus` survive session/new (even though active model is `auto`!)
+    const notices: string[] = []
+    const s = await adapter.open({ sessionId: 'cs1', cwd: dir, mode: 'full', model: 'claude-4.5-opus', effort: 'max' })
+    s.onEvent((e) => {
+      if (e.kind === 'notice' && e.code) notices.push(e.code)
+    })
+    assert.ok(!notices.includes('E_ACP_FULL_MODE_UNSUPPORTED'))
+    const catAfter = await adapter.catalog!()
+    assert.equal(catAfter.models.find((m) => m.id === 'auto')?.efforts, undefined)
+    assert.deepEqual(catAfter.models.find((m) => m.id === 'claude-4.5-opus')?.efforts, ['low', 'high', 'max'])
+
+    // 3. Hot-switch effort via parameterized `reasoning` config option
+    const cfg = (await adapter.configure!({ sessionId: 'cs1', effort: 'low' })) as { model?: string; effort?: string }
+    assert.equal(cfg.model, 'claude-4.5-opus')
+    assert.equal(cfg.effort, 'low')
+
+    // 4. Native `cursor/ask_question` is surfaced as a multi-select question card even in `full` mode
+    const nativeQ = new Promise<{ requestId: string; requestKind?: string; multi?: boolean }>((resolve) => {
+      const off = s.onEvent((e) => {
+        if (e.kind === 'app_request' && e.type === 'cursor/ask_question') {
+          off()
+          resolve({ requestId: e.requestId, requestKind: e.requestKind, multi: e.questions?.[0]?.multi })
+        }
+      })
+    })
+    await s.prompt('in-1', 'ask-native')
+    const q1 = await nativeQ
+    assert.equal(q1.requestKind, 'question')
+    assert.equal(q1.multi, true)
+    await s.answer(q1.requestId, { answers: { q1: JSON.stringify(['react', 'vue']) } })
+
+    // 5. Fallback `__ask_question_skip__` permission is ALSO never auto-approved in `full` mode
+    const fallbackQ = new Promise<{ requestId: string; requestKind?: string }>((resolve) => {
+      const off = s.onEvent((e) => {
+        if (e.kind === 'app_request' && e.type === 'session/request_permission') {
+          off()
+          resolve({ requestId: e.requestId, requestKind: e.requestKind })
+        }
+      })
+    })
+    await s.prompt('in-2', 'ask-fallback')
+    const q2 = await fallbackQ
+    assert.equal(q2.requestKind, 'question')
+    await s.answer(q2.requestId, { decision: 'allow_once', optionId: 'pg' })
+
+    await s.close()
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

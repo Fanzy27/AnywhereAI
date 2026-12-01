@@ -117,11 +117,18 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
   const answerQuestion = useCallback((sid: string, id: string, a: Record<string, string>) => runs.current.get(sid)?.answerQuestion(id, a), [])
 
   const setQueue = useCallback((sid: string, f: (q: QueuedMsg[]) => QueuedMsg[]) => setData((d) => ({ ...d, queue: { ...d.queue, [sid]: f(d.queue[sid] ?? []) } })), [])
-  /** Send a queued message into the running turn. Falls back to leaving it queued when the run can't take guidance. */
+  /** Interrupt and immediately send a queued message: steers natively when supported, otherwise stops the active turn and promotes the item to the front of the queue. */
   const steer = useCallback((sid: string, qid: string): boolean => {
     const q = dataRef.current.queue[sid]?.find((x) => x.id === qid); const r = runs.current.get(sid)
-    if (!q || !r || !r.steer(q.text)) return false
-    setQueue(sid, (l) => l.filter((x) => x.id !== qid)); return true
+    if (!q || !r) return false
+    if (r.steer(q.text)) {
+      setQueue(sid, (l) => l.filter((x) => x.id !== qid))
+      return true
+    }
+    // Promote the chosen queued item to the front before stopping the active turn so `onDone` sends it immediately.
+    setQueue(sid, (l) => [q, ...l.filter((x) => x.id !== qid)])
+    r.stop()
+    return true
   }, [setQueue])
 
   const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => ({ ...d, drafts: { ...d.drafts, [sid]: dr } })), [])

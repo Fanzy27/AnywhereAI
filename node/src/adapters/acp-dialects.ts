@@ -5,19 +5,20 @@
  *
  * Adding a new ACP-compliant coding agent is a declarative entry here instead of a bespoke adapter file.
  */
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentModeDecl } from '@anywhereai/protocol'
 import {
+  cleanEnv,
   getCachedShellSearchDirs,
   getCommonSearchDirs,
   resolveSpawnLaunch,
   windowsLocalAppDataBinDirectories,
 } from './env.ts'
-import type { ModelInfo, PermissionTier } from './types.ts'
+import type { ModelInfo, PermissionTier, RemoteSpawnTransport } from './types.ts'
 
 export interface AcpPermissionModes {
   read?: string
@@ -123,6 +124,15 @@ export interface AcpAgentSpec {
   readonly modelListArgs?: readonly string[]
   /** Custom parser for stdout of `modelListArgs`. */
   readonly parseModelList?: (stdout: string) => ModelInfo[]
+  /** Lightweight non-interactive CLI args to check sign-in status (e.g. `['status', '--format', 'json']`). */
+  readonly authCheckArgs?: readonly string[]
+  /** Interpret `authCheckArgs` output (and env) into `'yes' | 'no' | 'unknown'`. */
+  readonly parseAuthStatus?: (res: {
+    code: number | null
+    stdout: string
+    stderr: string
+    env?: NodeJS.ProcessEnv
+  }) => 'yes' | 'no' | 'unknown'
   /** Extra CLI args pointing a temporary probe process at an isolated temp directory (e.g. `--session-dir <tmp>`). */
   readonly probeSessionArgs?: (tempDir: string) => string[]
   /** Cleanup hook executed after closing a disposable probe session for CLIs lacking ACP `session/delete`. */
@@ -393,6 +403,118 @@ export function parseKiroModelListing(stdout: string): ModelInfo[] {
   return out
 }
 
+/** Parse `cursor-agent models` stdout (`<id> - <Display Name> (current, default)`) into `ModelInfo[]`. */
+export function parseCursorModelListing(stdout: string): ModelInfo[] {
+  const seen = new Set<string>()
+  const out: ModelInfo[] = []
+  for (const rawLine of stripAnsiAndSpinner(stdout).split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || /^(?:available models|loading|no models|tip:|not logged in|authentication required)/i.test(line)) continue
+    const match = /^([A-Za-z0-9._:@/-]+)\s+-\s+(.+)$/.exec(line)
+    if (!match) continue
+    const id = match[1]!.trim()
+    if (!id || id.length > 200 || seen.has(id)) continue
+    seen.add(id)
+    const rawRest = match[2]!.trim()
+    const tagMatch = /\s*\(([^()]+)\)\s*$/.exec(rawRest)
+    const tags = tagMatch ? tagMatch[1]!.toLowerCase().split(',').map((t) => t.trim()) : []
+    const isDefault = tags.includes('current') || tags.includes('default')
+    const name = (tagMatch && (tags.includes('current') || tags.includes('default'))
+      ? rawRest.slice(0, tagMatch.index).trim()
+      : rawRest) || id
+    out.push({ id, name, ...(isDefault ? { default: true } : {}) })
+  }
+  return out
+}
+
+/** Interpret `cursor-agent status --format json` (or text fallback) into `'yes' | 'no' | 'unknown'`. */
+export function parseCursorAuthStatus(res: {
+  code: number | null
+  stdout: string
+  stderr: string
+  env?: NodeJS.ProcessEnv
+}): 'yes' | 'no' | 'unknown' {
+  if (res.env?.['CURSOR_API_KEY']?.trim() || res.env?.['CURSOR_AUTH_TOKEN']?.trim()) return 'yes'
+  const cleanOut = stripAnsiAndSpinner(res.stdout).trim()
+  if (cleanOut.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(cleanOut) as unknown
+      if (isRec(parsed)) {
+        if (parsed['isAuthenticated'] === true || parsed['status'] === 'authenticated') return 'yes'
+        if (parsed['isAuthenticated'] === false || parsed['status'] === 'unauthenticated') return 'no'
+      }
+    } catch { /* fall back to text inspection */ }
+  }
+  const combined = `${cleanOut}\n${stripAnsiAndSpinner(res.stderr)}`
+  if (/not logged in|unauthenticated|authentication required/i.test(combined)) return 'no'
+  if (/logged in as|login successful/i.test(combined)) return 'yes'
+  return 'unknown'
+}
+
+/** Interpret `codebuddy auth status` output into `'yes' | 'no' | 'unknown'`. */
+export function parseCodeBuddyAuthStatus(res: {
+  code: number | null
+  stdout: string
+  stderr: string
+}): 'yes' | 'no' | 'unknown' {
+  const combined = `${stripAnsiAndSpinner(res.stdout)}\n${stripAnsiAndSpinner(res.stderr)}`.trim()
+  if (/authentication required|not logged in|please use \/login|unauthenticated/i.test(combined)) return 'no'
+  if (res.code === 0 && combined.length > 0 && /logged in|authenticated|email|account|user/i.test(combined)) return 'yes'
+  return 'unknown'
+}
+
+/** Run an ACP spec's non-interactive auth check (local or over SSH remote transport). */
+export async function probeAcpAuthStatus(
+  spec: AcpAgentSpec | undefined,
+  bin: string,
+  opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number } = {},
+): Promise<'yes' | 'no' | 'unknown'> {
+  if (!spec?.authCheckArgs || spec.authCheckArgs.length === 0 || !spec.parseAuthStatus) return 'unknown'
+  const timeoutMs = opts.timeoutMs ?? 5_000
+  if (opts.remote) {
+    try {
+      const res = await opts.remote.exec({
+        command: bin,
+        args: [...spec.authCheckArgs],
+        ...(opts.env ? { env: opts.env } : {}),
+        timeoutMs,
+      })
+      return spec.parseAuthStatus({ code: res.code, stdout: res.stdout, stderr: res.stderr, ...(opts.env ? { env: opts.env } : {}) })
+    } catch {
+      return 'unknown'
+    }
+  }
+  const env = cleanEnv(process.env, opts.env ?? {})
+  try {
+    const fast = spec.parseAuthStatus({ code: null, stdout: '', stderr: '', env })
+    if (fast !== 'unknown') return fast
+  } catch { /* fall through to CLI probe */ }
+  const launch = resolveSpawnLaunch(bin, spec.authCheckArgs)
+  return new Promise<'yes' | 'no' | 'unknown'>((resolve) => {
+    try {
+      execFile(
+        launch.file,
+        launch.args,
+        { encoding: 'utf8', timeout: timeoutMs, env, windowsHide: true, ...(launch.options ?? {}) },
+        (err, stdout, stderr) => {
+          const code = err === null
+            ? 0
+            : typeof (err as { code?: unknown }).code === 'number'
+              ? (err as { code: number }).code
+              : null
+          try {
+            resolve(spec.parseAuthStatus!({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), env }))
+          } catch {
+            resolve('unknown')
+          }
+        },
+      )
+    } catch {
+      resolve('unknown')
+    }
+  })
+}
+
 /** Session-free Cursor model catalog via `cursor/list_available_models` (adapted from Orca). */
 export async function readCursorModelCatalog(
   _init: Record<string, unknown> | undefined,
@@ -601,6 +723,32 @@ const GROK_DIALECT: AcpDialectHooks = {
 const CURSOR_DIALECT: AcpDialectHooks = {
   supportsResume: true,
   autoApproveInFullMode: true,
+  // Cursor ACP (`cursor-agent 2026.12.01`) switches from exploded variant IDs to parameterized base model IDs +
+  // `thought_level` / parameter configOptions only when `clientCapabilities._meta.parameterizedModelPicker === true`.
+  // That matches the parameterized model IDs returned by `cursor/list_available_models`.
+  clientCapabilities: {
+    _meta: { parameterizedModelPicker: true },
+  },
+  // Verified against cursor-agent 2026.12.01 ACP: valid wire modes are strictly `agent`, `plan`, `ask`.
+  // Full access (`yolo`) combines wire mode `agent` with platform-side auto-approval (`autoApproveInFullMode: true`),
+  // while never auto-approving AskQuestion prompts (`cursor/ask_question` or `__ask_question_skip__` fallback).
+  permissionModes: { read: 'plan', write: 'agent', full: 'agent' },
+  fullAccessMode: {
+    id: 'yolo',
+    label: 'Full Access',
+    description: 'Run tools and commands without approval prompts.',
+    wireModeId: 'agent',
+  },
+  defaultModes: [
+    { id: 'ask', label: 'Ask', description: 'Q&A mode - no edits or command execution' },
+    { id: 'plan', label: 'Plan', description: 'Read-only mode for planning and designing before implementation' },
+    { id: 'agent', label: 'Agent', description: 'Full agent capabilities with tool access' },
+    { id: 'yolo', label: 'Full Access', description: 'Run tools and commands without approval prompts.' },
+  ],
+  isQuestionPermission(params) {
+    const opts = Array.isArray(params['options']) ? params['options'] : []
+    return opts.some((o) => isRec(o) && o['optionId'] === '__ask_question_skip__')
+  },
   probeInitializeCatalog: readCursorModelCatalog,
 }
 
@@ -705,6 +853,10 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
       ...(process.platform === 'darwin' ? ['/Applications/Cursor.app/Contents/Resources/app/bin'] : []),
     ],
     modelDiscovery: 'initialize',
+    modelListArgs: ['models'],
+    parseModelList: parseCursorModelListing,
+    authCheckArgs: ['status', '--format', 'json'],
+    parseAuthStatus: parseCursorAuthStatus,
     keepsEverySession: true,
     loginHint: 'Run `cursor-agent login` in terminal',
     installHint: 'curl https://cursor.com/install -fsS | bash',
@@ -740,19 +892,24 @@ export const ACP_LAUNCH_SPECS: readonly AcpAgentSpec[] = [
     commands: ['codebuddy', 'codebuddy-code'],
     args: () => ['--acp'],
     installDirs: (h) => [join(h, '.local', 'bin'), join(h, '.codebuddy', 'bin')],
-    modelDiscovery: 'none',
+    modelDiscovery: 'session',
+    probeSessionArgs: () => ['--no-session-persistence'],
+    authCheckArgs: ['auth', 'status'],
+    parseAuthStatus: parseCodeBuddyAuthStatus,
     keepsEverySession: true,
-    loginHint: 'Run `codebuddy login` in terminal',
+    loginHint: 'Run `codebuddy` in terminal and use `/login` to sign in',
     installHint: 'npm install -g @tencent-ai/codebuddy-code',
     interop: { exportToDesktop: 'native', importFromDesktop: true, storeLabel: 'CodeBuddy (~/.codebuddy)' },
     dialect: {
       ...GENERIC_RESUMABLE_DIALECT,
-      permissionModes: { read: 'default', write: 'acceptEdits', full: 'fullAccess' },
+      // Verified against codebuddy 2.183/2.184 `--permission-mode` choices: acceptEdits, bypassPermissions, default, plan, dontAsk, auto.
+      permissionModes: { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' },
       defaultModes: [
-        { id: 'default', label: 'Default' },
-        { id: 'acceptEdits', label: 'Accept Edits' },
-        { id: 'auto', label: 'Auto' },
-        { id: 'fullAccess', label: 'Full Access' },
+        { id: 'default', label: 'Default', description: 'Ask before edits and commands' },
+        { id: 'acceptEdits', label: 'Accept Edits', description: 'Auto-approve file edits; commands still ask' },
+        { id: 'plan', label: 'Plan', description: 'Read-only planning, no file changes' },
+        { id: 'auto', label: 'Auto', description: 'Automatic safety approval' },
+        { id: 'bypassPermissions', label: 'Bypass Permissions', description: 'Skip permission prompts' },
       ],
       withheldCommands: ['clear', 'new', 'fork', 'branch'],
     },

@@ -115,6 +115,112 @@ const GEMINI_CATALOG: EnginePermissionCatalog = {
   ],
 }
 
+const CURSOR_CATALOG: EnginePermissionCatalog = {
+  engine: 'cursor',
+  displayName: 'Cursor Agent',
+  // Verified against cursor-agent 2026.12.01 ACP: wire modes are `agent`, `plan`, `ask`.
+  // Full access (`yolo`) runs wire mode `agent` + platform auto-approving `session/request_permission`
+  // while keeping AskQuestion requests (`cursor/ask_question` or `__ask_question_skip__`) interactive.
+  tierMode: { read: 'plan', write: 'agent', full: 'yolo' },
+  fullMode: 'client-auto-approve',
+  note: 'Cursor ACP exposes `ask` (read-only Q&A), `plan` (read-only planning), and `agent` (tool access); `yolo` represents full access (wire mode `agent` + platform auto-approving permission requests). Questions always reach the user.',
+  modes: [
+    { id: 'ask', label: 'Ask', description: 'Q&A mode - no edits or command execution', tier: 'read' },
+    { id: 'plan', label: 'Plan', description: 'Read-only mode for planning and designing before implementation', tier: 'read' },
+    { id: 'agent', label: 'Agent', description: 'Full agent capabilities with tool access', tier: 'write' },
+    { id: 'yolo', label: 'Full Access', description: 'Run tools and commands without approval prompts', tier: 'full' },
+  ],
+}
+
+const CODEBUDDY_CATALOG: EnginePermissionCatalog = {
+  engine: 'codebuddy',
+  displayName: 'CodeBuddy',
+  // Verified against codebuddy 2.183/2.184 `--permission-mode` choices: acceptEdits, bypassPermissions, default, plan, dontAsk, auto.
+  tierMode: { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' },
+  fullMode: 'native',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
+    { id: 'acceptEdits', label: 'Accept Edits', description: 'Auto-approve file edits; commands still ask', tier: 'write' },
+    { id: 'plan', label: 'Plan', description: 'Read-only planning, no file changes', tier: 'read' },
+    { id: 'auto', label: 'Auto', description: 'Automatic safety approval', tier: 'write' },
+    { id: 'bypassPermissions', label: 'Bypass Permissions', description: 'Skip permission prompts', tier: 'full' },
+  ],
+}
+
+const KIMI_CATALOG: EnginePermissionCatalog = {
+  engine: 'kimi',
+  displayName: 'Kimi CLI',
+  tierMode: { read: 'default', write: 'yolo', full: 'auto' },
+  fullMode: 'native',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before changes', tier: 'read' },
+    { id: 'yolo', label: 'Auto', description: 'Approve edits; ask before risky commands', tier: 'write' },
+    { id: 'auto', label: 'Full Access', description: 'No approval prompts', tier: 'full' },
+  ],
+}
+
+const QWEN_CODE_CATALOG: EnginePermissionCatalog = {
+  engine: 'qwen-code',
+  displayName: 'Qwen Code',
+  tierMode: { read: 'default', write: 'auto-edit', full: 'yolo' },
+  fullMode: 'native',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before changes', tier: 'read' },
+    { id: 'auto-edit', label: 'Auto Edit', description: 'Auto-approve file edits', tier: 'write' },
+    { id: 'auto', label: 'Auto', description: 'Automatic safety approval', tier: 'write' },
+    { id: 'yolo', label: 'Full Access', description: 'No approval prompts', tier: 'full' },
+  ],
+}
+
+const GOOSE_CATALOG: EnginePermissionCatalog = {
+  engine: 'goose',
+  displayName: 'Goose',
+  tierMode: { read: 'approve', write: 'smart_approve', full: 'auto' },
+  fullMode: 'native',
+  modes: [
+    { id: 'approve', label: 'Approve', description: 'Ask before tool execution', tier: 'read' },
+    { id: 'smart_approve', label: 'Smart Approve', description: 'Auto-approve safe tools', tier: 'write' },
+    { id: 'auto', label: 'Auto', description: 'No approval prompts', tier: 'full' },
+  ],
+}
+
+const HERMES_CATALOG: EnginePermissionCatalog = {
+  engine: 'hermes',
+  displayName: 'Hermes',
+  tierMode: { read: 'ask', write: 'workspace_session', full: 'session' },
+  fullMode: 'native',
+  modes: [
+    { id: 'ask', label: 'Ask', description: 'Ask before edits and commands', tier: 'read' },
+    { id: 'workspace_session', label: 'Accept Edits', description: 'Approve workspace edits for the session', tier: 'write' },
+    { id: 'session', label: 'Full Access', description: 'Approve all actions for the session', tier: 'full' },
+  ],
+}
+
+const DEVIN_CATALOG: EnginePermissionCatalog = {
+  engine: 'devin',
+  displayName: 'Devin CLI',
+  tierMode: { read: 'ask', write: 'accept-edits', full: 'bypass' },
+  fullMode: 'native',
+  modes: [
+    { id: 'ask', label: 'Ask', description: 'Ask before edits and commands', tier: 'read' },
+    { id: 'accept-edits', label: 'Accept Edits', description: 'Auto-approve file edits', tier: 'write' },
+    { id: 'smart', label: 'Smart', description: 'Automatic safety approval', tier: 'write' },
+    { id: 'bypass', label: 'Full Access', description: 'No approval prompts', tier: 'full' },
+  ],
+}
+
+const DROID_CATALOG: EnginePermissionCatalog = {
+  engine: 'droid',
+  displayName: 'Factory Droid',
+  tierMode: { read: 'normal', write: 'auto-medium', full: 'auto-high' },
+  fullMode: 'native',
+  modes: [
+    { id: 'normal', label: 'Default', description: 'Ask before edits and commands', tier: 'read' },
+    { id: 'auto-medium', label: 'Auto', description: 'Approve workspace actions', tier: 'write' },
+    { id: 'auto-high', label: 'Full Access', description: 'No approval prompts', tier: 'full' },
+  ],
+}
+
 /** Fallback for ACP dialects without a published mapping: the platform still auto-approves in full mode. */
 const ACP_FALLBACK_CATALOG: EnginePermissionCatalog = {
   engine: 'acp',
@@ -135,17 +241,40 @@ export const ENGINE_PERMISSION_CATALOGS: readonly EnginePermissionCatalog[] = [
   CODEX_CATALOG,
   DSH_CATALOG,
   ANTIGRAVITY_CATALOG,
+  CURSOR_CATALOG,
   GEMINI_CATALOG,
+  CODEBUDDY_CATALOG,
+  KIMI_CATALOG,
+  QWEN_CODE_CATALOG,
+  GOOSE_CATALOG,
+  HERMES_CATALOG,
+  DEVIN_CATALOG,
+  DROID_CATALOG,
 ]
 
 const BY_ENGINE: ReadonlyMap<string, EnginePermissionCatalog> = new Map(
   ENGINE_PERMISSION_CATALOGS.map((c) => [c.engine, c]),
 )
 
-/** Catalog for an engine id; unknown ACP dialects get the generic ACP fallback. */
+/** Normalize runtime/engine identifiers (e.g. `acp:cursor` -> `cursor`, `claude-code` -> `claude`). */
+export function normalizePermissionEngine(engine: string | undefined): string | undefined {
+  if (!engine) return undefined
+  const raw = engine.trim().toLowerCase()
+  if (!raw) return undefined
+  if (raw.startsWith('acp:')) return raw.slice(4) || 'acp'
+  if (raw === 'claude-code') return 'claude'
+  return raw
+}
+
+/** Catalog for an engine id; unknown `acp` / `acp:<dialect>` dialects get the generic ACP fallback. */
 export function permissionCatalogFor(engine: string | undefined): EnginePermissionCatalog | undefined {
   if (!engine) return undefined
-  return BY_ENGINE.get(engine) ?? (engine === 'acp' ? ACP_FALLBACK_CATALOG : undefined)
+  const raw = engine.trim().toLowerCase()
+  if (!raw) return undefined
+  const isAcpPrefixed = raw.startsWith('acp:')
+  const key = normalizePermissionEngine(raw)
+  if (!key) return undefined
+  return BY_ENGINE.get(key) ?? (key === 'acp' || isAcpPrefixed ? ACP_FALLBACK_CATALOG : undefined)
 }
 
 /** The exact native mode a session gets for a tier (undefined = engine has no such mapping). */
@@ -190,14 +319,15 @@ export function preferredFullModeId(
   modes: readonly { id: string }[] | undefined,
   engine?: string | undefined,
 ): string | undefined {
+  const normEngine = normalizePermissionEngine(engine)
   const fromCatalog = nativeModeForTier(engine, 'full')
   if (modes && modes.length > 0) {
     if (fromCatalog && modes.some((m) => m.id === fromCatalog)) return fromCatalog
     for (const id of FULL_ACCESS_MODE_IDS) {
       if (modes.some((m) => m.id === id)) return id
     }
-    if (engine === 'kimi' && modes.some((m) => m.id === 'auto')) return 'auto'
-    if (engine === 'goose' && modes.some((m) => m.id === 'auto')) return 'auto'
+    if (normEngine === 'kimi' && modes.some((m) => m.id === 'auto')) return 'auto'
+    if (normEngine === 'goose' && modes.some((m) => m.id === 'auto')) return 'auto'
   }
   return fromCatalog
 }

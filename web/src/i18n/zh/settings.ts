@@ -776,7 +776,7 @@ export default {
   "settings.interop.codexMirror.title": "同步 Codex 会话到 Codex Desktop（~/.codex）",
   "settings.interop.codexMirror.hint": "安全镜像 rollout 记录与会话索引到 ~/.codex，不改动 ChatGPT/Codex Desktop 的 config.toml 与 auth.json。",
   "settings.interop.autoSync.title": "自动同步各平台外部会话到侧边栏",
-  "settings.interop.autoSync.hint": "默认开启：首次安装时不会自动导入已有历史会话（可随时通过「导入外部会话」按需导入）；安装后新建的外部会话，以及旧会话产生新轮次时，都会自动全量导入并同步。",
+  "settings.interop.autoSync.hint": "默认开启：首次接入 Agent 时不会自动导入已有历史会话（可随时通过「导入外部会话」手动导入，未导入的历史会话也不会自动导入）；接入后新建的外部会话会自动全量导入并持续同步。",
   "settings.interop.dualCodex": "已检测到双 CODEX_HOME，已开启安全互通",
   "settings.relay.add": "添加远程主机（SSH 中转）",
   "settings.relay.badge": "SSH 中转",

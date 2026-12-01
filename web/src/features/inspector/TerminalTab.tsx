@@ -62,8 +62,10 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const offData = bridge.onData((event) => { if (!closed && event.id === id) screen.write(event.data) })
     const offExit = bridge.onExit((event) => { if (!closed && event.id === id) { setStatus('exited'); screen.write(`\r\n${labels.current('insp.terminal.exited', { code: event.exitCode ?? '?' })}\r\n`) } })
     const resize = () => {
-      if (!host.current || host.current.getBoundingClientRect().width === 0) return
-      fitting.fit()
+      if (closed || !host.current) return
+      const rect = host.current.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return
+      try { fitting.fit() } catch { return }
       if (!closed) void bridge.resize({ id, cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }).catch(() => undefined)
     }
     const observer = new ResizeObserver(resize); observer.observe(host.current)
@@ -78,7 +80,8 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     window.addEventListener('pagehide', hide)
     return () => {
       closed = true; sendLineRef.current = null; offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
-      screen.dispose(); terminal.current = null; fit.current = null
+      try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
+      terminal.current = null; fit.current = null
     }
   }, [mode, sessionId, attempt, cwd])
 
@@ -114,8 +117,10 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
       clearTimeout(inputTimer); flush()
     }
     const resize = () => {
-      if (!host.current || host.current.getBoundingClientRect().width === 0) return
-      fitting.fit()
+      if (closed || !host.current) return
+      const rect = host.current.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return
+      try { fitting.fit() } catch { return }
       if (terminalId && !closed) void hubClient.post(path() + '/resize', { cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }, { retries: 0 }).catch(fail)
     }
     const observer = new ResizeObserver(resize); observer.observe(host.current)
@@ -146,13 +151,26 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     window.addEventListener('pagehide', hide)
     return () => {
       closed = true; sendLineRef.current = null; clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
-      screen.dispose(); terminal.current = null; fit.current = null
+      try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
+      terminal.current = null; fit.current = null
     }
   }, [sessionId, attempt, mode])
   useEffect(() => {
     setHandedOff(false)
   }, [sessionId, attempt, mode, handoff?.command])
-  useEffect(() => { if (visible) { fit.current?.fit(); terminal.current?.focus() } }, [visible])
+  useEffect(() => {
+    if (!visible) return
+    const fitNow = () => {
+      if (!host.current || !fit.current || !terminal.current) return
+      const rect = host.current.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return
+      try { fit.current.fit() } catch { /* ignore transient layout transitions */ }
+    }
+    fitNow()
+    const frame = requestAnimationFrame(fitNow)
+    terminal.current?.focus()
+    return () => cancelAnimationFrame(frame)
+  }, [visible])
   const runHandoff = useCallback(() => {
     if (!handoff || !sendLineRef.current) return
     sendLineRef.current(handoff.command)

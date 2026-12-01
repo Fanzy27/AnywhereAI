@@ -9,7 +9,7 @@
  *  - Appends are idempotent by source triple (stream, seq, index): a replay after a reconnect is counted as `duplicates` and stored once.
  *  - Reads (snapshot / after / history) run in one REPEATABLE READ READ ONLY transaction so the watermark and the rows agree.
  */
-import { ProtocolError, LIMITS, QUEUE_LIMIT, formatCursor, type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionQueueState,
+import { ProtocolError, LIMITS, QUEUE_LIMIT, formatCursor, sanitizePgText, sanitizePgValue, type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionQueueState,
   type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary, type ApprovalOption, type AppQuestion,
   type SlashCommandDecl, type AgentModeDecl } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
@@ -131,11 +131,13 @@ export class SessionStore {
    */
   async upsertSession(
     deviceId: string,
-    m: SessionMeta,
+    rawMeta: SessionMeta,
     leases?: { acquire(c: Tx, deviceId: string, cwd: string, sessionId: string, title: string): Promise<void>; release(c: Tx, sessionId: string, reason: string): Promise<void> },
-    configure?: { title?: string | undefined; permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined },
+    rawConfigure?: { title?: string | undefined; permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined },
     projectOverride?: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' },
   ): Promise<SessionMeta> {
+    const m = sanitizePgValue(rawMeta)
+    const configure = rawConfigure ? sanitizePgValue(rawConfigure) : undefined
     const t = this.now()
     const engineTitle = isEngineTitle(m.title) ? m.title : undefined
     const incomingSource: TitleSource | undefined = m.titleSource
@@ -252,10 +254,11 @@ export class SessionStore {
 
   /** Rename by hand: the title becomes the user's (`titleSource='user'`) and no device may replace it afterwards. */
   async patchTitle(sessionId: string, title: string): Promise<SessionMeta> {
+    const cleanTitle = sanitizePgText(title)
     const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
-      await c.query(`UPDATE sessions SET title=$2, title_source='user' WHERE id=$1`, [sessionId, title])
+      await c.query(`UPDATE sessions SET title=$2, title_source='user' WHERE id=$1`, [sessionId, cleanTitle])
       return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
     }))
     this.emit('onMeta', meta)
@@ -285,7 +288,8 @@ export class SessionStore {
    * Persist the outcome of `node.session.configure` (bugfix-contract §3.2): the fields the user asked for are authoritative, so `null` clears a value
    * back to the engine default instead of being ignored (an upsert can only fill values in).
    */
-  async applyConfigure(sessionId: string, f: { permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined }, meta?: SessionMeta): Promise<SessionMeta> {
+  async applyConfigure(sessionId: string, rawFields: { permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined }, meta?: SessionMeta): Promise<SessionMeta> {
+    const f = sanitizePgValue(rawFields)
     const sets: string[] = []; const v: unknown[] = []
     const put = (sql: string, val: unknown): void => { v.push(val); sets.push(sql.replace('?', `$${v.length + 1}`)) }
     if (f.model !== undefined) put('model = ?', f.model)
@@ -340,13 +344,14 @@ export class SessionStore {
   /** Persist discovered commands, available modes, and mode flags returned by `node.session.commands`. */
   async updateCommandsAndModes(
     sessionId: string,
-    patch: {
+    rawPatch: {
       commands?: SlashCommandDecl[] | undefined
       modes?: AgentModeDecl[] | undefined
       planMode?: boolean | undefined
       modeId?: string | undefined
     },
   ): Promise<SessionMeta> {
+    const patch = sanitizePgValue(rawPatch)
     const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
@@ -477,7 +482,8 @@ export class SessionStore {
         let metaChanged = false
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
-        for (const d of toInsert) {
+        for (const rawDraft of toInsert) {
+          const d = sanitizePgValue(rawDraft)
           seq += 1
           const { payload, source } = splitDraft(d)
           const k = sourceKey(source)
@@ -488,6 +494,7 @@ export class SessionStore {
             requestId: (d as { requestId?: unknown }).requestId,
             reason: (d as { reason?: unknown }).reason,
             outcome: (d as { outcome?: unknown }).outcome,
+            code: (d as { code?: unknown }).code,
           })
           if (d.agentPath.length === 0) {
             if (d.kind === 'mode_changed') {
@@ -538,7 +545,7 @@ export class SessionStore {
              FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[], $9::int[], $10::bigint[]) AS u(seq, ap, kind, payload, src, ss, sq, ix, ra)`,
           [sessionId, cols.seq, cols.ap, cols.kind, cols.payload, cols.src, cols.ss, cols.sq, cols.ix, cols.ra])
         if (raw && raw.length > 0) {
-          await c.query(`INSERT INTO event_raw(session_id, received_at, payload) SELECT $1, $2, x::jsonb FROM unnest($3::text[]) AS x`, [sessionId, t, raw.map((r) => JSON.stringify(r))])
+          await c.query(`INSERT INTO event_raw(session_id, received_at, payload) SELECT $1, $2, x::jsonb FROM unnest($3::text[]) AS x`, [sessionId, t, raw.map((r) => JSON.stringify(sanitizePgValue(r)))])
         }
         const lastSource = toInsert[toInsert.length - 1]?.source ?? cur.last_source
         const state = deriveState(cur.state, ds, cur.queued_count)
@@ -631,7 +638,8 @@ export class SessionStore {
 
   // ── queue ─────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Device-pushed full queue state; the highest `revision` wins, older ones are ignored. Returns whether it was applied. */
-  async setQueue(deviceId: string, q: SessionQueueState): Promise<boolean> {
+  async setQueue(deviceId: string, rawQueue: SessionQueueState): Promise<boolean> {
+    const q = sanitizePgValue(rawQueue)
     if (q.items.length > QUEUE_LIMIT) throw new ProtocolError('E_VALIDATION', 'queue exceeds limit', { limit: QUEUE_LIMIT })
     const applied = await this.lanes.run(q.sessionId, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [q.sessionId])).rows[0]

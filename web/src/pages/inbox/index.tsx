@@ -6,8 +6,8 @@
  *  - Mobile / Tablet: clean single-column stacked flow with thumb-friendly actions and bottom-sheet editing.
  */
 import './inbox.css'
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Keyboard } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Keyboard, PanelRight } from 'lucide-react'
 import { ChevronDown, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -16,14 +16,23 @@ import { useBreakpoint } from '../../lib/router'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
 import { docBackend, getHub, HubClient, useLiveMode } from '../../lib/api'
+import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { browserAvailable } from '../../lib/browserNative'
+import { WindowBarContent } from '../../shell/WindowBar'
 import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
   batchDecideCandidates, candidateCardsOf, decideCandidate, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
-  type Acceptance, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
+  type Acceptance, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
-import { useLiveAgents, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
+import { Inspector } from '../../features/inspector/Inspector'
+import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
+import { baseName, type PresentedFile } from '../../features/inspector/model'
+import { openFileKey, useInspector, type InspectorTab } from '../../features/inspector/useInspector'
+import { downloadSessionFile, fetchDeviceImageBlobUrl } from '../../features/inspector/viewers/fileLoader'
+import { ImageViewer } from '../../features/inspector/viewers/ImageViewer'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
 import { DecisionPanel, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -70,7 +79,92 @@ type LiveEntry =
   | { key: string; group: 'candidates'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; candidate: Candidate }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; proposal: Proposal }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; dispatchNotice: { id: string; title: string; code: string } }
-  | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
+  | { key: string; group: 'decisions' | 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
+
+const INBOX_LAYOUT_KEY = 'aa.inbox-layout.v1'
+const INBOX_INSPECTOR_STORAGE_KEY = 'aa.inspector.inbox.v1'
+const clampInboxW = (n: number, lo: number, hi: number) => Math.round(Math.min(hi, Math.max(lo, n)))
+const defaultInboxInspectorW = () => (typeof window === 'undefined' ? 420 : clampInboxW(window.innerWidth * 0.34, 360, 480))
+
+function parentDirOfPath(filePath: string | undefined): string | undefined {
+  if (!filePath) return undefined
+  const clean = filePath.trim().replace(/[\\/]+$/, '')
+  const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  if (idx < 0) return undefined
+  if (idx === 0) return '/'
+  return clean.slice(0, idx)
+}
+
+function useInboxInspectorWidth() {
+  const [width, setWidth] = useState<number>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(INBOX_LAYOUT_KEY) || '{}')
+      return typeof v.inspectorW === 'number' ? clampInboxW(v.inspectorW, 300, 680) : defaultInboxInspectorW()
+    } catch {
+      return defaultInboxInspectorW()
+    }
+  })
+  const widthRef = useRef(width)
+  widthRef.current = width
+  useEffect(() => {
+    document.documentElement.style.setProperty('--inbox-inspector-w', `${width}px`)
+  }, [width])
+  const startDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    const el = e.currentTarget
+    const x0 = e.clientX
+    const w0 = widthRef.current
+    el.setPointerCapture(e.pointerId)
+    el.classList.add('is-dragging')
+    document.body.classList.add('is-pane-resizing')
+    const move = (ev: PointerEvent) => {
+      const maxW = Math.max(320, Math.min(680, window.innerWidth - 56 - 256 - 360))
+      const next = clampInboxW(w0 - (ev.clientX - x0), 300, maxW)
+      widthRef.current = next
+      document.documentElement.style.setProperty('--inbox-inspector-w', `${next}px`)
+    }
+    const done = () => {
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', done)
+      el.removeEventListener('pointercancel', done)
+      el.classList.remove('is-dragging')
+      document.body.classList.remove('is-pane-resizing')
+      setWidth(widthRef.current)
+      try { localStorage.setItem(INBOX_LAYOUT_KEY, JSON.stringify({ inspectorW: widthRef.current })) } catch { /* ignore */ }
+    }
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', done)
+    el.addEventListener('pointercancel', done)
+  }, [])
+  return { startDrag }
+}
+
+function LightboxImageContent({ image, initialSrc, onDownload }: { image: AcceptanceImage; initialSrc?: string; onDownload?: () => void }) {
+  const [src, setSrc] = useState<string | undefined>(initialSrc ?? (!image.deviceId && !image.attachmentId ? image.url : undefined))
+  useEffect(() => {
+    let cancelled = false
+    if (initialSrc) { setSrc(initialSrc); return }
+    if (image.deviceId && image.path) {
+      void fetchDeviceImageBlobUrl(image.deviceId, image.path, image.mimeType || 'image/png')
+        .then((u) => { if (!cancelled) setSrc(u) })
+        .catch(() => undefined)
+    } else if (image.attachmentId) {
+      void fetchAttachmentBlobUrl(image.attachmentId)
+        .then((u) => { if (!cancelled) setSrc(u) })
+        .catch(() => undefined)
+    } else if (image.url) {
+      setSrc(image.url)
+    }
+    return () => { cancelled = true }
+  }, [image, initialSrc])
+  const displayPath = image.path || image.title || image.caption || image.url || 'image.png'
+  return (
+    <div className="orca-modal-preview">
+      <ImageViewer filePath={displayPath} blobUrl={src} onDownload={onDownload} />
+    </div>
+  )
+}
 
 /** Live mode: everything waiting on you across all sessions + sources, answerable here. */
 function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
@@ -84,8 +178,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const ext = useExtractionInbox()
   const calSync = useCalendarSync()
   const agents = useLiveAgents()
+  const liveDevices = useLiveDevices()
   const liveSessions = useLiveSessions()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const { startDrag: startInspectorDrag } = useInboxInspectorWidth()
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
@@ -94,6 +190,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const [selectedBatchKeys, setSelectedBatchKeys] = useState<Set<string>>(() => new Set())
   const [batchBusy, setBatchBusy] = useState<'approve' | 'reject' | null>(null)
   const [showKeys, setShowKeys] = useState(false)
+  const [modalFileOpen, setModalFileOpen] = useState(false)
+  const [lightbox, setLightbox] = useState<{ image: AcceptanceImage; src?: string } | null>(null)
 
   const answers = useInboxAnswers((item) => {
     setDone((p) => { const n = new Set(p); n.add(inboxItemKey(item)); return n })
@@ -168,6 +266,27 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         item,
       })
     }
+    for (const a of ext.data.acceptances.filter((x) => x.cardKind === 'blocker')) {
+      const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
+      const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
+      const meta = [
+        a.projectName ?? proj?.name,
+        a.ownerName,
+        a.blockerKind ? t(`inbox.extract.blocker.kind.${a.blockerKind}`) : undefined,
+        lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
+      ].filter(Boolean).join(' · ')
+      const title = a.title?.trim() || a.actionNeeded?.trim() || a.context?.trim() || t('inbox.extract.group.blockers')
+      out.push({
+        key: `acc:${a.id}`,
+        group: 'decisions',
+        blocking: true,
+        kindLabel: t('inbox.extract.group.blockers'),
+        meta,
+        title,
+        time: relTime(new Date(a.updatedAt ?? a.createdAt).toISOString(), lang),
+        acceptance: a,
+      })
+    }
     for (const c of confirmations) {
       const ui = c.deviceId ? `${c.deviceId}:${c.agentId}` : c.agentId
       const agName = agents.data.find((a) => a.id === ui || a.id === c.agentId)?.name ?? (c.agentId || '—')
@@ -198,6 +317,29 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         calConflict: cc,
       })
     }
+    for (const a of ext.data.acceptances.filter((x) => x.cardKind !== 'blocker')) {
+      const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
+      const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
+      const meta = [
+        a.projectName ?? proj?.name,
+        a.ownerName,
+        lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
+      ].filter(Boolean).join(' · ')
+        || (a.proposalId ? shortId(a.proposalId) : '')
+      const title = a.title?.trim()
+        || a.summary?.trim()
+        || (a.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }) : t('inbox.extract.group.acceptances'))
+      out.push({
+        key: `acc:${a.id}`,
+        group: 'acceptances',
+        blocking: false,
+        kindLabel: t('inbox.extract.group.acceptances'),
+        meta,
+        title,
+        time: relTime(new Date(a.updatedAt ?? a.createdAt).toISOString(), lang),
+        acceptance: a,
+      })
+    }
     for (const r of reviews) {
       out.push({
         key: `rev:${r.id}`,
@@ -207,30 +349,6 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         meta: '',
         title: r.title,
         review: r,
-      })
-    }
-    for (const c of candidates) {
-      out.push({
-        key: `cand:${c.id}`,
-        group: 'candidates',
-        blocking: c.status === 'needs_review',
-        kindLabel: t(`inbox.extract.kind.${c.kind}`),
-        meta: shortId(c.sourceId),
-        title: c.title,
-        time: relTime(new Date(c.createdAt).toISOString(), lang),
-        candidate: c,
-      })
-    }
-    for (const c of failedTaskCandidates) {
-      out.push({
-        key: `cand:${c.id}`,
-        group: 'candidates',
-        blocking: true,
-        kindLabel: t('inbox.extract.kind.task'),
-        meta: shortId(c.sourceId),
-        title: c.title,
-        time: relTime(new Date(c.createdAt).toISOString(), lang),
-        candidate: c,
       })
     }
     for (const p of ext.data.proposals) {
@@ -258,22 +376,28 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         dispatchNotice: n,
       })
     }
-    for (const a of ext.data.acceptances) {
-      const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
-      const meta = [a.projectName ?? proj?.name, a.ownerName].filter(Boolean).join(' · ')
-        || (a.proposalId ? shortId(a.proposalId) : '')
-      const title = a.title?.trim()
-        || a.summary?.trim()
-        || (a.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }) : t('inbox.extract.group.acceptances'))
+    for (const c of candidates) {
       out.push({
-        key: `acc:${a.id}`,
-        group: 'acceptances',
-        blocking: false,
-        kindLabel: t('inbox.extract.group.acceptances'),
-        meta,
-        title,
-        time: relTime(new Date(a.createdAt).toISOString(), lang),
-        acceptance: a,
+        key: `cand:${c.id}`,
+        group: 'candidates',
+        blocking: c.status === 'needs_review',
+        kindLabel: t(`inbox.extract.kind.${c.kind}`),
+        meta: shortId(c.sourceId),
+        title: c.title,
+        time: relTime(new Date(c.createdAt).toISOString(), lang),
+        candidate: c,
+      })
+    }
+    for (const c of failedTaskCandidates) {
+      out.push({
+        key: `cand:${c.id}`,
+        group: 'candidates',
+        blocking: true,
+        kindLabel: t('inbox.extract.kind.task'),
+        meta: shortId(c.sourceId),
+        title: c.title,
+        time: relTime(new Date(c.createdAt).toISOString(), lang),
+        candidate: c,
       })
     }
     return out
@@ -295,6 +419,167 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   useEffect(() => {
     if (activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
   }, [activeEntry, selectedKey])
+
+  // Right-hand Inspector sidebar for acceptance cards (reuses Orca FilesTab + RichFilePreview + BrowserWorkspace).
+  const activeAcceptance: Acceptance | null = activeEntry && 'acceptance' in activeEntry ? activeEntry.acceptance : null
+  const deviceOnlineById = useMemo<Readonly<Record<string, boolean>>>(() => {
+    const out: Record<string, boolean> = {}
+    for (const d of liveDevices.data) out[d.id] = d.state !== 'offline'
+    return out
+  }, [liveDevices.data])
+  const deviceNameById = useMemo(() => new Map(liveDevices.data.map((d) => [d.id, d.name])), [liveDevices.data])
+  const activeAccProject = useMemo(
+    () => (activeAcceptance?.projectId ? liveProjects.data.find((p) => p.id === activeAcceptance.projectId) : undefined),
+    [liveProjects.data, activeAcceptance?.projectId],
+  )
+  const activeAccSession = useMemo(
+    () => (activeAcceptance?.sessionId ? liveSessions.data.find((s) => s.id === activeAcceptance.sessionId) : undefined),
+    [liveSessions.data, activeAcceptance?.sessionId],
+  )
+  const activeAccSessionDeviceId = useMemo(() => {
+    if (!activeAccSession) return undefined
+    const ag = agents.data.find((a) => a.id === activeAccSession.agentId)
+    return ag?.deviceId ?? undefined
+  }, [agents.data, activeAccSession])
+
+  const defaultDeviceId = useMemo(() => {
+    if (!activeAcceptance) return undefined
+    const firstFile = activeAcceptance.files?.[0]
+    if (firstFile?.deviceId) return firstFile.deviceId
+    const firstDevImg = activeAcceptance.images?.find((img) => img.deviceId && img.path)
+    if (firstDevImg?.deviceId) return firstDevImg.deviceId
+    return activeAccProject?.deviceId ?? activeAccSessionDeviceId
+  }, [activeAcceptance, activeAccProject?.deviceId, activeAccSessionDeviceId])
+
+  const defaultCwd = useMemo(() => {
+    if (!activeAcceptance) return undefined
+    const firstFile = activeAcceptance.files?.[0]
+    if (firstFile?.path) return parentDirOfPath(firstFile.path) ?? firstFile.path
+    const firstDevImg = activeAcceptance.images?.find((img) => img.deviceId && img.path)
+    if (firstDevImg?.path) return parentDirOfPath(firstDevImg.path) ?? firstDevImg.path
+    return activeAccProject?.rootPath ?? activeAccSession?.cwd
+  }, [activeAcceptance, activeAccProject?.rootPath, activeAccSession?.cwd])
+
+  const externalPresented = useMemo<PresentedFile[]>(() => {
+    if (!activeAcceptance) return []
+    const out: PresentedFile[] = []
+    const seen = new Set<string>()
+    const at = activeAcceptance.updatedAt ?? activeAcceptance.createdAt
+    for (const f of activeAcceptance.files ?? []) {
+      const key = openFileKey({ path: f.path, deviceId: f.deviceId })
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        path: f.path,
+        deviceId: f.deviceId,
+        deviceName: f.deviceName ?? deviceNameById.get(f.deviceId),
+        ...(f.title ? { title: f.title } : {}),
+        ...(f.description ? { description: f.description } : {}),
+        toolId: `acc:${activeAcceptance.id}`,
+        at,
+      })
+    }
+    for (const img of activeAcceptance.images ?? []) {
+      if (!img.deviceId || !img.path) continue
+      const key = openFileKey({ path: img.path, deviceId: img.deviceId })
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        path: img.path,
+        deviceId: img.deviceId,
+        deviceName: img.deviceName ?? deviceNameById.get(img.deviceId),
+        ...(img.title || img.caption ? { title: img.title || img.caption } : {}),
+        ...(img.caption && img.title ? { description: img.caption } : {}),
+        toolId: `acc:${activeAcceptance.id}`,
+        at,
+      })
+    }
+    return out
+  }, [activeAcceptance, deviceNameById])
+
+  const hasBrowserSidebar = desktop && browserAvailable()
+  const inboxInspectorTabs = useMemo<readonly InspectorTab[]>(
+    () => (hasBrowserSidebar ? ['files', 'browser'] : ['files']),
+    [hasBrowserSidebar],
+  )
+  const inspectorSessionId = activeAcceptance ? `acc:${activeAcceptance.id}` : (!desktop ? 'acc:mobile' : undefined)
+  const inspector = useInspector({
+    sessionId: inspectorSessionId,
+    defaultDeviceId,
+    deviceOnlineById,
+    externalPresented,
+    events: [],
+    enabled: desktop && activeAcceptance !== null,
+    disableSubagents: true,
+    cwd: defaultCwd,
+    storageKey: INBOX_INSPECTOR_STORAGE_KEY,
+    defaultHidden: true,
+    allowedTabs: inboxInspectorTabs,
+  })
+
+  useEffect(() => { setModalFileOpen(false) }, [inspectorSessionId, desktop])
+
+  const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink) => {
+    inspector.openFile({
+      path: file.path,
+      deviceId: file.deviceId,
+      deviceName: file.deviceName ?? deviceNameById.get(file.deviceId),
+      title: file.title,
+      description: file.description,
+    })
+    if (!desktop) setModalFileOpen(true)
+  }, [inspector, deviceNameById, desktop])
+
+  const handlePreviewAcceptanceImage = useCallback((image: AcceptanceImage, resolvedSrc?: string) => {
+    if (desktop && image.deviceId && image.path) {
+      handleOpenAcceptanceFile({
+        deviceId: image.deviceId,
+        deviceName: image.deviceName ?? deviceNameById.get(image.deviceId),
+        path: image.path,
+        ...(image.title || image.caption ? { title: image.title || image.caption } : {}),
+        ...(image.caption && image.title ? { description: image.caption } : {}),
+      })
+      return
+    }
+    setLightbox({ image, src: resolvedSrc })
+  }, [desktop, handleOpenAcceptanceFile, deviceNameById])
+
+  const modalActiveFile = !desktop && modalFileOpen && inspector.activePath
+    ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
+    : undefined
+
+  const previewOverlays = (
+    <>
+      <Overlay
+        open={modalActiveFile !== undefined}
+        onClose={() => setModalFileOpen(false)}
+        title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+        wide
+      >
+        {modalActiveFile && (
+          <div className="orca-modal-preview" data-testid="inbox-mobile-file-preview">
+            <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
+          </div>
+        )}
+      </Overlay>
+      <Overlay
+        open={lightbox !== null}
+        onClose={() => setLightbox(null)}
+        title={lightbox ? (lightbox.image.title?.trim() || lightbox.image.caption?.trim() || (lightbox.image.path ? baseName(lightbox.image.path) : t('inbox.extract.acceptance.images'))) : ''}
+        wide
+      >
+        {lightbox && (
+          <LightboxImageContent
+            image={lightbox.image}
+            initialSrc={lightbox.src}
+            onDownload={lightbox.image.deviceId && lightbox.image.path
+              ? () => { void downloadSessionFile({ kind: 'device', deviceId: lightbox.image.deviceId! }, lightbox.image.path!) }
+              : undefined}
+          />
+        )}
+      </Overlay>
+    </>
+  )
 
   const eligibleLiveEntries = useMemo(
     () => (desktop ? filteredEntries : allEntries).filter((e) => isBatchEligibleLive(e)),
@@ -513,12 +798,14 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
 
   /* Desktop 2-column Rapid Triage Split-Pane */
   if (desktop && !loadingNow && !emptyNow) {
+    const blockerCount = ext.data.acceptances.filter((a) => a.cardKind === 'blocker').length
+    const regularAcceptanceCount = ext.data.acceptances.length - blockerCount
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
       { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
-      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + confirmations.length + calendarConflicts.length },
-      { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
+      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + blockerCount + confirmations.length + calendarConflicts.length },
+      { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: regularAcceptanceCount + reviews.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
-      { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: ext.data.acceptances.length + reviews.length },
+      { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
     ]
     return (
       <div className="page-full inbox-split">
@@ -620,7 +907,13 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           </div>
         </aside>
 
-        <section className="inbox-stage" aria-label={activeEntry?.title ?? t('inbox.live.title')}>
+        <section
+          className={cx('inbox-stage', inspector.expanded && 'is-hidden-by-inspector')}
+          hidden={inspector.expanded}
+          aria-hidden={inspector.expanded || undefined}
+          inert={inspector.expanded}
+          aria-label={activeEntry?.title ?? t('inbox.live.title')}
+        >
           {selectedBatchKeys.size > 0 && (
             <BatchBar
               count={selectedBatchKeys.size}
@@ -688,11 +981,49 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 onOpenProject={(pid) => go('chat', `project:${pid}`)}
                 onOpenSession={(sid) => go('chat', sid)}
                 onOpenDoc={(path) => go('docs', path)}
+                onOpenFile={handleOpenAcceptanceFile}
+                onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+                onPreviewImage={handlePreviewAcceptanceImage}
+                activeFileKey={inspector.visible ? inspector.activePath : null}
                 emphasized
               />
             )}
           </div>
         </section>
+        <WindowBarContent slot="panel">
+          {activeAcceptance && inspector.wide && (
+            <IconButton
+              className="strip-action"
+              size={18}
+              icon={PanelRight}
+              label={t('insp.toggle')}
+              aria-expanded={inspector.visible}
+              aria-pressed={inspector.visible}
+              onClick={inspector.togglePanel}
+            />
+          )}
+        </WindowBarContent>
+        {inspector.visible && !inspector.expanded && activeAcceptance && (
+          <div
+            className="chat-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('chat.resize.inspector')}
+            onPointerDown={startInspectorDrag}
+          />
+        )}
+        {activeAcceptance && inspector.wide && (
+          <Inspector
+            store={inspector}
+            sessionId={`acc:${activeAcceptance.id}`}
+            deviceId={defaultDeviceId}
+            cwd={defaultCwd}
+            events={[]}
+            tabs={inboxInspectorTabs}
+            go={go}
+          />
+        )}
+        {previewOverlays}
       </div>
     )
   }
@@ -786,12 +1117,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   onOpenProject={(pid) => go('chat', `project:${pid}`)}
                   onOpenSession={(sid) => go('chat', sid)}
                   onOpenDoc={(path) => go('docs', path)}
+                  onOpenFile={handleOpenAcceptanceFile}
+                  onPreviewImage={handlePreviewAcceptanceImage}
+                  activeFileKey={modalActiveFile ? openFileKey(modalActiveFile) : null}
                   selectedIds={selectedBatchKeys}
                   onToggleSelect={toggleBatchSelect}
                   isEligible={isBatchEligibleCandidate}
                 />
               )}
             </div>}
+      {previewOverlays}
     </div>
   )
 }

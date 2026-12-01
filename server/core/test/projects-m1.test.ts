@@ -578,10 +578,25 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       assert.equal(board2Forbidden.status, 403)
       assert.equal(board2Forbidden.body.error.code, 'E_FORBIDDEN')
 
-      // Wakes isolation: Chief busy does not block targeted Project Bot wake, and Chief never steals Project Bot wakes
+      // Wakes isolation + Super Agent busy queuing:
+      // While Chief is actively running a session, Chief's own wakes (even priority 90) stay queued,
+      // while targeted Project Bot wakes are NEVER blocked by Chief being busy, and Chief never steals Project Bot wakes.
       await env.db.query(`INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, writes, created_at, last_at) VALUES ('ses_chief_busy', 'chief', $1, 'Chief', 'running', 'you', false, $2, $2) ON CONFLICT DO NOTHING`, [hostPair.deviceId, Date.now()])
       await env.core.chief.wakes.enqueue({ kind: 'turn_done', text: 'For project bot', priority: 60, targetAgentId: bot1Id })
       await env.core.chief.wakes.enqueue({ kind: 'project_escalation', text: 'For chief', priority: 90, targetAgentId: null })
+
+      const chiefWhileBusy = await env.http('GET', '/api/v1/chief/wakes/next')
+      assert.equal(chiefWhileBusy.status, 200)
+      assert.equal(chiefWhileBusy.body.wake, null, 'Chief wake must queue while Chief is running')
+
+      const botWakeRes = await env.http('GET', '/api/v1/chief/wakes/next', { token: botToken })
+      assert.equal(botWakeRes.status, 200)
+      assert.equal(botWakeRes.body.wake.text, 'For project bot')
+      assert.equal(botWakeRes.body.wake.targetAgentId, bot1Id)
+
+      // Once Chief finishes its turn and returns to idle, its queued wake releases immediately and never steals bot wakes
+      await env.db.query(`UPDATE sessions SET state = 'idle' WHERE id = 'ses_chief_busy'`)
+      await env.core.chief.wakes.releaseBusyDeferred('chief')
 
       const chiefWakeRes = await env.http('GET', '/api/v1/chief/wakes/next')
       assert.equal(chiefWakeRes.status, 200)
@@ -590,11 +605,6 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
 
       const chiefNextEmpty = await env.http('GET', '/api/v1/chief/wakes/next')
       assert.equal(chiefNextEmpty.body.wake, null, 'Chief must NOT steal Project Bot wake')
-
-      const botWakeRes = await env.http('GET', '/api/v1/chief/wakes/next', { token: botToken })
-      assert.equal(botWakeRes.status, 200)
-      assert.equal(botWakeRes.body.wake.text, 'For project bot')
-      assert.equal(botWakeRes.body.wake.targetAgentId, bot1Id)
 
       // ToolRouter.call() with project-scoped token succeeds & records actorKind='agent'
       const toolOut = await env.core.chief.router.call('agent_list', {}, {

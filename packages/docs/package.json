@@ -16,6 +16,7 @@
     "./workbenchDoc": { "types": "./dist/workbenchDoc.d.ts", "default": "./dist/workbenchDoc.js" },
     "./navDoc": { "types": "./dist/navDoc.d.ts", "default": "./dist/navDoc.js" },
     "./mdCore": { "types": "./dist/mdCore.d.ts", "default": "./dist/mdCore.js" },
+    "./merge3": { "types": "./dist/merge3.d.ts", "default": "./dist/merge3.js" },
     "./todoDetail": { "types": "./dist/todoDetail.d.ts", "default": "./dist/todoDetail.js" },
     "./mdTodos": { "types": "./dist/mdTodos.d.ts", "default": "./dist/mdTodos.js" },
     "./mdEvents": { "types": "./dist/mdEvents.d.ts", "default": "./dist/mdEvents.js" },

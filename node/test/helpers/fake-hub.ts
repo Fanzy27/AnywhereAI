@@ -26,6 +26,8 @@ export class FakeHub {
   dropAfterNextAppend = false
   /** Fail the next `core.events.append` once with this protocol error code (for retry tests). */
   failNextAppendWith: Parameters<typeof makeError>[0] | undefined
+  /** Optional custom hook invoked before accepting `core.events.append`; return an error code to reject. */
+  onAppend: ((sessionId: string, events: SessionEventDraft[]) => Parameters<typeof makeError>[0] | undefined) | undefined
   /** Pretend to be an older hub that returns no resume cursors (node must re-send; dedupe is by source). */
   omitCursors = false
   /** Durable `node_rev` watermark this hub reports in `core.hello` (a restarted node must adopt it). */
@@ -91,6 +93,13 @@ export class FakeHub {
             this.failNextAppendWith = undefined
             fail(code, 'injected transient error')
             return
+          }
+          if (this.onAppend !== undefined) {
+            const errCode = this.onAppend(params.sessionId, params.events as SessionEventDraft[])
+            if (errCode !== undefined) {
+              fail(errCode, 'injected append error')
+              return
+            }
           }
           const list = this.events.get(params.sessionId) ?? []
           let accepted = 0, dup = 0

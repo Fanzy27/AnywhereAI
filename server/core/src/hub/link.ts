@@ -113,6 +113,13 @@ export class DeviceLink {
     else p.reject(new ProtocolError(f.error.code as ProtocolError['code'], f.error.message, f.error.details))
   }
 
+  private pendingConnectReconcile: {
+    deviceId: string
+    bootChanged: boolean
+    activeSessions?: ParamsOf<'core.hello'>['node']['activeSessions']
+    pendingOutboxSessions?: ParamsOf<'core.hello'>['node']['pendingOutboxSessions']
+  } | undefined
+
   private onNotification(f: NotificationFrame): void {
     if (!this.deviceId) return
     const n = parseNotification(f, 'device_to_hub')
@@ -122,6 +129,12 @@ export class DeviceLink {
       this.hub.store.setQueue(did, n.value.params as Parameters<typeof this.hub.store.setQueue>[1]).catch((e: Error) => this.log.warn({ err: e.message }, 'queue.update rejected'))
     } else if (n.value.method === 'core.presence.update') {
       this.hub.setPresence(did, (n.value.params as { presence: unknown }).presence)
+    } else if (n.value.method === 'core.outbox.drained') {
+      const p = n.value.params as { sessionIds?: string[] }
+      void this.hub.reconcileRunningSessionsForDevice(did, {
+        trigger: 'outbox_drained',
+        ...(Array.isArray(p.sessionIds) && p.sessionIds.length > 0 ? { sessionIds: p.sessionIds } : {}),
+      }).catch(() => 0)
     }
   }
 
@@ -140,11 +153,31 @@ export class DeviceLink {
       this.sendOk(f.id, result)
       if (parsed.value.method === 'core.hello' && this.deviceId && !this.closed) {
         this.hub.emitDeviceOnline(this, this.deviceId)
+        const recon = this.pendingConnectReconcile
+        this.pendingConnectReconcile = undefined
+        if (recon) {
+          void this.hub.reconcileDeviceSessionsOnConnect(recon.deviceId, {
+            bootChanged: recon.bootChanged,
+            activeSessions: recon.activeSessions,
+            pendingOutboxSessions: recon.pendingOutboxSessions,
+          })
+        }
       }
     } catch (e) {
-      const pe = e instanceof ProtocolError ? e : new ProtocolError('E_INTERNAL', 'internal error')
-      if (!(e instanceof ProtocolError)) this.log.error({ err: (e as Error).stack, method: f.method }, 'unhandled request error')
-      else this.log.debug({ method: f.method, code: pe.code }, 'request failed')
+      const pgCode = e && typeof e === 'object' && typeof (e as { code?: unknown }).code === 'string'
+        ? (e as { code: string }).code
+        : undefined
+      const isPgEncodingError = pgCode === '22P05' || pgCode === '22021' || pgCode === '22P02'
+      const pe = e instanceof ProtocolError
+        ? e
+        : isPgEncodingError
+          ? new ProtocolError('E_VALIDATION', 'payload contains characters unsupported by storage encoding', { pgCode })
+          : new ProtocolError('E_INTERNAL', 'internal error')
+      if (!(e instanceof ProtocolError)) {
+        this.log.error({ err: (e as Error).stack, method: f.method, ...(pgCode ? { pgCode } : {}) }, 'unhandled request error')
+      } else {
+        this.log.debug({ method: f.method, code: pe.code }, 'request failed')
+      }
       this.sendError(f.id, pe.toObject())
     }
   }
@@ -246,7 +279,6 @@ export class DeviceLink {
     if (who.kind !== 'token' || who.role !== 'device') throw new ProtocolError('E_FORBIDDEN', 'a device token is required on the device link')
     // Read the PREVIOUS declaration before it is overwritten: `meta.bootId` identifies the device runtime process.
     const prevRow = (await this.hub.db.query<{ node_hello: unknown }>(`SELECT node_hello FROM devices WHERE id=$1`, [who.deviceId])).rows[0]
-    const wasOnline = this.hub.isOnline(who.deviceId)
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
     // A fresh connection's hello is authoritative: a restarted node starts its revision counter over.
@@ -254,20 +286,28 @@ export class DeviceLink {
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) clearTimeout(this.helloTimer)
     this.hub.attach(this, who.deviceId, { emitOnline: false })
-    // A device that reconnects after being offline with a DIFFERENT runtime boot cannot still be running a turn: the
-    // old host process (DSH/CLI) is gone. Finalize those turns instead of leaving the UI "running" forever.
-    if (!wasOnline && prevRow !== undefined) {
-      const prevBoot = (prevRow.node_hello as { meta?: Record<string, unknown> } | null | undefined)?.meta?.['bootId']
-      const nextBoot = (p.node as { meta?: Record<string, unknown> }).meta?.['bootId']
-      if (typeof nextBoot === 'string' && prevBoot !== nextBoot) {
-        const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted')
-        if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
-      }
+    // A device that reconnects with a DIFFERENT runtime boot cannot still be running an old in-flight live turn
+    // (even if the previous socket had not yet timed out and `wasOnline` was still true!).
+    // For older nodes lacking `activeSessions` / `node.sessions.status`, finalize immediately here; for modern nodes,
+    // `reconcileDeviceSessionsOnConnect` runs right after `sendOk` so we can distinguish normal completion (recovered
+    // from outbox / digest / native transcript) from abnormal crash/restart interruption.
+    const prevBoot = (prevRow?.node_hello as { meta?: Record<string, unknown> } | null | undefined)?.meta?.['bootId']
+    const nextBoot = (p.node as { meta?: Record<string, unknown> }).meta?.['bootId']
+    const bootChanged = prevRow !== undefined && typeof nextBoot === 'string' && prevBoot !== nextBoot
+    const pendingOutboxSet = new Set(p.node.pendingOutboxSessions ?? [])
+    if (bootChanged && p.node.activeSessions === undefined) {
+      const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted', { skipSessionIds: pendingOutboxSet })
+      if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
     }
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
     this.heartbeat.unref()
     const cursors = await this.hub.store.cursorsFor(who.deviceId)
-    void this.hub.reconcileExternalSessionsOnConnect(who.deviceId)
+    this.pendingConnectReconcile = {
+      deviceId: who.deviceId,
+      bootChanged,
+      activeSessions: p.node.activeSessions,
+      pendingOutboxSessions: p.node.pendingOutboxSessions,
+    }
     this.log.info({ deviceId: who.deviceId, node: p.client.name, sessions: cursors.length }, 'device hello')
     return {
       selectedVersion: selected, serverVersion: this.hub.serverVersion, features: negotiateFeatures(Object.values(FEATURES), p.features), deviceId: who.deviceId,

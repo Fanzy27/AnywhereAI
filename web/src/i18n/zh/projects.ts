@@ -2,6 +2,13 @@
 export default {
   "projects.sidebar.title": "项目",
   "projects.sidebar.keeper": "项目管家",
+  "projects.sidebar.keepersGroup": "项目管家",
+  "projects.sidebar.keepersGroupHint": "各项目的专属管家，点击直接进入对话",
+  "projects.sidebar.projectOwner": "所属项目：{name}",
+  "projects.sidebar.keepersShowMore": "展开其余 {n} 个项目管家",
+  "projects.sidebar.keepersShowLess": "收起部分项目管家",
+  "projects.sidebar.keepersMoreShort": "更多管家",
+  "projects.sidebar.keepersShowLessShort": "收起",
   "projects.sidebar.route": "路由",
   "projects.sidebar.otherSessions": "其他会话",
   "projects.sidebar.create": "创建新项目",

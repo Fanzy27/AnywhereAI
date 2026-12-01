@@ -85,8 +85,8 @@ export interface HubClient {
   provisionProjectBot?(agentId: string, projectId: string, signal?: AbortSignal): Promise<ProvisionProjectBotResult | undefined>
   /** Claim the next durable wake; `wake` is undefined when none is due. */
   nextWake(signal?: AbortSignal, targetAgentId?: string): Promise<{ wake?: WakeItem }>
-  /** Acknowledge a delivered wake (retry on failure, ack on success). */
-  ackWake(id: number, ok: boolean, error?: string, signal?: AbortSignal): Promise<void>
+  /** Acknowledge a delivered wake (retry on failure, ack on success; pass `defer: true` to re-queue without counting an attempt when the target session is busy). */
+  ackWake(id: number, ok: boolean, error?: string, signal?: AbortSignal, opts?: { defer?: boolean }): Promise<void>
   /** Poll the Core-owned daily journal schedule; returns a hidden prompt only for the run that is due. */
   dailyRun(signal?: AbortSignal): Promise<{ prompt?: string; date?: string }>
   /** The user's time zone from the Core proactivity settings; undefined when unreachable. */
@@ -135,11 +135,11 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
         }
       } catch { return {} }
     },
-    async ackWake(id, ok, error, signal) {
+    async ackWake(id, ok, error, signal, opts) {
       try {
         await fetchImpl(base + '/api/v1/chief/wakes/' + encodeURIComponent(String(id)) + '/ack', {
           method: 'POST', headers: { ...authHeaders(config.token), 'content-type': 'application/json' },
-          body: JSON.stringify({ ok, ...(error === undefined ? {} : { error }) }),
+          body: JSON.stringify({ ok, ...(error === undefined ? {} : { error }), ...(opts?.defer === true ? { defer: true } : {}) }),
           signal: signal === undefined ? AbortSignal.timeout(15_000) : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         })
       } catch { /* Core will redeliver after lease/attempts */ }

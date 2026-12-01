@@ -442,10 +442,24 @@ class ClaudeSession implements AdapterSession {
       this.dead = true
       clearTimeout(this.idleTimer)
       this.resolveIds(undefined)
+      for (const [reqId, fn] of this.pending) {
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+        fn(false, false)
+      }
+      this.pending.clear()
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
       const combined = [reason, tail].filter(Boolean).join(': ')
+      if (this.running) {
+        this.running = false
+        this.emitter.emit({
+          kind: 'turn_ended',
+          outcome: code === 0
+            ? { kind: 'completed' }
+            : { kind: 'failed', failure: 'runtime_exited', reason: clampChars(combined || `Claude exited (${String(code)})`, 8_000) },
+        })
+      }
       this.emitter.emit({ kind: 'exited', code, ...(combined ? { reason: clampChars(combined, 2_000) } : {}) })
     }
     child.stdin?.on('error', () => { this.dead = true })
@@ -980,10 +994,18 @@ class ClaudeSession implements AdapterSession {
 
   async close(): Promise<void> {
     clearTimeout(this.idleTimer)
+    const wasRunning = this.running
     this.dead = true
+    this.running = false
     this.resolveIds(undefined)
-    for (const fn of this.pending.values()) fn(false, false)
+    for (const [reqId, fn] of this.pending) {
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      fn(false, false)
+    }
     this.pending.clear()
+    if (wasRunning) {
+      this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+    }
     this.child = undefined
     const sup = this.supervised
     this.supervised = undefined

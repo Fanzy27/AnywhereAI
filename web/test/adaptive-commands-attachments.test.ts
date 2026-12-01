@@ -708,11 +708,32 @@ test('Unified composer modeControl deduplicates Plan Mode and resolves native de
   assert.equal(mc.resolveModeLabel(agyModes[3]!, tZh), '计划模式')
   assert.equal(mc.resolveModeLabel(agyModes[4]!, tEn), 'Turbo (Full access)')
 
-  // 9. permissionEngineOf resolves ACP dialect agents (Antigravity, Gemini) instead of collapsing to generic 'acp'
+  // 9. permissionEngineOf resolves ACP dialect agents (Antigravity, Cursor, CodeBuddy, Gemini) instead of collapsing to generic 'acp'
   const pl = await import(new URL('../src/features/chat/permissionLabel.ts', import.meta.url).href)
   assert.equal(pl.permissionEngineOf({ id: 'acp-antigravity', name: 'Antigravity', engine: { runtime: 'acp' } }), 'antigravity')
   assert.equal(pl.permissionEngineOf({ id: 'acp-gemini', name: 'Gemini CLI', engine: { runtime: 'acp' } }), 'gemini')
   assert.equal(pl.permissionEngineOf({ id: 'acp-other', name: 'Custom ACP', engine: { runtime: 'acp' } }), undefined)
+  assert.equal(pl.permissionEngineOf({ id: 'dev:cursor', name: 'Cursor Agent', runtime: 'acp:cursor', kind: 'cli' }), 'cursor')
+  assert.equal(pl.permissionEngineOf({ id: 'dev:antigravity', name: 'Antigravity', runtime: 'acp:antigravity', kind: 'cli' }), 'antigravity')
+  assert.equal(pl.permissionEngineOf({ id: 'dev:codebuddy', name: 'CodeBuddy', runtime: 'acp:codebuddy', kind: 'cli' }), 'codebuddy')
+  assert.equal(pl.permissionView({ engine: 'acp:cursor', tier: 'full' }).nativeMode, 'yolo')
+  assert.equal(pl.permissionView({ engine: 'acp:cursor', tier: 'write' }).nativeMode, 'agent')
+  assert.equal(pl.permissionView({ engine: 'acp:cursor', tier: 'read' }).nativeMode, 'plan')
+
+  // 10. Cursor native modes (`ask` Q&A, `plan`, `agent`, `yolo`) resolve cleanly in modeControl
+  const cursorModes = [
+    { id: 'ask', label: 'Ask', description: 'Q&A mode - no edits or command execution' },
+    { id: 'plan', label: 'Plan', description: 'Read-only mode for planning and designing before implementation' },
+    { id: 'agent', label: 'Agent', description: 'Full agent capabilities with tool access' },
+    { id: 'yolo', label: 'Full Access', description: 'Run tools and commands without approval prompts.' },
+  ]
+  assert.equal(mc.resolveModeLabel(cursorModes[0]!, tZh), '问答模式')
+  assert.equal(mc.resolveModeLabel(cursorModes[2]!, tZh), '代理模式')
+  assert.equal(mc.resolveModeLabel(cursorModes[2]!, tEn), 'Agent')
+  const cursorFull = mc.resolveComposerModeState({ hasRuntime: true, modes: cursorModes, planActive: false, showPlanControl: true, permissionTier: 'full', engine: 'cursor' })
+  assert.equal(cursorFull.activeModeId, 'yolo')
+  const cursorWrite = mc.resolveComposerModeState({ hasRuntime: true, modes: cursorModes, planActive: false, showPlanControl: true, permissionTier: 'write', engine: 'cursor' })
+  assert.equal(cursorWrite.activeModeId, 'agent')
 })
 
 test('Chat image attachment helpers: MIME inference, SVG safety, clipboard items fallback, and clear error limits', async () => {

@@ -8,7 +8,7 @@
  * and huge tool inputs) so a single oversized field can never cause the hub to reject a batch
  * with `E_VALIDATION` and silently drop approvals or tool arguments.
  */
-import { boundText, utf8ByteLength, type SessionEventDraft } from '@anywhereai/protocol'
+import { boundText, sanitizePgValue, utf8ByteLength, type SessionEventDraft } from '@anywhereai/protocol'
 
 const MAX_ID = 200
 const MAX_SHORT_TEXT = 2_000
@@ -53,7 +53,8 @@ function cleanRequiredId(v: unknown, fallback: string): string {
  * sanitized draft guaranteed to stay within `SessionEventDraftSchema` scalar/array caps.
  */
 export function sanitizeSessionEventDraft(draft: SessionEventDraft): SessionEventDraft {
-  const raw = draft as unknown as Record<string, unknown>
+  const pgClean = sanitizePgValue(draft)
+  const raw = pgClean as unknown as Record<string, unknown>
   let copy: Record<string, unknown> | undefined
   const set = (key: string, value: unknown): void => {
     if (copy === undefined) copy = { ...raw }

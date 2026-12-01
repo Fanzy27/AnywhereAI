@@ -3,7 +3,7 @@ import type { SessionState } from '@anywhereai/protocol'
 
 export interface DerivedState { turnActive: boolean; turnCount: number; pending: string[]; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow' | null }
 
-export interface DraftLike { kind: string; agentPath: string[]; requestId?: unknown; reason?: unknown; outcome?: unknown }
+export interface DraftLike { kind: string; agentPath: string[]; requestId?: unknown; reason?: unknown; outcome?: unknown; code?: unknown }
 
 export function extractTurnReason(e: DraftLike): 'done' | 'cancelled' | 'error' | 'overflow' | undefined {
   if (e.reason === 'done' || e.reason === 'cancelled' || e.reason === 'error' || e.reason === 'overflow') return e.reason
@@ -26,7 +26,12 @@ export function applyEvent(s: DerivedState, e: DraftLike): void {
       const r = extractTurnReason(e)
       if (r !== undefined) s.lastTurnReason = r
     } break
-    case 'exited': case 'released': if (root) { s.turnActive = false; s.pending = [] } break
+    case 'exited': case 'released': if (root) {
+      if (s.turnActive && e.kind === 'exited') {
+        s.lastTurnReason = e.code === 0 ? 'done' : 'error'
+      }
+      s.turnActive = false; s.pending = []
+    } break
     case 'app_request': if (typeof e.requestId === 'string' && !s.pending.includes(e.requestId) && s.pending.length < 100) s.pending.push(e.requestId); break
     case 'app_answered': case 'app_resolved': case 'app_request_cancelled':
       if (typeof e.requestId === 'string') s.pending = s.pending.filter((x) => x !== e.requestId)

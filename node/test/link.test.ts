@@ -227,3 +227,79 @@ test('link: transient append error retries while online without stalling outbox'
     assert.equal(hub.hellos.length, 1, 'recovered via scheduled flush retry without needing reconnect')
   } finally { await node.stop(); await hub.close() }
 })
+
+test('sanitizeSessionEventDraft and Outbox.load strip NUL bytes / lone surrogates while keeping literal \\\\u0000 snippets', () => {
+  const dirtyTool: SessionEventDraft = {
+    kind: 'tool_call_ended',
+    callId: 'c_vite',
+    result: 'ok',
+    content: [
+      { type: 'text', text: 'transforming (14) \u0000vite/preload-helper.js\uD83D' },
+      { type: 'text', text: 'const key = `${a}\\u0000${b}`' },
+    ],
+    sessionId: 'S_NUL',
+    agentPath: [],
+    receivedAt: 10,
+    source: { streamId: 'st', seq: 1, index: 0 },
+  }
+  const cleaned = sanitizeSessionEventDraft(dirtyTool) as Extract<SessionEventDraft, { kind: 'tool_call_ended' }>
+  assert.equal((cleaned.content?.[0] as { text: string }).text, 'transforming (14) vite/preload-helper.js\uFFFD')
+  assert.equal((cleaned.content?.[1] as { text: string }).text, 'const key = `${a}\\u0000${b}`')
+
+  // Simulate pre-existing poisoned outbox.jsonl on disk from before upgrade
+  const dir = tmp()
+  const file = join(dir, 'outbox.jsonl')
+  writeFileSync(file, JSON.stringify(dirtyTool) + '\n')
+  const loaded = new Outbox({ file })
+  assert.equal(loaded.size(), 1)
+  const batch = loaded.nextBatch(10)!
+  assert.equal(((batch.drafts[0] as Extract<SessionEventDraft, { kind: 'tool_call_ended' }>).content?.[0] as { text: string }).text, 'transforming (14) vite/preload-helper.js\uFFFD')
+  const onDisk = readFileSync(file, 'utf8')
+  assert.ok(!onDisk.includes('\\u0000vite'), 'rewritten outbox.jsonl on disk must no longer contain NUL escape')
+  assert.ok(onDisk.includes('\\\\u0000'), 'literal escaped \\\\u0000 in source snippet must stay preserved')
+})
+
+test('link: E_INTERNAL never head-of-line blocks sibling sessions and quarantines isolated poison to .dead.jsonl while preserving events during full outage', async () => {
+  const root = tmp(); const homeDir = join(root, 'home'); mkdirSync(homeDir); const stateDir = join(root, 'state'); mkdirSync(stateDir)
+  const hub = await FakeHub.start()
+  const node = new DeviceNode({
+    hubUrl: hub.url, stateDir, homeDir, store: fileTokenStore(join(stateDir, 'token.json')),
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'h'), vault: join(root, 'v'), workspace: join(root, 'w') } }),
+    device: { name: 'T', platform: 'linux', os: {}, app: { name: 'n', version: '1' } }, agents: [], backoff: { baseMs: 15, capMs: 40 },
+    outboxFlushStallMs: 60,
+  })
+  hub.pairCodes.add('code-hol-0001'); await node.link.pair('code-hol-0001')
+  try {
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1)
+
+    // 1. Poison event at idx=0 of S_POISON must NOT block S_SIBLING; once S_SIBLING proves hub healthy,
+    //    only the single poison event is quarantined to outbox.dead.jsonl and S_POISON's turn_ended still lands!
+    hub.onAppend = (_sid, evs) => (evs.some((e) => e.source?.seq === 621) ? 'E_INTERNAL' : undefined)
+    node.link.outbox.add({ kind: 'text_delta', text: 'poison-621', sessionId: 'S_POISON', agentPath: [], receivedAt: 1, source: { streamId: 'st-p', seq: 621, index: 0 } })
+    node.link.outbox.add({ kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: 'S_SIBLING', agentPath: [], receivedAt: 2, source: { streamId: 'st-s', seq: 1, index: 0 } } as SessionEventDraft)
+    node.link.outbox.add({ kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: 'S_POISON', agentPath: [], receivedAt: 3, source: { streamId: 'st-p', seq: 622, index: 0 } } as SessionEventDraft)
+    void node.link.flush()
+
+    await waitFor(() => hub.eventsOf('S_SIBLING').length === 1, 4000, 'sibling session flushes immediately past E_INTERNAL')
+    await waitFor(() => hub.eventsOf('S_POISON').some((e) => e.draft.kind === 'turn_ended') && node.link.outbox.size() === 0, 5000, 'poison quarantined and rest of S_POISON drained')
+    const deadText = readFileSync(join(stateDir, 'outbox.dead.jsonl'), 'utf8')
+    assert.match(deadText, /poison-621/)
+    assert.equal(hub.eventsOf('S_POISON').length, 1)
+
+    // 2. Full Hub outage (ALL appends return E_INTERNAL): ZERO events dropped/quarantined, outboxStalledMs advances,
+    //    and once Hub recovers all events flush cleanly!
+    hub.onAppend = () => 'E_INTERNAL'
+    node.link.emit(draft(1, 'S_OUTAGE_A', 'st-o'))
+    node.link.emit(draft(1, 'S_OUTAGE_B', 'st-o'))
+    await waitFor(() => node.link.outboxStalledMs('S_OUTAGE_A') >= 60, 4000, 'outbox stall clock advances while failing')
+    assert.equal(node.link.outbox.size(), 2, 'zero events dropped during hub-wide outage')
+    const deadAfterOutage = readFileSync(join(stateDir, 'outbox.dead.jsonl'), 'utf8')
+    assert.equal(deadAfterOutage, deadText, 'dead-letter must not grow during hub-wide outage')
+
+    // Recover hub -> both sessions drain cleanly and stall clears
+    hub.onAppend = undefined
+    await waitFor(() => hub.eventsOf('S_OUTAGE_A').length === 1 && hub.eventsOf('S_OUTAGE_B').length === 1 && node.link.outbox.size() === 0, 5000, 'outage events flush after recovery')
+    assert.equal(node.link.outboxStalledMs('S_OUTAGE_A'), 0)
+  } finally { await node.stop(); await hub.close() }
+})

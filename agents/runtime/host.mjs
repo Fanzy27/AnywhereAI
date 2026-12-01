@@ -19,7 +19,7 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
-import { sendPromptWithAttachments } from './host-attachments.mjs'
+import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
 import { createHostMcpSyncController } from './mcp-sync.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
@@ -65,11 +65,17 @@ const vault=process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_
 const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set(),pendingObserve=new Map()
 let runningApp, bootStage = 'profile'
 const emit=message=>{if(process.connected)process.send(message)}
-const requestObserve=(payload,timeoutMs=8000)=>{
+const requestObserve=(payload,timeoutMs=12000)=>{
   if(!process.connected)return Promise.resolve({ok:true,skipped:true})
   const requestId=randomUUID()
   return new Promise(resolve=>{
-    const timer=setTimeout(()=>{pendingObserve.delete(requestId);resolve({ok:true,timedOut:true})},timeoutMs)
+    const timer=setTimeout(()=>{
+      pendingObserve.delete(requestId)
+      const hasWrites=Array.isArray(payload?.writes)&&payload.writes.length>0
+      resolve(hasWrites
+        ? {ok:false,timedOut:true,code:'E_VAULT_SYNC_TIMEOUT',paths:payload.writes.map(w=>w?.path).filter(Boolean),feedback:'[Anywhere 文档同步超时] 本次 Vault 文档写入同步超时，尚未确认生效，请先重新读取文档确认当前内容后再重试。'}
+        : {ok:true,timedOut:true})
+    },timeoutMs)
     timer.unref?.()
     pendingObserve.set(requestId,{resolve,timer})
     emit({type:'vault-observation',requestId,...payload})
@@ -698,8 +704,9 @@ if (role === 'agent') {
       const errMsg=error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)
       const errDetails=error!==null&&typeof error==='object'&&error.details!==null&&typeof error.details==='object'&&!Array.isArray(error.details)?error.details:undefined
       console.error(JSON.stringify({level:'error',code:'E_CHIEF_COMMAND_FAILED',method:message.method,name:error instanceof Error?error.name:'Error',reason:errMsg,...(errDetails?{details:errDetails}:{})}))
-      // A runtime-level, platform-known code (E_CONFLICT for a duplicate Bot name, E_VALIDATION for DS-Bot refusal) travels to the hub as-is.
-      const code = error!==null&&typeof error==='object'&&typeof error.code==='string'&&/^E_[A-Z0-9_]+$/.test(error.code)?error.code:'E_CHIEF_COMMAND_FAILED'
+      // A runtime-level, platform-known code (E_CONFLICT for a duplicate Bot name, E_VALIDATION for DS-Bot refusal,
+      // E_SESSION_NOT_FOUND / E_INPUT_REJECTED for mapped DSH RemoteErrors) travels to the hub as-is.
+      const code = mapDshCommandErrorCode(error, 'E_CHIEF_COMMAND_FAILED')
       emit({type:'response',id:message.id,error:code,...(code!=='E_CHIEF_COMMAND_FAILED'&&errMsg&&errMsg!==code?{errorMessage:errMsg}:{}),...(code!=='E_CHIEF_COMMAND_FAILED'&&errDetails?{errorDetails:errDetails}:{})})
     }
   })

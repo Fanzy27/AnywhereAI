@@ -9,6 +9,7 @@ import {
   commandsForAcpSpec,
   extraSearchDirsForAcp,
   getAcpAgentSpec,
+  probeAcpAuthStatus,
   specFromCustomAcp,
   type AcpAgentSpec,
   type AcpInteropInfo,
@@ -28,6 +29,7 @@ export interface ScannedAcpAgent {
   installed: boolean
   path?: string
   version?: string
+  signedIn?: 'yes' | 'no' | 'unknown'
   transport: 'acp'
   custom?: boolean
   loginHint?: string
@@ -122,11 +124,15 @@ export async function scanInstalledAcpAgents(opts: {
       }
       if (!resolved) return base
       const probed = await probeAcpInstall(resolved.path, spec.custom)
+      const signedIn = probed.installed
+        ? await probeAcpAuthStatus(spec, resolved.path, { ...(spec.env ? { env: spec.env } : {}) })
+        : 'unknown'
       return {
         ...base,
         installed: probed.installed,
         path: resolved.path,
         ...(probed.version ? { version: probed.version.slice(0, 200) } : {}),
+        ...(probed.installed && signedIn !== 'unknown' ? { signedIn } : {}),
       }
     }),
   )

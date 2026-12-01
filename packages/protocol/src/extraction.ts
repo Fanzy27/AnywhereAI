@@ -224,6 +224,111 @@ export const AcceptanceDocLinkSchema = z
   .strict()
 export type AcceptanceDocLink = z.infer<typeof AcceptanceDocLinkSchema>
 
+/** Device-hosted read-only deliverable file attached to an acceptance card (path not limited to the Vault). */
+export const AcceptanceFileLinkSchema = z
+  .object({
+    deviceId: Id,
+    deviceName: z.string().max(200).optional(),
+    path: z.string().min(1).max(4000),
+    title: z.string().max(200).optional(),
+    description: z.string().max(500).optional(),
+    mimeType: z.string().max(120).optional(),
+  })
+  .strict()
+export type AcceptanceFileLink = z.infer<typeof AcceptanceFileLinkSchema>
+
+/** Clickable http(s) URL attached to an acceptance card (including local deployed sites such as http://localhost:3000). */
+export const AcceptanceUrlLinkSchema = z
+  .object({
+    url: z.string().min(1).max(4000),
+    title: z.string().max(200).optional(),
+    description: z.string().max(500).optional(),
+  })
+  .strict()
+export type AcceptanceUrlLink = z.infer<typeof AcceptanceUrlLinkSchema>
+
+/** Inline previewable image/screenshot attached to an acceptance card (device file, Hub attachment, or http(s) URL). */
+export const AcceptanceImageSchema = z
+  .object({
+    deviceId: Id.optional(),
+    deviceName: z.string().max(200).optional(),
+    path: z.string().min(1).max(4000).optional(),
+    attachmentId: Id.optional(),
+    url: z.string().min(1).max(4000).optional(),
+    title: z.string().max(200).optional(),
+    caption: z.string().max(500).optional(),
+    mimeType: z.string().max(120).optional(),
+  })
+  .strict()
+  .refine((v) => Boolean((v.deviceId && v.path) || v.attachmentId || v.url), {
+    message: 'image requires (deviceId + path), attachmentId, or url',
+  })
+export type AcceptanceImage = z.infer<typeof AcceptanceImageSchema>
+
+const SOURCE_CODE_EXTS: ReadonlySet<string> = new Set([
+  '.ts', '.tsx', '.mts', '.cts',
+  '.js', '.jsx', '.mjs', '.cjs',
+  '.py', '.pyw', '.pyi',
+  '.go', '.rs', '.java', '.kt', '.kts', '.swift',
+  '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.cs', '.m', '.mm',
+  '.rb', '.php', '.scala', '.dart', '.lua', '.r',
+  '.sh', '.bash', '.zsh', '.fish', '.ps1', '.bat', '.cmd',
+  '.sql', '.css', '.scss', '.sass', '.less',
+  '.vue', '.svelte', '.astro',
+  '.sol', '.zig', '.nim', '.ex', '.exs', '.erl', '.clj', '.cljs', '.hs', '.ml', '.fs',
+  '.proto', '.graphql', '.gql', '.tf', '.hcl',
+])
+
+const SOURCE_CODE_NAMES: ReadonlySet<string> = new Set([
+  'dockerfile', 'makefile', 'cmakelists.txt', 'justfile', 'rakefile', 'gemfile',
+])
+
+/** True when a path looks like source code (not recommended as an end-user acceptance deliverable). */
+export function isSourceCodeFilePath(rawPath: string): boolean {
+  const clean = rawPath.split(/[?#]/)[0] ?? rawPath
+  const name = clean.slice(Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\')) + 1)
+  if (!name) return false
+  const lower = name.toLowerCase()
+  if (SOURCE_CODE_NAMES.has(lower)) return true
+  const dot = lower.lastIndexOf('.')
+  if (dot <= 0) return false
+  return SOURCE_CODE_EXTS.has(lower.slice(dot))
+}
+
+export const AcceptanceTodoLinkSchema = z
+  .object({
+    todoId: z.string().min(1).max(120),
+    docPath: z.string().min(1).max(400),
+    text: z.string().max(500).optional(),
+  })
+  .strict()
+export type AcceptanceTodoLink = z.infer<typeof AcceptanceTodoLinkSchema>
+
+export const AcceptanceCompletedTodoSchema = z
+  .object({
+    todoId: z.string().min(1).max(120),
+    docPath: z.string().min(1).max(400),
+    changesetId: z.string().min(1).max(120).optional(),
+    completedAt: EpochMs,
+  })
+  .strict()
+export type AcceptanceCompletedTodo = z.infer<typeof AcceptanceCompletedTodoSchema>
+
+export const InboxCardKindSchema = z.enum(['acceptance', 'blocker'])
+export type InboxCardKind = z.infer<typeof InboxCardKindSchema>
+
+export const BlockerKindSchema = z.enum(['credential', 'permission', 'decision', 'input'])
+export type BlockerKind = z.infer<typeof BlockerKindSchema>
+
+export const InboxInputOptionSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    label: z.string().min(1).max(500),
+    hint: z.string().max(1000).optional(),
+  })
+  .strict()
+export type InboxInputOption = z.infer<typeof InboxInputOptionSchema>
+
 export const AcceptanceReplySchema = z
   .object({
     id: z.string().min(1).max(120),
@@ -238,11 +343,18 @@ export type AcceptanceReply = z.infer<typeof AcceptanceReplySchema>
 export const AcceptanceStatus = z.enum(['pending', 'accepted', 'rejected'])
 export const AcceptanceSchema = looseObject({
   id: Id,
+  cardKind: InboxCardKindSchema.optional(),
+  blockerKind: BlockerKindSchema.optional(),
   proposalId: Id.optional(),
   taskId: Id.optional(),
   status: AcceptanceStatus,
   title: z.string().max(500).optional(),
   context: z.string().max(8000).optional(),
+  actionNeeded: z.string().max(4000).optional(),
+  usageHint: z.string().max(4000).optional(),
+  options: z.array(InboxInputOptionSchema).max(20).optional(),
+  allowCustomInput: z.boolean().optional(),
+  sensitiveInput: z.boolean().optional(),
   criteria: z.array(z.string().max(2000)).max(50).optional(),
   summary: z.string().max(20000).optional(),
   diff: z.json().optional(),
@@ -254,6 +366,11 @@ export const AcceptanceSchema = looseObject({
   sessionId: Id.optional(),
   sessionTitle: z.string().max(500).optional(),
   docs: z.array(AcceptanceDocLinkSchema).max(20).optional(),
+  files: z.array(AcceptanceFileLinkSchema).max(30).optional(),
+  links: z.array(AcceptanceUrlLinkSchema).max(20).optional(),
+  images: z.array(AcceptanceImageSchema).max(20).optional(),
+  todos: z.array(AcceptanceTodoLinkSchema).max(20).optional(),
+  completedTodos: z.array(AcceptanceCompletedTodoSchema).max(20).optional(),
   ownerAgentId: Id.optional(),
   ownerSessionId: Id.optional(),
   ownerName: z.string().max(200).optional(),
@@ -382,5 +499,7 @@ export const AcceptanceDecision = z.object({
   action: z.enum(['accept', 'reject', 'reply']),
   reason: z.string().max(2000).optional(),
   note: z.string().max(2000).optional(),
+  /** Optional chosen preset option id/label for blocker/user-input cards (`cardKind === 'blocker'`). */
+  optionId: z.string().max(120).optional(),
 })
 export type AcceptanceDecisionInput = z.infer<typeof AcceptanceDecision>

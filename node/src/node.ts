@@ -11,6 +11,7 @@ import {
   ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
+  type LiveSessionReport, type SessionStatusReport,
   NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp,
   BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, BUILTIN_MONITOR_BOT_NAME, BUILTIN_REPORTER_BOT_NAME,
   type NodeMcpSyncParams, type NodeMcpSyncResult, type EffectiveMcpMount,
@@ -72,8 +73,9 @@ export interface DiscoveryRoots {
   autoSync?: boolean
   /**
    * When `true`, auto-sync pre-existing sessions immediately on first install (used by legacy fixture tests).
-   * Defaults to `false`: first install records a baseline without auto-importing old unimported sessions, then
-   * auto-imports all newly created sessions AND any old sessions that receive new turns (full history import).
+   * Defaults to `false`: first install / first agent connect records a baseline without auto-importing
+   * pre-existing sessions (unselected historical sessions are never auto-imported unless manually imported),
+   * while brand-new sessions created afterwards are automatically full-imported and synced.
    */
   includePreexisting?: boolean
   /** Mirror AnywhereAI Codex sessions into `codexDesktop` (`~/.codex`) safely (rollouts + SQLite index only; never touches config.toml/auth.json). */
@@ -165,6 +167,8 @@ export interface DeviceNodeOptions {
   /** Optional built-in monitor/reporter agent IDs for defense-in-depth MCP sync filtering. */
   monitorAgentId?: string | undefined
   reporterAgentId?: string | undefined
+  /** How long a stalled online outbox may suppress `node.sessions.status` terminal fallback (default 120_000 ms). */
+  outboxFlushStallMs?: number
 }
 
 const PREFIXED_REVISION_RE = /^(.*)-(\d+)$/
@@ -367,6 +371,9 @@ const WORKSPACE_BROWSE_LIMIT = 2_000
 /** Breadcrumb chain bound of the same schema. */
 const WORKSPACE_CRUMBS_LIMIT = 100
 
+/** After this long failing to flush while online, `node.sessions.status` stops reporting `flushing` and falls back to authoritative digest/transcript state. */
+const OUTBOX_FLUSH_STALL_FALLBACK_MS = 120_000
+
 export class DeviceNode {
   readonly link: HubLink
   readonly leases: LeaseStore
@@ -466,6 +473,9 @@ export class DeviceNode {
       // A node's own revision restarts at 1 per process; adopt the hub's watermark so a later hello update (a new Bot,
       // a capability change) is not silently dropped as stale by the hub's monotonic `node_rev` gate.
       onHello: (res) => { if (typeof res.nodeRevision === 'number' && res.nodeRevision >= this.revision) this.revision = res.nodeRevision + 1 },
+      onOutboxDrained: (sessionIds) => {
+        this.link.notify('core.outbox.drained', { sessionIds: sessionIds.slice(0, 500), at: Date.now() })
+      },
     })
     this.localSources = new LocalSourceManager({
       push: (params) => this.link.request('core.source.push', params),
@@ -483,9 +493,9 @@ export class DeviceNode {
     const out: AgentDecl[] = []
     for (const a of this.o.agents) {
       const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
-      if (d.found) await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
+      if (d.found && d.signedIn !== 'no') await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
       // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
-      const cat = d.found ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
+      const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
       const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
       out.push({
         id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
@@ -549,6 +559,22 @@ export class DeviceNode {
       canSwitch: info.canSwitch, source: info.source,
     }
     this.catalogCache.set(agentId, { at: Date.now(), catalog })
+    // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
+    if (catalog.models.length > 0) {
+      const prev = this.agentDecls.find((d) => d.id === agentId)
+      if (prev && prev.state === 'needs_login') {
+        const nextModel = catalog.model ?? catalog.models[0]?.id
+        this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
+          ...d,
+          state: 'ready',
+          ...(nextModel ? { engine: { ...d.engine, model: nextModel } } : {}),
+        })
+        this.revision++
+        if (this.link.state() === 'online') {
+          void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+        }
+      }
+    }
     return catalog
   }
   private agentDecls: AgentDecl[] = []
@@ -592,6 +618,36 @@ export class DeviceNode {
     if (this.link.state() === 'online') this.link.notify('core.presence.update', { presence: this.presence() })
   }
 
+  private activeSessionReports(): LiveSessionReport[] {
+    const out: LiveSessionReport[] = []
+    const seen = new Set<string>()
+    for (const r of this.recs.values()) {
+      const st = r.session?.state()
+      const pend = r.session?.pendingRequests() ?? 0
+      if (st === 'running' || pend > 0) {
+        seen.add(r.meta.id)
+        out.push({
+          sessionId: r.meta.id,
+          state: pend > 0 ? 'waiting_user' : 'running',
+          ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}),
+          startedBy: r.meta.startedBy,
+          ...(pend > 0 ? { pendingRequests: pend } : {}),
+        })
+      }
+    }
+    for (const entry of this.activeExternalSessions.values()) {
+      if (seen.has(entry.meta.id)) continue
+      seen.add(entry.meta.id)
+      out.push({
+        sessionId: entry.meta.id,
+        state: entry.state,
+        ...(entry.meta.engineRef ? { engineRef: entry.meta.engineRef } : {}),
+        startedBy: entry.meta.startedBy,
+      })
+    }
+    return out.slice(0, 500)
+  }
+
   buildHello(): NodeHello {
     const l = this.o.locations
     return {
@@ -605,6 +661,8 @@ export class DeviceNode {
       },
       revision: this.revision,
       workspaceDefaults: this.workspaceDefaults(),
+      activeSessions: this.activeSessionReports(),
+      pendingOutboxSessions: this.link.outbox.sessionIds(500),
       meta: { ...(this.o.nodeMeta ?? {}), capabilities: [...new Set([...(this.o.capabilities ?? []), 'terminal'])], node: 'anywhereai-node/0.1.0', bootId: this.bootId },
     }
   }
@@ -917,12 +975,45 @@ export class DeviceNode {
       const bestTitle = (!rawTitle || rawTitle === '(untitled)')
         ? (agyMeta?.title ?? (cached?.title && cached.title !== '(untitled)' ? cached.title : undefined))
         : rawTitle
-      // Record the session's real `lastAt` (never wall-clock `Date.now()`, which could sit ahead of
-      // 1-second-resolution transcript timestamps and suppress the immediately-following turn).
-      if (batch.lastAt !== undefined) {
-        this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
-      } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
-        this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+      // Record the session's real `lastAt` ONLY once the full transcript reached EOF and is no longer actively running
+      // (never advance `syncedLastAt` on an intermediate `hasMore: true` page or mid-turn `inProgress: true` snapshot,
+      // otherwise an interrupted multi-page sync could skip importing pages 2..N!).
+      if (!batch.hasMore && batch.inProgress !== true) {
+        if (batch.lastAt !== undefined) {
+          this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
+        } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
+          this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+        }
+      }
+      // Track any external session imported while still `inProgress: true` so DeviceNode actively watches
+      // for its `running -> idle` transition even after a restart or lazy snapshot pull.
+      const extKey = `${agent.id}\u0000${p.engineRef}`
+      if (batch.inProgress === true) {
+        const extState: 'running' | 'waiting_user' = batch.externalState === 'waiting_user' ? 'waiting_user' : 'running'
+        const prevEntry = this.activeExternalSessions.get(extKey)
+        const baseMeta: SessionMeta = prevEntry?.meta ?? cached ?? {
+          id: p.sessionId,
+          agentId: agent.id,
+          deviceId: this.localId,
+          title: bestTitle ?? '',
+          titleSource: bestTitle ? 'engine' : 'default',
+          ...(bestCwd ? { cwd: bestCwd } : {}),
+          engineRef: p.engineRef,
+          state: extState,
+          startedBy: 'device',
+          writes: false,
+          lastAt: batch.lastAt ?? Date.now(),
+        }
+        this.activeExternalSessions.set(extKey, {
+          ...prevEntry,
+          meta: { ...baseMeta, id: p.sessionId, state: extState, ...(bestTitle ? { title: bestTitle } : {}), ...(bestCwd ? { cwd: bestCwd } : {}) },
+          state: extState,
+          lastAt: Math.max(prevEntry?.lastAt ?? 0, batch.lastAt ?? 0) || Date.now(),
+        })
+        this.reconcileActiveExternalWatchers()
+      } else if (batch.inProgress === false && this.activeExternalSessions.has(extKey)) {
+        this.activeExternalSessions.delete(extKey)
+        this.reconcileActiveExternalWatchers()
       }
       return sanitizeImportedBatch({
         ...batch,
@@ -1049,6 +1140,405 @@ export class DeviceNode {
       hasMore: false,
       truncated: false,
     })
+  }
+
+  /**
+   * Read-only local disk probe of a native transcript/store (Claude JSONL, Codex rollout, Antigravity JSONL + SQLite,
+   * Gemini, OpenCode) without spawning any CLI process. Used by `node.sessions.status` to distinguish a genuinely
+   * running external turn from a finished (completed) or abnormally interrupted turn and recover any missed final reply.
+   */
+  private probeLocalTranscriptStatus(
+    agent: AgentEntry | undefined,
+    agentId: string | undefined,
+    engineRef: string,
+    sessionId: string,
+  ): {
+    inProgress: boolean
+    externalState?: 'idle' | 'running' | 'waiting_user' | undefined
+    outcome?: 'completed' | 'aborted' | 'failed' | undefined
+    endedAt?: number | undefined
+    replyText?: string | undefined
+    turnCount: number
+    file?: string | undefined
+  } | undefined {
+    if (this.o.remoteDiscovery) return undefined
+    const d = this.o.discovery
+    const kind = agent?.adapter.kind ?? agentId ?? ''
+    const id = agent?.id ?? agentId ?? ''
+    const opts = { sessionId, engineRef, includeAll: true }
+    let batch: ImportedHistoryBatch | undefined
+    let file: string | undefined
+    try {
+      if ((kind === 'claude' || id === 'claude' || id === 'claude-acp') && d?.claude) {
+        file = findClaudeTranscriptFile(d.claude, engineRef)
+        if (file) batch = importClaudeTranscript(file, opts)
+      }
+      if (!batch && (kind === 'codex' || id === 'codex' || id === 'codex-acp')) {
+        for (const root of [d?.codex, d?.codexDesktop].filter((r): r is string => Boolean(r))) {
+          const hit = findCodexRolloutFile(root, engineRef)
+          if (hit) {
+            file = hit
+            batch = importCodexRollout(hit, opts)
+            break
+          }
+        }
+      }
+      if (!batch) {
+        const home = d?.homeDir ?? this.o.homeDir
+        if (home && id) {
+          const hit = findNativeAcpTranscriptFile(home, id, engineRef)
+          if (hit) {
+            file = hit.file
+            if (hit.kind === 'claude') batch = importClaudeTranscript(hit.file, opts)
+            else if (hit.kind === 'antigravity') batch = importAntigravityTranscript(hit.file, opts)
+            else if (hit.kind === 'gemini') batch = importGeminiTranscript(hit.file, opts)
+            else if (hit.kind === 'opencode-dir') batch = importOpenCodeStoreTranscript(hit.file, engineRef, opts)
+            else batch = importSimpleRoleJsonlTranscript(hit.file, opts)
+          }
+        }
+      }
+    } catch {
+      return undefined
+    }
+    if (!batch) return undefined
+
+    let turnCount = 0
+    let lastOutcome: 'completed' | 'aborted' | 'failed' | undefined
+    let lastEndedAt: number | undefined
+    let tailText = ''
+    for (const ev of batch.events) {
+      if (Array.isArray(ev.agentPath) && ev.agentPath.length > 0) continue
+      if (ev.kind === 'turn_started' || ev.kind === 'user_message' || ev.kind === 'tool_call_started') {
+        tailText = ''
+      } else if (ev.kind === 'text_delta' && typeof (ev as { text?: unknown }).text === 'string') {
+        tailText += (ev as { text: string }).text
+      } else if (ev.kind === 'message' && (ev as { role?: unknown }).role === 'agent' && typeof (ev as { text?: unknown }).text === 'string') {
+        tailText = (ev as { text: string }).text
+      } else if (ev.kind === 'turn_ended') {
+        turnCount++
+        const o = (ev as { outcome?: { kind?: unknown } }).outcome
+        lastOutcome = o?.kind === 'aborted' ? 'aborted' : o?.kind === 'failed' ? 'failed' : 'completed'
+        if (typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0) {
+          lastEndedAt = ev.receivedAt
+        }
+      }
+    }
+    const trimmedReply = tailText.trim()
+    return {
+      inProgress: batch.inProgress === true,
+      externalState: batch.externalState,
+      ...(lastOutcome ? { outcome: lastOutcome } : {}),
+      ...(lastEndedAt !== undefined ? { endedAt: lastEndedAt } : batch.lastAt !== undefined ? { endedAt: batch.lastAt } : {}),
+      ...(trimmedReply ? { replyText: trimmedReply.slice(0, 32_000) } : {}),
+      turnCount,
+      ...(file ? { file } : {}),
+    }
+  }
+
+  /**
+   * Read-only authoritative status report for Hub reconnect/periodic reconciliation (`node.sessions.status`).
+   * Checks outbox, live in-memory adapters, durable device digest ledger, and native on-disk transcripts.
+   */
+  async handleSessionsStatus(p: ParamsOf<'node.sessions.status'>): Promise<ResultOf<'node.sessions.status'>> {
+    const statuses: SessionStatusReport[] = []
+    for (const q of p.sessions) {
+      const sid = q.sessionId
+      const outboxPending = this.link.outbox.countForSession(sid)
+
+      const r = this.recs.get(sid)
+      let parsedAgentId = q.agentId ?? r?.meta.agentId
+      let parsedEngineRef = q.engineRef ?? r?.meta.engineRef
+      if ((!parsedAgentId || !parsedEngineRef) && sid.startsWith('dev:')) {
+        const secondColon = sid.indexOf(':', 4)
+        if (secondColon > 4 && secondColon < sid.length - 1) {
+          parsedAgentId ??= sid.slice(4, secondColon)
+          parsedEngineRef ??= sid.slice(secondColon + 1)
+        }
+      }
+      const agent = parsedAgentId ? this.o.agents.find((a) => a.id === parsedAgentId) : r?.agent
+
+      // Helper to read the latest durable turn captured on disk by DeviceNode's DigestLedger.
+      const digestMatch = (): {
+        outcome: 'completed' | 'aborted' | 'failed'
+        endedAt: number
+        replyText?: string
+        turnCount: number
+      } | undefined => {
+        const entries = this.digest.forSession(sid)
+        const last = entries[entries.length - 1]
+        if (!last) return undefined
+        const devTurnCount = this.digest.turnCount(sid)
+        const newerByTurn = q.turnCount !== undefined && devTurnCount > q.turnCount
+        const newerByTime = q.lastAt !== undefined && (last.endedAt ?? 0) >= q.lastAt - 5_000
+        if (q.turnCount !== undefined && q.lastAt !== undefined && !newerByTurn && !newerByTime) return undefined
+        const outcome: 'completed' | 'aborted' | 'failed' =
+          last.outcome === 'done' ? 'completed' : last.outcome === 'failed' ? 'failed' : 'aborted'
+        return {
+          outcome,
+          endedAt: last.endedAt ?? Date.now(),
+          ...(last.replyText && last.replyText.trim() ? { replyText: last.replyText.trim().slice(0, 32_000) } : {}),
+          turnCount: devTurnCount,
+        }
+      }
+
+      // 1. Live in-memory adapter runtime is the primary authority when actively running or awaiting user input.
+      if (r?.session !== undefined && r.session.state() !== 'closed') {
+        const pend = r.session.pendingRequests()
+        const st = r.session.state()
+        const ref = r.session.engineRef() ?? parsedEngineRef
+        if (pend > 0) {
+          if (outboxPending > 0) void this.link.flush()
+          statuses.push({
+            sessionId: sid,
+            state: 'waiting_user',
+            source: 'runtime',
+            pendingRequests: pend,
+            ...(outboxPending > 0 ? { outboxPending } : {}),
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
+        if (st === 'running') {
+          if (outboxPending > 0) void this.link.flush()
+          statuses.push({
+            sessionId: sid,
+            state: 'running',
+            source: 'runtime',
+            ...(outboxPending > 0 ? { outboxPending } : {}),
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
+        // If runtime is idle while terminal events are still queued in outbox, wait for flush before reconciling —
+        // unless the outbox flush for this session has been stalled while online beyond the grace window.
+        if (outboxPending > 0) {
+          void this.link.flush()
+          const stallLimit = this.o.outboxFlushStallMs ?? OUTBOX_FLUSH_STALL_FALLBACK_MS
+          if (this.link.outboxStalledMs(sid) < stallLimit) {
+            statuses.push({
+              sessionId: sid,
+              state: 'flushing',
+              source: 'outbox',
+              outboxPending,
+              ...(ref ? { engineRef: ref } : {}),
+            })
+            continue
+          }
+        }
+        // Adapter is explicitly idle on device while Hub still thinks it is running/waiting!
+        // Check both durable device digest and native on-disk transcript (picking whichever reflects the latest turn).
+        const dm = digestMatch()
+        const tx = ref ? this.probeLocalTranscriptStatus(agent, parsedAgentId, ref, sid) : undefined
+        if (tx?.inProgress) {
+          const extState: 'running' | 'waiting_user' = tx.externalState === 'waiting_user' ? 'waiting_user' : 'running'
+          statuses.push({
+            sessionId: sid,
+            state: extState,
+            source: 'external',
+            ...(ref ? { engineRef: ref } : {}),
+            hasExternalTranscript: true,
+          })
+          continue
+        }
+        const txNewer = Boolean(tx && !tx.inProgress && tx.outcome && (!dm || (tx.endedAt ?? 0) > dm.endedAt || (!dm.replyText && Boolean(tx.replyText))))
+        if (txNewer && tx && tx.outcome) {
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'transcript',
+            outcome: tx.outcome,
+            ...(tx.endedAt !== undefined ? { endedAt: tx.endedAt } : {}),
+            ...(tx.replyText ? { replyText: tx.replyText } : {}),
+            digestTurnCount: tx.turnCount,
+            ...(ref ? { engineRef: ref } : {}),
+            hasExternalTranscript: true,
+          })
+          continue
+        }
+        if (dm) {
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'digest',
+            outcome: dm.outcome,
+            endedAt: dm.endedAt,
+            ...(dm.replyText ? { replyText: dm.replyText } : {}),
+            digestTurnCount: dm.turnCount,
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
+        if (tx && !tx.inProgress && tx.outcome) {
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'transcript',
+            outcome: tx.outcome,
+            ...(tx.endedAt !== undefined ? { endedAt: tx.endedAt } : {}),
+            ...(tx.replyText ? { replyText: tx.replyText } : {}),
+            digestTurnCount: tx.turnCount,
+            ...(ref ? { engineRef: ref } : {}),
+            hasExternalTranscript: true,
+          })
+          continue
+        }
+        if (r.lastCrashExit) {
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'runtime',
+            outcome: 'failed',
+            reason: r.lastCrashExit.reason ?? `exit ${String(r.lastCrashExit.code ?? 'unknown')}`,
+            endedAt: r.lastCrashExit.at,
+            ...(ref ? { engineRef: ref } : {}),
+          })
+          continue
+        }
+        statuses.push({
+          sessionId: sid,
+          state: 'idle',
+          source: 'runtime',
+          outcome: 'aborted',
+          reason: 'runtime_idle_without_turn_end',
+          ...(ref ? { engineRef: ref } : {}),
+        })
+        continue
+      }
+
+      // 2. Runtime is absent/closed, but outbox still has unflushed events (e.g. offline turn_ended): let it drain first,
+      //    unless the outbox flush for this session has been stalled while online beyond the grace window.
+      if (outboxPending > 0) {
+        void this.link.flush()
+        const stallLimit = this.o.outboxFlushStallMs ?? OUTBOX_FLUSH_STALL_FALLBACK_MS
+        if (this.link.outboxStalledMs(sid) < stallLimit) {
+          statuses.push({ sessionId: sid, state: 'flushing', source: 'outbox', outboxPending })
+          continue
+        }
+      }
+
+      // 2. No live adapter in memory: check native on-disk transcript (external apps, resumed sessions, post-restart).
+      if (parsedEngineRef) {
+        const tx = this.probeLocalTranscriptStatus(agent, parsedAgentId, parsedEngineRef, sid)
+        if (tx) {
+          if (tx.inProgress) {
+            const extState: 'running' | 'waiting_user' = tx.externalState === 'waiting_user' ? 'waiting_user' : 'running'
+            if (parsedAgentId) {
+              const key = `${parsedAgentId}\u0000${parsedEngineRef}`
+              const prev = this.activeExternalSessions.get(key)
+              this.activeExternalSessions.set(key, {
+                ...prev,
+                meta: prev?.meta ?? r?.meta ?? {
+                  id: sid,
+                  agentId: parsedAgentId,
+                  deviceId: this.localId,
+                  title: '',
+                  titleSource: 'default',
+                  ...(q.cwd ? { cwd: q.cwd } : {}),
+                  engineRef: parsedEngineRef,
+                  state: extState,
+                  startedBy: q.startedBy ?? 'device',
+                  writes: false,
+                  lastAt: tx.endedAt ?? Date.now(),
+                },
+                state: extState,
+                lastAt: Math.max(prev?.lastAt ?? 0, tx.endedAt ?? 0) || Date.now(),
+                ...(tx.file ? { file: tx.file } : {}),
+              })
+              this.reconcileActiveExternalWatchers()
+            }
+            statuses.push({
+              sessionId: sid,
+              state: extState,
+              source: 'external',
+              engineRef: parsedEngineRef,
+              hasExternalTranscript: true,
+            })
+            continue
+          }
+          // Transcript is idle on disk: check digest too in case a newer live turn was captured there.
+          const dm = digestMatch()
+          if (dm && (tx.endedAt === undefined || dm.endedAt > tx.endedAt)) {
+            statuses.push({
+              sessionId: sid,
+              state: 'idle',
+              source: 'digest',
+              outcome: dm.outcome,
+              endedAt: dm.endedAt,
+              ...(dm.replyText ? { replyText: dm.replyText } : {}),
+              digestTurnCount: dm.turnCount,
+              engineRef: parsedEngineRef,
+              hasExternalTranscript: true,
+            })
+            continue
+          }
+          statuses.push({
+            sessionId: sid,
+            state: 'idle',
+            source: 'transcript',
+            outcome: tx.outcome ?? 'aborted',
+            ...(tx.endedAt !== undefined ? { endedAt: tx.endedAt } : {}),
+            ...(tx.replyText ? { replyText: tx.replyText } : {}),
+            digestTurnCount: tx.turnCount,
+            engineRef: parsedEngineRef,
+            hasExternalTranscript: true,
+          })
+          continue
+        }
+        if (this.o.remoteDiscovery && q.startedBy === 'device') {
+          const activeKey = parsedAgentId ? `${parsedAgentId}\u0000${parsedEngineRef}` : ''
+          const activeEntry = activeKey ? this.activeExternalSessions.get(activeKey) : undefined
+          statuses.push({
+            sessionId: sid,
+            state: activeEntry ? activeEntry.state : 'idle',
+            source: 'external',
+            ...(activeEntry ? {} : { outcome: 'unknown' as const }),
+            engineRef: parsedEngineRef,
+            hasExternalTranscript: true,
+          })
+          continue
+        }
+      }
+
+      // 3. Check durable device digest ledger (e.g. DSH / live sessions whose turn finished before crash/disconnect).
+      const dm = digestMatch()
+      if (dm) {
+        statuses.push({
+          sessionId: sid,
+          state: 'idle',
+          source: 'digest',
+          outcome: dm.outcome,
+          endedAt: dm.endedAt,
+          ...(dm.replyText ? { replyText: dm.replyText } : {}),
+          digestTurnCount: dm.turnCount,
+          ...(parsedEngineRef ? { engineRef: parsedEngineRef } : {}),
+        })
+        continue
+      }
+
+      // 4. Crash recorded on record or no active runtime exists on this device.
+      if (r?.lastCrashExit) {
+        statuses.push({
+          sessionId: sid,
+          state: 'idle',
+          source: 'runtime',
+          outcome: 'failed',
+          reason: r.lastCrashExit.reason ?? `exit ${String(r.lastCrashExit.code ?? 'unknown')}`,
+          endedAt: r.lastCrashExit.at,
+          ...(parsedEngineRef ? { engineRef: parsedEngineRef } : {}),
+        })
+        continue
+      }
+
+      statuses.push({
+        sessionId: sid,
+        state: r ? 'idle' : 'missing',
+        source: 'none',
+        outcome: 'aborted',
+        reason: 'no_active_runtime',
+        ...(parsedEngineRef ? { engineRef: parsedEngineRef } : {}),
+      })
+    }
+    return { statuses }
   }
 
   /** Workspace paths are local policy; the server supplies a path, never an executable. */
@@ -1271,7 +1761,13 @@ export class DeviceNode {
       if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
     }).catch(() => undefined)
     await this.refreshAgents()
-    for (const r of this.recs.values()) if (r.agent.eagerResume && !r.meta.worker) await this.ensureOpen(r)
+    for (const r of this.recs.values()) {
+      if (r.agent.eagerResume && !r.meta.worker) {
+        await this.ensureOpen(r).catch((err) => {
+          this.o.log?.('warn', 'eagerResume failed on startup', { sessionId: r.meta.id, agentId: r.meta.agentId, error: err instanceof Error ? err.message : String(err) })
+        })
+      }
+    }
     this.link.start()
     const interval = this.discoveryIntervalMs()
     if (this.o.discovery && this.o.discovery.autoSync !== false && interval > 0) {
@@ -1286,6 +1782,21 @@ export class DeviceNode {
     clearTimeout(this.leaseTimer)
     this.localSources.stop()
     await this.terminals.closeAll()
+    // Close active running sessions BEFORE detaching `r.off` and stopping the link so terminal `turn_ended(aborted)`
+    // events are durably persisted into `outbox.jsonl` (and flushed best-effort before socket close).
+    let hadActive = false
+    for (const r of this.recs.values()) {
+      if (r.session !== undefined && r.session.state() === 'running') {
+        hadActive = true
+        await r.session.close().catch(() => undefined)
+      }
+    }
+    if (hadActive && this.link.state() === 'online' && this.link.outbox.size() > 0) {
+      await Promise.race([
+        this.link.flush().catch(() => undefined),
+        new Promise<void>((resolve) => { const t = setTimeout(resolve, 1_500); t.unref?.() }),
+      ])
+    }
     await this.link.stop()
     for (const r of this.recs.values()) { r.off?.(); await r.session?.close().catch(() => undefined) }
     for (const a of this.o.agents) await a.adapter.dispose().catch(() => undefined)
@@ -1343,8 +1854,22 @@ export class DeviceNode {
     return out
   }
 
+  private resolveDiscoveredAgentId(engine: string): string {
+    const direct = this.o.agents.find((a) => a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`)
+    if (direct) return direct.id
+    if (engine === 'claude') {
+      const acp = this.o.agents.find((a) => a.id === 'claude-acp' || a.adapter.kind === 'acp:claude-acp')
+      if (acp) return acp.id
+    }
+    if (engine === 'codex') {
+      const acp = this.o.agents.find((a) => a.id === 'codex-acp' || a.adapter.kind === 'acp:codex-acp')
+      if (acp) return acp.id
+    }
+    return engine
+  }
+
   private metaOfDiscovered(s: DiscoveredSession): SessionMeta {
-    const agentId = this.o.agents.find((a) => a.id === s.engine || a.adapter.kind === s.engine || a.adapter.kind === `acp:${s.engine}`)?.id ?? s.engine
+    const agentId = this.resolveDiscoveredAgentId(s.engine)
     const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
     return {
       id: `dev:${agentId}:${s.engineRef}`, agentId, deviceId: this.localId, title: s.title, titleSource: 'engine', ...(s.cwd ? { cwd: s.cwd } : {}), engineRef: s.engineRef,
@@ -1423,7 +1948,8 @@ export class DeviceNode {
     } else {
       // Include Codex SQLite titles from both CLI and Desktop stores + all sync-discovered Claude & native ACP stores
       const d = this.o.discovery
-      const codexEntry = this.o.agents.find((a) => a.adapter.kind === 'codex' || a.id === 'codex-acp')
+      const codexEntry = this.o.agents.find((a) => a.id === 'codex' || a.adapter.kind === 'codex')
+        ?? this.o.agents.find((a) => a.id === 'codex-acp' || a.adapter.kind === 'acp:codex-acp')
       if (codexEntry && (d?.codexDesktop || d?.codex)) {
         const codexLimit = isBaselineInit ? 500 : 80
         for (const root of [...new Set([d.codexDesktop, d.codex].filter((x): x is string => Boolean(x)))]) {
@@ -1697,7 +2223,13 @@ export class DeviceNode {
     if (!agent) return undefined
     const cached = this.discoveredMetaCache.get(id)
     const diskHit = !cached && !this.o.remoteDiscovery
-      ? this.discover().find((s) => s.engineRef === engineRef && (s.engine === agentId || agent.adapter.kind === s.engine || agent.adapter.kind === `acp:${s.engine}`))
+      ? this.discover().find((s) => s.engineRef === engineRef && (
+          s.engine === agentId
+          || agent.adapter.kind === s.engine
+          || agent.adapter.kind === `acp:${s.engine}`
+          || (s.engine === 'claude' && agentId === 'claude-acp')
+          || (s.engine === 'codex' && agentId === 'codex-acp')
+        ))
       : undefined
     const rawCwd = cached?.cwd ?? diskHit?.cwd
     let safeCwd = this.o.locations.workspace.path
@@ -2578,6 +3110,7 @@ export class DeviceNode {
       }
       return { sessions: trimmed }
     }) as never)
+    L.handle('node.sessions.status', (async (p: ParamsOf<'node.sessions.status'>) => this.handleSessionsStatus(p)) as never)
     L.handle('node.session.discover', (async (p: ParamsOf<'node.session.discover'>) => this.discoverExternalSessions(p)) as never)
     L.handle('node.session.import_history', (async (p: ParamsOf<'node.session.import_history'>) => this.importSessionHistory(p)) as never)
     L.handle('node.session.open', (async (p: ParamsOf<'node.session.open'>) => {
@@ -2728,17 +3261,65 @@ export class DeviceNode {
           this.pushQueue(r)
           return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
         }
+        let failCode: 'steer_rejected' | 'unsupported' = 'unsupported'
         if (s.canSteer() && s.steer !== undefined) {
           const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
           const ok = await s.steer(entry.inputId, entry.text, entry.origin, local)
           if (ok) {
             r.queue.withdraw(entry.inputId)
             this.pushQueue(r)
-            return { steered: true, landed: 'steer', queue: this.queueSnapshot(r) }
+            return { steered: true, landed: 'steer', interrupted: true, queue: this.queueSnapshot(r) }
           }
-          return { steered: false, code: 'steer_rejected', queue: this.queueSnapshot(r) }
+          failCode = 'steer_rejected'
         }
-        return { steered: false, code: 'unsupported', queue: this.queueSnapshot(r) }
+        if (p.stopIfUnsupported === true) {
+          // Explicit user interrupt click on a steer=false runtime (or after steer rejection):
+          // place this exact entry at the queue front BEFORE cancelling so synchronous turn_ended flushes run it first.
+          const snapshot = { ...entry }
+          r.queue.withdraw(snapshot.inputId)
+          r.queue.enqueueFront({
+            inputId: snapshot.inputId,
+            text: snapshot.text,
+            when: 'now',
+            interruptRequested: true,
+            ...(snapshot.attachments?.length ? { attachments: snapshot.attachments } : {}),
+            ...(snapshot.clientMessageId ? { clientMessageId: snapshot.clientMessageId } : {}),
+            ...(snapshot.origin ? { origin: snapshot.origin } : {}),
+          })
+          this.pushQueue(r)
+          if (s.cancel !== undefined) {
+            await s.cancel()
+          }
+          const stillQueued = r.queue.get(snapshot.inputId)
+          if (stillQueued === undefined) {
+            this.pushQueue(r)
+            return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+          }
+          if (s.state() === 'idle') {
+            const local = stillQueued.attachments?.length ? await this.attachments.prepare(p.sessionId, stillQueued.attachments) : undefined
+            r.queue.withdraw(stillQueued.inputId)
+            try {
+              await s.prompt(stillQueued.inputId, stillQueued.text, stillQueued.origin, local)
+            } catch (err) {
+              r.queue.enqueueFront({
+                inputId: stillQueued.inputId,
+                text: stillQueued.text,
+                when: stillQueued.when,
+                interruptRequested: true,
+                ...(stillQueued.attachments?.length ? { attachments: stillQueued.attachments } : {}),
+                ...(stillQueued.clientMessageId ? { clientMessageId: stillQueued.clientMessageId } : {}),
+                ...(stillQueued.origin ? { origin: stillQueued.origin } : {}),
+              })
+              this.pushQueue(r)
+              throw err
+            }
+            this.pushQueue(r)
+            return { steered: true, landed: 'prompt', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+          }
+          this.scheduleQueueFlush(r)
+          return { steered: true, landed: 'stop_and_send', interrupted: true, stopAndSent: true, queue: this.queueSnapshot(r) }
+        }
+        return { steered: false, code: failCode, queue: this.queueSnapshot(r) }
       } catch (e) {
         throw this.subagentFailure(e, 'queue steer failed')
       }

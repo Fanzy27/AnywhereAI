@@ -94,20 +94,28 @@ test('wakes.claim drops stale approval wakes, defers low-priority wakes during a
     const staleId = await wakes.enqueue({ kind: 'approval_waiting', priority: 60, hidden: true, text: 'stale', payload: { sessionId: 'ses_done' } })
     assert.ok(staleId)
 
-    // Chief is currently running a user turn -> low-priority wake (< 80) is deferred, high-priority (>= 80) still claims
+    // Chief is currently running a user turn -> ALL incoming system wakes queue (never interrupt mid-turn),
+    // while stale approval_waiting is still dropped at claim()
     await env.db.query(`INSERT INTO sessions(id,agent_id,state,kind,title,privacy,created_at,last_at) VALUES('ses_chief','chief','running','normal','Anywhere','normal',$1,$1)`, [clock])
     const lowId = await wakes.enqueue({ kind: 'todo_due', priority: 75, hidden: true, text: 'low priority todo', payload: { today: '2026-11-26' } })
     const highId = await wakes.enqueue({ kind: 'reminder_due', priority: 85, hidden: true, text: 'urgent reminder', payload: { title: '吃药' } })
     assert.ok(lowId && highId)
 
-    const claimed1 = await wakes.claim()
-    assert.equal(claimed1?.id, highId, 'urgent reminder claims immediately even when Chief is busy')
-
-    const claimed2 = await wakes.claim()
-    assert.equal(claimed2, undefined, 'low-priority todo is deferred while Chief is busy; stale approval is dropped')
-
+    assert.equal(await wakes.claim(), undefined, 'all wakes stay queued while Chief is mid-turn (running)')
     const staleRow = (await env.db.query<{ status: string }>(`SELECT status FROM chief_wakes WHERE id=$1`, [staleId])).rows[0]!
     assert.equal(staleRow.status, 'dropped')
+
+    // Once Chief finishes the turn (idle, still within the 90s active-chat window):
+    // high-priority (>= 80) claims immediately after busy release, while low-priority (< 80) defers during active chat
+    await env.db.query(`UPDATE sessions SET state='idle' WHERE id='ses_chief'`)
+    await wakes.releaseBusyDeferred('chief')
+
+    const claimed1 = await wakes.claim()
+    assert.equal(claimed1?.id, highId, 'urgent reminder claims immediately once Chief finishes its turn')
+
+    const claimed2 = await wakes.claim()
+    assert.equal(claimed2, undefined, 'low-priority todo is still deferred while Chief was just chatting (<90s)')
+
     const lowRow = (await env.db.query<{ status: string; available_at: number }>(`SELECT status, available_at FROM chief_wakes WHERE id=$1`, [lowId])).rows[0]!
     assert.equal(lowRow.status, 'pending')
     assert.ok(Number(lowRow.available_at) > clock, 'low-priority wake was deferred')

@@ -17,6 +17,8 @@ import {
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
   LIMITS,
+  sanitizePgText,
+  sanitizePgValue,
   utf8ByteLength,
   type SessionEventDraft,
 } from '@anywhereai/protocol'
@@ -158,7 +160,8 @@ export function isRootLikeCwd(p: string | undefined): boolean {
  * Zod validation or `E_PAYLOAD_TOO_LARGE` on huge diffs, long tool commands, or oversize outputs.
  */
 export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft {
-  const raw = { ...(ev as unknown as Record<string, unknown>) }
+  // Use `Object.entries` rather than object spread so no non-JSON Symbol keys can ever leak into wire frames.
+  const raw: Record<string, unknown> = Object.fromEntries(Object.entries(ev as unknown as Record<string, unknown>))
   const clamp = (v: unknown, maxBytes: number): string | undefined => {
     if (typeof v !== 'string') return undefined
     return utf8ByteLength(v) <= maxBytes ? v : boundText(v, maxBytes, { mode: 'head-tail' }).text
@@ -266,11 +269,12 @@ export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft 
 }
 
 /**
- * Internal marker placed on synthetic/asynchronous completion events (e.g. Antigravity background-task
+ * Side-table marker for synthetic/asynchronous completion events (e.g. Antigravity background-task
  * `SYSTEM_MESSAGE` completions) so `finalizeImportedEvents()` attaches them to `(lastRealSeq, index: 1..k)`
- * without shifting `nextRealSeq` for subsequent real transcript steps.
+ * without shifting `nextRealSeq` for subsequent real transcript steps — and without attaching any Symbol
+ * property onto the event object (Zod v4's `z.record(z.string(), ...)` in `encodeFrame` rejects Symbol keys!).
  */
-const ATTACH_TO_PREV_SEQ = Symbol('attachToPrevSeq')
+const attachToPrevSeqEvents = new WeakSet<object>()
 
 /**
  * Guarantee structural completeness on an imported event timeline across every agent/store:
@@ -289,6 +293,8 @@ export function finalizeImportedEvents(
     streamId: string
     fallbackAt?: number | undefined
     keepOpenTurn?: boolean | undefined
+    /** Terminal outcome used when closing an unclosed trailing root turn at EOF (default `completed`). */
+    eofOutcome?: { kind: 'completed' } | { kind: 'aborted' } | { kind: 'failed'; failure: 'runtime_exited'; reason: string } | undefined
     closeCallPayload?: ((callId: string) => Record<string, unknown> | undefined) | undefined
   },
 ): SessionEventDraft[] {
@@ -333,13 +339,13 @@ export function finalizeImportedEvents(
     } as SessionEventDraft))
   }
 
-  const closeOpenCalls = (at: number): void => {
+  const closeOpenCalls = (at: number, result: 'ok' | 'failed' = 'ok'): void => {
     for (const [callId, startedAt] of openCalls) {
       const extra = opts.closeCallPayload?.(callId)
       pushSyntheticClose({
         kind: 'tool_call_ended',
         callId,
-        result: 'ok',
+        result,
         ...(extra ?? {}),
         sessionId: opts.sessionId,
         agentPath: [],
@@ -352,7 +358,7 @@ export function finalizeImportedEvents(
   for (const ev of rawEvents) {
     const isRoot = !Array.isArray(ev.agentPath) || ev.agentPath.length === 0
     const evAt = typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0 ? ev.receivedAt : currentTs()
-    const attachPrev = (ev as unknown as Record<symbol, unknown>)[ATTACH_TO_PREV_SEQ] === true
+    const attachPrev = attachToPrevSeqEvents.has(ev)
     if (attachPrev) {
       if (isRoot && ev.kind === 'tool_call_ended') {
         const sanitized = sanitizeImportedEvent(ev)
@@ -422,11 +428,13 @@ export function finalizeImportedEvents(
 
   if (!opts.keepOpenTurn) {
     const eofAt = currentTs()
-    if (openCalls.size > 0) closeOpenCalls(eofAt)
+    const outcome = opts.eofOutcome ?? { kind: 'completed' as const }
+    const callRes: 'ok' | 'failed' = outcome.kind === 'completed' ? 'ok' : 'failed'
+    if (openCalls.size > 0) closeOpenCalls(eofAt, callRes)
     if (openTurn) {
       pushSyntheticClose({
         kind: 'turn_ended',
-        outcome: { kind: 'completed' },
+        outcome,
         sessionId: opts.sessionId,
         agentPath: [],
         receivedAt: eofAt,
@@ -441,10 +449,10 @@ export function sanitizeImportedBatch(batch: ImportedHistoryBatch): ImportedHist
   const normCwd = normalizeImportedCwd(batch.cwd)
   return {
     ...batch,
-    ...(typeof batch.title === 'string' ? { title: batch.title.slice(0, 500) } : {}),
-    ...(normCwd ? { cwd: normCwd.slice(0, 4_096) } : {}),
-    ...(typeof batch.model === 'string' ? { model: batch.model.slice(0, 200) } : {}),
-    events: batch.events.map(sanitizeImportedEvent),
+    ...(typeof batch.title === 'string' ? { title: sanitizePgText(batch.title).slice(0, 500) } : {}),
+    ...(normCwd ? { cwd: sanitizePgText(normCwd).slice(0, 4_096) } : {}),
+    ...(typeof batch.model === 'string' ? { model: sanitizePgText(batch.model).slice(0, 200) } : {}),
+    events: batch.events.map((ev) => sanitizePgValue(sanitizeImportedEvent(ev))),
   }
 }
 
@@ -633,6 +641,11 @@ export interface TranscriptImportOptions {
   afterSourceSeq?: number | undefined
   maxEvents?: number | undefined
   maxBytes?: number | undefined
+  /**
+   * Internal in-process full-file read mode (bypasses per-page wire caps in `paginateDrafts`).
+   * Used exclusively by `DeviceNode.probeLocalTranscriptStatus` so >550 KB transcripts are never truncated at page 1.
+   */
+  includeAll?: boolean | undefined
   /** Explicit external run state override (e.g. queried from remote SQLite over SSH). */
   externalState?: ExternalRunState | undefined
   /** Original file mtime in epoch ms (critical for remote temp-file copies so local write time does not spoof freshness). */
@@ -676,6 +689,19 @@ function paginateDrafts(
     if (seq > after) return true
     return after >= 0 && seq === after && (e.source?.index ?? 0) > 0
   })
+  if (opts.includeAll === true) {
+    const nextSourceSeq = filtered.length > 0
+      ? (filtered[filtered.length - 1]!.source?.seq ?? Math.max(0, after))
+      : Math.max(0, after)
+    const totalMessages = allEvents.filter((e) => e.kind === 'user_message').length
+    return {
+      events: filtered,
+      nextSourceSeq,
+      hasMore: false,
+      truncated: fileTruncated,
+      totalMessages,
+    }
+  }
   // Group contiguous events sharing the same `source.seq` so a page boundary never splits
   // `(seq, index=0)` from its synthetic closing `(seq, index=1..k)`.
   const groups: Array<{ seq: number; items: SessionEventDraft[]; bytes: number }> = []
@@ -947,11 +973,13 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
     || opts.externalState === 'waiting_user'
     || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
 
+  const abnormalEof = !keepOpen && openTurn && turnLifecycle === 'working' && !isRecent
   const finalized = finalizeImportedEvents(events, {
     sessionId: opts.sessionId,
     streamId,
     fallbackAt: lastAt,
     keepOpenTurn: keepOpen,
+    ...(abnormalEof ? { eofOutcome: { kind: 'aborted' as const } } : {}),
   })
   const inProgress = keepOpen && hasOpenRootTurn(finalized)
   const externalState: ExternalRunState = inProgress
@@ -1203,11 +1231,13 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
     || opts.externalState === 'waiting_user'
     || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
 
+  const abnormalEof = !keepOpen && openTurn && (turnLifecycle === 'interrupted' || (turnLifecycle === 'working' && !isRecent))
   const finalized = finalizeImportedEvents(events, {
     sessionId: opts.sessionId,
     streamId,
     fallbackAt: lastAt,
     keepOpenTurn: keepOpen,
+    ...(abnormalEof ? { eofOutcome: { kind: 'aborted' as const } } : {}),
   })
   const inProgress = keepOpen && hasOpenRootTurn(finalized)
   const externalState: ExternalRunState = inProgress
@@ -1374,6 +1404,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   let lastUserAt: number | undefined
   let openTurn = false
   let transcriptWorking = false
+  let hasFinalReplyAfterTools = false
   const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown; isDaemon: boolean }> = []
   const openBgTasks = new Map<string, { callId: string; toolName: string; argsObj: unknown }>()
   const callMeta = new Map<string, { toolName: string; argsObj: unknown }>()
@@ -1395,8 +1426,8 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
       sessionId: opts.sessionId,
       agentPath: [],
       receivedAt: at ?? lastAt ?? Date.now(),
-      [ATTACH_TO_PREV_SEQ]: true,
     } as unknown as SessionEventDraft
+    attachToPrevSeqEvents.add(ev)
     events.push(ev)
   }
 
@@ -1435,6 +1466,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
       emit({ kind: 'turn_started' }, at)
       openTurn = true
       transcriptWorking = true
+      hasFinalReplyAfterTools = false
       continue
     }
 
@@ -1514,16 +1546,21 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
           ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
         }, at)
       }
-      if (toolCalls.length > 0 || recStatus === 'RUNNING' || openBgTasks.size > 0) {
+      if (toolCalls.length > 0 || recStatus === 'RUNNING') {
         transcriptWorking = true
-      } else if (content && content.trim().length > 0 && recStatus !== 'RUNNING') {
-        transcriptWorking = false
+        hasFinalReplyAfterTools = false
+      } else if (content && content.trim().length > 0) {
+        hasFinalReplyAfterTools = true
+        transcriptWorking = openBgTasks.size > 0
+      } else if (openBgTasks.size > 0) {
+        transcriptWorking = true
       }
       continue
     }
 
     if (source === 'MODEL' && type === 'GENERIC') {
       transcriptWorking = true
+      hasFinalReplyAfterTools = false
       if (pendingCalls.length > 0) {
         const pending = pendingCalls.shift()!
         const rawOut = str(rec['content']) ?? ''
@@ -1580,11 +1617,25 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
             : dbState ?? (transcriptActiveNow ? 'running' : 'idle'))
   const keepOpen = resolvedState === 'running' || resolvedState === 'waiting_user'
 
+  const dbClaimedRunning = summaryMeta !== undefined && (
+    (summaryMeta.status ?? '').toUpperCase().includes('RUNNING')
+    || summaryMeta.notFullyIdle === true
+    || summaryMeta.notFullyIdle === 1
+    || summaryMeta.notFullyIdle === '1'
+  )
+  const abnormalEof = !keepOpen && openTurn && (
+    dbKilled
+    || (!hasFinalReplyAfterTools && (
+      (dbClaimedRunning && dbState === 'idle')
+      || ((transcriptWorking || pendingCalls.length > 0 || openBgTasks.size > 0) && !recentTranscript)
+    ))
+  )
   const finalized = finalizeImportedEvents(events, {
     sessionId: opts.sessionId,
     streamId,
     fallbackAt: lastAt,
     keepOpenTurn: keepOpen,
+    ...(abnormalEof ? { eofOutcome: { kind: 'aborted' as const } } : {}),
     closeCallPayload: (callId) => {
       const info = callMeta.get(callId)
       if (!info) return undefined
@@ -2052,6 +2103,7 @@ function scanAntigravityAppDataStore(
           const sel = [
             'conversation_id', 'title', 'preview', 'step_count', 'last_modified_time',
             'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'last_user_input_time',
+            'created_time', 'created_at', 'start_time',
             'status', 'not_fully_idle', 'killed',
           ].filter((c) => cols.has(c))
           const wheres: string[] = []
@@ -2071,6 +2123,7 @@ function scanAntigravityAppDataStore(
             if (!local.hasDb && !local.transcriptFile) continue
             const rawTitle = str(r['title']) ?? str(r['preview']) ?? '(untitled)'
             const cwd = parseWorkspaceUris(r['workspace_uris'])
+            const dbCreatedAt = parseTimestampMs(r['created_time']) ?? parseTimestampMs(r['created_at']) ?? parseTimestampMs(r['start_time'])
             const dbLastAt = parseTimestampMs(r['last_modified_time']) ?? parseTimestampMs(r['last_user_input_time'])
             const tfMtime = local.transcriptFile ? safeStatMtimeMs(local.transcriptFile) : undefined
             const killed = r['killed'] === true || r['killed'] === 1 || r['killed'] === '1'
@@ -2114,6 +2167,7 @@ function scanAntigravityAppDataStore(
               engineRef: id,
               ...(cwd ? { cwd } : {}),
               title: clip(rawTitle.replace(/\s+/g, ' ').trim(), 200),
+              ...(dbCreatedAt !== undefined ? { createdAt: dbCreatedAt } : {}),
               ...(lastAt !== undefined ? { lastAt } : {}),
               ...(externalState !== undefined ? { externalState } : {}),
               startedBy: 'device',
@@ -2152,6 +2206,7 @@ function scanAntigravityAppDataStore(
         const w = readJsonlWindow(tf, 32_768, 8_192)
         let firstUser: string | undefined
         let cwd: string | undefined
+        let parsedCreatedAt: number | undefined
         let parsedLastAt: number | undefined
         let transcriptWorking = false
         for (const rec of w.head) {
@@ -2164,7 +2219,10 @@ function scanAntigravityAppDataStore(
           const src = str(rec['source'])
           const typ = str(rec['type'])
           const at = parseTimestampMs(rec['created_at'])
-          if (at !== undefined) parsedLastAt = Math.max(parsedLastAt ?? 0, at)
+          if (at !== undefined) {
+            parsedCreatedAt = parsedCreatedAt === undefined ? at : Math.min(parsedCreatedAt, at)
+            parsedLastAt = Math.max(parsedLastAt ?? 0, at)
+          }
           if (!firstUser && (src === 'USER_EXPLICIT' || src === 'USER') && (typ === 'USER_INPUT' || typ === 'REQUEST')) {
             const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
             if (text) firstUser = text
@@ -2184,6 +2242,7 @@ function scanAntigravityAppDataStore(
           engineRef: id,
           ...(cwd ? { cwd } : {}),
           title: clip(firstUser.replace(/\s+/g, ' ').trim(), 200),
+          ...(parsedCreatedAt !== undefined ? { createdAt: parsedCreatedAt } : {}),
           lastAt,
           externalState,
           startedBy: 'device',
@@ -2671,6 +2730,44 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
   const cursorFiles = collectJsonlFiles([join(homeDir, '.cursor', 'projects')], (p) => p.includes('agent-transcripts'))
   if (cursorFiles.length > 0) {
     out.push(...scanSimpleJsonlFiles({ engine: 'cursor', files: cursorFiles, sourceStore: 'cursor', sourceLabel: 'Cursor Agent', maxPerAgent }))
+  }
+  // Cursor ACP persisted sessions (`~/.cursor/acp-sessions/<uuid>/{meta.json,store.db}`), loaded via ACP `session/load`.
+  const cursorAcpRoot = join(homeDir, '.cursor', 'acp-sessions')
+  if (existsSync(cursorAcpRoot)) {
+    const cursorAcpFound: DiscoveredSession[] = []
+    let dirs: Dirent[] = []
+    try { dirs = readdirSync(cursorAcpRoot, { withFileTypes: true }) } catch { dirs = [] }
+    for (const d of dirs) {
+      if (!d.isDirectory() || cursorAcpFound.length >= maxPerAgent * 2) continue
+      const metaPath = join(cursorAcpRoot, d.name, 'meta.json')
+      const dbPath = join(cursorAcpRoot, d.name, 'store.db')
+      if (!existsSync(metaPath) || !existsSync(dbPath)) continue
+      try {
+        const raw = JSON.parse(readFileSync(metaPath, 'utf8')) as unknown
+        if (!isObj(raw)) continue
+        const cwd = str(raw['cwd'])
+        const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+        const st = statSync(dbPath)
+        cursorAcpFound.push({
+          engine: 'cursor',
+          engineRef: d.name,
+          ...(cwd ? { cwd } : {}),
+          title,
+          lastAt: Math.round(st.mtimeMs),
+          startedBy: 'device',
+          file: dbPath,
+          recent: [],
+          skippedLines: 0,
+          format: 'cursor-acp-sqlite',
+          sourceStore: 'cursor-acp',
+          sourceLabel: 'Cursor Agent',
+          canImportHistory: true,
+        })
+      } catch { /* skip unreadable */ }
+    }
+    if (cursorAcpFound.length > 0) {
+      out.push(...cursorAcpFound.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    }
   }
   const droidFiles = collectJsonlFiles([join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')])
   if (droidFiles.length > 0) {
