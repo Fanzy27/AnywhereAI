@@ -13,6 +13,7 @@ import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { FileTypeIcon } from './fileIcons'
 import { baseName } from './model'
+import { patchSessionInspectorUi, readSessionInspectorUi } from './fileSessionStore'
 import type { InspectorStore } from './useInspector'
 
 function dirLabel(path: string): string {
@@ -23,18 +24,33 @@ function dirLabel(path: string): string {
 export function ChangesTab({ store }: { store: InspectorStore }) {
   const t = useT()
   const changes = store.changes
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => ({
+    ...(readSessionInspectorUi(store.cacheKey).expandedDiffs ?? {}),
+  }))
+
+  const updateExpanded = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) => {
+    setExpanded((prev) => {
+      const next = updater(prev)
+      patchSessionInspectorUi(store.cacheKey, { expandedDiffs: next })
+      return next
+    })
+  }
 
   // When chat deep-links to a specific file diff, auto-expand and scroll to it.
   useEffect(() => {
     const target = store.activeDiffPath
     if (!target) return
-    setExpanded((prev) => ({ ...prev, [target]: true }))
+    setExpanded((prev) => {
+      if (prev[target] === true) return prev
+      const next = { ...prev, [target]: true }
+      patchSessionInspectorUi(store.cacheKey, { expandedDiffs: next })
+      return next
+    })
     const id = `orca-chg-${encodeURIComponent(target)}`
     window.requestAnimationFrame(() => {
       document.getElementById(id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     })
-  }, [store.activeDiffPath])
+  }, [store.activeDiffPath, store.cacheKey])
 
   const totals = useMemo(() => {
     let added = 0
@@ -55,7 +71,7 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
   const collapseAll = () => {
     const next: Record<string, boolean> = {}
     for (const item of changes) next[item.path] = false
-    setExpanded(next)
+    updateExpanded(() => next)
   }
 
   const labels = useMemo(() => ({
@@ -132,7 +148,7 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
                       className="orca-sc-row-main"
                       aria-expanded={isOpen}
                       title={item.path}
-                      onClick={() => setExpanded((prev) => ({ ...prev, [item.path]: !isOpen }))}
+                      onClick={() => updateExpanded((prev) => ({ ...prev, [item.path]: !isOpen }))}
                     >
                       {isOpen
                         ? <ChevronDown size={12} className="orca-sc-chev" aria-hidden />

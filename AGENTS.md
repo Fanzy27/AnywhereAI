@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-02
-- **阶段**：文档库新增内嵌图片（标准 Markdown 与 Obsidian `![[...]]`、Vault 双向同步、Bearer `blob:` 渲染与灯箱/上传）与 HTML 文档（`.html`/`.htm` 全栈存取、安全隔离沙箱预览、Vault 图片内联、可选交互脚本与分屏源码编辑）。
+- **阶段**：提示词审批/验收原卡更新铁律（`2026-12-02.1`）、收件箱卡片 Markdown/双链渲染与错误边界降级、文件预览去除来源标签及跨页/多会话 Inspector 与移动端预览状态恢复。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-02 | （本次） | 文档库与收件箱验收卡全面支持内嵌图片与 HTML 文档（`.html`/`.htm`）：`@anywhereai/docs` 新增 `htmlDoc.ts`（HTML 标题/大纲/纯文本剥离/脚本检测与图片资产校验）；`server/core` 新增迁移 `0061_document_assets.sql`、`DocAssetStore` 内容寻址图片资产接口（`GET/POST/DELETE /api/v1/docs/assets*`、相对与 Obsidian 同名解析、Vault 双向同步与按需即时摄入）、HTML 文档全链路读写/检索/结构提取/移动/撤销及 `review_request` HTML 标题提取；`node` `VaultReplica` 与 `agents` `vault-observer.mjs`/`platform-prompt.mjs` 兼容 `.html`/`.htm` 及 Vault 图片 `0o660` 权限同步；`web` 新增 `docMedia.ts`/`docAssets.ts`/`DocsImageLightbox.tsx`/`HtmlDocView.tsx` 并升级 `HtmlViewer.tsx`/`AcceptanceCard`/`inbox/index.tsx`，支持标准 Markdown 与 Obsidian `![[...]]` 图片鉴权渲染/缩放/上传、HTML 安全沙箱全宽预览（文档页与手机/桌面验收卡片均支持原地预览、自动内联 Vault/设备图片、默认禁脚本可按需开启、真全屏切换与分屏/源码编辑），并同步打包 Android 3.13（versionCode 34）。 |
+| 2026-12-02 | （本次） | 提示词审批/验收原卡更新铁律、收件箱卡片 Markdown/双链渲染及文件预览与会话状态恢复：`agents/runtime/platform-prompt.mjs` 升级至 `2026-12-02.1` 并补充 Chief 原卡更新铁律与单测；`web` 升级 `wikilinks.ts`/`OrcaRichText.tsx`/`ExtractionCards.tsx`/`extraction.css`/`inbox/index.tsx`，验收卡正文/验收标准/Agent 回复与审阅卡复用 `Rich` + `linkifyDocRefs` + `encodeInternalMarkdownLinks`（解决 `MarkdownText` `sanitizeUrl` 吞掉 `#/docs/...` 相对链接问题）并配错误边界降级与桌面/390px 手机端横向滚动防溢出；移除文件预览头部「由你打开 / Agent 展示给你」来源标签，扩展 `fileSessionStore.ts`/`useInspector.ts`（`stableHubKey` + `aa.inspector.files.v1`）按会话隔离并持久化文件预览模式/Explorer/Changes/Subagent/Browser 多标签与移动端弹窗状态，修复返回「对话」重置会话与历史 `/subagents` 劫持 Tab 问题，移动端顶栏新增已打开文件数入口并复用 `OrcaFilePreviewPane`，同步补齐单测与真浏览器 QA 用例。 |
+| 2026-12-02 | 2f8fbd9 | 文档库与收件箱验收卡全面支持内嵌图片与 HTML 文档（`.html`/`.htm`）：`@anywhereai/docs` 新增 `htmlDoc.ts`（HTML 标题/大纲/纯文本剥离/脚本检测与图片资产校验）；`server/core` 新增迁移 `0061_document_assets.sql`、`DocAssetStore` 内容寻址图片资产接口（`GET/POST/DELETE /api/v1/docs/assets*`、相对与 Obsidian 同名解析、Vault 双向同步与按需即时摄入）、HTML 文档全链路读写/检索/结构提取/移动/撤销及 `review_request` HTML 标题提取；`node` `VaultReplica` 与 `agents` `vault-observer.mjs`/`platform-prompt.mjs` 兼容 `.html`/`.htm` 及 Vault 图片 `0o660` 权限同步；`web` 新增 `docMedia.ts`/`docAssets.ts`/`DocsImageLightbox.tsx`/`HtmlDocView.tsx` 并升级 `HtmlViewer.tsx`/`AcceptanceCard`/`inbox/index.tsx`，支持标准 Markdown 与 Obsidian `![[...]]` 图片鉴权渲染/缩放/上传、HTML 安全沙箱全宽预览（文档页与手机/桌面验收卡片均支持原地预览、自动内联 Vault/设备图片、默认禁脚本可按需开启、真全屏切换与分屏/源码编辑），并同步打包 Android 3.13（versionCode 34）。 |
 | 2026-12-01 | 2be5ce5 | 继续优化 Web 跨页 CSS 主题 tokens 与暗色/亮色细节样式（`tokens.css`、`base.css`、`shell.css`、`phone.css`、`chat`、`docs`、`inbox`、`inspector`），并同步打包 Android 3.12（versionCode 33）。 |
 | 2026-12-01 | e834fbd | 优化桌面端窗口/暗色主题适配（`desktop/src/main.cjs`）、Android 夜间模式系统栏样式（`values-night/styles.xml`）及 Web 跨页主题 CSS tokens/样式一致性（chat/inspector/docs/inbox/phone/lookControls），并同步打包 Android 3.11（versionCode 32）。 |
 | 2026-12-01 | ca842d9 | 新增迁移 `0060_session_working_mode.sql`（会话 `working_mode` 与 `background_tasks` 持久字段）；新增 `node` 跨引擎通用 `BackgroundTurnGate`、`packages/protocol` 后台任务与 `turn_yielded` 事件、`agents` `policy-core` 策略核心、`packages/docs/src/botOrg.ts` Bot 组织架构、`server/core` Bot 组织服务与精简 Hub MCP 工具面（`session_list` 统一替代旧检索工具）、Web/移动端 `OrcaBackgroundTasksStrip` 后台任务状态条与暗色主题适配，以及 Android 3.10（versionCode 31）打包同步。 |

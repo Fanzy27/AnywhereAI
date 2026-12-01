@@ -171,6 +171,27 @@ test('both Chief and Project Bot enforce manager boundary (no implementation met
   }
 })
 
+test('chief contract requires replying updates onto the original approval/review card consistently with multi-turn follow-ups', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  for (const needle of [
+    '原卡更新铁律',
+    '多轮回复',
+    '用户追问',
+    '进展、结论变化、方案调整、约束变化',
+    '必须把更新回复到原审批卡上',
+    '另起新卡',
+    '只在聊天里说而不更新原卡',
+    '过期前提',
+    '误批',
+    'card="acc_xxx"',
+    'proposal_create',
+    '当前工具暂不支持原地回复',
+  ]) {
+    assert.ok(chief.includes(needle), `chief contract missing approval-update clause: ${needle}`)
+  }
+  assert.ok(!chief.includes('proposal_create(card='), 'chief contract must not fabricate unsupported card param on proposal_create')
+})
+
 test('subordinate-bot contract rejects Chief identity, wires org/profile/memory, and adapts project_dispatch to supervision', () => {
   const sub = mod.platformContract('/srv/vault', 'subordinate-bot', {
     botId: 'bot-researcher',

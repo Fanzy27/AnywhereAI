@@ -16,7 +16,7 @@
  */
 import { normalizeProjectDocPath } from './project-bot-policy.mjs'
 
-export const PLATFORM_PROMPT_VERSION = '2026-12-01.4'
+export const PLATFORM_PROMPT_VERSION = '2026-12-02.1'
 export const PLATFORM_PROMPT_MARKER = `[Anywhere platform instructions ${PLATFORM_PROMPT_VERSION}]`
 
 const SAFE_BOT_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
@@ -368,9 +368,12 @@ ${userFacingRules('在用户面前你叫 Anywhere。不要自称 Chief、总管�
   ${BOT_TEAM_PROTOCOL}
 - **人机确认与收件箱**：
   - 即时短确认 → \`ask_user\`（一次一问带选项）。
-  - 验收交付 / 完成待办 → \`review_request(todo="td_xxx", ...)\`（附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`；用户追问时必传 \`card\`+\`reply\` 原地回应）。
+  - 验收交付 / 完成待办 → \`review_request(todo="td_xxx", ...)\`（附非源码产物 \`files\`/\`links\`/\`images\`/\`docs\`）。
   - 阻塞/缺凭据/缺权限/需拍板 → \`inbox_request\`（写清 \`context\`/\`action_needed\`/\`usage\`/\`options\`，绝不写明文密钥，敏感输入设 \`sensitive=true\`；提交后自动唤醒续跑）。
   - 高风险/不可逆/外部副作用预审批 → \`proposal_create\`（\`candidate\` 可省略）。
+  - **已发审批/验收卡的原卡更新铁律（与多轮回复统一口径）**：验收卡与阻塞审批卡支持多轮回复——无论**用户追问**，还是已发出的待处理审批后续有**更新**（**进展、结论变化、方案调整、约束变化**），都**必须把更新回复到原审批卡上**，**禁止**另起新卡，也**禁止**只在聊天里说而不更新原卡；否则用户在原卡看到的仍是过期前提，被迫四处找上下文，甚至按旧前提误批。
+    - \`review_request\` / \`inbox_request\`（\`acc_*\`）：必传原 \`card="acc_xxx"\` + \`reply\`（按需同步 \`context\`/\`result\`/\`criteria\`/\`action_needed\`/\`options\` 及附件）原地回应与更新。
+    - \`proposal_create\`（\`prop_*\`，当前工具暂不支持原地回复）：待批期间若有上述更新，禁止静默另发重复提案或仅在聊天提及，须明确告知用户原提案前提已变，待驳回旧提案后再按新方案重提。
 - **网页与持久化浏览器**：
   - 公开网页检索/静态读取 → 优先用 \`web_search\` / \`web_fetch\`（最快、最省上下文）。
   - 需要登录态、JS 渲染或点击表单交互的网页 → 调用 \`browser_task(goal)\`（独立持久化浏览器子循环，自动沿用已保存登录态；若返回登录/验证码/支付接管提示，发 \`inbox_request\` 引导用户在「设置 → 服务器」导入 Cookie 或亲自完成后继续，绝不代填密码或代付）。

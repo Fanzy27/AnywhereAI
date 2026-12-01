@@ -9,7 +9,7 @@
  * Desktop/tablet never render these.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, Cpu, Folder, FolderPlus, Loader2 } from 'lucide-react'
+import { ChevronRight, Cpu, Files, Folder, FolderPlus, Loader2 } from 'lucide-react'
 import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
 import type { WorkingMode } from '../../lib/api/protocol'
@@ -795,8 +795,9 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
 }
 
 /* ---------- conversation navigation bar ---------- */
-export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, actions }: {
+export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, openFilesCount = 0, onOpenFiles, actions }: {
   title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode; onBack: () => void
+  openFilesCount?: number; onOpenFiles?: () => void
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
   const t = useT(); const { devices, online } = useStore()
@@ -835,6 +836,19 @@ export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, 
         ) : null}
       </div>
       <div className="ph-conv-end">
+        {openFilesCount > 0 && onOpenFiles && (
+          <button
+            type="button"
+            className="ph-icon-btn ph-files-btn"
+            data-testid="phone-open-files"
+            aria-label={t('insp.files.list')}
+            title={t('insp.files.list')}
+            onClick={onOpenFiles}
+          >
+            <Files size={19} strokeWidth={1.85} aria-hidden />
+            <span className="ph-files-badge" aria-hidden>{openFilesCount > 99 ? '99+' : openFilesCount}</span>
+          </button>
+        )}
         {actions && actions.length > 0 && <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.actions')} onClick={() => setSheet(true)}><Ellipsis size={24} strokeWidth={2} aria-hidden /></button>}
       </div>
       {isRunning && <span className="ph-conv-progress" aria-hidden />}

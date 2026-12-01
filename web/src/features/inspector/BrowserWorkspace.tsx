@@ -10,6 +10,7 @@ import { Globe, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { BrowserTab, type BrowserTabStateUpdate } from './BrowserTab'
+import { readSessionBrowserTabs, writeSessionBrowserTabs } from './fileSessionStore'
 import {
   MAX_BROWSER_TABS,
   activeBrowserTabCount,
@@ -26,14 +27,32 @@ import './browser-tab.css'
 
 export interface BrowserWorkspaceProps {
   sessionId: string
+  cacheKey?: string | null
   active: boolean
   pendingUrl: { id: number; url: string } | null
   newTabReq?: number
   onTabCountChange?: (count: number) => void
 }
 
+function hydrateBrowserTabs(saved: BrowserTabsState | undefined, sessionId: string, initialUrl: string): BrowserTabsState {
+  if (!saved || saved.tabs.length === 0) return createInitialBrowserTabs(sessionId, initialUrl)
+  const tabs = saved.tabs.map((tab) => ({
+    ...tab,
+    initialUrl: tab.url || tab.initialUrl,
+    loading: false,
+    error: null,
+  }))
+  const activeId = tabs.some((tab) => tab.id === saved.activeId) ? saved.activeId : tabs[0]!.id
+  const restored: BrowserTabsState = { ...saved, tabs, activeId }
+  if (initialUrl.trim()) {
+    return openBrowserUrlTab(restored, sessionId, initialUrl, { reuseExisting: true }).state
+  }
+  return restored
+}
+
 export function BrowserWorkspace({
   sessionId,
+  cacheKey = null,
   active,
   pendingUrl,
   newTabReq = 0,
@@ -41,19 +60,31 @@ export function BrowserWorkspace({
 }: BrowserWorkspaceProps) {
   const t = useT()
   const [tabsState, setTabsState] = useState<BrowserTabsState>(() =>
-    createInitialBrowserTabs(sessionId, pendingUrl?.url ?? ''),
+    hydrateBrowserTabs(readSessionBrowserTabs(cacheKey), sessionId, pendingUrl?.url ?? ''),
   )
   const [limitNotice, setLimitNotice] = useState(false)
-  const [focusTick, setFocusTick] = useState(() => (pendingUrl?.url ? 0 : 1))
+  const [focusTick, setFocusTick] = useState(() => {
+    const activeTab = tabsState.tabs.find((tab) => tab.id === tabsState.activeId)
+    return pendingUrl?.url || activeTab?.url || activeTab?.initialUrl ? 0 : 1
+  })
   const lastUrlId = useRef(pendingUrl?.id ?? 0)
   const lastNewTabReq = useRef(newTabReq)
   const stripRef = useRef<HTMLDivElement>(null)
+  const hasSavedTabsRef = useRef<boolean>(readSessionBrowserTabs(cacheKey) !== undefined)
 
   // Report open loaded tab count back to Inspector's top activity bar badge.
   const tabCount = activeBrowserTabCount(tabsState.tabs)
   useEffect(() => {
     onTabCountChange?.(tabCount)
   }, [tabCount, onTabCountChange])
+
+  // Persist non-empty multi-tab state per session so switching sessions or reloading restores browser tabs.
+  useEffect(() => {
+    if (!cacheKey) return
+    if (tabCount === 0 && !hasSavedTabsRef.current) return
+    if (tabCount > 0) hasSavedTabsRef.current = true
+    writeSessionBrowserTabs(cacheKey, tabCount > 0 ? tabsState : undefined)
+  }, [cacheKey, tabsState, tabCount])
 
   // Open deep-linked URLs from chat messages, tool rows, or Markdown previews in a tab.
   useEffect(() => {

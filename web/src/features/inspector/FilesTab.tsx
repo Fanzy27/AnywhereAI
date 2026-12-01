@@ -6,7 +6,7 @@
  * - 32px toolbar with root workspace label (clickable to jump to any allowed path), Collapse All, Refresh, Dotfiles toggle
  * - Query strip with segmented Explorer / Delivered switch and real-time file filter (plus `/path` + Enter jump)
  * - Lazy-loaded multi-level expandable directory tree with semantic FileTypeIcon, indent guides, and session change badges
- * - Clean inline Orca File Preview with open-file tabs, source badge, copy button, and syntax-highlighted CodeBlock/Markdown
+ * - Clean inline Orca File Preview with open-file tabs, copy button, and syntax-highlighted CodeBlock/Markdown
  *
  * Owner semantics preserved: agent reads NEVER auto-open or pollute open files; only explicit `present` deliveries
  * and owner clicks open files in preview.
@@ -20,6 +20,10 @@ import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
 import { baseName } from './model'
 import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
+import {
+  patchSessionInspectorUi, readSessionFileViewMode, readSessionInspectorUi, writeSessionFileViewMode,
+  type FilePreviewMode,
+} from './fileSessionStore'
 import { errText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
 import { fetchSessionFileBytes } from './viewers/fileLoader'
@@ -85,10 +89,6 @@ function FileCopyButton({ text }: { text: string }) {
   )
 }
 
-function sourceLabel(file: OpenFile, t: ReturnType<typeof useT>): string {
-  return file.source === 'agent' ? t('insp.files.fromAgent') : t('insp.files.fromUser')
-}
-
 interface DirCacheEntry {
   entries: DirEntry[]
   error: string | null
@@ -108,18 +108,35 @@ interface TreeRow {
 /** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
 export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
   const t = useT()
-  const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
   const fileKey = openFileKey(file)
   const classified = useMemo(() => classifyFileKind(file.path, file.mimeType), [file.path, file.mimeType])
   const effectiveKind = file.viewerKind ?? classified.kind
   const canToggleSource = hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0
   const isBinary = isBinaryViewerKind(effectiveKind)
   const sizeText = file.byteSize !== undefined && file.byteSize > 0 ? formatFileBytes(file.byteSize) : ''
+  const [viewMode, setViewMode] = useState<FilePreviewMode>(() => {
+    const saved = readSessionFileViewMode(store.cacheKey, fileKey)
+    if (saved) return saved
+    return file.line !== undefined && canToggleSource ? 'source' : 'preview'
+  })
 
-  // Reset to Preview when switching files; jump straight to Source when a specific line is requested on dual-mode text.
+  // Restore saved mode per file, or default to Source when a specific line is requested on dual-mode text.
   useEffect(() => {
+    const saved = readSessionFileViewMode(store.cacheKey, fileKey)
+    if (saved) {
+      setViewMode(saved)
+      return
+    }
     setViewMode(file.line !== undefined && canToggleSource ? 'source' : 'preview')
-  }, [fileKey, file.line, canToggleSource])
+  }, [store.cacheKey, fileKey, file.line, canToggleSource])
+
+  const toggleViewMode = useCallback(() => {
+    setViewMode((current) => {
+      const next: FilePreviewMode = current === 'preview' ? 'source' : 'preview'
+      writeSessionFileViewMode(store.cacheKey, fileKey, next)
+      return next
+    })
+  }, [store.cacheKey, fileKey])
 
   const hasRenderablePayload = Boolean(file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary')
 
@@ -203,7 +220,7 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
               aria-label={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
               title={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
               aria-pressed={viewMode === 'source'}
-              onClick={() => setViewMode((m) => (m === 'preview' ? 'source' : 'preview'))}
+              onClick={toggleViewMode}
             >
               {viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
             </button>
@@ -241,9 +258,6 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
             {file.line !== undefined ? `:${file.line}` : ''}
           </span>
           {sizeText && <span className="orca-fe-size-pill">{sizeText}</span>}
-          <span className={cx('orca-fe-source-pill', file.source === 'agent' ? 'is-agent' : 'is-user')}>
-            {sourceLabel(file, t)}
-          </span>
         </div>
         {file.description && (
           <p className="orca-fe-preview-desc">{file.description}</p>
@@ -300,19 +314,26 @@ export function FilesTab({
   visible: boolean
 }) {
   const t = useT()
-  const [viewMode, setViewMode] = useState<'tree' | 'delivered'>('tree')
-  const [rootPath, setRootPath] = useState<string>(() => cwd || '.')
+  const initialExplorer = useMemo(() => readSessionInspectorUi(store.cacheKey).explorer, [store.cacheKey])
+  const [viewMode, setViewMode] = useState<'tree' | 'delivered'>(() => initialExplorer?.viewMode ?? 'tree')
+  const [rootPath, setRootPath] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
   const [editingRoot, setEditingRoot] = useState(false)
-  const [rootDraft, setRootDraft] = useState<string>(() => cwd || '.')
-  const [filterQuery, setFilterQuery] = useState('')
-  const [showDotfiles, setShowDotfiles] = useState(true)
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set())
-  const [dirCache, setDirCache] = useState<Record<string, DirCacheEntry>>({})
+  const [rootDraft, setRootDraft] = useState<string>(() => initialExplorer?.rootPath || cwd || '.')
+  const [filterQuery, setFilterQuery] = useState(() => initialExplorer?.filterQuery ?? '')
+  const [showDotfiles, setShowDotfiles] = useState(() => initialExplorer?.showDotfiles ?? true)
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set(initialExplorer?.expandedDirs ?? []))
+  const [dirCache, setDirCache] = useState<Record<string, DirCacheEntry>>(() => initialExplorer?.dirCache ?? {})
   const [refreshing, setRefreshing] = useState(false)
-  const [deliveredOpen, setDeliveredOpen] = useState(true)
-  const [openEditorsOpen, setOpenEditorsOpen] = useState(true)
+  const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
+  const [openEditorsOpen, setOpenEditorsOpen] = useState(() => initialExplorer?.openEditorsOpen ?? true)
   const seqRef = useRef(0)
   const rootInputRef = useRef<HTMLInputElement>(null)
+  const prevSessionKeyRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
+  const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
+  const prevCwdRef = useRef<string | undefined>(cwd)
+  const rootPathRef = useRef<string>(rootPath)
+  rootPathRef.current = rootPath
+  const hasSavedExplorerRef = useRef<boolean>(initialExplorer !== undefined)
 
   const loadDir = useCallback(async (dirPath: string, opts?: { setAsRoot?: boolean }) => {
     const target = dirPath.trim() || '.'
@@ -341,24 +362,80 @@ export function FilesTab({
     }))
   }, [store])
 
-  // Reset tree cache on session or workspace cwd change.
+  // Restore saved Explorer state when switching sessions on a mounted FilesTab; adopt a newly resolved cwd only if untouched.
   useEffect(() => {
-    const nextRoot = cwd || '.'
-    setRootPath(nextRoot)
-    setRootDraft(nextRoot)
-    setEditingRoot(false)
-    setFilterQuery('')
-    setExpandedDirs(new Set())
-    setDirCache({})
-    setViewMode('tree')
-  }, [sessionId, cwd])
+    const sessionKey = `${sessionId}\u0000${store.cacheKey ?? ''}`
+    if (prevSessionKeyRef.current !== sessionKey) {
+      prevSessionKeyRef.current = sessionKey
+      boundCacheKeyRef.current = store.cacheKey
+      prevCwdRef.current = cwd
+      const saved = readSessionInspectorUi(store.cacheKey).explorer
+      hasSavedExplorerRef.current = saved !== undefined
+      const nextRoot = saved?.rootPath || cwd || '.'
+      setRootPath(nextRoot)
+      setRootDraft(nextRoot)
+      setEditingRoot(false)
+      setFilterQuery(saved?.filterQuery ?? '')
+      setShowDotfiles(saved?.showDotfiles ?? true)
+      setExpandedDirs(new Set(saved?.expandedDirs ?? []))
+      setDirCache(saved?.dirCache ?? {})
+      setViewMode(saved?.viewMode ?? 'tree')
+      setDeliveredOpen(saved?.deliveredOpen ?? true)
+      setOpenEditorsOpen(saved?.openEditorsOpen ?? true)
+      return
+    }
+    if (prevCwdRef.current !== cwd) {
+      const prevDefault = prevCwdRef.current || '.'
+      prevCwdRef.current = cwd
+      const nextRoot = cwd || '.'
+      if (rootPathRef.current === '.' || rootPathRef.current === prevDefault) {
+        setRootPath(nextRoot)
+        setRootDraft(nextRoot)
+        setEditingRoot(false)
+        setExpandedDirs(new Set())
+        setDirCache({})
+      }
+    }
+  }, [sessionId, store.cacheKey, cwd])
 
-  // Auto-load root directory when Explorer becomes visible.
+  // Persist non-default Explorer state (plus in-memory dirCache) per session so switching tabs or sessions restores it.
+  useEffect(() => {
+    if (boundCacheKeyRef.current !== store.cacheKey) return
+    const defaultRoot = cwd || '.'
+    const isCustomized =
+      viewMode !== 'tree'
+      || (rootPath !== defaultRoot && rootPath !== '.')
+      || filterQuery !== ''
+      || !showDotfiles
+      || expandedDirs.size > 0
+      || !deliveredOpen
+      || !openEditorsOpen
+    if (!isCustomized && !hasSavedExplorerRef.current && Object.keys(dirCache).length === 0) return
+    if (isCustomized) hasSavedExplorerRef.current = true
+    patchSessionInspectorUi(store.cacheKey, {
+      explorer: {
+        viewMode,
+        ...(rootPath && rootPath !== '.' ? { rootPath } : {}),
+        filterQuery,
+        showDotfiles,
+        expandedDirs: [...expandedDirs],
+        deliveredOpen,
+        openEditorsOpen,
+        dirCache,
+      },
+    })
+  }, [store.cacheKey, cwd, viewMode, rootPath, filterQuery, showDotfiles, expandedDirs, deliveredOpen, openEditorsOpen, dirCache])
+
+  // Auto-load root directory and any restored expanded subdirectories when Explorer becomes visible.
   useEffect(() => {
     if (!visible) return
-    if (dirCache[rootPath] !== undefined) return
-    void loadDir(rootPath, { setAsRoot: true })
-  }, [visible, rootPath, dirCache, loadDir])
+    if (dirCache[rootPath] === undefined) {
+      void loadDir(rootPath, { setAsRoot: true })
+    }
+    for (const dir of expandedDirs) {
+      if (dirCache[dir] === undefined) void loadDir(dir)
+    }
+  }, [visible, rootPath, expandedDirs, dirCache, loadDir])
 
   useEffect(() => {
     if (editingRoot) {

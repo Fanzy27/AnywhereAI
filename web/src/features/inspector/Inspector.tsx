@@ -19,6 +19,8 @@ import { ChangesTab } from './ChangesTab'
 import { FilesTab } from './FilesTab'
 import { SubagentsTab } from './SubagentsTab'
 import { BrowserWorkspace } from './BrowserWorkspace'
+import { activeBrowserTabCount } from './browserTabs'
+import { readSessionBrowserTabs } from './fileSessionStore'
 import { TerminalTab } from './TerminalTab'
 import type { InspectorStore, InspectorTab } from './useInspector'
 import './workbench.css'
@@ -62,7 +64,10 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
   const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null)
   const [browserMountedFor, setBrowserMountedFor] = useState<string | null>(null)
   const [browserNewTabReq, setBrowserNewTabReq] = useState(0)
-  const [browserTabCount, setBrowserTabCount] = useState(0)
+  const [browserTabCount, setBrowserTabCount] = useState(() => {
+    const saved = readSessionBrowserTabs(store.cacheKey)
+    return saved ? activeBrowserTabCount(saved.tabs) : 0
+  })
 
   const visibleActivities = useMemo(
     () => (tabs && tabs.length > 0 ? ACTIVITIES.filter((a) => tabs.includes(a.id)) : ACTIVITIES),
@@ -80,10 +85,11 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
     if (browserMounted && browserMountedFor !== sessionId) setBrowserMountedFor(sessionId)
   }, [sessionId, terminalMounted, terminalMountedFor, browserMounted, browserMountedFor])
 
-  // Reset per-session browser badge count when switching conversations.
+  // Restore per-session browser badge count when switching conversations.
   useEffect(() => {
-    setBrowserTabCount(0)
-  }, [sessionId])
+    const saved = readSessionBrowserTabs(store.cacheKey)
+    setBrowserTabCount(saved ? activeBrowserTabCount(saved.tabs) : 0)
+  }, [sessionId, store.cacheKey])
 
   const selectActivity = useCallback((id: InspectorTab) => {
     if (!hasTab(id)) return
@@ -225,7 +231,7 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
             className="orca-sidebar-pane"
             hidden={activeTab !== 'files'}
           >
-            {activeTab === 'files' && <FilesTab store={store} cwd={cwd} sessionId={sessionId} visible={store.visible} />}
+            {activeTab === 'files' && <FilesTab key={store.cacheKey ?? sessionId} store={store} cwd={cwd} sessionId={sessionId} visible={store.visible} />}
           </div>
         )}
 
@@ -237,7 +243,7 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
             className="orca-sidebar-pane"
             hidden={activeTab !== 'changes'}
           >
-            {activeTab === 'changes' && <ChangesTab store={store} />}
+            {activeTab === 'changes' && <ChangesTab key={store.cacheKey ?? sessionId} store={store} />}
           </div>
         )}
 
@@ -284,8 +290,9 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
             hidden={activeTab !== 'browser'}
           >
             <BrowserWorkspace
-              key={sessionId}
+              key={store.cacheKey ?? sessionId}
               sessionId={sessionId}
+              cacheKey={store.cacheKey}
               active={store.visible && activeTab === 'browser'}
               pendingUrl={store.pendingUrl}
               newTabReq={browserNewTabReq}

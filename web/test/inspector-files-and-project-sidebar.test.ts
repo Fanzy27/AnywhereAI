@@ -10,13 +10,21 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import {
+  INSPECTOR_FILES_STORAGE_KEY,
   MAX_INSPECTOR_FILE_SESSIONS,
+  bindSessionPersistKey,
   clearAllSessionFiles,
   fileSessionKey,
   markSessionFilesIdle,
+  patchSessionInspectorUi,
   pinSessionFiles,
+  readSessionBrowserTabs,
+  readSessionFileViewMode,
   readSessionFiles,
+  readSessionInspectorUi,
   setSessionFileBlob,
+  writeSessionBrowserTabs,
+  writeSessionFileViewMode,
   writeSessionFiles,
 } from '../src/features/inspector/fileSessionStore.ts'
 import type { OpenFile } from '../src/features/inspector/useInspector.ts'
@@ -211,4 +219,116 @@ test('parseAcceptance preserves valid files/links/images, strips unsafe URLs & t
   assert.equal(loader.fileApiBase('ses_1'), '/api/v1/sessions/ses_1/files')
   assert.equal(loader.fileApiBase({ kind: 'session', sessionId: 'ses_1' }), '/api/v1/sessions/ses_1/files')
   assert.equal(loader.fileApiBase({ kind: 'device', deviceId: 'dev_mac' }), '/api/v1/devices/dev_mac/files')
+})
+
+test('file preview omits provenance pills (由你打开 / Opened by you) and preserves per-session UI state across switches & reload', () => {
+  const filesTabSrc = readFileSync(new URL('../src/features/inspector/FilesTab.tsx', import.meta.url), 'utf8')
+  const wbCss = readFileSync(new URL('../src/features/inspector/workbench.css', import.meta.url), 'utf8')
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+  const shellSrc = readFileSync(new URL('../src/shell/Shell.tsx', import.meta.url), 'utf8')
+  const chatSrc = readFileSync(new URL('../src/pages/chat/index.tsx', import.meta.url), 'utf8')
+  const hookSrc = readFileSync(new URL('../src/features/inspector/useInspector.ts', import.meta.url), 'utf8')
+
+  // Issue 1: Preview header renders only file metadata, never source pills ("由你打开" / "Agent 展示给你").
+  assert.ok(!filesTabSrc.includes('orca-fe-source-pill'), 'FilesTab must not render source pill')
+  assert.ok(!filesTabSrc.includes('insp.files.fromUser'), 'FilesTab must not reference fromUser label')
+  assert.ok(!filesTabSrc.includes('insp.files.fromAgent'), 'FilesTab must not reference fromAgent label')
+  assert.ok(!wbCss.includes('.orca-fe-source-pill'), 'unused source pill CSS removed')
+
+  // Issue 2: Shell/App preserve Chat route param on top-level return, mobile Chat reuses OrcaFilePreviewPane, and useInspector keys panel storage by stableHubKey.
+  assert.ok(appSrc.includes('lastParamByPageRef.current.chat'), 'App remembers last Chat route param across page switches')
+  assert.ok(shellSrc.includes('onSelectPage'), 'Shell routes top-level nav through onSelectPage')
+  assert.ok(chatSrc.includes('<OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />'), 'Mobile Chat reuses OrcaFilePreviewPane')
+  assert.ok(hookSrc.includes('stableHubKey(hub)'), 'useInspector keys persistent storage by stableHubKey')
+
+  // Per-session UI state (Explorer, view mode, subagent, diffs, browser tabs, mobile modal) stays isolated & survives simulated reload.
+  const storeMap = new Map<string, string>()
+  const fakeStorage: Storage = {
+    get length() { return storeMap.size },
+    clear() { storeMap.clear() },
+    getItem(k: string) { return storeMap.get(k) ?? null },
+    key(i: number) { return [...storeMap.keys()][i] ?? null },
+    removeItem(k: string) { storeMap.delete(k) },
+    setItem(k: string, v: string) { storeMap.set(k, v) },
+  }
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage
+  Object.defineProperty(globalThis, 'localStorage', { value: fakeStorage, configurable: true, writable: true })
+  clearAllSessionFiles()
+  try {
+    const liveA = fileSessionKey('uuid-1', 'ses_A')
+    const liveB = fileSessionKey('uuid-1', 'ses_B')
+    const persistA = fileSessionKey('local-app', 'ses_A')
+    const persistB = fileSessionKey('local-app', 'ses_B')
+
+    bindSessionPersistKey(liveA, persistA)
+    bindSessionPersistKey(liveB, persistB)
+
+    writeSessionFiles(liveA, [makeFile('/repo/readme.md'), makeFile('/repo/app.ts')], '/repo/readme.md')
+    writeSessionFileViewMode(liveA, '/repo/readme.md', 'source')
+    patchSessionInspectorUi(liveA, {
+      selectedSubagentId: 'thr_a',
+      activeDiffPath: '/repo/app.ts',
+      expandedDiffs: { '/repo/app.ts': true },
+      mobileFileOpen: true,
+      explorer: {
+        viewMode: 'delivered',
+        rootPath: '/repo/src',
+        filterQuery: 'app',
+        showDotfiles: false,
+        expandedDirs: ['/repo/src/sub'],
+        deliveredOpen: true,
+        openEditorsOpen: false,
+      },
+    })
+    writeSessionBrowserTabs(liveA, {
+      tabs: [{ id: 'b_ses_A_1', initialUrl: 'https://example.com', url: 'https://example.com/a', title: 'A', loading: false, error: null }],
+      activeId: 'b_ses_A_1',
+      seq: 1,
+    })
+
+    writeSessionFiles(liveB, [makeFile('/other/b.py')], '/other/b.py')
+    patchSessionInspectorUi(liveB, { selectedSubagentId: null, mobileFileOpen: false })
+
+    // Strict isolation between A and B.
+    assert.equal(readSessionFileViewMode(liveA, '/repo/readme.md'), 'source')
+    assert.equal(readSessionFileViewMode(liveB, '/repo/readme.md'), undefined)
+    assert.equal(readSessionInspectorUi(liveA).selectedSubagentId, 'thr_a')
+    assert.equal(readSessionInspectorUi(liveB).selectedSubagentId, null)
+    assert.equal(readSessionInspectorUi(liveA).explorer?.rootPath, '/repo/src')
+    assert.equal(readSessionInspectorUi(liveB).explorer, undefined)
+    assert.equal(readSessionBrowserTabs(liveA)?.tabs[0]?.url, 'https://example.com/a')
+    assert.equal(readSessionBrowserTabs(liveB), undefined)
+
+    // Snapshot raw localStorage before simulating reload (new random hubKey uuid-2).
+    const persistedRaw = fakeStorage.getItem(INSPECTOR_FILES_STORAGE_KEY)
+    assert.ok(persistedRaw, 'persisted file/ui metadata saved to localStorage')
+    clearAllSessionFiles()
+    fakeStorage.setItem(INSPECTOR_FILES_STORAGE_KEY, persistedRaw)
+
+    const reloadedA = fileSessionKey('uuid-2', 'ses_A')
+    const reloadedB = fileSessionKey('uuid-2', 'ses_B')
+    bindSessionPersistKey(reloadedA, persistA)
+    bindSessionPersistKey(reloadedB, persistB)
+
+    const snapA = readSessionFiles(reloadedA)
+    assert.deepEqual(snapA.files.map((f) => f.path), ['/repo/readme.md', '/repo/app.ts'])
+    assert.equal(snapA.activePath, '/repo/readme.md')
+    assert.equal(snapA.files[0]?.eof, false, 'hydrated files mark eof=false so live bytes re-fetch')
+    assert.equal(readSessionFileViewMode(reloadedA, '/repo/readme.md'), 'source')
+    assert.equal(readSessionInspectorUi(reloadedA).selectedSubagentId, 'thr_a')
+    assert.equal(readSessionInspectorUi(reloadedA).activeDiffPath, '/repo/app.ts')
+    assert.equal(readSessionInspectorUi(reloadedA).mobileFileOpen, true)
+    assert.equal(readSessionInspectorUi(reloadedA).explorer?.viewMode, 'delivered')
+    assert.deepEqual(readSessionInspectorUi(reloadedA).explorer?.expandedDirs, ['/repo/src/sub'])
+    assert.equal(readSessionBrowserTabs(reloadedA)?.tabs[0]?.initialUrl, 'https://example.com/a')
+
+    const snapB = readSessionFiles(reloadedB)
+    assert.deepEqual(snapB.files.map((f) => f.path), ['/other/b.py'])
+    assert.equal(snapB.activePath, '/other/b.py')
+    assert.equal(readSessionInspectorUi(reloadedB).mobileFileOpen, undefined)
+  } finally {
+    clearAllSessionFiles()
+    if (prevStorage === undefined) delete (globalThis as { localStorage?: Storage }).localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevStorage, configurable: true, writable: true })
+  }
 })

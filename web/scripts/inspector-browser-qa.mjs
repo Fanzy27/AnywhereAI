@@ -159,7 +159,10 @@ try {
   const code = await core.auth.createPairingCode({ kind: 'admin' }, { role: 'device' })
   const paired = await core.auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: { id: 'qa-insp', name: 'Inspector QA', platform: 'linux', os: { name: 'linux' }, app: { name: 'qa', version: '0' } }, client: { kind: 'node', version: '0' } }, '127.0.0.1')
   dev = new TestDevice({ wsUrl: `ws://127.0.0.1:${corePort}/api/v1/link` }, paired.deviceToken, 'qa-insp')
-  dev.agents = [{ id: 'chief', kind: 'super', name: 'QA Chief', state: 'ready', engine: { runtime: 'dsh', model: 'test-model' }, capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false } }]
+  dev.agents = [
+    { id: 'chief', kind: 'super', name: 'QA Chief', state: 'ready', engine: { runtime: 'dsh', model: 'test-model' }, capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false } },
+    { id: 'claude', kind: 'cli', name: 'QA Claude', state: 'ready', engine: { runtime: 'claude', model: 'test-model' }, capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false } },
+  ]
   // Register real device-side file RPC handlers so /files/stat, /files/raw, /files/chunk, /files/list run end-to-end via Hub!
   const fileBufferFor = (p) => {
     if (BINARY_FILES[p]) return BINARY_FILES[p]
@@ -193,8 +196,9 @@ try {
     }
   })
   await dev.connect()
-  await dev.upsertSession('ses_insp', { agentId: 'chief', title: 'Inspector QA', startedBy: 'you' })
-  await dev.upsertSession('ses_unsup', { agentId: 'chief', title: 'Other engine', startedBy: 'you', cwd: '/repo' })
+  await dev.upsertSession('ses_chief', { agentId: 'chief', title: 'QA Chief', startedBy: 'you' })
+  await dev.upsertSession('ses_insp', { agentId: 'claude', title: 'Inspector QA', startedBy: 'you' })
+  await dev.upsertSession('ses_unsup', { agentId: 'claude', title: 'Other engine', startedBy: 'you', cwd: '/repo' })
   let seq = 0
   const append = (sessionId, bodies) => dev.append(sessionId, bodies.map((b) => ({
     sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'insp-qa', seq: ++seq }, ...b,
@@ -328,7 +332,9 @@ try {
     await waitFor(async () => (await panelText()).includes('device read: src/demo.ts'), 'body comes from the device, not the tool output')
     const text = await panelText()
     assert.ok(text.includes('src/demo.ts'), 'path header: ' + text.slice(0, 300))
-    assert.ok(text.includes('Opened by you'), 'the file is labelled as an owner open')
+    assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'preview header must not render source pill')
+    assert.ok(!text.includes('Opened by you') && !text.includes('由你打开'), 'no "Opened by you" / "由你打开" label in preview')
+    assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-source'), 'user')
     assert.equal(await panel.locator('[data-line-numbers]').count(), 1, 'code renders with line numbers')
     const codeBlock = panel.locator('[data-line-numbers]').first()
     assert.equal(await codeBlock.getAttribute('data-code-wrap'), 'true', 'code wraps by default')
@@ -349,7 +355,9 @@ try {
     await waitFor(async () => (await presented.locator('.orca-fe-delivered-row').count()) === 2, 'one row per presented path')
     await presented.locator('.orca-fe-delivered-row', { hasText: 'report.md' }).click()
     await waitFor(async () => (await panelText()).includes('from the device'), 'presented body from the device')
-    assert.ok((await panelText()).includes('Presented by the agent'), 'delivery label')
+    const presentedText = await panelText()
+    assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'presented preview must not render source pill')
+    assert.ok(!presentedText.includes('Presented by the agent') && !presentedText.includes('Agent 展示给你'), 'no provenance label in presented preview')
     assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-source'), 'agent')
   })
 
@@ -369,8 +377,10 @@ try {
     assert.ok((await tree.innerText()).includes('notes.md'), 'parent sibling stays visible while folder is expanded')
     await tree.getByRole('treeitem', { name: 'app.ts', exact: true }).click()
     await waitFor(async () => (await panelText()).includes('export const app = 1'), 'browsed file body')
-    assert.ok((await panelText()).includes('/repo/src/app.ts'), 'browsed path is the active file')
-    assert.ok((await panelText()).includes('Opened by you'))
+    const browsedText = await panelText()
+    assert.ok(browsedText.includes('/repo/src/app.ts'), 'browsed path is the active file')
+    assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'browsed file preview has no source pill')
+    assert.ok(!browsedText.includes('Opened by you') && !browsedText.includes('由你打开'), 'no provenance label on browsed file')
     assert.equal(await panel.locator('[data-testid="inspector-explorer"]:visible').count(), 0, 'explorer hides cleanly when file preview opens')
   })
 
@@ -580,6 +590,145 @@ try {
     await waitFor(async () => (await panelText()).includes('NotImplementedError'), 'inline-code file mention resolved via tool path')
   })
 
+  await check('switching to Docs / Settings / Today and returning via sidebar Chat nav restores active session, tab, and open files without resetting', async () => {
+    // ses_unsup currently has sidebar open on Files tab with multiple open files and textworld_env_cache.py active.
+    // Switch to project_handoff.md and toggle Source view so we verify active pill + viewMode survive too.
+    await panel.locator('.orca-fe-open-pills [role="tab"]', { hasText: 'project_handoff.md' }).click()
+    await waitFor(async () => (await panelText()).includes('Opened via relative citation!'), 'switched pill to project_handoff.md')
+    await panel.getByRole('button', { name: 'View source', exact: true }).click()
+    await panel.locator('[data-preview="code"]').waitFor({ timeout: 5000 })
+
+    // Navigate away via left sidebar: Docs -> Settings -> Home -> Chat.
+    await page.locator('.side-item', { hasText: 'Docs' }).click()
+    await waitFor(async () => page.url().includes('#/docs'), 'navigated to Docs')
+    await page.locator('.side-item', { hasText: 'Settings' }).click()
+    await waitFor(async () => page.url().includes('#/settings'), 'navigated to Settings')
+    await page.locator('.side-item', { hasText: 'Home' }).click()
+    await waitFor(async () => page.url().includes('#/today'), 'navigated to Home')
+    await page.locator('.side-item', { hasText: 'Chat' }).click()
+    await waitFor(async () => page.url().includes('#/chat/ses_unsup'), 'Chat nav restored ses_unsup route instead of resetting to default session')
+
+    await panel.waitFor({ timeout: 10000 })
+    assert.equal(await panel.getAttribute('data-tab'), 'files', 'sidebar stayed on Files tab')
+    assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-path'), '/repo/project_handoff.md', 'active open file restored')
+    assert.equal(await panel.locator('[data-preview="code"]').count(), 1, 'Source view mode restored')
+    assert.ok((await panel.locator('.orca-fe-open-pills [role="tab"]').count()) >= 3, 'all open file pills preserved')
+    assert.equal(await panel.locator('.orca-fe-source-pill').count(), 0, 'no source pill after returning')
+  })
+
+  await check('switching back and forth between ses_insp and ses_unsup restores each session independently (zero cross-overwrite or subagent hijack) and survives reload', async () => {
+    // Switch from ses_unsup to ses_insp via session list click (real user click).
+    await page.locator('.chat-session-item[data-session="ses_insp"] .chat-session-row').click()
+    await waitFor(async () => page.url().includes('#/chat/ses_insp'), 'switched to ses_insp')
+    await page.getByText('Root answer', { exact: true }).waitFor({ timeout: 10000 })
+    await panel.waitFor({ timeout: 10000 })
+    // Earlier in ses_insp we left off inside Subagents detail ("Batch worker").
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'ses_insp restored Subagents tab independently of ses_unsup')
+    await waitFor(async () => (await panelText()).includes('Batch worker'), 'ses_insp restored selected subagent detail')
+    // Switch ses_insp to Files tab (which previously opened /repo/src/app.ts, out/report.md, src/demo.ts).
+    await actTab('Explorer').click()
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'ses_insp switched to Files')
+    await waitFor(async () => (await panel.locator('.cx-file-view:visible').getAttribute('data-path')) === '/repo/src/app.ts', 'ses_insp restored its own active file /repo/src/app.ts')
+    assert.ok(!(await panelText()).includes('project_handoff.md'), 'ses_unsup files never bleed into ses_insp')
+
+    // Switch back to ses_unsup: must restore ses_unsup's project_handoff.md in Source mode!
+    await page.locator('.chat-session-item[data-session="ses_unsup"] .chat-session-row').click()
+    await waitFor(async () => page.url().includes('#/chat/ses_unsup'), 'switched back to ses_unsup')
+    await page.getByText('Unsupported root answer', { exact: true }).waitFor({ timeout: 10000 })
+    await panel.waitFor({ timeout: 10000 })
+    assert.equal(await panel.getAttribute('data-tab'), 'files')
+    await waitFor(async () => (await panel.locator('.cx-file-view:visible').getAttribute('data-path')) === '/repo/project_handoff.md', 'ses_unsup restored project_handoff.md')
+    assert.equal(await panel.locator('[data-preview="code"]').count(), 1, 'ses_unsup restored Source view mode')
+
+    // Switch back to ses_insp again and wait >1s to prove initial /subagents refresh does NOT hijack Files tab!
+    await page.locator('.chat-session-item[data-session="ses_insp"] .chat-session-row').click()
+    await waitFor(async () => page.url().includes('#/chat/ses_insp'), 'switched to ses_insp again')
+    await page.getByText('Root answer', { exact: true }).waitFor({ timeout: 10000 })
+    await sleep(1000)
+    assert.equal(await panel.getAttribute('data-tab'), 'files', 'returning to ses_insp keeps Files tab (not hijacked by historical /subagents)')
+    assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-path'), '/repo/src/app.ts', 'ses_insp still shows /repo/src/app.ts')
+
+    // Full page reload while sidebar is OPEN on ses_unsup restores visible panel + open file!
+    await page.locator('.chat-session-item[data-session="ses_unsup"] .chat-session-row').click()
+    await page.getByText('Unsupported root answer', { exact: true }).waitFor({ timeout: 10000 })
+    await waitFor(async () => (await panel.locator('.cx-file-view:visible').getAttribute('data-path')) === '/repo/project_handoff.md', 'on ses_unsup before reload')
+    await page.reload()
+    await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
+    await panel.waitFor({ timeout: 10000 })
+    assert.equal(await panel.getAttribute('data-tab'), 'files', 'open sidebar state survived reload via stableHubKey')
+    await waitFor(async () => (await panel.locator('.cx-file-view:visible').getAttribute('data-path')) === '/repo/project_handoff.md', 'active open file survived reload')
+    await waitFor(async () => (await panelText()).includes('Project Handoff'), 'open file body re-fetched after reload')
+  })
+
+  await check('mobile viewport (390x844, zh locale): clean file preview without "由你打开", page return & multi-session isolation match desktop', async () => {
+    const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' })
+    try {
+      await mCtx.addInitScript(({ token }) => {
+        localStorage.setItem('aa.hub', JSON.stringify({ url: location.origin, token }))
+        localStorage.setItem('aa.settings.v1', JSON.stringify({ onboardingDone: true, packApplied: true, lang: 'zh' }))
+      }, { token })
+      const mPage = await mCtx.newPage()
+      mPage.on('pageerror', (e) => { errors.push('mobile: ' + e.message); console.log('PAGEERROR(mobile)', e.message) })
+
+      // 1. Open ses_insp on phone and click a file path -> modal opens with OrcaFilePreviewPane and ZERO "由你打开".
+      await mPage.goto(base + '/#/chat/ses_insp')
+      const pathLink = mPage.locator('.chat-scroll .cx-path-link', { hasText: 'src/demo.ts' }).first()
+      await pathLink.waitFor({ timeout: 15000 })
+      await pathLink.click()
+      const modal = mPage.locator('[data-testid="chat-mobile-file-preview"]')
+      await modal.waitFor({ timeout: 10000 })
+      await waitFor(async () => (await modal.innerText()).includes('device read: src/demo.ts'), 'mobile preview loaded file body')
+      const modalText = await modal.innerText()
+      assert.equal(await modal.locator('.orca-fe-source-pill').count(), 0, 'mobile preview has no source pill')
+      assert.ok(!modalText.includes('由你打开') && !modalText.includes('Agent 展示给你') && !modalText.includes('Opened by you'), 'mobile preview omits "由你打开"')
+
+      // 2. Leave ses_insp to Docs, then tap bottom "对话" tab -> returns straight to #/chat/ses_insp with preview still open!
+      await mPage.evaluate(() => { location.hash = '#/docs' })
+      await waitFor(async () => mPage.url().includes('#/docs'), 'mobile navigated to Docs')
+      await mPage.locator('.tabbar .tab', { hasText: '对话' }).click()
+      await waitFor(async () => mPage.url().includes('#/chat/ses_insp'), 'mobile Chat tab restored ses_insp')
+      await modal.waitFor({ timeout: 10000 })
+      assert.ok((await modal.innerText()).includes('device read: src/demo.ts'), 'mobile preview stayed open after Docs -> Chat')
+
+      // 3. Close preview modal -> header open-files button shows count 1.
+      await mPage.locator('.sheet-head button[aria-label="关闭"]').click()
+      await waitFor(async () => (await modal.count()) === 0, 'mobile modal closed')
+      const filesBtn = mPage.locator('[data-testid="phone-open-files"]')
+      await filesBtn.waitFor({ timeout: 5000 })
+      assert.equal((await filesBtn.innerText()).trim(), '1', 'PhoneConvBar shows 1 open file')
+
+      // 4. Back to list -> enter ses_unsup -> open project_handoff.md (kept open) -> back to list -> switch back to ses_insp & ses_unsup.
+      await mPage.locator('.ph-conv-bar .phone-back').click()
+      await waitFor(async () => /#\/chat$/.test(mPage.url()), 'mobile backed to chat list')
+      await mPage.locator('.ph-session[data-session="ses_unsup"]').click()
+      await waitFor(async () => mPage.url().includes('#/chat/ses_unsup'), 'mobile entered ses_unsup')
+      assert.equal(await modal.count(), 0, 'ses_unsup starts without ses_insp modal')
+      assert.equal(await filesBtn.count(), 0, 'ses_unsup has 0 open files initially')
+      await mPage.locator('.chat-scroll button', { hasText: 'project_handoff.md' }).first().click()
+      await modal.waitFor({ timeout: 10000 })
+      await waitFor(async () => (await modal.innerText()).includes('Opened via relative citation!'), 'ses_unsup opened project_handoff.md')
+      assert.ok(!(await modal.innerText()).includes('由你打开'), 'ses_unsup mobile preview has no "由你打开"')
+
+      // 5. Switch to ses_insp -> modal stays closed (as user left it), header badge still shows 1, tap reopens src/demo.ts!
+      await mPage.evaluate(() => { location.hash = '#/chat/ses_insp' })
+      await waitFor(async () => mPage.url().includes('#/chat/ses_insp'), 'mobile switched to ses_insp')
+      await filesBtn.waitFor({ timeout: 10000 })
+      assert.equal(await modal.count(), 0, 'ses_insp respects closed modal state')
+      assert.equal((await filesBtn.innerText()).trim(), '1', 'ses_insp kept its open file')
+      await filesBtn.click()
+      await modal.waitFor({ timeout: 10000 })
+      await waitFor(async () => (await modal.innerText()).includes('device read: src/demo.ts'), 'reopened ses_insp file via PhoneConvBar button')
+
+      // 6. Switch back to ses_unsup -> restores its open modal on project_handoff.md!
+      await mPage.evaluate(() => { location.hash = '#/chat/ses_unsup' })
+      await waitFor(async () => mPage.url().includes('#/chat/ses_unsup'), 'mobile switched back to ses_unsup')
+      await modal.waitFor({ timeout: 10000 })
+      await waitFor(async () => (await modal.innerText()).includes('Opened via relative citation!'), 'ses_unsup restored open preview modal')
+    } finally {
+      await mCtx.close()
+    }
+  })
+
   await check('below 1100px the panel and its toggle are not rendered', async () => {
     await page.setViewportSize({ width: 900, height: 800 })
     await waitFor(async () => (await panel.count()) === 0, 'panel hidden on a narrow viewport')
@@ -726,13 +875,19 @@ try {
       await waitFor(async () => (await dTabItems.count()) === 5, 'closing Tab 2 leaves 5 tabs')
       await waitFor(async () => (await dPage.evaluate((id) => window.__browserLog.close.some((c) => c.id === id), tab2Id)), 'bridge.close called for Tab 2')
 
-      // 9. Switching session cleanly closes old session views and allows clicking a URL in the new session.
+      // 9. Switching session cleanly closes old session views and allows clicking a URL in the new session,
+      //    and returning to ses_unsup restores its 5 browser tabs independently of ses_insp.
       await dPage.goto(base + '/#/chat/ses_insp')
       const ses2Link = dPage.locator('.chat-scroll a[href="https://second.example.com/home"]').first()
       await ses2Link.waitFor({ timeout: 15000 })
       await ses2Link.click()
       await waitFor(async () => (await dPanel.getAttribute('data-tab')) === 'browser', 'session 2 URL opens Browser tab')
       await waitFor(async () => (await dTabItems.count()) === 1 && (await dTabItems.nth(0).innerText()).includes('Title second.example.com'), 'session 2 opens fresh Tab 1 for second.example.com')
+
+      await dPage.locator('.chat-session-item[data-session="ses_unsup"] .chat-session-row').click()
+      await waitFor(async () => (await dPanel.getAttribute('data-tab')) === 'browser', 'returning to ses_unsup restores Browser tab')
+      await waitFor(async () => (await dTabItems.count()) === 5, 'ses_unsup restored all 5 browser tabs')
+      await waitFor(async () => (await dTabItems.nth(0).innerText()).includes('Title github.com'), 'ses_unsup Tab 1 URL preserved')
     } finally {
       await dCtx.close()
     }

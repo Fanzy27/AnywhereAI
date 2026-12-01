@@ -26,7 +26,7 @@ import {
   batchDecideCandidates, candidateCardsOf, decideCandidate, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
-import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
+import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { Inspector } from '../../features/inspector/Inspector'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { baseName, type PresentedFile } from '../../features/inspector/model'
@@ -1013,7 +1013,13 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 <div className="stack gap-3">
                   <div className="ext-meta"><span className="ext-kind">{t('inbox.review.section')}</span></div>
                   <h3 className="ext-title">{activeEntry.review.title}</h3>
-                  <p className="muted" style={{ lineHeight: 1.65 }}>{activeEntry.review.body}</p>
+                  <AcceptanceMarkdown
+                    text={activeEntry.review.body}
+                    muted
+                    onOpenDoc={(path) => go('docs', path)}
+                    onPreviewDoc={handlePreviewAcceptanceDoc}
+                    onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+                  />
                   <div className="row gap-2">
                     <Button variant="primary" size="sm" onClick={() => void decideReview(activeEntry.review, 'accept')}>{t('inbox.review.accept')}</Button>
                     <Button variant="ghost" size="sm" onClick={() => void decideReview(activeEntry.review, 'reject')}>{t('inbox.review.reject')}</Button>
@@ -1161,7 +1167,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   {reviews.map((n) => <Card key={n.id}>
                     <div className="stack gap-2">
                       <strong>{n.title}</strong>
-                      <p className="muted">{n.body}</p>
+                      <AcceptanceMarkdown
+                        text={n.body}
+                        muted
+                        onOpenDoc={(path) => go('docs', path)}
+                        onPreviewDoc={handlePreviewAcceptanceDoc}
+                      />
                       <div className="row gap-2">
                         <Button variant="primary" size="sm" onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>
                         <Button variant="ghost" size="sm" onClick={() => void decideReview(n, 'reject')}>{t('inbox.review.reject')}</Button>

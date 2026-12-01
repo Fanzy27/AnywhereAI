@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useBreakpoint, useRoute, type PageId } from './lib/router'
 import { phoneLargeTitle } from './shell/phone'
 import { Shell } from './shell/Shell'
@@ -35,6 +35,20 @@ export function App() {
   const [route, go] = useRoute()
   const tick = useRef(0)
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, key: 0, visited: ++tick.current }])
+  const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
+  lastParamByPageRef.current[route.page] = route.param
+
+  // Top-level navigation returns to the last active Chat route (e.g. `#/chat/<sessionId>`) instead of resetting to `#/chat`.
+  const goNav = useCallback((target: PageId) => {
+    if (target === 'chat') {
+      const remembered = lastParamByPageRef.current.chat
+      if (remembered) {
+        go('chat', remembered)
+        return
+      }
+    }
+    go(target)
+  }, [go])
 
   // Reconcile the slot list with the route: reuse the page's slot (keeping its state), else mount a new one, then evict.
   useEffect(() => {
@@ -77,7 +91,7 @@ export function App() {
   }
   return (
     <>
-      <Shell page={route.page} param={route.param} go={go}>
+      <Shell page={route.page} param={route.param} go={go} onSelectPage={goNav}>
         {slots.map((slot) => (
           <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
         ))}

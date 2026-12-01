@@ -5,7 +5,8 @@
  * De-noise (DESIGN.md §5.1): cards are the only framed surfaces, everything inside is text + thin rules;
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useMemo, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives'
 import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
@@ -34,6 +35,9 @@ import { docSync } from '../live/docSync'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
+import { Rich } from '../orca-chat/OrcaRichText'
+import { docPathFromHref, workerSessionFromHref } from '../chat/wikilinks'
+import { openWorkerDrawer } from '../../lib/api/reports'
 import { isHtmlDocPath } from '../../pages/docs/docMedia'
 import './extraction.css'
 
@@ -1017,6 +1021,109 @@ function AcceptanceImageThumb({
   )
 }
 
+class MarkdownErrorBoundary extends Component<
+  { text: string; fallbackClassName?: string; children: ReactNode },
+  { hasError: boolean }
+> {
+  override state = { hasError: false }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true }
+  }
+
+  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Degrade cleanly to readable plain text without breaking card layout.
+  }
+
+  override componentDidUpdate(prevProps: { text: string }): void {
+    if (this.state.hasError && prevProps.text !== this.props.text) {
+      this.setState({ hasError: false })
+    }
+  }
+
+  override render(): ReactNode {
+    if (this.state.hasError) {
+      return <p className={cx('ext-acc-prose', this.props.fallbackClassName)}>{this.props.text}</p>
+    }
+    return this.props.children
+  }
+}
+
+function clampMarkdownPreview(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  let cut = limit
+  const lastOpen = text.lastIndexOf('[[', cut)
+  if (lastOpen >= 0) {
+    const closeAfter = text.indexOf(']]', lastOpen + 2)
+    if (closeAfter >= cut && closeAfter - cut <= 180) {
+      cut = closeAfter + 2
+    } else if (lastOpen > 0 && (closeAfter < 0 || closeAfter >= cut)) {
+      cut = lastOpen
+    }
+  }
+  const slice = text.slice(0, cut).trimEnd()
+  const fenceCount = (slice.match(/^```/gm) ?? []).length
+  if (fenceCount % 2 === 1) return `${slice}\n\`\`\`\n…`
+  return `${slice}…`
+}
+
+export function AcceptanceMarkdown({
+  text,
+  className,
+  muted,
+  compact,
+  onOpenDoc,
+  onPreviewDoc,
+  onOpenLink,
+}: {
+  text: string
+  className?: string
+  muted?: boolean
+  compact?: boolean
+  onOpenDoc?: (docPath: string) => void
+  onPreviewDoc?: (doc: AcceptanceDocLink) => void
+  onOpenLink?: (url: string) => void
+}) {
+  const handleClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+    if (!anchor) return
+    const href = anchor.getAttribute('href')
+    if (!href) return
+    const workerId = workerSessionFromHref(href)
+    if (workerId !== undefined) {
+      e.preventDefault()
+      openWorkerDrawer(workerId, { title: anchor.textContent?.trim() || undefined })
+      return
+    }
+    const docPath = docPathFromHref(href)
+    if (docPath !== undefined) {
+      e.preventDefault()
+      const label = anchor.textContent?.trim() || undefined
+      if (isHtmlDocPath(docPath) && onPreviewDoc) {
+        onPreviewDoc({ path: docPath, ...(label ? { title: label } : {}) })
+      } else if (onOpenDoc) {
+        onOpenDoc(docPath)
+      } else {
+        const encoded = docPath.split('/').map((s) => encodeURIComponent(s)).join('/')
+        window.location.hash = `#/docs/${encoded}`
+      }
+    }
+  }, [onOpenDoc, onPreviewDoc])
+
+  return (
+    <div
+      className={cx('ext-acc-md', muted && 'is-muted', compact && 'is-compact', className)}
+      onClick={handleClick}
+    >
+      <MarkdownErrorBoundary text={text} fallbackClassName={cx(muted && 'is-muted')}>
+        <MarkdownDelegateProvider openExternalLink={onOpenLink}>
+          <Rich text={text} />
+        </MarkdownDelegateProvider>
+      </MarkdownErrorBoundary>
+    </div>
+  )
+}
+
 export function AcceptanceCard({
   acceptance,
   onChanged,
@@ -1071,7 +1178,7 @@ export function AcceptanceCard({
       : (acceptance.proposalId ? t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) }) : t('inbox.extract.group.acceptances')))
   const contextText = acceptance.context?.trim() ?? ''
   const contextLong = contextText.length > CONTEXT_CLAMP
-  const contextShown = contextExpanded || !contextLong ? contextText : `${contextText.slice(0, CONTEXT_CLAMP)}…`
+  const contextShown = contextExpanded || !contextLong ? contextText : clampMarkdownPreview(contextText, CONTEXT_CLAMP)
   const actionNeededText = acceptance.actionNeeded?.trim() ?? ''
   const usageHintText = acceptance.usageHint?.trim() ?? ''
   const options = acceptance.options ?? []
@@ -1080,7 +1187,7 @@ export function AcceptanceCard({
   const criteria = acceptance.criteria ?? []
   const summary = acceptance.summary?.trim() ?? ''
   const long = summary.length > SUMMARY_CLAMP
-  const shown = expanded || !long ? summary : `${summary.slice(0, SUMMARY_CLAMP)}…`
+  const shown = expanded || !long ? summary : clampMarkdownPreview(summary, SUMMARY_CLAMP)
   const linkedTodos = acceptance.todos ?? []
   const linkedFiles = acceptance.files ?? []
   const linkedUrls = acceptance.links ?? []
@@ -1279,12 +1386,23 @@ export function AcceptanceCard({
         {isBlocker ? (
           <>
             {actionNeededText !== '' && (
-              <p className="ext-blocker-need">{actionNeededText}</p>
+              <AcceptanceMarkdown
+                text={actionNeededText}
+                className="ext-blocker-need"
+                onOpenDoc={onOpenDoc}
+                onPreviewDoc={onPreviewDoc}
+                onOpenLink={onOpenLink}
+              />
             )}
             {contextText !== '' && (
               <div className="ext-acc-sec">
                 <div className="ext-acc-sec-h">{t('inbox.extract.blocker.stuckAt')}</div>
-                <p className="ext-acc-prose">{contextShown}</p>
+                <AcceptanceMarkdown
+                  text={contextShown}
+                  onOpenDoc={onOpenDoc}
+                  onPreviewDoc={onPreviewDoc}
+                  onOpenLink={onOpenLink}
+                />
                 {contextLong && (
                   <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
                     {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
@@ -1295,7 +1413,13 @@ export function AcceptanceCard({
             {usageHintText !== '' && (
               <div className="ext-acc-sec">
                 <div className="ext-acc-sec-h">{t('inbox.extract.blocker.usageHint')}</div>
-                <p className="ext-acc-prose is-muted">{usageHintText}</p>
+                <AcceptanceMarkdown
+                  text={usageHintText}
+                  muted
+                  onOpenDoc={onOpenDoc}
+                  onPreviewDoc={onPreviewDoc}
+                  onOpenLink={onOpenLink}
+                />
               </div>
             )}
             {options.length > 0 && !rejecting && (
@@ -1331,7 +1455,12 @@ export function AcceptanceCard({
           <>
             {summary !== '' ? (
               <div className="ext-acc-sec">
-                <p className="ext-acc-prose">{shown}</p>
+                <AcceptanceMarkdown
+                  text={shown}
+                  onOpenDoc={onOpenDoc}
+                  onPreviewDoc={onPreviewDoc}
+                  onOpenLink={onOpenLink}
+                />
                 {long && (
                   <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
                     {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
@@ -1345,7 +1474,12 @@ export function AcceptanceCard({
             {contextText !== '' && (
               <div className="ext-acc-sec">
                 {summary !== '' && <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.context')}</div>}
-                <p className="ext-acc-prose">{contextShown}</p>
+                <AcceptanceMarkdown
+                  text={contextShown}
+                  onOpenDoc={onOpenDoc}
+                  onPreviewDoc={onPreviewDoc}
+                  onOpenLink={onOpenLink}
+                />
                 {contextLong && (
                   <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
                     {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
@@ -1358,7 +1492,17 @@ export function AcceptanceCard({
               <div className="ext-acc-sec">
                 <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.criteria')}</div>
                 <ul className="ext-acc-criteria">
-                  {criteria.map((c, i) => <li key={i}>{c}</li>)}
+                  {criteria.map((c, i) => (
+                    <li key={i}>
+                      <AcceptanceMarkdown
+                        text={c}
+                        compact
+                        onOpenDoc={onOpenDoc}
+                        onPreviewDoc={onPreviewDoc}
+                        onOpenLink={onOpenLink}
+                      />
+                    </li>
+                  ))}
                 </ul>
               </div>
             )}
@@ -1520,7 +1664,13 @@ export function AcceptanceCard({
                     <span className="ext-acc-dot" aria-hidden>·</span>
                     <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
                   </div>
-                  <p className="ext-chat-agent-body">{rep.text}</p>
+                  <AcceptanceMarkdown
+                    text={rep.text}
+                    className="ext-chat-agent-body"
+                    onOpenDoc={onOpenDoc}
+                    onPreviewDoc={onPreviewDoc}
+                    onOpenLink={onOpenLink}
+                  />
                 </div>
               )
             ))}

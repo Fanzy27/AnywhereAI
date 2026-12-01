@@ -28,10 +28,11 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'settings', icon: Settings, primary: false },
 ]
 
-export function Shell({ page, param, go, children, detail }: {
-  page: PageId; param?: string; go: (p: PageId, param?: string) => void
+export function Shell({ page, param, go, onSelectPage, children, detail }: {
+  page: PageId; param?: string; go: (p: PageId, param?: string) => void; onSelectPage?: (p: PageId) => void
   children: ReactNode; detail?: ReactNode
 }) {
+  const navGo = onSelectPage ?? go
   const bp = useBreakpoint(); const t = useT()
   const windowBar = useWindowBarHost()
   const { inbox, commandOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
@@ -96,12 +97,12 @@ export function Shell({ page, param, go, children, detail }: {
       else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // A sheet owns the keyboard while it is open: don't switch pages underneath it.
         if (document.querySelector('[role="dialog"]')) return
-        const idx = Number(e.key); if (idx >= 1 && idx <= 5) go(PAGES[idx - 1])
+        const idx = Number(e.key); if (idx >= 1 && idx <= 5) navGo(PAGES[idx - 1])
         if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
       }
     }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [go, setCaptureOpen, setCommandOpen])
+  }, [navGo, setCaptureOpen, setCommandOpen])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
@@ -125,8 +126,8 @@ export function Shell({ page, param, go, children, detail }: {
         {!immersive && !ownBar && <PhoneTopBar page={page} param={param} go={go} refs={windowBar.refs} />}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
-          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
-          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => go('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
+          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => navGo('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
         <Overlays go={go} />
         <Toasts items={toasts} onDismiss={dismissToast} />
@@ -140,11 +141,11 @@ export function Shell({ page, param, go, children, detail }: {
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
         <nav className="side-nav">
-          {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
         <div className="grow" />
         <nav className="side-nav" aria-label={t('nav.more')}>
-          {NAV.filter((n) => !n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {NAV.filter((n) => !n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
       </aside>
       <div className="content">

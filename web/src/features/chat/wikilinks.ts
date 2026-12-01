@@ -5,11 +5,13 @@
  * 2. Map internal runtime notice codes and hub event names to human-friendly i18n keys.
  */
 
-const SAFE_DOC_PATH = /^[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-./\u4e00-\u9fff]{0,160}$/
+const SAFE_DOC_PATH = /^[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-./ \u4e00-\u9fff]{0,160}$/
 const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9_-]{6,120}$/
 
 function normalizeDocTarget(raw: string): string | undefined {
-  const trimmed = raw.trim().replace(/^\/+/, '')
+  const hashIdx = raw.indexOf('#')
+  const withoutFrag = hashIdx > 0 ? raw.slice(0, hashIdx) : raw
+  const trimmed = withoutFrag.trim().replace(/^\/+/, '')
   if (!trimmed || trimmed.includes('..') || trimmed.includes('://') || !SAFE_DOC_PATH.test(trimmed)) return undefined
   if (trimmed === 'AGENTS.md' || trimmed.endsWith('/AGENTS.md')) return trimmed
   return trimmed.endsWith('.md') ? trimmed.slice(0, -3) : trimmed
@@ -65,12 +67,44 @@ export function linkifyDocRefs(text: string): string {
     .join('')
 }
 
-/** Extract a worker session id from an internal `#/worker-session/<id>` href, or undefined for other links. */
+/**
+ * Rewrite internal `#/docs/...` and `#/worker-session/...` Markdown link destinations outside code blocks
+ * to explicit `aa-doc:` / `aa-worker:` URIs so `MarkdownText`'s `new URL()` sanitizer preserves them as
+ * clickable same-window `<a>` elements instead of stripping hash-relative links to plain text.
+ */
+export function encodeInternalMarkdownLinks(text: string): string {
+  if (!text.includes('#/docs/') && !text.includes('#/worker-session/')) return text
+  const fenceParts = text.split(/(```[\s\S]*?```)/g)
+  return fenceParts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part
+      const inlineParts = part.split(/(`[^`\n]+`)/g)
+      return inlineParts
+        .map((seg, i) => {
+          if (i % 2 === 1 || (!seg.includes('#/docs/') && !seg.includes('#/worker-session/'))) return seg
+          return seg.replace(
+            /\]\((#\/(?:docs|worker-session)\/[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
+            (_full, dest: string, titlePart: string) => {
+              if (dest.startsWith('#/docs/')) return `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})`
+              return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
+            },
+          )
+        })
+        .join('')
+    })
+    .join('')
+}
+
+/** Extract a worker session id from an internal `#/worker-session/<id>` or `aa-worker:<id>` href, or undefined for other links. */
 export function workerSessionFromHref(href: string | null): string | undefined {
   if (!href) return undefined
-  const idx = href.indexOf('#/worker-session/')
-  if (idx < 0) return undefined
-  const raw = href.slice(idx + '#/worker-session/'.length)
+  let raw: string | undefined
+  if (href.startsWith('aa-worker:')) {
+    raw = href.slice('aa-worker:'.length).replace(/^\/+/, '')
+  } else {
+    const idx = href.indexOf('#/worker-session/')
+    if (idx >= 0) raw = href.slice(idx + '#/worker-session/'.length)
+  }
   if (!raw) return undefined
   try {
     const decoded = decodeURIComponent(raw).trim()
@@ -80,12 +114,16 @@ export function workerSessionFromHref(href: string | null): string | undefined {
   }
 }
 
-/** Extract a clean doc path from an internal `#/docs/...` href, or undefined for ordinary links. */
+/** Extract a clean doc path from an internal `#/docs/...` or `aa-doc:...` href, or undefined for ordinary links. */
 export function docPathFromHref(href: string | null): string | undefined {
   if (!href) return undefined
-  const idx = href.indexOf('#/docs/')
-  if (idx < 0) return undefined
-  const raw = href.slice(idx + '#/docs/'.length)
+  let raw: string | undefined
+  if (href.startsWith('aa-doc:')) {
+    raw = href.slice('aa-doc:'.length).replace(/^\/+/, '')
+  } else {
+    const idx = href.indexOf('#/docs/')
+    if (idx >= 0) raw = href.slice(idx + '#/docs/'.length)
+  }
   if (!raw) return undefined
   try {
     const decoded = raw.split('/').map((s) => decodeURIComponent(s)).join('/')

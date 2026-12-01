@@ -617,8 +617,6 @@ export default {
   "insp.files.empty": "还没有文件。点「打开文件…」浏览设备，或等 Agent 展示文件。",
   "insp.files.reading": "正在读取…",
   "insp.files.emptyContent": "没有读到这个文件的文本内容",
-  "insp.files.fromAgent": "Agent 展示给你",
-  "insp.files.fromUser": "由你打开",
   "insp.files.plainNote": "该文件类型没有语法高亮，以纯文本显示",
   "insp.files.binaryNote": "内容可能不是文本，按纯文本显示",
   "insp.files.codeLabel": "代码",

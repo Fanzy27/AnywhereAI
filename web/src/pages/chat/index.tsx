@@ -77,11 +77,12 @@ import { installLiveIngest } from '../../features/live/liveIngest'
 import { prefetchSession, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
+import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
+import { patchSessionInspectorUi, readSessionInspectorUi } from '../../features/inspector/fileSessionStore'
 import { baseName, type FileOpenRequest } from '../../features/inspector/model'
-import { RichFilePreview } from '../../features/inspector/viewers/RichFilePreview'
 import { browserAvailable } from '../../lib/browserNative'
 import { PhoneChatList, PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
-import { useInspector } from '../../features/inspector/useInspector'
+import { openFileKey, useInspector } from '../../features/inspector/useInspector'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
 const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
@@ -214,6 +215,11 @@ export default function Page({ param, go }: PageProps) {
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
+  const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
+  const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
+  const handlePhoneFilesChange = useCallback((sid: string, count: number) => {
+    setPhoneFiles((cur) => (cur?.sid === sid && cur.count === count ? cur : { sid, count }))
+  }, [])
   const archiving = useRef(false)
 
   const syncExternalSession = useCallback(async (sid: string) => {
@@ -371,7 +377,14 @@ export default function Page({ param, go }: PageProps) {
   const bySession = sessions.find((s) => s.id === param)
   const byAgent = !bySession && !byProjectLink && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
   const byChiefAlias = liveOn && param === CHIEF_SESSION ? chiefSession : undefined
-  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byProjectLink ?? byAgent ?? byChiefAlias ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  // Remember the last active desktop session so returning to `#/chat` (without a param) restores it instead of resetting to Chief.
+  const lastDesktopSessionRef = useRef<{ scope: string; id: string } | null>(null)
+  const chatScope = liveOn && hub ? hubKey(hub) : 'demo'
+  const rememberedDesktop = !param && !phone && lastDesktopSessionRef.current?.scope === chatScope
+    ? sessions.find((s) => s.id === lastDesktopSessionRef.current!.id && s.state !== 'archived')
+    : undefined
+  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byProjectLink ?? byAgent ?? byChiefAlias ?? rememberedDesktop ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  if (!phone && selected) lastDesktopSessionRef.current = { scope: chatScope, id: selected.id }
   const resolvedSelAgent = useMemo(
     () => resolveSessionAgent(selected, agents, liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
     [selected, agents, liveOn, liveDevices.data, devices],
@@ -897,6 +910,8 @@ export default function Page({ param, go }: PageProps) {
             else toast(t('chat.fork.unsupported'), { tone: 'danger' })
           }}
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
+          onPhoneFilesChange={phone ? handlePhoneFilesChange : undefined}
+          phoneOpenFilesSeq={phone && phoneFilesOpenReq.sid === selected.id ? phoneFilesOpenReq.seq : 0}
           onArchive={() => void archiveSelected()} />
         </PaneErrorBoundary>
   ) : null
@@ -1113,6 +1128,10 @@ export default function Page({ param, go }: PageProps) {
               sessionState={activePhoneState}
               workingMode={activePhoneWorkingMode}
               onBack={convBack}
+              openFilesCount={!isDraft && selected && phoneFiles?.sid === selected.id ? phoneFiles.count : 0}
+              onOpenFiles={!isDraft && selected && phoneFiles?.sid === selected.id && phoneFiles.count > 0
+                ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
+                : undefined}
               actions={!isDraft && selected && selAgent ? [
                 ...(activeSessionProject ? [
                   { label: t('projects.phone.viewProject'), onClick: () => { returnProjectIdRef.current = null; go('chat', projectParamOf(activeSessionProject.id)) } },
@@ -2349,7 +2368,7 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, go }: {
+function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; sessions: Session[]; projects: ProjectView[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
@@ -2358,6 +2377,10 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
   /** Report live turn/decision state up to mobile navigation chrome. */
   onStatusChange?: (state: 'running' | 'waiting_user' | 'idle', workingMode?: WorkingMode) => void
+  /** Report open file count up to mobile navigation chrome so users can reopen saved files anytime. */
+  onPhoneFilesChange?: (sid: string, count: number) => void
+  /** Incrementing trigger from PhoneConvBar to reopen the session's saved file preview modal. */
+  phoneOpenFilesSeq?: number
 ; onTitle?: (title: string) => void
   /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
@@ -2403,7 +2426,6 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
-  const [modalFileOpen, setModalFileOpen] = useState(false)
   const liveOn = useLiveMode()
   const ls = useLiveSession(liveOn ? sid : undefined, { pendingOpen })
   const events = liveOn ? ls.events : runs.data.events[sid]
@@ -2883,13 +2905,42 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const effectiveCwd = botProject?.rootPath || effectiveMeta?.cwd || session.cwd
   const hasFileSidebar = inspector.wide && !phone
   const hasBrowserSidebar = hasFileSidebar && browserAvailable()
-  useEffect(() => { setModalFileOpen(false) }, [sid, hasFileSidebar])
+  const [modalFileOpen, setModalFileOpenState] = useState<boolean>(() =>
+    !hasFileSidebar && readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true,
+  )
+  const setModalFileOpen = useCallback((next: boolean) => {
+    setModalFileOpenState(next)
+    patchSessionInspectorUi(inspector.cacheKey, { mobileFileOpen: next })
+  }, [inspector.cacheKey])
+  useEffect(() => {
+    if (hasFileSidebar) {
+      setModalFileOpenState(false)
+      return
+    }
+    setModalFileOpenState(readSessionInspectorUi(inspector.cacheKey).mobileFileOpen === true)
+  }, [sid, hasFileSidebar, inspector.cacheKey])
+  useEffect(() => {
+    if (modalFileOpen && inspector.files.length === 0) setModalFileOpenState(false)
+  }, [modalFileOpen, inspector.files.length])
+  const lastPhoneOpenFilesSeqRef = useRef(phoneOpenFilesSeq)
+  useEffect(() => {
+    if (phoneOpenFilesSeq <= lastPhoneOpenFilesSeqRef.current) return
+    lastPhoneOpenFilesSeqRef.current = phoneOpenFilesSeq
+    if (inspector.files.length === 0) return
+    if (!inspector.activePath) {
+      inspector.setActiveFile(openFileKey(inspector.files[inspector.files.length - 1]!))
+    }
+    setModalFileOpen(true)
+  }, [phoneOpenFilesSeq, inspector, setModalFileOpen])
+  useEffect(() => {
+    onPhoneFilesChange?.(sid, inspector.files.length)
+  }, [onPhoneFilesChange, sid, inspector.files.length])
   const handleOpenChatFile = useCallback((req: FileOpenRequest) => {
     inspector.openFile(req)
     if (!hasFileSidebar) setModalFileOpen(true)
-  }, [inspector.openFile, hasFileSidebar])
-  const modalActiveFile = modalFileOpen && inspector.activePath
-    ? inspector.files.find((f) => f.path === inspector.activePath)
+  }, [inspector.openFile, hasFileSidebar, setModalFileOpen])
+  const modalActiveFile = !hasFileSidebar && modalFileOpen && inspector.activePath
+    ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
@@ -2980,26 +3031,12 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       <Overlay
         open={modalActiveFile !== undefined}
         onClose={() => setModalFileOpen(false)}
-        title={modalActiveFile ? baseName(modalActiveFile.path) : ''}
+        title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+        wide
       >
         {modalActiveFile && (
-          <div className="orca-modal-preview">
-            <RichFilePreview
-              path={modalActiveFile.path}
-              text={modalActiveFile.text}
-              eof={modalActiveFile.eof}
-              viewerKind={modalActiveFile.viewerKind}
-              mimeType={modalActiveFile.mimeType}
-              byteSize={modalActiveFile.byteSize}
-              blobUrl={modalActiveFile.blobUrl}
-              pdfBytes={modalActiveFile.pdfBytes}
-              pdfRange={modalActiveFile.pdfRange}
-              tooLarge={modalActiveFile.tooLarge}
-              truncated={modalActiveFile.truncated}
-              line={modalActiveFile.line}
-              onDownload={() => { void inspector.downloadFile(modalActiveFile.path) }}
-              onOpenLinkedFile={handleOpenChatFile}
-            />
+          <div className="orca-modal-preview" data-testid="chat-mobile-file-preview">
+            <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
           </div>
         )}
       </Overlay>

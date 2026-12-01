@@ -5,7 +5,7 @@
 import { memo, useMemo } from 'react'
 import { MarkdownText, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
-import { linkifyDocRefs } from '../chat/wikilinks'
+import { encodeInternalMarkdownLinks, linkifyDocRefs } from '../chat/wikilinks'
 import { normalizeMarkdownFileLinks } from '../chat/fileLinks'
 import { normalizeMarkdownBareUrls } from '../chat/urlLinks'
 import { splitStableMarkdownBlocks } from '../chat/engine/markdownBlocks'
@@ -38,7 +38,10 @@ export const Rich = memo(function Rich({
   const copied = t('cx.copied')
   const footnotes = t('cx.footnotes')
   const labels = useMemo(() => ({ code: { copyLabel: copy, copiedLabel: copied }, footnotes }), [copy, copied, footnotes])
-  const rendered = useMemo(() => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(linkifyDocRefs(text))), [text])
+  const rendered = useMemo(
+    () => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(text)))),
+    [text],
+  )
 
   // Orca block-split pipeline: completed prefix blocks stay memoized (0 reparses per token delta),
   // while only the trailing active block runs through `remend()` so unclosed code fences/links never flicker.

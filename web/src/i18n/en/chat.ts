@@ -617,8 +617,6 @@ export default {
   "insp.files.empty": "No files yet. Use Open file… to browse the device, or wait for the agent to present one.",
   "insp.files.reading": "Reading…",
   "insp.files.emptyContent": "No text content was read for this file",
-  "insp.files.fromAgent": "Presented by the agent",
-  "insp.files.fromUser": "Opened by you",
   "insp.files.plainNote": "No syntax highlighting for this file type; shown as plain text",
   "insp.files.binaryNote": "This content does not look like text; shown as plain text",
   "insp.files.codeLabel": "Code",

@@ -13,7 +13,7 @@
  *   `openUrl`) route directly to the corresponding Orca sidebar panel.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { hubClient, hubKey, useHub } from '../../lib/api'
+import { hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { AgentEvent } from '../../lib/agentEvents'
 import {
@@ -21,7 +21,8 @@ import {
   type FileOpenRequest, type PresentedFile, type SessionFileChange, type SubagentEntry, type SubagentListResult,
 } from './model'
 import {
-  fileSessionKey, markSessionFilesIdle, pinSessionFiles, readSessionFiles, setSessionFileBlob, writeSessionFiles,
+  bindSessionPersistKey, fileSessionKey, markSessionFilesIdle, patchSessionInspectorUi, pinSessionFiles,
+  readSessionFiles, readSessionInspectorUi, setSessionFileBlob, writeSessionFiles, writeSessionFileViewMode,
 } from './fileSessionStore'
 import {
   normalizeInspectorTab, readSessionInspectorState, writeSessionInspectorState,
@@ -86,6 +87,8 @@ export type DirListResult =
   | { ok: false; error: string }
 
 export interface InspectorStore {
+  /** Per-session in-memory cache key shared across Inspector tabs (null when no session is bound). */
+  cacheKey: string | null
   /** Panel is mounted (wide viewport, not closed by the user). */
   visible: boolean
   /** Viewport allows the panel at all (>= 1100px); the header toggle is hidden below this. */
@@ -197,23 +200,41 @@ export function useInspector(options: {
   const effectiveFileOnline = options.fileDeviceOnline ?? deviceOnline
   const hub = useHub()
   const hubScope = hub ? hubKey(hub) : 'demo'
+  const stableScope = stableHubKey(hub)
   const fileCacheKey = fileSessionKey(hubScope, sessionId)
+  const panelSessionKey = fileSessionKey(stableScope, sessionId)
+  const persistFileKey = hub ? panelSessionKey : null
   const defaultHidden = options.defaultHidden ?? true
   const defaultTab = normalizeInspectorTab(allowedTabs?.[0] ?? 'files', allowedTabs)
-  const panelScope = `${storageKey}\u0000${fileCacheKey ?? ''}`
+  const panelScope = `${storageKey}\u0000${panelSessionKey ?? ''}`
   const wide = useWide()
   const [panelState, setPanelState] = useState<SessionInspectorState>(() =>
-    readSessionInspectorState(storageKey, fileCacheKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs }),
+    readSessionInspectorState(storageKey, panelSessionKey, { hidden: defaultHidden, tab: defaultTab, allowedTabs }),
   )
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null)
+  const initialSnapRef = useRef<{
+    files: OpenFile[]
+    activePath: string | null
+    selectedId: string | null
+    activeDiffPath: string | null
+  } | null>(null)
+  if (initialSnapRef.current === null) {
+    bindSessionPersistKey(fileCacheKey, persistFileKey)
+    const snap = readSessionFiles(fileCacheKey)
+    const ui = readSessionInspectorUi(fileCacheKey)
+    initialSnapRef.current = {
+      files: snap.files,
+      activePath: snap.activePath,
+      selectedId: ui.selectedSubagentId ?? null,
+      activeDiffPath: ui.activeDiffPath ?? null,
+    }
+  }
+  const [selectedId, setSelectedIdState] = useState<string | null>(() => initialSnapRef.current!.selectedId)
+  const [activeDiffPath, setActiveDiffPathState] = useState<string | null>(() => initialSnapRef.current!.activeDiffPath)
   const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
   const [pendingDir, setPendingDir] = useState<{ id: number; path: string } | null>(null)
   const [terminalReq, setTerminalReq] = useState(0)
-  const initialFilesRef = useRef<ReturnType<typeof readSessionFiles> | null>(null)
-  if (initialFilesRef.current === null) initialFilesRef.current = readSessionFiles(fileCacheKey)
-  const [files, setFilesState] = useState<OpenFile[]>(() => initialFilesRef.current!.files)
-  const [activePath, setActivePathState] = useState<string | null>(() => initialFilesRef.current!.activePath)
+  const [files, setFilesState] = useState<OpenFile[]>(() => initialSnapRef.current!.files)
+  const [activePath, setActivePathState] = useState<string | null>(() => initialSnapRef.current!.activePath)
   const [apiEntries, setApiEntries] = useState<SubagentEntry[]>([])
   const [supported, setSupported] = useState<boolean | null>(null)
   const supportedRef = useRef<boolean | null>(null)
@@ -229,6 +250,8 @@ export function useInspector(options: {
   panelStateRef.current = panelState
   const storageKeyRef = useRef(storageKey)
   storageKeyRef.current = storageKey
+  const panelSessionKeyRef = useRef<string | null>(panelSessionKey)
+  panelSessionKeyRef.current = panelSessionKey
   const allowedTabsRef = useRef(allowedTabs)
   allowedTabsRef.current = allowedTabs
   const prevPanelScopeRef = useRef(panelScope)
@@ -242,6 +265,8 @@ export function useInspector(options: {
   const fileGeneration = useRef(0)
   const hydratedFor = useRef<string | undefined>(undefined)
   const subSeeded = useRef<Set<string> | null>(null)
+  const apiInitialSeeded = useRef<boolean>(false)
+  const derivedInitialSeeded = useRef<boolean>(false)
   const presentedSeeded = useRef<boolean>(false)
   const seenPresented = useRef<Set<string>>(new Set())
   const openedAt = useRef(Date.now())
@@ -255,8 +280,18 @@ export function useInspector(options: {
       expanded: raw.expanded,
     }
     panelStateRef.current = next
-    writeSessionInspectorState(storageKeyRef.current, fileCacheKeyRef.current, next)
+    writeSessionInspectorState(storageKeyRef.current, panelSessionKeyRef.current, next)
     setPanelState(next)
+  }, [])
+
+  const commitSelectedId = useCallback((next: string | null) => {
+    setSelectedIdState(next)
+    patchSessionInspectorUi(fileCacheKeyRef.current, { selectedSubagentId: next })
+  }, [])
+
+  const commitActiveDiffPath = useCallback((next: string | null) => {
+    setActiveDiffPathState(next)
+    patchSessionInspectorUi(fileCacheKeyRef.current, { activeDiffPath: next })
   }, [])
 
   const commitFiles = useCallback((updater: (current: OpenFile[]) => OpenFile[], nextActive?: string | null | ((active: string | null, nextFiles: OpenFile[]) => string | null)) => {
@@ -297,14 +332,14 @@ export function useInspector(options: {
   useEffect(() => {
     if (prevPanelScopeRef.current === panelScope) return
     prevPanelScopeRef.current = panelScope
-    const restored = readSessionInspectorState(storageKey, fileCacheKey, {
+    const restored = readSessionInspectorState(storageKey, panelSessionKey, {
       hidden: defaultHidden,
       tab: defaultTab,
       allowedTabs,
     })
     panelStateRef.current = restored
     setPanelState(restored)
-  }, [panelScope, storageKey, fileCacheKey, defaultHidden, defaultTab, allowedTabs])
+  }, [panelScope, storageKey, panelSessionKey, defaultHidden, defaultTab, allowedTabs])
 
   const derived = useMemo(() => deriveSubagents(events), [events])
   const subagents = useMemo(() => mergeSubagents(apiEntries, derived), [apiEntries, derived])
@@ -324,8 +359,19 @@ export function useInspector(options: {
       const result = await hubClient.get<SubagentListResult>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/subagents`)
       if (seq !== requestSeq.current) return
       const list = Array.isArray(result?.subagents) ? result.subagents : []
+      const normalized = list
+        .filter((entry): entry is SubagentEntry => !!entry && typeof entry.id === 'string' && entry.id.length > 0)
+        .map(normalizeEntry)
+      // Initial API hydration carries historical subagents: seed them before setting state so returning to a
+      // session with cached events never falsely auto-switches away from Files / Changes / Browser.
+      if (!apiInitialSeeded.current) {
+        apiInitialSeeded.current = true
+        if (subSeeded.current !== null) {
+          for (const entry of normalized) subSeeded.current.add(entry.id)
+        }
+      }
       setSupported(result?.supported === true)
-      setApiEntries(list.filter((entry): entry is SubagentEntry => !!entry && typeof entry.id === 'string' && entry.id.length > 0).map(normalizeEntry))
+      setApiEntries(normalized)
       setError(null)
     } catch (e) {
       if (seq !== requestSeq.current) return
@@ -337,35 +383,39 @@ export function useInspector(options: {
     }
   }, [disableSubagents, enabled, deviceOnline, sessionId, hub])
 
-  // Session switch: reset transient per-conversation state while restoring this session's persisted open files.
+  // Session switch: reset transient per-conversation state while restoring this session's persisted open files & UI state.
   useEffect(() => {
     const prevKey = prevFileCacheKeyRef.current
     if (prevKey !== fileCacheKey) {
       abortAllFiles()
       markSessionFilesIdle(prevKey)
       prevFileCacheKeyRef.current = fileCacheKey
+      bindSessionPersistKey(fileCacheKey, persistFileKey)
       const restored = readSessionFiles(fileCacheKey)
+      const restoredUi = readSessionInspectorUi(fileCacheKey)
       filesRef.current = restored.files
       activePathRef.current = restored.activePath
       setFilesState(restored.files)
       setActivePathState(restored.activePath)
+      setSelectedIdState(restoredUi.selectedSubagentId ?? null)
+      setActiveDiffPathState(restoredUi.activeDiffPath ?? null)
+      setPendingUrl(null)
+      setPendingDir(null)
+      fileSeq.current = new Map()
+      fileGeneration.current++
     }
     hydratedFor.current = undefined
     subSeeded.current = null
+    apiInitialSeeded.current = false
+    derivedInitialSeeded.current = false
     presentedSeeded.current = false
     seenPresented.current = new Set()
     openedAt.current = Date.now()
-    fileSeq.current = new Map()
-    fileGeneration.current++
     requestSeq.current++
-    setSelectedId(null)
-    setActiveDiffPath(null)
-    setPendingUrl(null)
-    setPendingDir(null)
     setApiEntries([])
     setSupported(null)
     setError(null)
-  }, [enabled, fileCacheKey, hub, abortAllFiles])
+  }, [enabled, fileCacheKey, persistFileKey, hub, abortAllFiles])
 
   useEffect(() => {
     if (disableSubagents || !enabled || !deviceOnline || !sessionId || !hub) return
@@ -385,13 +435,19 @@ export function useInspector(options: {
   useEffect(() => {
     if (disableSubagents || !enabled) return
     const ids = subagents.map((entry) => entry.id)
+    if (!derivedInitialSeeded.current && events.length > 0) {
+      derivedInitialSeeded.current = true
+      if (subSeeded.current === null) subSeeded.current = new Set(ids)
+      else for (const id of ids) subSeeded.current.add(id)
+      return
+    }
     if (ids.length === 0) return
     if (subSeeded.current === null) { subSeeded.current = new Set(ids); return }
     const fresh = ids.filter((id) => !subSeeded.current!.has(id))
     if (fresh.length === 0) return
     for (const id of ids) subSeeded.current.add(id)
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
-  }, [disableSubagents, subagents, enabled, commitPanelState])
+  }, [disableSubagents, subagents, events.length, enabled, commitPanelState])
 
   const resolveFileTarget = useCallback((reqDeviceId?: string): { target: FileApiTarget | undefined; online: boolean } => {
     if (reqDeviceId) {
@@ -443,6 +499,7 @@ export function useInspector(options: {
     fileAbort.current.set(key, ctl)
 
     const initialClass = classifyFileKind(path)
+    if (line !== undefined) writeSessionFileViewMode(cacheKey, key, undefined)
     commitFiles(
       (current) => {
         const index = current.findIndex((file) => openFileKey(file) === key)
@@ -661,9 +718,9 @@ export function useInspector(options: {
     })()
   }, [resolveFileTarget, hub, fetchLegacyFile, openDirectory, commitFiles, commitPanelState])
 
-  // Resume any open file whose fetch was aborted when switching away from this session.
+  // Resume any open file whose fetch was aborted when switching away from this session (or hydrated after reload).
   useEffect(() => {
-    if (!enabled || !hub) return
+    if (!hub) return
     const incomplete = filesRef.current.filter((file) => !file.eof && !file.loading && !file.error)
     for (const file of incomplete) {
       const { target, online } = resolveFileTarget(file.deviceId)
@@ -675,7 +732,7 @@ export function useInspector(options: {
         ...(file.title ? { title: file.title } : {}),
       })
     }
-  }, [enabled, fileCacheKey, hub, resolveFileTarget, showFile])
+  }, [fileCacheKey, hub, resolveFileTarget, showFile])
 
   // Fresh agent `present` delivery opens the sidebar and previews the delivered file; history stays quiet.
   useEffect(() => {
@@ -733,18 +790,18 @@ export function useInspector(options: {
   const setTab = useCallback((next: InspectorTab) => {
     commitPanelState((cur) => ({ ...cur, tab: next }))
   }, [commitPanelState])
-  const selectSubagent = useCallback((id: string | null) => setSelectedId(id), [])
+  const selectSubagent = useCallback((id: string | null) => commitSelectedId(id), [commitSelectedId])
 
   const openSubagent = useCallback((id: string) => {
-    setSelectedId(id)
+    commitSelectedId(id)
     commitPanelState((cur) => ({ ...cur, tab: 'subagents', hidden: false, manual: false }))
     void refresh()
-  }, [refresh, commitPanelState])
+  }, [refresh, commitPanelState, commitSelectedId])
 
   const openDiff = useCallback((path?: string) => {
-    setActiveDiffPath(path ?? null)
+    commitActiveDiffPath(path ?? null)
     commitPanelState((cur) => ({ ...cur, tab: 'changes', hidden: false, manual: false }))
-  }, [commitPanelState])
+  }, [commitPanelState, commitActiveDiffPath])
 
   const openTerminal = useCallback(() => {
     setTerminalReq((n) => n + 1)
@@ -845,6 +902,7 @@ export function useInspector(options: {
   const expanded = visible && panelState.expanded
 
   return {
+    cacheKey: fileCacheKey,
     visible,
     wide,
     hidden,
