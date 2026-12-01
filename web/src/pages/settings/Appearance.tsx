@@ -3,8 +3,8 @@ import { Card, Segmented } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import type { Lang } from '../../data/types'
-import { applyFontSize, setPrefs, usePrefs, type FontSize } from './prefs'
-import { AccentSwatchPicker, ThemeModePicker } from './lookControls'
+import { applyFontSize, applySidebarStyle, setPrefs, usePrefs, type FontSize } from './prefs'
+import { AccentSwatchPicker, SidebarStylePicker, ThemeModePicker } from './lookControls'
 import { Row } from './shared'
 
 export function Appearance() {
@@ -26,6 +26,13 @@ export function Appearance() {
             label={t('settings.look.accent')}
             value={accent}
             onChange={(v) => { setAccent(v); setPrefs({}, 'accent') }}
+          />
+        </Row>
+        <Row label={t('settings.look.sidebarStyle')} hint={t('settings.look.sidebarStyle.hint')} savedId="sidebarStyle">
+          <SidebarStylePicker
+            label={t('settings.look.sidebarStyle')}
+            value={p.sidebarStyle}
+            onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v }, 'sidebarStyle') }}
           />
         </Row>
         <Row label={t('settings.look.lang')} hint={t('settings.look.lang.hint')} savedId="lang">

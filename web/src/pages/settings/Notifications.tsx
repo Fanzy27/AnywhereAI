@@ -82,6 +82,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [pushTesting, setPushTesting] = useState(false)
   const [pushTestStatus, setPushTestStatus] = useState<string | null>(null)
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() => (typeof Notification !== 'undefined' ? Notification.permission : 'default'))
+  const [subTab, setSubTab] = useState<'general' | 'rules' | 'history'>('general')
 
   const wakeKindLabel = (kind: string) => {
     const key = `settings.notif.wake.kind.${kind}`
@@ -349,6 +350,21 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </div>
       )}
 
+      {live && (
+        <div className="settings-subtabs">
+          <Segmented<'general' | 'rules' | 'history'>
+            label={t('settings.notif.tabs')}
+            value={subTab}
+            onChange={setSubTab}
+            options={[
+              { value: 'general', label: t('settings.notif.tab.general') },
+              { value: 'rules', label: t('settings.notif.tab.rules') },
+              { value: 'history', label: t('settings.notif.tab.history') },
+            ]}
+          />
+        </div>
+      )}
+
       {live && proError && !pro && (
         <div className="settings-banner">
           <div className="grow stack gap-1">
@@ -359,7 +375,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </div>
       )}
 
-      {live && pro && quiet && quietRange && (
+      {live && subTab === 'general' && pro && quiet && quietRange && (
         <Card className="settings-card" data-testid="quiet-hours-card">
           <SectionHeader
             title={t('settings.notif.quiet.title')}
@@ -483,7 +499,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </Card>
       )}
 
-      {live && pro && (
+      {live && subTab === 'general' && pro && (
         <Card className="settings-card">
           <SectionHeader title={t('settings.notif.pro.title')} sub={t('settings.notif.pro.sub')} />
           <div className="settings-row">
@@ -537,7 +553,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               />
             </div>
           </div>
+        </Card>
+      )}
 
+      {live && subTab === 'rules' && pro && (
+        <Card className="settings-card">
+          <SectionHeader title={t('settings.notif.tab.rules')} sub={t('settings.notif.pro.sub')} />
           <div className="settings-row">
             <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.morning')}</span>
@@ -660,42 +681,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
           </div>
 
-          {wakes !== null && (
-            <Advanced title={t('settings.notif.wake.title')}>
-              <div className="stack gap-3">
-                <p className="settings-hint">{t('settings.notif.wake.statusLine', { p: wakes.byStatus.pending, d: wakes.byStatus.delivered, a: wakes.byStatus.acked, f: wakes.byStatus.failed })}</p>
-                {kindStats !== '' && <p className="settings-hint">{t('settings.notif.wake.byKind', { list: kindStats })}</p>}
-                {wakes.recent.length === 0 ? <p className="settings-hint">{t('settings.notif.wake.empty')}</p> : (
-                  <ul className="settings-home-blocks">
-                    {wakes.recent.slice(0, 8).map((w) => {
-                      const nowMs = Date.now()
-                      const isExpiredPending = w.status === 'pending' && typeof w.expiresAt === 'number' && w.expiresAt <= nowMs
-                      const isDeferredPending = w.status === 'pending' && !isExpiredPending && typeof w.availableAt === 'number' && w.availableAt > nowMs + 60_000
-                      const canRetry = w.status === 'failed' || w.status === 'dropped' || isExpiredPending || isDeferredPending
-                      return (
-                      <li key={w.id} className="settings-home-block">
-                        <div className="grow stack gap-1">
-                          <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                            <Pill tone={isExpiredPending ? 'danger' : wakeTone(w.status)}>{t(`settings.notif.wake.status.${isExpiredPending ? 'dropped' : w.status}`)}</Pill>
-                            <strong>{wakeKindLabel(w.kind)}</strong>
-                            {w.attempts > 1 && <span className="muted">{t('settings.notif.wake.attempts', { n: w.attempts })}</span>}
-                            <span className="muted">{relTime(new Date(w.createdAt).toISOString(), lang)}</span>
-                          </span>
-                          {w.lastError !== null && <span className="settings-hint clamp-1" title={w.lastError}>{w.lastError}</span>}
-                        </div>
-                        {canRetry && <Button size="sm" variant="ghost" onClick={() => void retryWake(w.id, isDeferredPending)}>{t('settings.notif.wake.retry')}</Button>}
-                      </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </div>
-            </Advanced>
-          )}
         </Card>
       )}
 
-      {live && (
+      {live && subTab === 'rules' && (
         <Card className="settings-card">
           <SectionHeader title={t('settings.notif.rules.title')} sub={t('settings.notif.rules.sub')} />
           {rules.length === 0 ? <p className="settings-hint">{t('settings.notif.rules.empty')}</p> : (
@@ -761,7 +750,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </Card>
       )}
 
-      {live && (
+      {live && subTab === 'history' && (
         <Card className="settings-card">
           <SectionHeader
             title={t('settings.notif.server.title')}
@@ -798,7 +787,42 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </Card>
       )}
 
-      {live && (
+      {live && subTab === 'history' && wakes !== null && (
+        <Card className="settings-card">
+          <Advanced title={t('settings.notif.wake.title')}>
+            <div className="stack gap-3">
+              <p className="settings-hint">{t('settings.notif.wake.statusLine', { p: wakes.byStatus.pending, d: wakes.byStatus.delivered, a: wakes.byStatus.acked, f: wakes.byStatus.failed })}</p>
+              {kindStats !== '' && <p className="settings-hint">{t('settings.notif.wake.byKind', { list: kindStats })}</p>}
+              {wakes.recent.length === 0 ? <p className="settings-hint">{t('settings.notif.wake.empty')}</p> : (
+                <ul className="settings-home-blocks">
+                  {wakes.recent.slice(0, 8).map((w) => {
+                    const nowMs = Date.now()
+                    const isExpiredPending = w.status === 'pending' && typeof w.expiresAt === 'number' && w.expiresAt <= nowMs
+                    const isDeferredPending = w.status === 'pending' && !isExpiredPending && typeof w.availableAt === 'number' && w.availableAt > nowMs + 60_000
+                    const canRetry = w.status === 'failed' || w.status === 'dropped' || isExpiredPending || isDeferredPending
+                    return (
+                    <li key={w.id} className="settings-home-block">
+                      <div className="grow stack gap-1">
+                        <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <Pill tone={isExpiredPending ? 'danger' : wakeTone(w.status)}>{t(`settings.notif.wake.status.${isExpiredPending ? 'dropped' : w.status}`)}</Pill>
+                          <strong>{wakeKindLabel(w.kind)}</strong>
+                          {w.attempts > 1 && <span className="muted">{t('settings.notif.wake.attempts', { n: w.attempts })}</span>}
+                          <span className="muted">{relTime(new Date(w.createdAt).toISOString(), lang)}</span>
+                        </span>
+                        {w.lastError !== null && <span className="settings-hint clamp-1" title={w.lastError}>{w.lastError}</span>}
+                      </div>
+                      {canRetry && <Button size="sm" variant="ghost" onClick={() => void retryWake(w.id, isDeferredPending)}>{t('settings.notif.wake.retry')}</Button>}
+                    </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          </Advanced>
+        </Card>
+      )}
+
+      {live && subTab === 'general' && (
         <Card className="settings-card" data-testid="web-push-card">
           <SectionHeader
             title={t('settings.notif.webPush.title')}
@@ -915,22 +939,29 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         </Card>
       )}
 
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.notif.levels.title')} sub={t('settings.notif.levels.sub')} />
-        <ul className="settings-levels">
-          {(['blocking', 'pending', 'fyi'] as const).map((k) => (
-            <li key={k}>
-              <div className="settings-level-head">
-                <Pill tone={k === 'blocking' ? 'danger' : k === 'pending' ? 'warn' : undefined}>{t(`settings.notif.lv.${k}`)}</Pill>
-                <span className="settings-level-when">{t(`settings.notif.lv.${k}.when`)}</span>
-              </div>
-              <p className="muted">{t(`settings.notif.lv.${k}.how`)}</p>
-            </li>
-          ))}
-        </ul>
-      </Card>
+      {(!live || subTab === 'history') && (
+        <Card className="settings-card">
+          <Advanced title={t('settings.notif.levelsFold')}>
+            <div className="stack gap-3">
+              <p className="settings-hint">{t('settings.notif.levels.sub')}</p>
+              <ul className="settings-levels">
+                {(['blocking', 'pending', 'fyi'] as const).map((k) => (
+                  <li key={k}>
+                    <div className="settings-level-head">
+                      <Pill tone={k === 'blocking' ? 'danger' : k === 'pending' ? 'warn' : undefined}>{t(`settings.notif.lv.${k}`)}</Pill>
+                      <span className="settings-level-when">{t(`settings.notif.lv.${k}.when`)}</span>
+                    </div>
+                    <p className="muted">{t(`settings.notif.lv.${k}.how`)}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </Advanced>
+        </Card>
+      )}
 
-      <Card className="settings-card">
+      {(!live || subTab === 'history') && (
+        <Card className="settings-card">
         <div className="settings-action-row">
           <div className="stack gap-1">
             <span className="settings-row-label">{t('settings.notif.test')}</span>
@@ -950,6 +981,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           </div>
         )}
       </Card>
+      )}
     </div>
   )
 }

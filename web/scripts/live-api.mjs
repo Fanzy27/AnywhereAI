@@ -513,6 +513,10 @@ await ok('native persistent question survives turn end, cancellation settles; ru
   const cancelled=F.foldEvents([...events,{t:'request.cancel',requestId:'native-q',at:3},{t:'notice',tone:'warn',text:'runtime paused',at:4},{t:'retry',attempt:2,reason:'rate limited',at:5}])
   assert.equal(cancelled.pendingQuestion,undefined); assert.equal(cancelled.state,'idle')
   assert.deepEqual(cancelled.nodes.filter(x=>x.k==='notice').map(x=>x.text),['runtime paused']); assert.equal(cancelled.nodes.find(x=>x.k==='retry').attempt,2)
+  const declined=F.foldEvents([...events,{t:'question.resolve',requestId:'native-q',answers:{},declined:true,at:3}])
+  assert.equal(declined.pendingQuestion,undefined); assert.equal(declined.state,'idle')
+  const qNode=declined.nodes.find(x=>x.k==='question'&&x.id==='native-q')
+  assert.equal(qNode.declined,true); assert.equal(qNode.answers,undefined)
 })
 
 await ok('durable document write stays on timeline events without rendering chat receipt rows',()=>{
@@ -568,7 +572,7 @@ await ok('catalog: ui agent ids strip the device prefix; a model without efforts
 await ok('inbox: parses {items}, drops malformed/duplicate entries, and degrades answerless requests to unknown', () => {
   const items = INB.parseInbox({ items: [
     { sessionId: 'se_1', requestId: 'rq_1', kind: 'approval', action: 'rm -rf /tmp/x', options: [{ id: 'ok', kind: 'allow_once', name: 'Allow' }, { id: 'bad', kind: 'nope', name: 'X' }], askedAt: 10, title: '' },
-    { sessionId: 'se_1', requestId: 'rq_2', kind: 'question', questions: [{ id: 'q1', text: 'Which?', options: [{ id: 'a', label: 'A' }] }], askedAt: 11, title: 'Plan' },
+    { sessionId: 'se_1', requestId: 'rq_2', kind: 'question', questions: [{ id: 'q1', text: 'Which?', allowOther: true, options: [{ id: 'a', label: 'A' }] }, { id: 'q2', text: 'Strict?', allowOther: false, options: [{ id: 'b', label: 'B' }] }], askedAt: 11, title: 'Plan' },
     { sessionId: 'se_1', requestId: 'rq_3', kind: 'approval', options: [], askedAt: 12 },
     { sessionId: 'se_1', requestId: 'rq_4', kind: 'weird', askedAt: 13 },
     { sessionId: 'se_1', askedAt: 14 },
@@ -578,7 +582,7 @@ await ok('inbox: parses {items}, drops malformed/duplicate entries, and degrades
   ] })
   assert.equal(items.length, 4)
   assert.equal(items[0].kind, 'approval'); assert.deepEqual(items[0].options.map((o) => o.id), ['ok']); assert.equal(items[0].title, '')
-  assert.equal(items[1].kind, 'question'); assert.equal(items[1].questions[0].text, 'Which?'); assert.equal(items[1].title, 'Plan')
+  assert.equal(items[1].kind, 'question'); assert.equal(items[1].questions[0].text, 'Which?'); assert.equal(items[1].questions[0].allowOther, true); assert.equal(items[1].questions[1].allowOther, false); assert.equal(items[1].title, 'Plan')
   assert.equal(items[2].kind, 'unknown', 'an approval without real options cannot be answered here')
   assert.equal(items[3].kind, 'unknown')
   assert.equal(INB.inboxCount(items), 4)

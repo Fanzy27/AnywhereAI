@@ -362,8 +362,16 @@ test('E2E: interleaved native edit (local replace + full save) overlapping two c
 
     assert.equal(editDecision.kind, 'allow', JSON.stringify(editDecision))
     assert.ok(
-      Array.isArray(editDecision.additionalContexts) && editDecision.additionalContexts.some((c: string) => c.includes('三方合并')),
-      'agent receives explicit merge notice',
+      Array.isArray(editDecision.additionalContexts)
+      && editDecision.additionalContexts.some((c: any) =>
+        c && typeof c === 'object'
+        && c.role === 'user'
+        && typeof c.id === 'string'
+        && c.source?.kind === 'anywhere-vault-feedback'
+        && Array.isArray(c.content)
+        && c.content.some((b: any) => b?.type === 'text' && String(b.text).includes('三方合并')),
+      ),
+      'agent receives explicit merge notice as a valid DSH UserMessage object',
     )
 
     // Verify Postgres DB has ALL THREE changes (file edit + todo1 + todo2)

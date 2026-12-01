@@ -102,6 +102,7 @@ export interface AcpProbeDiscardContext {
   homeDir: string
   commandBin?: string
   env: Record<string, string>
+  remote?: RemoteSpawnTransport
 }
 
 export interface AcpAgentSpec {
@@ -345,6 +346,17 @@ export async function discardAgyListingSession(ctx: AcpProbeDiscardContext): Pro
     'antigravity-cli',
     ...(ctx.env['AGY_APP_DATA_DIR']?.trim() ? [ctx.env['AGY_APP_DATA_DIR'].trim()] : []),
   ])]
+  if (ctx.remote) {
+    const safeDirs = appDataDirs.filter((d) => d !== '.' && d !== '..' && /^[A-Za-z0-9._-]+$/.test(d))
+    if (safeDirs.length === 0) return
+    const cmds = safeDirs.map((dirName) => {
+      const base = `"$HOME/.gemini/${dirName}"`
+      const files = AGY_DB_SUFFIXES.map((suffix) => `${base}/conversations/${ctx.sessionId}${suffix}`).join(' ')
+      return `rm -rf ${files} ${base}/brain/${ctx.sessionId} ${base}/annotations/${ctx.sessionId}.pbtxt`
+    })
+    await ctx.remote.exec({ command: '/bin/sh', args: ['-c', cmds.join('; ')], timeoutMs: 10_000 }).catch(() => undefined)
+    return
+  }
   for (const dirName of appDataDirs) {
     const appData = join(ctx.homeDir, '.gemini', dirName)
     const convBase = join(appData, 'conversations', ctx.sessionId)
@@ -360,6 +372,15 @@ export async function discardAgyListingSession(ctx: AcpProbeDiscardContext): Pro
 /** Delete an ephemeral Hermes probe session via `hermes sessions delete --yes <id>`. */
 export async function discardHermesListingSession(ctx: AcpProbeDiscardContext): Promise<void> {
   if (!ctx.commandBin || !ctx.sessionId) return
+  if (ctx.remote) {
+    await ctx.remote.exec({
+      command: ctx.commandBin,
+      args: ['sessions', 'delete', '--yes', ctx.sessionId],
+      env: ctx.env,
+      timeoutMs: 10_000,
+    }).catch(() => undefined)
+    return
+  }
   await new Promise<void>((resolve) => {
     try {
       const launch = resolveSpawnLaunch(ctx.commandBin!, ['sessions', 'delete', '--yes', ctx.sessionId])

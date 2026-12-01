@@ -1,10 +1,11 @@
 // A small Markdown renderer written for the docs page (no dependency).
-// Supports: headings, paragraphs, ordered/unordered/task lists, quotes, callouts ([!agent] / [!info] / [!warn]),
-// inline code, code fences, bold/italic, [[wikilinks]], [links](url), tables, ```query blocks (live tasks from the store),
-// and agent provenance markers  <!-- agent:名字@35m -->  which are hidden and shown as a purple bar + "written by … · undo".
-import { Fragment, useState, type ReactNode } from 'react'
-import { Undo2 } from 'lucide-react'
-import { Check, FileText, Info, AiMark, TriangleAlert } from '../../ui/icons'
+// Supports: headings, paragraphs, images (`![alt](src)` and Obsidian `![[path]]`), ordered/unordered/task lists,
+// quotes, callouts ([!agent] / [!info] / [!warn]), inline code, code fences, bold/italic, [[wikilinks]], [links](url),
+// tables, ```query blocks (live tasks from the store), and agent provenance markers  <!-- agent:名字@35m -->
+// which are hidden and shown as a purple bar + "written by … · undo".
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Image as ImageIcon, ImageOff, RefreshCw, Undo2 } from 'lucide-react'
+import { Check, FileText, Info, AiMark, Pencil, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
 import { useStore } from '../../lib/store'
@@ -12,13 +13,23 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Check_, cx } from '../../ui'
 import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
+import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { fetchDocAssetBlobUrl, invalidateDocAssetUrl } from '../../lib/api/docAssets'
 import { parseFrontmatter } from './validate'
 import { fenceClose, fenceOpen } from '../../lib/mdCore'
+import {
+  classifyImageSource,
+  isImageAssetPath,
+  parseAltSizeHint,
+  parseMdImageTarget,
+  parseObsidianImageSpec,
+  parseStandaloneImageLine,
+} from './docMedia'
 
 export interface MdCtx {
   resolve: (target: string) => { path: string; title: string } | null
   open: (path: string) => void
-  /** Document path currently rendered in Docs page, used to bind task lines to their indexed TodoItem. */
+  /** Document path currently rendered in Docs page, used to bind task lines and resolve relative images. */
   docPath?: string
   /** Open the TodoDetailSheet for a task item directly from the Docs page / QueryBlock. */
   onOpenTodoDetail?: (todo: TodoItem) => void
@@ -28,6 +39,8 @@ export interface MdCtx {
   onOpenTodoSession?: (sessionId: string) => void
   /** Provided only in reading mode: removes the lines an agent wrote. */
   onUndoAgent?: (from: number, to: number, agent: string) => void
+  /** Open the fullscreen image lightbox when clicking an embedded image. */
+  onPreviewImage?: (img: { src: string; alt: string; title?: string; path?: string }) => void
 }
 
 interface Mark { name: string; min: number; isProjectBot?: boolean }
@@ -64,6 +77,7 @@ interface ListItem { text: string; depth: number; task?: boolean; done?: boolean
 export type Block =
   | { k: 'h'; level: number; text: string; mark?: Mark; from: number; to: number }
   | { k: 'p'; lines: string[]; mark?: Mark; from: number; to: number }
+  | { k: 'image'; src: string; alt: string; title?: string; width?: number; height?: number; wikilink?: boolean; mark?: Mark; from: number; to: number }
   | { k: 'list'; items: ListItem[]; ordered: boolean; from: number; to: number }
   | { k: 'quote'; callout?: 'agent' | 'info' | 'warn'; title?: string; paras: string[][]; mark?: Mark; from: number; to: number }
   | { k: 'code'; lang: string; text: string; from: number; to: number }
@@ -74,7 +88,7 @@ export type Block =
 const isTableSep = (s: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(s) && s.includes('-')
 const cells = (s: string) => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-const startsBlock = (s: string) => /^(#{1,6}\s|\s*```|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s)
+const startsBlock = (s: string) => /^(#{1,6}\s|\s*```|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s) || parseStandaloneImageLine(takeMark(s).text) !== null
 
 /** First body line (0-based) after the frontmatter, or 0 when there is none / it is unclosed. */
 export function bodyStart(body: string): number {
@@ -104,6 +118,25 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     const h = line.match(/^(#{1,6})\s+(.*)$/)
     if (h) { const { text, mark } = takeMark(h[2]); out.push({ k: 'h', level: h[1].length, text, mark, from: i, to: i }); i++; continue }
     if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push({ k: 'hr', from: i, to: i }); i++; continue }
+
+    const imgLine = takeMark(line)
+    const imgRef = parseStandaloneImageLine(imgLine.text)
+    if (imgRef) {
+      out.push({
+        k: 'image',
+        src: imgRef.src,
+        alt: imgRef.alt,
+        ...(imgRef.title ? { title: imgRef.title } : {}),
+        ...(imgRef.width !== undefined ? { width: imgRef.width } : {}),
+        ...(imgRef.height !== undefined ? { height: imgRef.height } : {}),
+        ...(imgRef.wikilink ? { wikilink: true } : {}),
+        ...(imgLine.mark ? { mark: imgLine.mark } : {}),
+        from: i,
+        to: i,
+      })
+      i++
+      continue
+    }
 
     if (line.includes('|') && i + 1 < stop && isTableSep(lines[i + 1])) {
       const from = i; const head = cells(line); i += 2
@@ -145,8 +178,183 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
   return out
 }
 
+/* ============================== embedded images ============================== */
+function DocsImage({ src, alt, title, width, height, inline, editable, ctx }: {
+  src: string
+  alt: string
+  title?: string
+  width?: number
+  height?: number
+  inline?: boolean
+  editable?: boolean
+  ctx: MdCtx
+}) {
+  const t = useT()
+  const source = useMemo(() => classifyImageSource(src, ctx.docPath), [src, ctx.docPath])
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(() =>
+    source.kind === 'external' || source.kind === 'data' ? source.url : null,
+  )
+  const [loading, setLoading] = useState<boolean>(() => source.kind === 'vault' || source.kind === 'attachment')
+  const [failed, setFailed] = useState<boolean>(() => source.kind === 'invalid')
+  const [retrySeq, setRetrySeq] = useState(0)
+
+  useEffect(() => {
+    let cancelled = false
+    if (source.kind === 'external' || source.kind === 'data') {
+      setResolvedUrl(source.url)
+      setLoading(false)
+      setFailed(false)
+      return
+    }
+    if (source.kind === 'invalid') {
+      setResolvedUrl(null)
+      setLoading(false)
+      setFailed(true)
+      return
+    }
+    setLoading(true)
+    setFailed(false)
+    const req = source.kind === 'attachment'
+      ? fetchAttachmentBlobUrl(source.id, source.ref)
+      : fetchDocAssetBlobUrl(source.path, source.fromDoc)
+    void req
+      .then((url) => {
+        if (cancelled) return
+        setResolvedUrl(url)
+        setLoading(false)
+        setFailed(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setResolvedUrl(null)
+        setLoading(false)
+        setFailed(true)
+      })
+    return () => { cancelled = true }
+  }, [source, retrySeq])
+
+  const baseName = src.includes('/') ? src.slice(src.lastIndexOf('/') + 1) : src
+  const displayAlt = alt || title || baseName
+  const caption = (title || alt).trim()
+  const sizeStyle = width || height
+    ? {
+        ...(width ? { width: `${width}px`, maxWidth: '100%' } : {}),
+        ...(height ? { height: `${height}px`, objectFit: 'contain' as const } : {}),
+      }
+    : undefined
+
+  const retry = () => {
+    if (source.kind === 'vault') invalidateDocAssetUrl(source.path)
+    setRetrySeq((n) => n + 1)
+  }
+
+  if (inline) {
+    if (loading) return <span className="docs-img-inline-ph" aria-label={t('docs.img.loading')}><ImageIcon size={13} aria-hidden /></span>
+    if (failed || !resolvedUrl) return <span className="docs-img-inline-err" title={src}><ImageOff size={12} aria-hidden />{displayAlt}</span>
+    return (
+      <button
+        type="button"
+        className="docs-img-inline"
+        onClick={() => ctx.onPreviewImage?.({ src: resolvedUrl, alt: displayAlt, title, path: src })}
+        title={t('docs.img.zoom')}
+        aria-label={displayAlt}
+      >
+        <img src={resolvedUrl} alt={displayAlt} title={title} style={sizeStyle} loading="lazy" onError={() => setFailed(true)} />
+      </button>
+    )
+  }
+
+  if (loading) {
+    return (
+      <figure className="docs-fig">
+        <div className="docs-fig-skel" role="status" aria-label={t('docs.img.loading')}>
+          <ImageIcon size={18} strokeWidth={1.6} aria-hidden />
+          <span>{t('docs.img.loading')}</span>
+        </div>
+      </figure>
+    )
+  }
+
+  if (failed || !resolvedUrl) {
+    return (
+      <figure className="docs-fig">
+        <div className="docs-fig-err" role="img" aria-label={`${t('docs.img.failed')}: ${src}`}>
+          <ImageOff size={18} strokeWidth={1.6} aria-hidden />
+          <div className="docs-fig-err-body">
+            <span>{t('docs.img.failed')}</span>
+            <code>{src}</code>
+          </div>
+          {source.kind !== 'invalid' && (
+            <button type="button" className="docs-fig-err-btn" onClick={retry} title={t('docs.img.retry')}>
+              <RefreshCw size={12} aria-hidden />
+              <span>{t('docs.img.retry')}</span>
+            </button>
+          )}
+          {editable && (
+            <button type="button" className="docs-fig-err-btn" data-edit-block="1" title={t('docs.img.editMarkdown')}>
+              <Pencil size={12} aria-hidden />
+            </button>
+          )}
+        </div>
+        {caption && <figcaption className="docs-fig-cap">{caption}</figcaption>}
+      </figure>
+    )
+  }
+
+  return (
+    <figure className="docs-fig">
+      <div className="docs-fig-frame">
+        <button
+          type="button"
+          className="docs-fig-btn"
+          onClick={() => ctx.onPreviewImage?.({ src: resolvedUrl, alt: displayAlt, title, path: src })}
+          title={t('docs.img.zoom')}
+          aria-label={`${displayAlt} · ${t('docs.img.zoom')}`}
+        >
+          <img
+            className="docs-fig-img"
+            src={resolvedUrl}
+            alt={displayAlt}
+            title={title}
+            style={sizeStyle}
+            loading="lazy"
+            onError={() => setFailed(true)}
+          />
+        </button>
+        {editable && (
+          <button
+            type="button"
+            className="docs-fig-edit"
+            data-edit-block="1"
+            title={t('docs.img.editMarkdown')}
+            aria-label={t('docs.img.editMarkdown')}
+          >
+            <Pencil size={13} aria-hidden />
+          </button>
+        )}
+      </div>
+      {caption && <figcaption className="docs-fig-cap">{caption}</figcaption>}
+    </figure>
+  )
+}
+
 /* ============================== inline ============================== */
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+
+function resolveInternalHref(rawHref: string, ctx: MdCtx): { path: string; title: string } | null {
+  const clean = rawHref.trim().replace(/^<|>$/g, '').split('#')[0]!.split('?')[0]!.trim()
+  if (!clean || /^[a-z][a-z0-9+.-]*:/i.test(clean) || clean.startsWith('//')) return null
+  const decoded = clean.split('/').map((s) => { try { return decodeURIComponent(s) } catch { return s } }).join('/')
+  const direct = decoded.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\.md$/i, '')
+  const hit = ctx.resolve(direct)
+  if (hit) return hit
+  if (ctx.docPath && ctx.docPath.includes('/')) {
+    const parent = ctx.docPath.slice(0, ctx.docPath.lastIndexOf('/'))
+    const rel = `${parent}/${direct}`
+    return ctx.resolve(rel)
+  }
+  return null
+}
 
 export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
   const t = useT()
@@ -159,14 +367,38 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
     if (m[1]) parts.push(<code key={key} className="docs-code">{s.slice(1, -1)}</code>)
     else if (m[2]) parts.push(<strong key={key}><Inline text={s.slice(2, -2)} ctx={ctx} /></strong>)
     else if (m[3]) {
+      const spec = parseObsidianImageSpec(s.slice(3, -2))
+      if (spec.target && isImageAssetPath(spec.target)) {
+        parts.push(<DocsImage key={key} src={spec.target} alt={spec.alias ?? ''} width={spec.width} height={spec.height} inline ctx={ctx} />)
+      } else {
+        const hit = ctx.resolve(spec.target)
+        const label = (spec.alias ?? hit?.title ?? spec.target).trim()
+        parts.push(hit
+          ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>
+          : <span key={key} className="docs-wl docs-wl-missing" title={t('docs.wl.missing', { target: spec.target })}>{label}<span className="sr-only"> ({t('docs.wl.missing', { target: spec.target })})</span></span>)
+      }
+    } else if (m[4]) {
+      const mm = s.match(/^!\[([^\]]*)\]\(([^)]+)\)$/)!
+      const { alt, width, height } = parseAltSizeHint(mm[1] ?? '')
+      const { src, title } = parseMdImageTarget(mm[2] ?? '')
+      parts.push(<DocsImage key={key} src={src} alt={alt} title={title} width={width} height={height} inline ctx={ctx} />)
+    } else if (m[5]) {
       const [target, alias] = s.slice(2, -2).split('|'); const hit = ctx.resolve(target.trim()); const label = (alias ?? hit?.title ?? target).trim()
       parts.push(hit
         ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>
         : <span key={key} className="docs-wl docs-wl-missing" title={t('docs.wl.missing', { target: target.trim() })}>{label}<span className="sr-only"> ({t('docs.wl.missing', { target: target.trim() })})</span></span>)
-    } else if (m[4]) {
+    } else if (m[6]) {
       const mm = s.match(/^\[([^\]]+)\]\(([^)]+)\)$/)!
-      parts.push(/^https?:/.test(mm[2]) ? <a key={key} href={mm[2]} target="_blank" rel="noreferrer">{mm[1]}</a> : <Fragment key={key}>{mm[1]}</Fragment>)
-    } else if (m[5]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
+      const href = mm[2].trim()
+      if (/^https?:\/\//i.test(href)) {
+        parts.push(<a key={key} href={href} target="_blank" rel="noreferrer">{mm[1]}</a>)
+      } else {
+        const hit = resolveInternalHref(href, ctx)
+        parts.push(hit
+          ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{mm[1]}</button>
+          : <Fragment key={key}>{mm[1]}</Fragment>)
+      }
+    } else if (m[7]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
     else parts.push(<em key={key}>{s.slice(1, -1)}</em>)
     last = idx + s.length
   }
@@ -313,6 +545,11 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
     switch (b.k) {
       case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)} data-heading-line={b.from}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
       case 'p': return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
+      case 'image': return (
+        <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
+          <DocsImage src={b.src} alt={b.alt} title={b.title} width={b.width} height={b.height} editable={Boolean(live)} ctx={ctx} />
+        </Maybe>
+      )
       case 'hr': return <hr className="hr" />
       case 'code': return <pre className="docs-pre scroll-x" tabIndex={live ? undefined : 0}><code>{b.text}</code></pre>
       case 'query': return <QueryBlock text={b.text} ctx={ctx} />

@@ -388,6 +388,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       }
       return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
     case 'question':
+      if (n.declined) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.declined')}</div></div>
       if (n.answers) {
         return (
           <div className="cx-question-record" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>

@@ -8,7 +8,7 @@
 
 import { renderMemorySeedDoc } from '../../../../packages/docs/src/docSchemas.ts'
 
-export type TemplateId = 'note' | 'project' | 'project-log' | 'project-decisions' | 'daily' | 'person' | 'area' | 'paper' | 'memory' | 'guide' | 'blank'
+export type TemplateId = 'note' | 'project' | 'project-log' | 'project-decisions' | 'daily' | 'person' | 'area' | 'paper' | 'memory' | 'guide' | 'html' | 'blank'
 
 export interface DocTemplate {
   id: TemplateId
@@ -95,6 +95,49 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
     labelKey: 'docs.tpl.guide',
     descKey: 'docs.tpl.guide.desc',
     body: (title, date) => `${frontmatter('guide', date)}# ${title}\n\n> 这份文档是某类文档的规则：**读或写这个目录下的文档前先读完它**。\n\n## 规则\n\n1. \n\n## 不要做\n\n- \n`,
+  },
+  {
+    id: 'html',
+    type: 'html',
+    labelKey: 'docs.tpl.html',
+    descKey: 'docs.tpl.html.desc',
+    body: (title, date) => `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 40px 28px 64px;
+      font: 15px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: #1f2328;
+      background: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e6edf3; background: #141413; }
+      .meta { color: #8b949e; border-color: #2d3139; }
+      .card { background: #1c1d1b; border-color: #2d3139; }
+    }
+    h1 { font-size: 28px; line-height: 1.3; margin: 0 0 8px; }
+    h2 { font-size: 19px; margin: 28px 0 10px; }
+    .meta { font-size: 13px; color: #656d76; padding-bottom: 16px; border-bottom: 1px solid #e5e7eb; margin-bottom: 24px; }
+    .card { padding: 16px 18px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fafaf8; }
+  </style>
+</head>
+<body>
+  <h1>${title.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</h1>
+  <p class="meta">创建于 ${date}</p>
+  <section class="card">
+    <h2>概览</h2>
+    <p>在这里编写富排版 HTML 文档，支持内联样式、SVG 图表与 Vault 图片。</p>
+  </section>
+</body>
+</html>
+`,
   },
   {
     id: 'blank',

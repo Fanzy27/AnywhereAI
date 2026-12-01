@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-12-01
-- **阶段**：Web 跨页主题 CSS tokens 与细节样式优化（`tokens`/`base`/`shell`/`phone`/`chat`/`docs`/`inbox`/`inspector`），后台任务监控 `0060` 与 Android 3.12 同步。
+- **最后更新**：2026-12-02
+- **阶段**：文档库新增内嵌图片（标准 Markdown 与 Obsidian `![[...]]`、Vault 双向同步、Bearer `blob:` 渲染与灯箱/上传）与 HTML 文档（`.html`/`.htm` 全栈存取、安全隔离沙箱预览、Vault 图片内联、可选交互脚本与分屏源码编辑）。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -36,10 +36,10 @@
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
 | 协议包 | ✅ | 241 测试（含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`defaultModeId`/`configDocPath`、Antigravity `turbo` 模式及平台默认权限 `DEFAULT_SESSION_PERMISSION_TIER = 'full'`） |
-| 文档共享包 | ✅ | 118 测试（新增 `projectConfig.ts` 与 `type: project-config` 双向解析/渲染/校验 `E_PROJ_CFG_VALUE`、`project-config.test.mjs`；含子项目层级/待办继承、`presets`、`obsidian`、`ics` 与 `W_SHARD_PATH`） |
+| 文档共享包 | ✅ | 132 测试（新增 `htmlDoc.ts` 与 `html-doc.test.mjs`，支持 `.html`/`.htm` 文档路径/标题/大纲/纯文本剥离/脚本检测与图片资产扩展名/MIME 映射；含 `projectConfig.ts`、`botOrg.ts`、子项目层级/待办继承、`presets`、`obsidian`、`ics` 与 `W_SHARD_PATH`） |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者补发、`0041_session_last_preview` 隐私屏蔽预览 + `OpenBody.privacy` 建聊直设、`0045_sse_replay` Postgres 持久化 SSE 断线重连续传（`reset`/`gap`）；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
-| 中枢：文档写入管线 `commit()` | ✅ | 五层校验、`W_SHARD_PATH` 非阻断警告、变更集、撤销、指南已读、审批令牌、`doc_written` 进时间线、中文分词（nodejieba，无分词库时诚实回退 `mode: 'substring'`）、Obsidian 25 MiB 原子预览/导入/撤销、`0043` `pgvector` RRF 混合检索与 `backfill-docs.ts`、`_private/`→`sealed/` `agent_access='none'` 隔离、`vault.ts` `inScan` 并发同步修正、`GET /api/v1/search/global`（跨实体只读检索与隐私/隔离护栏）、`POST /api/v1/candidates/batch-decide`（低风险批量分诊与 `base_revision` 串联）、`GET/POST /api/v1/digest/weekly(/export)`（真实 Postgres 周报与静默信源提醒） |
+| 中枢：文档写入管线 `commit()` | ✅ | 五层校验、`W_SHARD_PATH` 非阻断警告、变更集、撤销、指南已读、审批令牌、`doc_written` 进时间线、中文分词（nodejieba，无分词库时诚实回退 `mode: 'substring'`）、Obsidian 25 MiB 原子预览/导入/撤销、`0043` `pgvector` RRF 混合检索与 `backfill-docs.ts`、`_private/`→`sealed/` `agent_access='none'` 隔离、`vault.ts` `inScan` 并发同步修正、`0061_document_assets` Vault 二进制图片资产存储/按需摄入/双向落盘镜像（`GET/POST/DELETE /api/v1/docs/assets*`）与 `.html`/`.htm` 文档全管线（免 frontmatter 校验、纯文本 FTS/摘要、目录结构/移动/撤销、Agent 指南与 `system/` 锁）、`GET /api/v1/search/global`、`POST /api/v1/candidates/batch-decide`、`GET/POST /api/v1/digest/weekly(/export)` |
 | 中枢：答案接口 | ✅ | `POST /sessions/:id/answers`，幂等、`E_OUTCOME_UNKNOWN` 不自动重试 |
 | 中枢：Web Push 后台推送 | ✅ | 零依赖 `node:crypto` P-256 + RFC 8292 ES256 JWT + RFC 8291 `aes128gcm`、`0039_web_push`、安静时段/订阅过滤/去重/`410` 清理、SSRF 防护（禁凭据+`redirect:'error'`）；`iter2-push.test.ts` PASS |
 | 中枢：内容寻址附件存储 | ✅ | `0040_attachments`、SHA-256 原子落盘去重、`pg_advisory_xact_lock` 消除 `save()`/`purgeExpiredAttachments()` TOCTOU、25 MiB 独立插件上传、`anyAuth` 下载（`nosniff`+CSP）、`deliver()` 转正与 GC；`iter2-attachments-preview.test.ts` PASS |
@@ -58,7 +58,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制；Iteration 1 打通实时状态胶囊、`WidgetInbox`、`WidgetAgents`、`WidgetRunning`（`useLiveTasks` + `useExtractionInbox` + `useLiveInbox`）；Iteration 6 新增 `WidgetWeeklyDigest`（本周 AI 沉淀与静默信源提醒、一键导出周复盘、Live 模式动态解析总管 `ses_*` 「让总管写周复盘」） |
-| 文档就地编辑（实时预览，`web/src/pages/docs/LiveDoc.tsx`） | ✅ | 点块即编辑（标题/段落/列表/待办/引用/表格/代码），待办在渲染态直接勾选，`<!-- todo/event/agent -->` 机器注释在编辑框里隐藏、保存时原样放回；800 ms 防抖保存，保存不丢光标；`liveEdit.ts` 行级 Myers/LCS 多变更段 `merge3` 自动合并并发非重叠改动（同位置冲突弹窗）、修复 `View source` React `#300` Hook 顺序与切模自动 `flush`/`close`；`W_SHARD_PATH` 非阻断警告横幅与一键归位移动；系统区/`sealed/` 只读。`live-edit` 11/11、`docs-live-edit-qa` 20/20。未做：跨块选择、跨块撤销 |
+| 文档就地编辑（实时预览，`web/src/pages/docs/LiveDoc.tsx`） | ✅ | 点块即编辑（标题/段落/图片/列表/待办/引用/表格/代码），支持标准 Markdown 图片（`![alt](src)`、相对 `./`/`../`、尺寸提示）与 Obsidian 双链图片（`![[path]]`/`![[basename|alias|width]]`）经 Bearer 鉴权 `blob:` LRU 渲染、灯箱缩放（`DocsImageLightbox.tsx`）及粘贴/拖拽/工具栏上传落盘；新增 `.html`/`.htm` 文档全宽隔离沙箱预览与分屏源码编辑（`HtmlDocView.tsx`，默认禁脚本、不组合 `allow-same-origin`、自动内联 Vault 图片为 `data:` URI、保留 `#anchor` 目录、可选启用交互脚本、新建/上传/下载/全屏）；待办渲染态勾选与 `<!-- todo/event/agent -->` 注释保留；800 ms 防抖保存与 Myers `merge3` 自动合并。`live-edit` 15/15、核心文档/资产/HTML 集成测试 33/33、桌面 1280px + 手机 390px 真实中枢 Chromium E2E 全通 |
 | 文档系统（子项目嵌套、真实目录、飞书风格侧边栏、原子移动与大纲） | ✅ | 2026-11-28 全面重构 + Iter 4 迁移与检索：项目树单一事实源（最多 3 层子项目、`tasks project=self` 子树聚合、首页「项目推进」仅显示顶层项目）、项目/研究解耦（`projects/` vs `knowledge/papers/`）、`document_folders`/`document_redirects` 与 `POST /api/v1/docs/move`（单事务重写全库双链+一键撤销）、1:1 真实目录飞书风格侧边栏、Obsidian `.zip`/目录一次性迁移导入器（`ObsidianImportModal` + 零依赖 `zipReader` + `DataPrivacy` `sealed` 隔离与只读查看）、混合检索模式标签（Semantic+Keyword / FTS / Exact text match） |
 | 待办/日程 Markdown 化 | ✅ | |
 | 预设包（4 套）、`AGENTS.md` 常驻指南、`customize-docs`/`docs-structure`/`restore-pack` skill | ✅ | `web/src/{lib/presets,presets/*}.ts` 统一转为 `@anywhereai/docs/presets` 薄 shim（单一事实源）；`check:presets` 59/59 覆盖 4 套预设包 × 中英全文档类型校验 |
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-12-01 | （本次） | 继续优化 Web 跨页 CSS 主题 tokens 与暗色/亮色细节样式（`tokens.css`、`base.css`、`shell.css`、`phone.css`、`chat`、`docs`、`inbox`、`inspector`），并同步打包 Android 3.12（versionCode 33）。 |
+| 2026-12-02 | （本次） | 文档库与收件箱验收卡全面支持内嵌图片与 HTML 文档（`.html`/`.htm`）：`@anywhereai/docs` 新增 `htmlDoc.ts`（HTML 标题/大纲/纯文本剥离/脚本检测与图片资产校验）；`server/core` 新增迁移 `0061_document_assets.sql`、`DocAssetStore` 内容寻址图片资产接口（`GET/POST/DELETE /api/v1/docs/assets*`、相对与 Obsidian 同名解析、Vault 双向同步与按需即时摄入）、HTML 文档全链路读写/检索/结构提取/移动/撤销及 `review_request` HTML 标题提取；`node` `VaultReplica` 与 `agents` `vault-observer.mjs`/`platform-prompt.mjs` 兼容 `.html`/`.htm` 及 Vault 图片 `0o660` 权限同步；`web` 新增 `docMedia.ts`/`docAssets.ts`/`DocsImageLightbox.tsx`/`HtmlDocView.tsx` 并升级 `HtmlViewer.tsx`/`AcceptanceCard`/`inbox/index.tsx`，支持标准 Markdown 与 Obsidian `![[...]]` 图片鉴权渲染/缩放/上传、HTML 安全沙箱全宽预览（文档页与手机/桌面验收卡片均支持原地预览、自动内联 Vault/设备图片、默认禁脚本可按需开启、真全屏切换与分屏/源码编辑），并同步打包 Android 3.13（versionCode 34）。 |
+| 2026-12-01 | 2be5ce5 | 继续优化 Web 跨页 CSS 主题 tokens 与暗色/亮色细节样式（`tokens.css`、`base.css`、`shell.css`、`phone.css`、`chat`、`docs`、`inbox`、`inspector`），并同步打包 Android 3.12（versionCode 33）。 |
 | 2026-12-01 | e834fbd | 优化桌面端窗口/暗色主题适配（`desktop/src/main.cjs`）、Android 夜间模式系统栏样式（`values-night/styles.xml`）及 Web 跨页主题 CSS tokens/样式一致性（chat/inspector/docs/inbox/phone/lookControls），并同步打包 Android 3.11（versionCode 32）。 |
 | 2026-12-01 | ca842d9 | 新增迁移 `0060_session_working_mode.sql`（会话 `working_mode` 与 `background_tasks` 持久字段）；新增 `node` 跨引擎通用 `BackgroundTurnGate`、`packages/protocol` 后台任务与 `turn_yielded` 事件、`agents` `policy-core` 策略核心、`packages/docs/src/botOrg.ts` Bot 组织架构、`server/core` Bot 组织服务与精简 Hub MCP 工具面（`session_list` 统一替代旧检索工具）、Web/移动端 `OrcaBackgroundTasksStrip` 后台任务状态条与暗色主题适配，以及 Android 3.10（versionCode 31）打包同步。 |
 | 2026-12-01 | a1b7e1f | 新增迁移 `0058_inbox_cards_and_todos.sql`（统一收件箱验收/阻塞卡片与待办联动完成）、`0059_acceptance_artifacts.sql`（验收交付物文件/链接/图片）；新增 `packages/docs/merge3.ts` 三方合并与并发待办保护、`session-reconcile` 会话终态对账与启动 `eagerResume` 容错、Chief 跨设备附件转发与 `install-server.sh` Linux `@img/sharp` 兼容、Inspector 面板会话/PDF 样式隔离与错误边界、品牌图标及 Android 3.9（versionCode 30）打包同步。 |

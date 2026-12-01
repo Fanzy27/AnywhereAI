@@ -1,5 +1,5 @@
 /** M step of the commit chain: Markdown parse + per-type validation. Wraps @anywhereai/docs `validate` (frontmatter, workbench, nav, todos, events, fixed sections) and adds the generic checks. Own work. */
-import { validate, fenceOpen, fenceClose, MAX_SEGMENTS, type Issue } from '@anywhereai/docs'
+import { validate, fenceOpen, fenceClose, MAX_SEGMENTS, isHtmlDocPath, type Issue } from '@anywhereai/docs'
 import { isCorePath } from './paths.ts'
 import type { CommitIssue } from './types.ts'
 
@@ -48,6 +48,18 @@ export function validateDocBody(path: string, body: string, o: ValidateOpts): Co
   if (segs > MAX_SEGMENTS) out.push({ code: 'E_TREE_DEPTH', line: 1, params: { segments: segs, max: MAX_SEGMENTS }, expected: `at most ${String(MAX_SEGMENTS)} path segments`, fix: 'flatten the path' })
 
   const core = isCorePath(path)
+  if (isHtmlDocPath(path)) {
+    if (path === 'system' || path.startsWith('system/')) {
+      out.push({
+        code: 'E_CORE_LOCKED',
+        line: 1,
+        params: { path, root: 'system', lock: 'system' },
+        expected: 'HTML documents cannot be placed inside system/',
+        fix: 'save the HTML document outside system/ (for example under notes/ or projects/)',
+      })
+    }
+    return out
+  }
   const base = validate(body, o.hasDir ? { path, source: o.source, receipts: [], getBody: () => undefined, hasDir: o.hasDir } : undefined)
   for (const i of base) {
     if (i.code === 'E_GUIDE_UNREAD') continue                                   // G step owns this

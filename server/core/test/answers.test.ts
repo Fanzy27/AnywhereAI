@@ -400,3 +400,32 @@ test('approval reply: a failed follow-up keeps the decision (reply=failed) and t
   const other = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', message: 'different', idempotencyKey: 'ans_reply_fail_1' } })
   assert.equal(other.status, 409)
 })
+
+test('inbox exposes allowOther:true on pending questions and declining a question (decision=deny) settles it cleanly', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest({
+    type: 'dsh/ask_user', requestKind: 'question', persistent: true,
+    questions: [{ id: 'q-free', text: 'Where to start?', options: [{ id: 'a', label: 'A' }], allowOther: true }],
+  })
+  const inboxBefore = await env.http('GET', '/api/v1/inbox', { token: clientToken })
+  assert.equal(inboxBefore.status, 200)
+  const item = (inboxBefore.body.items as Array<Record<string, unknown>>).find((x) => x['sessionId'] === sessionId && x['requestId'] === requestId)
+  assert.ok(item, 'pending question should appear in GET /api/v1/inbox')
+  assert.equal((item['questions'] as Array<Record<string, unknown>>)[0]?.['allowOther'], true)
+
+  const received: Array<Record<string, unknown>> = []
+  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => {
+    received.push(p)
+    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 25), requestId, by: 'user', decision: 'deny' } as unknown as Parameters<typeof dev.append>[1][0]])
+    return { accepted: true }
+  })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', idempotencyKey: 'ans_q_decline_1' } })
+  assert.equal(r.status, 202)
+  assert.equal(received.length, 1)
+  assert.equal(received[0]?.['decision'], 'deny')
+  assert.equal(received[0]?.['answers'], undefined)
+  dev.handlers.delete('node.session.answer')
+
+  const inboxAfter = await env.http('GET', '/api/v1/inbox', { token: clientToken })
+  const stillThere = (inboxAfter.body.items as Array<Record<string, unknown>>).some((x) => x['sessionId'] === sessionId && x['requestId'] === requestId)
+  assert.equal(stillThere, false, 'declined question must disappear from GET /api/v1/inbox')
+})

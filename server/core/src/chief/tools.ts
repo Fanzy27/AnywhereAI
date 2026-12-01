@@ -16,6 +16,7 @@ import {
 import {
   parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc,
   PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, projectConfigDocPath,
+  isHtmlDocPath, extractHtmlTitle,
   type PackId, type ResetScope, type TodoItem,
 } from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
@@ -3937,7 +3938,7 @@ export class ToolRouter {
     if (parsed.length === 0) return []
     const allPaths = parsed.map((d) => d.path)
     const rows = (await this.hub.db.query<{ path: string; head: string; agent_access: string }>(
-      `SELECT path, left(body, 2000) AS head, agent_access FROM documents WHERE path = ANY($1::text[])`,
+      `SELECT path, left(body, 8000) AS head, agent_access FROM documents WHERE path = ANY($1::text[])`,
       [allPaths],
     )).rows
     const hidden = new Set<string>()
@@ -3949,13 +3950,17 @@ export class ToolRouter {
       }
       const head = r.head ?? ''
       let extracted: string | undefined
-      const bodyWithoutFm = head.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
-      const h1 = bodyWithoutFm.match(/^\s*#\s+(.+?)\s*$/m)?.[1]?.trim()
-      if (h1) {
-        extracted = h1
+      if (isHtmlDocPath(r.path)) {
+        extracted = extractHtmlTitle(head, r.path)
       } else {
-        const fmTitle = head.match(/^---\r?\n[\s\S]*?^title\s*:\s*["']?(.+?)["']?\s*$/m)?.[1]?.trim()
-        if (fmTitle) extracted = fmTitle
+        const bodyWithoutFm = head.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+        const h1 = bodyWithoutFm.match(/^\s*#\s+(.+?)\s*$/m)?.[1]?.trim()
+        if (h1) {
+          extracted = h1
+        } else {
+          const fmTitle = head.match(/^---\r?\n[\s\S]*?^title\s*:\s*["']?(.+?)["']?\s*$/m)?.[1]?.trim()
+          if (fmTitle) extracted = fmTitle
+        }
       }
       if (extracted) titleByPath.set(r.path, extracted.slice(0, 200))
     }

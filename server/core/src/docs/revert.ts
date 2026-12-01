@@ -1,4 +1,5 @@
 /** Undo a changeset: restore every document to its prev_body in one transaction and record a new `revert` changeset. Own work. */
+import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { currentOf, emitAll, lockPaths, type DocDeps } from './commit.ts'
@@ -42,10 +43,12 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
           [d.path, session, l, rev, sha256hex(''), prev === 0 ? null : prev, newCs, now])
       } else {
         const hash = sha256hex(d.prev_body)
+        const ftsText = isHtmlDocPath(d.path) ? stripHtmlToText(d.prev_body) : d.prev_body
+        const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(d.path) ? ftsText.slice(0, 65_536) : '')
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
            ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
-          [d.path, session, l, rev, d.prev_body, hash, deps.tokenize?.(d.prev_body) ?? '', now])
+          [d.path, session, l, rev, d.prev_body, hash, tokenized, now])
         await c.query(`INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'revert',$8,$9)`,
           [d.path, session, l, rev, d.prev_body, hash, prev === 0 ? null : prev, newCs, now])
       }

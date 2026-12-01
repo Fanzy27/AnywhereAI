@@ -24,6 +24,19 @@ test('persistent native question survives turn end with real options, then resol
   assert.ok(answer.some(e=>e.t==='state' && e.state==='idle'))
 })
 
+test('declined question (app_resolved decision=deny) projects as question.resolve with declined=true', () => {
+  const p = createAgentEventProjector()
+  const qReq = fromAgentEvent(A({ t: 'question.request', requestId: 'q-dec', questions: [{ id: 'q1', text: 'Continue?', allowOther: true, options: [{ id: 'y', label: 'Yes' }] }] }), { sessionId: SID })[0]!
+  p.push(sealEvent(qReq, 1))
+  const declineDraft = fromAgentEvent(A({ t: 'question.resolve', requestId: 'q-dec', answers: {}, declined: true }), { sessionId: SID })[0]!
+  assert.equal(declineDraft.kind, 'app_resolved')
+  assert.equal('decision' in declineDraft ? declineDraft.decision : undefined, 'deny')
+  const projected = p.push(sealEvent(declineDraft, 2))
+  const resolved = projected.find((e) => e.t === 'question.resolve')
+  assert.ok(resolved?.t === 'question.resolve' && resolved.declined === true)
+  assert.ok(projected.some((e) => e.t === 'state' && e.state === 'idle'))
+})
+
 /** A representative web transcript (v1 shapes, as lib/mockAgentRun.ts would emit). */
 const v1: AgentEvent[] = [
   A({ t: 'user', id: 'u1', text: 'hello', from: 'chief', attachments: [{ id: 'a1', name: 'x.png', kind: 'image', size: 5 }] }),

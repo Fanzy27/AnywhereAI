@@ -224,7 +224,10 @@ export class Hub {
     observe(deviceId: string, input: unknown): Promise<{ accepted: number; results: unknown[] }>
     syncFromDb?(paths?: string[]): Promise<void>
     readMirrored?(path: string): Promise<{ body: string | null; issue?: { path: string; code: string; issues?: unknown; message?: string } }>
+    tryIngestAsset?(rawTarget: string, fromDoc?: string): Promise<string | null>
   } | undefined
+  /** Content-addressed Vault image asset storage; set by boot. */
+  docAssets: import('../docs/assets.ts').DocAssetStore | undefined
   /** File-based Bot org hierarchy, self-maintained nameplates & per-bot long-term memory; set by boot. */
   botOrg: import('../bots/org.ts').BotOrgService | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */

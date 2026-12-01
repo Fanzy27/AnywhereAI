@@ -384,7 +384,7 @@ export class SshTransport implements RemoteSpawnTransport {
       `printf 'OS\\t%s\\n' "$(uname -s 2>/dev/null || echo Linux)"`,
       `printf 'ARCH\\t%s\\n' "$(uname -m 2>/dev/null || echo x86_64)"`,
       `printf 'HOME\\t%s\\n' "$HOME"`,
-      `[ -d "$HOME/.gemini/antigravity/conversations" ] && printf 'AGY_DESKTOP\\t1\\n'`,
+      `{ [ -d "$HOME/.gemini/antigravity/conversations" ] || [ -f "$HOME/.gemini/antigravity/antigravity-oauth-token" ]; } && printf 'AGY_DESKTOP\\t1\\n'`,
       ...checks,
     ].join('; ')
 

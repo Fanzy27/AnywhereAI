@@ -107,12 +107,19 @@ test('tools/post-execute warns immediately via additionalContexts when an AGENTS
   const decision = await postExec!(
     { name: 'read', callId: 'r-1', agent: { id: 'a1' } },
     { isError: false, value: { path: file, offset: 1, totalLines: 9, lines } },
-    async () => ({ kind: 'allow' }),
+    async () => ({ kind: 'accept' }),
   ) as any
-  assert.equal(decision.kind, 'allow')
+  assert.equal(decision.kind, 'accept')
   assert.ok(Array.isArray(decision.additionalContexts) && decision.additionalContexts.length === 1)
-  assert.match(decision.additionalContexts[0], /AGENTS\.md/)
-  assert.match(decision.additionalContexts[0], /offset=6/)
+  const ctxMsg = decision.additionalContexts[0]
+  assert.equal(typeof ctxMsg, 'object', 'additionalContexts must carry DSH UserMessage objects, never bare strings')
+  assert.equal(ctxMsg.role, 'user')
+  assert.equal(typeof ctxMsg.id, 'string')
+  assert.equal(ctxMsg.source?.kind, 'anywhere-vault-feedback')
+  assert.equal(ctxMsg.source?.form, 'notice')
+  assert.ok(Array.isArray(ctxMsg.content) && ctxMsg.content[0]?.type === 'text')
+  assert.match(ctxMsg.content[0].text, /AGENTS\.md/)
+  assert.match(ctxMsg.content[0].text, /offset=6/)
 })
 
 test('whole-file write attaches lastSeen base from prior read and syncs Core mergedBodies back to disk', async () => {
@@ -159,7 +166,14 @@ test('whole-file write attaches lastSeen base from prior read and syncs Core mer
   assert.equal(observed[0].writes[0].base_body, v1, 'whole-file write must use lastSeen read body, not overwritten disk before')
   assert.equal(observed[0].writes[0].base_body_hash, createHash('sha256').update(v1).digest('hex'))
   assert.equal(readFileSync(file, 'utf8'), merged, 'merged body from Core is synced back to disk')
-  assert.ok(Array.isArray(decision.additionalContexts) && decision.additionalContexts.some((c: string) => c.includes('三方合并')))
+  assert.ok(Array.isArray(decision.additionalContexts) && decision.additionalContexts.length === 1)
+  const mergeMsg = decision.additionalContexts[0]
+  assert.equal(typeof mergeMsg, 'object', 'merge notice must be a DSH UserMessage object, not a bare string')
+  assert.equal(mergeMsg.role, 'user')
+  assert.equal(typeof mergeMsg.id, 'string')
+  assert.equal(mergeMsg.source?.kind, 'anywhere-vault-feedback')
+  assert.equal(mergeMsg.source?.form, 'notice')
+  assert.ok(Array.isArray(mergeMsg.content) && mergeMsg.content[0]?.type === 'text' && mergeMsg.content[0].text.includes('三方合并'))
 })
 
 test('targeted edit carries exact result.value.before (and falls back to tools/pre-execute snapshot when before is omitted)', async () => {
@@ -203,4 +217,42 @@ test('targeted edit carries exact result.value.before (and falls back to tools/p
   assert.equal(observed[1].writes[0].body, v3)
   assert.equal(observed[1].writes[0].base_body, v2)
   assert.equal(observed[1].writes[0].base_body_hash, createHash('sha256').update(v2).digest('hex'))
+})
+
+test('HTML document writes are observed preserving .html extension and shell-copied images get group-readable mode', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-observer-html-')))
+  mkdirSync(join(root, 'notes', 'assets'), { recursive: true })
+  const htmlFile = join(root, 'notes', 'report.html')
+  const html = '<!doctype html><html><head><title>Report</title></head><body><h1>Hi</h1></body></html>'
+  writeFileSync(htmlFile, html)
+
+  let postExec: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  let onResult: ((exec: unknown, result: unknown) => void) | undefined
+  const ctx = {
+    on: (name: string, fn: any) => {
+      if (name === 'tools/post-execute') postExec = fn
+      if (name === 'tools/result') onResult = fn
+    },
+  }
+  const observed: any[] = []
+  const observer = mod.installVaultObserver(ctx, {
+    root,
+    emit: () => {},
+    requestObserve: async (payload: any) => { observed.push(payload); return { ok: true, accepted: 1 } },
+  })
+  await postExec!(
+    { name: 'write', callId: 'w-html', agent: { id: 'chief' } },
+    { isError: false, value: { path: htmlFile, after: html } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].writes[0].path, 'notes/report.html')
+  assert.equal(observed[0].writes[0].body, html)
+
+  // Shell cp of an image inside Vault does not emit doc write, and grants group read permissions
+  const imgFile = join(root, 'notes', 'assets', 'shot.png')
+  writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]), { mode: 0o600 })
+  onResult!({ name: 'bash', agent: { id: 'chief' }, args: { command: `cp /tmp/x.png ${imgFile}`, cwd: root } }, { isError: false, value: {} })
+  await observer.idle()
+  assert.equal(observed.length, 1)
 })

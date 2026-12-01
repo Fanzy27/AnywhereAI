@@ -219,7 +219,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,x-attachment-name,x-attachment-kind,x-session-id')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above

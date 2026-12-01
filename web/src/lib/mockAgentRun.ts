@@ -27,6 +27,7 @@ export interface MockRun {
   stop: () => void
   answerApproval: (requestId: string, d: ApprovalDecision) => void
   answerQuestion: (requestId: string, answers: Record<string, string>) => void
+  declineQuestion: (requestId: string) => void
   /** Mid-turn guidance. Returns true when accepted. */
   steer: (text: string) => boolean
 }
@@ -177,6 +178,10 @@ export function startMockRun(o: MockRunOptions): MockRun {
     answerQuestion: (id, a) => {
       const w = waiters.get(id); if (!w) return
       answers.set(id, a); o.emit({ t: 'question.resolve', requestId: id, answers: a, at: at() }); waiters.delete(id); timer = window.setTimeout(w, 150 * speed)
+    },
+    declineQuestion: (id) => {
+      const w = waiters.get(id); if (!w) return
+      answers.set(id, {}); o.emit({ t: 'question.resolve', requestId: id, answers: {}, declined: true, at: at() }); waiters.delete(id); timer = window.setTimeout(w, 150 * speed)
     },
     steer: (text) => { if (stopped || finished || o.kind === 'plain') return false; steered = text; o.emit({ t: 'user', id: `u_steer_${Date.now()}`, text, at: at() }); return true },
   }

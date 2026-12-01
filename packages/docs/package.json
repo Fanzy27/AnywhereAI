@@ -34,6 +34,7 @@
     "./presets": { "types": "./dist/presets.d.ts", "default": "./dist/presets.js" },
     "./obsidian": { "types": "./dist/obsidian.d.ts", "default": "./dist/obsidian.js" },
     "./ics": { "types": "./dist/ics.d.ts", "default": "./dist/ics.js" },
+    "./htmlDoc": { "types": "./dist/htmlDoc.d.ts", "default": "./dist/htmlDoc.js" },
     "./package.json": "./package.json"
   },
   "scripts": {

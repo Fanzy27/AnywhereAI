@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Cloud, RefreshCw, ShieldCheck } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, SelectField, Skeleton, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, Segmented, SelectField, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
@@ -37,6 +37,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const [pendingHandsOff, setPendingHandsOff] = useState<AutonomySource | null>(null)
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
   const [forbiddenHint, setForbiddenHint] = useState(false)
+  const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
   const alive = useRef(true)
 
   const load = useCallback(async () => {
@@ -236,7 +237,20 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
 
   return (
     <div className="settings-stack">
+      <div className="settings-subtabs">
+        <Segmented<'sources' | 'matrix'>
+          label={t('settings.auto.tabs')}
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            { value: 'sources', label: t('settings.auto.tab.sources') },
+            { value: 'matrix', label: t('settings.auto.tab.matrix') },
+          ]}
+        />
+      </div>
+
       {/* (a) Source Extraction Autonomy */}
+      {subTab === 'sources' && (
       <Card className="settings-card" data-testid="autonomy-sources">
         <SectionHeader
           title={t('settings.auto.sources.title')}
@@ -324,8 +338,10 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
           </ul>
         )}
       </Card>
+      )}
 
       {/* (b) Agent × Device Permission Matrix */}
+      {subTab === 'matrix' && (
       <Card className="settings-card" data-testid="autonomy-matrix">
         <SectionHeader title={t('settings.auto.matrix.title')} sub={t('settings.auto.matrix.sub')} />
         {forbiddenHint && (
@@ -407,8 +423,10 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
           </div>
         )}
       </Card>
+      )}
 
       {/* (c) 7-Day Calibration */}
+      {subTab === 'sources' && (
       <Card className="settings-card" flat data-testid="autonomy-calibration">
         <div className="eyebrow">{t('settings.auto.calib.title')}</div>
         {!cal || cal.approvalRate === null || cal.reviewedTotal === 0 ? (
@@ -441,6 +459,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
           </div>
         )}
       </Card>
+      )}
 
       <ConfirmDialog
         open={pendingHandsOff !== null}

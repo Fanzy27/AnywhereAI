@@ -60,6 +60,10 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
   const [sel, setSel] = useState<string | null>(null)
   const [confirm, setConfirm] = useState(false)
   const [reassign, setReassign] = useState<string | null>(null)
+  const [showQuiet, setShowQuiet] = useState(false)
+
+  const activeAgents = useMemo(() => agents.filter(isActive), [agents])
+  const quietAgents = useMemo(() => agents.filter((a) => !isActive(a)), [agents])
 
   const allTasks = useMemo(
     () => (live ? tasks : [...tasks, ...extraTasks(lang).filter((task) => !tasks.some((current) => current.id === task.id))]),
@@ -67,7 +71,7 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
   )
   const selAgent = agents.find((a) => a.id === sel)
   const desktop = bp === 'desktop' && !embedded
-  const activeN = agents.filter(isActive).length || (live ? allTasks.filter((tk) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(tk.state)).length : 0)
+  const activeN = activeAgents.length || (live ? allTasks.filter((tk) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(tk.state)).length : 0)
 
   useEffect(() => {
     if (!sel || !desktop || !onActive) return
@@ -95,9 +99,41 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
       <Segmented<View> label={t('console.views')} value={view} onChange={setView}
         options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
       {view === 'agents' ? (
-        <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
-          {agents.map((a) => <AgentRow key={a.id} agent={a} project={projectForBot(a, projects)} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
-        </ul>
+        <div className="console-agent-groups" aria-label={t('console.view.agents')}>
+          {activeAgents.length > 0 && (
+            <section className="console-group">
+              <div className="console-group-label">{t('console.group.activeAgents', { n: activeAgents.length })}</div>
+              <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')}>
+                {activeAgents.map((a) => <AgentRow key={a.id} agent={a} project={projectForBot(a, projects)} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+              </ul>
+            </section>
+          )}
+          {quietAgents.length > 0 && (
+            activeAgents.length > 0 ? (
+              <section className="console-group">
+                <button
+                  type="button"
+                  className={cx('console-fold-btn', showQuiet && 'is-open')}
+                  aria-expanded={showQuiet}
+                  onClick={() => setShowQuiet((v) => !v)}
+                >
+                  <ChevronDown size={15} className={cx('console-chev', showQuiet && 'console-chev-open')} aria-hidden />
+                  <span className="console-fold-title">{t('console.group.quietAgents', { n: quietAgents.length })}</span>
+                  <span className="console-fold-hint">{t('console.group.quietHint')}</span>
+                </button>
+                {showQuiet && (
+                  <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')}>
+                    {quietAgents.map((a) => <AgentRow key={a.id} agent={a} project={projectForBot(a, projects)} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+                  </ul>
+                )}
+              </section>
+            ) : (
+              <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')}>
+                {quietAgents.map((a) => <AgentRow key={a.id} agent={a} project={projectForBot(a, projects)} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+              </ul>
+            )
+          )}
+        </div>
       ) : view === 'devices' ? (
         devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
           : <EmptyState icon={Server} title={t('console.dev.empty.title')} body={t('console.dev.empty.body')} />
@@ -151,23 +187,28 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
 function Summary({ onStopAll, activeN }: { onStopAll: () => void; activeN: number }) {
   const { agents, devices } = useStore()
   const t = useT()
-  const n = (f: (a: Agent) => boolean) => agents.filter(f).length
+  const workingN = agents.filter((a) => a.state === 'working').length
+  const waitingN = agents.filter((a) => a.state === 'waiting_user' || a.state === 'blocked').length
   const tokens = agents.reduce((s, a) => s + a.tokensToday, 0)
   const online = devices.filter((d) => d.state !== 'offline').length
-  const stats = [
-    { s: 'working' as const, n: n((a) => a.state === 'working') },
-    { s: 'waiting_user' as const, n: n((a) => a.state === 'waiting_user' || a.state === 'blocked') },
-    { s: 'idle' as const, n: n((a) => a.state === 'idle') },
-    { s: 'offline' as const, n: n((a) => a.state === 'offline') },
-  ]
   return (
     <section className="console-sum" aria-label={t('console.sum.label')}>
-      <p className="console-sum-stats">
-        {stats.map((x) => <span key={x.s} className="console-stat"><b>{x.n}</b> {t(`status.agent.${x.s}`)}</span>)}
-        <span className="console-stat">{t('shell.devices', { n: online, m: devices.length })}</span>
-        <span className="console-stat">{t('console.sum.tokens', { n: fmtTokens(tokens) })}</span>
-      </p>
-      <Button variant="danger" icon={OctagonX} onClick={onStopAll} disabled={!activeN} title={activeN ? undefined : t('console.stopAll.none')}>{t('console.stopAll')}</Button>
+      <div className="console-kpi-grid">
+        <div className="console-kpi">
+          <span className="console-kpi-label">{t('console.kpi.working')}</span>
+          <strong className={cx('console-kpi-val', workingN > 0 && 'is-ok')}>{workingN}</strong>
+        </div>
+        <div className="console-kpi">
+          <span className="console-kpi-label">{t('console.kpi.waiting')}</span>
+          <strong className={cx('console-kpi-val', waitingN > 0 && 'is-warn')}>{waitingN}</strong>
+        </div>
+        <div className="console-kpi">
+          <span className="console-kpi-label">{t('console.kpi.devices')}</span>
+          <strong className="console-kpi-val">{online}/{devices.length}</strong>
+          {tokens > 0 && <span className="console-kpi-sub">{t('console.sum.tokens', { n: fmtTokens(tokens) })}</span>}
+        </div>
+      </div>
+      <Button variant="danger" size="sm" icon={OctagonX} onClick={onStopAll} disabled={!activeN} title={activeN ? undefined : t('console.stopAll.none')}>{t('console.stopAll')}</Button>
     </section>
   )
 }
@@ -179,26 +220,31 @@ export function AgentRow({ agent: a, project, selected, onOpen, go }: { agent: A
   const dev = devices.find((d) => d.id === (project?.deviceId ?? a.deviceId))
   const displayName = project ? t('projects.console.keeperTitle', { name: project.name }) : a.name
   const roleLabel = project ? t('projects.sidebar.keeper') : a.role
-  const deviceText = project
-    ? t('projects.console.isolationMeta', { device: project.deviceName ?? dev?.name ?? project.deviceId, root: project.rootPath })
-    : (dev ? t('console.agent.onDevice', { name: dev.name }) : t('console.agent.server'))
+  const shortDev = project
+    ? (project.deviceName ?? dev?.name ?? project.deviceId)
+    : (dev?.name ?? t('console.agent.server'))
+  const doing = a.doing?.trim()
   return (
     <li className={cx('console-row', selected && 'is-sel')} data-state={a.state}>
       <button className="console-row-main" onClick={onOpen} aria-label={t('console.agent.open', { name: displayName })} aria-expanded={selected}>
         <AgentTile agent={a} size="sm" />
         <span className="console-row-body">
-          <span className="console-row-top"><b className="clamp-1">{displayName}</b><StatusLabel state={a.state} /></span>
-          <span className="console-doing clamp-1">{a.doing ?? t('console.agent.noTask')}</span>
-          <span className="console-meta">
-            <span>{roleLabel}</span>
-            <span>{deviceText}</span>
-            <span>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</span>
-            <span className="console-model">{a.model}</span>
+          <span className="console-row-top">
+            <b className="clamp-1">{displayName}</b>
+            <StatusLabel state={a.state} />
           </span>
+          {doing ? (
+            <span className="console-doing clamp-1">{doing}</span>
+          ) : (
+            <span className="console-meta clamp-1">{roleLabel} · {shortDev}</span>
+          )}
+          {doing && <span className="console-meta clamp-1">{shortDev}</span>}
         </span>
       </button>
       <div className="console-row-actions">
-        <IconButton icon={Square} label={t('console.agent.stop', { name: displayName })} disabled={!canStop(a)} onClick={() => stopAgent(a.id)} />
+        {canStop(a) && (
+          <IconButton icon={Square} label={t('console.agent.stop', { name: displayName })} onClick={() => stopAgent(a.id)} />
+        )}
         <Button variant="ghost" size="sm" icon={MessageCircle} onClick={() => go('chat', project?.botSessionId || a.id)}>{t('console.agent.chat')}</Button>
       </div>
     </li>
@@ -223,10 +269,20 @@ export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: 
   const writeScope = project ? (project.docPath ? `${project.docPath}/**` : t('projects.console.docUnboundScope')) : a.docScope.write
   const steps = live ? [] : (activity(lang)[a.id] ?? []).slice(0, 5)
   const counts = dev ? TIERS.map((k) => ({ k, n: dev.tools.filter((x) => x.tier === k).length })).filter((x) => x.n) : []
+  const isolationText = project
+    ? t('projects.console.isolationMeta', { device: project.deviceName ?? dev?.name ?? project.deviceId, root: project.rootPath })
+    : null
   const body = (
     <div className="stack gap-5 console-detail">
       <div className="row gap-3"><AgentTile agent={a} size="lg" /><div className="grow stack"><b>{displayName}</b><span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{roleLabel}</span></div><StatusLabel state={a.state} /></div>
       {a.doing && <p>{a.doing}</p>}
+      <section className="stack gap-2"><div className="eyebrow">{t('console.detail.runtime')}</div>
+        <dl className="console-dl">
+          <dt>{t('console.detail.model')}</dt><dd><code>{a.model}</code></dd>
+          <dt>{t('console.detail.tokensToday')}</dt><dd>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</dd>
+        </dl>
+        {isolationText && <p className="muted" style={{ fontSize: 'var(--fs-xs)', margin: 0 }}>{isolationText}</p>}
+      </section>
       <section className="stack gap-2"><div className="eyebrow">{t('console.detail.scope')}</div>
         <dl className="console-dl"><dt>{t('console.detail.read')}</dt><dd><code>{readScope}</code></dd><dt>{t('console.detail.write')}</dt><dd><code>{writeScope}</code></dd></dl>
       </section>

@@ -45,7 +45,14 @@ export class NativeRequests {
       let settled=false
       const finish=(value,error)=>{if(settled)return;settled=true;request.signal?.removeEventListener('abort',abort);this.pending.delete(requestId);this.emit({type:'request-closed',id:sessionId,requestId});error?reject(error):resolve(value)}
       const abort=()=>finish(body.requestKind==='approval'?'cancelled':undefined,body.requestKind==='question'?Object.assign(new Error('Question cancelled'),{code:'ASK_ABORTED'}):undefined)
-      this.pending.set(requestId,{sessionId,requestId,body,answer:input=>{const value=decode(input);finish(value);return true},abort})
+      this.pending.set(requestId,{sessionId,requestId,body,answer:input=>{
+        if(body.requestKind==='question'&&input?.decision==='deny'&&!input?.answers){
+          const reason=typeof input?.message==='string'&&input.message.trim()?input.message.trim():''
+          finish(undefined,Object.assign(new Error(reason?`The user declined to answer: ${reason}`:'The user cancelled ask_user_question'),{name:'UserQuestionError',code:'ASK_CANCELLED'}))
+          return true
+        }
+        const value=decode(input);finish(value);return true
+      },abort})
       if(request.signal?.aborted){abort();return}
       request.signal?.addEventListener('abort',abort,{once:true})
       this.emit({type:'request-open',id:sessionId,request:body})

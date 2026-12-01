@@ -10,7 +10,8 @@ import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, Ar
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
-import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, brandOfAgent, cx } from '../../ui'
+import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Overlay, Pill, Segmented, StatusLabel, brandOfAgent, cx } from '../../ui'
+import { Advanced } from './shared'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
@@ -340,12 +341,39 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       rawDeviceMeta: a.deviceId ? rawDeviceById.get(a.deviceId)?.meta : undefined,
     })
 
+  const hasLocalSetup = Boolean(window.aaSetup)
+  const [subTab, setSubTab] = useState<'connected' | 'model' | 'local'>(() => (liveOn ? 'connected' : 'model'))
+  const activeSubTab = !hasLocalSetup && subTab === 'local' ? 'connected' : subTab
+  const subTabOptions: { value: 'connected' | 'model' | 'local'; label: string }[] = [
+    {
+      value: 'connected',
+      label: liveOn && liveAgents.data.length > 0
+        ? t('settings.agents.tab.connected', { n: liveAgents.data.length })
+        : t('settings.agents.tab.connectedPlain'),
+    },
+    { value: 'model', label: t('settings.agents.tab.model') },
+    ...(hasLocalSetup ? [{ value: 'local' as const, label: t('settings.agents.tab.local') }] : []),
+  ]
+
   return (
     <div className="settings-stack">
-      <ModelConfiguration onConfigured={() => setDigestSyncTick((v) => v + 1)} />
-      {liveOn && <DigestMemoryCard refreshKey={digestSyncTick} />}
+      <div className="settings-subtabs">
+        <Segmented<'connected' | 'model' | 'local'>
+          label={t('settings.agents.tabs')}
+          value={activeSubTab}
+          onChange={setSubTab}
+          options={subTabOptions}
+        />
+      </div>
 
-      {liveOn ? (
+      {activeSubTab === 'model' && (
+        <>
+          <ModelConfiguration onConfigured={() => setDigestSyncTick((v) => v + 1)} />
+          {liveOn && <DigestMemoryCard refreshKey={digestSyncTick} />}
+        </>
+      )}
+
+      {activeSubTab === 'connected' && (liveOn ? (
         <Card className="settings-card">
           <div className="row between gap-3 wrap">
             <div className="row gap-2">
@@ -418,6 +446,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               </div>
             )
           })}
+          {!hasLocalSetup && (
+            <Advanced title={t('settings.agents.permTableFold')}>
+              <PermissionModeTable />
+            </Advanced>
+          )}
         </Card>
       ) : (
         <div className="settings-banner">
@@ -427,9 +460,10 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           </div>
           {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
         </div>
-      )}
+      ))}
 
-      {window.aaSetup && (
+      {activeSubTab === 'local' && window.aaSetup && (
+        <>
         <Card className="settings-card">
           <div className="row between gap-3 wrap">
             <h3>{t('chat.init.title')}</h3>
@@ -530,62 +564,65 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           {error && <p className="settings-err" role="alert">{error}</p>}
           <div><Button variant="primary" disabled={busy} onClick={() => void enable()}>{t('chat.init.connect')}</Button></div>
         </Card>
-      )}
 
-      <PermissionModeTable />
-
-      {window.aaSetup?.getInteropPrefs && interop && (
-        <Card className="settings-card">
-          <div className="row between gap-3 wrap">
-            <div className="row gap-2" style={{ alignItems: 'center' }}>
-              <ArrowLeftRight size={17} aria-hidden />
-              <h3>{t('settings.interop.title')}</h3>
+        {window.aaSetup?.getInteropPrefs && interop && (
+          <Card className="settings-card">
+            <div className="row between gap-3 wrap">
+              <div className="row gap-2" style={{ alignItems: 'center' }}>
+                <ArrowLeftRight size={17} aria-hidden />
+                <h3>{t('settings.interop.title')}</h3>
+              </div>
+              {liveOn && (
+                <Button size="sm" variant="secondary" icon={Download} onClick={() => setImportOpen(true)}>
+                  {t('chat.import.open')}
+                </Button>
+              )}
             </div>
-            {liveOn && (
-              <Button size="sm" variant="secondary" icon={Download} onClick={() => setImportOpen(true)}>
-                {t('chat.import.open')}
-              </Button>
-            )}
-          </div>
-          <p className="settings-hint">{t('settings.interop.hint')}</p>
+            <p className="settings-hint">{t('settings.interop.hint')}</p>
 
-          <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
-            <span className="grow stack gap-1">
-              <span style={{ fontWeight: 500 }}>{t('settings.interop.codexMirror.title')}</span>
-              <span className="settings-hint">{t('settings.interop.codexMirror.hint')}</span>
-            </span>
-            <input
-              type="checkbox"
-              checked={interop.mirrorCodexToDesktop}
-              disabled={interopBusy}
-              onChange={(e) => void updateInterop({ mirrorCodexToDesktop: e.target.checked })}
-            />
-          </label>
+            <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+              <span className="grow stack gap-1">
+                <span style={{ fontWeight: 500 }}>{t('settings.interop.codexMirror.title')}</span>
+                <span className="settings-hint">{t('settings.interop.codexMirror.hint')}</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={interop.mirrorCodexToDesktop}
+                disabled={interopBusy}
+                onChange={(e) => void updateInterop({ mirrorCodexToDesktop: e.target.checked })}
+              />
+            </label>
 
-          <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
-            <span className="grow stack gap-1">
-              <span style={{ fontWeight: 500 }}>{t('settings.interop.autoSync.title')}</span>
-              <span className="settings-hint">{t('settings.interop.autoSync.hint')}</span>
-            </span>
-            <input
-              type="checkbox"
-              checked={interop.autoSync}
-              disabled={interopBusy}
-              onChange={(e) => void updateInterop({ autoSync: e.target.checked })}
-            />
-          </label>
+            <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+              <span className="grow stack gap-1">
+                <span style={{ fontWeight: 500 }}>{t('settings.interop.autoSync.title')}</span>
+                <span className="settings-hint">{t('settings.interop.autoSync.hint')}</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={interop.autoSync}
+                disabled={interopBusy}
+                onChange={(e) => void updateInterop({ autoSync: e.target.checked })}
+              />
+            </label>
 
-          <div className="stack gap-1 settings-hint" style={{ fontSize: 12, paddingTop: 4 }}>
-            <span>Claude: <code>{interop.paths.claudeRoot}</code></span>
-            <span>Codex CLI: <code>{interop.paths.codexCliHome}</code></span>
-            {interop.paths.dualCodexHome && (
-              <span>Codex Desktop: <code>{interop.paths.codexDesktopHome}</code> ({t('settings.interop.dualCodex')})</span>
-            )}
-            {interop.paths.antigravityDesktopExists && interop.paths.antigravityDesktopHome && (
-              <span>Antigravity Desktop: <code>{interop.paths.antigravityDesktopHome}</code></span>
-            )}
-          </div>
-        </Card>
+            <div className="stack gap-1 settings-hint" style={{ fontSize: 12, paddingTop: 4 }}>
+              <span>Claude: <code>{interop.paths.claudeRoot}</code></span>
+              <span>Codex CLI: <code>{interop.paths.codexCliHome}</code></span>
+              {interop.paths.dualCodexHome && (
+                <span>Codex Desktop: <code>{interop.paths.codexDesktopHome}</code> ({t('settings.interop.dualCodex')})</span>
+              )}
+              {interop.paths.antigravityDesktopExists && interop.paths.antigravityDesktopHome && (
+                <span>Antigravity Desktop: <code>{interop.paths.antigravityDesktopHome}</code></span>
+              )}
+            </div>
+          </Card>
+        )}
+
+        <Advanced title={t('settings.agents.permTableFold')}>
+          <PermissionModeTable />
+        </Advanced>
+        </>
       )}
 
       <Overlay open={customOpen} onClose={() => !customBusy && setCustomOpen(false)} title={t('settings.acp.custom.title')}>

@@ -14,8 +14,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from 'react-dom'
 import {
   ArrowLeft, Briefcase, ChevronsDownUp, ChevronRight, Copy, Crosshair, Eye, FileCode2,
-  FilePlus2, FolderPlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
-  PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2,
+  FilePlus2, FolderPlus, ImagePlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
+  PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2, Upload,
 } from 'lucide-react'
 import { Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -40,7 +40,10 @@ import { redirectPath } from '../../lib/shard'
 import { MAX_PROJECT_NESTING, orderFromBody, projectAncestorsOf, shapeTree } from '../../lib/docTree'
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
 import { type MdCtx } from './markdown'
-import { LiveDoc } from './LiveDoc'
+import { LiveDoc, type LiveDocHandle } from './LiveDoc'
+import { DocsImageLightbox, type LightboxImage } from './DocsImageLightbox'
+import { HtmlDocView } from './HtmlDocView'
+import { isHtmlDocPath, replaceHtmlTitle, stripHtmlToText } from './docMedia'
 import { TodoDetailSheet } from '../../features/todo-launch/TodoDetailSheet'
 import { TodoLaunchPopover } from '../../features/todo-launch/TodoLaunchPopover'
 import { useActivePage } from '../../lib/active'
@@ -70,6 +73,21 @@ const isGuidePath = (path: string): boolean => path === 'AGENTS.md' || path.ends
 const plain = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1').replace(/[*`>|#]/g, '').replace(/^\s*[-*+]\s*(\[[ xX]\]\s*)?/, '').trim()
 const parentDirOf = (p: string): string => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
 const baseNameOf = (p: string): string => (p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p)
+
+function uniqueHtmlPath(parent: string, rawName: string, taken: ReadonlySet<string>, fallback: string): string {
+  const extMatch = /\.html?$/i.exec(rawName.trim())
+  const ext = extMatch ? extMatch[0]!.toLowerCase() : '.html'
+  const stemRaw = extMatch ? rawName.trim().slice(0, -extMatch[0]!.length) : rawName.trim()
+  const prefix = parent.trim().replace(/^\/+|\/+$/g, '')
+  const seg = readableSegment(stemRaw, fallback)
+  const base = prefix ? `${prefix}/${seg}` : seg
+  if (!taken.has(`${base}${ext}`)) return `${base}${ext}`
+  for (let i = 2; i < 1_000; i++) {
+    const candidate = `${base}-${i}${ext}`
+    if (!taken.has(candidate)) return candidate
+  }
+  return `${base}-${Date.now().toString(36)}${ext}`
+}
 
 function extractH1(body: string): string {
   const fm = parseFrontmatter(body)
@@ -199,6 +217,7 @@ export default function Page({ param, go }: PageProps) {
   const [remoteSearch, setRemoteSearch] = useState<{ q: string; hits: Hit[]; mode: DocSearchMode; degradedReason?: string } | null>(null)
   const [searchLoading, setSearchLoading] = useState(false)
   const [obsidianImportOpen, setObsidianImportOpen] = useState(false)
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null)
   const [metaEdits, setMetaEdits] = useState<Record<string, Meta>>({})
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [editing, setEditing] = useState<string | null>(null)
@@ -215,6 +234,10 @@ export default function Page({ param, go }: PageProps) {
   const searchRef = useRef<HTMLInputElement>(null)
   const readRef = useRef<HTMLDivElement>(null)
   const sideTreeRef = useRef<HTMLDivElement>(null)
+  const liveDocRef = useRef<LiveDocHandle>(null)
+  const imgInputRef = useRef<HTMLInputElement>(null)
+  const htmlInputRef = useRef<HTMLInputElement>(null)
+  const htmlUploadDirRef = useRef<string>('')
 
   /* ---------- flat lookup & data ---------- */
   const flat = useMemo(() => flatten(docsShaped), [docsShaped])
@@ -458,13 +481,18 @@ export default function Page({ param, go }: PageProps) {
     }
     const nowDate = currentTime()
     const defaultTitle = t('docs.untitled')
-    const path = uniqueDocPath(parent, defaultTitle, takenPaths, defaultTitle)
+    const isHtml = templateId === 'html'
+    const path = isHtml
+      ? uniqueHtmlPath(parent, defaultTitle, takenPaths, defaultTitle)
+      : uniqueDocPath(parent, defaultTitle, takenPaths, defaultTitle)
     const body = templateId
       ? templateById(templateId).body(defaultTitle, ymd(0))
       : `---\ntype: note\ncreated: ${ymd(0)}\n---\n# ${defaultTitle}\n\n`
     putDocumentBody(path, body, { updatedAt: localIso(nowDate), by: 'human' })
-    autoRenamePaths.current.add(path)
-    setJustCreatedPath(path)
+    if (!isHtml) {
+      autoRenamePaths.current.add(path)
+      setJustCreatedPath(path)
+    }
     if (parent) {
       setOpen((prev) => {
         const next = new Set(prev)
@@ -475,6 +503,38 @@ export default function Page({ param, go }: PageProps) {
     }
     go('docs', path)
   }, [t, takenPaths, putDocumentBody, openDaily, go])
+
+  const triggerHtmlUpload = useCallback((dir: string) => {
+    setCtxMenu(null)
+    htmlUploadDirRef.current = dir.trim().replace(/^\/+|\/+$/g, '')
+    htmlInputRef.current?.click()
+  }, [])
+
+  const handleHtmlFilesPicked = useCallback(async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return
+    const filesArr = Array.from(fileList).filter((f) => /\.html?$/i.test(f.name) || f.type === 'text/html')
+    if (filesArr.length === 0) return
+    const parent = htmlUploadDirRef.current || activeCreateDir()
+    const taken = new Set(takenPaths)
+    let lastPath: string | null = null
+    for (const file of filesArr) {
+      try {
+        const text = await file.text()
+        const path = uniqueHtmlPath(parent, file.name, taken, t('docs.untitled'))
+        taken.add(path)
+        putDocumentBody(path, text, { updatedAt: localIso(currentTime()), by: 'human' })
+        setMetaEdits((m) => ({ ...m, [path]: { by: 'human', ago: 0 } }))
+        lastPath = path
+      } catch (err) {
+        toast(t('docs.html.uploadFailed', { reason: err instanceof Error ? err.message : String(err) }), { tone: 'danger' })
+      }
+    }
+    if (lastPath) {
+      if (parent) expandAncestors(lastPath)
+      toast(t('docs.html.uploaded', { n: filesArr.length }), { tone: 'ok' })
+      go('docs', lastPath)
+    }
+  }, [activeCreateDir, takenPaths, t, putDocumentBody, expandAncestors, toast, go])
 
   /** Apply a template strictly in-place (keeps exact same path & directory, preserves typed H1). */
   const applyTemplateInPlace = useCallback((f: Flat, tpl: DocTemplate) => {
@@ -552,7 +612,11 @@ export default function Page({ param, go }: PageProps) {
     const f = byPath.get(path)
     if (!f) return
     const parent = parentDirOf(path)
-    const seg = readableSegment(nextName, baseNameOf(path))
+    const htmlDoc = f.node.type !== 'folder' && isHtmlDocPath(path)
+    const htmlExt = htmlDoc ? (/\.htm$/i.test(path) ? '.htm' : '.html') : ''
+    const displayTitle = htmlDoc ? nextName.replace(/\.html?$/i, '').trim() || nextName : nextName
+    const baseFallback = htmlDoc ? baseNameOf(path).replace(/\.html?$/i, '') : baseNameOf(path)
+    const seg = readableSegment(displayTitle, baseFallback) + htmlExt
     const target = parent ? `${parent}/${seg}` : seg
 
     if (f.node.type === 'folder') {
@@ -572,7 +636,7 @@ export default function Page({ param, go }: PageProps) {
       return
     }
 
-    // Document rename: move path if slug changed, and update H1 title
+    // Document rename: move path if slug changed, and update H1 / HTML <title>
     let finalPath = path
     if (target !== path) {
       const res = await moveDoc(path, target, 'doc')
@@ -590,7 +654,7 @@ export default function Page({ param, go }: PageProps) {
       toast(t('docs.rename.done'), { tone: 'ok' })
     }
     const curB = edits[finalPath] ?? edits[path] ?? bodyOf(f)
-    const nextB = replaceH1(curB, nextName)
+    const nextB = htmlDoc ? replaceHtmlTitle(curB, displayTitle) : replaceH1(curB, nextName)
     if (nextB !== curB) putDocumentBody(finalPath, nextB, { updatedAt: localIso(currentTime()), by: 'human' })
     if (curPath === path && finalPath !== path) go('docs', finalPath)
     else if (curPath?.startsWith(path + '/') && finalPath !== path) go('docs', `${finalPath}${curPath.slice(path.length)}`)
@@ -638,8 +702,9 @@ export default function Page({ param, go }: PageProps) {
         const insertAt = pos === 'before' ? tgtIdx : tgtIdx + 1
         const ordered = [...siblings]
         ordered.splice(insertAt, 0, { ...src.node, path: currentSrcPath })
-        // Assign clean spaced order integers (10, 20, 30, ...) to siblings whose order needs adjustment
+        // Assign clean spaced order integers (10, 20, 30, ...) to Markdown siblings whose order needs adjustment
         ordered.forEach((n, idx) => {
+          if (isHtmlDocPath(n.path)) return
           const want = (idx + 1) * 10
           const body = edits[n.path] ?? (live ? undefined : BODIES[lang][n.path])
           if (!body) return
@@ -667,6 +732,7 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- pin / copy link / delete ---------- */
   const togglePinDoc = useCallback((node: DocNode) => {
     setCtxMenu(null)
+    if (isHtmlDocPath(node.path)) return
     const f = byPath.get(node.path)
     if (!f) return
     const body = bodyOf(f)
@@ -804,12 +870,21 @@ export default function Page({ param, go }: PageProps) {
     const out: (Hit & { score: number })[] = []
     for (const f of visibleFiles) {
       const inTitle = f.node.title.toLowerCase().includes(s)
-      const fm = parseFrontmatter(bodyOf(f)); const start = fm && 'end' in fm ? fm.end + 1 : 0
-      const ls = bodyOf(f).split('\n')
+      const rawBody = bodyOf(f)
       let snippet: Hit['snippet'], line: number | undefined
-      for (let i = start; i < ls.length; i++) {
-        const p = plain(ls[i]!); const idx = p.toLowerCase().indexOf(s)
-        if (idx >= 0) { snippet = { pre: (idx > 28 ? '…' : '') + p.slice(Math.max(0, idx - 28), idx), hit: p.slice(idx, idx + s.length), post: p.slice(idx + s.length, idx + s.length + 60) }; line = i + 1; break }
+      if (isHtmlDocPath(f.node.path)) {
+        const text = stripHtmlToText(rawBody)
+        const idx = text.toLowerCase().indexOf(s)
+        if (idx >= 0) {
+          snippet = { pre: (idx > 28 ? '…' : '') + text.slice(Math.max(0, idx - 28), idx), hit: text.slice(idx, idx + s.length), post: text.slice(idx + s.length, idx + s.length + 60) }
+        }
+      } else {
+        const fm = parseFrontmatter(rawBody); const start = fm && 'end' in fm ? fm.end + 1 : 0
+        const ls = rawBody.split('\n')
+        for (let i = start; i < ls.length; i++) {
+          const p = plain(ls[i]!); const idx = p.toLowerCase().indexOf(s)
+          if (idx >= 0) { snippet = { pre: (idx > 28 ? '…' : '') + p.slice(Math.max(0, idx - 28), idx), hit: p.slice(idx, idx + s.length), post: p.slice(idx + s.length, idx + s.length + 60) }; line = i + 1; break }
+        }
       }
       if (inTitle || snippet) out.push({ path: f.node.path, title: f.node.title, type: f.node.type, zone: f.node.zone, inTitle, snippet, line, score: (inTitle ? 2 : 0) + (snippet ? 1 : 0) })
     }
@@ -907,8 +982,9 @@ export default function Page({ param, go }: PageProps) {
     onStartTodo: (td) => setLaunchingTodoId(td.id),
     onOpenTodoSession: (sid) => go('chat', sid),
     onUndoAgent: undoAgent,
+    onPreviewImage: (img) => setLightboxImage(img),
   }
-  const previewCtx: MdCtx = { resolve, open: () => {} }
+  const previewCtx: MdCtx = { resolve, open: () => {}, docPath: cur?.node.path, onPreviewImage: (img) => setLightboxImage(img) }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const collapseAll = () => setOpen(new Set())
   const home = () => go('docs')
@@ -975,6 +1051,7 @@ export default function Page({ param, go }: PageProps) {
   const homeView = (
     <Workbench folders={workbenchFolders} userFolders={workbenchUserFolders} files={visibleFiles} metaOf={metaOf}
       onOpen={openDoc} onNewDoc={() => createDocIn(activeCreateDir())} onNewFolder={() => startNewFolder('')} onToday={() => openDaily()}
+      onUploadHtml={() => triggerHtmlUpload(activeCreateDir())}
       onImportObsidian={() => setObsidianImportOpen(true)} />
   )
 
@@ -1000,6 +1077,7 @@ export default function Page({ param, go }: PageProps) {
           <div className="docs-folder-title"><Folder size={20} aria-hidden /><div><h2>{titleOf(dir)}</h2><p className="faint">{dir.path} · {t('docs.folder.count', { n: children.length })}</p></div></div>
           <div className="docs-folder-actions">
             {canWriteHere && <Button variant="primary" icon={FilePlus2} onClick={() => createDocIn(dir.path)}>{t('docs.create.doc')}</Button>}
+            {canWriteHere && dir.path !== 'journal' && <Button icon={Upload} onClick={() => triggerHtmlUpload(dir.path)}>{t('docs.html.upload')}</Button>}
             {canWriteHere && dir.path !== 'journal' && <Button icon={FolderPlus} onClick={() => startNewFolder(dir.path)}>{t('docs.create.folder')}</Button>}
             {!dir.virtual && <Button icon={Settings} onClick={() => openFolderRules(dir.path)}>{byPath.has(guidePath) ? t('docs.ctx.folderRules') : t('docs.guide.settings')}</Button>}
           </div>
@@ -1150,6 +1228,7 @@ export default function Page({ param, go }: PageProps) {
         {subProjectsBar(f)}
         {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
         <LiveDoc
+          ref={liveDocRef}
           key={f.node.path}
           path={f.node.path}
           body={curBody}
@@ -1167,6 +1246,8 @@ export default function Page({ param, go }: PageProps) {
       </article>
     )
   }
+
+  const curIsHtml = isDoc && Boolean(curPath && isHtmlDocPath(curPath))
 
   const toolbar = (f?: Flat) => (
     <div className="docs-toolbar">
@@ -1188,9 +1269,11 @@ export default function Page({ param, go }: PageProps) {
       {f && isDoc && !isEditing && (desktop
         ? <IconButton icon={aboutOpen ? PanelRightClose : PanelRightOpen} label={t(aboutOpen ? 'docs.about.hide' : 'docs.about.show')} onClick={() => setAboutOpen((v) => !v)} aria-pressed={aboutOpen} />
         : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
-      {f && isDoc && !isEditing && liveEditable(f) && (
+      {f && isDoc && !curIsHtml && !isEditing && liveEditable(f) && (
+        <IconButton icon={ImagePlus} label={t('docs.img.insert')} onClick={() => imgInputRef.current?.click()} />)}
+      {f && isDoc && !curIsHtml && !isEditing && liveEditable(f) && (
         <IconButton icon={sourceMode ? Eye : FileCode2} label={t(sourceMode ? 'docs.live.toPreview' : 'docs.live.toSource')} onClick={() => setSourceMode((v) => !v)} aria-pressed={sourceMode} />)}
-      {f && isDoc && !isEditing && !liveEditable(f) && (phone
+      {f && isDoc && !curIsHtml && !isEditing && !liveEditable(f) && (phone
         ? <IconButton icon={Pencil} label={t('common.edit')} onClick={() => startEdit(f)} />
         : <Button icon={Pencil} onClick={() => startEdit(f)}>{t('common.edit')}</Button>)}
     </div>
@@ -1203,12 +1286,14 @@ export default function Page({ param, go }: PageProps) {
   else if (param && !cur) center = <NotFound path={param} onHome={home} />
   else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
     onDiscard={() => (draft !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
+  else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} onSave={(next) => saveLive(cur, next)} />
   else if (cur && isDoc) center = <div className="docs-pad">{docView(cur)}</div>
   else if (cur) center = <div className="docs-pad">{folderView}</div>
   else center = <div className="docs-pad">{homeView}</div>
 
   const showToolbar = (!q.trim() && !isEditing) && Boolean(cur || (desktop && sideCollapsed))
   const sideAbout = desktop && isDoc && aboutOpen && !isEditing && !q.trim() && cur
+  const isHtmlCenter = Boolean(cur && isDoc && curIsHtml && !q.trim() && !isEditing && !showAll && !area)
 
   // phone: list view = search + home; doc view = full-screen reader
   if (phone) {
@@ -1217,12 +1302,12 @@ export default function Page({ param, go }: PageProps) {
         {cur && !q.trim() ? (
           <>
             {!isEditing && showToolbar && toolbar(cur)}
-            <div className="docs-center" ref={readRef}>{center}</div>
+            <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
           </>
         ) : (
           <>
             <div className="docs-topsearch">{search}</div>
-            <div className="docs-center" ref={readRef}>{center}</div>
+            <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
           </>
         )}
         {ctxMenu && ctxView()}
@@ -1253,7 +1338,7 @@ export default function Page({ param, go }: PageProps) {
       <div className="docs-main">
         {!desktop && <div className="docs-topsearch"><IconButton icon={PanelLeft} label={t('docs.tree.open')} onClick={() => setDrawer(true)} />{search}<IconButton icon={Plus} label={t('docs.create.doc')} onClick={() => createDocIn(activeCreateDir())} /></div>}
         {showToolbar && toolbar(cur)}
-        <div className="docs-center" ref={readRef}>{center}</div>
+        <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
       </div>
       {sideAbout && (
         <aside className="panel docs-about" aria-label={t('docs.about.title')}>
@@ -1305,10 +1390,16 @@ export default function Page({ param, go }: PageProps) {
               </div>
             )}
             {isFolder && node.path !== 'journal' && (
-              <button role="menuitem" onClick={() => startNewFolder(node.path)}>
-                <FolderPlus size={14} aria-hidden />
-                {t('docs.ctx.newSubfolder')}
-              </button>
+              <>
+                <button role="menuitem" onClick={() => triggerHtmlUpload(node.path)}>
+                  <Upload size={14} aria-hidden />
+                  {t('docs.html.upload')}
+                </button>
+                <button role="menuitem" onClick={() => startNewFolder(node.path)}>
+                  <FolderPlus size={14} aria-hidden />
+                  {t('docs.ctx.newSubfolder')}
+                </button>
+              </>
             )}
             <div className="docs-ctxsep" role="separator" />
           </>
@@ -1319,7 +1410,7 @@ export default function Page({ param, go }: PageProps) {
             {t('docs.rename.action')}
           </button>
         )}
-        {!isFolder && !isSystem && (
+        {!isFolder && !isSystem && !isHtmlDocPath(node.path) && (
           <button role="menuitem" onClick={() => togglePinDoc(node)}>
             {pinned ? <PinOff size={14} aria-hidden /> : <Pin size={14} aria-hidden />}
             {t(pinned ? 'docs.ctx.unpin' : 'docs.ctx.pin')}
@@ -1401,6 +1492,34 @@ export default function Page({ param, go }: PageProps) {
             onClose={() => setLaunchingTodoId(null)}
             onLaunched={(r) => go('chat', r.sessionId)}
           />
+        )}
+        <input
+          ref={imgInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/bmp,image/heic,image/heif,image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            const list = e.currentTarget.files ? Array.from(e.currentTarget.files) : []
+            e.currentTarget.value = ''
+            if (list.length > 0) void liveDocRef.current?.insertImages(list)
+          }}
+        />
+        <input
+          ref={htmlInputRef}
+          type="file"
+          accept=".html,.htm,text/html"
+          multiple
+          hidden
+          onChange={(e) => {
+            const files = e.currentTarget.files
+            void handleHtmlFilesPicked(files).finally(() => {
+              if (htmlInputRef.current) htmlInputRef.current.value = ''
+            })
+          }}
+        />
+        {lightboxImage && (
+          <DocsImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
         )}
         <ObsidianImportModal
           open={obsidianImportOpen}

@@ -69,7 +69,7 @@ function parseQuestions(raw: unknown): AgentQuestion[] | undefined {
           return oid && label ? [{ id: oid, label, ...(str(o.hint) ? { hint: str(o.hint)! } : {}) }] : []
         })
       : []
-    out.push({ id, text, options, ...(q.multi === true ? { multi: true } : {}), ...(q.allowOther === false ? { allowOther: false } : {}), ...(q.secret === true ? { secret: true } : {}) })
+    out.push({ id, text, options, ...(q.multi === true ? { multi: true } : {}), ...(q.allowOther === true ? { allowOther: true } : q.allowOther === false ? { allowOther: false } : {}), ...(q.secret === true ? { secret: true } : {}) })
   }
   return out.length ? out : undefined
 }

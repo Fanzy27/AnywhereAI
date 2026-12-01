@@ -7,7 +7,7 @@
  */
 import './inbox.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Keyboard, PanelRight } from 'lucide-react'
+import { ExternalLink, Keyboard, Loader2, PanelRight } from 'lucide-react'
 import { ChevronDown, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -17,13 +17,14 @@ import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
 import { docBackend, getHub, HubClient, useLiveMode } from '../../lib/api'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import { browserAvailable } from '../../lib/browserNative'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
   batchDecideCandidates, candidateCardsOf, decideCandidate, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
-  type Acceptance, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
+  type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { Inspector } from '../../features/inspector/Inspector'
@@ -31,6 +32,7 @@ import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { baseName, type PresentedFile } from '../../features/inspector/model'
 import { openFileKey, useInspector, type InspectorTab } from '../../features/inspector/useInspector'
 import { downloadSessionFile, fetchDeviceImageBlobUrl } from '../../features/inspector/viewers/fileLoader'
+import { HtmlViewer } from '../../features/inspector/viewers/HtmlViewer'
 import { ImageViewer } from '../../features/inspector/viewers/ImageViewer'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
@@ -173,7 +175,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
   const kbd = bp !== 'phone'
-  const { toast } = useStore()
+  const { toast, documentBodies } = useStore()
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
   const calSync = useCalendarSync()
@@ -192,6 +194,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const [showKeys, setShowKeys] = useState(false)
   const [modalFileOpen, setModalFileOpen] = useState(false)
   const [lightbox, setLightbox] = useState<{ image: AcceptanceImage; src?: string } | null>(null)
+  const [previewDoc, setPreviewDoc] = useState<{ path: string; title: string; body: string | null; loading: boolean; error: string | null } | null>(null)
+  const previewDocSeqRef = useRef(0)
 
   const answers = useInboxAnswers((item) => {
     setDone((p) => { const n = new Set(p); n.add(inboxItemKey(item)); return n })
@@ -544,6 +548,35 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     setLightbox({ image, src: resolvedSrc })
   }, [desktop, handleOpenAcceptanceFile, deviceNameById])
 
+  const handlePreviewAcceptanceDoc = useCallback((doc: AcceptanceDocLink) => {
+    const seq = ++previewDocSeqRef.current
+    const title = doc.title?.trim() || baseName(doc.path)
+    const cached = documentBodies[doc.path]
+    if (typeof cached === 'string') {
+      setPreviewDoc({ path: doc.path, title, body: cached, loading: false, error: null })
+      return
+    }
+    setPreviewDoc({ path: doc.path, title, body: null, loading: true, error: null })
+    void docBackend().get(doc.path)
+      .then((res) => {
+        if (previewDocSeqRef.current !== seq) return
+        if (!res) {
+          setPreviewDoc({ path: doc.path, title, body: null, loading: false, error: 'E_DOC_NOT_FOUND' })
+          return
+        }
+        setPreviewDoc({ path: doc.path, title, body: res.body, loading: false, error: null })
+      })
+      .catch((e) => {
+        if (previewDocSeqRef.current !== seq) return
+        setPreviewDoc({ path: doc.path, title, body: null, loading: false, error: errorCodeOf(e) })
+      })
+  }, [documentBodies])
+
+  const resolvePreviewDocImage = useCallback(
+    (rawSrc: string) => fetchDocAssetDataUrl(rawSrc, previewDoc?.path),
+    [previewDoc?.path],
+  )
+
   const modalActiveFile = !desktop && modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
@@ -559,6 +592,46 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         {modalActiveFile && (
           <div className="orca-modal-preview" data-testid="inbox-mobile-file-preview">
             <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
+          </div>
+        )}
+      </Overlay>
+      <Overlay
+        open={previewDoc !== null}
+        onClose={() => setPreviewDoc(null)}
+        title={previewDoc?.title ?? ''}
+        wide
+      >
+        {previewDoc && (
+          <div className="orca-modal-preview" data-testid="inbox-html-doc-preview">
+            {previewDoc.loading ? (
+              <div className="orca-pane-empty">
+                <Loader2 size={16} className="cx-spin" aria-hidden />
+                <span>{t('insp.files.loading')}</span>
+              </div>
+            ) : previewDoc.error || previewDoc.body === null ? (
+              <div className="orca-pane-empty">
+                <span>{previewDoc.error ? errText(t, previewDoc.error) : t('insp.files.unreadable')}</span>
+                <Button size="sm" variant="secondary" onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}>
+                  {t('inbox.extract.acceptance.openDoc', { title: t('nav.docs') })}
+                </Button>
+              </div>
+            ) : (
+              <HtmlViewer
+                filePath={previewDoc.path}
+                text={previewDoc.body}
+                resolveLocalImage={resolvePreviewDocImage}
+                extraActions={(
+                  <button
+                    type="button"
+                    className="orca-html-script-btn"
+                    onClick={() => { const p = previewDoc.path; setPreviewDoc(null); go('docs', p) }}
+                  >
+                    <ExternalLink size={12} aria-hidden />
+                    <span>{t('nav.docs')}</span>
+                  </button>
+                )}
+              />
+            )}
           </div>
         )}
       </Overlay>
@@ -782,6 +855,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       ui: () => ui,
       decide: (_node, decision, optionId, message) => void answers.submit(item, { decision, ...(optionId ? { optionId } : {}), ...(message ? { message } : {}) }),
       answer: (_node, _labels, ids) => void answers.submit(item, { answers: ids }),
+      declineQuestion: () => void answers.submit(item, { decision: 'deny' }),
     }
     return (
       <DecisionPanel key={inboxItemKey(item)} item={toDecisionItem(item, t)} surface="inbox" handlers={handlers}
@@ -981,11 +1055,13 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 onOpenProject={(pid) => go('chat', `project:${pid}`)}
                 onOpenSession={(sid) => go('chat', sid)}
                 onOpenDoc={(path) => go('docs', path)}
+                onPreviewDoc={handlePreviewAcceptanceDoc}
                 onOpenFile={handleOpenAcceptanceFile}
                 onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
                 onPreviewImage={handlePreviewAcceptanceImage}
                 activeFileKey={inspector.visible ? inspector.activePath : null}
                 emphasized
+                stickyDock
               />
             )}
           </div>
@@ -1117,6 +1193,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   onOpenProject={(pid) => go('chat', `project:${pid}`)}
                   onOpenSession={(sid) => go('chat', sid)}
                   onOpenDoc={(path) => go('docs', path)}
+                  onPreviewDoc={handlePreviewAcceptanceDoc}
                   onOpenFile={handleOpenAcceptanceFile}
                   onPreviewImage={handlePreviewAcceptanceImage}
                   activeFileKey={modalActiveFile ? openFileKey(modalActiveFile) : null}

@@ -22,7 +22,24 @@ import { baseName } from './model'
 import { openFileKey, type DirEntry, type InspectorStore, type OpenFile } from './useInspector'
 import { errText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
+import { fetchSessionFileBytes } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
+import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
+import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
+import { imageMimeFromPath } from '../../pages/docs/docMedia'
+
+const MAX_HTML_INLINE_IMG_BYTES = 4 * 1024 * 1024
+
+function bytesToDataUrl(bytes: Uint8Array, mimeType: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+    reader.onerror = () => resolve(null)
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    reader.readAsDataURL(new Blob([copy], { type: mimeType }))
+  })
+}
 
 const joinPath = (dir: string, name: string): string => {
   if (!dir || dir === '.') return name
@@ -105,6 +122,30 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
   }, [fileKey, file.line, canToggleSource])
 
   const hasRenderablePayload = Boolean(file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary')
+
+  const resolveHtmlLocalImage = useMemo(() => {
+    if (effectiveKind !== 'html') return undefined
+    const baseDir = dirnameOfPath(file.path)
+    return async (rawSrc: string): Promise<string | null> => {
+      if (rawSrc.startsWith('/api/v1/attachments/') || rawSrc.startsWith('/api/v1/docs/assets/')) {
+        return fetchDocAssetDataUrl(rawSrc)
+      }
+      if (file.deviceId) {
+        try {
+          const clean = rawSrc.split('#')[0]!.split('?')[0]!.trim()
+          const targetPath = resolveChatFilePath(clean, { baseDir }).path
+          const raw = await fetchSessionFileBytes({ kind: 'device', deviceId: file.deviceId }, targetPath)
+          const mime = (raw.mimeType && raw.mimeType !== 'application/octet-stream' ? raw.mimeType : imageMimeFromPath(targetPath)) ?? ''
+          if (raw.size > 0 && raw.size <= MAX_HTML_INLINE_IMG_BYTES && mime.startsWith('image/') && mime !== 'image/svg+xml') {
+            return await bytesToDataUrl(raw.bytes, mime)
+          }
+        } catch {
+          // Fall through to Vault asset lookup in case the HTML references a Vault asset.
+        }
+      }
+      return fetchDocAssetDataUrl(rawSrc)
+    }
+  }, [effectiveKind, file.deviceId, file.path])
 
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-device={file.deviceId || undefined} data-source={file.source}>
@@ -239,6 +280,7 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
                 ...(file.deviceName ? { deviceName: file.deviceName } : {}),
               })}
               onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+              resolveHtmlLocalImage={resolveHtmlLocalImage}
             />
           )}
       </div>

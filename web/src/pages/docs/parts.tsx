@@ -1,6 +1,6 @@
 // Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, Undo2, UserRound, type LucideIcon } from 'lucide-react'
+import { BookOpen, Briefcase, FileCode2, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, Undo2, UserRound, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode, ProjectView, Session } from '../../data/types'
 import { sessionTitle } from '../../features/chat/sessionTitle'
@@ -15,6 +15,7 @@ import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../.
 import { useLiveMode } from '../../lib/api/hub'
 import { fetchReportWorkers, openWorkerDrawer, type ReportKind, type ReportWorkerSummary } from '../../lib/api/reports'
 import { validate, type Issue } from './validate'
+import { extractHtmlHeadings, isHtmlDocPath } from './docMedia'
 
 /* ---------- shared helpers ---------- */
 export interface Flat { node: DocNode; trail: DocNode[] }
@@ -26,7 +27,7 @@ export const parseStamp = (s?: string) => (s ? new Date(s) : undefined)
 export const agoMin = (s?: string) => { const d = parseStamp(s); return d ? Math.max(0, Math.round((NOW.getTime() - d.getTime()) / 60000)) : 0 }
 export const isoAgo = (min: number) => new Date(NOW.getTime() - min * 60000).toISOString()
 
-const TYPE_ICON: Record<string, LucideIcon> = { folder: Folder, project: Briefcase, 'project-log': ScrollText, 'project-decisions': Scale, daily: CalendarDays, 'review-week': CalendarDays, 'review-month': CalendarDays, memory: AiMark, 'bot-org': Settings, 'bot-profile': UserRound, 'bot-memory': AiMark, person: UserRound, paper: BookOpen, tasks: ListChecks, area: Heart, system: ScrollText, note: FileText }
+const TYPE_ICON: Record<string, LucideIcon> = { folder: Folder, project: Briefcase, 'project-log': ScrollText, 'project-decisions': Scale, daily: CalendarDays, 'review-week': CalendarDays, 'review-month': CalendarDays, memory: AiMark, 'bot-org': Settings, 'bot-profile': UserRound, 'bot-memory': AiMark, person: UserRound, paper: BookOpen, tasks: ListChecks, area: Heart, system: ScrollText, html: FileCode2, note: FileText }
 export const typeIcon = (type: string) => TYPE_ICON[type] ?? FileText
 export const typeLabel = (t: TFn, type: string) => { const k = `docs.type.${type}`; const s = t(k); return s === k ? type : s }
 
@@ -447,7 +448,10 @@ export function NotFound({ path, onHome }: { path: string; onHome: () => void })
 
 /* ---------- outline helper ---------- */
 export interface OutlineHeading { level: 2 | 3 | 4; text: string; line: number }
-export function extractHeadings(body: string): OutlineHeading[] {
+export function extractHeadings(body: string, path?: string): OutlineHeading[] {
+  if (path && isHtmlDocPath(path)) {
+    return extractHtmlHeadings(body).map((h, idx) => ({ level: h.level, text: h.text, line: idx }))
+  }
   const lines = body.replace(/\r\n?/g, '\n').split('\n')
   let i = 0
   if (lines[0]?.trim() === '---') {
@@ -502,7 +506,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
 }) {
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
-  const headings = useMemo(() => extractHeadings(body), [body])
+  const headings = useMemo(() => extractHeadings(body, node.path), [body, node.path])
   const [tab, setTab] = useState<'outline' | 'info'>(() => (headings.length > 0 ? 'outline' : 'info'))
   const authors = useMemo(() => { const seen = new Map<string, boolean>(); revs.forEach((r) => { if (!seen.has(r.by)) seen.set(r.by, r.agent) }); return [...seen.entries()].slice(0, 4) }, [revs])
   const [workers, setWorkers] = useState<ReportWorkerSummary[]>([])

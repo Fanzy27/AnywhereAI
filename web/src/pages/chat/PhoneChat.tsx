@@ -105,6 +105,8 @@ export function PhoneChatList({
 }) {
   const t = useT(); const lang = useLang(); const { devices } = useStore()
   const [q, setQ] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
   const [filter, setFilter] = useState<PhoneFilterMode>('all')
   const [keepersExpanded, setKeepersExpanded] = useState(() => initialKeepersExpanded ?? false)
   const active = useMemo(() => sessions.filter((s) => s.state !== 'archived'), [sessions])
@@ -182,6 +184,23 @@ export function PhoneChatList({
       <div className="ph-list-head">
         <h1 className="phone-large-title">{t('nav.chat')}</h1>
         <div className="ph-list-head-acts">
+          <button
+            type="button"
+            className={cx('ph-icon-btn ph-list-search-btn', (searchOpen || q !== '') && 'is-active')}
+            aria-label={t('chat.ph.search')}
+            aria-expanded={searchOpen || q !== ''}
+            onClick={() => {
+              if (searchOpen || q !== '') {
+                setQ('')
+                setSearchOpen(false)
+              } else {
+                setSearchOpen(true)
+                requestAnimationFrame(() => searchRef.current?.focus())
+              }
+            }}
+          >
+            <Search size={19} strokeWidth={2} aria-hidden />
+          </button>
           {onCreateProject && (
             <button type="button" className="ph-icon-btn ph-list-create-proj" onClick={onCreateProject} aria-label={t('projects.sidebar.create')} title={t('projects.sidebar.create')}>
               <FolderPlus size={20} strokeWidth={1.85} aria-hidden />
@@ -194,11 +213,13 @@ export function PhoneChatList({
           )}
         </div>
       </div>
-      <label className="ph-search">
-        <Search size={17} strokeWidth={2} aria-hidden />
-        <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('chat.ph.search')} aria-label={t('chat.ph.search')} enterKeyHint="search" />
-        {q && <button type="button" className="ph-search-clear" aria-label={t('common.close')} onClick={() => setQ('')}><X size={14} strokeWidth={2.4} /></button>}
-      </label>
+      {(searchOpen || q !== '') && (
+        <label className="ph-search">
+          <Search size={16} strokeWidth={2} aria-hidden />
+          <input ref={searchRef} type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('chat.ph.search')} aria-label={t('chat.ph.search')} enterKeyHint="search" />
+          <button type="button" className="ph-search-clear" aria-label={t('common.close')} onClick={() => { setQ(''); setSearchOpen(false) }}><X size={14} strokeWidth={2.4} /></button>
+        </label>
+      )}
       {!q && <div className="ph-agents" role="list" aria-label={t('chat.agents')}>
         {railBots.map(renderRailAgent)}
         {projectKeepers.length > 0 && railBots.length > 0 && <span className="ph-agents-sep" aria-hidden />}
@@ -451,12 +472,15 @@ export function PhoneChatList({
           const monitoring = s.workingMode === 'monitoring'
           const running = s.state === 'running' && !monitoring
           const status = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : monitoring ? t('chat.s.monitoring') : ''
-          const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || '')
+          const privateRow = isNonNormalPrivacy(s.privacy)
+          const subLine = privateRow
+            ? [metaLabel, t('inbox.extract.confirm.privateTitle')].filter(Boolean).join(' · ')
+            : metaLabel
           return (
             <li key={s.id}>
               <button type="button" className={cx('ph-session chat-session-item', running && 'is-running', waiting && !running && 'is-waiting')} data-session={s.id} onClick={() => onPick(s.id)}>
                 <span className={cx('ph-session-icon', agentTone(a), running && 'is-running')}>
-                  <AgentGlyph agent={a} size={20} />
+                  <AgentGlyph agent={a} size={18} />
                   {running && <span className="ph-live-corner" aria-hidden />}
                 </span>
                 <span className="ph-session-copy">
@@ -473,14 +497,9 @@ export function PhoneChatList({
                       </span>
                     )}
                     <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                    {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
                   </span>
-                  {metaLabel && <span className="ph-session-meta">{metaLabel}</span>}
-                  {(preview || unread[s.id]) && (
-                    <span className="ph-session-l2">
-                      <span className="ph-session-preview">{preview}</span>
-                      {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
-                    </span>
-                  )}
+                  {subLine && <span className="ph-session-meta">{subLine}</span>}
                 </span>
               </button>
             </li>
@@ -639,9 +658,9 @@ export function PhoneProjectDetail({
               const monitoring = s.workingMode === 'monitoring'
               const running = s.state === 'running' && !monitoring
               const statusText = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : monitoring ? t('chat.s.monitoring') : ''
-              const preview = isNonNormalPrivacy(s.privacy)
-                ? t('inbox.extract.confirm.privateTitle')
-                : (previews[s.id] || a?.name || '')
+              const subLine = isNonNormalPrivacy(s.privacy)
+                ? [a?.name, t('inbox.extract.confirm.privateTitle')].filter(Boolean).join(' · ')
+                : (a?.name || '')
               return (
                 <li key={s.id}>
                   <button type="button" className={cx('ph-proj-sess-row', running && 'is-running')} onClick={() => onPickSession(s.id)}>
@@ -663,13 +682,9 @@ export function PhoneProjectDetail({
                           </span>
                         )}
                         <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
-                      </span>
-                      <span className="ph-session-l2">
-                        <span className="ph-session-preview">
-                          {a?.name ? `${a.name} · ` : ''}{preview}
-                        </span>
                         {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
                       </span>
+                      {subLine && <span className="ph-session-meta">{subLine}</span>}
                     </span>
                   </button>
                 </li>

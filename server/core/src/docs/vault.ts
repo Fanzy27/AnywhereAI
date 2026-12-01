@@ -8,11 +8,12 @@ import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ProtocolError } from '@anywhereai/protocol'
-import { isGuidePath,guideHash,merge3 } from '@anywhereai/docs'
+import { isGuidePath,guideHash,merge3,isHtmlDocPath,isImageAssetPath,vaultDiskPathOf } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import { commit,registerDocMirror,type DocDeps } from './commit.ts'
+import { assetResolutionCandidates,DOC_ASSET_MAX_BYTES,registerAssetMirror,type AssetMirrorEvent,type DocAssetStore } from './assets.ts'
 import { createFolder, isValidFolderPath, listFolders, registerFolderMirror } from './folders.ts'
 import { getDoc } from './query.ts'
 import { markGuideRead } from './guides.ts'
@@ -51,13 +52,15 @@ export class MarkdownVault {
   private pendingSyncPaths=new Set<string>()
   private off:()=>void=()=>{}
   private offFolders:()=>void=()=>{}
+  private offAssets:()=>void=()=>{}
+  private assetStamps=new Map<string,string>()
   private closing=false
-  private db:Db;private log:Log;private store:SessionStore;private tokenize:((s:string)=>string)|undefined
+  private db:Db;private log:Log;private store:SessionStore;private tokenize:((s:string)=>string)|undefined;private assetStore:DocAssetStore|undefined
   /** P2-2: notified after a native/observer write is accepted (path + revision), never for DB→disk mirroring. */
   onCommitted:((path:string,revision:number)=>void)|undefined
   /** Awaited after native/observer/disk-scan writes commit, before returning observation results. */
   onAfterObserve:((paths:string[])=>Promise<void>|void)|undefined
-  constructor(db:Db,root:string,log:Log,store:SessionStore,tokenize?: (s:string)=>string) {this.root=resolve(root);this.db=db;this.log=log;this.store=store;this.tokenize=tokenize}
+  constructor(db:Db,root:string,log:Log,store:SessionStore,tokenize?: (s:string)=>string,assetStore?:DocAssetStore) {this.root=resolve(root);this.db=db;this.log=log;this.store=store;this.tokenize=tokenize;this.assetStore=assetStore}
   async start():Promise<void>{
     if(this.root===dirname(this.root))throw new Error('AA_VAULT must not be a filesystem root')
     await mkdir(this.root,{recursive:true,mode:0o700})
@@ -65,13 +68,16 @@ export class MarkdownVault {
     this.root=await realpath(this.root)
     await this.loadState()
     await this.syncFromDb()
+    await this.syncAssetsFromDb()
     await this.mirrorFolders(await listFolders(this.db))
     this.off=registerDocMirror(this.db,paths=>this.syncFromDb(paths))
     this.offFolders=registerFolderMirror(this.db,(folders,removed)=>this.mirrorFolders(folders,removed))
+    this.offAssets=registerAssetMirror(this.db,ev=>this.mirrorAsset(ev))
     await this.scan()
     this.timer=setInterval(()=>{if(this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
   }
-  private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,path==='AGENTS.md'||path.endsWith('/AGENTS.md')?path:path+'.md')}
+  private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,vaultDiskPathOf(path))}
+  private assetFile(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault asset path');return join(this.root,path)}
   private async safeParents(file:string):Promise<void>{
     const rel=relative(this.root,file);if(rel.startsWith('..'+sep)||rel==='..'||isAbsolute(rel))throw new ProtocolError('E_VALIDATION','vault path escapes root')
     let p=this.root
@@ -80,7 +86,69 @@ export class MarkdownVault {
     try{if((await lstat(file)).isSymbolicLink())throw new Error('E_VAULT_SYMLINK')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   }
   private async read(file:string):Promise<string>{await this.safeParents(file);const f=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{const st=await f.stat();if(!st.isFile()||st.size>1000000)throw new Error('E_VAULT_FILE_SIZE');return await f.readFile('utf8')}finally{await f.close()}}
+  private async readBytes(file:string):Promise<{data:Buffer;stamp:string}>{await this.safeParents(file);const f=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{const st=await f.stat();if(!st.isFile()||st.size<=0||st.size>DOC_ASSET_MAX_BYTES)throw new Error('E_VAULT_FILE_SIZE');const data=await f.readFile();return {data,stamp:`${st.mtimeMs}:${st.size}`}}finally{await f.close()}}
   private async atomic(file:string,text:string):Promise<void>{await this.safeParents(file);const tmp=join(dirname(file),'.aa-'+randomUUID());try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660);await rename(tmp,file)}finally{await unlink(tmp).catch(()=>{})}}
+  private async atomicBytes(file:string,data:Buffer):Promise<string>{await this.safeParents(file);const tmp=join(dirname(file),'.aa-'+randomUUID());try{await writeFile(tmp,data,{mode:0o660,flag:'wx'});await chmod(tmp,0o660);await rename(tmp,file);const st=await lstat(file);return `${st.mtimeMs}:${st.size}`}finally{await unlink(tmp).catch(()=>{})}}
+  private async syncAssetsFromDb():Promise<void>{
+    if(!this.assetStore||this.closing)return
+    let rows
+    try{rows=await this.assetStore.listAllRows()}catch{return}
+    for(const r of rows){
+      if(!this.assetStore.blobExists(r.sha256))continue
+      const file=this.assetFile(r.path)
+      try{
+        const st=await lstat(file)
+        if(st.isSymbolicLink()||!st.isFile())continue
+        // Preserve existing disk file (next scan will reconcile if hash differs)
+        continue
+      }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')continue}
+      try{
+        const data=await readFile(this.assetStore.blobPath(r.sha256))
+        const stamp=await this.atomicBytes(file,data)
+        this.assetStamps.set(r.path,stamp)
+      }catch(e){this.log.warn({code:'E_VAULT_ASSET_MIRROR',path:r.path,error:e instanceof Error?e.message:String(e)},'failed to mirror DB asset to vault disk')}
+    }
+  }
+  private mirrorAsset(ev:AssetMirrorEvent):Promise<void>{
+    if(this.closing)return Promise.resolve()
+    const run=async()=>{
+      if(this.closing)return
+      const file=this.assetFile(ev.path)
+      if(ev.kind==='put'){
+        const stamp=await this.atomicBytes(file,ev.data)
+        this.assetStamps.set(ev.path,stamp)
+      }else{
+        await unlink(file).catch(()=>{})
+        this.assetStamps.delete(ev.path)
+      }
+    }
+    if((this.inScan||this.inObserve)&&this.opContext.getStore()===true)return run()
+    const next=this.job.then(run)
+    this.job=next.catch(()=>{})
+    return next
+  }
+  async tryIngestAsset(rawTarget:string,fromDoc?:string):Promise<string|null>{
+    if(!this.assetStore||this.closing)return null
+    for(const cand of assetResolutionCandidates(rawTarget,fromDoc)){
+      if(!isImageAssetPath(cand))continue
+      const segs=cand.split('/')
+      if(segs[0]==='system')continue
+      const file=this.assetFile(cand)
+      try{
+        const {data,stamp}=await this.readBytes(file)
+        await this.assetStore.save({path:cand,data,session:'vault-files',allowSealed:true,mirror:false})
+        this.assetStamps.set(cand,stamp)
+        return cand
+      }catch{/* missing or unreadable */}
+    }
+    // For Obsidian short-name links without '/', run one fresh scan so newly placed files are indexed.
+    if(!rawTarget.includes('/')){
+      await this.scan().catch(()=>{})
+      const hit=await this.assetStore.resolve(rawTarget,{fromDoc})
+      if(hit)return hit.path
+    }
+    return null
+  }
   private async loadState():Promise<void>{try{const v=JSON.parse(await this.read(join(this.root,'.anywhereai-vault-state.json'))) as Record<string,Accepted>;for(const [p,a]of Object.entries(v))if(DocPath.safeParse(p).success&&Number.isInteger(a.revision)&&typeof a.hash==='string')this.accepted.set(p,a)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')this.log.warn({code:'E_VAULT_STATE'},'workspace state will be rebuilt')}}
   private async persist():Promise<void>{await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2));await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2))}
   syncFromDb(paths?:string[]):Promise<void>{
@@ -313,11 +381,26 @@ export class MarkdownVault {
     })
   }
   scan():Promise<void>{const next=this.job.then(()=>this.scanOnce());this.job=next.catch(()=>{});return next}
-  private scanOnce():Promise<void>{if(this.closing)return Promise.resolve();return this.opContext.run(true,async()=>{this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>()
-    const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory()){const relDir=relative(this.root,file).split(sep).join('/');if(isValidFolderPath(relDir))diskDirs.add(relDir);await walk(file)}else if(ent.isFile()&&ent.name.endsWith('.md')){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}}}
+  private scanOnce():Promise<void>{if(this.closing)return Promise.resolve();return this.opContext.run(true,async()=>{this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>();const diskAssets=new Map<string,string>();const assetParents=new Set<string>()
+    const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory()){const relDir=relative(this.root,file).split(sep).join('/');if(isValidFolderPath(relDir))diskDirs.add(relDir);await walk(file)}else if(ent.isFile()&&(ent.name.endsWith('.md')||isHtmlDocPath(ent.name))){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'||isHtmlDocPath(ent.name)?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}else if(ent.isFile()&&this.assetStore&&isImageAssetPath(ent.name)){const rel=relative(this.root,file).split(sep).join('/');if(!DocPath.safeParse(rel).success||rel.startsWith('system/'))continue;diskAssets.set(rel,file);const parts=rel.split('/');for(let i=1;i<parts.length;i++)assetParents.add(parts.slice(0,i).join('/'))}}}
     await walk(this.root)
+    if(this.assetStore&&diskAssets.size>0){
+      for(const [rel,file]of diskAssets){
+        try{
+          const st=await lstat(file)
+          if(st.isSymbolicLink()||!st.isFile()||st.size<=0||st.size>DOC_ASSET_MAX_BYTES)continue
+          const stamp=`${st.mtimeMs}:${st.size}`
+          if(this.assetStamps.get(rel)===stamp)continue
+          const {data,stamp:readStamp}=await this.readBytes(file)
+          await this.assetStore.save({path:rel,data,session:'vault-files',allowSealed:true,mirror:false})
+          this.assetStamps.set(rel,readStamp)
+        }catch(e){
+          this.log.warn({code:'E_VAULT_ASSET_SCAN',path:rel,error:e instanceof Error?e.message:String(e)},'failed to ingest vault image asset')
+        }
+      }
+    }
     if(diskDirs.size>0){const known=new Set(await listFolders(this.db));const fileParents=new Set<string>();for(const p of files.keys()){const parts=p.split('/');for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))}
-      for(const d of diskDirs){if(!known.has(d)&&!fileParents.has(d))await createFolder(this.db,d).catch(()=>{})}
+      for(const d of diskDirs){if(!known.has(d)&&!fileParents.has(d)&&!assetParents.has(d))await createFolder(this.db,d).catch(()=>{})}
     }
     const scannedCommitted:string[]=[]
     for(const [path,body]of files){const a=this.accepted.get(path);if(a?.hash===hash(body))continue;const claim=this.claims.get(path);const sessionId=claim?.bodyHash===hash(body)?claim.sessionId:'vault-files';const current=await getDoc(this.db,path)
@@ -372,6 +455,6 @@ export class MarkdownVault {
       }
     }
   }
-  async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();this.offFolders();await this.job}
+  async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();this.offFolders();this.offAssets();await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

@@ -751,6 +751,7 @@ class AcpHost {
   private sessionProbedAt = 0
   private sessionProbing: Promise<void> | undefined
   private lastLocalBin: string | undefined
+  private lastRemoteBin: string | undefined
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
   readonly historyCache = new Map<string, CachedHistoryCapture>()
@@ -820,10 +821,20 @@ class AcpHost {
     return this.opts.dialectId === 'antigravity'
   }
 
+  private probeArgsNeedTempDir(probeSessionArgs: (tempDir: string) => string[]): boolean {
+    const a = probeSessionArgs('__AA_PROBE_A__')
+    const b = probeSessionArgs('__AA_PROBE_B__')
+    return a.length !== b.length || a.some((v, i) => v !== b[i])
+  }
+
   private canProbeDisposableSession(): boolean {
     const spec = this.opts.agentSpec
     if (!spec?.keepsEverySession) return true
-    if (!this.opts.remote && (spec.discardProbeSession || spec.probeSessionArgs)) return true
+    if (spec.discardProbeSession) return true
+    if (spec.probeSessionArgs) {
+      if (!this.opts.remote) return true
+      if (!this.probeArgsNeedTempDir(spec.probeSessionArgs)) return true
+    }
     return false
   }
 
@@ -835,6 +846,7 @@ class AcpHost {
     if (this.opts.remote) {
       const bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
       if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
+      this.lastRemoteBin = bin
       proc = this.opts.remote.spawn({
         command: bin,
         args: [...(this.spec.args ?? [])],
@@ -1125,21 +1137,40 @@ class AcpHost {
     return this.sessionProbing
   }
 
-  private async doProbeDisposableSession(cwd?: string): Promise<void> {
+  private async runIsolatedProbeSession(cwd?: string): Promise<boolean> {
     const agentSpec = this.opts.agentSpec
-    // Isolated temp-dir probe for CLIs supporting `--session-dir <tmp>` (e.g. Auggie, Oh My Pi)
-    if (!this.opts.remote && agentSpec?.probeSessionArgs) {
-      const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
-      if (!bin) return
-      const tempSessionDir = mkdtempSync(join(tmpdir(), 'aa-acp-sess-'))
-      const probeCwd = cwd ?? this.opts.defaultCwd ?? tempSessionDir
-      const env = cleanEnv(process.env, this.spec.env ?? {})
-      const launch = resolveSpawnLaunch(bin, mergeProbeArgs(this.spec.args ?? [], agentSpec.probeSessionArgs(tempSessionDir)))
-      let proc: SupervisedProcess | undefined
-      let rpc: AcpJsonRpcPeer | undefined
-      let timer: NodeJS.Timeout | undefined
-      let isolatedProbeId: string | undefined
-      try {
+    if (!agentSpec?.probeSessionArgs) return false
+    const needsTempDir = this.probeArgsNeedTempDir(agentSpec.probeSessionArgs)
+    if (this.opts.remote && needsTempDir) return false
+
+    let bin: string | undefined
+    let tempSessionDir: string | undefined
+    let probeCwd: string
+    let env: Record<string, string>
+    let proc: SupervisedProcess | undefined
+    let rpc: AcpJsonRpcPeer | undefined
+    let timer: NodeJS.Timeout | undefined
+    let isolatedProbeId: string | undefined
+    try {
+      if (this.opts.remote) {
+        bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
+        if (!bin) return false
+        probeCwd = cwd ?? this.opts.defaultCwd ?? '/'
+        env = { ...(this.spec.env ?? {}) }
+        const args = mergeProbeArgs(this.spec.args ?? [], agentSpec.probeSessionArgs(''))
+        proc = this.opts.remote.spawn({
+          command: bin,
+          args,
+          ...(probeCwd ? { cwd: probeCwd } : {}),
+          env,
+        })
+      } else {
+        bin = resolveLocalAcpBinary(this.spec.command, this.opts)
+        if (!bin) return false
+        tempSessionDir = mkdtempSync(join(tmpdir(), 'aa-acp-sess-'))
+        probeCwd = cwd ?? this.opts.defaultCwd ?? tempSessionDir
+        env = cleanEnv(process.env, this.spec.env ?? {})
+        const launch = resolveSpawnLaunch(bin, mergeProbeArgs(this.spec.args ?? [], agentSpec.probeSessionArgs(tempSessionDir)))
         proc = spawnSupervisedProcess({
           command: launch.file,
           args: launch.args,
@@ -1149,71 +1180,178 @@ class AcpHost {
           closeRequest: 'stdin-end-and-sigterm',
           direct: this.opts.directSpawn ?? false,
         })
-        let capturedCmds: SlashCommandDecl[] | undefined
-        let resolveCmds: (() => void) | undefined
-        rpc = new AcpJsonRpcPeer(proc.child.stdout!, proc.child.stdin!, {
-          onNotification: (method, params) => {
-            if (method !== 'session/update' || !isRec(params) || !isRec(params['update'])) return
-            const u = params['update']
-            if (u['sessionUpdate'] === 'available_commands_update') {
-              capturedCmds = normalizeAcpCommands(u['availableCommands'], this.opts.dialect?.withheldCommands)
-              resolveCmds?.()
-            }
-          },
-          onRequest: () => Promise.resolve({ outcome: { outcome: 'cancelled' } }),
+      }
+      const stdout = proc.child.stdout
+      const stdin = proc.child.stdin
+      if (!stdout || !stdin) return false
+      let capturedCmds: SlashCommandDecl[] | undefined
+      let resolveCmds: (() => void) | undefined
+      rpc = new AcpJsonRpcPeer(stdout, stdin, {
+        onNotification: (method, params) => {
+          if (method !== 'session/update' || !isRec(params) || !isRec(params['update'])) return
+          const u = params['update']
+          if (u['sessionUpdate'] === 'available_commands_update') {
+            capturedCmds = normalizeAcpCommands(u['availableCommands'], this.opts.dialect?.withheldCommands)
+            resolveCmds?.()
+          }
+        },
+        onRequest: () => Promise.resolve({ outcome: { outcome: 'cancelled' } }),
+      })
+      const activeRpc = rpc
+      proc.child.on('exit', (code) => {
+        activeRpc.close(new Error(`ACP probe exited${code === null ? '' : ` (${String(code)})`}`))
+      })
+      proc.child.on('error', (e) => {
+        activeRpc.close(new Error(`ACP probe failed to start: ${e.message}`))
+      })
+      const initReply = (await rpc.request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          ...(this.opts.dialect?.clientCapabilities ?? {}),
+        },
+        clientInfo: agentSpec.clientInfo ?? { name: 'anywhereai-node', version: '1' },
+      }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+      const sessCaps = isRec(initReply?.['agentCapabilities']) && isRec(initReply['agentCapabilities']['sessionCapabilities'])
+        ? initReply['agentCapabilities']['sessionCapabilities']
+        : undefined
+      const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+      this.rememberModels(reply)
+      const config = configOptionsOf(reply?.['configOptions'])
+      const { availableModes } = parseAcpModes(reply, config)
+      if (availableModes.length > 0) this.cachedModes = appendDialectFullAccessMode(availableModes, this.opts.dialect)
+      isolatedProbeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
+      if (!capturedCmds) {
+        await new Promise<void>((resolve) => {
+          resolveCmds = resolve
+          timer = setTimeout(resolve, 800)
+          timer.unref()
         })
-        const initReply = (await rpc.request('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-            ...(this.opts.dialect?.clientCapabilities ?? {}),
-          },
-          clientInfo: agentSpec.clientInfo ?? { name: 'anywhereai-node', version: '1' },
-        }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
-        const sessCaps = isRec(initReply?.['agentCapabilities']) && isRec(initReply['agentCapabilities']['sessionCapabilities'])
-          ? initReply['agentCapabilities']['sessionCapabilities']
-          : undefined
-        const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
-        this.rememberModels(reply)
-        const config = configOptionsOf(reply?.['configOptions'])
-        const { availableModes } = parseAcpModes(reply, config)
-        if (availableModes.length > 0) this.cachedModes = appendDialectFullAccessMode(availableModes, this.opts.dialect)
-        isolatedProbeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
-        if (!capturedCmds) {
-          await new Promise<void>((resolve) => {
-            resolveCmds = resolve
-            timer = setTimeout(resolve, 800)
-            timer.unref()
-          })
-          clearTimeout(timer)
+        clearTimeout(timer)
+      }
+      if (capturedCmds && capturedCmds.length > 0) this.cachedCommands = capturedCmds
+      if (isolatedProbeId) {
+        if (sessCaps?.['delete']) {
+          await rpc.request('session/delete', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
+        } else if (sessCaps?.['close']) {
+          await rpc.request('session/close', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
         }
-        if (capturedCmds && capturedCmds.length > 0) this.cachedCommands = capturedCmds
-        if (isolatedProbeId) {
-          if (sessCaps?.['delete']) {
-            await rpc.request('session/delete', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
-          } else if (sessCaps?.['close']) {
-            await rpc.request('session/close', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
+      }
+      return this.listed.models.length > 0
+        || (agentSpec.modelDiscovery === 'none' && (this.cachedCommands.length > 0 || this.cachedModes.length > 0))
+    } catch {
+      clearTimeout(timer)
+      return false
+    } finally {
+      rpc?.close()
+      if (proc) await proc.stop({ immediate: true }).catch(() => undefined)
+      if (isolatedProbeId && agentSpec.discardProbeSession) {
+        await agentSpec.discardProbeSession({
+          sessionId: isolatedProbeId,
+          homeDir: this.opts.remote ? (this.opts.defaultCwd ?? '/') : homedir(),
+          ...(bin ? { commandBin: bin } : {}),
+          env: this.opts.remote ? { ...(this.spec.env ?? {}) } : cleanEnv(process.env, this.spec.env ?? {}),
+          ...(this.opts.remote ? { remote: this.opts.remote } : {}),
+        }).catch(() => undefined)
+      }
+      if (tempSessionDir) rmSync(tempSessionDir, { recursive: true, force: true })
+    }
+  }
+
+  /**
+   * Non-destructive catalog/modes/commands probe via an existing session (`session/list` + `session/resume` + `session/close`).
+   * Creates zero new conversations, adds zero summary DB rows, and reuses the configured authenticated ACP host
+   * (essential on headless Linux / SSH hosts where `~/.gemini/antigravity` is signed in while `antigravity-cli` is not).
+   */
+  private async probeExistingSession(): Promise<boolean> {
+    let resumedId: string | undefined
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const rpc = await this.ensure()
+      if (!this.listAdvertised || !this.resumeAdvertised) return false
+      const listReply = (await rpc.request('session/list', {}, { timeoutMs: 15_000 })) as { sessions?: unknown[] } | undefined
+      const rawItems = Array.isArray(listReply?.sessions) ? listReply.sessions : []
+      const activeIds = new Set([...this.sessions].filter((s) => !s.dead && s.acpId).map((s) => s.acpId!))
+      const candidates: Array<{ id: string; cwd?: string }> = []
+      for (const raw of rawItems) {
+        if (!isRec(raw)) continue
+        const id = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : typeof raw['id'] === 'string' ? raw['id'] : undefined
+        if (!id || activeIds.has(id)) continue
+        const itemCwd = normalizeImportedCwd(raw['cwd'])
+        candidates.push({ id, ...(itemCwd ? { cwd: itemCwd } : {}) })
+        if (candidates.length >= 2) break
+      }
+      if (candidates.length === 0) return false
+
+      for (const cand of candidates) {
+        let reply: Record<string, unknown> | undefined
+        try {
+          const resumeCwd = cand.cwd ?? this.opts.defaultCwd ?? (this.opts.remote ? '/' : process.cwd())
+          reply = (await rpc.request(
+            'session/resume',
+            { sessionId: cand.id, cwd: resumeCwd, mcpServers: [] },
+            { timeoutMs: 20_000 },
+          )) as Record<string, unknown> | undefined
+          resumedId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : cand.id
+        } catch {
+          continue
+        }
+        try {
+          this.rememberModels(reply)
+          const config = configOptionsOf(reply?.['configOptions'])
+          const { availableModes } = parseAcpModes(reply, config)
+          if (availableModes.length > 0) this.cachedModes = appendDialectFullAccessMode(availableModes, this.opts.dialect)
+          if (resumedId) {
+            const early = this.earlySessionCommands.get(resumedId)
+            this.earlySessionCommands.delete(resumedId)
+            if (early && early.length > 0) {
+              this.cachedCommands = early
+            } else {
+              const cap: { commands?: SlashCommandDecl[]; resolve?: () => void } = {}
+              const arrived = new Promise<void>((resolve) => {
+                cap.resolve = resolve
+                timer = setTimeout(resolve, 800)
+                timer.unref()
+              })
+              this.commandProbeCaptures.set(resumedId, cap)
+              await arrived
+              clearTimeout(timer)
+              this.commandProbeCaptures.delete(resumedId)
+              if (cap.commands && cap.commands.length > 0) {
+                this.cachedCommands = cap.commands
+              }
+            }
+          }
+          if (this.listed.models.length > 0) return true
+        } finally {
+          clearTimeout(timer)
+          if (resumedId) {
+            this.commandProbeCaptures.delete(resumedId)
+            if (this.closeAdvertised && ![...this.sessions].some((s) => s.acpId === resumedId && !s.dead)) {
+              await rpc.request('session/close', { sessionId: resumedId }, { timeoutMs: 5_000 }).catch(() => undefined)
+            }
+            resumedId = undefined
           }
         }
-      } catch {
-        clearTimeout(timer)
-      } finally {
-        rpc?.close()
-        if (proc) await proc.stop({ immediate: true }).catch(() => undefined)
-        if (isolatedProbeId && agentSpec.discardProbeSession) {
-          await agentSpec.discardProbeSession({
-            sessionId: isolatedProbeId,
-            homeDir: homedir(),
-            commandBin: bin,
-            env,
-          }).catch(() => undefined)
-        }
-        rmSync(tempSessionDir, { recursive: true, force: true })
       }
-      return
+      return this.listed.models.length > 0
+    } catch (err) {
+      const errCode = (err as { code?: unknown } | undefined)?.code
+      const errMsg = err instanceof Error ? err.message : String(err)
+      if (this.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+        await this.close().catch(() => undefined)
+      }
+      return false
+    } finally {
+      clearTimeout(timer)
+      if (resumedId) this.commandProbeCaptures.delete(resumedId)
+      this.scheduleIdleReclaim()
     }
+  }
 
+  private async runMainDisposableSession(cwd?: string): Promise<void> {
+    const agentSpec = this.opts.agentSpec
     let probeId: string | undefined
     let tempCwd: string | undefined
     let timer: NodeJS.Timeout | undefined
@@ -1221,8 +1359,12 @@ class AcpHost {
       const rpc = await this.ensure()
       let effectiveCwd = cwd ?? this.opts.defaultCwd
       if (!effectiveCwd) {
-        tempCwd = mkdtempSync(join(tmpdir(), 'aa-acp-probe-'))
-        effectiveCwd = tempCwd
+        if (this.opts.remote) {
+          effectiveCwd = '/'
+        } else {
+          tempCwd = mkdtempSync(join(tmpdir(), 'aa-acp-probe-'))
+          effectiveCwd = tempCwd
+        }
       }
       const reply = (await rpc.request(
         'session/new',
@@ -1259,22 +1401,64 @@ class AcpHost {
         } else if (this.closeAdvertised) {
           await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
         }
-        if (!this.opts.remote && agentSpec?.discardProbeSession) {
+        if (agentSpec?.discardProbeSession) {
+          const bin = this.opts.remote ? this.lastRemoteBin : this.lastLocalBin
           await agentSpec.discardProbeSession({
             sessionId: probeId,
-            homeDir: homedir(),
-            ...(this.lastLocalBin ? { commandBin: this.lastLocalBin } : {}),
-            env: cleanEnv(process.env, this.spec.env ?? {}),
+            homeDir: this.opts.remote ? (this.opts.defaultCwd ?? '/') : homedir(),
+            ...(bin ? { commandBin: bin } : {}),
+            env: this.opts.remote ? { ...(this.spec.env ?? {}) } : cleanEnv(process.env, this.spec.env ?? {}),
+            ...(this.opts.remote ? { remote: this.opts.remote } : {}),
           }).catch(() => undefined)
         }
       }
-    } catch {
+    } catch (err) {
       clearTimeout(timer)
       if (probeId) this.commandProbeCaptures.delete(probeId)
+      const errCode = (err as { code?: unknown } | undefined)?.code
+      const errMsg = err instanceof Error ? err.message : String(err)
+      if (this.sessions.size === 0 && (errCode === -32000 || /auth(?:entication)?\s+required|not logged in/i.test(errMsg))) {
+        await this.close().catch(() => undefined)
+      }
     } finally {
       if (tempCwd) rmSync(tempCwd, { recursive: true, force: true })
       this.scheduleIdleReclaim()
     }
+  }
+
+  private async doProbeDisposableSession(cwd?: string): Promise<void> {
+    const agentSpec = this.opts.agentSpec
+    const probeOverridesAppData = Boolean(
+      agentSpec?.probeSessionArgs
+      && agentSpec.probeSessionArgs('__AA_PROBE__').some((a) => a === '--app-data-dir' || a.startsWith('--app-data-dir=')),
+    )
+    const baseHasExplicitAppData = (this.spec.args ?? []).some((a) => a === '--app-data-dir' || a.startsWith('--app-data-dir='))
+    const preferExistingFirst = Boolean(this.opts.remote && probeOverridesAppData && baseHasExplicitAppData)
+
+    // 1. On remote hosts where an isolated probe would switch away from the configured `--app-data-dir`,
+    //    try a zero-pollution `session/list` + `session/resume` + `session/close` on the configured ACP host first.
+    if (preferExistingFirst) {
+      if (await this.probeExistingSession()) return
+    }
+
+    // 2. Try isolated probe args when available (`--no-session-persistence`, `--session-dir <tmp>`, `--app-data-dir antigravity-cli`).
+    if (agentSpec?.probeSessionArgs) {
+      if (await this.runIsolatedProbeSession(cwd)) return
+    }
+
+    // 3. If the isolated probe did not yield models (e.g. headless Linux where only `~/.gemini/antigravity` is signed in,
+    //    or remote host without isolated probe), try zero-pollution `session/list` + `session/resume` + `session/close`
+    //    on the main configured ACP host before creating a disposable session.
+    if (!preferExistingFirst) {
+      if (await this.probeExistingSession()) return
+    }
+
+    // 4. Final fallback: disposable `session/new` on the main configured ACP host, cleaned up via
+    //    `session/delete` / `session/close` + `discardProbeSession` (both local and remote).
+    if (agentSpec?.keepsEverySession && !agentSpec.discardProbeSession) {
+      return
+    }
+    await this.runMainDisposableSession(cwd)
   }
 
   async probeCatalogIfNeeded(): Promise<void> {
@@ -2341,7 +2525,9 @@ class AcpHost {
           resolve: (input) => {
             ctx.signal.removeEventListener('abort', onAbort)
             if (!input?.answers) {
-              resolve({ outcome: { outcome: 'cancelled' } })
+              resolve(input?.decision === 'deny'
+                ? { outcome: { outcome: 'skipped', reason: input.message?.trim() || 'User declined to answer' } }
+                : { outcome: { outcome: 'cancelled' } })
               return
             }
             const answers: Array<{ questionId: string; selectedOptionIds: string[] }> = []

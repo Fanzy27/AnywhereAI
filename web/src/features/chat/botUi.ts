@@ -119,3 +119,55 @@ export function chatListSessions<T extends Pick<Session, 'agentId'>>(
   }
   return bots.size ? sessions.filter((session) => !bots.has(session.agentId)) : sessions.slice()
 }
+
+/**
+ * Find an agent's most recent non-archived conversation in the local session list so clicking Anywhere / any Bot
+ * navigates in 0ms (same fast path as Project Keepers) instead of blocking on `POST /api/v1/sessions`.
+ * For Bots (unique per hub/host), also accepts a legacy unprefixed wire `agentId` without ever risking
+ * cross-device collisions on multi-device CLIs.
+ */
+export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' | 'state' | 'lastAt'>>(
+  agent: Pick<Agent, 'id' | 'kind' | 'deviceId'>,
+  sessions: readonly T[],
+): T | undefined {
+  const botWireId = isBot(agent) && agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : null
+  let best: T | undefined
+  for (const s of sessions) {
+    if (s.state === 'archived') continue
+    const matched = s.agentId === agent.id || (botWireId !== null && !s.agentId.includes(':') && s.agentId === botWireId)
+    if (!matched) continue
+    if (!best || s.lastAt.localeCompare(best.lastAt) > 0) best = s
+  }
+  return best
+}
+
+/**
+ * Pick session IDs to warm in `sessionStore` on Chat list mount:
+ * always prioritizes Anywhere (`chiefSessionId`) first — since it is always pinned first on the mobile rail
+ * and desktop sidebar — followed by the `limit` most recently active non-archived sessions (deduped).
+ */
+export function selectWarmSessionIds(opts: {
+  sessions: readonly Pick<Session, 'id' | 'state' | 'lastAt'>[]
+  chiefSessionId?: string
+  excludeId?: string
+  limit?: number
+}): string[] {
+  const { sessions, chiefSessionId, excludeId, limit = 5 } = opts
+  const active = sessions.filter((s) => s.state !== 'archived' && s.id !== excludeId)
+  const out: string[] = []
+  const seen = new Set<string>()
+  if (chiefSessionId && chiefSessionId !== excludeId && active.some((s) => s.id === chiefSessionId)) {
+    out.push(chiefSessionId)
+    seen.add(chiefSessionId)
+  }
+  const recent = active
+    .slice()
+    .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+    .slice(0, limit)
+  for (const s of recent) {
+    if (seen.has(s.id)) continue
+    seen.add(s.id)
+    out.push(s.id)
+  }
+  return out
+}

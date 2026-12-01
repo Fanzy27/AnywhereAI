@@ -54,6 +54,7 @@ export interface RichFilePreviewProps {
   onDownload?: () => void
   onOpenLinkedFile?: (req: { path: string; line?: number }) => void
   onOpenExternalUrl?: (url: string) => void
+  resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
 }
 
 function CodePreviewWithLine({
@@ -135,6 +136,7 @@ export function RichFilePreview({
   onDownload,
   onOpenLinkedFile,
   onOpenExternalUrl,
+  resolveHtmlLocalImage,
 }: RichFilePreviewProps) {
   const t = useT()
   const labels = useMemo(
@@ -225,7 +227,7 @@ export function RichFilePreview({
   }
 
   if (effectiveKind === 'html') {
-    return <HtmlViewer filePath={path} text={text} />
+    return <HtmlViewer filePath={path} text={text} resolveLocalImage={resolveHtmlLocalImage} />
   }
 
   if (effectiveKind === 'json') {

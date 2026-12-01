@@ -2,22 +2,31 @@
 // Pure functions over the tree + the paths that have a body. No React.
 import type { DocNode, Lang } from './types.ts'
 import { isMounted, topDir, type NavView } from './navDoc.ts'
+import { extractHtmlTitle, isHtmlDocPath } from './htmlDoc.ts'
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
 
-/** Normalise a path coming from outside (Finder, git, sync): no extension `.md`, no leading `./` or `/`. null = ignored (hidden, temp, not Markdown). */
+/** Normalise a path coming from outside (Finder, git, sync): no extension `.md` (keeps `.html`/`.htm`), no leading `./` or `/`. null = ignored (hidden, temp, unsupported). */
 export function normalizeExternalPath(p: string): string | null {
   const s = p.replace(/\\/g, '/').replace(/^\.?\//, '')
   const parts = s.split('/').filter(Boolean)
   if (!parts.length || parts.some((x) => x.startsWith('.') || x === 'node_modules')) return null
   const last = parts[parts.length - 1]
-  if (!/\.md$/i.test(last) || /\.tmp$/i.test(last) || last.startsWith('~$')) return null
-  parts[parts.length - 1] = last.replace(/\.md$/i, '')
-  return parts.join('/')
+  if (/\.tmp$/i.test(last) || last.startsWith('~$')) return null
+  if (/\.md$/i.test(last)) {
+    parts[parts.length - 1] = last.replace(/\.md$/i, '')
+    return parts.join('/')
+  }
+  if (/\.html?$/i.test(last)) {
+    return parts.join('/')
+  }
+  return null
 }
 
-const titleOf = (path: string, body: string | undefined) => body?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()!
-const typeOf = (body: string | undefined) => body?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note'
+const titleOf = (path: string, body: string | undefined) =>
+  isHtmlDocPath(path) ? extractHtmlTitle(body, path) : (body?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()!)
+const typeOf = (path: string, body: string | undefined) =>
+  isHtmlDocPath(path) ? 'html' : (body?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note')
 const zoneOf = (path: string, body: string | undefined): DocNode['zone'] => {
   if (path === 'sealed' || path.startsWith('sealed/')) return 'sealed'
   if (path === 'system' || path.startsWith('system/')) return 'system'
@@ -51,7 +60,7 @@ export function withBodyNodes(docs: DocNode[], bodyPaths: readonly string[], bod
     const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
     const body = bodyOf(p)
-    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(body), zone: zoneOf(p, body), by: 'human' }, parent); have.add(p)
+    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(p, body), zone: zoneOf(p, body), by: 'human' }, parent); have.add(p)
   }
   void lang
   return tree

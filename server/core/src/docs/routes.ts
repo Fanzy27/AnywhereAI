@@ -11,13 +11,14 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, httpStatusOf, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import { requireScope, type Principal } from '../auth/service.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+import { DOC_ASSET_MAX_BYTES, DocAssetStore } from './assets.ts'
 import { revert } from './revert.ts'
 import { registerDocSync } from './sync.ts'
 import { markGuideRead } from './guides.ts'
@@ -33,6 +34,8 @@ import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type Comm
 
 const Limit = z.coerce.number().int().min(1).max(200)
 const ListQuery = z.object({ prefix: z.string().max(200).optional(), lang: Lang.optional(), limit: Limit.default(50), after: z.string().max(512).optional() })
+const AssetListQuery = z.object({ prefix: z.string().max(200).optional(), limit: z.coerce.number().int().min(1).max(2000).default(500) })
+const AssetGetQuery = z.object({ from: z.string().max(512).optional() })
 const GetQuery = z.object({ revision: z.coerce.number().int().min(1).optional() })
 const RevQuery = z.object({ limit: Limit.default(50), before: z.coerce.number().int().min(1).optional(), includeBody: z.enum(['true', 'false']).optional() })
 const SearchQuery = z.object({ q: z.string().min(1).max(200), limit: Limit.default(20), prefix: z.string().max(200).optional(), lang: Lang.optional(), mode: z.enum(['auto', 'hybrid', 'fts']).optional() })
@@ -247,6 +250,134 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   app.get('/api/v1/docs/search', search)
   app.get('/api/v1/docs-search', search)
   app.get('/api/v1/search', search)
+
+  // Vault binary image assets (registered BEFORE /api/v1/docs/* so wildcard doc route never shadows them).
+  const assetStore = d.hub.docAssets ?? new DocAssetStore({ db: d.hub.db, dataDir: d.cfg.AA_DATA_DIR, log: d.log, now: d.now })
+  d.hub.docAssets = assetStore
+
+  const decodeHeaderValue = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string' || raw.trim() === '') return undefined
+    try { return decodeURIComponent(raw.trim()) } catch { return raw.trim() }
+  }
+
+  app.get('/api/v1/docs/assets', async (req) => {
+    const { p, human } = await auth(req)
+    const q = parse(AssetListQuery, req.query ?? {})
+    return {
+      assets: await assetStore.list({
+        ...(q.prefix ? { prefix: q.prefix } : {}),
+        limit: q.limit,
+        excludeSealed: isAgentToken(p, human),
+      }),
+    }
+  })
+
+  app.get('/api/v1/docs/assets/*', async (req, reply) => {
+    const { p, human } = await auth(req)
+    const params = req.params as Record<string, string>
+    const rawTarget = (params['*'] ?? '').trim()
+    if (!rawTarget) throw new ProtocolError('E_NOT_FOUND', 'document asset not found')
+    const q = parse(AssetGetQuery, req.query ?? {})
+    const excludeSealed = isAgentToken(p, human)
+    let row = await assetStore.resolve(rawTarget, { fromDoc: q.from, excludeSealed })
+    if (!row && d.hub.vault?.tryIngestAsset) {
+      const ingested = await d.hub.vault.tryIngestAsset(rawTarget, q.from).catch(() => null)
+      if (ingested) {
+        row = await assetStore.resolve(ingested, { fromDoc: q.from, excludeSealed })
+      }
+    }
+    if (!row || !assetStore.blobExists(row.sha256)) {
+      throw new ProtocolError('E_NOT_FOUND', 'document asset not found')
+    }
+
+    const etag = `"${row.sha256}"`
+    const ifNoneMatch = req.headers['if-none-match']
+    if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').map((s) => s.trim()).includes(etag)) {
+      void reply.status(304)
+      return ''
+    }
+
+    void reply
+      .header('content-type', row.media_type)
+      .header('content-length', String(row.size_bytes))
+      .header('etag', etag)
+      .header('x-doc-asset-path', encodeURIComponent(row.path))
+      .header('access-control-expose-headers', 'x-doc-asset-path,etag')
+      .header('cache-control', 'private, no-cache')
+      .header('x-content-type-options', 'nosniff')
+      .header('content-security-policy', "default-src 'none'; sandbox")
+      .header('content-disposition', 'inline')
+
+    return reply.send(assetStore.openReadStream(row.sha256))
+  })
+
+  await app.register(async (scoped) => {
+    scoped.setErrorHandler((err: unknown, req, reply) => {
+      if (err instanceof ProtocolError) {
+        void reply.status(httpStatusOf(err.code)).send({ error: err.toObject() })
+        return
+      }
+      const fe = err as { statusCode?: number; code?: string }
+      if (fe.statusCode === 413 || fe.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+        const pe = new ProtocolError('E_PAYLOAD_TOO_LARGE', `image exceeds ${String(DOC_ASSET_MAX_BYTES)} byte limit`, { maxBytes: DOC_ASSET_MAX_BYTES })
+        void reply.status(413).send({ error: pe.toObject() })
+        return
+      }
+      if (typeof fe.statusCode === 'number' && fe.statusCode >= 400 && fe.statusCode < 500) {
+        const pe = new ProtocolError('E_VALIDATION', 'bad request')
+        void reply.status(fe.statusCode).send({ error: pe.toObject() })
+        return
+      }
+      req.log.error({ err: (err as Error).stack }, 'unhandled doc asset upload error')
+      const pe = new ProtocolError('E_INTERNAL', 'internal error')
+      void reply.status(500).send({ error: pe.toObject() })
+    })
+
+    scoped.removeAllContentTypeParsers()
+    scoped.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+      done(null, body)
+    })
+
+    scoped.post('/api/v1/docs/assets', {
+      bodyLimit: DOC_ASSET_MAX_BYTES,
+      onRequest: async (req) => {
+        const ct = req.headers['content-type']
+        if (typeof ct === 'string' && ct.trim() === '') delete req.headers['content-type']
+      },
+    }, async (req, reply) => {
+      const { p, human } = await auth(req, { write: true, scope: 'write' })
+      const body = req.body
+      if (!Buffer.isBuffer(body)) {
+        throw new ProtocolError('E_VALIDATION', 'request body must be raw binary image bytes')
+      }
+      const assetPath = decodeHeaderValue(req.headers['x-asset-path'])
+      const docPath = decodeHeaderValue(req.headers['x-doc-path'])
+      const fileName = decodeHeaderValue(req.headers['x-asset-name'])
+      const mediaType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined
+      const session = human ? 'ui' : `agent:${p.kind === 'token' ? p.deviceId : 'unknown'}`
+      const asset = await assetStore.save({
+        path: assetPath,
+        docPath,
+        fileName,
+        data: body,
+        mediaType,
+        session,
+        allowSealed: !isAgentToken(p, human),
+      })
+      void reply.status(201)
+      return { asset }
+    })
+  })
+
+  app.delete('/api/v1/docs/assets/*', async (req) => {
+    const { human } = await auth(req, { write: true, scope: 'write' })
+    humanOnly(human, 'deleting document assets')
+    const params = req.params as Record<string, string>
+    const assetPath = decodePath(params['*'], parse)
+    const removed = await assetStore.remove(assetPath)
+    if (!removed) throw new ProtocolError('E_NOT_FOUND', 'document asset not found')
+    return { ok: true, path: assetPath }
+  })
 
   app.get('/api/v1/docs', async (req) => {
     const { p, human } = await auth(req)

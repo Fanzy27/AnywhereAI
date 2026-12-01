@@ -5,12 +5,15 @@
 // Saving: debounced (DEBOUNCE_MS after the last keystroke, plus on blur / leaving the page) through the caller's `onSave`, which is the
 // store's putDocumentBody — in live mode that is docSync's write-through to the hub. A body that changes underneath us (another
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
 import { AlertTriangle, Check, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import { Button, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
+import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
+import { uploadDocAsset } from '../../lib/api/docAssets'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
 import { caretFromRendered, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
 import { validate, type Issue } from './validate'
@@ -20,7 +23,11 @@ export { isConcreteTargetPath }
 
 export const DEBOUNCE_MS = 800
 /** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
-const HIDES = new Set(['p', 'li', 'quote', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+const HIDES = new Set(['p', 'li', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+
+export interface LiveDocHandle {
+  insertImages: (files: File[]) => Promise<void>
+}
 
 interface Active {
   from: number
@@ -73,7 +80,7 @@ function caretTop(ta: HTMLTextAreaElement): number {
   return top
 }
 
-export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar }: {
+export interface LiveDocProps {
   path: string
   /** the stored body (store / hub) */
   body: string
@@ -92,13 +99,25 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   onMoveExpected?: (targetPath: string) => Promise<void> | void
   /** Unobtrusive in-place template bar shown below H1 while the body below H1 is empty. */
   templateBar?: ReactNode
-}) {
+}
+
+function imageAltFromFile(file: File): string {
+  const raw = (file.name || '').replace(/\.[^.\/\\]+$/, '').replace(/[\[\]|]/g, ' ').trim()
+  return raw || 'image'
+}
+
+export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc({
+  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar,
+}, ref) {
   const t = useT()
+  const { toast } = useStore()
   const [draft, setDraftState] = useState(body)
   const [active, setActive] = useState<Active | null>(null)
   const [status, setStatus] = useState<Status>('saved')
   const [issues, setIssues] = useState<Issue[]>([])
   const [movingWarning, setMovingWarning] = useState(false)
+  const [uploadingCount, setUploadingCount] = useState(0)
+  const [imgDragOver, setImgDragOver] = useState(false)
   const [kb, setKb] = useState(0)
   const draftRef = useRef(body)
   /** the last body known to be in the store — what our pending edit is relative to */
@@ -332,18 +351,110 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
     return () => { vv.removeEventListener('resize', onResize); vv.removeEventListener('scroll', onResize) }
   }, [active !== null, ensureVisible]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  /* ---------- image upload (paste, drag & drop, toolbar insert) ---------- */
+  const insertImages = useCallback(async (rawFiles: File[]) => {
+    if (readOnly) return
+    const images = rawFiles.filter((f) => {
+      if (!isImageFile(f)) return false
+      return inferAttachmentMediaType(f) !== 'image/svg+xml'
+    })
+    if (images.length === 0) return
+
+    setUploadingCount((c) => c + images.length)
+    const mdLines: string[] = []
+    try {
+      for (const file of images) {
+        try {
+          const uploaded = await uploadDocAsset(file, { docPath: path })
+          mdLines.push(`![${imageAltFromFile(file)}](${uploaded.path})`)
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err)
+          toast(t('docs.img.uploadFailed', { reason }), { tone: 'danger' })
+        }
+      }
+    } finally {
+      setUploadingCount((c) => Math.max(0, c - images.length))
+    }
+    if (mdLines.length === 0) return
+
+    const snippet = mdLines.join('\n\n')
+    if (source) {
+      const ta = taRef.current
+      const cur = draftRef.current
+      const s = ta ? ta.selectionStart : cur.length
+      const en = ta ? ta.selectionEnd : cur.length
+      const prefix = s > 0 && !cur.slice(0, s).endsWith('\n') ? '\n\n' : ''
+      const suffix = en < cur.length && !cur.slice(en).startsWith('\n') ? '\n\n' : ''
+      const next = cur.slice(0, s) + prefix + snippet + suffix + cur.slice(en)
+      caretReq.current = s + prefix.length + snippet.length
+      change(next, true)
+      return
+    }
+
+    const a = activeRef.current
+    if (a) {
+      const ta = taRef.current
+      const val = a.lines.join('\n')
+      const s = ta ? ta.selectionStart : val.length
+      const en = ta ? ta.selectionEnd : val.length
+      const prefix = s > 0 && !val.slice(0, s).endsWith('\n') ? '\n\n' : ''
+      const suffix = en < val.length && !val.slice(en).startsWith('\n') ? '\n\n' : ''
+      const nextVal = val.slice(0, s) + prefix + snippet + suffix + val.slice(en)
+      edit(nextVal, s + prefix.length + snippet.length)
+      close()
+      return
+    }
+
+    const cur = draftRef.current
+    const sep = !cur || cur.endsWith('\n\n') ? '' : cur.endsWith('\n') ? '\n' : '\n\n'
+    change(`${cur}${sep}${snippet}\n`, true)
+  }, [readOnly, path, source, toast, t, change, edit, close])
+
+  useImperativeHandle(ref, () => ({ insertImages }), [insertImages])
+
+  const onPasteImages = useCallback((e: ReactClipboardEvent<HTMLElement>) => {
+    if (readOnly) return
+    const files = extractFilesFromDataTransfer(e.clipboardData).filter((f) => isImageFile(f) && inferAttachmentMediaType(f) !== 'image/svg+xml')
+    if (files.length === 0) return
+    e.preventDefault()
+    void insertImages(files)
+  }, [readOnly, insertImages])
+
+  const onDragOverImages = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+    if (readOnly) return
+    if (!Array.from(e.dataTransfer.types ?? []).includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!imgDragOver) setImgDragOver(true)
+  }, [readOnly, imgDragOver])
+
+  const onDragLeaveImages = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setImgDragOver(false)
+  }, [])
+
+  const onDropImages = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+    setImgDragOver(false)
+    if (readOnly) return
+    const files = extractFilesFromDataTransfer(e.dataTransfer).filter((f) => isImageFile(f) && inferAttachmentMediaType(f) !== 'image/svg+xml')
+    if (files.length === 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    void insertImages(files)
+  }, [readOnly, insertImages])
+
   /* ---------- pointer: tap a block to edit it ---------- */
   const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (readOnly || e.button !== 0) return
     const target = e.target as HTMLElement
     if (target.closest('textarea')) return
-    // links, wikilinks, checkboxes, the agent popover: act on click, and keep the caret where it is
-    if (target.closest('button, a, input, select, [role="checkbox"], .docs-abpop')) { if (activeRef.current) e.preventDefault(); return }
+    const explicitEdit = Boolean(target.closest('[data-edit-block]'))
+    // links, wikilinks, checkboxes, image lightbox button, agent popover: act on click unless [data-edit-block] was pressed
+    if (!explicitEdit && target.closest('button, a, input, select, [role="checkbox"], .docs-abpop')) { if (activeRef.current) e.preventDefault(); return }
     const el = target.closest<HTMLElement>('[data-from]')
     if (el && rootRef.current?.contains(el)) {
       e.preventDefault()
       const from = Number(el.dataset.from), to = Number(el.dataset.to), kind = el.dataset.kind ?? 'p'
-      const rendered = renderedBefore(el, e.clientX, e.clientY)
+      const rendered = explicitEdit ? null : renderedBefore(el, e.clientX, e.clientY)
       const { at, shift } = close()
       const f = from >= at ? from + shift : from, tt = to >= at ? to + shift : to
       const src = draftRef.current.split('\n').slice(f, tt + 1)
@@ -449,9 +560,13 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   }
 
   /* ---------- render ---------- */
-  const shown: string = status === 'invalid' ? 'invalid' : status === 'conflict' || conflict ? 'conflict' : status === 'pending' ? 'pending' : stuck ? 'unsynced' : unsynced ? 'syncing' : 'saved'
-  const statusText = shown === 'invalid' ? t('docs.live.invalid', { n: issues.length }) : t(`docs.live.${shown}`)
-  const statusTone = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
+  const shown: string = uploadingCount > 0 ? 'uploading' : status === 'invalid' ? 'invalid' : status === 'conflict' || conflict ? 'conflict' : status === 'pending' ? 'pending' : stuck ? 'unsynced' : unsynced ? 'syncing' : 'saved'
+  const statusText = shown === 'uploading'
+    ? t('docs.img.uploading')
+    : shown === 'invalid'
+      ? t('docs.live.invalid', { n: issues.length })
+      : t(`docs.live.${shown}`)
+  const statusTone = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'uploading' || shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
   const statusIcon = statusTone === 'warn' ? <AlertTriangle size={12} aria-hidden /> : statusTone === 'busy' ? <Loader2 size={12} className="spin" aria-hidden /> : <Check size={12} aria-hidden />
   const statusEl = !readOnly && (shown === 'unsynced'
     ? <button type="button" className="docs-live-status is-warn" data-status={shown} onClick={() => { void docSync.reopenConflicts() }}>{statusIcon}<span>{statusText}</span></button>
@@ -513,12 +628,19 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
 
   if (source && !readOnly) {
     return (
-      <div className="docs-live is-source" ref={rootRef}>
+      <div
+        className={cx('docs-live is-source', imgDragOver && 'is-img-drop')}
+        ref={rootRef}
+        onDragOver={onDragOverImages}
+        onDragLeave={onDragLeaveImages}
+        onDrop={onDropImages}
+      >
         {statusEl}
         {warningBanner}
         {issueList}
         <textarea ref={taRef} className="docs-live-src" value={draft} spellCheck={false} aria-label={t('docs.ed.label')}
           onChange={(e) => { change(e.target.value); requestAnimationFrame(autosize) }}
+          onPaste={onPasteImages}
           onFocus={() => requestAnimationFrame(ensureVisible)}
           onBlur={() => flush()}
           onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush() } }}
@@ -531,7 +653,14 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   const hooks = readOnly ? undefined : { onToggleTask: toggleTask }
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
   return (
-    <div className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly')} ref={rootRef}>
+    <div
+      className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly', imgDragOver && 'is-img-drop')}
+      ref={rootRef}
+      onPaste={onPasteImages}
+      onDragOver={onDragOverImages}
+      onDragLeave={onDragLeaveImages}
+      onDrop={onDropImages}
+    >
       {statusEl}
       {warningBanner}
       {issueList}
@@ -556,4 +685,4 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
       {kb > 0 && <div style={{ height: kb }} aria-hidden />}
     </div>
   )
-}
+})

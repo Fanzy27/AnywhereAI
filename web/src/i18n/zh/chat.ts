@@ -196,6 +196,8 @@ export default {
   "cx.pref.model": "模型",
   "cx.pref.permission": "权限",
   "cx.pref.plan": "计划模式",
+  "cx.question.decline": "拒答",
+  "cx.question.declined": "已拒答",
   "cx.question.expired": "问题已过期",
   "cx.question.other": "其他…",
   "cx.question.submit": "提交",

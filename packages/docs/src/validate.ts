@@ -13,6 +13,7 @@ import type { MdIssueCode } from './mdCore.ts'
 import { fenceClose, fenceOpen } from './mdCore.ts'
 import { guideIssue, type GuideReceipt, type WriteSource } from './guides.ts'
 import { journalPathOf, monthPathOf, parseShardPath, shardOf, weekPathOf } from './shard.ts'
+import { isHtmlDocPath } from './htmlDoc.ts'
 
 export type IssueCode = WbIssueCode | NavIssueCode | ProjectConfigIssueCode | BotOrgIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
@@ -30,7 +31,7 @@ export interface ValidationWarning { code: WarningCode; line: number; params: Re
 export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined
   /** vault lookup for `system/nav` (E_NAV_DIR_MISSING); omitted = that check is skipped */ hasDir?: (dir: string) => boolean }
 
-export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'project-config', 'daily', 'review-week', 'review-month', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav', 'memory', 'bot-org', 'bot-profile', 'bot-memory']
+export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'project-config', 'daily', 'review-week', 'review-month', 'person', 'paper', 'note', 'html', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav', 'memory', 'bot-org', 'bot-profile', 'bot-memory']
 export const REQUIRED_KEYS = ['type', 'created']
 const DATE_KEYS = ['created', 'updated', 'date', 'due', 'deadline']
 
@@ -105,6 +106,9 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
   const out: Issue[] = []
   const gi = write && guideIssue(write.path, write.source, write.receipts, write.getBody)
   if (gi) out.push(gi)
+  if (write?.path && isHtmlDocPath(write.path)) {
+    return out
+  }
   const lines = body.split('\n')
   const fm = parseFrontmatter(body)
   let bodyStart = 0

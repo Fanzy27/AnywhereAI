@@ -23,6 +23,16 @@ test('native blocking question snapshot and one answer bridge to the real waterf
  const promise=requests.question({agent:{id:'root'},questions:[{id:'abort',question:'Pick'}],signal:abort.signal},()=>{})
  const rejected=assert.rejects(promise,{code:'ASK_ABORTED'});abort.abort();await rejected;assert.equal(requests.snapshot().length,0)
 })
+test('native question decline rejects with UserQuestionError ASK_CANCELLED and closes the pending card',async()=>{
+ const events:any[]=[],requests=new NativeRequests({emit:(e:any)=>events.push(e),owns:(id:string)=>id==='root'})
+ const promise=requests.question({agent:{id:'root'},questions:[{id:'q',question:'Pick',options:[{label:'Alpha'}]}]},()=>{throw new Error('unexpected delegate')})
+ const pending=requests.snapshot();assert.equal(pending.length,1)
+ const rejected=assert.rejects(promise,{name:'UserQuestionError',code:'ASK_CANCELLED'})
+ assert.equal(requests.answer('root',pending[0].requestId,{decision:'deny'}),true)
+ await rejected
+ assert.equal(requests.snapshot().length,0)
+ assert.equal(events.filter(e=>e.type==='request-closed').length,1)
+})
 test('native approval only grants the advertised once outcome, rejects always, aborts safely',async()=>{
  const requests=new NativeRequests({emit:()=>{},owns:()=>true}),abort=new AbortController()
  const granted=requests.approval({agent:{id:'root'},toolName:'write',signal:abort.signal},()=>{})

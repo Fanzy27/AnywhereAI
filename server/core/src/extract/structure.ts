@@ -5,7 +5,7 @@
  * todos — bounded and deterministic so prompt prefix caches stay intact when nothing changed.
  */
 import { createHash } from 'node:crypto'
-import { MEMORY_PATH, extractCuratedMemoryText } from '@anywhereai/docs'
+import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
@@ -276,19 +276,32 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
       if (mem) curatedMemory = mem
     }
 
-    const type = fmValue(r.head, 'type') ?? 'note'
+    const htmlDoc = isHtmlDocPath(r.path)
+    const type = htmlDoc ? 'html' : (fmValue(r.head, 'type') ?? 'note')
     const zone = zoneOf(r.path)
-    const status = fmValue(r.head, 'status') ?? undefined
+    const status = htmlDoc ? undefined : (fmValue(r.head, 'status') ?? undefined)
     const meta = isMetaDoc(r.path)
-    const headings = meta ? undefined : extractHeadings(r.head)
-    const summary = meta ? undefined : extractSummary(r.head)
-    const nextStep = meta ? undefined : extractNextStep(r.head, type)
-    const todos = meta ? { count: 0, samples: [] } : extractOpenTodos(r.head)
+    const headings = meta
+      ? undefined
+      : htmlDoc
+        ? extractHtmlHeadings(r.head, 6).map((h) => h.text)
+        : extractHeadings(r.head)
+    const summary = meta
+      ? undefined
+      : htmlDoc
+        ? (() => {
+            const plain = stripHtmlToText(r.head)
+            const first = plain.split('\n').map((l) => l.trim()).find((l) => l.length >= 4)
+            return first ? cleanInline(first, 96) : undefined
+          })()
+        : extractSummary(r.head)
+    const nextStep = meta || htmlDoc ? undefined : extractNextStep(r.head, type)
+    const todos = meta || htmlDoc ? { count: 0, samples: [] } : extractOpenTodos(r.head)
 
     docs.push({
       path: r.path,
       type,
-      title: titleOf(r.head),
+      title: htmlDoc ? extractHtmlTitle(r.head, r.path) : titleOf(r.head),
       revision: r.revision,
       updatedAt: r.updated_at,
       zone,
@@ -299,7 +312,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
       ...(todos.count > 0 ? { openTodos: todos.count, openTodoSamples: todos.samples } : {}),
     })
 
-    if (!meta && zone !== 'system') {
+    if (!meta && !htmlDoc && zone !== 'system') {
       const section = TODO_SECTIONS.find((s) => r.head.includes('\n' + s) || r.head.startsWith(s))
       if (section !== undefined) todoDocs.push({ path: r.path, section, revision: r.revision, openCount: todos.count, samples: todos.samples })
       else if (type === 'tasks') todoDocs.push({ path: r.path, section: TODO_SECTIONS[0], revision: r.revision, openCount: todos.count, samples: todos.samples })

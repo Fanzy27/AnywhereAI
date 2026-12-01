@@ -810,7 +810,16 @@ if (role === 'agent') {
       else if(message.method==='answer'){
         const r=requests.get(p.requestId)
         if(!r||r.sessionId!==nativeFor(p.platformSessionId))value=false
-        else{value=r.body.requestKind==='question'?await api('answer-question',{sessionId:r.sessionId,questionId:r.requestId,answer:questionAnswer(r,p.input)}):await api('approval-answer',{id:r.requestId,choice:p.input?.decision==='deny'?'reject':'allow'});requests.delete(r.requestId)}
+        else{
+          if(r.body.requestKind==='question'){
+            value=p.input?.decision==='deny'&&!p.input?.answers
+              ? await api('dismiss-question',{sessionId:r.sessionId})
+              : await api('answer-question',{sessionId:r.sessionId,questionId:r.requestId,answer:questionAnswer(r,p.input)})
+          }else{
+            value=await api('approval-answer',{id:r.requestId,choice:p.input?.decision==='deny'?'reject':'allow'})
+          }
+          requests.delete(r.requestId)
+        }
       }else if(message.method==='stop'){
         const held=bindings.get(p.platformSessionId)
         if(held?.pinned===true){

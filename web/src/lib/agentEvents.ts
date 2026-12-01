@@ -47,7 +47,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'approval.request'; requestId: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; /** protocol request kind; 'unknown' = a request type the web cannot answer */ requestKind?: string }
   | { t: 'approval.resolve'; requestId: string; decision: ApprovalDecision; message?: string }
   | { t: 'question.request'; requestId: string; questions: AgentQuestion[]; persistent?: boolean }
-  | { t: 'question.resolve'; requestId: string; answers: Record<string, string> }
+  | { t: 'question.resolve'; requestId: string; answers: Record<string, string>; declined?: boolean }
   | { t: 'usage'; used?: number; window?: number; tokens?: { input: number; output: number } }
   | { t: 'compaction'; status: 'started' | 'done' | 'failed' | 'cancelled' }
   | { t: 'notice'; tone: 'info' | 'warn' | 'error' | 'stopped' | 'overflow'; text?: string; code?: string }
@@ -78,7 +78,7 @@ export type TNode =
   | { k: 'tool'; id: string; name: string; kind: ToolKind; title?: string; server?: string; rawTool?: string; input?: unknown; status: 'running' | 'done' | 'failed' | 'stopped'; output?: string; outputTruncated?: boolean; outputBytes?: number; diff?: DiffFile[]; exitCode?: number; locations?: { path: string; line?: number }[]; at: number; endAt?: number; turn: number; /** args are still streaming (string, may be invalid JSON) */ inputPartial?: boolean }
   | { k: 'plan'; id: string; entries: PlanEntry[]; turn: number }
   | { k: 'approval'; id: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; requestKind?: string; state: 'pending' | ApprovalDecision | 'expired'; at: number; turn: number; reply?: string }
-  | { k: 'question'; id: string; questions: AgentQuestion[]; answers?: Record<string, string>; expired?: boolean; persistent?: boolean; at: number; turn: number }
+  | { k: 'question'; id: string; questions: AgentQuestion[]; answers?: Record<string, string>; declined?: boolean; expired?: boolean; persistent?: boolean; at: number; turn: number }
   | { k: 'compaction'; id: string; status: 'started' | 'done' | 'failed' | 'cancelled'; at: number }
   | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; at: number }
   | { k: 'retry'; id: string; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string; at: number }
@@ -537,7 +537,7 @@ class FlatFolder {
         if (this.pendingQuestions.size > 0) {
           for (const idx of [...this.pendingQuestions]) {
             const n = this.nodes[idx]
-            if (n && n.k === 'question' && !n.answers && !n.persistent) {
+            if (n && n.k === 'question' && !n.answers && !n.declined && !n.persistent) {
               this.nodes[idx] = { ...n, expired: true }
               this.pendingQuestions.delete(idx)
             }
@@ -650,7 +650,7 @@ class FlatFolder {
         const idx = this.getIdx('question', ev.requestId)
         if (idx !== undefined) {
           const cur = this.nodes[idx] as QuestionNode
-          this.nodes[idx] = { ...cur, answers: ev.answers }
+          this.nodes[idx] = { ...cur, ...(ev.declined ? { declined: true } : { answers: ev.answers }) }
           this.pendingQuestions.delete(idx)
         }
         break
@@ -774,7 +774,7 @@ class FlatFolder {
     let pendingQuestionIdx = -1
     for (const idx of this.pendingQuestions) {
       const n = this.nodes[idx]
-      if (!n || n.k !== 'question' || n.answers || n.expired) continue
+      if (!n || n.k !== 'question' || n.answers || n.declined || n.expired) continue
       if (idx > pendingQuestionIdx) { pendingQuestionIdx = idx; pendingQuestion = n }
     }
     const state = this.explicit ?? (pendingApproval || pendingQuestion ? 'waiting_user' : this.running ? 'running' : 'idle')

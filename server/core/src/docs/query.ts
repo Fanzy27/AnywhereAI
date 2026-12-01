@@ -1,4 +1,5 @@
 /** Read-only document helpers. All SQL parameterised. Own work. */
+import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { DocQ as Queryable } from './types.ts'
 import type { DocRow } from './types.ts'
 import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embeddings.ts'
@@ -116,7 +117,8 @@ async function lexicalSearch(
   const ftsFilter = filterClause(1, o)
   const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
   const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }>(
-    `SELECT path, revision, lang, ts_rank(fts, query)::float8 AS rank, ts_headline('simple', body, query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
+    `SELECT path, revision, lang, ts_rank(fts, query)::float8 AS rank,
+            ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
        FROM documents, plainto_tsquery('simple', $1) AS query WHERE fts @@ query ${ftsFilter.sql} ORDER BY rank DESC, path COLLATE "C" LIMIT $${String(ftsArgs.length)}`,
     ftsArgs,
   )
@@ -155,7 +157,7 @@ async function lexicalSearch(
       rank: 0,
       score: 0,
       matchedBy: ['substring'],
-      snippet: snippetOf(r.body, text),
+      snippet: snippetOf(isHtmlDocPath(r.path) ? stripHtmlToText(r.body) : r.body, text),
     })),
   }
 }
@@ -264,7 +266,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
         path: v.path,
         revision: v.revision,
         lang: v.lang,
-        snippet: snippetOf(v.body, text),
+        snippet: snippetOf(isHtmlDocPath(v.path) ? stripHtmlToText(v.body) : v.body, text),
         rrf: vecTerm,
         matchedBy: ['vector'],
         vectorScore: v.vscore,

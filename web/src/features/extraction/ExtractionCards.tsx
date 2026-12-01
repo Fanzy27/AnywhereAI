@@ -6,7 +6,7 @@
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { CheckSquare, ExternalLink, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
+import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -17,7 +17,7 @@ import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
   visibleDedupeHits,
-  type Acceptance, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
+  type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
   type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
@@ -34,14 +34,16 @@ import { docSync } from '../live/docSync'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
+import { isHtmlDocPath } from '../../pages/docs/docMedia'
 import './extraction.css'
 
-export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, onOpenFile, onOpenLink, onPreviewImage, activeFileKey, selectedIds, onToggleSelect, isEligible }: {
+export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, onPreviewDoc, onOpenFile, onOpenLink, onPreviewImage, activeFileKey, selectedIds, onToggleSelect, isEligible }: {
   data: ExtractionInboxData
   refresh: () => Promise<void>
   onOpenSession?: (sessionId: string) => void
   onOpenProject?: (projectId: string) => void
   onOpenDoc?: (docPath: string) => void
+  onPreviewDoc?: (doc: AcceptanceDocLink) => void
   onOpenFile?: (file: AcceptanceFileLink) => void
   onOpenLink?: (url: string) => void
   onPreviewImage?: (image: AcceptanceImage, resolvedSrc?: string) => void
@@ -83,6 +85,7 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
                 onOpenProject={onOpenProject}
                 onOpenSession={onOpenSession}
                 onOpenDoc={onOpenDoc}
+                onPreviewDoc={onPreviewDoc}
                 onOpenFile={onOpenFile}
                 onOpenLink={onOpenLink}
                 onPreviewImage={onPreviewImage}
@@ -103,10 +106,12 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
                 onOpenProject={onOpenProject}
                 onOpenSession={onOpenSession}
                 onOpenDoc={onOpenDoc}
+                onPreviewDoc={onPreviewDoc}
                 onOpenFile={onOpenFile}
                 onOpenLink={onOpenLink}
                 onPreviewImage={onPreviewImage}
                 activeFileKey={activeFileKey}
+                emphasized
               />
             </div>
           ))}
@@ -875,8 +880,8 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
 }
 
 /* ---------------- delivery acceptance & unified blocker/user-input card ---------------- */
-const SUMMARY_CLAMP = 280
-const CONTEXT_CLAMP = 280
+const SUMMARY_CLAMP = 1400
+const CONTEXT_CLAMP = 1400
 
 function linkDisplayLabel(url: string, explicitTitle?: string): string {
   if (explicitTitle?.trim()) return explicitTitle.trim()
@@ -1018,22 +1023,26 @@ export function AcceptanceCard({
   onOpenProject,
   onOpenSession,
   onOpenDoc,
+  onPreviewDoc,
   onOpenFile,
   onOpenLink,
   onPreviewImage,
   activeFileKey,
   emphasized,
+  stickyDock,
 }: {
   acceptance: Acceptance
   onChanged: () => Promise<void>
   onOpenProject?: (projectId: string) => void
   onOpenSession?: (sessionId: string) => void
   onOpenDoc?: (docPath: string) => void
+  onPreviewDoc?: (doc: AcceptanceDocLink) => void
   onOpenFile?: (file: AcceptanceFileLink) => void
   onOpenLink?: (url: string) => void
   onPreviewImage?: (image: AcceptanceImage, resolvedSrc?: string) => void
   activeFileKey?: string | null
   emphasized?: boolean
+  stickyDock?: boolean
 }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
@@ -1043,6 +1052,7 @@ export function AcceptanceCard({
   const isBlocker = acceptance.cardKind === 'blocker'
   const [expanded, setExpanded] = useState(false)
   const [contextExpanded, setContextExpanded] = useState(false)
+  const [linksOpen, setLinksOpen] = useState(false)
   const [rejecting, setRejecting] = useState(false)
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null)
   const [note, setNote] = useState('')
@@ -1068,7 +1078,7 @@ export function AcceptanceCard({
   const allowCustomInput = acceptance.allowCustomInput !== false
   const sensitiveInput = acceptance.sensitiveInput === true
   const criteria = acceptance.criteria ?? []
-  const summary = acceptance.summary ?? ''
+  const summary = acceptance.summary?.trim() ?? ''
   const long = summary.length > SUMMARY_CLAMP
   const shown = expanded || !long ? summary : `${summary.slice(0, SUMMARY_CLAMP)}…`
   const linkedTodos = acceptance.todos ?? []
@@ -1080,6 +1090,10 @@ export function AcceptanceCard({
   const hasNewAgentReply = latestReply?.by === 'agent'
 
   // Combine explicit linked docs (+ project doc as a fallback when no explicit docs were attached)
+  const htmlDocs = useMemo(
+    () => (acceptance.docs ?? []).filter((d) => isHtmlDocPath(d.path)),
+    [acceptance.docs],
+  )
   const docLinks = useMemo(() => {
     const list = [...(acceptance.docs ?? [])]
     const fallbackDoc = acceptance.projectDocPath ?? linkedProject?.docPath ?? undefined
@@ -1089,12 +1103,12 @@ export function AcceptanceCard({
     return list
   }, [acceptance.docs, acceptance.projectDocPath, linkedProject?.docPath, projectName])
 
-  const hasContextLinks = Boolean(
-    (acceptance.projectId && onOpenProject)
-    || (acceptance.sessionId && onOpenSession)
-    || (acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession)
-    || (docLinks.length > 0 && onOpenDoc),
-  )
+  const contextLinkCount =
+    (acceptance.projectId && onOpenProject ? 1 : 0)
+    + (acceptance.sessionId && onOpenSession ? 1 : 0)
+    + (acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession ? 1 : 0)
+    + (onOpenDoc ? docLinks.length : 0)
+    + (!isBlocker ? linkedTodos.length : 0)
 
   const blockerNeedsValue = isBlocker && (
     options.length > 0
@@ -1145,420 +1159,491 @@ export function AcceptanceCard({
   return (
     <Card
       as="article"
-      className="ext-card"
+      className={cx('ext-card ext-acc', stickyDock && 'is-sticky-dock')}
       aria-label={cardTitle}
       data-testid={isBlocker ? `blocker-card-${acceptance.id}` : `acceptance-card-${acceptance.id}`}
       data-card-id={acceptance.id}
       data-card-kind={isBlocker ? 'blocker' : 'acceptance'}
     >
-      <div className="ext-meta">
-        {isBlocker && <span className="ext-se-dot" aria-hidden />}
-        <span className="ext-kind">{t(isBlocker ? 'inbox.extract.group.blockers' : 'inbox.extract.group.acceptances')}</span>
-        {isBlocker && (
-          <span className="ext-low">{t(`inbox.extract.blocker.kind.${acceptance.blockerKind ?? 'input'}`)}</span>
-        )}
-        <span>{t('inbox.extract.acceptance.fromOwner', { owner: ownerLabel })}</span>
-        {hasNewAgentReply && (
-          <span className="ext-agent-badge" data-testid={`agent-replied-badge-${acceptance.id}`}>
-            {t('inbox.extract.acceptance.newAgentReply', { owner: ownerLabel })}
-          </span>
-        )}
-        {!isBlocker && acceptance.proposalId && <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>}
-        <span className="ext-time">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
-      </div>
-      <h3 className="ext-title">{cardTitle}</h3>
+      {/* Minimal single-row meta header + collapsible linked-context drawer */}
+      <header className="ext-acc-header">
+        <div className="ext-acc-meta">
+          <div className="ext-acc-meta-main">
+            {isBlocker && <span className="ext-se-dot" aria-hidden />}
+            <span className="ext-acc-owner">{ownerLabel}</span>
+            <span className="ext-acc-dot" aria-hidden>·</span>
+            <span className="ext-acc-rel">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
+            {isBlocker && (
+              <span className="ext-low">{t(`inbox.extract.blocker.kind.${acceptance.blockerKind ?? 'input'}`)}</span>
+            )}
+            {hasNewAgentReply && (
+              <span className="ext-agent-badge" data-testid={`agent-replied-badge-${acceptance.id}`}>
+                {t('inbox.extract.acceptance.repliedBadge')}
+              </span>
+            )}
+            {!isBlocker && acceptance.proposalId && (
+              <span className="ext-acc-proposal">{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>
+            )}
+          </div>
+          {contextLinkCount > 0 && (
+            <button
+              type="button"
+              className={cx('ext-acc-ctx-toggle', linksOpen && 'is-open')}
+              aria-expanded={linksOpen}
+              onClick={() => setLinksOpen((v) => !v)}
+            >
+              <span>{t('inbox.extract.acceptance.linkedCount', { n: contextLinkCount })}</span>
+              <ChevronDown size={13} aria-hidden />
+            </button>
+          )}
+        </div>
 
-      {hasContextLinks && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.acceptance.links')}</div>
-          <div className="ext-chips">
-            {acceptance.projectId && onOpenProject && (
-              <button
-                type="button"
-                className="ext-ctx-chip"
-                onClick={() => onOpenProject(acceptance.projectId!)}
-              >
-                <Folder size={13} aria-hidden />
-                <span>{t('inbox.extract.acceptance.openProject', { name: projectName ?? shortId(acceptance.projectId) })}</span>
-              </button>
-            )}
-            {acceptance.sessionId && onOpenSession && (
-              <button
-                type="button"
-                className="ext-ctx-chip"
-                onClick={() => onOpenSession(acceptance.sessionId!)}
-              >
-                <MessageSquare size={13} aria-hidden />
-                <span>{t('inbox.extract.acceptance.openSession', { title: acceptance.sessionTitle?.trim() || shortId(acceptance.sessionId) })}</span>
-              </button>
-            )}
-            {acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession && (
-              <button
-                type="button"
-                className="ext-ctx-chip"
-                onClick={() => onOpenSession(acceptance.ownerSessionId!)}
-              >
-                <MessageSquare size={13} aria-hidden />
-                <span>{t('inbox.extract.acceptance.openOwnerSession', { owner: ownerLabel })}</span>
-              </button>
-            )}
-            {onOpenDoc && docLinks.map((doc) => {
-              const label = doc.title?.trim() || doc.path.split('/').pop() || doc.path
-              return (
+        {linksOpen && contextLinkCount > 0 && (
+          <div className="ext-acc-ctx-drawer">
+            <div className="ext-chips">
+              {acceptance.projectId && onOpenProject && (
                 <button
-                  key={doc.path}
                   type="button"
                   className="ext-ctx-chip"
-                  title={doc.path}
-                  onClick={() => onOpenDoc(doc.path)}
+                  onClick={() => onOpenProject(acceptance.projectId!)}
                 >
-                  <FileText size={13} aria-hidden />
-                  <span>{t('inbox.extract.acceptance.openDoc', { title: label })}</span>
+                  <Folder size={13} aria-hidden />
+                  <span>{t('inbox.extract.acceptance.openProject', { name: projectName ?? shortId(acceptance.projectId) })}</span>
                 </button>
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {!isBlocker && linkedTodos.length > 0 && (
-        <div className="ext-block" data-testid={`acceptance-todos-${acceptance.id}`}>
-          <div className="eyebrow">{t('inbox.extract.acceptance.linkedTodos')}</div>
-          <div className="ext-todo-list">
-            {linkedTodos.map((td) => (
-              <button
-                key={td.todoId}
-                type="button"
-                className="ext-todo-chip"
-                disabled={!onOpenDoc}
-                title={td.docPath}
-                onClick={() => onOpenDoc?.(td.docPath)}
-              >
-                <CheckSquare size={13} aria-hidden />
-                <span>{td.text?.trim() || td.todoId}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {linkedFiles.length > 0 && (
-        <div className="ext-block" data-testid={`acceptance-files-${acceptance.id}`}>
-          <div className="eyebrow">{t('inbox.extract.acceptance.files')}</div>
-          <div className="ext-file-list">
-            {linkedFiles.map((f) => {
-              const dev = deviceById.get(f.deviceId)
-              const devName = f.deviceName ?? dev?.name ?? f.deviceId
-              const devOnline = dev ? dev.state !== 'offline' : true
-              const fileKey = openFileKey({ path: f.path, deviceId: f.deviceId })
-              const isOpen = activeFileKey === fileKey
-              const label = f.title?.trim() || baseName(f.path)
-              return (
+              )}
+              {acceptance.sessionId && onOpenSession && (
                 <button
-                  key={fileKey}
                   type="button"
-                  data-testid="acceptance-file-item"
-                  data-file-path={f.path}
-                  data-device-id={f.deviceId}
-                  aria-current={isOpen ? 'true' : undefined}
-                  title={`${devName} · ${f.path}`}
-                  className={cx('ext-file-row', isOpen && 'is-active')}
-                  onClick={() => onOpenFile?.({ ...f, deviceName: devName })}
+                  className="ext-ctx-chip"
+                  onClick={() => onOpenSession(acceptance.sessionId!)}
                 >
-                  <FileTypeIcon name={baseName(f.path)} size={15} />
-                  <span className="ext-file-main">
-                    <span className="ext-file-top">
-                      <span className="ext-file-title">{label}</span>
-                      <span className={cx('ext-file-dev', !devOnline && 'is-offline')}>
-                        {devName}
-                        {!devOnline ? ` · ${t('inbox.extract.acceptance.deviceOffline')}` : ''}
-                      </span>
-                    </span>
-                    <span className="ext-file-path">{f.path}</span>
-                    {f.description && <span className="ext-file-desc">{f.description}</span>}
-                  </span>
+                  <MessageSquare size={13} aria-hidden />
+                  <span>{t('inbox.extract.acceptance.openSession', { title: acceptance.sessionTitle?.trim() || shortId(acceptance.sessionId) })}</span>
                 </button>
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {linkedUrls.length > 0 && (
-        <div className="ext-block" data-testid={`acceptance-links-${acceptance.id}`}>
-          <div className="eyebrow">{t('inbox.extract.acceptance.linksSection')}</div>
-          <div className="ext-url-list">
-            {linkedUrls.map((l) => {
-              const label = linkDisplayLabel(l.url, l.title)
-              return (
-                <div key={l.url} className="ext-url-wrap">
-                  <a
-                    href={l.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-testid="acceptance-link-item"
-                    className="ext-url-row"
-                    title={l.url}
-                    onClick={(e) => {
-                      if (onOpenLink) {
-                        e.preventDefault()
-                        onOpenLink(l.url)
-                      }
-                    }}
+              )}
+              {acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession && (
+                <button
+                  type="button"
+                  className="ext-ctx-chip"
+                  onClick={() => onOpenSession(acceptance.ownerSessionId!)}
+                >
+                  <MessageSquare size={13} aria-hidden />
+                  <span>{t('inbox.extract.acceptance.openOwnerSession', { owner: ownerLabel })}</span>
+                </button>
+              )}
+              {(onOpenDoc || onPreviewDoc) && docLinks.map((doc) => {
+                const label = doc.title?.trim() || doc.path.split('/').pop() || doc.path
+                const isHtml = isHtmlDocPath(doc.path)
+                return (
+                  <button
+                    key={doc.path}
+                    type="button"
+                    className="ext-ctx-chip"
+                    title={doc.path}
+                    onClick={() => (isHtml && onPreviewDoc ? onPreviewDoc(doc) : onOpenDoc?.(doc.path))}
                   >
-                    <Globe size={14} aria-hidden />
-                    <span className="ext-url-main">
-                      <span className="ext-url-title">{label}</span>
-                      <span className="ext-url-href">{l.url}</span>
-                      {l.description && <span className="ext-file-desc">{l.description}</span>}
-                    </span>
-                    <ExternalLink size={12} className="ext-url-ic" aria-hidden />
-                  </a>
-                  {onOpenLink && (
+                    {isHtml ? <FileCode2 size={13} aria-hidden /> : <FileText size={13} aria-hidden />}
+                    <span>{t('inbox.extract.acceptance.openDoc', { title: label })}</span>
+                  </button>
+                )
+              })}
+            </div>
+            {!isBlocker && linkedTodos.length > 0 && (
+              <div className="ext-acc-drawer-todos" data-testid={`acceptance-todos-${acceptance.id}`}>
+                <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.linkedTodos')}</div>
+                <div className="ext-todo-list">
+                  {linkedTodos.map((td) => (
                     <button
+                      key={td.todoId}
                       type="button"
-                      className="ext-url-ext-btn"
-                      aria-label={t('inbox.extract.acceptance.openExternalLink')}
-                      title={t('inbox.extract.acceptance.openExternalLink')}
-                      onClick={() => openExternal(l.url)}
+                      className="ext-todo-chip"
+                      disabled={!onOpenDoc}
+                      title={td.docPath}
+                      onClick={() => onOpenDoc?.(td.docPath)}
                     >
-                      <ExternalLink size={13} aria-hidden />
+                      <CheckSquare size={13} aria-hidden />
+                      <span>{td.text?.trim() || td.todoId}</span>
                     </button>
-                  )}
+                  ))}
                 </div>
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {linkedImages.length > 0 && (
-        <div className="ext-block" data-testid={`acceptance-images-${acceptance.id}`}>
-          <div className="eyebrow">{t('inbox.extract.acceptance.images')}</div>
-          <div className="ext-img-grid">
-            {linkedImages.map((img, idx) => {
-              const dev = img.deviceId ? deviceById.get(img.deviceId) : undefined
-              const devOnline = dev ? dev.state !== 'offline' : true
-              const devName = img.deviceName ?? dev?.name
-              const key = img.deviceId && img.path
-                ? `dev:${img.deviceId}:${img.path}`
-                : img.attachmentId
-                  ? `att:${img.attachmentId}`
-                  : `url:${img.url ?? String(idx)}`
-              return (
-                <AcceptanceImageThumb
-                  key={key}
-                  image={img}
-                  deviceOnline={devOnline}
-                  deviceName={devName}
-                  onPreview={onPreviewImage}
-                />
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {contextText !== '' && (
-        <div className="ext-block">
-          <div className="eyebrow">{t(isBlocker ? 'inbox.extract.blocker.stuckAt' : 'inbox.extract.acceptance.context')}</div>
-          <p className="ext-summary" style={{ whiteSpace: 'pre-wrap' }}>{contextShown}</p>
-          {contextLong && (
-            <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
-              {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
-            </button>
-          )}
-        </div>
-      )}
-
-      {isBlocker && actionNeededText !== '' && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.blocker.actionNeeded')}</div>
-          <p className="ext-blocker-need">{actionNeededText}</p>
-        </div>
-      )}
-
-      {isBlocker && usageHintText !== '' && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.blocker.usageHint')}</div>
-          <p className="ext-summary" style={{ whiteSpace: 'pre-wrap' }}>{usageHintText}</p>
-        </div>
-      )}
-
-      {isBlocker && options.length > 0 && !rejecting && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.blocker.options')}</div>
-          <div className="ext-opt-list" role="radiogroup" aria-label={t('inbox.extract.blocker.options')}>
-            {options.map((opt) => {
-              const selected = selectedOptionId === opt.id
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={busy !== null}
-                  data-testid={`blocker-opt-${opt.id}`}
-                  className={cx('ext-opt-btn', selected && 'is-selected')}
-                  onClick={() => {
-                    setSelectedOptionId((cur) => (cur === opt.id && allowCustomInput ? null : opt.id))
-                    if (error === 'E_VALIDATION_BLOCKER') setError(null)
-                  }}
-                >
-                  <strong>{opt.label}</strong>
-                  {opt.hint && <span>{opt.hint}</span>}
-                </button>
-              )
-            })}
-          </div>
-        </div>
-      )}
-
-      {!isBlocker && criteria.length > 0 && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.acceptance.criteria')}</div>
-          <ul className="ext-list">{criteria.map((c, i) => <li key={i}>{c}</li>)}</ul>
-        </div>
-      )}
-
-      {!isBlocker && (
-        <div className="ext-block">
-          <div className="eyebrow">{t('inbox.extract.acceptance.result')}</div>
-          {summary
-            ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')} style={{ whiteSpace: 'pre-wrap' }}>{shown}</p>
-            : <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>}
-          {long && (
-            <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-              {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
-            </button>
-          )}
-        </div>
-      )}
-
-      {replies.length > 0 && (
-        <div className="ext-block" data-testid={`card-replies-${acceptance.id}`}>
-          <div className="eyebrow">{t('inbox.extract.acceptance.replies')}</div>
-          <div className="ext-replies">
-            {replies.map((rep) => (
-              <div key={rep.id} className={cx('ext-reply-row', rep.by === 'user' ? 'is-user' : 'is-agent')}>
-                <div className="ext-reply-head">
-                  <span>
-                    {rep.by === 'user'
-                      ? t('inbox.extract.acceptance.replyByUser')
-                      : t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
-                  </span>
-                  <span className="ext-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
-                </div>
-                <p className="ext-reply-body">{rep.text}</p>
               </div>
+            )}
+          </div>
+        )}
+
+        <h3 className="ext-title">{cardTitle}</h3>
+      </header>
+
+      {/* ZONE 1: Full Agent-Written Report — borderless calm prose, 100% preserved */}
+      <div className="ext-acc-report">
+        {isBlocker ? (
+          <>
+            {actionNeededText !== '' && (
+              <p className="ext-blocker-need">{actionNeededText}</p>
+            )}
+            {contextText !== '' && (
+              <div className="ext-acc-sec">
+                <div className="ext-acc-sec-h">{t('inbox.extract.blocker.stuckAt')}</div>
+                <p className="ext-acc-prose">{contextShown}</p>
+                {contextLong && (
+                  <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
+                    {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+                  </button>
+                )}
+              </div>
+            )}
+            {usageHintText !== '' && (
+              <div className="ext-acc-sec">
+                <div className="ext-acc-sec-h">{t('inbox.extract.blocker.usageHint')}</div>
+                <p className="ext-acc-prose is-muted">{usageHintText}</p>
+              </div>
+            )}
+            {options.length > 0 && !rejecting && (
+              <div className="ext-acc-sec">
+                <div className="ext-acc-sec-h">{t('inbox.extract.blocker.options')}</div>
+                <div className="ext-opt-list" role="radiogroup" aria-label={t('inbox.extract.blocker.options')}>
+                  {options.map((opt) => {
+                    const selected = selectedOptionId === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        disabled={busy !== null}
+                        data-testid={`blocker-opt-${opt.id}`}
+                        className={cx('ext-opt-btn', selected && 'is-selected')}
+                        onClick={() => {
+                          setSelectedOptionId((cur) => (cur === opt.id && allowCustomInput ? null : opt.id))
+                          if (error === 'E_VALIDATION_BLOCKER') setError(null)
+                        }}
+                      >
+                        <strong>{opt.label}</strong>
+                        {opt.hint && <span>{opt.hint}</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {summary !== '' ? (
+              <div className="ext-acc-sec">
+                <p className="ext-acc-prose">{shown}</p>
+                {long && (
+                  <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+                    {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+                  </button>
+                )}
+              </div>
+            ) : contextText === '' ? (
+              <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>
+            ) : null}
+
+            {contextText !== '' && (
+              <div className="ext-acc-sec">
+                {summary !== '' && <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.context')}</div>}
+                <p className="ext-acc-prose">{contextShown}</p>
+                {contextLong && (
+                  <button type="button" className="ext-link" aria-expanded={contextExpanded} onClick={() => setContextExpanded(!contextExpanded)}>
+                    {contextExpanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {criteria.length > 0 && (
+              <div className="ext-acc-sec">
+                <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.criteria')}</div>
+                <ul className="ext-acc-criteria">
+                  {criteria.map((c, i) => <li key={i}>{c}</li>)}
+                </ul>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Compact Attachment Chips (replaces tall multi-line path cards; full path & description live in preview pane) */}
+        {(linkedFiles.length > 0 || htmlDocs.length > 0) && (
+          <div className="ext-acc-sec" data-testid={`acceptance-files-${acceptance.id}`}>
+            <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.filesCount', { n: linkedFiles.length + htmlDocs.length })}</div>
+            <div className="ext-acc-att-strip">
+              {htmlDocs.map((doc) => {
+                const label = doc.title?.trim() || baseName(doc.path)
+                return (
+                  <button
+                    key={`doc:${doc.path}`}
+                    type="button"
+                    data-testid="acceptance-html-doc-item"
+                    data-doc-path={doc.path}
+                    title={doc.path}
+                    className="ext-acc-att-chip"
+                    onClick={() => (onPreviewDoc ? onPreviewDoc(doc) : onOpenDoc?.(doc.path))}
+                  >
+                    <FileCode2 size={14} aria-hidden />
+                    <span className="ext-acc-att-label">{label}</span>
+                  </button>
+                )
+              })}
+              {linkedFiles.map((f) => {
+                const dev = deviceById.get(f.deviceId)
+                const devName = f.deviceName ?? dev?.name ?? f.deviceId
+                const devOnline = dev ? dev.state !== 'offline' : true
+                const fileKey = openFileKey({ path: f.path, deviceId: f.deviceId })
+                const isOpen = activeFileKey === fileKey
+                const label = f.title?.trim() || baseName(f.path)
+                const tip = [
+                  `${devName}${!devOnline ? ` (${t('inbox.extract.acceptance.deviceOffline')})` : ''} · ${f.path}`,
+                  f.description?.trim(),
+                ].filter(Boolean).join('\n')
+                return (
+                  <button
+                    key={fileKey}
+                    type="button"
+                    data-testid="acceptance-file-item"
+                    data-file-path={f.path}
+                    data-device-id={f.deviceId}
+                    aria-current={isOpen ? 'true' : undefined}
+                    title={tip}
+                    className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
+                    onClick={() => onOpenFile?.({ ...f, deviceName: devName })}
+                  >
+                    <FileTypeIcon name={baseName(f.path)} size={14} />
+                    <span className="ext-acc-att-label">{label}</span>
+                    {!devOnline && <span className="ext-acc-off-dot" title={t('inbox.extract.acceptance.deviceOffline')} aria-hidden />}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {linkedUrls.length > 0 && (
+          <div className="ext-acc-sec" data-testid={`acceptance-links-${acceptance.id}`}>
+            <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.linksCount', { n: linkedUrls.length })}</div>
+            <div className="ext-acc-att-strip">
+              {linkedUrls.map((l) => {
+                const label = linkDisplayLabel(l.url, l.title)
+                const tip = [l.url, l.description?.trim()].filter(Boolean).join('\n')
+                return (
+                  <span key={l.url} className="ext-acc-url-chip-wrap">
+                    <a
+                      href={l.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="acceptance-link-item"
+                      className="ext-acc-att-chip"
+                      title={tip}
+                      onClick={(e) => {
+                        if (onOpenLink) {
+                          e.preventDefault()
+                          onOpenLink(l.url)
+                        }
+                      }}
+                    >
+                      <Globe size={13} aria-hidden />
+                      <span className="ext-acc-att-label">{label}</span>
+                      <ExternalLink size={11} className="ext-acc-att-ext" aria-hidden />
+                    </a>
+                    {onOpenLink && (
+                      <button
+                        type="button"
+                        className="ext-acc-url-ext"
+                        aria-label={t('inbox.extract.acceptance.openExternalLink')}
+                        title={t('inbox.extract.acceptance.openExternalLink')}
+                        onClick={() => openExternal(l.url)}
+                      >
+                        <ExternalLink size={12} aria-hidden />
+                      </button>
+                    )}
+                  </span>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {linkedImages.length > 0 && (
+          <div className="ext-acc-sec" data-testid={`acceptance-images-${acceptance.id}`}>
+            <div className="ext-acc-sec-h">{t('inbox.extract.acceptance.images')}</div>
+            <div className="ext-img-grid">
+              {linkedImages.map((img, idx) => {
+                const dev = img.deviceId ? deviceById.get(img.deviceId) : undefined
+                const devOnline = dev ? dev.state !== 'offline' : true
+                const devName = img.deviceName ?? dev?.name
+                const key = img.deviceId && img.path
+                  ? `dev:${img.deviceId}:${img.path}`
+                  : img.attachmentId
+                    ? `att:${img.attachmentId}`
+                    : `url:${img.url ?? String(idx)}`
+                return (
+                  <AcceptanceImageThumb
+                    key={key}
+                    image={img}
+                    deviceOnline={devOnline}
+                    deviceName={devName}
+                    onPreview={onPreviewImage}
+                  />
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {!isBlocker && linkedTodos.length > 0 && !linksOpen && (
+          <button type="button" className="ext-acc-todo-note" onClick={() => setLinksOpen(true)}>
+            <CheckSquare size={12} aria-hidden />
+            <span>{t('inbox.extract.acceptance.todosAutoNote', { n: linkedTodos.length })}</span>
+          </button>
+        )}
+      </div>
+
+      {/* ZONE 2: Full Chat-Style Reply Thread (ALL replies visible, zero heavy bordered cards) */}
+      {replies.length > 0 && (
+        <>
+          <hr className="ext-acc-divider" />
+          <div className="ext-acc-thread" data-testid={`card-replies-${acceptance.id}`} aria-label={t('inbox.extract.acceptance.replies')}>
+            {replies.map((rep) => (
+              rep.by === 'user' ? (
+                <div key={rep.id} className="ext-chat-turn is-user">
+                  <div className="ext-chat-bubble">{rep.text}</div>
+                  <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+                </div>
+              ) : (
+                <div key={rep.id} className="ext-chat-turn is-agent">
+                  <div className="ext-chat-head">
+                    <span className="ext-chat-who">
+                      {t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
+                    </span>
+                    <span className="ext-acc-dot" aria-hidden>·</span>
+                    <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+                  </div>
+                  <p className="ext-chat-agent-body">{rep.text}</p>
+                </div>
+              )
             ))}
           </div>
-        </div>
+        </>
       )}
 
-      {error && (
-        <p className="ext-error" role="alert">
-          {error === 'E_VALIDATION_REPLY'
-            ? t('inbox.extract.acceptance.replyRequired')
-            : error === 'E_VALIDATION_BLOCKER'
-              ? t('inbox.extract.blocker.inputRequired')
-              : t('inbox.extract.acceptance.error', { error: errText(t, error) })}
-        </p>
-      )}
+      {/* Sticky Chat-Style Composer & Decision Dock */}
+      <div className="ext-acc-dock">
+        {error && (
+          <p className="ext-error" role="alert">
+            {error === 'E_VALIDATION_REPLY'
+              ? t('inbox.extract.acceptance.replyRequired')
+              : error === 'E_VALIDATION_BLOCKER'
+                ? t('inbox.extract.blocker.inputRequired')
+                : t('inbox.extract.acceptance.error', { error: errText(t, error) })}
+          </p>
+        )}
 
-      {(!isBlocker || allowCustomInput || rejecting) && (
-        <div className="ext-note">
-          <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>
-            {isBlocker
-              ? t(
-                  rejecting
-                    ? 'inbox.extract.blocker.cancelReason'
-                    : sensitiveInput
-                      ? 'inbox.extract.blocker.sensitiveLabel'
-                      : options.length > 0
-                        ? 'inbox.extract.blocker.inputOptionalLabel'
-                        : 'inbox.extract.blocker.inputLabel',
-                )
-              : t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}
-          </label>
-          {isBlocker && sensitiveInput && !rejecting ? (
-            <>
-              <input
+        <div className="ext-acc-composer">
+          {(!isBlocker || allowCustomInput || rejecting) && (
+            isBlocker && sensitiveInput && !rejecting ? (
+              <div className="ext-acc-secret-wrap">
+                <input
+                  id={`ext-acc-note-${acceptance.id}`}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  data-testid={`blocker-sensitive-input-${acceptance.id}`}
+                  className="input ext-secret-input"
+                  placeholder={t('inbox.extract.blocker.sensitivePlaceholder')}
+                  value={note}
+                  disabled={busy !== null}
+                  onChange={(e) => {
+                    setNote(e.target.value)
+                    if (error === 'E_VALIDATION_BLOCKER' || error === 'E_VALIDATION_REPLY') setError(null)
+                  }}
+                />
+                <p className="ext-secret-hint"><Lock size={12} aria-hidden />{t('inbox.extract.blocker.sensitiveHint')}</p>
+              </div>
+            ) : (
+              <AutoGrowTextarea
                 id={`ext-acc-note-${acceptance.id}`}
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                data-testid={`blocker-sensitive-input-${acceptance.id}`}
-                className="input ext-secret-input"
-                placeholder={t('inbox.extract.blocker.sensitivePlaceholder')}
+                className="ext-acc-input"
+                minRows={1}
+                maxLength={2000}
+                aria-label={
+                  isBlocker
+                    ? t(rejecting ? 'inbox.extract.blocker.cancelReason' : 'inbox.extract.blocker.inputLabel')
+                    : t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')
+                }
+                placeholder={
+                  isBlocker
+                    ? t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.blocker.inputPlaceholder')
+                    : rejecting
+                      ? t('inbox.extract.acceptance.rejectReason')
+                      : t('inbox.extract.acceptance.composerPlaceholder', { owner: ownerLabel })
+                }
                 value={note}
                 disabled={busy !== null}
                 onChange={(e) => {
                   setNote(e.target.value)
-                  if (error === 'E_VALIDATION_BLOCKER' || error === 'E_VALIDATION_REPLY') setError(null)
+                  if (error === 'E_VALIDATION_REPLY' || error === 'E_VALIDATION_BLOCKER') setError(null)
+                }}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && note.trim() !== '' && !rejecting && !sensitiveInput) {
+                    e.preventDefault()
+                    void decide('reply')
+                  }
                 }}
               />
-              <p className="ext-secret-hint"><Lock size={12} aria-hidden />{t('inbox.extract.blocker.sensitiveHint')}</p>
-            </>
-          ) : (
-            <AutoGrowTextarea
-              id={`ext-acc-note-${acceptance.id}`}
-              className="input ext-reason"
-              minRows={2}
-              maxLength={2000}
-              placeholder={
-                isBlocker
-                  ? t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.blocker.inputPlaceholder')
-                  : t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')
-              }
-              value={note}
-              disabled={busy !== null}
-              onChange={(e) => {
-                setNote(e.target.value)
-                if (error === 'E_VALIDATION_REPLY' || error === 'E_VALIDATION_BLOCKER') setError(null)
-              }}
-            />
+            )
           )}
-        </div>
-      )}
 
-      {rejecting ? (
-        <div className="ext-actions">
-          <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>
-            {busy === 'reject' ? t('common.loading') : t(isBlocker ? 'inbox.extract.blocker.cancelConfirm' : 'inbox.extract.acceptance.rejectConfirm')}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(false)}>{t('common.cancel')}</Button>
-        </div>
-      ) : isBlocker ? (
-        <div className="ext-actions">
-          <Button
-            size="sm"
-            variant={emphasized ? 'primary' : 'secondary'}
-            disabled={busy !== null || (blockerNeedsValue && !selectedOptionId && note.trim() === '')}
-            onClick={() => void decide('accept')}
-          >
-            {busy === 'accept' ? t('common.loading') : t('inbox.extract.blocker.submit')}
-          </Button>
-          {allowCustomInput && !sensitiveInput && (
-            <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
-              {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.reply')}
-            </Button>
+          {rejecting ? (
+            <div className="ext-acc-dock-bar">
+              <div className="ext-acc-dock-left">
+                <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => void decide('reject')}>
+                  {busy === 'reject' ? t('common.loading') : t(isBlocker ? 'inbox.extract.blocker.cancelConfirm' : 'inbox.extract.acceptance.rejectConfirm')}
+                </Button>
+                <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(false)}>
+                  {t('common.cancel')}
+                </Button>
+              </div>
+            </div>
+          ) : isBlocker ? (
+            <div className="ext-acc-dock-bar">
+              <div className="ext-acc-dock-left">
+                <Button
+                  size="sm"
+                  variant={emphasized ? 'primary' : 'secondary'}
+                  disabled={busy !== null || (blockerNeedsValue && !selectedOptionId && note.trim() === '')}
+                  onClick={() => void decide('accept')}
+                >
+                  {busy === 'accept' ? t('common.loading') : t('inbox.extract.blocker.submit')}
+                </Button>
+                <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>
+                  {t('inbox.extract.blocker.cancel')}
+                </Button>
+              </div>
+              {allowCustomInput && !sensitiveInput && (
+                <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
+                  {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.sendReply')}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="ext-acc-dock-bar">
+              <div className="ext-acc-dock-left">
+                <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('accept')}>
+                  {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
+                </Button>
+                <Button size="sm" variant="ghost" className="ext-acc-reject-btn" disabled={busy !== null} onClick={() => setRejecting(true)}>
+                  {t('inbox.extract.acceptance.reject')}
+                </Button>
+              </div>
+              <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
+                {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.sendReply')}
+              </Button>
+            </div>
           )}
-          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>
-            {t('inbox.extract.blocker.cancel')}
-          </Button>
         </div>
-      ) : (
-        <div className="ext-actions">
-          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('accept')}>
-            {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
-          </Button>
-          <Button size="sm" variant="secondary" disabled={busy !== null || note.trim() === ''} onClick={() => void decide('reply')}>
-            {busy === 'reply' ? t('common.loading') : t('inbox.extract.acceptance.reply')}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.acceptance.reject')}</Button>
-        </div>
-      )}
+      </div>
     </Card>
   )
 }

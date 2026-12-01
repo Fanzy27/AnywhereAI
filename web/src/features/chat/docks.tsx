@@ -31,13 +31,18 @@ export function ApprovalDock({ node, onDecide, disabledReason, ui }: {
 }
 
 /** `onAnswer(labels, ids)`: `labels` maps question id -> chosen option label (or free text); `ids` -> chosen option id (or free text). Demo uses labels, live mode ids. */
-export function QuestionDock({ node, onAnswer, disabledReason, ui }: {
+export function QuestionDock({ node, onAnswer, onDecline, disabledReason, ui }: {
   node: QuestionNode
   onAnswer: (labels: Record<string, string>, ids: Record<string, string>) => void
+  onDecline?: () => void
   disabledReason?: string
   ui?: DockUi
 }) {
-  const handlers: DecisionHandlers = { answer: (_node, labels, ids) => onAnswer(labels, ids), ui: () => ui }
+  const handlers: DecisionHandlers = {
+    answer: (_node, labels, ids) => onAnswer(labels, ids),
+    ...(onDecline ? { declineQuestion: () => onDecline() } : {}),
+    ui: () => ui,
+  }
   return <DecisionPanel item={{ kind: 'question', id: node.id, at: node.at, node }} surface="dock" handlers={handlers} disabledReason={disabledReason} />
 }
 

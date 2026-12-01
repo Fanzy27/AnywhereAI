@@ -10,6 +10,7 @@ const load = async (rel) => {
 const L = await load('../src/pages/docs/liveEdit.ts')
 const T = await load('../../packages/docs/src/mdTodos.ts')
 const LD = await load('../src/lib/api/docBackend.ts')
+const M = await load('../src/pages/docs/docMedia.ts')
 
 let n = 0
 const ok = (name, fn) => { fn(); n++; console.log('✓ ' + name) }
@@ -130,5 +131,48 @@ ok('isConcreteTargetPath rejects template placeholders and accepts concrete shar
   assert.equal(LD.isConcreteTargetPath('journal/2026/11/2026-11-28', 'journal/2026/11/2026-11-28'), false)
   assert.equal(LD.isConcreteTargetPath('', 'journal/bad'), false)
   assert.equal(LD.isConcreteTargetPath(undefined, 'journal/bad'), false)
+})
+ok('docMedia parses standard Markdown and Obsidian image embeds', () => {
+  assert.deepEqual(M.parseObsidianImageSpec('notes/assets/v3.png'), { target: 'notes/assets/v3.png' })
+  assert.deepEqual(M.parseObsidianImageSpec('notes/assets/v3.png|500'), { target: 'notes/assets/v3.png', width: 500 })
+  assert.deepEqual(M.parseObsidianImageSpec('notes/assets/v3.png|500x300'), { target: 'notes/assets/v3.png', width: 500, height: 300 })
+  assert.deepEqual(M.parseObsidianImageSpec('notes/assets/v3.png|深色截图|640'), { target: 'notes/assets/v3.png', alias: '深色截图', width: 640 })
+
+  const md = M.parseStandaloneImageLine('![v3 深色桌面截图|600](notes/assets/v3-dark-desktop-chat3.png "桌面端")')
+  assert.deepEqual(md, { src: 'notes/assets/v3-dark-desktop-chat3.png', alt: 'v3 深色桌面截图', title: '桌面端', width: 600, wikilink: false })
+
+  const wiki = M.parseStandaloneImageLine('![[notes/assets/v3-dark-desktop-chat3.png]]')
+  assert.deepEqual(wiki, { src: 'notes/assets/v3-dark-desktop-chat3.png', alt: '', wikilink: true })
+
+  // Non-image wikilink embeds must not be treated as standalone images
+  assert.equal(M.parseStandaloneImageLine('![[projects/alpha#goal]]'), null)
+  assert.equal(M.parseStandaloneImageLine('prefix ![a](x.png)'), null)
+})
+ok('docMedia classifies image sources and blocks unsafe schemes', () => {
+  assert.deepEqual(M.classifyImageSource('notes/assets/v3.png', 'notes/test'), { kind: 'vault', path: 'notes/assets/v3.png', fromDoc: 'notes/test' })
+  assert.deepEqual(M.classifyImageSource('./assets/v3.png', 'notes/test'), { kind: 'vault', path: 'notes/assets/v3.png', fromDoc: 'notes/test' })
+  assert.deepEqual(M.classifyImageSource('../assets/v3.png', 'notes/sub/test'), { kind: 'vault', path: 'notes/assets/v3.png', fromDoc: 'notes/sub/test' })
+  assert.equal(M.classifyImageSource('../../../etc/passwd', 'notes/test').kind, 'invalid')
+  assert.deepEqual(M.classifyImageSource('/api/v1/attachments/att_123', 'notes/test'), { kind: 'attachment', id: 'att_123', ref: '/api/v1/attachments/att_123' })
+  assert.deepEqual(M.classifyImageSource('/api/v1/docs/assets/notes/assets/v3.png', 'notes/test'), { kind: 'vault', path: 'notes/assets/v3.png', fromDoc: 'notes/test' })
+  assert.deepEqual(M.classifyImageSource('https://example.com/a.png'), { kind: 'external', url: 'https://example.com/a.png' })
+  assert.equal(M.classifyImageSource('data:image/png;base64,iVBORw0KGgo=').kind, 'data')
+  assert.equal(M.classifyImageSource('data:image/svg+xml;base64,PHN2Zz4=').kind, 'invalid')
+  assert.equal(M.classifyImageSource('data:text/html,<script>alert(1)</script>').kind, 'invalid')
+  assert.equal(M.classifyImageSource('javascript:alert(1)').kind, 'invalid')
+})
+ok('docMedia rewrites external HTML links while preserving internal #anchor links and inlines local imgs', () => {
+  const html = '<a href="#s11">TOC</a><a href="https://example.com">Ext</a><img src="notes/assets/a.png"><img src="https://cdn.example.com/b.png">'
+  const linked = M.rewriteHtmlExternalLinks(html)
+  assert.ok(linked.includes('<a href="#s11">TOC</a>'))
+  assert.ok(linked.includes('href="https://example.com" target="_blank" rel="noopener noreferrer"'))
+  assert.deepEqual(M.findHtmlLocalImgRefs(html, 'notes/plan.html'), ['notes/assets/a.png'])
+  const inlined = M.inlineHtmlImgDataUrls(linked, new Map([['notes/assets/a.png', 'data:image/png;base64,AAAA']]))
+  assert.ok(inlined.includes('<img src="data:image/png;base64,AAAA">'))
+  assert.ok(inlined.includes('<img src="https://cdn.example.com/b.png">'))
+})
+ok('liveEdit plainMap handles inline images and wikilink embeds', () => {
+  const p = L.plainMap('看图 ![截图](notes/assets/a.png) 和 ![[notes/assets/b.png|图B]] 结束')
+  assert.equal(p.plain, '看图 截图 和 图B 结束')
 })
 console.log(`live-edit: ${n} checks passed`)

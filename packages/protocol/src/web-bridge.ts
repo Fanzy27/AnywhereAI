@@ -281,16 +281,18 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'app_answered': {
         persistent.delete(e.requestId)
         const kind = pending.get(e.requestId); pending.delete(e.requestId)
+        const declined = e.decision === 'deny' || e.decision === 'cancelled'
         out.push(kind === 'question'
-          ? { t: 'question.resolve', requestId: e.requestId, answers: {}, by: 'auto', ...base }
+          ? { t: 'question.resolve', requestId: e.requestId, answers: {}, ...(declined ? { declined: true } : {}), by: 'auto', ...base }
           : { t: 'approval.resolve', requestId: e.requestId, decision: e.decision ?? 'unknown', by: 'auto', ...(e.optionId ? { optionId: e.optionId } : {}), ...base })
         settle(); break
       }
       case 'app_resolved': {
         persistent.delete(e.requestId)
         const kind = pending.get(e.requestId); pending.delete(e.requestId)
+        const declined = e.decision === 'deny'
         out.push(e.answers !== undefined || kind === 'question'
-          ? { t: 'question.resolve', requestId: e.requestId, answers: e.answers ?? {}, by: e.by, ...base }
+          ? { t: 'question.resolve', requestId: e.requestId, answers: e.answers ?? {}, ...(declined && e.answers === undefined ? { declined: true } : {}), by: e.by, ...base }
           : { t: 'approval.resolve', requestId: e.requestId, decision: e.decision ?? 'unknown', by: e.by, ...(e.optionId ? { optionId: e.optionId } : {}), ...(e.message ? { message: e.message } : {}), ...base })
         settle(); break
       }
@@ -378,7 +380,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
       ? one({ kind: 'app_answered', requestId: a.requestId, by: 'auto', decision: a.decision, ...(a.optionId ? { optionId: a.optionId } : {}) })
       : one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', decision: a.decision, ...(a.optionId ? { optionId: a.optionId } : {}) })
     case 'question.request': return one({ kind: 'app_request', requestId: a.requestId, type: 'question', requestKind: 'question', questions: a.questions, ...(a.persistent ? { persistent: true } : {}) })
-    case 'question.resolve': return one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', answers: a.answers })
+    case 'question.resolve': return one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', ...(a.declined ? { decision: 'deny' as const } : { answers: a.answers }) })
     case 'request.cancel': return one({ kind: 'app_request_cancelled', requestId: a.requestId })
     case 'usage': return one({ kind: 'usage', usage: { context: { tokens: a.used ?? null, contextWindow: a.window ?? null, percent: null }, ...(a.tokens ? { tokens: a.tokens } : {}) } })
     case 'compaction': return a.status === 'started' ? one({ kind: 'compaction_started' }) : one({ kind: 'compaction_ended', outcome: a.status === 'done' ? 'completed' : a.status === 'cancelled' ? 'aborted' : a.status })

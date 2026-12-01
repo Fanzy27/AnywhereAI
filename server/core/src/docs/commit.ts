@@ -7,7 +7,7 @@
  * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected (awaited) sink (docs/ does not import hub/).
  */
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
-import { requiredGuides, needsApproval, guideIssue, shardWarningOf, parseTodos, scanLines, splitTail, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
+import { requiredGuides, needsApproval, guideIssue, shardWarningOf, parseTodos, scanLines, splitTail, NAV_PATH, isHtmlDocPath, stripHtmlToText, type GuideReceipt } from '@anywhereai/docs'
 import { z } from 'zod'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -151,23 +151,25 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
             fix: 'ask the user to make this change (or use /customize-docs); write your content into a normal document instead' })
           continue
         }
-        if (coreRootOf(p) !== undefined) {
+        if (coreRootOf(p) !== undefined && !isHtmlDocPath(p)) {
           const before = cur.get(p)
           const was = before ? fmValue(before.body, 'type') : undefined
           const now = fmValue(w.body, 'type')
           if (was !== undefined && was !== now) add(p, 'C', { code: 'E_CORE_LOCKED', line: 1, params: { path: p, reason: 'type_change', from: was, to: now ?? '' },
             expected: `the type of "${p}" stays "${was}" (core document types are locked)`, fix: `keep \`type: ${was}\` in the frontmatter and change only the content` })
         }
-        const sh = shardIssueOf(p)
-        if (sh) add(p, 'C', { code: 'E_SHARD_PATH', line: 1, params: { path: p, expected: sh.expected, kind: sh.kind, legacy: sh.legacy ? 1 : 0 },
-          expected: sh.legacy ? `new journal documents use the sharded path "${sh.expected}" (the flat path is read-only legacy)` : `journal paths follow the date: ${sh.expected}`,
-          fix: `write the document at "${sh.expected}"` })
-        for (const ti of findAgentTodoDoneIssues(p, cur.get(p)?.body, w.body)) add(p, 'C', ti)
+        if (!isHtmlDocPath(p)) {
+          const sh = shardIssueOf(p)
+          if (sh) add(p, 'C', { code: 'E_SHARD_PATH', line: 1, params: { path: p, expected: sh.expected, kind: sh.kind, legacy: sh.legacy ? 1 : 0 },
+            expected: sh.legacy ? `new journal documents use the sharded path "${sh.expected}" (the flat path is read-only legacy)` : `journal paths follow the date: ${sh.expected}`,
+            fix: `write the document at "${sh.expected}"` })
+          for (const ti of findAgentTodoDoneIssues(p, cur.get(p)?.body, w.body)) add(p, 'C', ti)
+        }
       }
       for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
     } else {
       for (const w of input.writes) {
-        if (w.path.startsWith('journal/') || w.path.startsWith('calendar/')) {
+        if (!isHtmlDocPath(w.path) && (w.path.startsWith('journal/') || w.path.startsWith('calendar/'))) {
           const sw = shardWarningOf(w.path, w.body)
           if (sw) addWarn(w.path, sw)
         }
@@ -186,7 +188,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     }
 
     // X: `_module.md` field declarations. Validating tier only (hint tier is informational). Human + agent writes; `sync` writes only warn (spec §3.7) so they are not checked for blocking errors, though shard: warnings still apply.
-    const allDocsForMods = input.writes.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md')
+    const allDocsForMods = input.writes.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md' && !isHtmlDocPath(w.path))
     const pendingForMods = { writes: new Map(changed.map((w) => [w.path, w.body])), deletes: new Set(input.deletes.map((d) => d.path)) }
     const mods = allDocsForMods.length > 0 ? await loadModules(c, allDocsForMods.map((w) => w.path), pendingForMods) : new Map<string, ModuleDef | undefined>()
     for (const w of allDocsForMods) {
@@ -203,7 +205,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         if (coreRootOf(w.path) !== undefined && pm.def?.tier === 'validating') add(w.path, 'X', { code: 'E_MODULE_CORE_LOCKED', line: 1, params: { path: w.path },
           expected: 'a _module.md in a core directory only adds optional (hint-tier) fields', fix: 'remove `!`, values, min, max, int, unique and `## rules` from this file' })
       }
-      const docs = changed.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md')
+      const docs = changed.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md' && !isHtmlDocPath(w.path))
       const used = new Map<string, ModuleDef>()
       for (const w of docs) { const m = mods.get(w.path); if (m && m.tier === 'validating') used.set(m.path, m) }
       const clashes = new Map<string, Map<string, string>>()      // `${module}\0${field}` -> value -> existing path (outside this commit)
@@ -257,17 +259,19 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       const prev = before?.revision ?? lastRev.get(w.path) ?? 0
       const rev = prev + 1
       const hash = sha256hex(w.body)
+      const ftsText = isHtmlDocPath(w.path) ? stripHtmlToText(w.body) : w.body
+      const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(w.path) ? ftsText.slice(0, 65_536) : '')
       const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path)
       if (explicitAccess !== undefined) {
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)
            ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at, agent_access = EXCLUDED.agent_access`,
-          [w.path, input.session, input.lang, rev, w.body, hash, deps.tokenize?.(w.body) ?? '', now, explicitAccess])
+          [w.path, input.session, input.lang, rev, w.body, hash, tokenized, now, explicitAccess])
       } else {
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
            ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
-          [w.path, input.session, input.lang, rev, w.body, hash, deps.tokenize?.(w.body) ?? '', now])
+          [w.path, input.session, input.lang, rev, w.body, hash, tokenized, now])
       }
       await c.query(
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,

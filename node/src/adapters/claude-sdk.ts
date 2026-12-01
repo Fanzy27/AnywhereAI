@@ -1111,9 +1111,12 @@ export class ClaudeSdkSession implements AdapterSession {
       })
     } else {
       const reason = input.message?.trim()
+      const isQuestion = entry.toolName === 'AskUserQuestion'
       entry.resolve({
         behavior: 'deny',
-        message: reason ? `User denied tool call: ${reason}` : 'User denied tool call',
+        message: isQuestion
+          ? (reason ? `User declined to answer the question: ${reason}` : 'User declined to answer the question')
+          : (reason ? `User denied tool call: ${reason}` : 'User denied tool call'),
         decisionClassification: 'user_reject',
       })
     }

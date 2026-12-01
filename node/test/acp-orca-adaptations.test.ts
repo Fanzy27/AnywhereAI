@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -18,7 +18,9 @@ import {
   readGrokModelCatalog,
   resolveAntigravityWireModel,
   stripAnsiAndSpinner,
+  type RemoteSpawnTransport,
 } from '../src/adapters/index.ts'
+import { spawnSupervisedProcess } from '../src/runtime/supervisor.ts'
 
 test('stripAnsiAndSpinner and parseAgyModelListing parse agy models output and group efforts cleanly', () => {
   const raw = [
@@ -534,6 +536,407 @@ rl.on('line', (line) => {
     await s.answer(q2.requestId, { decision: 'allow_once', optionId: 'pg' })
 
     await s.close()
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('discardAgyListingSession supports remote SSH cleanup with strict validation', async () => {
+  const execCalls: Array<{ command: string; args?: string[] }> = []
+  const remote: RemoteSpawnTransport = {
+    id: 'mock-ssh',
+    label: 'mock-ssh',
+    spawn: () => { throw new Error('unused') },
+    which: async () => undefined,
+    exec: async (opts) => {
+      execCalls.push({ command: opts.command, ...(opts.args ? { args: opts.args } : {}) })
+      return { code: 0, stdout: '', stderr: '' }
+    },
+  }
+  const sid = 'f6d82dbf-1cfe-4d02-9861-2486ebbb32e4'
+  await discardAgyListingSession({
+    sessionId: sid,
+    homeDir: '/home/dev',
+    env: { AGY_APP_DATA_DIR: 'antigravity' },
+    remote,
+  })
+  assert.equal(execCalls.length, 1)
+  assert.equal(execCalls[0]?.command, '/bin/sh')
+  assert.equal(execCalls[0]?.args?.[0], '-c')
+  const script = execCalls[0]?.args?.[1] ?? ''
+  assert.ok(script.includes(`"$HOME/.gemini/antigravity-cli"/conversations/${sid}.db`))
+  assert.ok(script.includes(`"$HOME/.gemini/antigravity"/conversations/${sid}.db`))
+  assert.ok(script.includes(`"$HOME/.gemini/antigravity"/brain/${sid}`))
+
+  // Unsafe AGY_APP_DATA_DIR values are ignored when constructing remote cleanup commands
+  execCalls.length = 0
+  await discardAgyListingSession({
+    sessionId: sid,
+    homeDir: '/home/dev',
+    env: { AGY_APP_DATA_DIR: '../bad;rm -rf /' },
+    remote,
+  })
+  assert.equal(execCalls.length, 1)
+  const safeScript = execCalls[0]?.args?.[1] ?? ''
+  assert.ok(!safeScript.includes('../bad'))
+  assert.ok(safeScript.includes('antigravity-cli'))
+})
+
+test('Remote Antigravity ACP catalog: zero-pollution session/list + session/resume when agy models & antigravity-cli are unauthenticated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-agy-remote-resume-'))
+  const fakeAgy = join(dir, 'fake-remote-agy.mjs')
+  const logFile = join(dir, 'rpc.jsonl')
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+import readline from 'node:readline'
+const args = process.argv.slice(2)
+const idx = args.indexOf('--app-data-dir')
+const appDataDir = idx >= 0 ? args[idx + 1] : 'antigravity-cli'
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ event: 'spawn', appDataDir, args }) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ appDataDir, method: m.method }) + '\\n')
+  if (!m.id) return
+  if (m.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {}, list: {} } },
+      }
+    })
+  } else if (m.method === 'session/list') {
+    if (appDataDir !== 'antigravity') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Authentication required' } })
+      return
+    }
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessions: [{ sessionId: '6fb20426-08c4-4dfd-ac7b-6008351b79f4', cwd: '/home/dev/repo', title: 'Existing work' }],
+      }
+    })
+  } else if (m.method === 'session/resume') {
+    const sid = m.params.sessionId
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessionId: sid,
+        models: {
+          currentModelId: 'gemini-4-neon-high',
+          availableModels: [
+            { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+            { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+            { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+            { modelId: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+          ],
+        },
+        modes: {
+          currentModeId: 'default',
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'auto', name: 'Auto' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+      }
+    })
+    send({
+      jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'plan', description: 'Plan mode' }, { name: 'logout', description: 'Log out' }],
+        },
+      }
+    })
+  } else if (m.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Authentication required' } })
+  } else {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeAgy, 0o755)
+
+  const remote: RemoteSpawnTransport = {
+    id: 'mock-ssh-agy',
+    label: 'remote-dev (mock)',
+    which: async () => fakeAgy,
+    exec: async (opts) => {
+      // Simulate `agy models` failing auth because CLI store is unsigned while `~/.gemini/antigravity` is signed in
+      if (opts.args?.[0] === 'models') {
+        return { code: 1, stdout: 'Fetching available models...\n', stderr: 'Error: Please sign in to view available models.\n' }
+      }
+      return { code: 0, stdout: '1.5.20\n', stderr: '' }
+    },
+    spawn: (opts) => spawnSupervisedProcess({
+      command: process.execPath,
+      args: [opts.command, ...opts.args],
+      cwd: dir,
+      env: { ...process.env, ...(opts.env ?? {}) },
+      lifetime: 'session',
+      closeRequest: 'stdin-end-and-sigterm',
+      direct: true,
+    }),
+  }
+
+  const adapter = createDialectAcpAdapter('antigravity', {
+    remote,
+    defaultCwd: '/home/dev',
+    env: { AGY_APP_DATA_DIR: 'antigravity' },
+  })
+  try {
+    const [cat, cmds] = await Promise.all([adapter.catalog!(), adapter.listCommands!({ cwd: '/home/dev/repo' })])
+    assert.equal(cat.source, 'runtime')
+    assert.equal(cat.model, 'gemini-4-neon')
+    assert.equal(cat.effort, 'high')
+    assert.deepEqual(cat.models.map((m) => m.id), ['gemini-4-neon', 'claude-opus-5-5'])
+    assert.deepEqual(cat.models[0]?.efforts, ['low', 'high', 'xhigh'])
+    assert.ok(cmds.commands.some((c) => c.name === 'plan'))
+    assert.ok(!cmds.commands.some((c) => c.name === 'logout'))
+    assert.deepEqual(cmds.modes?.map((m) => m.id), ['default', 'auto', 'plan', 'turbo'])
+
+    const events = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.ok(!events.some((e) => e.method === 'session/new'), 'must not create any new session when existing session resume works')
+    assert.ok(events.some((e) => e.appDataDir === 'antigravity' && e.method === 'session/resume'))
+    assert.ok(events.some((e) => e.appDataDir === 'antigravity' && e.method === 'session/close'))
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Remote Antigravity ACP catalog with zero existing sessions falls back to authenticated session/new + remote discard cleanup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-agy-remote-empty-'))
+  const fakeAgy = join(dir, 'fake-remote-agy-empty.mjs')
+  const probeSid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import readline from 'node:readline'
+const args = process.argv.slice(2)
+const idx = args.indexOf('--app-data-dir')
+const appDataDir = idx >= 0 ? args[idx + 1] : 'antigravity-cli'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (!m.id) return
+  if (m.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} } },
+      }
+    })
+  } else if (m.method === 'session/list') {
+    send({ jsonrpc: '2.0', id: m.id, result: { sessions: [] } })
+  } else if (m.method === 'session/new') {
+    if (appDataDir !== 'antigravity') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Authentication required' } })
+      return
+    }
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessionId: ${JSON.stringify(probeSid)},
+        models: {
+          currentModelId: 'gemini-4-carbon-medium',
+          availableModels: [
+            { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
+            { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
+            { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+          ],
+        },
+      }
+    })
+  } else {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeAgy, 0o755)
+
+  const cleanupScripts: string[] = []
+  const remote: RemoteSpawnTransport = {
+    id: 'mock-ssh-agy-empty',
+    label: 'remote-dev-empty (mock)',
+    which: async () => fakeAgy,
+    exec: async (opts) => {
+      if (opts.command === '/bin/sh' && opts.args?.[0] === '-c' && opts.args[1]) {
+        cleanupScripts.push(opts.args[1])
+      }
+      if (opts.args?.[0] === 'models') {
+        return { code: 1, stdout: '', stderr: 'Error: Please sign in\n' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+    spawn: (opts) => spawnSupervisedProcess({
+      command: process.execPath,
+      args: [opts.command, ...opts.args],
+      cwd: dir,
+      env: { ...process.env, ...(opts.env ?? {}) },
+      lifetime: 'session',
+      closeRequest: 'stdin-end-and-sigterm',
+      direct: true,
+    }),
+  }
+
+  const adapter = createDialectAcpAdapter('antigravity', {
+    remote,
+    defaultCwd: '/home/dev',
+    env: { AGY_APP_DATA_DIR: 'antigravity' },
+  })
+  try {
+    const cat = await adapter.catalog!()
+    assert.equal(cat.source, 'runtime')
+    assert.equal(cat.model, 'gemini-4-carbon')
+    assert.equal(cat.effort, 'medium')
+    assert.deepEqual(cat.models[0]?.efforts, ['low', 'medium', 'high'])
+    assert.ok(cleanupScripts.some((s) => s.includes(probeSid) && s.includes('antigravity')), 'must remotely clean up fallback probe session')
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Local Linux Antigravity falls back to main --app-data-dir when isolated antigravity-cli probe fails auth', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-agy-local-fallback-'))
+  const fakeAgy = join(dir, 'fake-local-agy.mjs')
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import readline from 'node:readline'
+const args = process.argv.slice(2)
+const idx = args.indexOf('--app-data-dir')
+const appDataDir = idx >= 0 ? args[idx + 1] : 'antigravity-cli'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (!m.id) return
+  if (m.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} } },
+      }
+    })
+  } else if (m.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Authentication required' } })
+  } else if (m.method === 'session/list') {
+    send({ jsonrpc: '2.0', id: m.id, result: { sessions: appDataDir === 'antigravity' ? [{ sessionId: '11111111-2222-4333-8444-555555555555', cwd: ${JSON.stringify(dir)} }] : [] } })
+  } else if (m.method === 'session/resume') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessionId: m.params.sessionId,
+        models: {
+          currentModelId: 'gemini-4-neon-high',
+          availableModels: [
+            { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+          ],
+        },
+      }
+    })
+  } else {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeAgy, 0o755)
+
+  const agySpec = getAcpAgentSpec('antigravity')!
+  const adapter = createAcpAdapter(
+    { command: process.execPath, args: [fakeAgy, 'acp', '--app-data-dir', 'antigravity'], env: { AGY_APP_DATA_DIR: 'antigravity' } },
+    {
+      dialectId: 'antigravity',
+      agentSpec: agySpec,
+      dialect: agySpec.dialect,
+      directSpawn: true,
+      idleReclaimMs: 0,
+    },
+  )
+  try {
+    const cat = await adapter.catalog!()
+    assert.equal(cat.source, 'runtime')
+    assert.deepEqual(cat.models.map((m) => m.id), ['gemini-4-neon'])
+    assert.deepEqual(cat.models[0]?.efforts, ['low', 'high'])
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Remote CodeBuddy ACP catalog uses isolated --no-session-persistence probe over SSH', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-cb-remote-'))
+  const fakeCb = join(dir, 'fake-cb.mjs')
+  const seenArgs: string[][] = []
+  writeFileSync(
+    fakeCb,
+    `#!/usr/bin/env node
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (!m.id) return
+  if (m.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } })
+  } else if (m.method === 'session/new') {
+    send({
+      jsonrpc: '2.0', id: m.id, result: {
+        sessionId: 'cb-probe-1',
+        models: { currentModelId: 'cb-pro', availableModels: [{ modelId: 'cb-pro', name: 'CodeBuddy Pro' }] },
+      }
+    })
+  } else {
+    send({ jsonrpc: '2.0', id: m.id, result: {} })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeCb, 0o755)
+
+  const remote: RemoteSpawnTransport = {
+    id: 'mock-ssh-cb',
+    label: 'remote-cb (mock)',
+    which: async () => fakeCb,
+    exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+    spawn: (opts) => {
+      seenArgs.push([...opts.args])
+      return spawnSupervisedProcess({
+        command: process.execPath,
+        args: [opts.command, ...opts.args],
+        cwd: dir,
+        env: { ...process.env, ...(opts.env ?? {}) },
+        lifetime: 'one-shot',
+        closeRequest: 'stdin-end-and-sigterm',
+        direct: true,
+      })
+    },
+  }
+
+  const adapter = createDialectAcpAdapter('codebuddy', { remote, defaultCwd: '/home/dev' })
+  try {
+    const cat = await adapter.catalog!()
+    assert.equal(cat.source, 'runtime')
+    assert.deepEqual(cat.models.map((m) => m.id), ['cb-pro'])
+    assert.ok(seenArgs.some((a) => a.includes('--no-session-persistence')), 'remote codebuddy probe must pass --no-session-persistence')
   } finally {
     await adapter.dispose()
     rmSync(dir, { recursive: true, force: true })

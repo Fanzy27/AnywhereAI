@@ -136,6 +136,20 @@
   flex: 1; min-width: 360px; overflow-y: auto; overscroll-behavior: contain;
   background: var(--surface); padding: 28px 36px 56px;
 }
+.inbox-stage:has(.ext-acc.is-sticky-dock) {
+  padding-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+.inbox-stage:has(.ext-acc.is-sticky-dock) > .inbox-stage-inner {
+  width: 100%;
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+.inbox-stage:has(.ext-acc.is-sticky-dock) .ext-acc.is-sticky-dock {
+  flex: 1 0 auto;
+}
 .inbox-split .cx-inspector {
   width: var(--inbox-inspector-w, clamp(360px, 34vw, 480px));
   border-left-color: var(--line);
@@ -162,6 +176,10 @@
 
 /* Shared & mobile stacked layout */
 .inbox-head { display: flex; flex-direction: column; gap: var(--s3); }
+@media (max-width: 719px) {
+  .inbox-head > .row:first-child > .stack > .faint { display: none; }
+  .inbox-head { gap: var(--s2); }
+}
 .inbox-progress-text { font-size: var(--fs-sm); font-weight: 400; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .inbox-filter { overflow-x: auto; margin: 0 calc(var(--s1) * -1); padding: var(--s1); scrollbar-width: none; }
 .inbox-filter::-webkit-scrollbar { display: none; }

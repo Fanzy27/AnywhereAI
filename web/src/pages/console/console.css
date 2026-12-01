@@ -1,13 +1,41 @@
 /* console page — de-noised (DESIGN.md §5.1): rows divided by 1px lines, status = dot + word, no cards except a failed task. */
 .console-split .split-list { overflow-y: auto; }
 .console-embedded { display: flex; flex-direction: column; gap: var(--s5); }
-.console-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
-.console-sum-stats { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: baseline; min-width: 0; flex: 1 1 280px; margin: 0; font-size: var(--fs-md); color: var(--text-2); }
-.console-stat { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.console-stat b { color: var(--text); font-weight: 400; }
+.console-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
+.console-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex: 1 1 320px; min-width: 0; }
+.console-kpi {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 9px 12px; border-radius: 10px;
+  background: var(--surface-card); border: 1px solid var(--line);
+  min-width: 0;
+}
+.console-kpi-label { font-size: var(--fs-xs); color: var(--text-3); }
+.console-kpi-val { font-size: 17px; line-height: 1.2; font-weight: var(--fw-semi); color: var(--text); font-variant-numeric: tabular-nums; }
+.console-kpi-val.is-ok { color: var(--ok); }
+.console-kpi-val.is-warn { color: var(--warn); }
+.console-kpi-sub { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.console-agent-groups { display: flex; flex-direction: column; gap: 16px; }
+.console-group { display: flex; flex-direction: column; gap: 6px; }
+.console-group-label { font-size: var(--fs-xs); font-weight: 500; color: var(--text-3); padding: 0 2px; }
+.console-fold-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  min-height: 36px; padding: 6px 10px; border-radius: 9px;
+  background: var(--surface-2); border: 1px solid var(--line);
+  color: var(--text-2); text-align: left; cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
+}
+.console-fold-btn:hover { background: var(--surface-3); color: var(--text); }
+.console-fold-btn .console-chev { margin-top: 0; transform: rotate(-90deg); }
+.console-fold-btn .console-chev-open { transform: rotate(0deg); }
+.console-fold-title { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
+.console-fold-hint { margin-left: auto; font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 719px) {
   .console-sum .btn { width: 100%; border-radius: var(--r-pill); min-height: 44px; }
   .console-sum .btn-danger { background: var(--danger-soft); border-color: transparent; }
+  .console-kpi { padding: 8px 10px; }
+  .console-fold-btn { min-height: var(--tap); }
+  .console-fold-hint { display: none; }
   .console-split .seg,
   .console-embedded .seg { display: flex; width: 100%; padding: 3px; border: 0; border-radius: var(--r-pill); background: var(--surface-3); }
   .console-split .seg button,

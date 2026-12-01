@@ -7,9 +7,11 @@ import type { AccentId, Lang, ThemePref } from '../../data/types'
 export type Autonomy = 'ask' | 'auto' | 'notify'
 export type TierPick = 'read' | 'act' | 'control'
 export type FontSize = 'sm' | 'md' | 'lg'
+export type SidebarStyle = 'cards' | 'rail'
 export type DocType = 'project' | 'daily' | 'person' | 'paper' | 'note' | 'skip'
 
 export const ACCENT_IDS: readonly AccentId[] = ['ink', 'terracotta', 'sage', 'cobalt', 'iris']
+export const SIDEBAR_STYLES: readonly SidebarStyle[] = ['cards', 'rail']
 
 export interface Prefs {
   digests: 1 | 2 | 3
@@ -23,6 +25,8 @@ export interface Prefs {
   screening: Record<string, boolean>
   retention: 7 | 30 | 90
   fontSize: FontSize
+  /** Desktop chat sidebar visual presentation: soft project cards (default) or 1px threaded guide rail. */
+  sidebarStyle: SidebarStyle
   /** Persisted interface look (also mirrors to localStorage so Electron random loopback origins keep preferences). */
   accent: AccentId
   theme?: ThemePref
@@ -68,6 +72,7 @@ export const defaults: Prefs = {
   screening: {},
   retention: 30,
   fontSize: 'md',
+  sidebarStyle: 'cards',
   accent: 'ink',
   docLang: 'ui',
   agentLang: 'ui',
@@ -100,6 +105,7 @@ const load = (): Prefs => {
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
     if (!(ACCENT_IDS as readonly string[]).includes(p.accent)) p.accent = 'ink'
+    if (!(SIDEBAR_STYLES as readonly string[]).includes(p.sidebarStyle)) p.sidebarStyle = 'cards'
     if (typeof p.setup.dailyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(p.setup.dailyTime)) p.setup.dailyTime = '22:30'
     return p
   } catch { return defaults }
@@ -118,6 +124,10 @@ export const applyFontSize = (s: FontSize) => {
 export const applyAccent = (accent: AccentId) => {
   if (accent === 'ink') delete document.documentElement.dataset.accent
   else document.documentElement.dataset.accent = accent
+}
+export const applySidebarStyle = (style: SidebarStyle) => {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.sidebarStyle = style
 }
 
 /* ---- "saved" tick ---- */

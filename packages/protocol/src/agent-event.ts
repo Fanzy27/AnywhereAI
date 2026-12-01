@@ -69,7 +69,7 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   }),
   ev('approval.resolve', { requestId: Id, decision: z.enum(['allow_once', 'allow_always', 'deny', 'cancelled', 'unknown']), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional(), optionId: Id.optional(), message: z.string().max(8_000).optional() }),
   ev('question.request', { requestId: Id, questions: z.array(AppQuestionSchema), persistent: z.boolean().optional() }),
-  ev('question.resolve', { requestId: Id, answers: z.record(z.string(), z.string()), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional() }),
+  ev('question.resolve', { requestId: Id, answers: z.record(z.string(), z.string()), declined: z.boolean().optional(), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional() }),
   ev('request.cancel', { requestId: Id }),
   ev('usage', { used: z.number().optional(), window: z.number().optional(), tokens: looseObject({ input: z.number(), output: z.number() }).optional() }),
   ev('compaction', { status: z.enum(['started', 'done', 'aborted', 'cancelled', 'failed']) }),

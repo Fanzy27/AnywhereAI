@@ -238,7 +238,19 @@ export async function ensureBotTools({ sessionController, mcpClient, bot, config
   if (typeof sessionId !== 'string' || sessionId === '') throw new Error('E_BOT_NO_SESSION')
   const resolved = await sessionController.resolveAgent(sessionId)
   const agent = resolved?.agent
-  if (agent === undefined || agent === null) throw new Error('E_BOT_AGENT_UNAVAILABLE')
+  if (agent === undefined || agent === null) {
+    const rawErr = resolved?.error
+    const detail = rawErr instanceof Error
+      ? rawErr.message
+      : (rawErr !== null && typeof rawErr === 'object' && typeof rawErr.message === 'string' ? rawErr.message : '')
+    const rawCode = rawErr !== null && typeof rawErr === 'object' && typeof rawErr.code === 'string' ? rawErr.code : undefined
+    const msg = detail !== '' ? `E_BOT_AGENT_UNAVAILABLE: ${detail}` : 'E_BOT_AGENT_UNAVAILABLE'
+    throw Object.assign(new Error(msg), {
+      code: 'E_AGENT_UNAVAILABLE',
+      details: { sessionId, ...(rawCode ? { causeCode: rawCode } : {}) },
+      ...(rawErr instanceof Error ? { cause: rawErr } : {}),
+    })
+  }
   const toolNames = () => agent.ctx.get('tools').definitions(agent).map(tool => tool.name)
   const needsMount = () => {
     if (!toolNames().includes(requiredTool)) return true

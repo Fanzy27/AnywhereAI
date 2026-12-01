@@ -176,7 +176,7 @@ export function syntaxPrefix(line: string): number {
   return 0
 }
 
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(!\[\[[^\]\n]+\]\])|(!\[[^\]\n]*\]\([^)\n]+\))|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
 /** The text the renderer shows for a block's source (syntax removed, lines joined as by <br>), with the source offset of each character. */
 export function plainMap(source: string): { plain: string; at: number[] } {
   let plain = ''
@@ -192,9 +192,11 @@ export function plainMap(source: string): { plain: string; at: number[] } {
       let a = 0, b = tok.length
       if (m[1]) { a = 1; b = tok.length - 1 }
       else if (m[2]) { a = 2; b = tok.length - 2 }
-      else if (m[3]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 2; b = tok.length - 2 }
-      else if (m[4]) { a = 1; b = tok.indexOf('](') }
-      else if (m[5]) { a = tok.indexOf('(') + 1; b = tok.length - 1 }
+      else if (m[3]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 3; b = tok.length - 2 }
+      else if (m[4]) { a = 2; b = tok.indexOf('](') }
+      else if (m[5]) { const bar = tok.indexOf('|'); a = bar >= 0 ? bar + 1 : 2; b = tok.length - 2 }
+      else if (m[6]) { a = 1; b = tok.indexOf('](') }
+      else if (m[7]) { a = tok.indexOf('(') + 1; b = tok.length - 1 }
       else { a = 1; b = tok.length - 1 }
       keep(lineStart + idx + a, lineStart + idx + b)
       last = idx + tok.length

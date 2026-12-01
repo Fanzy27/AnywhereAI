@@ -11,6 +11,7 @@ export type SidebarFilterMode = 'active' | 'all' | 'archived'
 
 export const DESKTOP_KEEPER_PREVIEW_LIMIT = 3
 export const PHONE_KEEPER_PREVIEW_LIMIT = 3
+export const DESKTOP_PROJECT_VISIBLE_LIMIT = 5
 
 export interface ProjectKeeperEntry {
   project: ProjectView
@@ -324,4 +325,117 @@ export function sliceProjectKeepers<T extends Pick<ProjectKeeperEntry, 'project'
     ),
   )
   return { visible, hiddenCount: hidden.length, selectedInHidden, canFold }
+}
+
+/** Whether a project child session counts as active (waiting, running, monitoring, queued, or unread). */
+export function isProjectSessionActive(
+  session: Pick<Session, 'state' | 'workingMode' | 'pendingCount'>,
+  isUnread = false,
+): boolean {
+  if (session.workingMode === 'monitoring') return true
+  if (session.state === 'running' || session.state === 'waiting_user' || session.state === 'queued') return true
+  if ((session.pendingCount ?? 0) > 0) return true
+  return isUnread
+}
+
+/** Priority order within an expanded project: waiting > running > monitoring > queued > unread > idle. */
+export function projectSessionPriority(
+  session: Pick<Session, 'state' | 'workingMode' | 'pendingCount'>,
+  isUnread = false,
+): number {
+  if (session.state === 'waiting_user' || (session.pendingCount ?? 0) > 0) return 0
+  if (session.state === 'running' && session.workingMode !== 'monitoring') return 1
+  if (session.workingMode === 'monitoring') return 2
+  if (session.state === 'queued') return 3
+  if (isUnread) return 4
+  return 5
+}
+
+export interface ProjectSessionSlice {
+  visible: Session[]
+  hiddenCount: number
+  totalItems: number
+  activeCount: number
+  overflowedByActive: boolean
+  selectedInHidden: boolean
+  canFold: boolean
+}
+
+/**
+ * Smart per-project entry budget:
+ * - Default cap is 5 entries (including the pinned Project Keeper if present).
+ * - Whenever active entries exceed the default cap (e.g. 7 active entries), expand automatically to reveal all active ones.
+ * - Avoids a pointless "+1 more" button when only a single idle session would be hidden.
+ */
+export function sliceProjectSessions(
+  sessions: readonly Session[],
+  opts: {
+    hasKeeper: boolean
+    keeperActive?: boolean
+    unread?: Readonly<Record<string, boolean>>
+    limit?: number
+    expanded?: boolean
+    selectedSessionId?: string
+  },
+): ProjectSessionSlice {
+  const limit = opts.limit ?? DESKTOP_PROJECT_VISIBLE_LIMIT
+  const keeperSlots = opts.hasKeeper ? 1 : 0
+  const unread = opts.unread
+  const isUnread = (id: string) => Boolean(unread?.[id])
+
+  const sorted = [...sessions].sort(
+    (a, b) =>
+      projectSessionPriority(a, isUnread(a.id)) - projectSessionPriority(b, isUnread(b.id))
+      || b.lastAt.localeCompare(a.lastAt),
+  )
+
+  let activeSessionCount = 0
+  for (const s of sorted) {
+    if (isProjectSessionActive(s, isUnread(s.id))) activeSessionCount++
+  }
+
+  const activeCount = activeSessionCount + (opts.hasKeeper && opts.keeperActive ? 1 : 0)
+  const totalItems = keeperSlots + sorted.length
+  const targetTotal = Math.max(limit, keeperSlots + activeSessionCount)
+  const targetSessionCount = Math.max(activeSessionCount, targetTotal - keeperSlots)
+  const overflowedByActive = keeperSlots + activeSessionCount > limit
+  // Anti-"+1" folding: only fold when at least 2 idle sessions would be tucked away.
+  const canFold = sorted.length > targetSessionCount + 1
+
+  if (opts.expanded || !canFold) {
+    return {
+      visible: sorted,
+      hiddenCount: 0,
+      totalItems,
+      activeCount,
+      overflowedByActive,
+      selectedInHidden: false,
+      canFold,
+    }
+  }
+
+  const visible = sorted.slice(0, targetSessionCount)
+  const hidden = sorted.slice(targetSessionCount)
+  let selectedInHidden = false
+
+  if (opts.selectedSessionId) {
+    const selectedHidden = hidden.find((s) => s.id === opts.selectedSessionId)
+    if (selectedHidden) {
+      if (visible.length > activeSessionCount) {
+        visible[visible.length - 1] = selectedHidden
+      } else {
+        selectedInHidden = true
+      }
+    }
+  }
+
+  return {
+    visible,
+    hiddenCount: sorted.length - visible.length,
+    totalItems,
+    activeCount,
+    overflowedByActive,
+    selectedInHidden,
+    canFold,
+  }
 }

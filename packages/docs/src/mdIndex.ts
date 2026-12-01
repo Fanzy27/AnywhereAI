@@ -4,12 +4,15 @@ import { parseTodos } from './mdTodos.ts'
 import { parseEvents } from './mdEvents.ts'
 import { parseTodoDetailDoc } from './todoDetail.ts'
 import { nearestProjectOf, projectAncestorsOf } from './docTree.ts'
+import { extractHtmlTitle, isHtmlDocPath } from './htmlDoc.ts'
 
 export interface DocInfo { path: string; type?: string; title?: string }
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
 
-const bodyType = (md: string | undefined): string | undefined => md?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1]
-const bodyTitle = (path: string, md: string | undefined): string | undefined => md?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()
+const bodyType = (path: string, md: string | undefined): string | undefined =>
+  isHtmlDocPath(path) ? 'html' : md?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1]
+const bodyTitle = (path: string, md: string | undefined): string | undefined =>
+  isHtmlDocPath(path) ? extractHtmlTitle(md, path) : (md?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop())
 
 /** Paths in tree order, then any body without a tree node (user notes, docs created by agents). */
 export function docOrder(tree: DocNode[], bodyPaths: string[]): DocInfo[] {
@@ -32,7 +35,7 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
   const normalizeDocPath = (raw: string): string => raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
   for (const d of docs) {
     const md = bodyOf(d.path)
-    const type = d.type ?? bodyType(md) ?? 'note'
+    const type = d.type ?? bodyType(d.path, md) ?? 'note'
     const title = d.title ?? bodyTitle(d.path, md) ?? d.path
     typeByPath.set(d.path, type)
     titleByPath.set(d.path, title)
@@ -60,6 +63,7 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
   }
 
   for (const d of docs) {
+    if (isHtmlDocPath(d.path)) continue
     const md = bodyOf(d.path)
     if (!md) continue
     const ownProjectPath = nearestProjectOf(d.path, typeByPath)

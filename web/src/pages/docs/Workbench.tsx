@@ -4,7 +4,7 @@
  * (folders, recent notes, inbox, my folders). No tasks, no dashboards beyond navigation.
  */
 import { useMemo } from 'react'
-import { ArrowRight, ArrowUpRight, FolderPlus, LayoutGrid, UserRound } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, FileCode2, FolderPlus, LayoutGrid, UserRound } from 'lucide-react'
 import { CalendarDays, FileText, Folder, Plus, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
@@ -21,7 +21,7 @@ export interface WorkbenchFolder {
   recent?: Flat
 }
 
-export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDoc, onNewFolder, onToday, onImportObsidian }: {
+export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDoc, onNewFolder, onToday, onImportObsidian, onUploadHtml }: {
   folders: WorkbenchFolder[]
   userFolders: WorkbenchFolder[]
   files: Flat[]
@@ -31,6 +31,7 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
   onNewFolder: () => void
   onToday: () => void
   onImportObsidian?: () => void
+  onUploadHtml?: () => void
 }) {
   const t = useT(); const lang = useLang()
   const docs = useMemo(() => files.filter((f) => f.node.type !== 'folder'), [files])
@@ -50,6 +51,9 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
           <Button variant="primary" icon={Plus} onClick={onNewDoc}>{t('docs.create.doc')}</Button>
           <Button icon={FolderPlus} onClick={onNewFolder}>{t('docs.create.folder')}</Button>
           <Button icon={CalendarDays} onClick={onToday}>{t('docs.wb.today')}</Button>
+          {onUploadHtml && (
+            <Button icon={FileCode2} onClick={onUploadHtml}>{t('docs.html.upload')}</Button>
+          )}
           {onImportObsidian && (
             <Button onClick={onImportObsidian}>
               <BrandIcon brand="obsidian" variant="mono" size={15} />

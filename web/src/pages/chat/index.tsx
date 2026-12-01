@@ -13,7 +13,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom'
 import { copyText } from '../../lib/clipboard'
 import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
-import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
+import { AlertCircle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
@@ -49,8 +49,9 @@ import { BotCreate } from '../../features/chat/BotCreate'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
-import { collectProjectKeepers, computeFloatingMenuPosition, computeProjectSidebarModel, DESKTOP_KEEPER_PREVIEW_LIMIT, findProjectBotAgent, parseSidebarViewPref, resolveBotDisplayState, resolveDeviceAgentRowIssue, resolveDeviceGroupPresence, sliceProjectKeepers, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
-import { chatListSessions, collectProjectBotIds, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent } from '../../features/chat/botUi'
+import { collectProjectKeepers, computeFloatingMenuPosition, computeProjectSidebarModel, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, resolveBotDisplayState, resolveDeviceAgentRowIssue, resolveDeviceGroupPresence, sliceProjectKeepers, sliceProjectSessions, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
+import { usePrefs, type SidebarStyle } from '../settings/prefs'
+import { chatListSessions, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
 import { modelOf, useAgentCatalog } from '../../lib/api/catalog'
 import { pickNonEmptyList } from '../../features/chat/slashCommands'
 import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
@@ -281,9 +282,7 @@ export default function Page({ param, go }: PageProps) {
   const sessions = useMemo(() => liveOn ? allSessions : allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events, liveOn])
   const superAgent = useMemo(() => ordered.find((a) => a.kind === 'super'), [ordered])
   const chiefSession = useMemo(
-    () => (superAgent
-      ? sessions.filter((s) => s.agentId === superAgent.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
-      : undefined),
+    () => (superAgent ? findLatestAgentSession(superAgent, sessions) : undefined),
     [superAgent, sessions],
   )
   // text queued by other pages (Home → Ask Chief, Settings → Home → Ask the agent): becomes the composer draft of that session
@@ -330,11 +329,11 @@ export default function Page({ param, go }: PageProps) {
       }
     } catch { /* storage blocked: the feature still works for this session, the dots may start noisy next launch */ }
   }, [liveOn, sessions])
-  // Warm the sessions the user is most likely to open next (list order = recent activity).
-  // Never prefetch an optimistic draft session before `openLiveSession` creates it on the hub.
+  // Warm the sessions the user is most likely to open next: always prioritize Anywhere (pinned first on the mobile
+  // rail & desktop sidebar), then the top recent non-archived sessions. Never prefetch an optimistic draft session.
   const warmIds = useMemo(
-    () => sessions.filter((s) => s.state !== 'archived' && s.id !== createdPending?.id).slice(0, 5).map((s) => s.id).join(','),
-    [sessions, createdPending?.id],
+    () => selectWarmSessionIds({ sessions, chiefSessionId: chiefSession?.id, excludeId: createdPending?.id, limit: 5 }).join(','),
+    [sessions, chiefSession?.id, createdPending?.id],
   )
   useEffect(() => {
     if (!liveOn || !hub) return
@@ -432,11 +431,18 @@ export default function Page({ param, go }: PageProps) {
     // The unsaved draft page IS the new session: any "new session" request there is a no-op (including a Bot's).
     if (isDraft) { document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus(); return }
     if (isBot(a)) {
-      // A Bot has ONE permanent conversation: clicking it always targets that session (live: POST /sessions returns the
-      // existing one), never a second thread, never the unsaved draft page.
+      // A Bot has ONE permanent conversation: when it already exists locally, enter it in 0ms (same fast path as
+      // Project Keepers) instead of blocking navigation on `POST /sessions` + device RPC round-trip. Only call
+      // `createLiveSession` when the permanent session does not exist yet (e.g. fresh hub).
+      const current = findLatestAgentSession(a, sessions)
+      if (current) {
+        setShowNavigation(false)
+        setUnattachedAgent(null)
+        goChatSession(current.id)
+        return
+      }
       if (liveOn) { createLiveSession({ deviceId: a.deviceId ?? undefined, agentId: a.id }, a); return }
-      const current = sessions.find((s) => s.agentId === a.id && s.state !== 'archived')
-      if (current) goChatSession(current.id); else createSession(a)
+      createSession(a)
       return
     }
     if (liveOn) {
@@ -479,7 +485,7 @@ export default function Page({ param, go }: PageProps) {
     openLiveSession({ deviceId, agentId: agent.id, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
       .then((s) => {
         void liveSessions.refresh(); setShowNavigation(false); goChatSession(s.id)
-        window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
+        if (!phone) window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
       })
       .catch((e) => {
         const msg = isApiError(e) && e.code === 'E_WRITE_LEASE_TAKEN'
@@ -1061,10 +1067,9 @@ export default function Page({ param, go }: PageProps) {
           onPickAgent={(agent) => {
             setUnattachedAgent(null)
             returnProjectIdRef.current = null
-            if (isBot(agent)) { quickNew(agent); return }
-            const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
-            if (latest) go('chat', latest.id)
-            else quickNew(agent)
+            const latest = findLatestAgentSession(agent, sessions)
+            if (latest) { go('chat', latest.id); return }
+            quickNew(agent)
           }}
         />
         {pushedProject ? (
@@ -1194,7 +1199,7 @@ export default function Page({ param, go }: PageProps) {
           onFork={(s, a) => void forkSession(s, a)}
           onHoverSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
           onPickProjectKeeper={openProjectKeeper}
-          onPick={(id) => { setShowNavigation(false); setUnattachedAgent(null); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); setUnattachedAgent(null); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
+          onPick={(id) => { setShowNavigation(false); setUnattachedAgent(null); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); setUnattachedAgent(null); const latest = findLatestAgentSession(agent, sessions); if (latest) { go('chat', latest.id); return } if (!isBot(agent)) go('chat', agent.id); quickNew(agent) }} />
         {!phone && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.list')} onPointerDown={panes.startListDrag} />}
         </>
       )}
@@ -1265,6 +1270,7 @@ export function SessionList({
   initialExpandedDevices,
   initialKeepersOpen,
   initialKeepersShowAll,
+  initialSidebarStyle,
   onPick,
   onPickAgent,
   onPickProjectKeeper,
@@ -1298,6 +1304,7 @@ export function SessionList({
   initialExpandedDevices?: Record<string, boolean>
   initialKeepersOpen?: boolean
   initialKeepersShowAll?: boolean
+  initialSidebarStyle?: SidebarStyle
   onPick: (id: string) => void
   onPickAgent: (agent: Agent) => void
   onPickProjectKeeper?: (entry: ProjectKeeperEntry) => void
@@ -1318,6 +1325,8 @@ export function SessionList({
   onFork: (session: Session, agent: Agent | undefined) => void
 }) {
   const t = useT(); const lang = useLang(); const { devices: storeDevices, toast } = useStore(); const activePage = useActivePage()
+  const { sidebarStyle: prefSidebarStyle } = usePrefs()
+  const sidebarStyle: SidebarStyle = initialSidebarStyle ?? prefSidebarStyle
   const devices = devicesProp ?? storeDevices
   const [editingId, setEditingId] = useState<string | null>(null)
   const [menuFor, setMenuFor] = useState<string | null>(null)
@@ -1338,6 +1347,7 @@ export function SessionList({
   const [viewMenu, setViewMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-projects-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  const [projectShowAll, setProjectShowAll] = useState<Record<string, boolean>>({})
   // Top-level sections collapse independently and remember their state.
   const [sectionsOpen, setSectionsOpen] = useState<{ agents: boolean; pinned: boolean; all: boolean; other: boolean }>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-sections-open.v1') || '{}'); return { agents: v?.agents !== false, pinned: v?.pinned !== false, all: v?.all !== false, other: v?.other !== false } } catch { return { agents: true, pinned: true, all: true, other: true } } })
   // Non-bot agents are grouped by device and collapsed by default; store only expanded device keys.
@@ -1345,10 +1355,10 @@ export function SessionList({
     if (initialExpandedDevices) return initialExpandedDevices
     try { const v = JSON.parse(localStorage.getItem('aa.chat-agent-devices-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} }
   })
-  // Project Keepers subgroup in the top-left Bot area: expanded by default so keepers are immediately reachable, collapsible anytime.
+  // Project Keepers subgroup in the top-left Bot area: collapsed by default to keep projects visible above the fold, expandable anytime.
   const [keepersOpen, setKeepersOpen] = useState<boolean>(() => {
     if (initialKeepersOpen !== undefined) return initialKeepersOpen
-    try { const v = localStorage.getItem('aa.chat-keepers-open.v1'); return v === null ? true : v !== '0' } catch { return true }
+    try { const v = localStorage.getItem('aa.chat-keepers-open.v1'); return v === '1' } catch { return false }
   })
   const [keepersShowAll, setKeepersShowAll] = useState<boolean>(() => initialKeepersShowAll ?? false)
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
@@ -1656,7 +1666,7 @@ export function SessionList({
       )
     }
 
-    const latest = visibleSessions.find((session) => session.agentId === agent.id)
+    const latest = findLatestAgentSession(agent, visibleSessions)
     const displayState = resolveBotDisplayState(agent, latest)
     const stateLabel = t(`status.agent.${displayState}`)
     const offline = displayState === 'offline'
@@ -1669,6 +1679,8 @@ export function SessionList({
         className={cx('chat-agent-row', nested && 'is-nested', selectedAgentId === agent.id && 'is-sel', offline && 'is-offline')}
         aria-label={`${agent.name} · ${stateLabel}`}
         aria-current={selectedAgentId === agent.id ? 'true' : undefined}
+        onPointerEnter={() => { if (latest) onHoverSession?.(latest.id) }}
+        onFocus={() => { if (latest) onHoverSession?.(latest.id) }}
         onClick={() => onPickAgent(agent)}
         title={[agent.role, stateLabel].filter(Boolean).join(' · ')}
       >
@@ -1748,7 +1760,7 @@ export function SessionList({
       : t('chat.sessions.all')
 
   return (
-    <nav className="chat-list" aria-label={t('chat.list.label')}>
+    <nav className="chat-list" data-sidebar-style={sidebarStyle} aria-label={t('chat.list.label')}>
       <div
         className={cx('chat-sessions-scroll', scrollbarVisible && 'is-scrollbar-visible')}
         onMouseEnter={showScrollbar}
@@ -1784,7 +1796,11 @@ export function SessionList({
                     onClick={() => setKeepersOpen((prev) => !prev)}
                     title={t('projects.sidebar.keepersGroupHint')}
                   >
-                    <span className="chat-device-ic" aria-hidden><Folder size={15} strokeWidth={1.7} /></span>
+                    <span className="chat-device-ic" aria-hidden>
+                      {keepersOpen
+                        ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
+                        : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
+                    </span>
                     <span className="chat-device-name">{t('projects.sidebar.keepersGroup')}</span>
                     <span className="chat-keeper-head-meta">
                       {!keepersOpen && keeperPendingTotal > 0 ? (
@@ -1795,6 +1811,7 @@ export function SessionList({
                         <Loader2 size={12} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
                       ) : null}
                       <span className="chat-device-count">{projectKeepers.length}</span>
+                      <ChevronRight size={11} className={cx('chat-device-chev', keepersOpen && 'is-open')} aria-hidden />
                     </span>
                   </button>
                   {keepersOpen && (
@@ -1849,6 +1866,7 @@ export function SessionList({
                             <Dot state={deviceState} />
                             <span className="chat-device-state-label">{deviceStateLabel}</span>
                           </span>
+                          <ChevronRight size={11} className={cx('chat-device-chev', open && 'is-open')} aria-hidden />
                         </button>
                         {open && (
                           <div className="chat-device-agents">
@@ -1959,10 +1977,30 @@ export function SessionList({
                   const open = expandedProjects[p.id] ?? (p.hasBot || g.sessions.some((s) => s.id === selectedId) || p.botSessionId === selectedId)
                   const selectedInside = (p.hasBot && p.botSessionId === selectedId) || g.sessions.some((s) => s.id === selectedId)
                   const botAgent = findProjectBotAgent(p, allAgents)
+                  const hasKeeper = Boolean(p.hasBot && p.botSessionId)
+                  const botSession = hasKeeper ? sessions.find((s) => s.id === p.botSessionId) : undefined
+                  const keeperDisplayState = hasKeeper ? resolveBotDisplayState({ state: botAgent?.state ?? 'idle' }, botSession) : 'idle'
+                  const keeperPending = hasKeeper
+                    ? (botSession?.pendingCount ? botSession.pendingCount : (keeperDisplayState === 'waiting_user' ? 1 : 0))
+                    : 0
+                  const keeperUnread = Boolean(botSession && p.botSessionId !== selectedId && unread[botSession.id])
+                  const keeperActive = hasKeeper && (keeperDisplayState === 'working' || keeperDisplayState === 'waiting_user' || keeperPending > 0 || keeperUnread)
+                  const projSlice = sliceProjectSessions(g.sessions, {
+                    hasKeeper,
+                    keeperActive,
+                    unread,
+                    limit: DESKTOP_PROJECT_VISIBLE_LIMIT,
+                    expanded: Boolean(projectShowAll[p.id]),
+                    selectedSessionId: selectedId,
+                  })
                   const menuOpen = projMenuFor === p.id
 
                   return (
-                    <div key={p.id} className="chat-proj-item" data-project={p.id}>
+                    <div
+                      key={p.id}
+                      className={cx('chat-proj-item', open && 'is-open', projSlice.overflowedByActive && 'is-active-overflow')}
+                      data-project={p.id}
+                    >
                       {renamingProjId === p.id ? (
                         <form className="chat-session-rename" onSubmit={(e) => {
                           e.preventDefault()
@@ -1990,9 +2028,13 @@ export function SessionList({
                             title={`${p.name} · ${p.rootPath}`}
                             onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
                           >
-                            <span className="chat-proj-ic" aria-hidden><Folder size={15} strokeWidth={1.7} /></span>
+                            <span className="chat-proj-ic" aria-hidden>
+                              {open
+                                ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
+                                : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
+                            </span>
                             <span className="chat-proj-name">{p.name}</span>
-                            {!open && (
+                            {!open ? (
                               <span className="chat-proj-status">
                                 {g.pendingApprovals > 0 ? (
                                   <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: g.pendingApprovals })}>
@@ -2004,6 +2046,14 @@ export function SessionList({
                                   <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
                                 ) : (
                                   <span className="chat-proj-count">{g.totalCount}</span>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="chat-proj-status">
+                                {projSlice.overflowedByActive ? (
+                                  <span className="chat-proj-active-tag">{t('projects.sidebar.activeCount', { n: projSlice.activeCount })}</span>
+                                ) : (
+                                  <span className="chat-proj-count">{projSlice.totalItems}</span>
                                 )}
                               </span>
                             )}
@@ -2057,7 +2107,8 @@ export function SessionList({
 
                       {open && (
                         <div className="chat-proj-children">
-                          {p.hasBot && p.botSessionId && (
+                          <div className="chat-proj-card-divider" aria-hidden />
+                          {hasKeeper && p.botSessionId && (
                             <button
                               type="button"
                               className={cx('chat-session-row chat-proj-keeper-row', p.botSessionId === selectedId && 'is-sel')}
@@ -2067,14 +2118,53 @@ export function SessionList({
                               <span className="chat-proj-keeper-ic" aria-hidden>
                                 <BotAvatar agent={botAgent} size={16} />
                               </span>
-                              <span className="chat-proj-keeper-label">{t('projects.sidebar.keeper')}</span>
-                              <span className="chat-proj-route-tag">{t('projects.sidebar.route')}</span>
+                              <span className={cx('chat-proj-keeper-label', keeperUnread && 'is-unread')}>{t('projects.sidebar.keeper')}</span>
+                              {keeperPending > 0 ? (
+                                <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: keeperPending })}>{keeperPending}</span>
+                              ) : keeperDisplayState === 'working' ? (
+                                <span className="chat-proj-keeper-status is-working">
+                                  <Dot state="working" />
+                                  <span>{t('status.agent.working')}</span>
+                                </span>
+                              ) : keeperUnread ? (
+                                <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+                              ) : (
+                                <span className="chat-proj-keeper-pin">{t('projects.sidebar.pinnedTag')}</span>
+                              )}
                             </button>
                           )}
-                          {g.sessions.length > 0 && (
-                            <ul className="chat-sessions-all">
-                              {g.sessions.map((session) => renderSessionRow(session, true))}
-                            </ul>
+                          {(projSlice.visible.length > 0 || projSlice.hiddenCount > 0 || (projectShowAll[p.id] && projSlice.canFold)) && (
+                            <div className={cx('chat-proj-sessions-wrap', projSlice.overflowedByActive && 'is-active-overflow')}>
+                              {projSlice.visible.length > 0 && (
+                                <ul className="chat-sessions-all">
+                                  {projSlice.visible.map((session) => renderSessionRow(session, true))}
+                                </ul>
+                              )}
+                              {projSlice.hiddenCount > 0 && (
+                                <button
+                                  type="button"
+                                  className={cx('chat-proj-more', projSlice.selectedInHidden && 'has-sel')}
+                                  aria-expanded={false}
+                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: true }))}
+                                >
+                                  <span className="chat-proj-more-ic" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                  <span className="chat-proj-more-label">
+                                    {t(projSlice.overflowedByActive ? 'projects.sidebar.showMoreHistory' : 'projects.sidebar.showMore', { n: projSlice.hiddenCount })}
+                                  </span>
+                                </button>
+                              )}
+                              {projectShowAll[p.id] && projSlice.canFold && (
+                                <button
+                                  type="button"
+                                  className="chat-proj-more is-expanded"
+                                  aria-expanded={true}
+                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: false }))}
+                                >
+                                  <span className="chat-proj-more-ic is-flipped" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                  <span className="chat-proj-more-label">{t('projects.sidebar.showLess')}</span>
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       )}
@@ -2140,7 +2230,13 @@ export function SessionList({
                       <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
                         data-collapsed={collapsedGroups[group.key] === true || undefined}
                         onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
-                        {group.agent ? <AgentIcon agent={group.agent} /> : <span className="chat-agent-icon" aria-hidden><Folder size={13} strokeWidth={1.65} /></span>}
+                        {group.agent ? <AgentIcon agent={group.agent} /> : (
+                          <span className="chat-agent-icon" aria-hidden>
+                            {collapsedGroups[group.key] !== true
+                              ? <FolderOpen key="open" size={14} strokeWidth={1.65} className="chat-folder-ic" />
+                              : <Folder key="closed" size={14} strokeWidth={1.65} className="chat-folder-ic" />}
+                          </span>
+                        )}
                         <span className="chat-group-label">{group.label}</span>
                         {group.deviceName ? (
                           <span className="chat-group-device" title={`${group.deviceName}${group.deviceState ? ` · ${t(`status.device.${group.deviceState}`)}` : ''}`}>
@@ -2561,7 +2657,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const pending = useMemo<DecisionItem[]>(() => {
     const items: DecisionItem[] = []
     for (const n of tr.nodes) {
-      if (n.k === 'question' && !n.answers && !n.expired) items.push({ kind: 'question', id: n.id, at: n.at, node: n })
+      if (n.k === 'question' && !n.answers && !n.declined && !n.expired) items.push({ kind: 'question', id: n.id, at: n.at, node: n })
       else if (n.k === 'approval' && n.state === 'pending') {
         if (n.requestKind === 'unknown') items.push({ kind: 'unknown', id: n.id, at: n.at })
         else items.push({ kind: 'approval', id: n.id, at: n.at, node: n })
@@ -2591,10 +2687,12 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       },
       decide: (node, d, optionId, message) => { void ls.answers.submit(node.id, { decision: d, ...(optionId ? { optionId } : {}), ...(message ? { message } : {}) }) },
       answer: (node, _labels, ids) => { void ls.answers.submit(node.id, { answers: ids }) },
+      declineQuestion: (node) => { void ls.answers.submit(node.id, { decision: 'deny' }) },
     }
     : {
       decide: (node, d, _optionId, message) => { runs.answerApproval(sid, node.id, d); if (message) runs.send(sid, message) },
       answer: (node, labels) => runs.answerQuestion(sid, node.id, labels),
+      declineQuestion: (node) => runs.declineQuestion(sid, node.id),
     }
   // Folded state is per current request: answering it reveals the next one expanded.
   const decisionHead = pending[0]?.id
@@ -2840,7 +2938,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
       {pending.length > 0 ? (
-        <>
+        <div className="chat-bottom-dock">
+          {folded ? (
+            <>
+              <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
+              <OrcaDockedTaskList nodes={viewNodes} running={running} />
+            </>
+          ) : null}
           <QueueDock items={queue} canSteer={running} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
@@ -2848,14 +2952,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
-          {folded ? (
-            <div className="chat-bottom-dock">
-              <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
-              <OrcaDockedTaskList nodes={viewNodes} running={running} />
-              {composer}
-            </div>
-          ) : null}
-        </>
+          {folded ? composer : null}
+        </div>
       ) : roReason && !running ? (
         <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (

@@ -939,7 +939,8 @@ class ClaudeSession implements AdapterSession {
           try { questions=claudeQuestions(req.input).questions } catch { this.emitter.emit({kind:'notice',tone:'error',code:'E_CLAUDE_QUESTION_SCHEMA'}); break }
           this.pending.set(requestId,(allow,_always,input)=>{
             const updatedInput=allow?claudeQuestionInput(req.input,input?.answers):undefined
-            this.send({type:'control_response',response:{subtype:'success',request_id:requestId,response:allow?{behavior:'allow',updatedInput}:{behavior:'deny',message:'The user cancelled the question.'}}})
+            const reason=input?.message?.trim()
+            this.send({type:'control_response',response:{subtype:'success',request_id:requestId,response:allow?{behavior:'allow',updatedInput}:{behavior:'deny',message:reason?`The user declined the question: ${reason}`:'The user declined to answer the question.'}}})
           })
           this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:clampChars(questions[0]!.text, 2_000),questions,...(callId !== undefined ? { callId } : {})},path)
           break

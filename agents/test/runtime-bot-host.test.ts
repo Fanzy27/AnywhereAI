@@ -123,6 +123,21 @@ test('ensureBotTools mounts the Anywhere MCP server once per Bot agent scope', a
   assert.equal(attempts.length, 2, 'every Bot has its own agent scope and its own mount')
   assert.equal(attempts[1]!.agent, 'sess-2', 'a Bot is resolved by its live chat session, its id only as the fallback')
   await assert.rejects(ensureBotTools({ sessionController, mcpClient, bot: { id: 'missing' }, config }), /E_DSH_SESSION_NOT_FOUND/)
+
+  const failingController = {
+    async resolveAgent(id: string) {
+      return { error: Object.assign(new Error(`resume failed for session "${id}": SessionFormatError`), { code: 'gateway/internal' }) }
+    },
+  }
+  await assert.rejects(
+    ensureBotTools({ sessionController: failingController, mcpClient, bot: { id: 'bot-bad', sessionId: 'sess-bad' }, config }),
+    (err: any) => err instanceof Error
+      && err.code === 'E_AGENT_UNAVAILABLE'
+      && /E_BOT_AGENT_UNAVAILABLE/.test(err.message)
+      && /SessionFormatError/.test(err.message)
+      && err.details?.sessionId === 'sess-bad'
+      && err.details?.causeCode === 'gateway/internal',
+  )
 })
 
 test('runtime-state Bot sync adds each server Bot once, skips the Chief and renames in place', () => {

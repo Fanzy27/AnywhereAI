@@ -4,9 +4,11 @@
 import {readFile,realpath,lstat,chmod,writeFile,rename,unlink} from 'node:fs/promises'
 import {createHash,randomUUID} from 'node:crypto'
 import {resolve,relative,isAbsolute,sep,dirname,join} from 'node:path'
+const isHtmlPath = p => /\.html?$/i.test(p)
+const isImageAssetPath = p => /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i.test(p)
 export function createVaultObserver({root,sessionOf,observe,notice}) {
  const calls=new Map(),windows=new Map();let lane=Promise.resolve()
- const relOf=async path=>{if(typeof path!=='string')return;const base=await realpath(root),p=resolve(path);const r=relative(base,await realpath(p));if(!r||r==='..'||r.startsWith('..'+sep)||isAbsolute(r)||!(r.endsWith('.md')))return;if((await lstat(p)).isSymbolicLink())return;return{file:p,path:r.split(sep).join('/').endsWith('AGENTS.md')?r.split(sep).join('/'):r.split(sep).join('/').slice(0,-3)}}
+ const relOf=async path=>{if(typeof path!=='string')return;const base=await realpath(root),p=resolve(path);const r=relative(base,await realpath(p));if(!r||r==='..'||r.startsWith('..'+sep)||isAbsolute(r)||!(r.endsWith('.md')||isHtmlPath(r)))return;if((await lstat(p)).isSymbolicLink())return;const posix=r.split(sep).join('/');return{file:p,path:posix.endsWith('AGENTS.md')||isHtmlPath(posix)?posix:posix.slice(0,-3)}}
  const handle=async(id,e)=>{
   const d=e.data??{},key=id+':'+String(d.callId??d.subCallId??d.message?.toolCallId)
   if(e.type==='tool/call'||e.type==='tool/ptc-dispatch-start'){let args=d.arguments??{};if(typeof args==='string'){try{args=JSON.parse(args)}catch{return}}calls.set(key,{name:d.name,args});return}
@@ -33,7 +35,8 @@ export function createVaultObserver({root,sessionOf,observe,notice}) {
 
 // Live canonical-result observer used by host.mjs; durable-event observer above
 // remains available to supervisors that consume Session event presentation meta.
-export function vaultDocPath(root,file){const r=relative(root,resolve(file));if(r==='..'||r.startsWith('..'+sep)||resolve(file)===root)return;const path=r.split(sep).join('/');return path.endsWith('/AGENTS.md')||path==='AGENTS.md'?path:path.endsWith('.md')?path.slice(0,-3):undefined}
+export function vaultDocPath(root,file){const r=relative(root,resolve(file));if(r==='..'||r.startsWith('..'+sep)||resolve(file)===root)return;const path=r.split(sep).join('/');if(path.endsWith('/AGENTS.md')||path==='AGENTS.md'||isHtmlPath(path))return path;return path.endsWith('.md')?path.slice(0,-3):undefined}
+function vaultAssetRelPath(root,file){const r=relative(root,resolve(file));if(!r||r==='..'||r.startsWith('..'+sep)||isAbsolute(r))return;const path=r.split(sep).join('/');return isImageAssetPath(path)?path:undefined}
 const shellWritePaths=(command,cwd)=>{
  if(typeof command!=='string')return []
  const cd=command.match(/(?:^|[;&|]\s*)cd\s+([^\s;&|]+)/)
@@ -41,6 +44,7 @@ const shellWritePaths=(command,cwd)=>{
  const out=[]
  for(const m of command.matchAll(/(?:^|[^>])>>?\s*(["']?)([^\s"';&|]+)\1/g))out.push(resolve(base,m[2]))
  for(const m of command.matchAll(/(?:^|[;&|]\s*)tee\s+(?:-a\s+)?(["']?)([^\s"';&|]+)\1/g))out.push(resolve(base,m[2]))
+ for(const m of command.matchAll(/(?:^|[;&|]\s*)(?:cp|mv|install)\s+(?:-[a-zA-Z]+\s+)*(?:["'][^"']+["']|[^\s;&|]+)\s+(["']?)([^\s"';&|]+)\1/g))out.push(resolve(base,m[2]))
  return [...new Set(out)]
 }
 const sha256=s=>createHash('sha256').update(s).digest('hex')
@@ -74,6 +78,29 @@ const atomicWriteVaultFile=async(file,text)=>{
  const tmp=join(dirname(file),'.aa-'+randomUUID())
  try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660).catch(()=>{});await rename(tmp,file)}
  finally{await unlink(tmp).catch(()=>{})}
+}
+const MAX_NOTICE_SUMMARY_CHARS=120
+const boundNoticeSummary=summary=>{
+ const text=typeof summary==='string'&&summary.trim()?summary.trim():'Vault notice'
+ return text.length<=MAX_NOTICE_SUMMARY_CHARS?text:`${text.slice(0,MAX_NOTICE_SUMMARY_CHARS-1)}…`
+}
+/**
+ * Build a DSH v4-compliant `UserMessage` for `tools/post-execute` `additionalContexts`.
+ * DSH's `agent-loop` splices each entry directly into `agent/inbox/spliced` (`next-step`),
+ * which requires message objects with `id`, `role: 'user'`, `content`, and a producer-owned `source.kind`
+ * (never bare strings, which crash `next-step` and break durable v4 session resume).
+ */
+export function createVaultContextMessage(text,summary='Vault notice'){
+ return Object.freeze({
+  id:randomUUID(),
+  role:'user',
+  content:Object.freeze([Object.freeze({type:'text',text:String(text)})]),
+  source:Object.freeze({
+   kind:'anywhere-vault-feedback',
+   form:'notice',
+   summary:boundNoticeSummary(summary),
+  }),
+ })
 }
 export function installVaultObserver(ctx,{root,emit,requestObserve}){
  const reads=new Map(),lastSeen=new Map(),preSnapshots=new Map(),work=new Set(),handledCalls=new Set()
@@ -151,7 +178,15 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
     try{canonicalRoot=await realpath(root);canonicalFile=await realpath(file)}catch{continue}
     if(seenCanonical.has(canonicalFile))continue
     seenCanonical.add(canonicalFile)
-    const path=vaultDocPath(canonicalRoot,canonicalFile);if(!path)continue
+    const path=vaultDocPath(canonicalRoot,canonicalFile)
+    if(!path){
+      if(!isRead&&vaultAssetRelPath(canonicalRoot,canonicalFile)){
+        let directory=canonicalRoot
+        for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
+        await chmod(canonicalFile,0o660).catch(()=>{})
+      }
+      continue
+    }
     let st
     try{st=await lstat(file)}catch{continue}
     if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
@@ -172,7 +207,10 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
       const missing=required.filter(line=>!held.seen.has(line.number))
       if(missing.length>0){
         const firstMissing=missing[0].number
-        truncatedHints.push(`[Anywhere 提示] 你读取的指南 ${path} 尚未读完（共 ${expected.length} 行，尚缺第 ${firstMissing} 行起共 ${missing.length} 个非空行）。写入该目录文档前请用 read(offset=${firstMissing}) 读完剩余内容，否则会被 E_GUIDE_UNREAD 拒绝。`)
+        truncatedHints.push(createVaultContextMessage(
+          `[Anywhere 提示] 你读取的指南 ${path} 尚未读完（共 ${expected.length} 行，尚缺第 ${firstMissing} 行起共 ${missing.length} 个非空行）。写入该目录文档前请用 read(offset=${firstMissing}) 读完剩余内容，否则会被 E_GUIDE_UNREAD 拒绝。`,
+          `Vault guide unread: ${path}`,
+        ))
         continue
       }
       readHits.push({path,body})
@@ -208,7 +246,17 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   if(typeof shellArgs?.command!=='string')return
   const shellPaths=shellWritePaths(shellArgs.command, shellArgs.cwd??process.cwd())
   for(const file of shellPaths){
-   try{const canonicalRoot=await realpath(root),canonicalFile=await realpath(file),path=vaultDocPath(canonicalRoot,canonicalFile);if(!path)continue
+   try{const canonicalRoot=await realpath(root),canonicalFile=await realpath(file),path=vaultDocPath(canonicalRoot,canonicalFile)
+     if(!path){
+       if(vaultAssetRelPath(canonicalRoot,canonicalFile)){
+         const st=await lstat(file);if(!st.isSymbolicLink()&&st.isFile()){
+           let directory=canonicalRoot
+           for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
+           await chmod(canonicalFile,0o660).catch(()=>{})
+         }
+       }
+       continue
+     }
      const st=await lstat(file);if(st.isSymbolicLink()||!st.isFile()||st.size>1000000)continue
      let directory=canonicalRoot
      for(const part of relative(canonicalRoot,dirname(canonicalFile)).split(sep).filter(Boolean)){directory=join(directory,part);await chmod(directory,0o2770).catch(()=>{})}
@@ -265,7 +313,10 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
         }
       }
       if(Array.isArray(obs?.mergedPaths)&&obs.mergedPaths.length>0){
-        extraContexts.push(`[Anywhere 提示] 文档 ${obs.mergedPaths.join('、')} 存在并发更新，已自动三方合并并保留双方修改，当前磁盘文件已同步为最新合并版本。`)
+        extraContexts.push(createVaultContextMessage(
+          `[Anywhere 提示] 文档 ${obs.mergedPaths.join('、')} 存在并发更新，已自动三方合并并保留双方修改，当前磁盘文件已同步为最新合并版本。`,
+          `Vault concurrent merge: ${obs.mergedPaths.join(', ')}`,
+        ))
       }
     }else{
       emit({type:'vault-observation',...payload})
@@ -274,7 +325,7 @@ export function installVaultObserver(ctx,{root,emit,requestObserve}){
   }
   const decision=await next()
   if(extraContexts.length>0){
-    const base=decision&&typeof decision==='object'?decision:{kind:'allow'}
+    const base=decision&&typeof decision==='object'?decision:{kind:'accept'}
     return {...base,additionalContexts:[...(Array.isArray(base.additionalContexts)?base.additionalContexts:[]),...extraContexts]}
   }
   return decision

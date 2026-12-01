@@ -15,6 +15,7 @@ import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
 import { DocEmbedder, embeddingClientFromConfig, type EmbeddingClient } from './docs/embeddings.ts'
 import { ChiefService } from './chief/service.ts'
 import { MarkdownVault } from './docs/vault.ts'
+import { DocAssetStore } from './docs/assets.ts'
 import { MemoryAtlasMaintainer } from './docs/memory.ts'
 import type { Summarizer } from './digest/summarize.ts'
 import { ExtractionWorker, llmFromConfig } from './extract/worker.ts'
@@ -62,6 +63,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.sseReplay = sseReplay
   const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
   hub.attachments = attachments
+  const docAssets = new DocAssetStore({ db, dataDir: cfg.AA_DATA_DIR, log, now: opts.docNow })
+  hub.docAssets = docAssets
   const push = new PushService({ db, log, cfg, now: opts.chiefNow })
   hub.push = push
   await push.init()
@@ -90,7 +93,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   push.setProactivity(chief.proactivity)
   hub.rules = chief.rules
   await chief.start()
-  const vault=cfg.AA_VAULT?new MarkdownVault(db,cfg.AA_VAULT,log,store,tokenize):undefined
+  const vault=cfg.AA_VAULT?new MarkdownVault(db,cfg.AA_VAULT,log,store,tokenize,docAssets):undefined
   if(vault){await vault.start();hub.vault=vault
 }
   const memoryAtlas = new MemoryAtlasMaintainer(

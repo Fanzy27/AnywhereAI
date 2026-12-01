@@ -196,6 +196,8 @@ export default {
   "cx.pref.model": "Model",
   "cx.pref.permission": "Permission",
   "cx.pref.plan": "Plan mode",
+  "cx.question.decline": "Decline",
+  "cx.question.declined": "Declined",
   "cx.question.expired": "Question expired",
   "cx.question.other": "Other…",
   "cx.question.submit": "Submit",

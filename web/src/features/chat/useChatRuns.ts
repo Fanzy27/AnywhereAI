@@ -115,6 +115,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
   const hasRun = useCallback((sid: string) => runs.current.has(sid), [])
   const answerApproval = useCallback((sid: string, id: string, d: ApprovalDecision) => runs.current.get(sid)?.answerApproval(id, d), [])
   const answerQuestion = useCallback((sid: string, id: string, a: Record<string, string>) => runs.current.get(sid)?.answerQuestion(id, a), [])
+  const declineQuestion = useCallback((sid: string, id: string) => runs.current.get(sid)?.declineQuestion(id), [])
 
   const setQueue = useCallback((sid: string, f: (q: QueuedMsg[]) => QueuedMsg[]) => setData((d) => ({ ...d, queue: { ...d.queue, [sid]: f(d.queue[sid] ?? []) } })), [])
   /** Interrupt and immediately send a queued message: steers natively when supported, otherwise stops the active turn and promotes the item to the front of the queue. */
@@ -158,5 +159,5 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data.events, o.lang])
 
-  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, setQueue, steer, setDraft, setPrefs, markRead, markResult, compact }
+  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, setPrefs, markRead, markResult, compact }
 }

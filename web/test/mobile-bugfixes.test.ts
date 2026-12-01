@@ -659,3 +659,73 @@ test('Mobile Chat #6: phone Back from chat conversation returns to session list 
     off()
   }
 })
+
+test('Mobile Chat #7: tapping Anywhere/Bot enters existing session in 0ms without blocking on POST /sessions and always warms chiefSession', async () => {
+  const botUi = await loadTs<typeof import('../src/features/chat/botUi.ts')>('../src/features/chat/botUi.ts')
+
+  const chief = { id: 'dev_srv:chief', kind: 'super' as const, deviceId: 'dev_srv' }
+  const helperBot = { id: 'dev_srv:bot_weekly', kind: 'server-bot' as const, deviceId: 'dev_srv' }
+  const macClaude = { id: 'dev_mac:claude', kind: 'cli' as const, deviceId: 'dev_mac' }
+  const srvClaude = { id: 'dev_srv:claude', kind: 'cli' as const, deviceId: 'dev_srv' }
+
+  const sessions = [
+    { id: 'ses_chief_old', agentId: 'dev_srv:chief', state: 'archived' as const, lastAt: '2026-12-01T12:00:00Z' },
+    { id: 'ses_chief_live', agentId: 'dev_srv:chief', state: 'idle' as const, lastAt: '2026-12-01T08:00:00Z' },
+    { id: 'ses_bot_legacy', agentId: 'bot_weekly', state: 'idle' as const, lastAt: '2026-12-01T09:00:00Z' },
+    { id: 'ses_proj_1', agentId: 'dev_srv:bot_p1', state: 'idle' as const, lastAt: '2026-12-01T11:05:00Z' },
+    { id: 'ses_proj_2', agentId: 'dev_srv:bot_p2', state: 'idle' as const, lastAt: '2026-12-01T11:04:00Z' },
+    { id: 'ses_proj_3', agentId: 'dev_srv:bot_p3', state: 'idle' as const, lastAt: '2026-12-01T11:03:00Z' },
+    { id: 'ses_cli_mac_1', agentId: 'dev_mac:claude', state: 'idle' as const, lastAt: '2026-12-01T11:02:00Z' },
+    { id: 'ses_cli_mac_2', agentId: 'dev_mac:claude', state: 'idle' as const, lastAt: '2026-12-01T11:06:00Z' },
+    { id: 'ses_cli_bare', agentId: 'claude', state: 'idle' as const, lastAt: '2026-12-01T11:10:00Z' },
+  ]
+
+  assert.equal(botUi.findLatestAgentSession(chief, sessions)?.id, 'ses_chief_live', 'resolves Anywhere permanent session while ignoring archived rows')
+  assert.equal(botUi.findLatestAgentSession(helperBot, sessions)?.id, 'ses_bot_legacy', 'matches legacy unprefixed bot session id safely')
+  assert.equal(botUi.findLatestAgentSession(macClaude, sessions)?.id, 'ses_cli_mac_2', 'picks newest active CLI session on matching device')
+  assert.equal(botUi.findLatestAgentSession(srvClaude, sessions), undefined, 'never cross-matches bare CLI wire id onto another device')
+  assert.equal(botUi.findLatestAgentSession(chief, []), undefined, 'returns undefined on fresh hub so createLiveSession fallback still runs')
+
+  // Even when 5+ other sessions are newer than Anywhere, chiefSession stays prioritized first in warm prefetch
+  const warmed = botUi.selectWarmSessionIds({
+    sessions,
+    chiefSessionId: 'ses_chief_live',
+    excludeId: 'ses_cli_bare',
+    limit: 5,
+  })
+  assert.equal(warmed[0], 'ses_chief_live', 'Anywhere permanent session is always warmed first')
+  assert.deepEqual(
+    warmed,
+    ['ses_chief_live', 'ses_cli_mac_2', 'ses_proj_1', 'ses_proj_2', 'ses_proj_3', 'ses_cli_mac_1'],
+    'includes chiefSession plus top 5 recent non-archived sessions while excluding optimistic draft & archived rows',
+  )
+
+  // Deduplicates when chiefSession is already inside the top 5
+  const warmedRecentChief = botUi.selectWarmSessionIds({
+    sessions: sessions.map((s) => (s.id === 'ses_chief_live' ? { ...s, lastAt: '2026-12-01T12:00:00Z' } : s)),
+    chiefSessionId: 'ses_chief_live',
+    excludeId: 'ses_cli_bare',
+    limit: 5,
+  })
+  assert.deepEqual(
+    warmedRecentChief,
+    ['ses_chief_live', 'ses_cli_mac_2', 'ses_proj_1', 'ses_proj_2', 'ses_proj_3'],
+    'deduplicates chiefSession when already in top 5',
+  )
+
+  // Regression guard: chat page must not short-circuit Bot clicks directly into blocking quickNew/createLiveSession
+  const chatSrc = readFileSync(resolve(webDir, 'src/pages/chat/index.tsx'), 'utf8')
+  assert.equal(
+    chatSrc.includes('if (isBot(agent)) { quickNew(agent); return }'),
+    false,
+    'onPickAgent must enter existing Bot/Anywhere sessions synchronously instead of calling quickNew -> POST /sessions',
+  )
+  assert.ok(
+    chatSrc.includes('const current = findLatestAgentSession(a, sessions)'),
+    'quickNew must navigate immediately to existing Bot session before falling back to createLiveSession',
+  )
+  assert.ok(
+    chatSrc.includes('selectWarmSessionIds({ sessions, chiefSessionId: chiefSession?.id'),
+    'Chat page must prioritize chiefSession in background prefetch warming',
+  )
+})

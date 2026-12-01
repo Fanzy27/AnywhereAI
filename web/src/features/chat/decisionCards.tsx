@@ -48,6 +48,8 @@ export interface DecisionHandlers {
   /** `message`: the user's optional written reply (reason for a deny, extra instructions with an allow). */
   decide?: (node: ApprovalNode, decision: ApprovalDecision, optionId?: string, message?: string) => void
   answer?: (node: QuestionNode, labels: Record<string, string>, ids: Record<string, string>) => void
+  /** Explicitly decline/dismiss a question request without answering (`decision: 'deny'`). */
+  declineQuestion?: (node: QuestionNode) => void
 }
 
 const approvalOrder: ApprovalDecision[] = ['allow_once', 'allow_always', 'deny']
@@ -166,9 +168,10 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
 }
 
 /** One question request: one question at a time, then explicit Send or an automatic submit. */
-function QuestionPrompt({ node, onAnswer, disabledReason, ui }: {
+function QuestionPrompt({ node, onAnswer, onDecline, disabledReason, ui }: {
   node: QuestionNode
   onAnswer: (labels: Record<string, string>, ids: Record<string, string>) => void
+  onDecline?: () => void
   disabledReason?: string
   ui?: DockUi
 }) {
@@ -204,6 +207,12 @@ function QuestionPrompt({ node, onAnswer, disabledReason, ui }: {
   function send(nextPicks: QuestionPicks = picks, nextOther: QuestionOther = other) {
     if (off) return
     latch.send(() => onAnswer(encodeAnswers(questions, nextPicks, nextOther, { labels: true }), encodeAnswers(questions, nextPicks, nextOther)))
+  }
+
+  function decline() {
+    if (off || !onDecline) return
+    if (beat.current !== null) { window.clearTimeout(beat.current); beat.current = null }
+    latch.send(() => onDecline())
   }
 
   // A single choice lights up for a beat, then the card moves on or submits (linger's 140ms).
@@ -280,7 +289,7 @@ function QuestionPrompt({ node, onAnswer, disabledReason, ui }: {
           )}
         </div>
       </div>
-      {(pager || submitShown) && (
+      {(pager || submitShown || onDecline) && (
         <div className="cx-decision-foot">
           <div className="cx-decision-pager">
             {pager ? (
@@ -297,11 +306,19 @@ function QuestionPrompt({ node, onAnswer, disabledReason, ui }: {
               <span>{multi ? t('cx.question.chooseAny') : null}</span>
             )}
           </div>
-          {submitShown ? (
-            <button type="submit" className="cx-decision-send" disabled={off || !answered}>{submitLabel}</button>
-          ) : null}
+          <div className="cx-decision-foot-actions">
+            {onDecline ? (
+              <button type="button" className="cx-decision-decline" disabled={off} onClick={decline}>
+                {t('cx.question.decline')}
+              </button>
+            ) : null}
+            {submitShown ? (
+              <button type="submit" className="cx-decision-send" disabled={off || !answered}>{submitLabel}</button>
+            ) : null}
+          </div>
         </div>
       )}
+      {latch.sent && !ui?.note && !submitShown ? <p className="cx-decision-note" role="status">{t('cx.question.sending')}</p> : null}
       <AnswerNote ui={ui} />
     </form>
   )
@@ -386,7 +403,16 @@ export function DecisionPanel({ item, surface = 'chat', handlers, disabledReason
   const defaultEyebrow = item.kind === 'question' ? t('cx.question.eyebrow') : item.kind === 'approval' ? t('cx.approval.eyebrow') : t('cx.decision.unknown.eyebrow')
   let body: ReactNode
   if (item.kind === 'question') {
-    body = <QuestionPrompt key={item.id} node={item.node} onAnswer={(labels, ids) => handlers.answer?.(item.node, labels, ids)} disabledReason={disabledReason} ui={ui} />
+    body = (
+      <QuestionPrompt
+        key={item.id}
+        node={item.node}
+        onAnswer={(labels, ids) => handlers.answer?.(item.node, labels, ids)}
+        onDecline={handlers.declineQuestion ? () => handlers.declineQuestion?.(item.node) : undefined}
+        disabledReason={disabledReason}
+        ui={ui}
+      />
+    )
   } else if (item.kind === 'approval') {
     body = <ApprovalPrompt key={item.id} node={item.node} onDecide={(decision, optionId, message) => handlers.decide?.(item.node, decision, optionId, message)} disabledReason={disabledReason} ui={ui} />
   } else {
