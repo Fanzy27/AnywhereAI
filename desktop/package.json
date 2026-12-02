@@ -76,6 +76,7 @@
       "target": [
         "dmg"
       ],
+      "sign": "scripts/sign-mac.cjs",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",

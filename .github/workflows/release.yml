@@ -335,7 +335,7 @@ jobs:
 
   mobile-ios:
     name: Mobile iOS (TestFlight)
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - name: Check Apple iOS signing secrets
         id: check
