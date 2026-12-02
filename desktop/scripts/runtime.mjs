@@ -110,7 +110,10 @@ const pruneDir = (dir) => {
     const full = join(dir, ent.name);
     let st;
     try { st = lstatSync(full); } catch { continue; }
-    if (st.isSymbolicLink()) continue;
+    if (st.isSymbolicLink()) {
+      if (!existsSync(full)) rmSync(full, { force: true });
+      continue;
+    }
     if (st.isDirectory()) {
       if (
         !full.includes("@embedded-postgres") &&

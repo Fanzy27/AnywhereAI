@@ -119,7 +119,10 @@ function pruneNodeModules(nmDir, targetArch) {
       } catch {
         continue
       }
-      if (st.isSymbolicLink()) continue
+      if (st.isSymbolicLink()) {
+        if (!existsSync(full)) rmSync(full, { force: true })
+        continue
+      }
       if (st.isDirectory()) {
         if (
           ent.name === '__tests__' ||

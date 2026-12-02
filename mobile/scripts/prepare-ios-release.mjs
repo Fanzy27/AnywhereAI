@@ -111,13 +111,14 @@ const upsertSetting = (block, key, value) => {
   );
 };
 
-// Patch target Release configs (504EC318... for App Release, AA770402... for Widget Release)
-// and also set DEVELOPMENT_TEAM on Debug configs (504EC317..., AA770401...) for consistency.
-for (const [id, isRelease] of [
-  ["504EC3171FED79650016851F", false],
-  ["504EC3181FED79650016851F", true],
-  ["AA7704012F0000010016851F", false],
-  ["AA7704022F0000010016851F", true],
+// Patch target Release/Debug configs (504EC317/504EC318 for App, AA770401/AA770402 for Widget)
+// Keep CODE_SIGN_STYLE = Automatic without forcing CODE_SIGN_IDENTITY so Xcode 16+ never raises
+// "conflicting provisioning settings".
+for (const id of [
+  "504EC3171FED79650016851F",
+  "504EC3181FED79650016851F",
+  "AA7704012F0000010016851F",
+  "AA7704022F0000010016851F",
 ]) {
   const blockRe = new RegExp(`(${id} \\/\\* (?:Debug|Release) \\*\\/ = \\{[\\s\\S]*?\\n\\t\\t\\};)`);
   const match = pbx.match(blockRe);
@@ -126,9 +127,7 @@ for (const [id, isRelease] of [
   }
   let block = match[1];
   block = upsertSetting(block, "DEVELOPMENT_TEAM", teamId);
-  if (isRelease && signIdentity) {
-    block = upsertSetting(block, "CODE_SIGN_IDENTITY", signIdentity);
-  }
+  block = block.replace(/^\t+CODE_SIGN_IDENTITY = [^;]+;\n/gm, "");
   pbx = pbx.replace(match[1], block);
 }
 
