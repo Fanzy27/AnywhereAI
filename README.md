@@ -240,6 +240,8 @@ Grab the prebuilt installer from **[GitHub Releases](https://github.com/Fanzy27/
 - **macOS**: `AnywhereAI-mac-arm64.dmg` (Apple Silicon) or `AnywhereAI-mac-x64.dmg` (Intel)
 - **Windows**: `AnywhereAI-win-x64.exe`
 - **Linux**: `AnywhereAI-linux-x64.AppImage` / `AnywhereAI-linux-x64.deb`
+- **Android**: `AnywhereAI-android.apk`
+- **iOS**: TestFlight (official signed build) or open your server's HTTPS URL in Safari → **Share → Add to Home Screen** (PWA)
 
 On first launch, pick any of three clean paths:
 1. **Set up your 24/7 remote server (Recommended)**: Click **Let AI Assistant set it up** — connect one Model API (or reuse your signed-in local Claude Code / Codex), chat naturally without filling giant SSH forms, enter any password via a native zero-LLM secure card, and the assistant installs the unified server + phone-ready HTTPS + auto-connects this computer and shows your mobile QR code.

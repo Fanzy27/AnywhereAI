@@ -240,6 +240,8 @@ AnywhereAI 把**状态与规则**（`@anywhereai/core`）、**调度**（`@anywh
 - **macOS**：`AnywhereAI-mac-arm64.dmg`（Apple Silicon）或 `AnywhereAI-mac-x64.dmg`（Intel）
 - **Windows**：`AnywhereAI-win-x64.exe`
 - **Linux**：`AnywhereAI-linux-x64.AppImage` / `AnywhereAI-linux-x64.deb`
+- **Android**：`AnywhereAI-android.apk`
+- **iOS**：通过 TestFlight 正式版安装，或用 Safari 打开服务器 HTTPS 地址 → **分享 → 添加到主屏幕**（PWA）
 
 打开客户端后，在「选择服务端」界面可三选一：
 1. **配置远程 7×24 服务器（推荐）**：点击 **「让 AI 助手帮我配置」**，只需接入一个模型 API（或复用本机已登录的 Claude Code / Codex），在对话中告诉助手服务器信息即可自动探测、通过原生加密卡片安全输入密码、一键装好服务端与 HTTPS（无域名公网机也自动配好受信任 HTTPS 供手机直连）并自动接入本机。

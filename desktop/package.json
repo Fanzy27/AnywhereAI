@@ -106,6 +106,7 @@
       "category": "Office",
       "maintainer": "AnywhereAI <maintainers@anywhereai.app>"
     },
-    "beforePack": "scripts/check-runtime.cjs"
+    "beforePack": "scripts/check-runtime.cjs",
+    "afterPack": "scripts/after-pack.cjs"
   }
 }

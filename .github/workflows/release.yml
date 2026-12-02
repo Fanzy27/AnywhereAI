@@ -84,7 +84,7 @@ jobs:
           (cd web && npm ci && npm run build)
           (cd desktop && npm ci)
 
-      - name: Package macOS .dmg
+      - name: Package, sign, and notarize macOS .dmg
         shell: bash
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
@@ -92,13 +92,31 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_AUTHKEY_P8: ${{ secrets.APPLE_API_AUTHKEY_P8 }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+
+          P8_PATH=""
+          if [ -n "${APPLE_API_AUTHKEY_P8:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+            P8_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            if printf '%s' "$APPLE_API_AUTHKEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$APPLE_API_AUTHKEY_P8" > "$P8_PATH"
+            else
+              printf '%s' "$APPLE_API_AUTHKEY_P8" | base64 --decode > "$P8_PATH"
+            fi
+            chmod 600 "$P8_PATH"
+            export APPLE_API_KEY="$P8_PATH"
+          fi
+
           cd desktop
           if [ -n "${CSC_LINK:-}" ]; then
+            echo "Building Developer ID signed macOS installer..."
             node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web
           else
+            echo "MAC_CSC_LINK not set; building ad-hoc signed unsigned macOS installer..."
             node scripts/dist.mjs --mac --${{ matrix.arch }} --unsigned --skip-web
           fi
           node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
@@ -108,7 +126,31 @@ jobs:
             echo "No .dmg produced in desktop/dist" >&2
             exit 1
           fi
-          cp "${DMGS[0]}" "../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
+          OUT_DMG="../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
+          cp "${DMGS[0]}" "$OUT_DMG"
+
+          # Notarize and staple the .dmg container itself when signed + credentials available
+          if [ -n "${CSC_LINK:-}" ]; then
+            if [ -n "$P8_PATH" ]; then
+              echo "Notarizing and stapling .dmg via App Store Connect API Key..."
+              xcrun notarytool submit "$OUT_DMG" \
+                --key "$P8_PATH" \
+                --key-id "$APPLE_API_KEY_ID" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait
+              xcrun stapler staple "$OUT_DMG"
+              xcrun stapler validate "$OUT_DMG"
+            elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              echo "Notarizing and stapling .dmg via Apple ID..."
+              xcrun notarytool submit "$OUT_DMG" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$OUT_DMG"
+              xcrun stapler validate "$OUT_DMG"
+            fi
+          fi
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -195,10 +237,219 @@ jobs:
             release-artifacts/AnywhereAI-linux-x64.AppImage
             release-artifacts/AnywhereAI-linux-x64.deb
 
+  mobile-android:
+    name: Mobile Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build and sign Android APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          (cd web && npm ci && npm run build)
+          (cd mobile && npm ci && npx cap sync android)
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          printf 'sdk.dir=%s\n' "$SDK_ROOT" > mobile/android/local.properties
+
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
+          if [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+            BUILD_TOOLS_DIR=$(ls -d "$SDK_ROOT"/build-tools/35.* "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          fi
+
+          (cd mobile/android && chmod +x gradlew && ./gradlew assembleRelease)
+
+          UNSIGNED_APK="mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/anywhereai-aligned.apk"
+          mkdir -p release-artifacts
+          OUT_APK="release-artifacts/AnywhereAI-android.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          KS_PATH="$RUNNER_TEMP/release.keystore"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Signing Android APK with configured release keystore..."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required when ANDROID_KEYSTORE_BASE64 is set}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-anywhereai}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; signing APK with CI key so it installs directly on Android devices..."
+            KS_PASS="anywhereai-ci"
+            KEY_ALIAS="anywhereai"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore "$KS_PATH" -storepass "$KS_PASS" \
+              -alias "$KEY_ALIAS" -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=AnywhereAI, O=AnywhereAI, C=US"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" verify "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-android
+          path: release-artifacts/AnywhereAI-android.apk
+
+  mobile-ios:
+    name: Mobile iOS (TestFlight)
+    runs-on: macos-15
+    steps:
+      - name: Check Apple iOS signing secrets
+        id: check
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_AUTHKEY_P8: ${{ secrets.APPLE_API_AUTHKEY_P8 }}
+        run: |
+          if [ -n "$APPLE_TEAM_ID" ] && \
+             [ -n "$IOS_DISTRIBUTION_P12_BASE64" ] && \
+             [ -n "$IOS_P12_PASSWORD" ] && \
+             [ -n "$APPLE_API_KEY_ID" ] && \
+             [ -n "$APPLE_API_ISSUER_ID" ] && \
+             [ -n "$APPLE_API_AUTHKEY_P8" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping iOS TestFlight upload: configure APPLE_TEAM_ID, IOS_DISTRIBUTION_P12_BASE64, IOS_P12_PASSWORD, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID, APPLE_API_AUTHKEY_P8 in repository Secrets to enable."
+          fi
+
+      - name: Checkout
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Build web UI and sync Capacitor iOS
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          npm ci
+          npm run build
+          (cd web && npm ci && npm run build)
+          (cd mobile && npm ci && npx cap sync ios)
+
+      - name: Archive and upload iOS build to TestFlight
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_AUTHKEY_P8: ${{ secrets.APPLE_API_AUTHKEY_P8 }}
+        run: |
+          set -euo pipefail
+
+          # 1. Isolated temporary Keychain for Apple Distribution certificate
+          KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
+          KEYCHAIN_PASS="aa-ci-temp-$(date +%s)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          P12_PATH="$RUNNER_TEMP/ios-dist.p12"
+          printf '%s' "$IOS_DISTRIBUTION_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$IOS_P12_PASSWORD" -A -t cert -f pkcs12
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          # 2. App Store Connect API Key (.p8)
+          P8_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          if printf '%s' "$APPLE_API_AUTHKEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "$APPLE_API_AUTHKEY_P8" > "$P8_PATH"
+          else
+            printf '%s' "$APPLE_API_AUTHKEY_P8" | base64 --decode > "$P8_PATH"
+          fi
+          chmod 600 "$P8_PATH"
+
+          # 3. Prepare iOS project (Team ID, Bundle ID / App Group, Version, strictly-increasing Build Number)
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          BUILD_NUM="$((100 + ${{ github.run_number }}))"
+          BUNDLE_ID="${IOS_BUNDLE_ID:-app.anywhereai.mobile}"
+
+          node mobile/scripts/prepare-ios-release.mjs \
+            --team-id "$APPLE_TEAM_ID" \
+            --bundle-id "$BUNDLE_ID" \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUM"
+
+          # 4. Archive with automatic distribution provisioning via App Store Connect API Key
+          ARCHIVE_PATH="$RUNNER_TEMP/AnywhereAI.xcarchive"
+          xcodebuild archive \
+            -project mobile/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$P8_PATH" \
+            -authenticationKeyID "$APPLE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPLE_API_ISSUER_ID"
+
+          # 5. Export and upload directly to App Store Connect / TestFlight
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$RUNNER_TEMP/ios-export" \
+            -exportOptionsPlist mobile/ios/ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$P8_PATH" \
+            -authenticationKeyID "$APPLE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPLE_API_ISSUER_ID"
+
+          echo "Uploaded AnywhereAI iOS v${VERSION} (build ${BUILD_NUM}) to TestFlight / App Store Connect!"
+
   publish:
     name: Publish GitHub Release
-    needs: [server-linux, desktop-mac, desktop-win, desktop-linux]
-    if: always() && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success')
+    needs: [server-linux, desktop-mac, desktop-win, desktop-linux, mobile-android, mobile-ios]
+    if: always() && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success' || needs.mobile-android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -257,14 +508,18 @@ jobs:
       - name: Verify all build jobs succeeded
         shell: bash
         run: |
-          echo "server-linux:  ${{ needs.server-linux.result }}"
-          echo "desktop-mac:   ${{ needs.desktop-mac.result }}"
-          echo "desktop-win:   ${{ needs.desktop-win.result }}"
-          echo "desktop-linux: ${{ needs.desktop-linux.result }}"
+          echo "server-linux:   ${{ needs.server-linux.result }}"
+          echo "desktop-mac:    ${{ needs.desktop-mac.result }}"
+          echo "desktop-win:    ${{ needs.desktop-win.result }}"
+          echo "desktop-linux:  ${{ needs.desktop-linux.result }}"
+          echo "mobile-android: ${{ needs.mobile-android.result }}"
+          echo "mobile-ios:     ${{ needs.mobile-ios.result }}"
           if [ "${{ needs.server-linux.result }}" != "success" ] || \
              [ "${{ needs.desktop-mac.result }}" != "success" ] || \
              [ "${{ needs.desktop-win.result }}" != "success" ] || \
-             [ "${{ needs.desktop-linux.result }}" != "success" ]; then
+             [ "${{ needs.desktop-linux.result }}" != "success" ] || \
+             [ "${{ needs.mobile-android.result }}" != "success" ] || \
+             [ "${{ needs.mobile-ios.result }}" != "success" ]; then
             echo "Some platform builds failed (completed artifacts were still published to the release)." >&2
             exit 1
           fi
