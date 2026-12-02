@@ -1098,12 +1098,23 @@ function createDesktopPetManager({
     }
   })
 
+  let disposed = false
+  let displayListenersAttached = false
   const onDisplayChange = () => {
     if (petWin && !petWin.isDestroyed() && !dragOffset) applyLayout()
   }
-  screen.on('display-metrics-changed', onDisplayChange)
-  screen.on('display-added', onDisplayChange)
-  screen.on('display-removed', onDisplayChange)
+  const attachDisplayListeners = () => {
+    if (disposed || displayListenersAttached || !screen?.on) return
+    displayListenersAttached = true
+    screen.on('display-metrics-changed', onDisplayChange)
+    screen.on('display-added', onDisplayChange)
+    screen.on('display-removed', onDisplayChange)
+  }
+  if (!app || typeof app.isReady !== 'function' || app.isReady()) {
+    attachDisplayListeners()
+  } else if (typeof app.whenReady === 'function') {
+    void app.whenReady().then(attachDisplayListeners)
+  }
 
   return {
     getConfig: () => ({ ...config }),
@@ -1112,9 +1123,13 @@ function createDesktopPetManager({
     resetPosition,
     startIfEnabled,
     shutdown: () => {
-      screen.removeListener('display-metrics-changed', onDisplayChange)
-      screen.removeListener('display-added', onDisplayChange)
-      screen.removeListener('display-removed', onDisplayChange)
+      disposed = true
+      if (displayListenersAttached && screen?.removeListener) {
+        screen.removeListener('display-metrics-changed', onDisplayChange)
+        screen.removeListener('display-added', onDisplayChange)
+        screen.removeListener('display-removed', onDisplayChange)
+        displayListenersAttached = false
+      }
       destroyPetWindow()
     },
   }
