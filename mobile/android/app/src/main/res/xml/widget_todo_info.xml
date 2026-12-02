@@ -3,6 +3,7 @@
     android:configure="app.anywhereai.mobile.widget.WidgetConfigActivity"
     android:description="@string/widget_todo_desc"
     android:initialLayout="@layout/widget_anywhere"
+    android:previewImage="@drawable/widget_preview_todo"
     android:minWidth="250dp"
     android:minHeight="110dp"
     android:minResizeWidth="180dp"

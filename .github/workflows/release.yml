@@ -1,0 +1,217 @@
+name: Release AnywhereAI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  server-linux:
+    name: Server Bundle (linux-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install & build workspaces
+        run: |
+          npm ci
+          npm run build
+          (cd agents && npm run build)
+          (cd web && npm ci && npm run build)
+
+      - name: Build self-contained server bundle
+        run: |
+          node ops/build-server-bundle.mjs --arch ${{ matrix.arch }} --install-deps --out release-artifacts
+
+      - name: Upload server bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-${{ matrix.arch }}
+          path: |
+            release-artifacts/anywhereai-server-linux-${{ matrix.arch }}.tar.gz
+            release-artifacts/anywhereai-server-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  desktop-mac:
+    name: Desktop macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Build workspaces, web UI, and desktop runtime
+        run: |
+          npm ci
+          npm run build
+          (cd agents && npm run build)
+          (cd web && npm ci && npm run build)
+          (cd desktop && npm ci)
+
+      - name: Package macOS .dmg
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          cd desktop
+          if [ -n "${CSC_LINK:-}" ]; then
+            node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web
+          else
+            node scripts/dist.mjs --mac --${{ matrix.arch }} --unsigned --skip-web
+          fi
+          node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
+          mkdir -p ../release-artifacts
+          DMG=$(ls dist/*.dmg | head -n 1)
+          cp "$DMG" "../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-mac-${{ matrix.arch }}
+          path: release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg
+
+  desktop-win:
+    name: Desktop Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Build workspaces, web UI, and Windows installer
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+          (cd agents && npm run build)
+          (cd web && npm ci && npm run build)
+          (cd desktop && npm ci && node scripts/dist.mjs --win --x64 --unsigned --skip-web)
+          mkdir -p release-artifacts
+          EXE=$(ls desktop/dist/*.exe | head -n 1)
+          cp "$EXE" "release-artifacts/AnywhereAI-win-x64.exe"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-win-x64
+          path: release-artifacts/AnywhereAI-win-x64.exe
+
+  desktop-linux:
+    name: Desktop Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Build workspaces, web UI, and Linux installers
+        run: |
+          npm ci
+          npm run build
+          (cd agents && npm run build)
+          (cd web && npm ci && npm run build)
+          (cd desktop && npm ci && node scripts/dist.mjs --linux --x64 --unsigned --skip-web)
+          mkdir -p release-artifacts
+          APPIMG=$(ls desktop/dist/*.AppImage | head -n 1)
+          DEB=$(ls desktop/dist/*.deb | head -n 1)
+          cp "$APPIMG" "release-artifacts/AnywhereAI-linux-x64.AppImage"
+          cp "$DEB" "release-artifacts/AnywhereAI-linux-x64.deb"
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-x64
+          path: |
+            release-artifacts/AnywhereAI-linux-x64.AppImage
+            release-artifacts/AnywhereAI-linux-x64.deb
+
+  publish:
+    name: Publish GitHub Release
+    needs: [server-linux, desktop-mac, desktop-win, desktop-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected
+          merge-multiple: true
+
+      - name: Assemble installer script and checksums
+        run: |
+          cp ops/install-server.sh collected/install-server.sh
+          chmod +x collected/install-server.sh
+          # Provide legacy alias aa-core.tgz pointing at linux-x64 unified server bundle for older desktop builds
+          if [ -f collected/anywhereai-server-linux-x64.tar.gz ]; then
+            cp collected/anywhereai-server-linux-x64.tar.gz collected/aa-core.tgz
+          fi
+          (cd collected && sha256sum AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh > SHA256SUMS.txt)
+          ls -lh collected/
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            collected/AnywhereAI-*
+            collected/anywhereai-server-*.tar.gz
+            collected/anywhereai-server-*.tar.gz.sha256
+            collected/aa-core.tgz
+            collected/install-server.sh
+            collected/SHA256SUMS.txt

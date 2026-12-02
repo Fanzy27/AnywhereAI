@@ -3,6 +3,7 @@
  * Privacy invariant: sessions with `privacy !== 'normal'` must NEVER expose message text via `lastPreview` or `sessionStore` fallback.
  */
 import type { Session } from '../../data/types'
+import { stripWikilinksForPreview } from './wikilinks.ts'
 
 export interface PreviewTranscriptNode {
   k: string
@@ -16,7 +17,7 @@ export interface PreviewCacheEntry {
 }
 
 export function stripPreviewText(raw: string): string {
-  return raw.replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140)
+  return stripWikilinksForPreview(raw).replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140)
 }
 
 export function isNonNormalPrivacy(privacy?: Session['privacy']): boolean {

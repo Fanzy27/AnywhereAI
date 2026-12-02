@@ -1,0 +1,214 @@
+/**
+ * Encrypted server-side Chief (Super Agent) model configuration store.
+ *
+ * Allows Desktop/Web clients to push the user's LLM gateway config over HTTPS so `anywhereai-chief`
+ * can boot and hot-reload without requiring the user to SSH in and hand-edit `/etc/anywhereai/chief.env`.
+ */
+import { randomBytes } from 'node:crypto'
+import type { Db } from '../db/pool.ts'
+import { SecretVault } from '../sources/secrets.ts'
+import { ProtocolError } from '@anywhereai/protocol'
+
+export type ChiefModelProtocol = 'anthropic' | 'openai'
+export type ChiefWireApi = 'anthropic-messages' | 'openai-responses' | 'openai-completions'
+
+export interface PublicChiefModelConfig {
+  configured: boolean
+  protocol: ChiefModelProtocol
+  wireApi: ChiefWireApi
+  baseUrl: string | null
+  primaryModel: string | null
+  models: string[]
+  hasApiKey: boolean
+  updatedAt: number
+  chiefOnline: boolean
+}
+
+export interface RuntimeChiefModelConfig {
+  configured: boolean
+  protocol: ChiefModelProtocol
+  wireApi: ChiefWireApi
+  baseUrl: string
+  apiKey: string
+  primaryModel: string
+  models: string[]
+  updatedAt: number
+}
+
+export interface ChiefModelUpdateInput {
+  protocol: ChiefModelProtocol
+  wireApi?: ChiefWireApi | undefined
+  baseUrl: string
+  apiKey?: string | undefined
+  primaryModel: string
+  models?: string[] | undefined
+}
+
+interface ChiefModelRow {
+  protocol: string
+  wire_api: string
+  base_url: string
+  api_key_enc: string | null
+  primary_model: string
+  models: unknown
+  updated_at: string | number
+}
+
+function normalizeUrl(raw: string | null | undefined): string {
+  const s = String(raw ?? '').trim().replace(/\/+$/, '')
+  if (!s) return ''
+  let u: URL
+  try {
+    u = new URL(s)
+  } catch {
+    throw new ProtocolError('E_VALIDATION', 'invalid model gateway URL')
+  }
+  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) {
+    throw new ProtocolError('E_VALIDATION', 'invalid model gateway URL')
+  }
+  return u.href.replace(/\/+$/, '')
+}
+
+function normalizeModels(raw: unknown, primary?: string | null): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (v: unknown): void => {
+    if (typeof v !== 'string') return
+    const s = v.trim()
+    if (!s || s.length > 200 || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  if (primary) push(primary)
+  if (Array.isArray(raw)) {
+    for (const item of raw) push(item)
+  }
+  return out.slice(0, 64)
+}
+
+function inferWireApi(protocol: ChiefModelProtocol, baseUrl: string, explicit?: string | null): ChiefWireApi {
+  if (explicit === 'anthropic-messages' || explicit === 'openai-responses' || explicit === 'openai-completions') {
+    return explicit
+  }
+  if (protocol === 'anthropic') return 'anthropic-messages'
+  // Official OpenAI API supports /responses; third-party OpenAI-compatible gateways generally use /chat/completions.
+  if (/^https:\/\/api\.openai\.com(\/|$)/i.test(baseUrl)) return 'openai-responses'
+  return 'openai-completions'
+}
+
+export class ChiefModelConfigStore {
+  private readonly db: Db
+  private readonly vault: SecretVault
+  private readonly now: () => number
+
+  constructor(db: Db, vault: SecretVault | undefined, now: () => number = Date.now) {
+    this.db = db
+    this.vault = vault ?? new SecretVault(randomBytes(32))
+    this.now = now
+  }
+
+  private encryptKey(raw: string): string {
+    return this.vault.encryptJson({ apiKey: raw })
+  }
+
+  private decryptKey(enc: string | null | undefined): string {
+    if (!enc) return ''
+    try {
+      const parsed = this.vault.decryptJson(enc)
+      return typeof parsed['apiKey'] === 'string' ? parsed['apiKey'] : ''
+    } catch {
+      return ''
+    }
+  }
+
+  private async readRow(): Promise<ChiefModelRow> {
+    const r = await this.db.query<ChiefModelRow>(
+      `SELECT protocol, wire_api, base_url, api_key_enc, primary_model, models, updated_at
+         FROM chief_model_config WHERE id = 1`,
+    )
+    if (r.rows[0]) return r.rows[0]
+    await this.db.query(`INSERT INTO chief_model_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING`)
+    return {
+      protocol: 'openai',
+      wire_api: 'openai-completions',
+      base_url: '',
+      api_key_enc: null,
+      primary_model: '',
+      models: [],
+      updated_at: 0,
+    }
+  }
+
+  async getRuntime(): Promise<RuntimeChiefModelConfig> {
+    const row = await this.readRow()
+    const protocol: ChiefModelProtocol = row.protocol === 'anthropic' ? 'anthropic' : 'openai'
+    const baseUrl = String(row.base_url ?? '').trim()
+    const apiKey = this.decryptKey(row.api_key_enc)
+    const primaryModel = String(row.primary_model ?? '').trim()
+    const models = normalizeModels(row.models, primaryModel)
+    const wireApi = inferWireApi(protocol, baseUrl, row.wire_api)
+    const configured = Boolean(baseUrl && apiKey && primaryModel)
+    return {
+      configured,
+      protocol,
+      wireApi,
+      baseUrl,
+      apiKey,
+      primaryModel,
+      models,
+      updatedAt: Number(row.updated_at) || 0,
+    }
+  }
+
+  async getPublic(chiefOnline: boolean): Promise<PublicChiefModelConfig> {
+    const rt = await this.getRuntime()
+    return {
+      configured: rt.configured,
+      protocol: rt.protocol,
+      wireApi: rt.wireApi,
+      baseUrl: rt.baseUrl || null,
+      primaryModel: rt.primaryModel || null,
+      models: rt.models,
+      hasApiKey: rt.apiKey !== '',
+      updatedAt: rt.updatedAt,
+      chiefOnline,
+    }
+  }
+
+  async update(input: ChiefModelUpdateInput, chiefOnline: boolean): Promise<PublicChiefModelConfig> {
+    const cur = await this.readRow()
+    const baseUrl = normalizeUrl(input.baseUrl)
+    const primaryModel = String(input.primaryModel ?? '').trim()
+    if (!baseUrl || !primaryModel || primaryModel.length > 200) {
+      throw new ProtocolError('E_VALIDATION', 'baseUrl and primaryModel are required')
+    }
+    const rawKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : ''
+    let apiKeyEnc = cur.api_key_enc
+    if (rawKey) {
+      if (rawKey.length < 8 || rawKey.length > 1000) {
+        throw new ProtocolError('E_VALIDATION', 'invalid API key length')
+      }
+      apiKeyEnc = this.encryptKey(rawKey)
+    } else if (!apiKeyEnc || String(cur.base_url ?? '').trim() !== baseUrl) {
+      throw new ProtocolError('E_VALIDATION', 'apiKey is required when configuring a new model gateway')
+    }
+    const wireApi = inferWireApi(input.protocol, baseUrl, input.wireApi)
+    const models = normalizeModels(input.models, primaryModel)
+    const updatedAt = Math.max(1, this.now())
+
+    await this.db.query(
+      `INSERT INTO chief_model_config (id, protocol, wire_api, base_url, api_key_enc, primary_model, models, updated_at)
+       VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, $7)
+       ON CONFLICT (id) DO UPDATE SET
+         protocol = EXCLUDED.protocol,
+         wire_api = EXCLUDED.wire_api,
+         base_url = EXCLUDED.base_url,
+         api_key_enc = EXCLUDED.api_key_enc,
+         primary_model = EXCLUDED.primary_model,
+         models = EXCLUDED.models,
+         updated_at = EXCLUDED.updated_at`,
+      [input.protocol, wireApi, baseUrl, apiKeyEnc, primaryModel, JSON.stringify(models), updatedAt],
+    )
+    return this.getPublic(chiefOnline)
+  }
+}

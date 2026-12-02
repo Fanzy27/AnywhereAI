@@ -3,15 +3,17 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
 const { createSetupRuntime } = require('./setup.cjs')
+const { createBootstrapAgentManager } = require('./bootstrap-agent.cjs')
 const { applyPackagedUiCsp, resolveDevOrigin } = require('./csp.cjs')
 const { installMicrophonePermissions } = require('./microphone-permissions.cjs')
 const { registerLocalSpeechIpc } = require('./local-speech.cjs')
 const { createDesktopPetManager } = require('./desktop-pet.cjs')
+const { createTrayPopoverManager } = require('./tray-popover.cjs')
 
 // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
 // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -33,16 +35,58 @@ const INSET_LEFT = MAC ? 78 : 8    // macOS: clear the traffic lights (x=14 + 3 
 const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons drawn by titleBarOverlay (3 × ~46px + slack)
 
 let win = null
-let tray = null
+let trayPopover = null
 let desktopPet = null
 let quitting = false
 let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
+let pendingDeepLink = null
+
+const extractDeepLinkFromArgv = (argv = []) => {
+  for (const arg of argv) {
+    if (typeof arg === 'string' && /^anywhereai:\/\//i.test(arg.trim())) {
+      return arg.trim().slice(0, 2048)
+    }
+  }
+  return null
+}
+
+function deliverDeepLink(rawUrl) {
+  const url = typeof rawUrl === 'string' ? rawUrl.trim().slice(0, 2048) : ''
+  if (!/^anywhereai:\/\//i.test(url)) return
+  pendingDeepLink = url
+  if (win && !win.isDestroyed()) {
+    showWindow()
+    if (!win.webContents.isLoading()) {
+      win.webContents.send('aa:deep-link', url)
+    }
+  }
+}
+
+pendingDeepLink = extractDeepLinkFromArgv(process.argv)
+
+// Register `anywhereai://` protocol so server installers & external AI Agents can trigger 1-click pairing.
+try {
+  if (process.defaultApp && process.argv.length >= 2) {
+    app.setAsDefaultProtocolClient('anywhereai', process.execPath, [path.resolve(process.argv[1])])
+  } else {
+    app.setAsDefaultProtocolClient('anywhereai')
+  }
+} catch { /* non-fatal on headless/sandboxed OS */ }
+
+app.on('open-url', (event, url) => {
+  event.preventDefault()
+  deliverDeepLink(url)
+})
 
 // ---------- single instance ----------
 const allowMultiInstance = process.env.AA_ALLOW_MULTI_INSTANCE === '1' && Boolean(process.env.AA_SHELL_DATA)
 if (!allowMultiInstance) {
   if (!app.requestSingleInstanceLock()) { app.quit() } else {
-    app.on('second-instance', () => showWindow())
+    app.on('second-instance', (_event, commandLine) => {
+      const link = extractDeepLinkFromArgv(commandLine)
+      if (link) deliverDeepLink(link)
+      else showWindow()
+    })
   }
 }
 
@@ -88,11 +132,14 @@ function createWindow() {
   })
 
   win.on('resize', saveState); win.on('move', saveState); win.on('maximize', saveState); win.on('unmaximize', saveState)
+  // Keep Desktop Pet permanently pinned on top whenever the main window minimizes or hides.
+  win.on('minimize', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
+  win.on('hide', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
   // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
-  win.on('enter-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', true) })
-  win.on('leave-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', false) })
+  win.on('enter-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
+  win.on('leave-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
   // Close = hide to tray (the assistant keeps running); Quit from tray/menu really exits.
-  win.on('close', (e) => { saveState(); if (!quitting && process.platform !== 'darwin' && tray) { e.preventDefault(); win.hide() } })
+  win.on('close', (e) => { saveState(); if (!quitting && process.platform !== 'darwin' && trayPopover?.getTray?.()) { e.preventDefault(); win.hide() } })
   win.on('closed', () => { win = null })
 
   if (DEV) win.loadURL(DEV_URL); else win.loadURL(uiOrigin)
@@ -125,35 +172,9 @@ function loadBuildImage(file, file2x) {
   return img
 }
 
-// ---------- tray ----------
-function refreshTrayMenu() {
-  if (!tray) return
-  const petEnabled = Boolean(desktopPet?.getConfig?.().enabled)
-  const menu = Menu.buildFromTemplate([
-    { label: 'Open AnywhereAI · 打开', click: () => showWindow() },
-    { label: 'Quick capture · 快速记录', accelerator: SHORTCUT, click: capture },
-    { type: 'separator' },
-    { label: 'Desktop Pet · 灵猫桌宠', type: 'checkbox', checked: petEnabled, click: () => desktopPet?.toggle?.() },
-    { type: 'separator' },
-    { label: 'Today · 今天', click: () => showWindow('#/today') },
-    { label: 'Inbox · 收件箱', click: () => showWindow('#/inbox') },
-    { label: 'Console · 控制台', click: () => showWindow('#/console') },
-    { type: 'separator' },
-    { label: 'Quit · 退出', click: () => { quitting = true; app.quit() } },
-  ])
-  tray.setContextMenu(menu)
-}
-
+// ---------- tray (macOS menu bar notification icon + anchored popover / alert window) ----------
 function createTray() {
-  let img = process.platform === 'darwin'
-    ? loadBuildImage('trayTemplate.png', 'trayTemplate@2x.png')
-    : loadBuildImage('tray.png')
-  if (img.isEmpty()) img = nativeImage.createEmpty()
-  if (process.platform === 'darwin') img.setTemplateImage(true)
-  tray = new Tray(img)
-  tray.setToolTip('AnywhereAI')
-  refreshTrayMenu()
-  tray.on('click', () => showWindow())
+  trayPopover?.createTray?.()
 }
 
 // ---------- IPC (validated: the page is untrusted input to main) ----------
@@ -180,12 +201,14 @@ ipcMain.handle('aa:notify', (_e, title, body, hash) => {
 ipcMain.on('aa:badge', (_e, n) => {
   const count = Math.max(0, Math.min(99, n | 0))
   if (process.platform === 'darwin' || process.platform === 'linux') app.setBadgeCount(count)
-  tray?.setToolTip(count ? `AnywhereAI · ${count}` : 'AnywhereAI')
-  if (MAC && tray) {
-    try { tray.setTitle(count ? ` ${count}` : '') } catch { /* best effort */ }
-  }
+  trayPopover?.setFallbackBadge?.(count)
 })
 ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
+ipcMain.handle('aa:consume-deep-link', () => {
+  const url = pendingDeepLink
+  pendingDeepLink = null
+  return url
+})
 // Copy buttons fall back to this when the renderer's async clipboard API is unavailable.
 ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 20000) clipboard.writeText(text) } catch { /* ignore */ } })
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
@@ -200,6 +223,12 @@ const setup = createSetupRuntime({
   devOrigin,
   onProvisionProgress: (evt) => {
     try { win?.webContents?.send('aa:setup:provision-progress', evt) } catch { /* window closed */ }
+  },
+})
+const bootstrapAgent = createBootstrapAgentManager({
+  setup,
+  emitEvent: (evt) => {
+    try { win?.webContents?.send('aa:setup:bootstrap-event', evt) } catch { /* window closed */ }
   },
 })
 const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
@@ -223,7 +252,27 @@ desktopPet = createDesktopPetManager({
   getMainWindow: () => win,
   showWindow,
   capture,
-  onConfigChange: refreshTrayMenu,
+  onConfigChange: () => { trayPopover?.handlePetConfigChange?.() },
+})
+// macOS menu bar (tray) icon badge, anchored arrival alert box, and quick-toggle popover (auto-paused when Desktop Pet is ON).
+trayPopover = createTrayPopoverManager({
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  nativeImage,
+  nativeTheme,
+  screen,
+  ipcMain,
+  trusted,
+  getMainWindow: () => win,
+  showWindow,
+  capture,
+  quitApp: () => { quitting = true; app.quit() },
+  isPetEnabled: () => Boolean(desktopPet?.getConfig?.().enabled),
+  togglePet: () => desktopPet?.toggle?.(),
+  loadBuildImage,
+  shortcut: SHORTCUT,
 })
 // Streaming file downloads into ~/Downloads with integrity check + reveal/open (strictly scoped to Hub/gateway URLs).
 require('./downloads.cjs').registerDownloadIpc({
@@ -237,7 +286,7 @@ require('./downloads.cjs').registerDownloadIpc({
     return out
   },
 })
-for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
   ipcMain.handle('aa:setup:' + method, async (e, input) => {
     trusted(e)
     try {
@@ -272,6 +321,23 @@ ipcMain.handle('aa:setup:pickSshKeyFile', async (e) => {
     return { ok: false, error: { code: 'E_PICKER_FAILED', message: String(err?.message || 'Picker failed').slice(0, 240) } }
   }
 })
+for (const [ipcName, fn] of [
+  ['bootstrapStart', (input) => bootstrapAgent.start(input)],
+  ['bootstrapSend', (input) => bootstrapAgent.send(input)],
+  ['bootstrapSubmitSecret', (input) => bootstrapAgent.submitSecret(input)],
+  ['bootstrapConfirm', (input) => bootstrapAgent.submitConfirm(input)],
+  ['bootstrapClose', (input) => bootstrapAgent.close(input)],
+]) {
+  ipcMain.handle('aa:setup:' + ipcName, async (e, input) => {
+    trusted(e)
+    try {
+      return { ok: true, value: await fn(input) }
+    } catch (err) {
+      const code = /^E_[A-Z_]+$/.test(err?.message) ? err.message : 'E_SETUP_FAILED'
+      return { ok: false, error: { code, message: String(err?.message || 'Bootstrap agent failed').slice(0, 240) } }
+    }
+  })
+}
 for (const method of ['list', 'probe', 'add', 'update', 'connect', 'disconnect', 'disconnectAgent', 'remove', 'removeByDeviceId']) {
   ipcMain.handle('aa:remote:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup.remote[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:(typeof err?.code==='string'&&/^E_[A-Z_]+$/.test(err.code)?err.code:'E_REMOTE_FAILED'),message:String(err?.message||'Remote relay failed').slice(0,240)}} } })
 }
@@ -291,10 +357,25 @@ function buildMenu() {
   const mac = process.platform === 'darwin'
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(mac ? [{ role: 'appMenu' }] : []),
-    { label: 'File', submenu: [{ label: 'Quick capture', accelerator: 'CommandOrControl+J', click: capture }, mac ? { role: 'close' } : { role: 'quit' }] },
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Quick capture', accelerator: 'CommandOrControl+J', click: capture },
+        mac
+          ? { label: 'Close Window', accelerator: 'CommandOrControl+W', click: () => { if (win && !win.isDestroyed()) win.close() } }
+          : { role: 'quit' },
+      ],
+    },
     { role: 'editMenu' },
     { label: 'View', submenu: [{ role: 'reload' }, { role: 'togglefullscreen' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'resetZoom' }, ...(DEV ? [{ role: 'toggleDevTools' }] : [])] },
-    { role: 'windowMenu' },
+    {
+      label: 'Window',
+      submenu: [
+        { label: 'Minimize', accelerator: 'CommandOrControl+M', click: () => { if (win && !win.isDestroyed()) win.minimize() } },
+        { role: 'zoom' },
+        ...(mac ? [{ type: 'separator' }, { role: 'front' }] : []),
+      ],
+    },
   ]))
 }
 
@@ -323,8 +404,9 @@ app.whenReady().then(async () => {
   buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled()
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())
+  app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
 })
 let stopped = false
-app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
+app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); bootstrapAgent.closeAll(); trayPopover?.shutdown?.(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
 app.on('will-quit', () => globalShortcut.unregisterAll())
-app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !tray) app.quit() })
+app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !trayPopover?.getTray?.()) app.quit() })

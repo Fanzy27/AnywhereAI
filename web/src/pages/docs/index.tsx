@@ -1,7 +1,8 @@
 import { useLiveMode } from '../../lib/api/hub'
 import { docBackend, hubClient } from '../../lib/api'
 import type { AgentAccess, DocSearchMode } from '../../lib/api/docBackend'
-import { docSync } from '../../features/live/docSync'
+import { docSync, type DocLoadStatus } from '../../features/live/docSync'
+import { normalizeDocTarget } from '../../features/chat/wikilinks'
 import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 /**
  * 文档 / Docs — the single question this screen answers:
@@ -331,9 +332,16 @@ export default function Page({ param, go }: PageProps) {
   }, [byPath, metaOf, seen])
 
   const resolve = useCallback((target: string) => {
-    const lc = target.toLowerCase()
-    const f = byPath.get(target) ?? byPath.get(resolveRedirect(target)) ?? files.find((x) => x.node.title.toLowerCase() === lc)
-    return f && f.node.type !== 'folder' ? { path: f.node.path, title: f.node.title } : null
+    const trimmed = target.trim()
+    const normalized = normalizeDocTarget(trimmed)
+    const candidates = normalized && normalized !== trimmed ? [trimmed, normalized] : [trimmed]
+    for (const c of candidates) {
+      const direct = byPath.get(c) ?? byPath.get(resolveRedirect(c))
+      if (direct && direct.node.type !== 'folder') return { path: direct.node.path, title: direct.node.title }
+    }
+    const lc = (normalized ?? trimmed).toLowerCase()
+    const byTitle = files.find((x) => x.node.title.toLowerCase() === lc)
+    return byTitle && byTitle.node.type !== 'folder' ? { path: byTitle.node.path, title: byTitle.node.title } : null
   }, [byPath, files, resolveRedirect])
 
   const openDoc = useCallback((p: string) => { setQ(''); setDrawer(false); go('docs', p) }, [go])
@@ -371,24 +379,44 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- current route ---------- */
   const area: DocumentArea | undefined = ['projects', 'knowledge', 'life', 'journal', 'inbox'].includes(param?.slice(1) ?? '') && param?.startsWith('@') ? param.slice(1) as DocumentArea : undefined
   const showAll = param === '@all'
-  const resolvedParam = param && !area && !showAll ? (byPath.has(param) ? param : resolveRedirect(param)) : undefined
+  const resolvedParam = (() => {
+    if (!param || area || showAll) return undefined
+    if (byPath.has(param)) return param
+    const norm = normalizeDocTarget(param)
+    if (norm && byPath.has(norm)) return norm
+    const redir = resolveRedirect(norm ?? param)
+    return redir
+  })()
   const cur = resolvedParam ? byPath.get(resolvedParam) : undefined
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
 
-  // On-demand reload when deep-linking directly to a newly created doc (e.g. from a daily report notification) before SSE docSync catches up.
-  const fetchedMissingRef = useRef<string | null>(null)
+  // On-demand fetch when deep-linking directly to a cross-project or newly created doc not yet in local cache,
+  // surfacing explicit loading / forbidden / offline / not-found states instead of silently failing.
+  const [deepLink, setDeepLink] = useState<{ path: string; status: 'loading' | DocLoadStatus } | null>(null)
+  const [deepLinkRetry, setDeepLinkRetry] = useState(0)
   useEffect(() => {
-    if (!live || !resolvedParam) return
-    if (cur) {
-      if (fetchedMissingRef.current === resolvedParam) fetchedMissingRef.current = null
+    if (!resolvedParam) {
+      setDeepLink(null)
       return
     }
-    if (fetchedMissingRef.current === resolvedParam) return
-    fetchedMissingRef.current = resolvedParam
-    void docSync.reload(resolvedParam)
-  }, [live, resolvedParam, cur])
+    if (cur) {
+      setDeepLink(null)
+      return
+    }
+    if (!live) {
+      setDeepLink({ path: resolvedParam, status: 'not_found' })
+      return
+    }
+    let cancelled = false
+    setDeepLink({ path: resolvedParam, status: 'loading' })
+    void docSync.loadOnDemand(resolvedParam).then((status) => {
+      if (cancelled) return
+      setDeepLink({ path: resolvedParam, status })
+    })
+    return () => { cancelled = true }
+  }, [live, resolvedParam, cur, deepLinkRetry])
 
   const projectBotIds = useMemo(() => collectProjectBotIds(liveProjects.data), [liveProjects.data])
   const matchedProject = useMemo(() => {
@@ -996,6 +1024,7 @@ export default function Page({ param, go }: PageProps) {
     onOpenTodoSession: (sid) => go('chat', sid),
     onUndoAgent: undoAgent,
     onPreviewImage: (img) => setLightboxImage(img),
+    onInvalidLink: (target) => toast(t('docs.wl.invalid', { target }), { tone: 'danger' }),
   }
   const previewCtx: MdCtx = { resolve, open: () => {}, docPath: cur?.node.path, onPreviewImage: (img) => setLightboxImage(img) }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
@@ -1296,7 +1325,10 @@ export default function Page({ param, go }: PageProps) {
   if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} mode={activeRemote?.mode} degradedReason={activeRemote?.degradedReason} loading={searchLoading} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
   else if (showAll) center = <div className="docs-pad"><AllFiles rows={visibleFileRows} onOpen={openDoc} onBack={home} onAsk={(dir) => { prefillDraft(CHIEF_SESSION, t('docs.all.prefill', { dir })); go('chat', CHIEF_SESSION) }} /></div>
   else if (area) center = <div className="docs-pad">{areaView}</div>
-  else if (param && !cur) center = <NotFound path={param} onHome={home} />
+  else if (param && !cur) {
+    const reason = deepLink && deepLink.path === resolvedParam ? deepLink.status : (live ? 'loading' : 'not_found')
+    center = <NotFound path={param} reason={reason === 'loaded' ? 'not_found' : reason} onHome={home} onRetry={reason === 'error' || reason === 'offline' ? () => setDeepLinkRetry((n) => n + 1) : undefined} />
+  }
   else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
     onDiscard={() => (draft !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
   else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} onSave={(next) => saveLive(cur, next)} />

@@ -96,7 +96,29 @@ export interface ScanAgent {
   installHint?: string
   interop?: AcpInteropInfo
 }
-export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[] }
+export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[]; skipAutoLocal?: boolean }
+export interface ManagedServerInfo {
+  authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
+  sshAlias?: string
+  host?: string
+  user?: string
+  port?: number
+  keyPath?: string
+  domain?: string
+  tlsMode?: string
+  url?: string
+  updatedAt?: number
+}
+export type BootstrapAgentMode = 'install-remote' | 'manage-server' | 'setup-local'
+export type BootstrapAgentEvent =
+  | { sessionId: string; type: 'thinking'; active: boolean }
+  | { sessionId: string; type: 'assistant_message'; text: string }
+  | { sessionId: string; type: 'tool_start'; tool: string }
+  | { sessionId: string; type: 'tool_done'; tool: string; ok: boolean; summary?: string; error?: string }
+  | { sessionId: string; type: 'secret_card'; requestId: string; hostLabel: string; user: string; fields: ('password' | 'sudoPassword' | 'passphrase' | 'keyPaste')[]; reason?: string }
+  | { sessionId: string; type: 'confirm_card'; requestId: string; target: string; tlsSummary: string; actions: string[]; warnings?: string[] }
+  | { sessionId: string; type: 'connected_card'; mode: 'remote' | 'local'; url: string; hub?: HubConfig; deviceId?: string; clientCode?: string; deepLink?: string; tlsMode?: string; chiefSynced?: boolean }
+  | { sessionId: string; type: 'error'; message: string }
 export interface GatewayModelEntry { id: string; name?: string }
 export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
 export interface ServerSshAuthInput {
@@ -111,6 +133,10 @@ export interface ServerSshAuthInput {
   password?: string
   sudoPassword?: string
   domain?: string
+  tunnel?: 'none' | 'tailscale' | 'cloudflare'
+  publicUrl?: string
+  mirror?: string
+  noTls?: boolean
   installerUrl?: string
   bundleUrl?: string
   confirmed?: boolean
@@ -183,6 +209,10 @@ export interface ServerProvisionResult {
   url: string
   deviceCode: string
   clientCode: string
+  deepLink?: string
+  tlsMode?: string
+  tlsWarning?: string
+  chiefInstalled?: boolean
   dataDir?: string
   installRoot?: string
   healthCheck?: {
@@ -196,8 +226,18 @@ export interface ServerProvisionResult {
     tunnelUrl?: string
   }
 }
-export interface SetupStatus { mode?: 'local' | 'remote'; hub?: HubConfig; deviceId?: string; /** Public hub URL (remote mode target); absent in browser/local mode. */
-  serverUrl?: string; agents?: ScanAgent[]; sshKeys?: string[]; sshHosts?: SshHostEntry[]; model?: { protocol: string; url: string; model: string; models?: string[]; configured: boolean } }
+export interface SetupStatus {
+  mode?: 'local' | 'remote'
+  hub?: HubConfig
+  deviceId?: string
+  /** Public hub URL (remote mode target); absent in browser/local mode. */
+  serverUrl?: string
+  managedServer?: ManagedServerInfo
+  agents?: ScanAgent[]
+  sshKeys?: string[]
+  sshHosts?: SshHostEntry[]
+  model?: { protocol: string; wireApi?: string; url: string; model: string; models?: string[]; configured: boolean }
+}
 export interface SetupErrorDetail { message: string; code?: string; phase?: string; detail?: string }
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: SetupErrorDetail }
 export interface SetupBridge {
@@ -206,9 +246,16 @@ export interface SetupBridge {
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
-  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[] }>>
+  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string }>>
+  syncModelToServer?(): Promise<SetupResult<{ synced: boolean; chief?: Record<string, unknown> }>>
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
+  bootstrapStart?(input: { mode: BootstrapAgentMode; lang?: 'zh' | 'en'; engine?: 'api' | 'cli'; cliId?: 'claude' | 'codex' }): Promise<SetupResult<{ sessionId: string; mode: BootstrapAgentMode; engine: 'api' | 'cli' }>>
+  bootstrapSend?(input: { sessionId: string; text: string }): Promise<SetupResult<{ ok: boolean }>>
+  bootstrapSubmitSecret?(input: { sessionId: string; requestId: string; secrets?: { password?: string; sudoPassword?: string; passphrase?: string; keyContent?: string }; canceled?: boolean }): Promise<SetupResult<{ ok: boolean }>>
+  bootstrapConfirm?(input: { sessionId: string; requestId: string; approved: boolean }): Promise<SetupResult<{ ok: boolean }>>
+  bootstrapClose?(input: { sessionId: string }): Promise<SetupResult<{ ok: boolean }>>
+  onBootstrapEvent?(cb: (event: BootstrapAgentEvent) => void): () => void
   enableAgents(input: { ids: string[] }): Promise<SetupResult<unknown>>
   /** 取消接入本机 CLI / ACP Agent：设备重启并刷新声明后，平台侧不再出现。 */
   disconnectAgent(input: { id: string }): Promise<SetupResult<unknown>>

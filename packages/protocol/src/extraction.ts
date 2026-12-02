@@ -349,6 +349,8 @@ export const AcceptanceReplySchema = z
 export type AcceptanceReply = z.infer<typeof AcceptanceReplySchema>
 
 export const AcceptanceStatus = z.enum(['pending', 'accepted', 'rejected'])
+export const AcceptanceTurnStateSchema = z.enum(['needs_user', 'waiting_agent', 'stale_no_reply'])
+export type AcceptanceTurnState = z.infer<typeof AcceptanceTurnStateSchema>
 export const AcceptanceSchema = looseObject({
   id: Id,
   cardKind: InboxCardKindSchema.optional(),
@@ -356,6 +358,10 @@ export const AcceptanceSchema = looseObject({
   proposalId: Id.optional(),
   taskId: Id.optional(),
   status: AcceptanceStatus,
+  turnState: AcceptanceTurnStateSchema.optional(),
+  userRepliedAt: EpochMs.optional(),
+  staleNotifiedAt: EpochMs.optional(),
+  readAt: EpochMs.optional(),
   title: z.string().max(500).optional(),
   context: z.string().max(8000).optional(),
   actionNeeded: z.string().max(4000).optional(),

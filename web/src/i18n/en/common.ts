@@ -128,6 +128,7 @@ export default {
   "notifCenter.cat.candidate": "Suggested update",
   "notifCenter.cat.calendar": "Calendar alert",
   "notifCenter.cat.report": "Report",
+  "notifCenter.cat.staleNoReply": "No reply yet",
   "notifCenter.cat.notice": "Notification",
   "pick.model": "Model",
   "pick.effort": "Reasoning effort",

@@ -5,6 +5,8 @@ import {
   writeFileSync,
   readFileSync,
   existsSync,
+  lstatSync,
+  readdirSync,
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -78,6 +80,58 @@ const hydrate = join(
 );
 if (existsSync(hydrate))
   execFileSync(process.execPath, [hydrate], { cwd: root, stdio: "inherit" });
+
+// Scheme A slimming: strip unused heavy native extras and dev/doc/map files from packaged runtime
+// while preserving @embedded-postgres, dsh, dsh-web-app, ds-bot, sherpa-onnx, node-pty and @anywhereai/*.
+const nmRoot = join(root, "node_modules");
+for (const unused of [
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-darwin-arm64"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-darwin-x64"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-x64"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-arm64"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-win32-x64"),
+  join(nmRoot, "@trycua"),
+]) {
+  if (existsSync(unused)) rmSync(unused, { recursive: true, force: true });
+}
+const pruneDir = (dir) => {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const ent of entries) {
+    const full = join(dir, ent.name);
+    let st;
+    try { st = lstatSync(full); } catch { continue; }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      if (
+        !full.includes("@embedded-postgres") &&
+        (ent.name === "__tests__" ||
+          ent.name === "tests" ||
+          ent.name === "test" ||
+          ent.name === "docs" ||
+          ent.name === "example" ||
+          ent.name === "examples" ||
+          ent.name === ".github")
+      ) {
+        rmSync(full, { recursive: true, force: true });
+        continue;
+      }
+      pruneDir(full);
+    } else if (st.isFile()) {
+      if (
+        ent.name.endsWith(".map") ||
+        ent.name.endsWith(".d.ts") ||
+        ent.name.endsWith(".d.mts") ||
+        ent.name.endsWith(".d.cts") ||
+        ent.name.endsWith(".tsbuildinfo")
+      ) {
+        rmSync(full, { force: true });
+      }
+    }
+  }
+};
+pruneDir(nmRoot);
 console.log(
-  "Desktop runtime prepared for " + process.platform + "/" + process.arch,
+  "Desktop runtime prepared & slimmed for " + process.platform + "/" + process.arch,
 );

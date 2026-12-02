@@ -31,6 +31,12 @@
   contain: none !important;
   overflow: visible !important;
 }
+/* Neutralize the hidden window topstrip's Electron drag region while viewport fullscreen is active, so it can never hijack clicks on top fullscreen controls. */
+.app:has(.is-viewport-fullscreen) > .topstrip {
+  pointer-events: none !important;
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
+}
 .orca-sidebar.is-viewport-fullscreen,
 .inbox-split > .orca-sidebar.is-viewport-fullscreen {
   position: fixed !important;
@@ -49,40 +55,71 @@
   overflow: hidden !important;
 }
 .orca-fs-bar {
+  --fs-l: max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px));
+  --fs-r: var(--strip-inset-right, 0px);
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 44px;
-  padding: max(6px, env(safe-area-inset-top)) 14px 6px;
+  gap: 8px;
+  height: max(var(--strip-h, 38px), 38px);
+  min-height: max(var(--strip-h, 38px), 38px);
+  padding: 0 calc(var(--fs-r) + 8px) 0 calc(var(--fs-l) + 8px);
   border-bottom: 1px solid var(--line);
-  background: var(--surface);
+  background: var(--bg);
+  -webkit-app-region: drag;
+  app-region: drag;
+  user-select: none;
+  -webkit-user-select: none;
+}
+:root[data-fullscreen="on"] .orca-fs-bar {
+  --fs-l: 0px;
+  --fs-r: 0px;
+}
+.orca-fs-bar button,
+.orca-fs-bar a,
+.orca-fs-bar input,
+.orca-fs-bar [role="tab"],
+.orca-fs-bar [role="button"],
+.orca-fs-exit,
+.orca-fs-exit *,
+.orca-sidebar.is-viewport-fullscreen .orca-sidebar-body {
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
 }
 .orca-fs-tabs {
   display: flex;
-  align-items: center;
+  align-items: stretch;
+  height: 100%;
   min-width: 0;
 }
-.orca-fs-exit {
+.orca-fs-exit.icon-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-card, var(--surface-2));
-  color: var(--text);
-  font-size: var(--fs-xs);
-  font-weight: 500;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
   cursor: pointer;
   flex: none;
-  transition: background var(--t-micro), border-color var(--t-micro);
+  transition: background var(--t-micro), color var(--t-micro);
 }
-.orca-fs-exit:hover {
-  background: var(--surface-2);
-  border-color: var(--text-3);
+.orca-fs-exit.icon-btn > svg {
+  pointer-events: none;
+}
+.orca-fs-exit.icon-btn:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+.orca-fs-exit.icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .orca-sidebar-body {
@@ -718,6 +755,10 @@
   overflow: auto;
   display: flex;
   flex-direction: column;
+}
+/* Prevent nested double-scroll containers when previewing an HTML iframe (the iframe itself owns scrolling). */
+.orca-fe-preview-body:has(> .orca-html-shell) {
+  overflow: hidden;
 }
 .orca-fe-md { padding: 12px 14px; }
 .orca-fe-code-wrap { display: flex; flex: 1; flex-direction: column; min-height: 0; }
@@ -1822,15 +1863,59 @@
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   background: var(--surface);
 }
+/* In-place viewport fullscreen (never reparents or reloads the iframe). */
+.page-slot:has(.orca-html-shell.is-fullscreen),
+.modal:has(.orca-html-shell.is-fullscreen),
+.sheet:has(.orca-html-shell.is-fullscreen),
+.sheet-body:has(.orca-html-shell.is-fullscreen),
+.orca-modal-preview:has(.orca-html-shell.is-fullscreen),
+.orca-fe-preview:has(.orca-html-shell.is-fullscreen) {
+  animation: none !important;
+  transform: none !important;
+  contain: none !important;
+  overflow: visible !important;
+}
+.modal:has(.orca-html-shell.is-fullscreen),
+.sheet:has(.orca-html-shell.is-fullscreen) {
+  inset: 0 !important;
+  top: 0 !important;
+  bottom: 0 !important;
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+}
+.orca-modal-preview:has(.orca-html-shell.is-fullscreen) {
+  height: 100dvh !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+}
+.app:has(.orca-html-shell.is-fullscreen) > .topstrip {
+  pointer-events: none !important;
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
+}
 .orca-html-shell.is-fullscreen {
-  position: fixed;
-  inset: 0;
-  z-index: 130;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  z-index: 970 !important;
   padding-top: var(--safe-top, 0px);
   padding-bottom: var(--safe-bottom, 0px);
   background: var(--surface);
+}
+.orca-html-shell.is-fullscreen .orca-html-bar {
+  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 10px);
+  padding-right: calc(var(--strip-inset-right, 0px) + 10px);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 .orca-html-bar {
   display: flex;
@@ -1873,18 +1958,49 @@
 }
 .orca-html-script-btn:hover { border-color: var(--line-strong); color: var(--text); }
 .orca-html-script-btn.is-on {
-  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
-  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 42%, var(--line));
+  background: color-mix(in srgb, var(--ok, #16a34a) 10%, var(--surface));
+  color: var(--text);
+}
+.orca-html-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft, var(--line));
+  background: var(--surface);
+}
+.orca-html-zoom-val {
+  min-width: 38px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.orca-html-zoom-val:hover {
+  background: var(--surface-3);
   color: var(--text);
 }
 .orca-html-stage {
+  position: relative;
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  contain: layout style;
+  overscroll-behavior: contain;
   background: #fff;
 }
 .orca-html-frame {
-  flex: 1;
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
   border: none;

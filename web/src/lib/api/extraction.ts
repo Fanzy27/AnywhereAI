@@ -180,6 +180,8 @@ export interface AcceptanceReply {
   createdAt: number
 }
 
+export type AcceptanceTurnState = 'needs_user' | 'waiting_agent' | 'stale_no_reply'
+
 export interface Acceptance {
   id: string
   cardKind?: InboxCardKind
@@ -187,6 +189,10 @@ export interface Acceptance {
   proposalId?: string
   taskId?: string
   status: AcceptanceStatus
+  turnState?: AcceptanceTurnState
+  userRepliedAt?: number
+  staleNotifiedAt?: number
+  readAt?: number
   title?: string
   context?: string
   actionNeeded?: string
@@ -758,6 +764,30 @@ function parseCompletedTodos(raw: unknown): AcceptanceCompletedTodo[] {
 const cardKindOf = (v: unknown): InboxCardKind => (v === 'blocker' ? 'blocker' : 'acceptance')
 const blockerKindOf = (v: unknown): BlockerKind | undefined =>
   v === 'credential' || v === 'permission' || v === 'decision' || v === 'input' ? v : undefined
+const turnStateOf = (v: unknown): AcceptanceTurnState | undefined =>
+  v === 'needs_user' || v === 'waiting_agent' || v === 'stale_no_reply' ? v : undefined
+
+export function acceptanceTurnStateOf(a: Pick<Acceptance, 'status' | 'turnState'>): AcceptanceTurnState {
+  if (a.turnState === 'waiting_agent' || a.turnState === 'stale_no_reply' || a.turnState === 'needs_user') {
+    return a.turnState
+  }
+  return 'needs_user'
+}
+
+/** True when a pending card actively requires user action (counts toward badges & active reminders). */
+export function isAcceptanceActiveForUser(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
+  return a.status === 'pending' && acceptanceTurnStateOf(a) !== 'waiting_agent'
+}
+
+/** True when the user already replied and the card is waiting for the assistant's follow-up. */
+export function isAcceptanceWaitingAgent(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
+  return a.status === 'pending' && acceptanceTurnStateOf(a) === 'waiting_agent'
+}
+
+/** True when a waiting card passed the no-reply threshold and was re-activated once. */
+export function isAcceptanceStaleNoReply(a: Pick<Acceptance, 'status' | 'turnState'>): boolean {
+  return a.status === 'pending' && acceptanceTurnStateOf(a) === 'stale_no_reply'
+}
 
 export function parseAcceptance(raw: unknown): Acceptance | undefined {
   if (!isObj(raw)) return undefined
@@ -770,6 +800,10 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
   if (!id || !status || (!proposalId && !title && !summary && !context && !actionNeeded)) return undefined
   const cardKind = cardKindOf(raw.cardKind)
   const blockerKind = blockerKindOf(raw.blockerKind)
+  const turnState = turnStateOf(raw.turnState)
+  const userRepliedAt = num(raw.userRepliedAt)
+  const staleNotifiedAt = num(raw.staleNotifiedAt)
+  const readAt = num(raw.readAt)
   const criteria = arr(raw.criteria).filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
   const docs = parseAcceptanceDocs(raw.docs)
   const files = parseAcceptanceFiles(raw.files)
@@ -784,6 +818,10 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
     cardKind,
     ...(blockerKind ? { blockerKind } : {}),
     status,
+    ...(turnState ? { turnState } : {}),
+    ...(userRepliedAt !== undefined ? { userRepliedAt } : {}),
+    ...(staleNotifiedAt !== undefined ? { staleNotifiedAt } : {}),
+    ...(readAt !== undefined ? { readAt } : {}),
     ...(proposalId ? { proposalId } : {}),
     ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
     ...(title ? { title } : {}),
@@ -1112,8 +1150,12 @@ export const candidateCardsOf = (data: ExtractionInboxData): Candidate[] => data
 export const taskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'pending')
 /** Task candidates whose assessment failed (`needs_review`): need the user to Retry or Ignore. */
 export const failedTaskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'needs_review')
+export const activeAcceptancesOf = (data: ExtractionInboxData): Acceptance[] =>
+  data.acceptances.filter((a) => isAcceptanceActiveForUser(a))
+export const waitingAcceptancesOf = (data: ExtractionInboxData): Acceptance[] =>
+  data.acceptances.filter((a) => isAcceptanceWaitingAgent(a))
 export const extractionPendingCount = (data: ExtractionInboxData): number =>
-  candidateCardsOf(data).length + taskCandidatesOf(data).length + failedTaskCandidatesOf(data).length + data.proposals.length + data.acceptances.length + (data.confirmations?.length ?? 0)
+  candidateCardsOf(data).length + taskCandidatesOf(data).length + failedTaskCandidatesOf(data).length + data.proposals.length + activeAcceptancesOf(data).length + (data.confirmations?.length ?? 0)
 
 /** ApiError code (or E_NETWORK for a transport failure) — the same convention the live pages use. */
 export const errorCodeOf = (e: unknown): string => (isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.message) ? e.message : 'E_NETWORK')
@@ -1235,6 +1277,16 @@ export async function decideAcceptance(id: string, body: AcceptanceDecisionBody)
     ok: raw.ok === true,
     ...(acceptance ? { acceptance } : {}),
     ...(completedTodos.length > 0 ? { completedTodos } : {}),
+  }
+}
+
+/** Persist server-authoritative read state for a pending acceptance / blocker card across devices. */
+export async function markAcceptanceRead(id: string): Promise<boolean> {
+  try {
+    const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/read`, {})
+    return isObj(raw) && raw.ok === true
+  } catch {
+    return false
   }
 }
 

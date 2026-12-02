@@ -28,6 +28,8 @@ interface ElectronBridge {
   setBadge(n: number): void
   onCapture(cb: () => void): () => void
   onNavigate(cb: (hash: string) => void): () => void
+  onDeepLink?(cb: (url: string) => void): () => void
+  consumeDeepLink?(): Promise<string | null>
   openExternal(url: string): void
   writeClipboard?(text: string): void
   downloadFile?(input: { id: string; url: string; filename: string; expectedSize?: number; expectedSha256?: string }): Promise<
@@ -261,6 +263,9 @@ export async function scheduleReminders(list: Reminder[]): Promise<number> {
 /** Desktop: global shortcut in the shell → open Quick capture. Returns an unsubscribe. */
 export const onNativeCapture = (cb: () => void) => window.aaNative?.onCapture(cb) ?? (() => {})
 export const onNativeNavigate = (cb: (hash: string) => void) => window.aaNative?.onNavigate(cb) ?? (() => {})
+export const consumeNativeDeepLink = async (): Promise<string | null> => {
+  try { return (await window.aaNative?.consumeDeepLink?.()) ?? null } catch { return null }
+}
 export function openExternal(url: string) { if (window.aaNative) window.aaNative.openExternal(url); else window.open(url, '_blank', 'noopener') }
 
 /** Copy text through the shell bridge when present (the renderer clipboard API can be unavailable). */
@@ -446,8 +451,13 @@ export function installBackButton() {
   })
 }
 
-/** Mobile (Capacitor): listen for incoming `anywhereai://` deep links (`appUrlOpen`). */
+/** Desktop (Electron) & Mobile (Capacitor): listen for incoming `anywhereai://` deep links. */
 export function onNativeDeepLink(cb: (url: string) => void): () => void {
+  if (window.aaNative?.onDeepLink) {
+    return window.aaNative.onDeepLink((url) => {
+      if (typeof url === 'string' && url.trim()) cb(url.trim())
+    })
+  }
   const app = cap('App')
   if (!app?.addListener) return () => {}
   let sub: Promise<{ remove: () => void }> | undefined
@@ -459,8 +469,14 @@ export function onNativeDeepLink(cb: (url: string) => void): () => void {
   return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }
 }
 
-/** Mobile (Capacitor): read the URL that cold-launched the app (e.g. tapping a Home Screen widget), if any. */
+/** Desktop (Electron) & Mobile (Capacitor): read the URL that cold-launched the app, if any. */
 export async function getNativeLaunchUrl(): Promise<string | null> {
+  if (window.aaNative?.consumeDeepLink) {
+    try {
+      const u = await window.aaNative.consumeDeepLink()
+      return typeof u === 'string' && u.trim() ? u.trim() : null
+    } catch { return null }
+  }
   const app = cap('App')
   if (!app?.getLaunchUrl) return null
   try {

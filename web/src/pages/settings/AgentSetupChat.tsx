@@ -46,6 +46,9 @@ import { setHub, useHub, type HubConfig } from '../../lib/api'
 import { errText } from '../../features/live/errors'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { ServerSetupGuide } from './ServerSetupGuide'
+import { QuickApiModal } from './QuickApiModal'
+import { SetupAgentModal } from './SetupAgentModal'
+import type { BootstrapAgentMode } from '../../lib/setup'
 
 export type SshAuthMode = 'password' | 'keyFile' | 'keyPaste' | 'alias'
 
@@ -54,6 +57,7 @@ export interface AgentSetupChatProps {
   onOpenAssistant?: (sessionId: string) => void
   onConfigureModel?: () => void
   onConnected?: (hub: HubConfig, verified?: { devices: number; documents: number; latencyMs: number }) => void | Promise<void>
+  agentMode?: BootstrapAgentMode
 }
 
 export interface TargetPromptInfo {
@@ -174,12 +178,18 @@ interface FailureState {
   detail?: string
 }
 
-export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnected }: AgentSetupChatProps) {
+export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnected, agentMode = 'install-remote' }: AgentSetupChatProps) {
   const t = useT()
   const hub = useHub()
   const { lang, toast } = useStore()
   const bridge = window.aaSetup
   const desktop = Boolean(bridge)
+
+  const [quickApiOpen, setQuickApiOpen] = useState(false)
+  const [setupAgentOpen, setSetupAgentOpen] = useState(false)
+  const [setupEngine, setSetupEngine] = useState<'api' | 'cli'>('api')
+  const [setupCliId, setSetupCliId] = useState<'claude' | 'codex'>('claude')
+  const [manualFormOpen, setManualFormOpen] = useState(false)
 
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
   const [sshScanning, setSshScanning] = useState(false)
@@ -334,6 +344,17 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     setAgentError('')
     setAgentNeedModel(false)
 
+    // Preferred zero-Postgres conversational Bootstrap Agent (with native in-chat secret cards)
+    if (bridge?.bootstrapStart && !errContext) {
+      if (modelConfigured) {
+        setSetupEngine('api')
+        setSetupAgentOpen(true)
+      } else {
+        setQuickApiOpen(true)
+      }
+      return
+    }
+
     if (bridge) {
       setOpeningAgent(true)
       try {
@@ -344,7 +365,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         else go?.('chat', opened.sessionId)
       } catch (e) {
         const code = isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_SETUP_FAILED')
-        if (code === 'E_MODEL_REQUIRED') setAgentNeedModel(true)
+        if (code === 'E_MODEL_REQUIRED') setQuickApiOpen(true)
         else setAgentError(code)
       } finally {
         setOpeningAgent(false)
@@ -570,30 +591,82 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
           </Button>
         </div>
 
-        {desktop && (agentNeedModel || modelConfigured === false) && (
+        {desktop && agentNeedModel && (
           <div className="agent-setup-notice">
             <span className="settings-hint">{t('serverSetup.agentHero.needModel')}</span>
-            {(onConfigureModel || go) && (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={Wrench}
-                onClick={() => { if (onConfigureModel) onConfigureModel(); else go?.('settings', 'agents') }}
-              >
-                {t('serverSetup.agentHero.goModel')}
-              </Button>
-            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={Wrench}
+              onClick={() => { if (onConfigureModel) onConfigureModel(); else setQuickApiOpen(true) }}
+            >
+              {t('serverSetup.agentHero.goModel')}
+            </Button>
           </div>
         )}
         {agentError !== '' && <p className="settings-err" role="alert">{errText(t, agentError)}</p>}
         {!desktop && <p className="settings-hint">{t('serverSetup.agentHero.browserNote')}</p>}
       </div>
 
+      {/* Inline 30s Quick API modal & Conversational Bootstrap Setup Agent modal */}
+      <QuickApiModal
+        open={quickApiOpen}
+        onClose={() => setQuickApiOpen(false)}
+        onReadyApi={() => {
+          setModelConfigured(true)
+          setQuickApiOpen(false)
+          setSetupEngine('api')
+          setSetupAgentOpen(true)
+        }}
+        onUseLocalCli={(cliId) => {
+          setQuickApiOpen(false)
+          setSetupEngine('cli')
+          setSetupCliId(cliId)
+          setSetupAgentOpen(true)
+        }}
+      />
+      <SetupAgentModal
+        open={setupAgentOpen}
+        mode={agentMode}
+        engine={setupEngine}
+        cliId={setupCliId}
+        onClose={() => setSetupAgentOpen(false)}
+        onConnected={async (nextHub) => {
+          try {
+            const checked = await checkServer(nextHub)
+            setHub(checked.hub)
+            setVerifiedInfo({
+              url: checked.hub.url,
+              devices: checked.devices,
+              documents: checked.documents,
+              latencyMs: checked.latencyMs,
+            })
+            await onConnected?.(checked.hub, {
+              devices: checked.devices,
+              documents: checked.documents,
+              latencyMs: checked.latencyMs,
+            })
+          } catch {
+            await onConnected?.(nextHub)
+          }
+        }}
+      />
+
       {/* 2. Built-in guidance covering cloud credentials, SSH fields, installed server, prerequisites */}
       <ServerSetupGuide defaultTab="credentials" />
 
-      {/* 3. Desktop: Auto-scanned local SSH hosts (~/.ssh/config) */}
-      {desktop && sshHosts.length > 0 && (
+      {/* 3 & 4. Desktop: Folded manual SSH installer (keeps main view clean & form-free by default) */}
+      {desktop && (
+        <details
+          className="server-advanced-fold"
+          open={manualFormOpen}
+          onToggle={(e) => setManualFormOpen((e.target as HTMLDetailsElement).open)}
+        >
+          <summary className="server-guide-summary">
+            <span>{t('serverSetup.manualFoldSummary')}</span>
+          </summary>
+          <div className="stack gap-3" style={{ paddingTop: 12 }}>
+      {sshHosts.length > 0 && (
         <div className="ssh-hosts-panel">
           <div className="stack gap-1">
             <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
@@ -665,7 +738,6 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       )}
 
       {/* 4. Desktop: Guided SSH installer (IP + password OR private key OR pasted key OR alias) */}
-      {desktop && (
         <div className="agent-setup-form-card">
           <div className="stack gap-1">
             <div className="agent-setup-form-title">{t('serverSetup.autoTitle')}</div>
@@ -1130,6 +1202,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
             </div>
           )}
         </div>
+          </div>
+        </details>
       )}
     </div>
   )

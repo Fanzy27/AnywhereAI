@@ -505,12 +505,36 @@ class AcpSession implements AdapterSession {
   modeId: string | undefined
   planMode = false
   turnEpoch = 0
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
   private readonly host: AcpHost
 
   constructor(sessionId: string, host: AcpHost) {
     this.sessionId = sessionId
     this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
+  }
+
+  cancelIdle(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+  }
+
+  scheduleIdle(): void {
+    this.cancelIdle()
+    const ms = this.host.sessionIdleReclaimMs()
+    if (ms <= 0 || this.dead) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.dead) return
+      if (this.running || this.bgTasks.size > 0 || this.pending.size > 0) {
+        this.scheduleIdle()
+        return
+      }
+      void this.close()
+    }, ms)
+    this.idleTimer.unref?.()
   }
 
   engineRef(): string | undefined { return this.acpId }
@@ -523,6 +547,7 @@ class AcpSession implements AdapterSession {
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('ACP session is closed')
+    this.cancelIdle()
     this.running = true
     const myEpoch = ++this.turnEpoch
     this.turnTailText = ''
@@ -550,6 +575,7 @@ class AcpSession implements AdapterSession {
                 ? { kind: 'failed', failure: classifyFailure(agyErr), reason: agyErr }
                 : { kind: 'completed' },
         })
+        this.scheduleIdle()
       },
       (e: unknown) => {
         if (!this.running || this.turnEpoch !== myEpoch) return
@@ -559,6 +585,7 @@ class AcpSession implements AdapterSession {
         this.turnTailText = ''
         const reason = e instanceof Error ? e.message : String(e)
         this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'failed', failure: classifyFailure(reason), reason } })
+        this.scheduleIdle()
       },
     )
     await Promise.resolve()
@@ -604,59 +631,65 @@ class AcpSession implements AdapterSession {
 
   async executeCommand(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult> {
     if (this.dead) return { ok: false, error: 'ACP session is closed' }
-    const cmd = opts.command.trim().replace(/^\/+/, '')
-    const cleanArgs = opts.args?.trim() ?? ''
-    if (!cmd) return { ok: false, error: 'Command must not be empty' }
+    this.cancelIdle()
+    try {
+      const cmd = opts.command.trim().replace(/^\/+/, '')
+      const cleanArgs = opts.args?.trim() ?? ''
+      if (!cmd) return { ok: false, error: 'Command must not be empty' }
 
-    if (cmd === 'plan') {
-      const isFlag = !cleanArgs || /^(on|off|enter|exit|true|false)$/i.test(cleanArgs)
-      const nextPlan = !cleanArgs ? !this.planMode : isFlag ? /^(on|enter|true)$/i.test(cleanArgs) : true
-      const targetModeId = nextPlan ? this.host.resolvePlanModeId(this) : this.host.resolveDefaultModeId(this)
-      try {
-        await this.host.applyModeId(this, targetModeId)
-        if (!isFlag && cleanArgs) {
-          await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+      if (cmd === 'plan') {
+        const isFlag = !cleanArgs || /^(on|off|enter|exit|true|false)$/i.test(cleanArgs)
+        const nextPlan = !cleanArgs ? !this.planMode : isFlag ? /^(on|enter|true)$/i.test(cleanArgs) : true
+        const targetModeId = nextPlan ? this.host.resolvePlanModeId(this) : this.host.resolveDefaultModeId(this)
+        try {
+          await this.host.applyModeId(this, targetModeId)
+          if (!isFlag && cleanArgs) {
+            await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+          }
+          return {
+            ok: true,
+            handled: true,
+            planMode: this.planMode,
+            ...(this.modeId ? { modeId: this.modeId } : {}),
+            output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
+          }
+        } catch (err) {
+          const hasSlashPlan = this.commands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
+            || this.host.cachedCommands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
+          if (hasSlashPlan) {
+            const slashText = cleanArgs ? `/plan ${cleanArgs}` : '/plan'
+            await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+            this.planMode = nextPlan
+            return { ok: true, handled: true, planMode: this.planMode }
+          }
+          return { ok: false, error: err instanceof Error ? err.message : 'Failed to toggle plan mode' }
         }
-        return {
-          ok: true,
-          handled: true,
-          planMode: this.planMode,
-          ...(this.modeId ? { modeId: this.modeId } : {}),
-          output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
-        }
-      } catch (err) {
-        const hasSlashPlan = this.commands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
-          || this.host.cachedCommands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
-        if (hasSlashPlan) {
-          const slashText = cleanArgs ? `/plan ${cleanArgs}` : '/plan'
-          await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
-          this.planMode = nextPlan
-          return { ok: true, handled: true, planMode: this.planMode }
-        }
-        return { ok: false, error: err instanceof Error ? err.message : 'Failed to toggle plan mode' }
       }
-    }
 
-    if (cmd === 'compact' && this.host.compactCommand()) {
-      const target = this.host.compactCommand()!
-      const slashText = cleanArgs ? `${target} ${cleanArgs}` : target
-      await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
-      return { ok: true, handled: true }
-    }
+      if (cmd === 'compact' && this.host.compactCommand()) {
+        const target = this.host.compactCommand()!
+        const slashText = cleanArgs ? `${target} ${cleanArgs}` : target
+        await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+        return { ok: true, handled: true }
+      }
 
-    const advertised = this.commands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
-      || this.host.cachedCommands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
-    if (advertised) {
-      const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
-      await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
-      return { ok: true, handled: true }
-    }
+      const advertised = this.commands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
+        || this.host.cachedCommands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
+      if (advertised) {
+        const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
+        await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+        return { ok: true, handled: true }
+      }
 
-    return { ok: false, error: `Unknown ACP command: /${cmd}` }
+      return { ok: false, error: `Unknown ACP command: /${cmd}` }
+    } finally {
+      if (!this.running && !this.dead) this.scheduleIdle()
+    }
   }
 
   close(): Promise<void> {
     if (this.dead) return Promise.resolve()
+    this.cancelIdle()
     const wasRunning = this.running
     this.dead = true
     this.running = false
@@ -669,13 +702,20 @@ class AcpSession implements AdapterSession {
     this.calls.clear()
     this.bgTasks.clear()
     this.toolCallDescriptions.clear()
+    this.host.sessions.delete(this)
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
     if (this.acpId !== undefined) {
-      try { this.host.peer().notify('session/cancel', { sessionId: this.acpId }) } catch { /* ignore */ }
+      if (wasRunning) {
+        try { this.host.peer().notify('session/cancel', { sessionId: this.acpId }) } catch { /* ignore */ }
+      }
+      if (this.host.closeAdvertised && ![...this.host.sessions].some((other) => other.acpId === this.acpId && !other.dead)) {
+        try {
+          void this.host.peer().request('session/close', { sessionId: this.acpId }, { timeoutMs: 5_000 }).catch(() => undefined)
+        } catch { /* ignore */ }
+      }
     }
-    this.host.sessions.delete(this)
     this.host.scheduleIdleReclaim()
     return Promise.resolve()
   }
@@ -764,6 +804,10 @@ class AcpHost {
   peer(): AcpJsonRpcPeer {
     if (this.rpc === undefined || this.rpc.closed) throw new Error('ACP agent is not running')
     return this.rpc
+  }
+
+  sessionIdleReclaimMs(): number {
+    return this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
   }
 
   cancelIdleReclaim(): void {
@@ -2819,6 +2863,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       s.mode = opts.mode ?? 'full'
       let reply: Record<string, unknown> | undefined
       let loadedExisting = false
+      let resumeErr: string | undefined
       if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
         const methods: Array<'session/resume' | 'session/load'> = []
         if (host.resumeAdvertised) methods.push('session/resume')
@@ -2835,7 +2880,8 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
             loadedExisting = true
             break
-          } catch {
+          } catch (err) {
+            resumeErr = err instanceof Error ? err.message : String(err)
             host.sessions.delete(s)
             s.acpId = undefined
             s.commands = []
@@ -2876,6 +2922,12 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         }
         if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
         s.acpId = String(reply['sessionId'])
+        if (opts.engineRef) {
+          const detail = resumeErr
+            ? `Could not resume ACP session ${opts.engineRef}; started a fresh session instead (${resumeErr.slice(0, 160)})`
+            : `ACP agent does not advertise session resume/load for ${opts.engineRef}; started a fresh session instead`
+          s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_RESUME_FALLBACK', text: detail })
+        }
       }
       host.rememberModels(reply)
       const replyConfig = configOptionsOf(reply?.['configOptions'])
@@ -2988,6 +3040,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           throw e
         }
       }
+      s.scheduleIdle()
       return s
     },
     dispose(): Promise<void> { return host.close() },

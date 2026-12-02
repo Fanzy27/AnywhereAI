@@ -562,7 +562,7 @@ rl.on('line', (line) => {
   }
 })
 
-test('first-install discovery baseline keeps pre-existing sessions excluded even on new turns, auto-syncs post-install sessions, and DeviceNode auto-adopts dev: sessions', async () => {
+test('manual-import-only discovery baseline never auto-imports pre-existing or brand-new desktop sessions, syncs only manually imported sessions, and auto-adopts dev: sessions', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-baseline-node-'))
   const hub = await FakeHub.start()
   hub.pairCodes.add('pair-code-1234')
@@ -642,35 +642,37 @@ test('first-install discovery baseline keeps pre-existing sessions excluded even
     assert.equal(await node.syncDiscovered(), 0)
     assert.equal(hub.synced.length, 0)
 
-    // 3. Brand-new post-install session auto-syncs; unselected pre-existing session stays excluded EVEN IF it gets a new turn!
+    // 3. Brand-new post-install desktop session MUST NOT auto-import either (manual-import-only policy)!
     const afterInstall = (node.discoveryBaseline.installedAt() ?? Date.now()) + 5_000
     remoteSessions = [
       remoteSessions[0]!, // untouched pre-existing
       { ...remoteSessions[1]!, lastAt: afterInstall }, // pre-existing unselected session got a new turn -> MUST NOT auto-import!
       { agentId: 'antigravity', engine: 'antigravity', engineRef: 'brand-new-1', title: 'Brand new session', cwd: workDir, lastAt: afterInstall + 1_000, createdAt: afterInstall + 1_000, canImportHistory: true },
     ]
-    const syncedCount = await node.syncDiscovered()
-    assert.equal(syncedCount, 1)
-    assert.equal(hub.synced.length, 1)
-    const syncedRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
-    assert.deepEqual(syncedRefs, ['brand-new-1'])
+    assert.equal(await node.syncDiscovered(), 0, 'brand-new external sessions must never auto-import')
+    assert.equal(hub.synced.length, 0)
 
-    // 4. Subsequent scan with no further changes: 0 redundant syncs
-    assert.equal(await node.syncDiscovered(), 0)
+    // Brand-new session IS still discoverable on demand for manual import UI
+    const disc = await node.discoverExternalSessions({ limit: 50 })
+    assert.ok(disc.sessions.some((s) => s.engineRef === 'brand-new-1'), 'manual discovery must still list brand-new desktop sessions')
 
-    // 5. Once user manually imports `old-awakened`, subsequent external turns DO sync incrementally
+    // 4. Once user manually imports `old-awakened`, subsequent external turns DO sync incrementally (while `brand-new-1` stays excluded!)
     node.discoveryBaseline.markImported('antigravity', 'old-awakened', afterInstall)
     remoteSessions = [
       remoteSessions[0]!,
       { ...remoteSessions[1]!, lastAt: afterInstall + 5_000 },
-      remoteSessions[2]!,
+      { ...remoteSessions[2]!, lastAt: afterInstall + 6_000 },
     ]
     assert.equal(await node.syncDiscovered(), 1)
-    const manualSyncRefs = (hub.synced[1] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
+    assert.equal(hub.synced.length, 1)
+    const manualSyncRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
     assert.deepEqual(manualSyncRefs, ['old-awakened'])
 
+    // 5. Subsequent scan with no further changes: 0 redundant syncs
+    assert.equal(await node.syncDiscovered(), 0)
+
     // 6. Auto-adopting a `dev:antigravity:...` session on send/configure/commands must NEVER throw E_SESSION_NOT_FOUND
-    const devSid = 'dev:antigravity:brand-new-1'
+    const devSid = 'dev:antigravity:old-awakened'
     const cmds = await hub.call('node.session.commands', { sessionId: devSid })
     assert.equal(cmds.sessionId, devSid)
     const cfg = await hub.call('node.session.configure', { sessionId: devSid, title: 'Renamed external' })
@@ -1192,12 +1194,18 @@ test('DeviceNode.syncDiscovered tracks live running external sessions and pushes
     await new Promise((r) => setTimeout(r, 80))
     hub.synced.length = 0
 
-    // 1. User creates a new running session in Antigravity Desktop
+    // 1. User creates a new running session in Antigravity Desktop -> MUST NOT auto-import until manually imported!
     const t0 = Date.now() + 2_000
     const tf = join(logsDir, 'transcript_full.jsonl')
     writeFileSync(tf, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(t0).toISOString(), content: '<USER_REQUEST>Live task</USER_REQUEST>' }) + '\n')
     db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(convId, 'Live task', JSON.stringify([`file://${join(dir, 'work')}`]), 1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, new Date(t0).toISOString())
+
+    assert.equal(await node.syncDiscovered(), 0, 'unimported new Antigravity Desktop session must NOT auto-import')
+    assert.equal(hub.synced.length, 0)
+
+    // Now the user manually imports this live session -> live tracking & running->idle settlement activates!
+    node.discoveryBaseline.markImported('antigravity', convId, t0 - 1_000)
 
     assert.equal(await node.syncDiscovered(), 1)
     assert.equal(hub.synced.length, 1)
@@ -1333,7 +1341,7 @@ test('Antigravity background-task wait: authoritative DB not_fully_idle=1 keeps 
   }
 })
 
-test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessions permanently, prevents markImported race, handles disconnect reset, and auto-syncs post-import sessions', () => {
+test('DiscoveryBaselineStore: manual-import-only suppresses historical and brand-new sessions, prevents markImported race, and handles archive + disconnect reset', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-per-agent-baseline-'))
   try {
     const file = join(dir, 'baseline.json')
@@ -1368,32 +1376,34 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessi
     const quiet = store.evaluate(codexHistory, new Set(), t1 + 5_000, ['dsh', 'codex'])
     assert.deepEqual(quiet.toSync, [])
 
-    // Step 4: After T1:
-    //  - `hist-1` (unselected historical) gets a new external turn -> MUST STILL stay excluded!
+    // Step 4: After T1 (manual-import-only):
+    //  - `hist-1` (unselected historical) gets a new external turn -> MUST stay excluded!
     //  - `hist-2` (manually imported) gets a new turn -> MUST sync!
-    //  - `hist-capped` (unseen old session beyond earlier scan cap, createdAt <= t1) gets a new turn -> MUST stay excluded!
-    //  - `new-after-import` (brand-new session created after T1) -> MUST auto-sync!
-    //  - `new-same-sec` (brand-new Codex SQLite session created in same second as T1 with sec-precision createdAt) -> MUST auto-sync!
+    //  - `hist-capped` (unseen old session beyond earlier scan cap) -> MUST stay excluded!
+    //  - `new-after-import` (brand-new session created after T1) -> MUST NOT auto-import!
+    //  - `new-same-sec` (brand-new Codex SQLite session) -> MUST NOT auto-import!
     const t2 = t1 + 30_000
     const t1SecFloor = Math.floor(t1 / 1_000) * 1_000
     const nextPass = store.evaluate(
       [
-        { ...codexHistory[0]!, lastAt: t2 }, // unselected history updated externally -> MUST stay excluded!
-        { ...codexHistory[1]!, lastAt: t2 }, // manually imported history got a new turn -> syncs
-        codexHistory[2]!, // untouched unselected history -> MUST stay excluded
-        { agentId: 'codex', engineRef: 'hist-capped', createdAt: t0 + 1_000, lastAt: t2 }, // old session missed cap, updated later -> MUST stay excluded!
-        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 }, // brand-new session -> auto-syncs!
-        { agentId: 'codex', engineRef: 'new-same-sec', createdAt: t1SecFloor, lastAt: t1 + 2_000 }, // same-second truncated createdAt -> auto-syncs!
+        { ...codexHistory[0]!, lastAt: t2 },
+        { ...codexHistory[1]!, lastAt: t2 },
+        codexHistory[2]!,
+        { agentId: 'codex', engineRef: 'hist-capped', createdAt: t0 + 1_000, lastAt: t2 },
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t2 },
+        { agentId: 'codex', engineRef: 'new-same-sec', createdAt: t1SecFloor, lastAt: t1 + 2_000 },
       ],
       new Set(),
       t2 + 1_000,
       ['dsh', 'codex'],
     )
-    assert.deepEqual(nextPass.toSync.map((x) => x.engineRef).sort(), ['hist-2', 'new-after-import', 'new-same-sec'])
+    assert.deepEqual(nextPass.toSync.map((x) => x.engineRef), ['hist-2'])
     store.commitSynced(nextPass.toSync, t2 + 1_000)
 
     // Step 5: User archives `hist-2` -> markArchived moves it back to ignored so it NEVER resurrects (even on newer turns)
     store.markArchived('codex', 'hist-2', t2, t2 + 2_000)
+    // User manually imports `new-after-import`
+    store.markImported('codex', 'new-after-import', t2)
     const afterArchive = store.evaluate(
       [
         { ...codexHistory[0]!, lastAt: t2 + 5_000 },
@@ -1446,7 +1456,7 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessi
     const reconnectPass = store.evaluate(
       [
         { agentId: 'codex', engineRef: 'while-disconnected', createdAt: t3 + 30_000, lastAt: t3 + 40_000 },
-        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t4 - 1_000 }, // already synced before disconnect!
+        { agentId: 'codex', engineRef: 'new-after-import', createdAt: t2, lastAt: t4 - 1_000 }, // already manually imported before disconnect!
       ],
       new Set(),
       t4,
@@ -1454,7 +1464,7 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessi
     )
     assert.deepEqual(reconnectPass.initializedAgents, ['codex'])
     assert.deepEqual(reconnectPass.toSync, [], 'reconnecting codex must NOT auto-import sessions created while disconnected')
-    // Next scan after reconnect: `while-disconnected` stays ignored even if updated; previously-synced `new-after-import` resumes incremental sync; brand-new post-reconnect session auto-syncs!
+    // Next scan after reconnect: ONLY previously manually imported `new-after-import` resumes incremental sync; `while-disconnected` and `brand-new-after-reconnect` stay excluded!
     const t5 = t4 + 10_000
     const postReconnect = store.evaluate(
       [
@@ -1467,8 +1477,8 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessi
       ['dsh', 'codex', 'claude'],
     )
     assert.deepEqual(
-      postReconnect.toSync.map((x) => x.engineRef).sort(),
-      ['brand-new-after-reconnect', 'new-after-import'],
+      postReconnect.toSync.map((x) => x.engineRef),
+      ['new-after-import'],
     )
 
     // Step 8: Reload from disk -> per-agent watermarks survive restart
@@ -1481,7 +1491,7 @@ test('DiscoveryBaselineStore: per-agent first-import suppresses historical sessi
   }
 })
 
-test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not claude) and honors baseline exclusion + post-import auto-sync', async () => {
+test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not claude), never auto-imports new sessions, and syncs manually imported sessions', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-claude-acp-sync-'))
   const homeDir = join(dir, 'home')
   const claudeRoot = join(homeDir, '.claude')
@@ -1552,13 +1562,36 @@ test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not c
     assert.equal(await node.syncDiscovered(), 0)
     assert.equal(hub.synced.length, 0)
 
-    // Brand-new session created after import -> MUST auto-sync under `agentId: 'claude-acp'`!
-    const newTs = new Date((node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 10_000).toISOString()
+    // Brand-new session created after import -> MUST NOT auto-import!
+    const newTsMs = (node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 10_000
+    const newTs = new Date(newTsMs).toISOString()
+    const newFile = join(projDir, 'new-cacp-2.jsonl')
     writeFileSync(
-      join(projDir, 'new-cacp-2.jsonl'),
+      newFile,
       [
         JSON.stringify({ type: 'user', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'user', content: 'Brand new prompt' } }),
         JSON.stringify({ type: 'assistant', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'New reply' }] } }),
+      ].join('\n') + '\n',
+    )
+    assert.equal(await node.syncDiscovered(), 0, 'brand-new external claude-acp session must NOT auto-import')
+    assert.equal(hub.synced.length, 0)
+
+    // Manual discovery maps it under `agentId: 'claude-acp'` (not `claude`)
+    const disc = await node.discoverExternalSessions({ limit: 50 })
+    const foundNew = disc.sessions.find((s) => s.engineRef === 'new-cacp-2')
+    assert.ok(foundNew)
+    assert.equal(foundNew!.agentId, 'claude-acp')
+
+    // Once manually imported, subsequent external turns sync incrementally under `agentId: 'claude-acp'`!
+    node.discoveryBaseline.markImported('claude-acp', 'new-cacp-2', newTsMs)
+    const followTs = new Date(newTsMs + 5_000).toISOString()
+    writeFileSync(
+      newFile,
+      [
+        JSON.stringify({ type: 'user', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'user', content: 'Brand new prompt' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'new-cacp-2', cwd: workDir, timestamp: newTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'New reply' }] } }),
+        JSON.stringify({ type: 'user', sessionId: 'new-cacp-2', cwd: workDir, timestamp: followTs, message: { role: 'user', content: 'Follow-up turn' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'new-cacp-2', cwd: workDir, timestamp: followTs, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Follow-up reply' }] } }),
       ].join('\n') + '\n',
     )
     assert.equal(await node.syncDiscovered(), 1)
@@ -1764,6 +1797,191 @@ test('DeviceNode.syncDiscovered avoids redundant cwd re-sync when session cwd eq
     // 3. Subsequent pass with unchanged `realProj` emits 0 RPCs.
     assert.equal(await node.syncDiscovered(), 0)
     assert.equal(hub.synced.length, 1)
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('DiscoveryBaselineStore.markImported before first evaluate persists manual import without initializing agents or auto-importing brand-new sessions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-mark-before-init-'))
+  try {
+    const file = join(dir, 'baseline.json')
+    const store = new DiscoveryBaselineStore(file)
+    const t0 = 1_700_000_000_000
+
+    assert.equal(store.hasSyncedSessions(), false)
+    store.markImported('antigravity', 'manual-1', t0)
+    assert.equal(store.hasSyncedSessions(), true)
+    assert.equal(store.syncedLastAt('antigravity', 'manual-1'), t0)
+    assert.equal(store.isAgentInitialized('antigravity'), false)
+
+    // First evaluate initializes the agent and ignores unselected pre-existing sessions
+    const pass1 = store.evaluate(
+      [
+        { agentId: 'antigravity', engineRef: 'manual-1', createdAt: t0 - 10_000, lastAt: t0 },
+        { agentId: 'antigravity', engineRef: 'unselected-old', createdAt: t0 - 10_000, lastAt: t0 },
+      ],
+      new Set(),
+      t0 + 1_000,
+      ['antigravity'],
+    )
+    assert.deepEqual(pass1.initializedAgents, ['antigravity'])
+    assert.deepEqual(pass1.toSync, [])
+
+    // Next pass: manual-1 advances -> syncs; unselected-old & brand-new-2 -> NEVER sync
+    const pass2 = store.evaluate(
+      [
+        { agentId: 'antigravity', engineRef: 'manual-1', createdAt: t0 - 10_000, lastAt: t0 + 10_000 },
+        { agentId: 'antigravity', engineRef: 'unselected-old', createdAt: t0 - 10_000, lastAt: t0 + 10_000 },
+        { agentId: 'antigravity', engineRef: 'brand-new-2', createdAt: t0 + 5_000, lastAt: t0 + 10_000 },
+      ],
+      new Set(),
+      t0 + 11_000,
+      ['antigravity'],
+    )
+    assert.deepEqual(pass2.toSync.map((x) => x.engineRef), ['manual-1'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Dual CODEX_HOME: DeviceNode refreshes stale CLI rollout from newer Codex Desktop rollout before resume and during importSessionHistory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-codex-dual-fresh-'))
+  const homeDir = join(dir, 'home')
+  const codexCli = join(homeDir, '.codex-gw')
+  const codexDesktop = join(homeDir, '.codex')
+  const stateDir = join(dir, 'state')
+  const workDir = join(dir, 'work')
+  const relDir = join('sessions', '2026', '12', '02')
+  mkdirSync(join(codexCli, relDir), { recursive: true })
+  mkdirSync(join(codexDesktop, relDir), { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+
+  const threadId = '019a0000-1111-7222-8333-444444444444'
+  const rolloutName = `rollout-2026-12-02T10-00-00-${threadId}.jsonl`
+  const cliFile = join(codexCli, relDir, rolloutName)
+  const desktopFile = join(codexDesktop, relDir, rolloutName)
+  const t0 = Date.now() - 60_000
+
+  const turn1Lines = [
+    JSON.stringify({ type: 'session_meta', timestamp: new Date(t0).toISOString(), payload: { id: threadId, cwd: workDir } }),
+    JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 100).toISOString(), payload: { type: 'task_started' } }),
+    JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 200).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Turn 1' }] } }),
+    JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 300).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Reply 1' }] } }),
+    JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 400).toISOString(), payload: { type: 'task_complete' } }),
+  ]
+  const turn2Lines = [
+    ...turn1Lines,
+    JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 10_000).toISOString(), payload: { type: 'task_started' } }),
+    JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 10_100).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Turn 2 added in Codex Desktop' }] } }),
+    JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 10_200).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Reply 2 from Codex Desktop' }] } }),
+    JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 10_300).toISOString(), payload: { type: 'task_complete' } }),
+  ]
+
+  // CLI home has stale Turn 1 only; Codex Desktop has Turn 1 + Turn 2.
+  writeFileSync(cliFile, turn1Lines.join('\n') + '\n')
+  writeFileSync(desktopFile, turn2Lines.join('\n') + '\n')
+
+  const { db: cliDb } = await initFakeCodexStateDb(codexCli)
+  cliDb.prepare(
+    `INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, first_user_message, created_at_ms, updated_at_ms)
+     VALUES (?, ?, ?, ?, 'vscode', 'openai', ?, 'Turn 1', 'workspace-write', 'on-request', 'Turn 1', ?, ?)`,
+  ).run(threadId, cliFile, Math.floor(t0 / 1000), Math.floor((t0 + 400) / 1000), workDir, t0, t0 + 400)
+  cliDb.close()
+
+  const { db: deskDb } = await initFakeCodexStateDb(codexDesktop)
+  deskDb.prepare(
+    `INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, first_user_message, created_at_ms, updated_at_ms)
+     VALUES (?, ?, ?, ?, 'vscode', 'openai', ?, 'Turn 1', 'workspace-write', 'on-request', 'Turn 1', ?, ?)`,
+  ).run(threadId, desktopFile, Math.floor(t0 / 1000), Math.floor((t0 + 10_300) / 1000), workDir, t0, t0 + 10_300)
+  deskDb.close()
+
+  let cliContentAtOpen = ''
+  const fakeCodex: AgentAdapter = {
+    kind: 'codex',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({ fork: 'none', ask: [], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: true }),
+    open: async (opts) => {
+      cliContentAtOpen = readFileSync(cliFile, 'utf8')
+      return {
+        sessionId: opts.sessionId,
+        engineRef: () => opts.engineRef,
+        whenEngineRef: async () => opts.engineRef,
+        state: () => 'idle',
+        canSteer: () => true,
+        activeTasks: () => 0,
+        pendingRequests: () => 0,
+        onEvent: () => () => undefined,
+        prompt: async () => undefined,
+        cancel: async () => undefined,
+        answer: async () => false,
+        close: async () => undefined,
+      }
+    },
+    dispose: async () => {},
+  }
+
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-codex-dual-1')
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(dir, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(dir, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'DualCodexMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'codex', name: 'Codex', adapter: fakeCodex }],
+    discovery: { codex: codexCli, codexDesktop, homeDir, autoSync: false, mirrorCodexToDesktop: true },
+    discoveryIntervalMs: 0,
+  })
+
+  try {
+    await node.link.pair('pair-codex-dual-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+
+    // 1. Resuming via `node.session.open` MUST pull newer Turn 2 from Codex Desktop into CLI home BEFORE `adapter.open()`!
+    await hub.call('node.session.open', {
+      agentId: 'codex',
+      mode: 'resume',
+      engineRef: threadId,
+      sessionId: 'ses_codex_dual',
+      cwd: workDir,
+      writes: true,
+      permissionMode: 'full',
+      startedBy: 'device',
+    })
+    assert.match(cliContentAtOpen, /Turn 2 added in Codex Desktop/, 'doEnsureOpen must refresh stale CLI rollout from newer Desktop rollout before thread/resume')
+
+    // 2. If Desktop later adds Turn 3, `importSessionHistory` (even without sourceStore) MUST prefer the fresher Desktop rollout!
+    const turn3Lines = [
+      ...turn2Lines,
+      JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 20_000).toISOString(), payload: { type: 'task_started' } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 20_100).toISOString(), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Turn 3 added in Codex Desktop' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: new Date(t0 + 20_200).toISOString(), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Reply 3 from Codex Desktop' }] } }),
+      JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 20_300).toISOString(), payload: { type: 'task_complete' } }),
+    ]
+    writeFileSync(desktopFile, turn3Lines.join('\n') + '\n')
+
+    const batch = await node.importSessionHistory({
+      agentId: 'codex',
+      engineRef: threadId,
+      sessionId: 'ses_codex_dual',
+      maxEvents: 200,
+      maxBytes: 500_000,
+    })
+    const userInputs = batch.events.filter((e) => e.kind === 'user_message').map((e) => (e as { input?: string }).input)
+    assert.ok(userInputs.includes('Turn 3 added in Codex Desktop'), 'importSessionHistory without sourceStore must pick fresher Codex Desktop rollout')
+    assert.match(readFileSync(cliFile, 'utf8'), /Turn 3 added in Codex Desktop/)
   } finally {
     await node.stop()
     await hub.close()

@@ -15,6 +15,65 @@ const root = process.env.AA_HOME
 if (!root || !process.env.ANYWHERE_HUB_URL) throw new Error('AA_HOME and ANYWHERE_HUB_URL are required')
 for (const d of ['home', 'node', 'workspace', 'vault', 'shell', 'dsh']) mkdirSync(join(root, d), { recursive: true, mode: 0o700 })
 const store = fileTokenStore(join(root, 'node', 'device-token.json'))
+
+const hubBase = process.env.ANYWHERE_HUB_URL.replace(/\/+$/, '')
+const fetchRemoteModelConfig = async () => {
+  const token = process.env.ANYWHERE_AGENT_TOKEN
+  if (!token) return null
+  try {
+    const res = await fetch(`${hubBase}/api/v1/chief/runtime-model`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!res.ok) return null
+    const body = await res.json()
+    return body && typeof body === 'object' ? body : null
+  } catch {
+    return null
+  }
+}
+
+let standbyAborted = false
+const onEarlyStop = () => { standbyAborted = true }
+process.once('SIGTERM', onEarlyStop)
+process.once('SIGINT', onEarlyStop)
+
+let loadedRemoteModelStamp = 0
+const hasEnvModelKey = Boolean(
+  (process.env.AA_MODEL_KEY_ENV && process.env[process.env.AA_MODEL_KEY_ENV]) ||
+  process.env.AA_MODEL_API_KEY ||
+  process.env.DEEPSEEK_API_KEY,
+)
+if (!hasEnvModelKey && process.env.ANYWHERE_AGENT_TOKEN) {
+  let announced = false
+  while (!standbyAborted) {
+    const remoteCfg = await fetchRemoteModelConfig()
+    if (remoteCfg?.configured && remoteCfg.baseUrl && remoteCfg.apiKey && remoteCfg.primaryModel) {
+      process.env.AA_MODEL_PROVIDER = 'user-configured'
+      process.env.AA_MODEL_PROTOCOL = remoteCfg.wireApi || (remoteCfg.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions')
+      process.env.AA_MODEL_BASE_URL = remoteCfg.baseUrl
+      process.env.AA_MODEL_ID = remoteCfg.primaryModel
+      process.env.AA_MODEL_LIST = Array.isArray(remoteCfg.models) && remoteCfg.models.length
+        ? remoteCfg.models.join(',')
+        : remoteCfg.primaryModel
+      process.env.AA_MODEL_KEY_ENV = 'AA_MODEL_API_KEY'
+      process.env.AA_MODEL_API_KEY = remoteCfg.apiKey
+      loadedRemoteModelStamp = Number(remoteCfg.updatedAt) || 0
+      console.log(JSON.stringify({ level: 'info', status: 'model_loaded', model: remoteCfg.primaryModel }))
+      break
+    }
+    if (!announced) {
+      announced = true
+      console.log(JSON.stringify({ level: 'info', status: 'awaiting_model', message: 'Chief standing by — configure Model API in the AnywhereAI client to activate.' }))
+    }
+    await new Promise((r) => setTimeout(r, 5000))
+  }
+  if (standbyAborted) process.exit(0)
+}
+process.off('SIGTERM', onEarlyStop)
+process.off('SIGINT', onEarlyStop)
+
 const hostEnv = { ...process.env, AA_VAULT: process.env.AA_VAULT || join(root,'vault'), HOME: join(root, 'home'), DSH_HOME: join(root, 'dsh') }; delete hostEnv.AA_PAIR_CODE
 const child = fork(fileURLToPath(new URL('./host.mjs', import.meta.url)), [], { cwd: join(root, 'workspace'), execArgv: ['--expose-internals'], env: hostEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
 const issuedSecrets = [process.env.AA_MODEL_API_KEY, process.env.DEEPSEEK_API_KEY, process.env.ANYWHERE_AGENT_TOKEN, process.env.AA_PAIR_CODE].filter(Boolean)
@@ -140,6 +199,19 @@ try {
   const cachedMcpSync = node.getLatestMcpSync()
   if (cachedMcpSync && !stopping) {
     await channel.request('mcp.sync', cachedMcpSync).catch(() => undefined)
+  }
+  if (loadedRemoteModelStamp > 0 && process.env.ANYWHERE_AGENT_TOKEN) {
+    const watchTimer = setInterval(async () => {
+      if (stopping) return
+      const next = await fetchRemoteModelConfig()
+      const nextStamp = Number(next?.updatedAt) || 0
+      if (next?.configured && nextStamp > loadedRemoteModelStamp) {
+        console.log(JSON.stringify({ level: 'info', status: 'model_updated', message: 'Remote model configuration updated; restarting Chief cleanly.' }))
+        clearInterval(watchTimer)
+        void stop()
+      }
+    }, 30_000)
+    watchTimer.unref?.()
   }
   console.log(JSON.stringify({ level: 'info', message: 'Chief DeviceNode started', hostname: hostname(), model }))
 } catch (error) {

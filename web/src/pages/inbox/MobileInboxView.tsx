@@ -29,8 +29,10 @@ import {
 } from 'lucide-react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { registerBackHandler } from '../../lib/native'
 import { Progress, Skeleton, cx } from '../../ui'
 import type { MobileInboxStyle } from '../settings/prefs'
+import { useMobileBackLayer } from './mobileBackStack'
 import {
   countMobileInboxFilters,
   filterMobileInboxItems,
@@ -38,6 +40,7 @@ import {
   groupMobileInboxByType,
   resolveNextAfterRemoval,
   sortMobileInboxByTime,
+  splitActiveAndWaitingMobileItems,
   splitFocusItems,
   type MobileCardIcon,
   type MobileClearedHandoff,
@@ -133,9 +136,15 @@ export function MobileInboxView({
   const detScrollRef = useRef<HTMLDivElement>(null)
 
   const counts = useMemo(() => countMobileInboxFilters(items), [items])
-  const filtered = useMemo(() => filterMobileInboxItems(items, filter), [items, filter])
-  const blockingFiltered = useMemo(() => filtered.filter((i) => i.blocking), [filtered])
-  const normalFiltered = useMemo(() => filtered.filter((i) => !i.blocking), [filtered])
+  const { active: activeItems, waiting: waitingItems } = useMemo(
+    () => splitActiveAndWaitingMobileItems(items),
+    [items],
+  )
+  const activeFiltered = useMemo(() => filterMobileInboxItems(activeItems, filter), [activeItems, filter])
+  const waitingFiltered = useMemo(() => filterMobileInboxItems(waitingItems, filter), [waitingItems, filter])
+  const filtered = useMemo(() => [...activeFiltered, ...waitingFiltered], [activeFiltered, waitingFiltered])
+  const blockingFiltered = useMemo(() => activeFiltered.filter((i) => i.blocking), [activeFiltered])
+  const normalFiltered = useMemo(() => activeFiltered.filter((i) => !i.blocking), [activeFiltered])
   const focusSplit = useMemo(() => splitFocusItems(items), [items])
   const focusRestVisible = useMemo(
     () => (focusRestFilter === 'all' ? focusSplit.rest : focusSplit.rest.filter((i) => i.group === focusRestFilter)),
@@ -145,19 +154,19 @@ export function MobileInboxView({
   const fallbackProjName = t('inbox.mobile.otherProject')
   const fallbackProjOwner = t('inbox.mobile.otherProjectSub')
   const projectGroups = useMemo(
-    () => groupMobileInboxByProject(items, fallbackProjName, fallbackProjOwner),
-    [items, fallbackProjName, fallbackProjOwner],
+    () => groupMobileInboxByProject(activeItems, fallbackProjName, fallbackProjOwner),
+    [activeItems, fallbackProjName, fallbackProjOwner],
   )
   const typeGroups = useMemo(
-    () => groupMobileInboxByType(items, {
+    () => groupMobileInboxByType(activeItems, {
       decisions: { name: t('inbox.mobile.typeGroup.decisions'), owner: t('inbox.mobile.typeGroup.decisionsSub') },
       acceptances: { name: t('inbox.mobile.typeGroup.acceptances'), owner: t('inbox.mobile.typeGroup.acceptancesSub') },
       proposals: { name: t('inbox.mobile.typeGroup.proposals'), owner: t('inbox.mobile.typeGroup.proposalsSub') },
       candidates: { name: t('inbox.mobile.typeGroup.candidates'), owner: t('inbox.mobile.typeGroup.candidatesSub') },
     }),
-    [items, t],
+    [activeItems, t],
   )
-  const timeSorted = useMemo(() => sortMobileInboxByTime(items), [items])
+  const timeSorted = useMemo(() => sortMobileInboxByTime(activeItems), [activeItems])
 
   // Exit batch mode automatically once no eligible items remain
   useEffect(() => {
@@ -171,14 +180,14 @@ export function MobileInboxView({
       const live = pinnedQueueKeys.map((k) => byKey.get(k)).filter((x): x is MobileInboxCardItem => x !== undefined)
       if (live.length > 0) return live
     }
-    if (style === 'focus') return [...focusSplit.urgent, ...focusSplit.rest]
+    if (style === 'focus') return [...focusSplit.urgent, ...focusSplit.rest, ...focusSplit.waiting]
     if (style === 'project') {
-      if (groupMode === 'time') return timeSorted
+      if (groupMode === 'time') return [...timeSorted, ...waitingItems]
       const gs = groupMode === 'project' ? projectGroups : typeGroups
-      return gs.flatMap((g) => g.items)
+      return [...gs.flatMap((g) => g.items), ...waitingItems]
     }
     return filtered
-  }, [pinnedQueueKeys, items, style, focusSplit, groupMode, timeSorted, projectGroups, typeGroups, filtered])
+  }, [pinnedQueueKeys, items, style, focusSplit, groupMode, timeSorted, projectGroups, typeGroups, waitingItems, filtered])
 
   const prevOpenRef = useRef<{ key: string | null; queueKeys: string[] }>({ key: null, queueKeys: [] })
   useEffect(() => {
@@ -230,19 +239,39 @@ export function MobileInboxView({
     onOpenKeyChange(null)
   }, [onOpenKeyChange])
 
-  // Escape closes detail unless a nested Overlay dialog (file preview / lightbox / edit form) is open on top
+  const detailOpen = onActive && Boolean(openKey || clearedGroup)
+
+  // System Back Layer 1 (browser Back / iOS edge swipe / WebView Back): unwinds detail back to inbox list.
+  useMobileBackLayer(detailOpen, closeDetail)
+
+  // Android Capacitor hardware/gesture Back for non-dialog detail views (Schemes A/C/D push `role="region"`).
+  // Nested `Overlay` previews (`[role="dialog"]`) are handled earlier by `dispatchBackAction`'s Escape branch.
   useEffect(() => {
-    if (!onActive || (!openKey && !clearedGroup)) return
+    if (!detailOpen) return
+    return registerBackHandler(() => {
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]:not(.mob-inbox-sheet)')) {
+        return false
+      }
+      closeDetail()
+      return true
+    })
+  }, [detailOpen, closeDetail])
+
+  // Escape on `document` closes detail (also receives Android `dispatchBackAction`'s non-bubbling
+  // `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))` for Scheme B sheet).
+  // Yields whenever a nested `Overlay` dialog (file preview / HTML doc preview / lightbox / edit form) is on top.
+  useEffect(() => {
+    if (!detailOpen) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.defaultPrevented) return
       const nestedDialogs = document.querySelectorAll('[role="dialog"]:not(.mob-inbox-sheet)')
       if (nestedDialogs.length > 0) return
       e.preventDefault()
       closeDetail()
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onActive, openKey, clearedGroup, closeDetail])
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [detailOpen, closeDetail])
 
   const openEntry = (key: string, opts?: { queueKeys?: string[]; ctxLabel?: string | null }) => {
     setClearedGroup(null)
@@ -341,7 +370,8 @@ export function MobileInboxView({
   /* ---------------- Scheme A: Compact Inset-Grouped Stream ---------------- */
   const renderCompactRow = (it: MobileInboxCardItem) => {
     const checked = batch?.selectedKeys.has(it.key) ?? false
-    const kindTone = it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-muted'
+    const kindTone = it.waitingAgent ? 't-muted' : it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-muted'
+    const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-a-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -359,22 +389,25 @@ export function MobileInboxView({
         )}
         <button
           type="button"
-          className={cx('mob-a-row', it.blocking && 'is-blocking')}
+          className={cx('mob-a-row', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
+          data-turn-state={turnState}
           onClick={() => openEntry(it.key)}
         >
           <div className="mob-a-top">
-            {it.blocking && <span className="mob-dot-terra" aria-label={t('inbox.blocking')} />}
+            {it.blocking && !it.waitingAgent && <span className="mob-dot-terra" aria-label={t('inbox.blocking')} />}
             <span className={cx('mob-a-kind', kindTone)}>{it.kindLabel}</span>
             {it.sourceDisplay && <span className="mob-a-src">{it.sourceDisplay}</span>}
             {it.time && <span className="mob-a-time">{it.time}</span>}
             <ChevronRight size={13} strokeWidth={2} className="mob-chev" aria-hidden />
           </div>
           <div className="mob-a-title clamp-2">{it.title}</div>
-          {(it.hasNewAgentReply || it.highRisk || it.microSignal) && (
+          {(it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || it.microSignal) && (
             <div className="mob-a-sub">
-              {it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
-              {it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
+              {it.waitingAgent && <span className="mob-pill-waiting">{t('inbox.extract.acceptance.waitingAgentShort')}</span>}
+              {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
+              {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
+              {!it.waitingAgent && it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
               {it.microSignal && (
                 <span className={cx('mob-a-sub-txt clamp-1', it.microMono && 'is-mono')}>{it.microSignal}</span>
               )}
@@ -388,15 +421,17 @@ export function MobileInboxView({
   /* ---------------- Scheme B (DEFAULT): Independent Light Cards (NO body summary line!) ---------------- */
   const renderLightCard = (it: MobileInboxCardItem) => {
     const checked = batch?.selectedKeys.has(it.key) ?? false
-    const tileTone = it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-gray'
+    const tileTone = it.waitingAgent ? 't-gray' : it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-gray'
+    const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
     const topRightMeta = it.projectName || ''
     const hasMetaFooter = Boolean(it.ownerName || it.filesCount || it.todosCount || it.dueText || (it.batchEligible && !batchMode && onQuickApprove))
     return (
       <div
         key={it.key}
         id={`live-inbox-${it.key}`}
-        className={cx('mob-b-card', it.blocking && 'is-blocking')}
+        className={cx('mob-b-card', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
         data-mobile-inbox-card={it.key}
+        data-turn-state={turnState}
       >
         <div className="mob-b-card-inner">
           {batchMode && it.batchEligible && batch && (
@@ -417,13 +452,16 @@ export function MobileInboxView({
               type="button"
               className="mob-b-hit"
               data-mobile-inbox-item={it.key}
+              data-turn-state={turnState}
               onClick={() => openEntry(it.key)}
             >
               <div className="mob-b-top">
                 <span className={cx('mob-b-tile', tileTone)}><CardIcon name={it.icon} size={13} /></span>
                 <span className="mob-b-kind">{it.kindLabel}</span>
-                {it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
-                {it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
+                {it.waitingAgent && <span className="mob-pill-waiting">{t('inbox.extract.acceptance.waitingAgentShort')}</span>}
+                {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
+                {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
+                {!it.waitingAgent && it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
                 {(topRightMeta || it.time) && (
                   <span className="mob-b-top-right">
                     {topRightMeta && <span className="mob-b-proj clamp-1">{topRightMeta}</span>}
@@ -478,8 +516,11 @@ export function MobileInboxView({
   /* ---------------- Scheme C: Grouped by Project / Type / Time ---------------- */
   const renderProjectRow = (it: MobileInboxCardItem, groupLabel: string, groupKeys: string[]) => {
     const checked = batch?.selectedKeys.has(it.key) ?? false
-    const prefixTone = it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-gray'
-    const subText = it.microSignal || (groupMode === 'time' ? it.sourceDisplay : '')
+    const prefixTone = it.waitingAgent ? 't-gray' : it.tone === 'terra' ? 't-terra' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : 't-gray'
+    const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
+    const subText = it.waitingAgent
+      ? (it.sourceDisplay || it.microSignal || '')
+      : (it.microSignal || (groupMode === 'time' ? it.sourceDisplay : ''))
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-c-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -497,17 +538,22 @@ export function MobileInboxView({
         )}
         <button
           type="button"
-          className={cx('mob-c-row', it.blocking && 'is-blocking')}
+          className={cx('mob-c-row', it.blocking && !it.waitingAgent && 'is-blocking', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
+          data-turn-state={turnState}
           onClick={() => openEntry(it.key, { queueKeys: groupKeys, ctxLabel: groupLabel })}
         >
-          <span className={cx('mob-c-prefix', prefixTone)}>{it.shortTag}</span>
+          <span className={cx('mob-c-prefix', prefixTone)}>
+            {it.waitingAgent ? t('inbox.extract.acceptance.waitingAgentTag') : it.shortTag}
+          </span>
           <div className="mob-c-body">
             <div className="mob-c-title clamp-2">{it.title}</div>
-            {(it.hasNewAgentReply || it.highRisk || subText) && (
+            {(it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || subText) && (
               <div className="mob-c-sub">
-                {it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
-                {it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
+                {it.waitingAgent && <span className="mob-pill-waiting">{t('inbox.extract.acceptance.waitingAgentShort')}</span>}
+                {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
+                {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
+                {!it.waitingAgent && it.highRisk && <span className="mob-pill-risk">{t('inbox.mobile.highRisk')}</span>}
                 {subText && <span className={cx('clamp-1', it.microMono && 'is-mono')}>{subText}</span>}
               </div>
             )}
@@ -521,8 +567,13 @@ export function MobileInboxView({
   /* ---------------- Scheme D: Focus Rail + Minimal Timeline ---------------- */
   const renderFocusRestRow = (it: MobileInboxCardItem) => {
     const checked = batch?.selectedKeys.has(it.key) ?? false
-    const ringTone = it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : it.tone === 'terra' ? 't-terra' : 't-gray'
-    const line2 = [it.shortTag, it.projectName || it.ownerName, it.microSignal].filter(Boolean).join(' · ')
+    const ringTone = it.waitingAgent ? 't-gray' : it.tone === 'ok' ? 't-ok' : it.tone === 'agent' ? 't-agent' : it.tone === 'terra' ? 't-terra' : 't-gray'
+    const turnState = it.waitingAgent ? 'waiting_agent' : it.staleNoReply ? 'stale_no_reply' : 'needs_user'
+    const line2 = [
+      it.waitingAgent ? t('inbox.extract.acceptance.waitingAgentShort') : it.shortTag,
+      it.projectName || it.ownerName,
+      it.microSignal,
+    ].filter(Boolean).join(' · ')
     return (
       <div key={it.key} id={`live-inbox-${it.key}`} className="mob-d-row-wrap">
         {batchMode && it.batchEligible && batch && (
@@ -540,8 +591,9 @@ export function MobileInboxView({
         )}
         <button
           type="button"
-          className="mob-d-row"
+          className={cx('mob-d-row', it.waitingAgent && 'is-waiting')}
           data-mobile-inbox-item={it.key}
+          data-turn-state={turnState}
           onClick={() => openEntry(it.key)}
         >
           <span className={cx('mob-d-ring', ringTone)}><CardIcon name={it.icon} size={14} /></span>
@@ -556,7 +608,7 @@ export function MobileInboxView({
               </div>
             )}
           </div>
-          {it.hasNewAgentReply
+          {!it.waitingAgent && it.hasNewAgentReply
             ? <span className="mob-dot-unread" aria-label={t('inbox.extract.acceptance.repliedBadge')} />
             : <ChevronRight size={13} strokeWidth={2} className="mob-chev" aria-hidden />}
         </button>
@@ -746,13 +798,15 @@ export function MobileInboxView({
             {subtitle ? (
               <span className="mob-total-count">{subtitle}</span>
             ) : totalCount > 0 ? (
-              <span className="mob-total-count">
+              <span className="mob-total-count" data-testid="mob-active-count">
                 {style === 'compact' ? t('inbox.live.count', { n: totalCount }) : totalCount}
               </span>
+            ) : counts.waiting > 0 ? (
+              <span className="mob-total-count" data-testid="mob-active-count">0</span>
             ) : null}
           </div>
           <div className="mob-head-actions">
-            {style === 'focus' && items.length > 0 && (
+            {style === 'focus' && (focusSplit.urgent.length + focusSplit.rest.length) > 0 && (
               <button
                 type="button"
                 className="mob-pill-btn is-primary"
@@ -871,7 +925,7 @@ export function MobileInboxView({
           </>
         )
       ) : style === 'compact' ? (
-        filtered.length === 0 ? (
+        activeFiltered.length === 0 && waitingFiltered.length === 0 ? (
           <div className="mob-filter-empty">
             <p>{t('inbox.live.emptyFilter')}</p>
             <button type="button" className="mob-pill-btn" onClick={() => onFilterChange('all')}>
@@ -880,6 +934,9 @@ export function MobileInboxView({
           </div>
         ) : (
           <>
+            {activeFiltered.length === 0 && waitingFiltered.length > 0 && (
+              <p className="mob-waiting-hint" role="status">{t('inbox.live.allWaitingHint')}</p>
+            )}
             {blockingFiltered.length > 0 && (
               <section className="mob-a-sec" aria-label={t('inbox.mobile.sectionBlocking')}>
                 <div className="mob-a-sec-h">
@@ -901,11 +958,20 @@ export function MobileInboxView({
                 <div className="mob-a-group">{normalFiltered.map(renderCompactRow)}</div>
               </section>
             )}
+            {waitingFiltered.length > 0 && (
+              <section className="mob-a-sec is-waiting" data-testid="mob-waiting-section" aria-label={t('inbox.mobile.sectionWaiting')}>
+                <div className="mob-a-sec-h">
+                  <span>{t('inbox.mobile.sectionWaiting')}</span>
+                  <span>{waitingFiltered.length}</span>
+                </div>
+                <div className="mob-a-group">{waitingFiltered.map(renderCompactRow)}</div>
+              </section>
+            )}
             {pendingFooter}
           </>
         )
       ) : style === 'cards' ? (
-        filtered.length === 0 ? (
+        activeFiltered.length === 0 && waitingFiltered.length === 0 ? (
           <div className="mob-filter-empty">
             <p>{t('inbox.live.emptyFilter')}</p>
             <button type="button" className="mob-pill-btn" onClick={() => onFilterChange('all')}>
@@ -923,15 +989,34 @@ export function MobileInboxView({
                 <span className="mob-b-banner-r">{t('inbox.mobile.tapToPeek')}</span>
               </div>
             )}
-            <div className="mob-b-list" role="list" aria-label={t('inbox.listLabel')}>
-              {filtered.map(renderLightCard)}
-            </div>
+            {activeFiltered.length === 0 && waitingFiltered.length > 0 && (
+              <p className="mob-waiting-hint" role="status">{t('inbox.live.allWaitingHint')}</p>
+            )}
+            {activeFiltered.length > 0 && (
+              <div className="mob-b-list" role="list" aria-label={t('inbox.listLabel')}>
+                {activeFiltered.map(renderLightCard)}
+              </div>
+            )}
+            {waitingFiltered.length > 0 && (
+              <section className="mob-a-sec is-waiting" data-testid="mob-waiting-section" aria-label={t('inbox.mobile.sectionWaiting')}>
+                <div className="mob-a-sec-h">
+                  <span>{t('inbox.mobile.sectionWaiting')}</span>
+                  <span>{waitingFiltered.length}</span>
+                </div>
+                <div className="mob-b-list" role="list" aria-label={t('inbox.mobile.sectionWaiting')}>
+                  {waitingFiltered.map(renderLightCard)}
+                </div>
+              </section>
+            )}
             {pendingFooter}
           </>
         )
       ) : style === 'project' ? (
         <>
-          {groupMode === 'time' ? (
+          {activeItems.length === 0 && waitingItems.length > 0 && (
+            <p className="mob-waiting-hint" role="status">{t('inbox.live.allWaitingHint')}</p>
+          )}
+          {activeItems.length > 0 && (groupMode === 'time' ? (
             <div className="mob-c-card">
               {timeSorted.map((it) => renderProjectRow(it, t('nav.inbox'), timeSorted.map((x) => x.key)))}
             </div>
@@ -970,12 +1055,49 @@ export function MobileInboxView({
                 )
               })}
             </div>
-          )}
+          ))}
+          {waitingItems.length > 0 && (() => {
+            const wid = '__waiting__'
+            const collapsed = collapsedGroups.has(wid)
+            const keys = waitingItems.map((x) => x.key)
+            return (
+              <section
+                className={cx('mob-c-card is-waiting', collapsed && 'is-collapsed')}
+                data-testid="mob-waiting-section"
+                aria-label={t('inbox.mobile.sectionWaiting')}
+              >
+                <button
+                  type="button"
+                  className="mob-c-head"
+                  aria-expanded={!collapsed}
+                  onClick={() => toggleGroupCollapse(wid)}
+                >
+                  <span className="mob-c-proj-ic" aria-hidden>
+                    <InboxIcon size={13} strokeWidth={1.9} />
+                  </span>
+                  <span className="mob-c-proj-meta">
+                    <span className="mob-c-proj-name clamp-1">{t('inbox.mobile.sectionWaiting')}</span>
+                    <span className="mob-c-proj-owner clamp-1">{t('inbox.mobile.waitingSub')}</span>
+                  </span>
+                  <span className="mob-c-proj-badges">
+                    <span className="mob-c-count">{waitingItems.length}</span>
+                    <span className="mob-chev" aria-hidden>
+                      {collapsed ? <ChevronRight size={13} strokeWidth={2} /> : <ChevronDown size={13} strokeWidth={2} />}
+                    </span>
+                  </span>
+                </button>
+                {!collapsed && waitingItems.map((it) => renderProjectRow(it, t('inbox.mobile.sectionWaiting'), keys))}
+              </section>
+            )
+          })()}
           {pendingFooter}
         </>
       ) : (
         /* Scheme D: Focus Horizontal Rail + Minimal Timeline */
         <>
+          {focusSplit.urgent.length === 0 && focusSplit.rest.length === 0 && focusSplit.waiting.length > 0 && (
+            <p className="mob-waiting-hint" role="status">{t('inbox.live.allWaitingHint')}</p>
+          )}
           {focusSplit.urgent.length > 0 && (
             <section className="mob-d-rail-sec" aria-label={t('inbox.mobile.focusRailTitle', { n: focusSplit.urgent.length })}>
               <div className="mob-d-rail-head">
@@ -992,12 +1114,13 @@ export function MobileInboxView({
                     type="button"
                     className="mob-d-focus-card"
                     data-mobile-inbox-item={it.key}
+                    data-turn-state={it.staleNoReply ? 'stale_no_reply' : 'needs_user'}
                     onClick={() => openEntry(it.key, { queueKeys: focusSplit.urgent.map((x) => x.key) })}
                   >
                     <div className="mob-d-focus-top">
                       <span className="mob-d-focus-kind">
                         <CardIcon name={it.icon} size={12} />
-                        <span>{it.kindLabel}</span>
+                        <span>{it.staleNoReply ? t('inbox.extract.acceptance.staleBadge') : it.kindLabel}</span>
                       </span>
                       {it.time && <span className="mob-d-focus-time">{it.time}</span>}
                     </div>
@@ -1054,6 +1177,15 @@ export function MobileInboxView({
                   <p>{t('inbox.live.emptyFilter')}</p>
                 </div>
               )}
+            </section>
+          )}
+
+          {focusSplit.waiting.length > 0 && (
+            <section className="mob-d-feed-sec is-waiting" data-testid="mob-waiting-section" aria-label={t('inbox.mobile.sectionWaiting')}>
+              <div className="mob-d-feed-head">
+                <span>{t('inbox.mobile.sectionWaiting')}（{focusSplit.waiting.length}）</span>
+              </div>
+              <div className="mob-d-feed-card">{focusSplit.waiting.map(renderFocusRestRow)}</div>
             </section>
           )}
 

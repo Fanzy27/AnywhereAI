@@ -5,7 +5,7 @@
  * preserves internal `#anchor` links, and offers an explicit opt-in toggle for interactive scripts.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react'
-import { Columns2, Download, Eye, FileCode2, Loader2, Maximize2, Minimize2, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { Columns2, Download, Eye, FileCode2, Loader2, Maximize2, Minimize2, ShieldCheck, ShieldOff } from 'lucide-react'
 import { AlertTriangle, Check } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -13,13 +13,13 @@ import { Segmented, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { fetchDocAssetDataUrl, uploadDocAsset } from '../../lib/api/docAssets'
+import { SandboxedHtmlFrame } from '../../features/inspector/viewers/SandboxedHtmlFrame'
 import { merge3 } from './liveEdit'
 import {
   extractHtmlTitle,
   findHtmlLocalImgRefs,
+  hardenHtmlForSandbox,
   htmlHasScripts,
-  inlineHtmlImgDataUrls,
-  rewriteHtmlExternalLinks,
 } from './docMedia'
 
 const DEBOUNCE_MS = 800
@@ -46,7 +46,7 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
   const [draft, setDraftState] = useState(body)
   const [previewHtml, setPreviewHtml] = useState(body)
   const [mode, setMode] = useState<HtmlViewMode>('preview')
-  const [allowScripts, setAllowScripts] = useState(false)
+  const [allowScripts, setAllowScripts] = useState(true)
   const [fullscreen, setFullscreen] = useState(false)
   const [status, setStatus] = useState<'saved' | 'pending' | 'conflict'>('saved')
   const [uploading, setUploading] = useState(false)
@@ -171,10 +171,10 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
     return () => { cancelled = true }
   }, [localImgKey, path]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const srcDoc = useMemo(() => {
-    const withLinks = rewriteHtmlExternalLinks(previewHtml)
-    return inlineHtmlImgDataUrls(withLinks, resolvedImgs)
-  }, [previewHtml, resolvedImgs])
+  const hardenedHtml = useMemo(
+    () => hardenHtmlForSandbox(previewHtml, resolvedImgs),
+    [previewHtml, resolvedImgs],
+  )
 
   // Upload images pasted/dropped into HTML source editor
   const insertHtmlImages = useCallback(async (rawFiles: File[]) => {
@@ -249,10 +249,6 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
         { value: 'source', label: <><FileCode2 size={13} aria-hidden /><span>{t('docs.html.source')}</span></> },
       ]
 
-  const sandboxPolicy = allowScripts
-    ? 'allow-scripts allow-popups allow-popups-to-escape-sandbox'
-    : 'allow-popups allow-popups-to-escape-sandbox'
-
   return (
     <div className={cx('docs-html-stage', fullscreen && 'is-fullscreen')} data-testid="html-doc-view">
       <div className="docs-html-bar">
@@ -275,7 +271,7 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
             onClick={() => setAllowScripts((v) => !v)}
             title={t(allowScripts ? 'docs.html.scriptsOnHint' : 'docs.html.scriptsOffHint')}
           >
-            {allowScripts ? <ShieldAlert size={13} aria-hidden /> : <ShieldCheck size={13} aria-hidden />}
+            {allowScripts ? <ShieldCheck size={13} aria-hidden /> : <ShieldOff size={13} aria-hidden />}
             <span>{t(allowScripts ? 'docs.html.scriptsOn' : 'docs.html.scriptsOff')}</span>
           </button>
         )}
@@ -325,12 +321,12 @@ export function HtmlDocView({ path, body, onSave, readOnly, live, phone }: HtmlD
         {(effectiveMode === 'preview' || effectiveMode === 'split') && (
           <div className="docs-html-frame-wrap">
             {imgsReady ? (
-              <iframe
-                key={`${path}:${allowScripts ? 'js' : 'safe'}`}
-                className="docs-html-frame"
-                sandbox={sandboxPolicy}
+              <SandboxedHtmlFrame
+                docKey={path}
+                html={hardenedHtml}
                 title={docTitle}
-                srcDoc={srcDoc}
+                allowScripts={allowScripts}
+                className="docs-html-frame"
               />
             ) : (
               <div className="docs-html-loading" role="status">

@@ -15,6 +15,8 @@ import { Button, Check_, cx } from '../../ui'
 import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { fetchDocAssetBlobUrl, invalidateDocAssetUrl } from '../../lib/api/docAssets'
+import { openWorkerDrawer } from '../../lib/api/reports'
+import { normalizeDocTarget, normalizeWorkerTarget } from '../../features/chat/wikilinks'
 import { parseFrontmatter } from './validate'
 import { fenceClose, fenceOpen } from '../../lib/mdCore'
 import {
@@ -41,6 +43,8 @@ export interface MdCtx {
   onUndoAgent?: (from: number, to: number, agent: string) => void
   /** Open the fullscreen image lightbox when clicking an embedded image. */
   onPreviewImage?: (img: { src: string; alt: string; title?: string; path?: string }) => void
+  /** Explain why an invalid/unparseable wikilink cannot be opened (never fail silently). */
+  onInvalidLink?: (target: string) => void
 }
 
 interface Mark { name: string; min: number; isProjectBot?: boolean }
@@ -383,10 +387,58 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
       const { src, title } = parseMdImageTarget(mm[2] ?? '')
       parts.push(<DocsImage key={key} src={src} alt={alt} title={title} width={width} height={height} inline ctx={ctx} />)
     } else if (m[5]) {
-      const [target, alias] = s.slice(2, -2).split('|'); const hit = ctx.resolve(target.trim()); const label = (alias ?? hit?.title ?? target).trim()
-      parts.push(hit
-        ? <button key={key} className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>
-        : <span key={key} className="docs-wl docs-wl-missing" title={t('docs.wl.missing', { target: target.trim() })}>{label}<span className="sr-only"> ({t('docs.wl.missing', { target: target.trim() })})</span></span>)
+      const inner = s.slice(2, -2)
+      const sepMatch = /\\?[|\uFF5C]/.exec(inner)
+      const rawTarget = (sepMatch ? inner.slice(0, sepMatch.index) : inner).trim()
+      const alias = sepMatch ? inner.slice(sepMatch.index + sepMatch[0].length).trim() : undefined
+      const workerId = normalizeWorkerTarget(rawTarget)
+      if (workerId !== undefined) {
+        const label = alias || '查看工作过程'
+        parts.push(
+          <button
+            key={key}
+            type="button"
+            className="docs-wl"
+            onClick={() => openWorkerDrawer(workerId, { title: label })}
+          >
+            {label}
+          </button>,
+        )
+      } else {
+        const hit = ctx.resolve(rawTarget)
+        const normTarget = normalizeDocTarget(rawTarget)
+        const fallbackName = (normTarget ?? rawTarget).split('/').filter(Boolean).pop() ?? rawTarget
+        const label = (alias || hit?.title || fallbackName).trim()
+        if (hit) {
+          parts.push(<button key={key} type="button" className="docs-wl" onClick={() => ctx.open(hit.path)}>{label}</button>)
+        } else if (normTarget) {
+          parts.push(
+            <button
+              key={key}
+              type="button"
+              className="docs-wl docs-wl-missing"
+              title={t('docs.wl.missing', { target: normTarget })}
+              onClick={() => ctx.open(normTarget)}
+            >
+              {label}
+              <span className="sr-only"> ({t('docs.wl.missing', { target: normTarget })})</span>
+            </button>,
+          )
+        } else {
+          parts.push(
+            <button
+              key={key}
+              type="button"
+              className="docs-wl docs-wl-missing"
+              title={t('docs.wl.invalid', { target: rawTarget })}
+              onClick={() => ctx.onInvalidLink?.(rawTarget)}
+            >
+              {label}
+              <span className="sr-only"> ({t('docs.wl.invalid', { target: rawTarget })})</span>
+            </button>,
+          )
+        }
+      }
     } else if (m[6]) {
       const mm = s.match(/^\[([^\]]+)\]\(([^)]+)\)$/)!
       const href = mm[2].trim()

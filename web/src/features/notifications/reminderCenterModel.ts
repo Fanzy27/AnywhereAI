@@ -7,10 +7,16 @@ import type { PageId } from '../../lib/router'
 import type { InboxItem } from '../../data/types'
 import type { TFn } from '../../lib/i18n'
 import type { InboxPending } from '../../lib/api/inbox'
-import type { ExtractionInboxData } from '../../lib/api/extraction'
+import type { Acceptance, ExtractionInboxData } from '../../lib/api/extraction'
+
+const isAcceptanceWaitingAgent = (a: Pick<Acceptance, 'status' | 'turnState'>): boolean =>
+  a.status === 'pending' && a.turnState === 'waiting_agent'
+const isAcceptanceStaleNoReply = (a: Pick<Acceptance, 'status' | 'turnState'>): boolean =>
+  a.status === 'pending' && a.turnState === 'stale_no_reply'
 import type { CalendarSyncConflict } from '../../lib/api/calendarSync'
 import type { UserNotification } from '../../lib/notificationsPush'
 import type { TriggeredReminder } from '../../lib/reminders'
+import { formatReminderPlainText, formatReminderSummary } from './reminderSummary.ts'
 
 const pendingKeyOf = (p: Pick<InboxPending, 'sessionId' | 'requestId'>): string => `${p.sessionId}:${p.requestId}`
 
@@ -40,6 +46,10 @@ export interface ReminderFeedItem {
   category: ReminderCategory
   title: string
   body: string
+  /** Optional Markdown-cleaned title preserving clickable `[[path|title]]` wikilinks when present. */
+  richTitle?: string
+  /** Optional Markdown-cleaned summary preserving clickable `[[path|title]]` wikilinks when present. */
+  richBody?: string
   /** Epoch ms; used for recency sorting & relative timestamps. */
   createdAt: number
   /** Visual urgency emphasis (terracotta accent bar & dot). */
@@ -54,6 +64,8 @@ export interface ReminderFeedItem {
   notificationKind?: string
   /** Optional server `reminders.id`. */
   reminderId?: string
+  /** Optional server `acceptances.id` (for `POST /api/v1/acceptances/:id/read` cross-device sync). */
+  acceptanceId?: string
   /** Optional compact secondary context (agent / session / calendar provider). */
   meta?: string
 }
@@ -104,11 +116,28 @@ const URGENT_NOTIFICATION_KINDS = new Set([
   'agent_stuck',
   'task_stall',
   'task_review',
+  'acceptance_stale',
   ...REPORT_NOTIFICATION_KINDS,
 ])
 
 const cleanText = (v: string | undefined | null, max = 240): string =>
-  (v ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+  formatReminderPlainText(v, max)
+
+function summaryFields(
+  rawTitle: string | undefined | null,
+  fallbackTitle: string,
+  rawBody: string | undefined | null,
+  fallbackBody = '',
+): Pick<ReminderFeedItem, 'title' | 'body' | 'richTitle' | 'richBody'> {
+  const titleFmt = formatReminderSummary(rawTitle, 160)
+  const bodyFmt = formatReminderSummary(rawBody, 280)
+  return {
+    title: titleFmt.plain || fallbackTitle,
+    body: bodyFmt.plain || fallbackBody,
+    ...(titleFmt.rich ? { richTitle: titleFmt.rich } : {}),
+    ...(bodyFmt.rich ? { richBody: bodyFmt.rich } : {}),
+  }
+}
 
 /** Convert an in-app `ReminderTarget` to the canonical hash URL matching `lib/router.tsx`. */
 export function targetToHash(target: ReminderTarget): string {
@@ -147,6 +176,7 @@ export function resolveNotificationTarget(n: Pick<UserNotification, 'id' | 'kind
     : undefined
 
   if (kind === 'task_review') return { page: 'inbox', param: `rev:${n.id}` }
+  if (kind === 'acceptance_stale') return { page: 'inbox' }
   if (kind === 'reminder_due') return docTarget ?? sessionTarget ?? { page: 'today' }
   if (kind === 'calendar_soon') return docTarget ?? { page: 'calendar' }
   if (kind === 'todo_due') return docTarget ?? { page: 'today' }
@@ -180,6 +210,7 @@ export function categoryOfNotification(kind?: string): ReminderCategory {
     case 'agent_stuck':
     case 'task_failed':
     case 'task_stall':
+    case 'acceptance_stale':
       return 'blocker'
     default:
       return 'notice'
@@ -244,8 +275,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       id,
       source: 'local',
       category: loc.category ?? 'reminder',
-      title: cleanText(loc.title, 160) || t('reminders.notify.title'),
-      body: cleanText(loc.body, 280),
+      ...summaryFields(loc.title, t('reminders.notify.title'), loc.body),
       createdAt: loc.createdAt,
       urgent: loc.urgent ?? true,
       read: readMap[id] !== undefined,
@@ -261,8 +291,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       id,
       source: 'reminder',
       category: 'reminder',
-      title: cleanText(r.title, 160) || t('reminders.notify.title'),
-      body: cleanText(r.body, 280),
+      ...summaryFields(r.title, t('reminders.notify.title'), r.body),
       createdAt: r.triggeredAt || r.dueAt || r.createdAt || 0,
       urgent: true,
       read: readMap[id] !== undefined,
@@ -280,8 +309,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       id,
       source: 'notification',
       category: categoryOfNotification(kind),
-      title: cleanText(n.title, 160) || t('notifCenter.fallbackTitle'),
-      body: cleanText(n.body, 280),
+      ...summaryFields(n.title, t('notifCenter.fallbackTitle'), n.body),
       createdAt: typeof n.createdAt === 'number' && Number.isFinite(n.createdAt) ? n.createdAt : 0,
       urgent: (typeof n.priority === 'number' && n.priority >= 80) || URGENT_NOTIFICATION_KINDS.has(kind),
       read: isRead,
@@ -296,14 +324,16 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
     const key = pendingKeyOf(p)
     const id = `inbox:${key}`
     const firstQ = p.questions?.[0]?.text
-    const body = cleanText(p.action ?? p.detail ?? firstQ, 280)
-    const title = cleanText(p.title, 160) || t('inbox.live.untitled')
     push({
       id,
       source: 'inbox',
       category: p.kind === 'question' ? 'question' : 'approval',
-      title,
-      body: body || t(p.kind === 'question' ? 'inbox.live.kind.question' : 'inbox.live.kind.approval'),
+      ...summaryFields(
+        p.title,
+        t('inbox.live.untitled'),
+        p.action ?? p.detail ?? firstQ,
+        t(p.kind === 'question' ? 'inbox.live.kind.question' : 'inbox.live.kind.approval'),
+      ),
       createdAt: p.askedAt || 0,
       urgent: true,
       read: readMap[id] !== undefined,
@@ -319,8 +349,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       id,
       source: 'extraction',
       category: 'proposal',
-      title: cleanText(p.title, 160) || t('inbox.notify.ext.proposal'),
-      body: cleanText(p.goal || p.message, 280),
+      ...summaryFields(p.title, t('inbox.notify.ext.proposal'), p.goal || p.message),
       createdAt: p.updatedAt || p.createdAt || 0,
       urgent: p.risk === 'high',
       read: readMap[id] !== undefined,
@@ -329,40 +358,48 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
   }
 
   for (const a of extraction.acceptances) {
+    // Waiting-on-assistant cards are inactive (must not nag user or count in unread badges).
+    // Stale no-reply cards surface via their single durable server `acceptance_stale` notification
+    // (avoiding duplicates and preserving server-authoritative cross-device read state).
+    if (isAcceptanceWaitingAgent(a) || isAcceptanceStaleNoReply(a)) continue
     const isBlocker = a.cardKind === 'blocker'
     const lastAgentReply = a.replies && a.replies.length > 0
       ? [...a.replies].reverse().find((r) => r.by === 'agent')
       : undefined
-    const baseTitle = cleanText(a.title ?? a.actionNeeded ?? a.summary, 160)
-      || t(isBlocker ? 'inbox.notify.ext.blocker' : 'inbox.notify.ext.acceptance')
+    const rawBaseTitle = a.title ?? a.actionNeeded ?? a.summary
+    const fallbackTitle = t(isBlocker ? 'inbox.notify.ext.blocker' : 'inbox.notify.ext.acceptance')
     if (lastAgentReply) {
       const id = `ext:acc:${a.id}:rep:${lastAgentReply.id}`
       const owner = cleanText(a.ownerName, 40) || 'Anywhere'
+      const activeAt = lastAgentReply.createdAt || a.updatedAt || a.createdAt || 0
+      const serverRead = a.readAt !== undefined && a.readAt >= activeAt
       push({
         id,
         source: 'extraction',
         category: 'reply',
-        title: baseTitle,
-        body: cleanText(`${owner}：${lastAgentReply.text}`, 280),
-        createdAt: lastAgentReply.createdAt || a.updatedAt || a.createdAt || 0,
+        ...summaryFields(rawBaseTitle, fallbackTitle, `${owner}：${lastAgentReply.text}`),
+        createdAt: activeAt,
         urgent: true,
-        read: readMap[id] !== undefined,
+        read: serverRead || readMap[id] !== undefined,
         target: { page: 'inbox', param: a.id },
+        acceptanceId: a.id,
         ...(a.projectName ? { meta: a.projectName } : {}),
       })
     } else {
       const id = `ext:acc:${a.id}`
-      const body = cleanText(isBlocker ? (a.actionNeeded || a.context || a.summary) : (a.summary || a.context), 280)
+      const rawBody = isBlocker ? (a.actionNeeded || a.context || a.summary) : (a.summary || a.context)
+      const activeAt = a.updatedAt || a.createdAt || 0
+      const serverRead = a.readAt !== undefined && a.readAt >= activeAt
       push({
         id,
         source: 'extraction',
         category: isBlocker ? 'blocker' : 'acceptance',
-        title: baseTitle,
-        body,
-        createdAt: a.updatedAt || a.createdAt || 0,
+        ...summaryFields(rawBaseTitle, fallbackTitle, rawBody),
+        createdAt: activeAt,
         urgent: isBlocker,
-        read: readMap[id] !== undefined,
+        read: serverRead || readMap[id] !== undefined,
         target: { page: 'inbox', param: a.id },
+        acceptanceId: a.id,
         ...(a.projectName ? { meta: a.projectName } : a.ownerName ? { meta: a.ownerName } : {}),
       })
     }
@@ -393,8 +430,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       id,
       source: 'extraction',
       category: 'candidate',
-      title: cleanText(c.title, 160) || t('inbox.notify.ext.candidate'),
-      body: cleanText(c.evidence?.[0]?.quote, 280),
+      ...summaryFields(c.title, t('inbox.notify.ext.candidate'), c.evidence?.[0]?.quote),
       createdAt: c.createdAt || 0,
       urgent: false,
       read: readMap[id] !== undefined,
@@ -447,8 +483,7 @@ export function buildDemoReminderFeed(input: BuildDemoFeedInput): ReminderFeedIt
       id,
       source: 'local',
       category: loc.category ?? 'reminder',
-      title: cleanText(loc.title, 160) || t('reminders.notify.title'),
-      body: cleanText(loc.body, 280),
+      ...summaryFields(loc.title, t('reminders.notify.title'), loc.body),
       createdAt: loc.createdAt,
       urgent: loc.urgent ?? true,
       read: readMap[id] !== undefined,
@@ -470,8 +505,7 @@ export function buildDemoReminderFeed(input: BuildDemoFeedInput): ReminderFeedIt
       id,
       source: 'demo',
       category,
-      title: cleanText(item.title, 160),
-      body: cleanText(item.why || item.source?.quote, 280),
+      ...summaryFields(item.title, '', item.why || item.source?.quote),
       createdAt: Number.isFinite(ts) ? ts : 0,
       urgent: item.urgency === 'blocking',
       read: readMap[id] !== undefined,

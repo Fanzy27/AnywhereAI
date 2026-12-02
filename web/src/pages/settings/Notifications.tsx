@@ -25,11 +25,17 @@ import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { markNotificationReadLocal, setNotificationState, setNotificationUnread } from '../../lib/notificationsPush'
 import { pushLocalReminder } from '../../features/notifications/localReminderBus'
 import { resolveNotificationTarget } from '../../features/notifications/reminderCenterModel'
+import { formatReminderRichText } from '../../features/notifications/reminderSummary'
+import { PlainTextWithLinks } from '../../features/chat/PlainTextWithLinks'
 import { relTime } from '../../lib/format'
 import { Advanced } from './shared'
 import {
+  ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
+  ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS,
+  ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS,
   QUIET_CATEGORIES,
   buildQuietPatch,
+  clampAcceptanceReplyTimeoutHours,
   describeQuietRange,
   detectLocalTimezone,
   normalizeQuietHours,
@@ -155,6 +161,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [proError, setProError] = useState(false)
   const [maxDraft, setMaxDraft] = useState('')
   const [leadDraft, setLeadDraft] = useState('')
+  const [replyTimeoutDraft, setReplyTimeoutDraft] = useState(String(ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS))
   const [wakes, setWakes] = useState<WakeObs | null>(null)
 
   const [pushSubs, setPushSubs] = useState<PushSubscriptionView[]>([])
@@ -243,6 +250,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     if (!pro) return
     setMaxDraft(String(pro.maxWakesPerDay))
     setLeadDraft(String(pro.kinds['calendar_soon']?.leadMin ?? 15))
+    setReplyTimeoutDraft(String(clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours)))
   }, [pro])
 
   const patchPro = async (patch: Record<string, unknown>) => {
@@ -284,6 +292,26 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     if (!Number.isFinite(n)) { setLeadDraft(String(cur)); return }
     setLeadDraft(String(n))
     if (n !== cur) void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: n } } })
+  }
+
+  const saveReplyTimeoutHours = async (hours: number) => {
+    if (!pro) return
+    const cur = clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours)
+    const next = clampAcceptanceReplyTimeoutHours(hours, cur)
+    setReplyTimeoutDraft(String(next))
+    if (next === cur) return
+    await patchPro({ acceptanceReplyTimeoutHours: next })
+    toast(t('settings.notif.pro.replyTimeoutSaved', { n: next }), { tone: 'ok' })
+  }
+
+  const commitReplyTimeout = () => {
+    if (!pro) return
+    const cur = clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours)
+    const trimmed = replyTimeoutDraft.trim()
+    if (!trimmed) { setReplyTimeoutDraft(String(cur)); return }
+    const raw = Number(trimmed)
+    if (!Number.isFinite(raw)) { setReplyTimeoutDraft(String(cur)); return }
+    void saveReplyTimeoutHours(raw)
   }
 
   const toEveryMinutes = (val: string, unit: 'min' | 'hour') => {
@@ -739,6 +767,45 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               />
             </div>
           </div>
+
+          <div className="settings-row" data-testid="acceptance-reply-timeout-row">
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t('settings.notif.pro.replyTimeout')}</span>
+              <span className="settings-hint">{t('settings.notif.pro.replyTimeoutHint')}</span>
+            </div>
+            <div className="settings-row-ctl">
+              <div className="row gap-2 wrap" style={{ alignItems: 'center', justifyContent: 'flex-end' }}>
+                {([1, 2, 4, 8, 12, 24] as const).map((h) => {
+                  const active = clampAcceptanceReplyTimeoutHours(pro.acceptanceReplyTimeoutHours) === h
+                  return (
+                    <Button
+                      key={h}
+                      size="sm"
+                      variant={active ? 'primary' : 'ghost'}
+                      data-testid={`reply-timeout-preset-${h}`}
+                      aria-pressed={active}
+                      onClick={() => void saveReplyTimeoutHours(h)}
+                    >
+                      {t('settings.notif.pro.replyTimeoutUnit', { n: h })}
+                    </Button>
+                  )
+                })}
+                <input
+                  id="pro-reply-timeout"
+                  data-testid="pro-acceptance-timeout"
+                  className="input num settings-num-input"
+                  type="number"
+                  min={ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS}
+                  max={ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS}
+                  aria-label={t('settings.notif.pro.replyTimeout')}
+                  value={replyTimeoutDraft}
+                  onChange={(e) => setReplyTimeoutDraft(e.target.value)}
+                  onBlur={commitReplyTimeout}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
+                />
+              </div>
+            </div>
+          </div>
         </Card>
       )}
 
@@ -1126,9 +1193,25 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   return (
                   <li key={n.id} className={cx('settings-rule-row', n.readAt !== null && 'is-read')}>
                     <span className={cx('settings-notice-dot', n.readAt === null && 'is-unread')} aria-hidden />
-                    <div className="grow stack gap-1">
-                      <strong>{n.title}</strong>
-                      <span className="settings-hint clamp-2">{n.body}</span>
+                    <div className="grow stack gap-1 aa-notif-inline-links">
+                      <strong>
+                        <PlainTextWithLinks
+                          text={formatReminderRichText(n.title, 160)}
+                          onOpenDoc={(docPath) => {
+                            if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
+                            go?.('docs', docPath)
+                          }}
+                        />
+                      </strong>
+                      <span className="settings-hint clamp-2">
+                        <PlainTextWithLinks
+                          text={formatReminderRichText(n.body, 280)}
+                          onOpenDoc={(docPath) => {
+                            if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
+                            go?.('docs', docPath)
+                          }}
+                        />
+                      </span>
                     </div>
                     <div className="row gap-1">
                       {canOpen && <Button size="sm" variant="ghost" onClick={openNotice}>{t('notifCenter.view')}</Button>}

@@ -71,13 +71,13 @@ export interface DiscoveryRoots {
   codexDesktop?: string
   /** User home directory for scanning native ACP agent stores (OpenCode, CodeBuddy, Qwen Code, etc.). */
   homeDir?: string
-  /** Auto-sync discovered external sessions to Hub on a timer. Defaults to `true` when discovery roots are provided unless explicitly `false`. */
+  /** Auto-sync incremental external updates for already manually imported sessions on a timer. Never auto-imports brand-new external sessions unless `includePreexisting` is `true`. */
   autoSync?: boolean
   /**
    * When `true`, auto-sync pre-existing sessions immediately on first install (used by legacy fixture tests).
-   * Defaults to `false`: first install / first agent connect records a baseline without auto-importing
-   * pre-existing sessions (unselected historical sessions are never auto-imported unless manually imported),
-   * while brand-new sessions created afterwards are automatically full-imported and synced.
+   * Defaults to `false`: external desktop/CLI sessions (both pre-existing and newly created) are never
+   * auto-imported; users explicitly import sessions via `node.session.discover` / `POST /api/v1/sessions/import`,
+   * and `autoSync` only syncs incremental updates for already-imported sessions.
    */
   includePreexisting?: boolean
   /** Mirror AnywhereAI Codex sessions into `codexDesktop` (`~/.codex`) safely (rollouts + SQLite index only; never touches config.toml/auth.json). */
@@ -196,6 +196,17 @@ export function isMcpRevisionNewer(nextRevision: string, prevRevision: string | 
   }
   if (nextRevision === '0') return false
   return true
+}
+
+/** Return true when `candidatePath` has newer or larger content than `baselinePath` (guards dual-CODEX_HOME sync). */
+function isCodexRolloutFresher(candidatePath: string, baselinePath: string): boolean {
+  try {
+    const cand = statSync(candidatePath)
+    const base = statSync(baselinePath)
+    return cand.size > base.size || cand.mtimeMs > base.mtimeMs + 1_000
+  } catch {
+    return false
+  }
 }
 
 interface Rec {
@@ -1271,6 +1282,15 @@ export class DeviceNode {
       if (p.sourceStore === 'codex-desktop') {
         if (d?.codexDesktop) preferredRoots.push({ root: d.codexDesktop, isDesktop: true })
         if (d?.codex && d.codex !== d.codexDesktop) preferredRoots.push({ root: d.codex, isDesktop: false })
+      } else if (d?.codex && d.codexDesktop && d.codex !== d.codexDesktop && !p.sourceStore) {
+        const cliFile = findCodexRolloutFile(d.codex, p.engineRef)
+        const desktopFile = findCodexRolloutFile(d.codexDesktop, p.engineRef)
+        const preferDesktop = Boolean(desktopFile && (!cliFile || isCodexRolloutFresher(desktopFile, cliFile)))
+        if (preferDesktop) {
+          preferredRoots.push({ root: d.codexDesktop, isDesktop: true }, { root: d.codex, isDesktop: false })
+        } else {
+          preferredRoots.push({ root: d.codex, isDesktop: false }, { root: d.codexDesktop, isDesktop: true })
+        }
       } else {
         if (d?.codex) preferredRoots.push({ root: d.codex, isDesktop: false })
         if (d?.codexDesktop && d.codexDesktop !== d.codex) preferredRoots.push({ root: d.codexDesktop, isDesktop: true })
@@ -2132,6 +2152,19 @@ export class DeviceNode {
     if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
     const activeAgentIds = this.o.agents.map((a) => a.id)
     const isBaselineInit = this.o.discovery.includePreexisting !== true && this.discoveryBaseline.hasUninitializedAgents(activeAgentIds)
+    if (this.o.discovery.includePreexisting !== true && !isBaselineInit) {
+      let hasExternalRec = false
+      for (const r of this.recs.values()) {
+        if (r.meta.startedBy === 'device' && r.meta.state !== 'archived' && r.meta.engineRef) {
+          hasExternalRec = true
+          break
+        }
+      }
+      if (!hasExternalRec && !this.discoveryBaseline.hasSyncedSessions() && this.activeExternalSessions.size === 0) {
+        this.reconcileActiveExternalWatchers()
+        return 0
+      }
+    }
     const allDiscovered: SessionMeta[] = []
     const discoveredByKey = new Map<string, SessionMeta>()
     const fileByKey = new Map<string, string>()
@@ -2562,23 +2595,27 @@ export class DeviceNode {
     if (r.session !== undefined && r.session.state() !== 'closed') return r.session
     r.lastCrashExit = undefined
     // If resuming a Codex Desktop thread (~/.codex) while the CLI runs on a separate CODEX_HOME (e.g. ~/.codex-gw),
-    // ensure the rollout + SQLite row exist in the CLI's home before `thread/resume`.
+    // ensure the CLI's home has the rollout + SQLite row (and pull newer Desktop turns if `~/.codex` advanced) before `thread/resume`.
     const d = this.o.discovery
     if (
       r.meta.engineRef
       && (r.agent.adapter.kind === 'codex' || r.agent.id === 'codex-acp')
       && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop
-      && !findCodexRolloutFile(d.codex, r.meta.engineRef)
-      && findCodexRolloutFile(d.codexDesktop, r.meta.engineRef)
     ) {
-      await mirrorCodexThread({
-        sourceHome: d.codexDesktop,
-        targetHome: d.codex,
-        threadId: r.meta.engineRef,
-        ...(r.meta.title ? { title: r.meta.title } : {}),
-        ...(r.meta.cwd ? { cwd: r.meta.cwd } : {}),
-        originator: 'anywhereai-node',
-      }).catch(() => undefined)
+      const desktopRollout = findCodexRolloutFile(d.codexDesktop, r.meta.engineRef)
+      if (desktopRollout) {
+        const cliRollout = findCodexRolloutFile(d.codex, r.meta.engineRef)
+        if (!cliRollout || isCodexRolloutFresher(desktopRollout, cliRollout)) {
+          await mirrorCodexThread({
+            sourceHome: d.codexDesktop,
+            targetHome: d.codex,
+            threadId: r.meta.engineRef,
+            ...(r.meta.title ? { title: r.meta.title } : {}),
+            ...(r.meta.cwd ? { cwd: r.meta.cwd } : {}),
+            originator: 'anywhereai-node',
+          }).catch(() => undefined)
+        }
+      }
     }
     const prevPlanMode = r.meta.planMode
     const prevModeId = r.meta.modeId
@@ -3447,7 +3484,13 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.list', ((p: ParamsOf<'node.session.list'>) => {
       const own = [...this.recs.values()].filter((r) => r.meta.agentId === p.agentId && r.meta.state !== 'archived' && (p.cwd === undefined || r.meta.cwd === p.cwd)).map((r) => r.meta)
-      const found = this.discoveredMetas().filter((m) => m.agentId === p.agentId && (p.cwd === undefined || m.cwd === p.cwd) && !own.some((o) => o.engineRef === m.engineRef))
+      const includeUnimported = this.o.discovery?.includePreexisting === true
+      const found = this.discoveredMetas().filter((m) =>
+        m.agentId === p.agentId
+        && (p.cwd === undefined || m.cwd === p.cwd)
+        && !own.some((o) => o.engineRef === m.engineRef)
+        && (includeUnimported || (m.engineRef !== undefined && this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) !== undefined)),
+      )
       const sorted = [...own, ...found].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, p.limit)
       const fits = (sessions: readonly SessionMeta[]) => utf8ByteLength(JSON.stringify({ sessions })) <= SESSION_LIST_MAX_BYTES
       if (fits(sorted)) return { sessions: sorted }
@@ -3768,6 +3811,10 @@ export class DeviceNode {
       r.meta.writes = false
       if (r.meta.engineRef) {
         this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
+        const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`
+        if (this.activeExternalSessions.delete(extKey)) {
+          this.reconcileActiveExternalWatchers()
+        }
       }
       this.setState(r, 'archived')
       this.persist()

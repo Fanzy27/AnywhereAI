@@ -216,4 +216,5 @@ export default {
   "first.server.codeHint": "Optional: enter a device pairing code from Settings › Devices › Add device if this computer should register as an agent host.",
   "first.server.allowHttpConfirm": "I confirm this is a trusted private LAN/VPN address and allow unencrypted HTTP (use HTTPS or an SSH tunnel on public networks)",
   "first.server.okVerified": "Verified: {url} · {ms} ms · {n} devices · {m} documents",
+  "first.local.agentBtn": "Let AI Assistant set up local mode",
 }

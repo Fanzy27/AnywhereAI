@@ -46,6 +46,8 @@ export default {
   "wb.preview.copyPath": "复制路径",
   "wb.preview.zoomIn": "放大",
   "wb.preview.zoomOut": "缩小",
+  "wb.preview.zoomReset": "重置缩放（100%）",
+  "wb.preview.zoomLabel": "页面缩放",
   "wb.preview.fitWidth": "适合宽度",
   "wb.preview.fitView": "适合窗口",
   "wb.preview.fitLabel": "自适应",

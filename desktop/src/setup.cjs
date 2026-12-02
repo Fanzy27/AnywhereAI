@@ -10,14 +10,15 @@ const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { spawn } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
-const { UI_CSP, resolveDevOrigin } = require('./csp.cjs');
+const { UI_CSP, HTML_SANDBOX_CSP, isHtmlSandboxUrl, resolveDevOrigin } = require('./csp.cjs');
 const {
   probeServer: probeServerImpl,
   provisionServer: provisionServerImpl,
 } = require('./server-provisioner.cjs');
-// Product-published release artifacts (the Agent installs from these; users never fill URLs).
-const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh";
-const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/aa-core.tgz";
+const {
+  DEFAULT_SERVER_INSTALLER_URL,
+  DEFAULT_SERVER_BUNDLE_URL,
+} = require('./release-config.cjs');
 function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
@@ -288,7 +289,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         res.writeHead(200, {
           "content-type": type,
           "cache-control": "no-store",
-          "Content-Security-Policy": UI_CSP,
+          "Content-Security-Policy": isHtmlSandboxUrl(u.pathname) ? HTML_SANDBOX_CSP : UI_CSP,
         });
         res.end(b);
       });
@@ -427,7 +428,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     for (const d of [root, isolatedHome, dshHome, locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
     ensureServerSetupSkill(dshHome);
     const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
-    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: m.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-responses', AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    const wireProtocol = m.wireApi || (m.protocol === 'anthropic' ? 'anthropic-messages' : (/^https:\/\/api\.openai\.com(\/|$)/i.test(m.url) ? 'openai-responses' : 'openai-completions'));
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
     delete env.AA_PAIR_CODE;
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
@@ -574,6 +576,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await waitOnline(manager);
       void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
     }
+    void syncModelToServer().catch(() => undefined);
     return { hub: hub(), deviceId: data.device?.deviceId };
   }
   /**
@@ -616,6 +619,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     await manager.start();
     await waitOnline(manager);
     void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    void syncModelToServer().catch(() => undefined);
     return { hub: hub(), deviceId: body.deviceId };
   }
   /**
@@ -627,7 +631,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       {
         ...input,
         installerUrl: input?.installerUrl || DEFAULT_SERVER_INSTALLER_URL,
-        bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL,
+        ...(input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL
+          ? { bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL }
+          : {}),
       },
       { homeDir },
     );
@@ -638,11 +644,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
    */
   async function provisionServer(input) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    return provisionServerImpl(
+    const result = await provisionServerImpl(
       {
         ...input,
         installerUrl: input?.installerUrl || DEFAULT_SERVER_INSTALLER_URL,
-        bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL,
+        ...(input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL
+          ? { bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL }
+          : {}),
       },
       {
         homeDir,
@@ -653,6 +661,24 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         },
       },
     );
+    // Persist ONLY non-sensitive SSH coordinates so "维护此服务器" can reconnect later without re-entering host/user.
+    try {
+      load();
+      data.managedServer = {
+        authMode: input?.authMode || (input?.sshAlias ? "alias" : input?.keyPath ? "keyFile" : "password"),
+        ...(input?.sshAlias ? { sshAlias: String(input.sshAlias).trim() } : {}),
+        ...(input?.host ? { host: String(input.host).trim() } : {}),
+        ...(input?.user ? { user: String(input.user).trim() } : {}),
+        ...(input?.port ? { port: Number(input.port) } : {}),
+        ...(input?.keyPath ? { keyPath: String(input.keyPath).trim() } : {}),
+        ...(input?.domain ? { domain: String(input.domain).trim() } : {}),
+        ...(result.tlsMode ? { tlsMode: result.tlsMode } : {}),
+        url: result.url,
+        updatedAt: Date.now(),
+      };
+      save();
+    } catch { /* non-fatal */ }
+    return result;
   }
   function listSshHosts() {
     try {
@@ -705,10 +731,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         agents: await scanAgents(),
         sshKeys: listSshKeys(),
         sshHosts: listSshHosts(),
+        ...(data.managedServer ? { managedServer: data.managedServer } : {}),
         ...(data.clientToken ? { hub: hub() } : {}),
         model: data.model
           ? {
               protocol: data.model.protocol,
+              ...(data.model.wireApi ? { wireApi: data.model.wireApi } : {}),
               url: data.model.url,
               model: data.model.model,
               models: Array.isArray(data.model.models) && data.model.models.length ? data.model.models : [data.model.model],
@@ -957,6 +985,39 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       // Best-effort sync; never block desktop boot or model setup.
     }
   }
+  async function syncModelToServer() {
+    load();
+    const token = data.adminToken || data.clientToken;
+    if (!target || !token || !data.model?.url || !data.model?.protocol || !data.model?.model) {
+      return { synced: false, reason: "not_ready" };
+    }
+    const wireApi = data.model.wireApi || (data.model.protocol === "anthropic" ? "anthropic-messages" : (/^https:\/\/api\.openai\.com(\/|$)/i.test(data.model.url) ? "openai-responses" : "openai-completions"));
+    let chiefResult = null;
+    try {
+      const r = await fetch(target + "/api/v1/server/chief-model", {
+        method: "PUT",
+        headers: {
+          authorization: "Bearer " + token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          protocol: data.model.protocol,
+          wireApi,
+          baseUrl: data.model.url,
+          ...(data.model.key ? { apiKey: data.model.key } : {}),
+          primaryModel: data.model.model,
+          ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
+        }),
+        signal: AbortSignal.timeout(12000),
+        redirect: "error",
+      });
+      if (r.ok) chiefResult = await r.json().catch(() => null);
+    } catch {
+      // Older hubs without /server/chief-model still receive gateway-sync below.
+    }
+    await syncDigestGateway();
+    return { synced: Boolean(chiefResult), ...(chiefResult ? { chief: chiefResult } : {}) };
+  }
   async function configureModel(i) {
     load();
     const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
@@ -977,54 +1038,107 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       throw new Error("E_VALIDATION");
     const models = [primaryModel, ...rawModels.filter((m) => m !== primaryModel)].slice(0, 64);
     const started = Date.now();
-    const anthropic = i.protocol === "anthropic",
-      route = anthropic ? "/v1/messages" : "/responses";
-    const body = anthropic
-      ? {
-          model: primaryModel,
-          max_tokens: 8,
-          messages: [{ role: "user", content: "Reply OK" }],
+    const anthropic = i.protocol === "anthropic";
+    const bareUrl = url.replace(/\/+$/, "");
+
+    let verifiedWireApi = anthropic ? "anthropic-messages" : "openai-completions";
+    if (anthropic) {
+      const endpoint = bareUrl.endsWith("/v1") ? `${bareUrl}/messages` : `${bareUrl}/v1/messages`;
+      let r;
+      try {
+        r = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": effectiveKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: primaryModel,
+            max_tokens: 8,
+            messages: [{ role: "user", content: "Reply OK" }],
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch {
+        throw new Error("E_MODEL_UNREACHABLE");
+      }
+      if (!r.ok) {
+        await r.body?.cancel();
+        throw new Error(r.status === 401 || r.status === 403 ? "E_MODEL_AUTH" : "E_MODEL_REJECTED");
+      }
+      const j = await r.json();
+      if (!Array.isArray(j?.content)) throw new Error("E_MODEL_RESPONSE");
+    } else {
+      // OpenAI & OpenAI-compatible gateways (DeepSeek, OpenRouter, SiliconFlow, Qwen, Moonshot, Ollama, etc.):
+      // Try /chat/completions first for third-party gateways and /responses first for api.openai.com, with automatic fallback.
+      const preferResponses = /^https:\/\/api\.openai\.com(\/|$)/i.test(bareUrl);
+      const attempts = preferResponses
+        ? [
+            { wireApi: "openai-responses", path: "/responses", body: { model: primaryModel, input: "Reply OK", max_output_tokens: 16 }, ok: (j) => j?.object === "response" || Array.isArray(j?.output) },
+            { wireApi: "openai-completions", path: "/chat/completions", body: { model: primaryModel, max_tokens: 8, messages: [{ role: "user", content: "Reply OK" }] }, ok: (j) => Array.isArray(j?.choices) },
+          ]
+        : [
+            { wireApi: "openai-completions", path: "/chat/completions", body: { model: primaryModel, max_tokens: 8, messages: [{ role: "user", content: "Reply OK" }] }, ok: (j) => Array.isArray(j?.choices) },
+            { wireApi: "openai-responses", path: "/responses", body: { model: primaryModel, input: "Reply OK", max_output_tokens: 16 }, ok: (j) => j?.object === "response" || Array.isArray(j?.output) },
+          ];
+      let lastErr = "E_MODEL_REJECTED";
+      let passed = false;
+      for (const att of attempts) {
+        const endpoint = `${bareUrl}${att.path}`;
+        let r;
+        try {
+          r = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer " + effectiveKey,
+            },
+            body: JSON.stringify(att.body),
+            redirect: "error",
+            signal: AbortSignal.timeout(15000),
+          });
+        } catch {
+          lastErr = "E_MODEL_UNREACHABLE";
+          continue;
         }
-      : { model: primaryModel, input: "Reply OK", max_output_tokens: 16 };
-    let r;
-    try {
-      r = await fetch(url + route, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(anthropic
-            ? { "x-api-key": effectiveKey, "anthropic-version": "2023-06-01" }
-            : { authorization: "Bearer " + effectiveKey }),
-        },
-        body: JSON.stringify(body),
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-      });
-    } catch {
-      throw new Error("E_MODEL_UNREACHABLE");
+        if (r.status === 401 || r.status === 403) {
+          await r.body?.cancel();
+          throw new Error("E_MODEL_AUTH");
+        }
+        if (!r.ok) {
+          await r.body?.cancel();
+          lastErr = "E_MODEL_REJECTED";
+          continue;
+        }
+        let j;
+        try { j = await r.json(); } catch { lastErr = "E_MODEL_RESPONSE"; continue; }
+        if (att.ok(j)) {
+          verifiedWireApi = att.wireApi;
+          passed = true;
+          break;
+        }
+        lastErr = "E_MODEL_RESPONSE";
+      }
+      if (!passed) throw new Error(lastErr);
     }
-    if (!r.ok) {
-      await r.body?.cancel();
-      throw new Error(
-        r.status === 401 || r.status === 403
-          ? "E_MODEL_AUTH"
-          : "E_MODEL_REJECTED",
-      );
-    }
-    const j = await r.json();
-    if (anthropic ? !Array.isArray(j.content) : j.object !== "response")
-      throw new Error("E_MODEL_RESPONSE");
+
     load();
-    data.model = { protocol: i.protocol, url, key: effectiveKey, model: primaryModel, models };
+    data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url, key: effectiveKey, model: primaryModel, models };
     dshSignature = undefined;
     save();
     data.agentIds = [...new Set(['dsh', ...(data.agentIds ?? [])])]; save();
-    if (!data.mode) { await startGateway(); await local(); }
-    else {
+    if (!data.mode) {
+      if (i?.skipAutoLocal !== true) {
+        await startGateway();
+        await local();
+      }
+    } else {
       const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); }
-      await syncDigestGateway();
+      await syncModelToServer();
     }
-    return { latencyMs: Date.now() - started, models };
+    return { latencyMs: Date.now() - started, models, wireApi: verifiedWireApi };
   }
   async function adapters() {
     load();
@@ -1410,7 +1524,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     scanAgents,
     scanSshHosts: async () => listSshHosts(),
     configureModel,
+    syncModelToServer,
     listModels,
+    getModelConfigInternal: () => { load(); return data.model ? { ...data.model } : null; },
+    getManagedServer: () => { load(); return data.managedServer ? { ...data.managedServer } : null; },
     enableAgents,
     openAssistant,
     dshWeb: () => ({ url: dshWebUrl }),

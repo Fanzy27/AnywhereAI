@@ -245,15 +245,15 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
       {isViewportFullscreen && (
         <header className="orca-fs-bar" data-testid="inspector-fullscreen-bar">
           <div className="orca-fs-tabs">{activityTabList}</div>
-          <button
-            type="button"
-            className="orca-fs-exit"
+          <IconButton
+            className="strip-action orca-fs-exit"
+            size={15}
+            icon={Minimize2}
+            label={t('wb.panel.exitFullscreen')}
+            aria-pressed={true}
             data-testid="inspector-exit-fullscreen"
             onClick={store.toggleExpanded}
-          >
-            <Minimize2 size={14} aria-hidden />
-            <span>{t('wb.panel.exitFullscreen')}</span>
-          </button>
+          />
         </header>
       )}
 

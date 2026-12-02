@@ -2,26 +2,26 @@
 /**
  * AnywhereAI Desktop Pet host (Electron main process).
  *
- * Implements the "1+2 hybrid" Edge-Peeking Guardian Q-Cat with Scheme B (Spotlight) UX:
- *  - Always-on-top transparent frameless BrowserWindow (`visibleOnAllWorkspaces`), stays visible even when
- *    the main AnywhereAI window is minimized or hidden to tray.
- *  - Magnetic edge docking to screen bottom (Dock / taskbar lip) and left/right screen bezels (±90° peek),
- *    plus smooth free-floating placement with an automatic mini frosted ledge (zero OS Accessibility permission).
- *  - Three pixel-locked window modes so idle footprint stays minimal while alerts & chat never clip `workArea`:
- *      1. `idle`      — compact Q-cat only (~160×108 bottom / 112×160 side), click-through outside cat.
- *      2. `alert`     — compact persistent floating card for new Anywhere/Agent messages, approvals, or schedule
- *                       reminders; never steals focus and stays visible until acted upon or snoozed ("稍后处理").
- *      3. `spotlight` — Scheme B floating bubble stream, drag/screenshot Intent Chips, collapsible `☰` tools card
- *                       (审批 / 待办 / 日程), and Spotlight composer directly targeting the Super Agent (Anywhere).
- *  - Native region screenshot capture (`desktopCapturer` + fullscreen crosshair `snip.html`) and native file picker.
- *  - Strict trust boundaries: main renderer uses `trusted(e)` (`aa:pet:*`); pet window uses `trustedPet(e)` (`aa:pet-win:*`).
+ * Implements the "1+2 hybrid" Edge-Peeking Guardian Q-Cat with Scheme A (4-Tab Integrated Panel):
+ *  - Always-on-top (`screen-saver` level) un-minimizable transparent BrowserWindow (`visibleOnAllWorkspaces`,
+ *    including macOS Fullscreen Spaces); stays permanently on top even when AnywhereAI is minimized or hidden.
+ *  - Three pixel-locked window modes so idle footprint stays tiny while alerts & panel never clip `workArea`:
+ *      1. `idle`  — snug Q-cat only (124×82 bottom / 82×124 side / 124×98 free), always ready to catch OS
+ *                   Finder file drops cleanly without falling through to Finder behind the cat!
+ *      2. `alert` — compact persistent floating card for pending Approvals, Questions, or imminent Schedule
+ *                   reminders (NEVER for ordinary agent replies); never steals focus and stays visible until
+ *                   acted upon or snoozed ("稍后处理"), while still accepting Finder drops onto cat or card!
+ *      3. `panel` — Scheme A 4-tab integrated panel (对话 / 审批 / 待办 / 日程) directly targeting the Super
+ *                   Agent (Anywhere), with file/image drag-drop attachment bar and native region screenshot.
+ *  - Main-process `screen.getCursorScreenPoint()` hit-tester (works even during active macOS Finder
+ *    `NSDraggingSession` drags where renderer `mousemove` is suppressed!).
  */
 const path = require('node:path')
 const fs = require('node:fs')
 
 const VALID_DOCKS = new Set(['bottom', 'left', 'right', 'free'])
 const VALID_SCALES = new Set(['sm', 'md', 'lg'])
-const VALID_MODES = new Set(['idle', 'alert', 'spotlight'])
+const VALID_MODES = new Set(['idle', 'alert', 'panel'])
 const SCALE_FACTORS = { sm: 0.86, md: 1.0, lg: 1.18 }
 
 const MAX_ATTACHMENTS = 4
@@ -39,18 +39,19 @@ const DEFAULT_PET_CONFIG = Object.freeze({
   anchorY: null,
 })
 
-// Minimal idle footprint: just the Q-cat peeking (and tiny 13px frosted mini-ledge in free space).
+// Ultra-snug idle footprint hugging the Q-cat + spirit orb so idle window never steals desktop space
+// AND keeps `ignoresMouseEvents = false` so Finder drops land on the cat on the very first pixel!
 const COMPACT_SIZE = {
-  bottom: { width: 160, height: 108, localX: 80, localY: 96 },
-  left:   { width: 112, height: 160, localX: 12, localY: 80 },
-  right:  { width: 112, height: 160, localX: 100, localY: 80 },
-  free:   { width: 160, height: 128, localX: 80, localY: 96 },
+  bottom: { width: 128, height: 84,  localX: 60, localY: 72 },
+  left:   { width: 84,  height: 128, localX: 12, localY: 60 },
+  right:  { width: 84,  height: 128, localX: 72, localY: 68 },
+  free:   { width: 128, height: 102, localX: 60, localY: 72 },
 }
 
 const ALERT_W = 308
-const ALERT_H = 176
-const SPOTLIGHT_W = 340
-const SPOTLIGHT_H = 448
+const ALERT_H = 180
+const PANEL_W = 336
+const PANEL_H = 420
 const MARGIN = 12
 
 const MIME_BY_EXT = Object.freeze({
@@ -60,6 +61,7 @@ const MIME_BY_EXT = Object.freeze({
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain',
   '.md': 'text/markdown',
@@ -103,7 +105,6 @@ function normalizePetConfig(raw) {
   }
 }
 
-/** Default resting anchor: lower-right third of the primary display's workArea (above Dock / taskbar). */
 function defaultAnchorForWorkArea(wa) {
   return {
     dock: 'bottom',
@@ -112,10 +113,6 @@ function defaultAnchorForWorkArea(wa) {
   }
 }
 
-/**
- * Resolve magnetic docking (1+2 hybrid) for a global screen coordinate against a display's workArea.
- * Snaps cleanly to bottom (Dock/taskbar lip) or left/right screen bezels within threshold; otherwise stays free.
- */
 function resolvePetDock(screenX, screenY, wa, opts = {}) {
   const edgeSnap = typeof opts.edgeSnap === 'number' ? opts.edgeSnap : 64
   const bottomSnap = typeof opts.bottomSnap === 'number' ? opts.bottomSnap : 58
@@ -145,17 +142,14 @@ function resolvePetDock(screenX, screenY, wa, opts = {}) {
 }
 
 /**
- * Compute transparent BrowserWindow bounds + cat local coordinates inside the window so that:
- *  - `bounds.x + localX === anchorX` and `bounds.y + localY === anchorY` (zero visual jump across modes!)
- *  - `viewMode: 'idle'` stays compact; `'alert'` fits the persistent card; `'spotlight'` fits the Scheme B stack
- *    without clipping outside `workArea`.
- *  - Accepts legacy `panelOpen: boolean` as a fallback when `viewMode` is omitted.
+ * Compute pixel-locked transparent BrowserWindow bounds + local cat anchor across `idle`, `alert`, and `panel` modes.
+ * Also accepts legacy `panelOpen` / `'spotlight'` alias cleanly.
  */
 function computePetWindowBounds({ dock, anchorX, anchorY, wa, panelOpen, viewMode }) {
   const safeDock = VALID_DOCKS.has(dock) ? dock : 'bottom'
-  const mode = VALID_MODES.has(viewMode) ? viewMode : (panelOpen ? 'spotlight' : 'idle')
+  const normMode = viewMode === 'spotlight' ? 'panel' : viewMode
+  const mode = VALID_MODES.has(normMode) ? normMode : (panelOpen ? 'panel' : 'idle')
 
-  // Clamp anchor cleanly onto the target workArea in case monitor resolution changed.
   let ax = anchorX
   let ay = anchorY
   if (safeDock === 'bottom') {
@@ -190,18 +184,19 @@ function computePetWindowBounds({ dock, anchorX, anchorY, wa, panelOpen, viewMod
       anchorY: Math.round(ay),
       localX: Math.round(ax - wx),
       localY: Math.round(ay - wy),
+      dock: safeDock,
       panelSide: safeDock === 'left' ? 'right' : safeDock === 'right' ? 'left' : 'above',
       viewMode: 'idle',
     }
   }
 
-  const cardW = mode === 'alert' ? ALERT_W : SPOTLIGHT_W
-  const cardH = mode === 'alert' ? ALERT_H : SPOTLIGHT_H
+  const cardW = mode === 'alert' ? ALERT_W : PANEL_W
+  const cardH = mode === 'alert' ? ALERT_H : PANEL_H
   const maxWinH = Math.max(220, wa.height - 12)
 
   if (safeDock === 'left') {
-    const width = Math.min(cardW + 96, Math.max(260, wa.width - 12))
-    const height = Math.min(Math.max(cardH + 36, mode === 'alert' ? 212 : 480), maxWinH)
+    const width = Math.min(cardW + 92, Math.max(260, wa.width - 12))
+    const height = Math.min(Math.max(cardH + 32, mode === 'alert' ? 212 : 454), maxWinH)
     const wx = Math.round(wa.x)
     const wy = Math.round(clamp(ay - Math.round(height / 2), wa.y + 4, Math.max(wa.y + 4, wa.y + wa.height - height - 4)))
     return {
@@ -210,13 +205,14 @@ function computePetWindowBounds({ dock, anchorX, anchorY, wa, panelOpen, viewMod
       anchorY: Math.round(ay),
       localX: Math.round(ax - wx),
       localY: Math.round(ay - wy),
+      dock: safeDock,
       panelSide: 'right',
       viewMode: mode,
     }
   }
   if (safeDock === 'right') {
-    const width = Math.min(cardW + 96, Math.max(260, wa.width - 12))
-    const height = Math.min(Math.max(cardH + 36, mode === 'alert' ? 212 : 480), maxWinH)
+    const width = Math.min(cardW + 92, Math.max(260, wa.width - 12))
+    const height = Math.min(Math.max(cardH + 32, mode === 'alert' ? 212 : 454), maxWinH)
     const wx = Math.round(wa.x + wa.width - width)
     const wy = Math.round(clamp(ay - Math.round(height / 2), wa.y + 4, Math.max(wa.y + 4, wa.y + wa.height - height - 4)))
     return {
@@ -225,20 +221,20 @@ function computePetWindowBounds({ dock, anchorX, anchorY, wa, panelOpen, viewMod
       anchorY: Math.round(ay),
       localX: Math.round(ax - wx),
       localY: Math.round(ay - wy),
+      dock: safeDock,
       panelSide: 'left',
       viewMode: mode,
     }
   }
 
-  // Bottom or Free: expand vertically above (or below if free-floating near top of screen)
-  const width = Math.min(cardW + 32, Math.max(260, wa.width - MARGIN * 2))
-  const catFoot = safeDock === 'bottom' ? 14 : 44
-  const height = Math.min(cardH + 92 + catFoot, maxWinH)
-  const openBelow = safeDock === 'free' && (ay - wa.y) < (cardH + 88)
+  const width = Math.min(cardW + 28, Math.max(260, wa.width - MARGIN * 2))
+  const catFoot = safeDock === 'bottom' ? 14 : 42
+  const height = Math.min(cardH + 98 + catFoot, maxWinH)
+  const openBelow = safeDock === 'free' && (ay - wa.y) < (cardH + 84)
   const wx = Math.round(clamp(ax - Math.round(width / 2), wa.x + MARGIN, Math.max(wa.x + MARGIN, wa.x + wa.width - width - MARGIN)))
   let wy
   if (openBelow) {
-    wy = Math.round(clamp(ay - 74, wa.y + 4, Math.max(wa.y + 4, wa.y + wa.height - height - 4)))
+    wy = Math.round(clamp(ay - 72, wa.y + 4, Math.max(wa.y + 4, wa.y + wa.height - height - 4)))
   } else {
     wy = Math.round(ay - (height - catFoot))
     if (wy < wa.y + 4) wy = Math.round(wa.y + 4)
@@ -249,9 +245,56 @@ function computePetWindowBounds({ dock, anchorX, anchorY, wa, panelOpen, viewMod
     anchorY: Math.round(ay),
     localX: Math.round(ax - wx),
     localY: Math.round(ay - wy),
+    dock: safeDock,
     panelSide: openBelow ? 'below' : 'above',
     viewMode: mode,
   }
+}
+
+/**
+ * Pure global-screen hit-test used by the main-process cursor poller so Finder drag-and-drop
+ * flips `setIgnoreMouseEvents(false)` BEFORE the dragged file lands on the cat or persistent alert card!
+ */
+function isCursorInPetZone(pt, layout, pad = 20) {
+  if (!pt || !layout || !layout.bounds) return false
+  const x = Number(pt.x), y = Number(pt.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false
+
+  // Idle & Panel windows snugly bound their interactive UI: keep interactive inside/near window!
+  if (layout.viewMode === 'idle' || layout.viewMode === 'panel') {
+    return true
+  }
+
+  // In `alert` mode, make the cat, the alert card, and the connecting corridor interactive (with magnetic halo),
+  // while keeping transparent side corners outside the cat click-through to Finder/VS Code!
+  const b = layout.bounds
+  const inBox = (rx, ry, rw, rh) => x >= rx - pad && x <= rx + rw + pad && y >= ry - pad && y <= ry + rh + pad
+
+  const dock = layout.dock || 'bottom'
+  const ax = layout.anchorX
+  const ay = layout.anchorY
+
+  // 1. Cat zone
+  if (dock === 'left') {
+    if (inBox(ax - 8, ay - 56, 72, 118)) return true
+  } else if (dock === 'right') {
+    if (inBox(ax - 64, ay - 62, 72, 118)) return true
+  } else {
+    if (inBox(ax - 54, ay - 64, 114, dock === 'free' ? 86 : 74)) return true
+  }
+
+  // 2. Alert card zone (matches pet-renderer.js placement cleanly)
+  if (layout.panelSide === 'right') {
+    return inBox(ax + 54, b.y + 8, ALERT_W + 10, b.height - 16)
+  }
+  if (layout.panelSide === 'left') {
+    return inBox(b.x + 8, b.y + 8, ALERT_W + 10, b.height - 16)
+  }
+  if (layout.panelSide === 'below') {
+    return inBox(b.x + 10, ay + 16, b.width - 20, ALERT_H + 16)
+  }
+  // Default: card sits directly above cat
+  return inBox(b.x + 10, b.y + 8, b.width - 20, Math.max(ALERT_H, ay - 56 - b.y))
 }
 
 const cutStr = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '')
@@ -311,7 +354,7 @@ function sanitizePetSnapshot(raw) {
     dueSoon: Boolean(r?.dueSoon),
   })) : []
 
-  const chiefMessages = Array.isArray(s.chiefMessages) ? s.chiefMessages.slice(-8).map((m) => ({
+  const chiefMessages = Array.isArray(s.chiefMessages) ? s.chiefMessages.slice(-10).map((m) => ({
     id: cutStr(m?.id, 160),
     role: m?.role === 'user' ? 'user' : 'agent',
     text: cutStr(m?.text, 900),
@@ -323,15 +366,6 @@ function sanitizePetSnapshot(raw) {
           kind: a?.kind === 'image' ? 'image' : 'file',
         }))
       : [],
-  })) : []
-
-  const incomingMessages = Array.isArray(s.incomingMessages) ? s.incomingMessages.slice(0, 6).map((m) => ({
-    id: cutStr(m?.id, 160),
-    sessionId: cutStr(m?.sessionId, 160),
-    agentName: cutStr(m?.agentName, 60),
-    text: cutStr(m?.text, 360),
-    at: typeof m?.at === 'number' && Number.isFinite(m.at) ? Math.round(m.at) : 0,
-    isChief: Boolean(m?.isChief),
   })) : []
 
   return {
@@ -361,7 +395,6 @@ function sanitizePetSnapshot(raw) {
     events,
     reminders,
     chiefMessages,
-    incomingMessages,
   }
 }
 
@@ -448,6 +481,36 @@ function sanitizePetAction(raw) {
   }
 }
 
+function readLocalFilesSafe(filePaths) {
+  const files = []
+  let skippedTooLarge = 0
+  for (const rawFp of Array.isArray(filePaths) ? filePaths.slice(0, MAX_ATTACHMENTS) : []) {
+    if (typeof rawFp !== 'string' || !rawFp || !path.isAbsolute(rawFp)) continue
+    try {
+      const stat = fs.statSync(rawFp)
+      if (!stat.isFile()) continue
+      if (stat.size > MAX_ATTACHMENT_BYTES) {
+        skippedTooLarge++
+        continue
+      }
+      const buf = fs.readFileSync(rawFp)
+      const name = path.basename(rawFp).slice(0, 160)
+      const mediaType = inferMimeFromName(name)
+      const kind = mediaType.startsWith('image/') ? 'image' : 'file'
+      const dataBase64 = buf.toString('base64')
+      files.push({
+        name,
+        kind,
+        mediaType,
+        size: buf.length,
+        dataBase64,
+        ...(kind === 'image' && buf.length <= 4 * 1024 * 1024 ? { previewDataUrl: `data:${mediaType};base64,${dataBase64}` } : {}),
+      })
+    } catch { /* skip unreadable file */ }
+  }
+  return { files, skippedTooLarge }
+}
+
 function createDesktopPetManager({
   app,
   BrowserWindow,
@@ -492,13 +555,15 @@ function createDesktopPetManager({
   let config = readSavedConfig()
   let petWin = null
   let snipWin = null
-  let viewMode = 'idle' // 'idle' | 'alert' | 'spotlight'
+  let viewMode = 'idle' // 'idle' | 'alert' | 'panel'
   let lastSnapshot = sanitizePetSnapshot({})
   let dragOffset = null
   let lastLayout = null
-  let isInteractive = false
+  let isInteractive = true
   let capturingScreen = false
   let pickingFile = false
+  let destroyingPet = false
+  let cursorPollTimer = null
 
   function getWorkAreaForPoint(x, y) {
     try {
@@ -524,6 +589,53 @@ function createDesktopPetManager({
     }
   }
 
+  function pinPetOnTop({ showIfHidden = true } = {}) {
+    if (!petWin || petWin.isDestroyed() || destroyingPet || capturingScreen || !config.enabled) return
+    try {
+      if (petWin.isMinimized()) petWin.restore()
+      if (MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+      petWin.setAlwaysOnTop(true, 'screen-saver', 1)
+      if (showIfHidden && !petWin.isVisible()) {
+        try { petWin.showInactive() } catch { petWin.show() }
+      }
+    } catch { /* best effort */ }
+  }
+
+  function setIgnoreMouse(ignore) {
+    if (!petWin || petWin.isDestroyed()) return
+    const nextInteractive = !ignore
+    if (nextInteractive === isInteractive) return
+    isInteractive = nextInteractive
+    try {
+      petWin.setIgnoreMouseEvents(ignore, { forward: true })
+    } catch { /* ignore */ }
+  }
+
+  // Main-process 32ms cursor-proximity poller: works even during macOS Finder NSDraggingSession!
+  function startCursorPoller() {
+    if (cursorPollTimer) return
+    cursorPollTimer = setInterval(() => {
+      if (!petWin || petWin.isDestroyed() || capturingScreen || destroyingPet) return
+      if (viewMode === 'idle' || viewMode === 'panel' || dragOffset) {
+        setIgnoreMouse(false)
+        return
+      }
+      // In `alert` mode, flip interactive ON whenever cursor (or dragged Finder file) enters cat or alert card!
+      try {
+        const pt = screen.getCursorScreenPoint()
+        const hit = isCursorInPetZone(pt, lastLayout, 24)
+        setIgnoreMouse(!hit)
+      } catch { /* ignore */ }
+    }, 32)
+  }
+
+  function stopCursorPoller() {
+    if (cursorPollTimer) {
+      clearInterval(cursorPollTimer)
+      cursorPollTimer = null
+    }
+  }
+
   function pushStateToPet() {
     if (!petWin || petWin.isDestroyed()) return
     const layout = lastLayout || computePetWindowBounds({
@@ -541,7 +653,7 @@ function createDesktopPetManager({
       autoSleep: config.autoSleep,
       showProactivePill: config.showProactivePill,
       viewMode,
-      panelOpen: viewMode === 'spotlight',
+      panelOpen: viewMode === 'panel',
       panelSide: layout.panelSide,
       localX: layout.localX,
       localY: layout.localY,
@@ -581,20 +693,14 @@ function createDesktopPetManager({
     try {
       petWin.setBounds(layout.bounds, false)
     } catch { /* ignore */ }
+    pinPetOnTop({ showIfHidden: !capturingScreen })
+    if (viewMode === 'idle' || viewMode === 'panel') {
+      setIgnoreMouse(false)
+    }
     if (focus) {
       try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
     }
     pushStateToPet()
-  }
-
-  function setIgnoreMouse(ignore) {
-    if (!petWin || petWin.isDestroyed()) return
-    const nextInteractive = !ignore
-    if (nextInteractive === isInteractive) return
-    isInteractive = nextInteractive
-    try {
-      petWin.setIgnoreMouseEvents(ignore, { forward: true })
-    } catch { /* ignore */ }
   }
 
   function destroySnipWindow() {
@@ -606,6 +712,7 @@ function createDesktopPetManager({
 
   function createPetWindow() {
     if (petWin && !petWin.isDestroyed()) return petWin
+    destroyingPet = false
     ensureAnchor()
     const wa = getWorkAreaForPoint(config.anchorX, config.anchorY)
     const layout = computePetWindowBounds({
@@ -617,7 +724,7 @@ function createDesktopPetManager({
     })
     lastLayout = layout
     viewMode = 'idle'
-    isInteractive = false
+    isInteractive = true
 
     petWin = new BrowserWindow({
       x: layout.bounds.x,
@@ -633,8 +740,10 @@ function createDesktopPetManager({
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
+      closable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
+      hiddenInMissionControl: false,
       show: false,
       type: MAC ? 'panel' : undefined,
       webPreferences: {
@@ -646,38 +755,53 @@ function createDesktopPetManager({
       },
     })
 
+    // Pin above ALL apps & macOS Fullscreen Spaces BEFORE showing.
     try {
-      petWin.setAlwaysOnTop(true, MAC ? 'floating' : 'screen-saver')
-      if (MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      if (MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+      petWin.setAlwaysOnTop(true, 'screen-saver', 1)
+      // In snug `idle` mode, keep mouse events ON so Finder drops land immediately on the Q-cat!
+      petWin.setIgnoreMouseEvents(false)
     } catch { /* platform optional */ }
-
-    // Click-through everywhere transparent until pointer enters cat / alert card / Spotlight bar.
-    try { petWin.setIgnoreMouseEvents(true, { forward: true }) } catch { /* ignore */ }
 
     petWin.webContents.on('will-navigate', (e) => e.preventDefault())
     petWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
     petWin.once('ready-to-show', () => {
       if (!petWin || petWin.isDestroyed() || !config.enabled) return
-      try { petWin.showInactive() } catch { petWin.show() }
+      pinPetOnTop({ showIfHidden: true })
+      startCursorPoller()
       pushStateToPet()
       pushSnapshotToPet()
     })
 
-    // Clicking outside Spotlight gracefully collapses Spotlight (never collapses persistent `alert` cards,
-    // nor during native region screenshot / OS file picker!).
+    // Never allow OS/shortcut minimize or accidental hide while enabled!
+    petWin.on('minimize', (e) => {
+      e.preventDefault()
+      pinPetOnTop({ showIfHidden: true })
+    })
+    petWin.on('close', (e) => {
+      if (!destroyingPet && config.enabled) e.preventDefault()
+    })
+    petWin.on('hide', () => {
+      if (!capturingScreen && !destroyingPet && config.enabled) {
+        setTimeout(() => pinPetOnTop({ showIfHidden: true }), 45)
+      }
+    })
+
+    // Clicking outside an open Scheme A panel collapses the panel (NEVER collapses persistent `alert` cards,
+    // nor during region screenshot / OS file picker!).
     petWin.on('blur', () => {
-      if (viewMode !== 'spotlight' || dragOffset || capturingScreen || pickingFile) return
+      if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile) return
       viewMode = 'idle'
       applyLayout()
-      setIgnoreMouse(true)
     })
 
     petWin.on('closed', () => {
+      stopCursorPoller()
       petWin = null
       viewMode = 'idle'
       dragOffset = null
-      isInteractive = false
+      isInteractive = true
     })
 
     petWin.loadFile(path.join(__dirname, 'pet', 'pet.html'))
@@ -685,13 +809,16 @@ function createDesktopPetManager({
   }
 
   function destroyPetWindow() {
+    destroyingPet = true
+    stopCursorPoller()
     destroySnipWindow()
-    if (!petWin || petWin.isDestroyed()) { petWin = null; return }
+    if (!petWin || petWin.isDestroyed()) { petWin = null; destroyingPet = false; return }
     try { petWin.destroy() } catch { /* ignore */ }
     petWin = null
     viewMode = 'idle'
     dragOffset = null
-    isInteractive = false
+    isInteractive = true
+    destroyingPet = false
   }
 
   function configure(patch) {
@@ -852,8 +979,8 @@ function createDesktopPetManager({
           },
         })
         try {
-          snipWin.setAlwaysOnTop(true, 'screen-saver')
-          if (MAC) snipWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+          if (MAC) snipWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+          snipWin.setAlwaysOnTop(true, 'screen-saver', 2)
         } catch { /* ignore */ }
         snipWin.webContents.on('will-navigate', (ev) => ev.preventDefault())
         snipWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -865,7 +992,7 @@ function createDesktopPetManager({
     } finally {
       capturingScreen = false
       if (wasVisible && petWin && !petWin.isDestroyed() && config.enabled) {
-        viewMode = 'spotlight'
+        viewMode = 'panel'
         applyLayout({ focus: true })
         setIgnoreMouse(false)
         try { petWin.show(); petWin.focus() } catch { /* ignore */ }
@@ -888,37 +1015,13 @@ function createDesktopPetManager({
       if (res.canceled || !Array.isArray(res.filePaths) || res.filePaths.length === 0) {
         return { ok: true, canceled: true, files: [] }
       }
-      const files = []
-      let skippedTooLarge = 0
-      for (const fp of res.filePaths.slice(0, MAX_ATTACHMENTS)) {
-        try {
-          const stat = fs.statSync(fp)
-          if (!stat.isFile()) continue
-          if (stat.size > MAX_ATTACHMENT_BYTES) {
-            skippedTooLarge++
-            continue
-          }
-          const buf = fs.readFileSync(fp)
-          const name = path.basename(fp).slice(0, 160)
-          const mediaType = inferMimeFromName(name)
-          const kind = mediaType.startsWith('image/') ? 'image' : 'file'
-          const dataBase64 = buf.toString('base64')
-          files.push({
-            name,
-            kind,
-            mediaType,
-            size: buf.length,
-            dataBase64,
-            ...(kind === 'image' && buf.length <= 4 * 1024 * 1024 ? { previewDataUrl: `data:${mediaType};base64,${dataBase64}` } : {}),
-          })
-        } catch { /* skip unreadable file */ }
-      }
+      const { files, skippedTooLarge } = readLocalFilesSafe(res.filePaths)
       return { ok: true, files, skippedTooLarge }
     } catch {
       return { ok: false, code: 'E_PICK_FAILED', files: [] }
     } finally {
       pickingFile = false
-      if (petWin && !petWin.isDestroyed() && viewMode === 'spotlight') {
+      if (petWin && !petWin.isDestroyed() && viewMode === 'panel') {
         try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
       }
     }
@@ -967,19 +1070,28 @@ function createDesktopPetManager({
 
   ipcMain.on('aa:pet-win:interactive', (e, on) => {
     try { trustedPet(e) } catch { return }
-    if (viewMode === 'spotlight' || dragOffset) { setIgnoreMouse(false); return }
+    if (viewMode === 'idle' || viewMode === 'panel' || dragOffset) { setIgnoreMouse(false); return }
     setIgnoreMouse(!on)
   })
 
   ipcMain.on('aa:pet-win:mode', (e, opts) => {
     try { trustedPet(e) } catch { return }
-    const nextMode = VALID_MODES.has(opts?.mode) ? opts.mode : 'idle'
-    const wantFocus = Boolean(opts?.focus) && nextMode === 'spotlight'
+    const raw = opts?.mode === 'spotlight' ? 'panel' : opts?.mode
+    const nextMode = VALID_MODES.has(raw) ? raw : 'idle'
+    const wantFocus = Boolean(opts?.focus) && nextMode === 'panel'
     if (nextMode !== viewMode) {
       viewMode = nextMode
       applyLayout({ focus: wantFocus })
-      // Spotlight stays interactive for smooth typing & dropping; idle & alert use dynamic pointer hit-testing!
-      setIgnoreMouse(nextMode !== 'spotlight')
+      if (nextMode === 'alert') {
+        try {
+          const pt = screen.getCursorScreenPoint()
+          setIgnoreMouse(!isCursorInPetZone(pt, lastLayout, 24))
+        } catch {
+          setIgnoreMouse(false)
+        }
+      } else {
+        setIgnoreMouse(false)
+      }
     } else if (wantFocus && petWin && !petWin.isDestroyed()) {
       try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
     }
@@ -993,6 +1105,12 @@ function createDesktopPetManager({
   ipcMain.handle('aa:pet-win:pick-files', async (e) => {
     trustedPet(e)
     return runPickFiles()
+  })
+
+  ipcMain.handle('aa:pet-win:read-dropped-files', (e, payload) => {
+    trustedPet(e)
+    const { files, skippedTooLarge } = readLocalFilesSafe(payload?.paths)
+    return { ok: files.length > 0 || skippedTooLarge > 0, files, skippedTooLarge }
   })
 
   ipcMain.on('aa:pet-win:drag-start', (e, pt) => {
@@ -1028,6 +1146,7 @@ function createDesktopPetManager({
       anchorY: Math.round(rawAy),
       localX: spec.localX,
       localY: spec.localY,
+      dock: preview.dock,
       panelSide: preview.dock === 'left' ? 'right' : preview.dock === 'right' ? 'left' : 'above',
       viewMode: 'idle',
     }
@@ -1055,28 +1174,25 @@ function createDesktopPetManager({
     const action = sanitizePetAction(rawAction)
     if (!action) return
     if (action.type === 'navigate') {
-      if (viewMode === 'spotlight') {
+      if (viewMode === 'panel') {
         viewMode = 'idle'
         applyLayout()
-        setIgnoreMouse(true)
       }
       showWindow?.(action.hash)
       return
     }
     if (action.type === 'openMain') {
-      if (viewMode === 'spotlight') {
+      if (viewMode === 'panel') {
         viewMode = 'idle'
         applyLayout()
-        setIgnoreMouse(true)
       }
       showWindow?.()
       return
     }
     if (action.type === 'openCapture') {
-      if (viewMode === 'spotlight') {
+      if (viewMode === 'panel') {
         viewMode = 'idle'
         applyLayout()
-        setIgnoreMouse(true)
       }
       capture?.()
       return
@@ -1089,7 +1205,6 @@ function createDesktopPetManager({
       resetPosition()
       return
     }
-    // Forward data mutations (toggleTodo / addTodo / quickCapture / quickReply / chatAnywhere / answerPending) to main renderer
     const mainWin = getMainWindow?.()
     if (mainWin && !mainWin.isDestroyed()) {
       mainWin.webContents.send('aa:pet:action', action)
@@ -1120,6 +1235,7 @@ function createDesktopPetManager({
     getConfig: () => ({ ...config }),
     configure,
     toggle: () => configure({ enabled: !config.enabled }),
+    ensureOnTop: () => pinPetOnTop({ showIfHidden: true }),
     resetPosition,
     startIfEnabled,
     shutdown: () => {
@@ -1142,6 +1258,7 @@ module.exports = {
   defaultAnchorForWorkArea,
   resolvePetDock,
   computePetWindowBounds,
+  isCursorInPetZone,
   sanitizePetSnapshot,
   sanitizePetAction,
   createDesktopPetManager,

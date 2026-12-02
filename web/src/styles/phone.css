@@ -120,9 +120,9 @@ html { touch-action: manipulation; }
 .app-phone .tab-badge-dot { position: absolute; top: -1px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 1.5px var(--surface-card); pointer-events: none; }
 :root[data-theme="dark"] .app-phone .tab-badge-dot { box-shadow: 0 0 0 1.5px var(--bg); }
 
-/* toasts sit above the tab bar */
-.app-phone .toasts { bottom: calc(var(--ph-bottom) + 10px); }
-.app-phone.is-immersive .toasts { bottom: calc(var(--safe-bottom) + 96px); }
+/* toasts sit at the top safe area (portaled to body) so bottom action docks, detail sheets, and tab bars are never occluded */
+.app-phone .toasts { top: calc(var(--safe-top, 0px) + 10px); bottom: auto; }
+.app-phone.is-immersive .toasts { top: calc(var(--safe-top, 0px) + 10px); bottom: auto; }
 
 /* ---------- inset grouped list (iOS Settings) ---------- */
 .ph-sec { margin: 0; padding: 0 20px 7px; font-size: 13px; font-weight: 400; letter-spacing: .02em; color: var(--ph-gray); }

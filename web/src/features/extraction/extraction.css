@@ -186,6 +186,33 @@
   border-radius: var(--r-pill); border: 1px solid var(--line-strong);
   background: var(--bg); color: var(--text); font-size: 11px; font-weight: 500;
 }
+.ext-waiting-badge {
+  display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; height: 20px;
+  border-radius: var(--r-pill); border: 1px solid var(--line);
+  background: var(--surface-2, var(--bg)); color: var(--text-3); font-size: 11px; font-weight: 500;
+}
+.ext-stale-badge {
+  display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; height: 20px;
+  border-radius: var(--r-pill); border: 1px solid color-mix(in srgb, var(--terra) 35%, transparent);
+  background: var(--terra-soft); color: var(--terra-ink); font-size: 11px; font-weight: 600;
+}
+.ext-turn-banner {
+  margin: 6px 0 0;
+  padding: 7px 11px;
+  border-radius: 8px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.ext-turn-banner.is-waiting {
+  background: var(--surface-2, var(--bg));
+  color: var(--text-2);
+  border: 1px solid var(--line);
+}
+.ext-turn-banner.is-stale {
+  background: var(--terra-soft);
+  color: var(--terra-ink);
+  border: 1px solid color-mix(in srgb, var(--terra) 28%, transparent);
+}
 .ext-todo-list { display: flex; flex-direction: column; gap: 6px; }
 .ext-todo-chip {
   display: inline-flex; align-items: center; gap: 7px; text-align: left;
@@ -316,6 +343,7 @@
 .ext-acc-drawer-todos { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
 
 .ext-acc-report { display: flex; flex-direction: column; gap: 16px; min-width: 0; max-width: 100%; }
+.ext-acc-top-updates { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
 .ext-acc-sec { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .ext-acc-sec-h { font-size: 11.5px; font-weight: 500; color: var(--text-3); letter-spacing: .01em; }
 .ext-acc-prose {
@@ -394,7 +422,9 @@
 }
 .ext-acc-md a:hover { text-decoration-color: var(--text); }
 .ext-acc-md a[href^="aa-doc:"],
-.ext-acc-md a[href^="aa-worker:"] {
+.ext-acc-md a[href^="aa-worker:"],
+.ext-chat-bubble a[href^="aa-doc:"],
+.ext-chat-bubble a[href^="aa-worker:"] {
   display: inline;
   padding: 1px 6px;
   border-radius: 5px;
@@ -406,7 +436,9 @@
   text-underline-offset: 2px;
 }
 .ext-acc-md a[href^="aa-doc:"]:hover,
-.ext-acc-md a[href^="aa-worker:"]:hover {
+.ext-acc-md a[href^="aa-worker:"]:hover,
+.ext-chat-bubble a[href^="aa-doc:"]:hover,
+.ext-chat-bubble a[href^="aa-worker:"]:hover {
   background: color-mix(in srgb, var(--info) 16%, transparent);
   text-decoration-color: var(--info);
 }

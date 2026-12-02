@@ -4,7 +4,7 @@
 if (import.meta.env.VITE_AA_DEMO === 'force' || ((import.meta.env.DEV || import.meta.env.VITE_AA_DEMO === '1') && new URLSearchParams(location.search).has('aa-demo'))) {
   try {
     const cur = JSON.parse(localStorage.getItem('aa.settings.v1') ?? '{}')
-    localStorage.setItem('aa.settings.v1', JSON.stringify({ ...cur, onboardingDone: true, packApplied: true, lang: cur.lang ?? 'zh' }))
+    localStorage.setItem('aa.settings.v1', JSON.stringify({ ...cur, onboardingDone: true, guideDone: true, packApplied: true, lang: cur.lang ?? 'zh' }))
     if (!localStorage.getItem('aa.lang')) localStorage.setItem('aa.lang', 'zh')
   } catch { /* private mode */ }
 }

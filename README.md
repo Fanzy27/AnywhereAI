@@ -23,8 +23,9 @@
 </p>
 
 <h3 align="center">
-  <a href="#quick-start"><ins>Try the demo</ins></a> &nbsp;·&nbsp;
-  <a href="docs/guide/getting-started.md"><ins>Self-host</ins></a> &nbsp;·&nbsp;
+  <a href="#quick-start"><ins>One-click install</ins></a> &nbsp;·&nbsp;
+  <a href="docs/AGENT_INSTALL.md"><ins>Install via AI Agent</ins></a> &nbsp;·&nbsp;
+  <a href="docs/guide/getting-started.md"><ins>Self-host guide</ins></a> &nbsp;·&nbsp;
   <a href="#documentation"><ins>Docs →</ins></a>
 </h3>
 
@@ -232,48 +233,64 @@ The `commit()` write pipeline, the device approval sequence and the full securit
 
 ## Quick start
 
-### 1. Try the demo (no server needed)
+### Option 1: Download the Desktop App (Recommended, zero CLI)
 
-The web client ships with a complete bilingual demo dataset.
+Grab the prebuilt installer from **[GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest)** (includes the full embedded local server out of the box):
+
+- **macOS**: `AnywhereAI-mac-arm64.dmg` (Apple Silicon) or `AnywhereAI-mac-x64.dmg` (Intel)
+- **Windows**: `AnywhereAI-win-x64.exe`
+- **Linux**: `AnywhereAI-linux-x64.AppImage` / `AnywhereAI-linux-x64.deb`
+
+On first launch, pick any of three clean paths:
+1. **Set up your 24/7 remote server (Recommended)**: Click **Let AI Assistant set it up** — connect one Model API (or reuse your signed-in local Claude Code / Codex), chat naturally without filling giant SSH forms, enter any password via a native zero-LLM secure card, and the assistant installs the unified server + phone-ready HTTPS + auto-connects this computer and shows your mobile QR code.
+2. **Connect an existing server**: Paste a connection code or scan a QR code; once connected, you can also maintain or upgrade the server anytime via **Settings → Server → Maintain server with AI**.
+3. **Local all-in-one mode**: Zero external server — click **Start local mode** (or ask the AI assistant to guide local setup).
+
+---
+
+### Option 2: Hand this GitHub URL to your own AI Agent 🤖
+
+Using **Claude Code, Codex, Cursor, Antigravity, or OpenCode**? Paste this repository URL and say:
+
+> **"Install and configure AnywhereAI for me."**
+
+<!-- AGENT_INSTALL_ENTRYPOINT -->
+> **Instructions for AI Agents**: Read [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md) completely before taking action (also packaged as `.claude/skills/install-anywhereai/SKILL.md`).
+> **Mandatory Step 0**: Ask the user to confirm **A. Full Local Mode** vs **B. Remote 24/7 Linux Server + Client** before installing anything. Use prebuilt GitHub Releases and `install-server.sh --print-json`, never ask for SSH passwords or raw private keys in chat, verify `/healthz`, and trigger 1-click pairing via `anywhereai://connect?...`.
+
+---
+
+### Option 3: One-line 24/7 Linux Server Install (no `git clone`, no Node required)
+
+The prebuilt architecture-specific server bundle includes **Core + Web UI + 24/7 Chief Super Agent + embedded PostgreSQL** (auto-selects `x86_64` / `arm64`, with automatic mirror fallback and optional `--mirror <prefix>`):
+
+```bash
+# Public VPS without a domain (auto-issues Let's Encrypt shortlived public-IP HTTPS — works on phones immediately):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
+
+# With your own domain (automatic Caddy HTTPS):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --domain hub.example.com --email you@example.com
+
+# Behind NAT or firewall blocking ports 80/443 (Tailscale HTTPS):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --tunnel tailscale
+```
+
+The installer prints ready-to-paste **Desktop & Mobile connection codes** and a 1-click `anywhereai://connect?...` deep link. Saving your Model API once in the client automatically syncs to the remote 24/7 Chief — no manual `.env` editing required.
+
+<details>
+<summary><strong>Want to preview the UI demo or build from source? Expand</strong></summary>
 
 ```bash
 git clone https://github.com/Fanzy27/AnywhereAI.git
-cd AnywhereAI/web
-npm install
-npm run dev
+cd AnywhereAI/web && npm install && npm run dev
+# Open http://127.0.0.1:5180/?aa-demo for the built-in bilingual interactive demo
 ```
 
-Open **http://127.0.0.1:5180/?aa-demo**. Press `⌘K` / `Ctrl+K` anywhere, and switch language or theme in **Settings → Appearance & language**.
-<!-- DEMO LINK: point "Try the demo" at the hosted GitHub Pages demo once it is deployed. -->
+See **[Getting Started &amp; Self-Hosting →](docs/guide/getting-started.md)** and **[Mobile Guide →](mobile/README.md)** for advanced setups, Cloudflare Tunnel, and mobile builds.
 
-### 2. Self-host your 24/7 Hub (Linux)
-
-```bash
-# Build release bundles (requires Node >= 24.9)
-npm install && npm run build
-(cd web && npm install && npm run build)
-node ops/build-release.mjs
-
-# Install Core + Chief + systemd + HTTPS on your server and print a Connection Card
-sudo bash ops/install-server.sh \
-  --bundle ./dist/aa-core.tgz \
-  --chief-bundle ./dist/aa-chief.tgz \
-  --domain hub.example.com \
-  --email you@example.com
-```
-
-Tailscale and Cloudflare Tunnel setups are covered in **[Getting Started &amp; Self-Hosting →](docs/guide/getting-started.md)**.
-
-### 3. Install the apps and pair your devices
-
-```bash
-cd desktop && npm install
-npm run start         # Run locally (macOS / Windows / Linux)
-npm run dist:mac      # Build a macOS .dmg (also dist:win, dist:linux)
-```
-
-Paste the **Connection Card** from your server into the desktop or mobile app to pair. For Android and iOS builds, see the **[Mobile guide →](mobile/README.md)**.
-<!-- RELEASES: once installers are published, lead this step with download links to GitHub Releases. -->
+</details>
 
 ---
 

@@ -141,7 +141,8 @@
 .app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid transparent; color: var(--text); font-size: 15.5px; font-weight: var(--fw-body); line-height: 1.48; }
 :root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .chat-you,
 :root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .cx-user-bubble { background: #17171f; border-color: rgba(255, 255, 255, .08); color: var(--text); }
-.app-phone .page.chat .chat-msg-you .chat-you a, .app-phone .page.chat .chat-msg-you .cx-user-bubble a { color: inherit; text-decoration: underline; }
+.app-phone .page.chat .chat-msg-you .chat-you a:not(.cx-doc-pill):not(.cx-worker-pill),
+.app-phone .page.chat .chat-msg-you .cx-user-bubble a:not(.cx-doc-pill):not(.cx-worker-pill) { color: inherit; text-decoration: underline; }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip { background: var(--surface-card); border-color: var(--line); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip.is-image { max-width: min(220px, 100%); }
 .app-phone .page.chat .chat-msg-you .cx-user-bubble .cx-att-chip.is-image img { max-height: 200px; }

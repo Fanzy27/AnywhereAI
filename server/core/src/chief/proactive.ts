@@ -10,6 +10,8 @@ import type { Rules } from './rules.ts'
 import type { WatchersService } from './watchers.ts'
 import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
+import type { Notifications } from '../notifications/service.ts'
+import { sweepStaleAcceptances } from '../proposals/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
@@ -178,10 +180,11 @@ export class ProactiveScheduler {
   private readonly watchers: WatchersService | undefined
   private readonly reports: PeriodicReportRunner | undefined
   private readonly push: PushService | undefined
+  private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; push?: PushService; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.push = o.push; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -214,6 +217,16 @@ export class ProactiveScheduler {
       await this.calendarTick(tz, settings)
       if (this.stopped) return
       await this.approvalTick(settings)
+      if (this.stopped) return
+      await sweepStaleAcceptances(
+        {
+          db: this.db,
+          ...(this.notifications ? { notifications: this.notifications } : {}),
+          ...(this.policy ? { proactivity: this.policy } : {}),
+          log: this.log,
+        },
+        this.now(),
+      )
       if (this.stopped) return
       await this.taskStallTick(settings)
       if (this.stopped) return

@@ -78,6 +78,8 @@ export interface Prefs {
   importMap: Record<string, DocType>
   archiveCleared: boolean
   onboardingDone: boolean
+  /** Whether the post-setup interactive feature guide has been completed or dismissed. */
+  guideDone: boolean
   /** Non-secret draft; an interrupted installation resumes at this step. */
   setup: {
     version: number
@@ -144,6 +146,7 @@ export const defaults: Prefs = {
   importMap: { Projects: 'project', Daily: 'daily', People: 'person', Papers: 'paper', Misc: 'note' },
   archiveCleared: false,
   onboardingDone: false,
+  guideDone: false,
   setup: {
     version: 4,
     step: 1,
@@ -167,7 +170,9 @@ declare global {interface Window {aaPreferences?: {get(): string|null;set(v:stri
 const readPrefs = () => window.aaPreferences ? window.aaPreferences.get() : localStorage.getItem(KEY)
 const load = (): Prefs => {
   try {
-    const p = { ...defaults, ...JSON.parse(readPrefs() || '{}') } as Prefs
+    const raw = JSON.parse(readPrefs() || '{}') as Partial<Prefs>
+    const p = { ...defaults, ...raw } as Prefs
+    p.guideDone = typeof raw.guideDone === 'boolean' ? raw.guideDone : Boolean(p.onboardingDone)
     p.setup = { ...defaults.setup, ...p.setup }
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack

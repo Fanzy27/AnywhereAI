@@ -25,9 +25,11 @@ import { BrowserService } from '../browser/service.ts'
 import { McpServer } from './mcp.ts'
 import { completeDispatches, recoverDispatches } from './receipts.ts'
 import { hasMatchingDispatchReceipt, reportUserTurnToSupervisor } from './user-turn-report.ts'
+import { ChiefModelConfigStore } from './model-config.ts'
 
 export class ChiefService {
   readonly digest: DigestService
+  readonly modelConfig: ChiefModelConfigStore
   readonly ledger: MessageLedger
   readonly tasks: TaskService
   readonly events: ChiefEvents
@@ -82,6 +84,7 @@ export class ChiefService {
     })
     this.ledger = new MessageLedger(o.hub.db, this.now)
     this.tasks = new TaskService(o.hub.db, this.now)
+    this.modelConfig = new ChiefModelConfigStore(o.hub.db, o.vault, this.now)
     this.digest = new DigestService({
       db: o.hub.db, log: o.log, store: o.hub.store, tokenize: o.tokenize, summarizer: o.summarizer, now: o.now,
       cfg: o.cfg, vault: o.vault, embedder: o.embedder, pgvectorEnabled: o.cfg.AA_PGVECTOR, llmFetch: o.llmFetch,

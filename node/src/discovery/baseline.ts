@@ -1,22 +1,15 @@
 /**
- * Persistent first-install & per-agent watermark for external session auto-sync.
+ * Persistent registry for manual-import-only external session synchronization.
  *
  * Product rules:
- *  - On first install (no baseline file yet) OR the first time a specific agent is enabled on a device
- *    (or re-enabled after disconnect), record all pre-existing unowned external sessions for that agent
- *    as `ignored` so they are NOT auto-imported into projects/sidebar (the user can selectively import
- *    them via `node.session.discover` / `POST /api/v1/sessions/import`).
- *  - After an agent's baseline (`agents[agentId].addedAt`) is established:
- *      1. Pre-existing `ignored` sessions (including user-archived sessions) NEVER auto-import, even if
- *         they later receive new turns externally; only explicit manual import (`markImported`) or
- *         device ownership (`ownedRefs`) brings them into sync.
- *      2. Any brand-new external session created after agent import (`createdAt > agentAddedAt`, or
- *         `lastAt > agentAddedAt` when `createdAt` is unavailable) is auto-synced.
- *      3. Any already-synced session (manually imported or post-import auto-synced) that receives newer
- *         turns (`lastAt > synced.lastAt`) is re-synced so the Hub pulls incremental updates.
- *      4. Any newly encountered historical session (`createdAt <= agentAddedAt`, or `lastAt <= agentAddedAt`
- *         when `createdAt` is unavailable — e.g. beyond an earlier scan cap) is silently recorded in
- *         `ignored` and never auto-imported.
+ *  - Brand-new and pre-existing external sessions created in desktop apps / CLIs (Antigravity Desktop,
+ *    Claude Desktop/CLI, Codex Desktop/CLI, Cursor, OpenCode, CodeBuddy, remote SSH hosts, etc.) are
+ *    NEVER auto-imported into AnywhereAI. Users explicitly choose sessions to import via
+ *    `node.session.discover` / `POST /api/v1/sessions/import`.
+ *  - Once a session has been manually imported (`markImported`) or explicitly committed (`commitSynced`),
+ *    subsequent scans only re-sync THAT session when newer external turns arrive (`lastAt > synced.lastAt`).
+ *  - Archiving an imported session (`markArchived`) removes it from `synced` and records it in `ignored`
+ *    so subsequent scans never resurrect it.
  */
 import { z } from 'zod'
 import { readJsonFile, writeFileAtomic } from '../fsutil.ts'
@@ -110,6 +103,10 @@ export class DiscoveryBaselineStore {
 
   syncedLastAt(agentId: string, engineRef: string): number | undefined {
     return this.state?.synced[baselineKey(agentId, engineRef)]?.lastAt
+  }
+
+  hasSyncedSessions(): boolean {
+    return this.state !== undefined && Object.keys(this.state.synced).length > 0
   }
 
   /**
@@ -207,33 +204,14 @@ export class DiscoveryBaselineStore {
 
       const syn = this.state.synced[key]
       if (syn !== undefined) {
-        // Already manually imported or auto-synced earlier: re-sync when newer turns arrive.
+        // Already manually imported earlier: re-sync when newer turns arrive.
         if (ts > syn.lastAt) {
           toSync.push(item)
         }
         continue
       }
 
-      // Never-seen session for an already-initialized agent: auto-import ONLY if created after that agent was added.
-      const agentWatermark = agents[item.agentId]?.addedAt ?? this.state.installedAt
-      const createdTs = item.createdAt !== undefined && Number.isFinite(item.createdAt) && item.createdAt > 0
-        ? Math.round(item.createdAt)
-        : undefined
-      // Tolerate integer-second `createdAt` (e.g. SQLite unix seconds) falling in the exact same second as `agentWatermark`
-      // when `lastAt` has already advanced past `agentWatermark`.
-      const isSameSecTruncatedNew = createdTs !== undefined
-        && createdTs % 1_000 === 0
-        && createdTs === Math.floor(agentWatermark / 1_000) * 1_000
-        && ts > agentWatermark
-      const isNewAfterImport = createdTs !== undefined
-        ? (createdTs > agentWatermark || isSameSecTruncatedNew)
-        : ts > agentWatermark
-      if (isNewAfterImport) {
-        toSync.push(item)
-      } else {
-        this.state.ignored[key] = { lastAt: ts }
-        dirty = true
-      }
+      // Manual-import-only policy: never auto-import unseen external sessions (neither pre-existing nor newly created).
     }
 
     if (dirty) this.save()
@@ -267,15 +245,19 @@ export class DiscoveryBaselineStore {
     if (dirty) this.save()
   }
 
-  /** Record a manually imported or opened external session so it is no longer treated as pre-existing ignored. */
+  /** Record a manually imported or opened external session so incremental sync tracks it. */
   markImported(agentId: string, engineRef: string, lastAt?: number): void {
     if (!agentId || !engineRef) return
+    const key = baselineKey(agentId, engineRef)
+    const ts = Math.max(0, Math.round(lastAt ?? Date.now()))
     if (this.state === undefined) {
-      // Do not prematurely initialize the full baseline before the first discovery scan; just wait for init.
+      // Create minimal state without marking any agent initialized in `agents`, so manual imports
+      // performed before the first discovery pass (or while autoSync is off) are never lost.
+      this.state = { version: 1, installedAt: Date.now(), agents: {}, ignored: {}, synced: { [key]: { lastAt: ts } } }
+      this.save()
       return
     }
     const { migrated } = this.ensureAgentsMap()
-    const key = baselineKey(agentId, engineRef)
     let dirty = migrated
     if (key in this.state.ignored) {
       delete this.state.ignored[key]
@@ -283,9 +265,7 @@ export class DiscoveryBaselineStore {
     }
     // Do NOT prematurely mark `agentId` initialized in `agents` here: if the user manually imports one
     // session right after connecting a new agent (before its first `evaluate()` pass completes), the first
-    // discovery scan must still snapshot all other pre-existing sessions for `agentId` as `ignored` while
-    // preserving this `synced[key]` entry.
-    const ts = Math.max(0, Math.round(lastAt ?? Date.now()))
+    // discovery scan still records the agent's baseline while preserving this `synced[key]` entry.
     const prev = this.state.synced[key]
     if (prev === undefined || ts > prev.lastAt) {
       this.state.synced[key] = { lastAt: ts }

@@ -1853,6 +1853,215 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   overflow-wrap: anywhere;
 }
 
+.server-advanced-fold {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 14px;
+  background: var(--surface);
+}
+
+/* Inline 30s Quick API Modal & Conversational Bootstrap Setup Agent */
+.setup-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(15, 15, 15, 0.45);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.setup-modal-card {
+  width: min(560px, 100%);
+  max-height: min(86vh, 720px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.setup-modal-card.is-chat {
+  width: min(680px, 100%);
+  height: min(84vh, 740px);
+}
+.setup-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.setup-modal-body {
+  padding: 16px 18px;
+  overflow: auto;
+}
+.quick-api-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.quick-api-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.quick-api-chip.is-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  color: var(--accent);
+}
+.quick-api-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.quick-api-cli-bar {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bs-feed {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bs-bubble {
+  max-width: 88%;
+  padding: 10px 13px;
+  border-radius: 12px;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bs-bubble.is-ai {
+  align-self: flex-start;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+.bs-bubble.is-user {
+  align-self: flex-end;
+  background: var(--accent);
+  color: #fff;
+}
+.bs-tool-pill {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.bs-tool-pill.is-ok {
+  border-color: color-mix(in srgb, var(--ok, #266b44) 40%, var(--line));
+}
+.bs-tool-pill.is-fail {
+  border-color: color-mix(in srgb, var(--danger, #c0392b) 45%, var(--line));
+}
+.bs-tool-pill code {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.bs-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bs-secret-card {
+  border-color: var(--accent);
+}
+.bs-card-done,
+.bs-card-muted {
+  flex-direction: row;
+  align-items: center;
+  padding: 8px 12px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.bs-confirm-card {
+  border-color: var(--accent);
+}
+.bs-action-list,
+.bs-warn-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.bs-warn-list {
+  color: var(--warn, #b45309);
+}
+.bs-connected-card {
+  border-color: var(--ok, #266b44);
+  background: color-mix(in srgb, var(--ok, #266b44) 6%, var(--surface));
+}
+.bs-url-code {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.bs-qr-row {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.bs-qr-img {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fff;
+  padding: 4px;
+}
+.bs-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.bs-composer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 12px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
 
 
 

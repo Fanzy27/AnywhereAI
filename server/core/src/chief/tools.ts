@@ -582,14 +582,14 @@ export class ToolRouter {
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
       t('session_archive', 'Archive a session (user-started sessions require inbox confirmation).', 'act',
         z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
-      t('review_request', 'Send a durable plain-language acceptance card to the user inbox. Pass `todo` (td_* or list) when completing Vault todos — user acceptance automatically marks linked todos `- [x]` (the ONLY legal way for Bots to complete todos). Attach deliverables via `docs`, `files` (non-code outputs), `links`, and `images`. Pass `card` (acc_*) + `reply` to respond to user follow-ups in place.', 'act',
+      t('review_request', 'Send or update an inbox acceptance card. Updates/fixes/follow-ups MUST pass `card` (acc_*) + `reply` in place—NEVER open a second card until the prior one is accepted/rejected. Bind `todo` (td_*) by default (only way Bots complete todos; omit only if none exists; max 1 pending card/todo across all roles). Attach `docs`/`files`/`links`/`images`.', 'act',
         z.object({
-          card: Id.optional().describe('Existing pending card ID (acc_*) to reply to / update in place'),
+          card: Id.optional().describe('Existing pending card ID (acc_*) — required for updates/replies in place'),
           reply: z.string().trim().min(1).max(4_000).optional().describe('Conversational reply in the card thread'),
           todo: z.union([
             Id,
             z.array(z.union([Id, z.object({ id: Id, doc_path: z.string().trim().min(1).max(400).optional() }).strict()])).max(20),
-          ]).optional().describe('Vault todo ID (td_*) or list of todo IDs auto-marked done when accepted'),
+          ]).optional().describe('Vault todo ID (td_*) or list (bind by default; max 1 pending card/todo; auto-done on accept)'),
           title: z.string().trim().min(1).max(300).optional().describe('Plain-language title (required on new card)'),
           context: z.string().trim().min(1).max(8_000).optional().describe('Background, goal, and what was done'),
           criteria: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria'),
@@ -4818,7 +4818,7 @@ export class ToolRouter {
           ...(rawSessionId !== undefined ? { sessionId: rawSessionId } : {}),
         },
         this.now(),
-        { push: this.hub.push },
+        { push: this.hub.push, notifications: this.hub.notifications, ownerAgentId: owner.ownerAgentId, isProjectBot: Boolean(scope) },
       )
       if (!updated) throw new ProtocolError('E_CONFLICT', 'acceptance card is no longer pending')
       const warnList = [
@@ -4936,7 +4936,7 @@ export class ToolRouter {
         idempotencyKey,
       },
       at,
-      { push: this.hub.push },
+      { push: this.hub.push, isProjectBot: Boolean(scope) },
     )
 
     if (created) {
@@ -4958,12 +4958,16 @@ export class ToolRouter {
       ...resolvedFiles.oversizedWarnings,
     ]
     const warnings = warnList.length > 0 ? warnList : undefined
+    const hint = resolvedTodos.todos.length > 0
+      ? `后续如有补改动、补充说明或用户追问，请直接调用 review_request(card="${acceptance.id}", reply="...", result="...") 在原卡上回复更新，严禁为同一事项或同一待办新开第二张验收卡。`
+      : `当前验收卡未绑定待办（确无对应待办时可保持不绑；若有对应待办，建议调用 review_request(card="${acceptance.id}", todo="td_xxx", reply="...") 补绑以便验收通过后自动勾选）。后续有更新请直接传 card="${acceptance.id}" 在原卡上回复更新，严禁新开第二张验收卡。`
 
     return {
       acceptance_id: acceptance.id,
       acceptance,
       created,
       ...(resolvedTodos.todos.length > 0 ? { linked_todos: resolvedTodos.todos } : {}),
+      hint,
       ...(warnings ? { warnings } : {}),
       ...(task ? { task: task.id, state: task.state } : {}),
     }
@@ -5084,7 +5088,7 @@ export class ToolRouter {
           ...(rawSessionId !== undefined ? { sessionId: rawSessionId } : {}),
         },
         this.now(),
-        { push: this.hub.push },
+        { push: this.hub.push, notifications: this.hub.notifications },
       )
       if (!updated) throw new ProtocolError('E_CONFLICT', 'inbox request card is no longer pending')
       return { card_id: updated.id, acceptance_id: updated.id, card: updated, updated: true }

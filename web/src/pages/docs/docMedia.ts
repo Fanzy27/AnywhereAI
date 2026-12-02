@@ -278,6 +278,45 @@ export function findHtmlLocalImgRefs(html: string, docPath?: string): string[] {
   return out
 }
 
+/**
+ * Strict Content-Security-Policy enforced on sandboxed HTML previews (both via HTTP header on `/html-sandbox.html`
+ * and via injected `<meta>` tag so Web, Mobile Capacitor, and Desktop Electron all enforce the exact same boundary):
+ * - Interactive inline scripts, canvas/SVG charts, and local data/blob assets run cleanly.
+ * - ALL network requests (`connect-src 'none'`), external scripts/styles/images, nested iframes, plugins,
+ *   `<base>` hijacking, and form submissions are strictly blocked.
+ */
+export const HTML_SANDBOX_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+
+const HTML_BASE_TAG_RE = /<base\b[^>]*>/gi
+const HTML_META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*>/gi
+const HTML_META_CSP_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi
+
+/**
+ * Prepare an HTML document for isolated sandbox preview without mutating the source document:
+ * 1. Rewrites external HTTP(S) `<a>` tags to open in a new tab (`target="_blank" rel="noopener noreferrer"`).
+ * 2. Inlines resolved local/vault/attachment `<img src>` references as `data:` URIs.
+ * 3. Strips `<base>` and `<meta http-equiv="refresh">` tags, and prepends our strict CSP `<meta>` + scroll containment style.
+ */
+export function hardenHtmlForSandbox(html: string, resolvedImgs?: ReadonlyMap<string, string>): string {
+  const withLinks = rewriteHtmlExternalLinks(html)
+  const withImgs = resolvedImgs && resolvedImgs.size > 0 ? inlineHtmlImgDataUrls(withLinks, resolvedImgs) : withLinks
+  const stripped = withImgs
+    .replace(HTML_BASE_TAG_RE, '')
+    .replace(HTML_META_REFRESH_RE, '')
+    .replace(HTML_META_CSP_RE, '')
+  const headInject =
+    `<meta http-equiv="Content-Security-Policy" content="${HTML_SANDBOX_CSP}" />` +
+    `<style data-aa-sandbox-perf>html{overscroll-behavior:contain;}</style>`
+  if (/<head\b[^>]*>/i.test(stripped)) {
+    return stripped.replace(/<head\b[^>]*>/i, (m) => `${m}\n${headInject}`)
+  }
+  if (/<html\b[^>]*>/i.test(stripped)) {
+    return stripped.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${headInject}</head>`)
+  }
+  return `<!doctype html><html><head><meta charset="UTF-8" />${headInject}</head><body>${stripped}</body></html>`
+}
+
 /** Replace local `<img src="...">` attribute values with resolved `data:` URLs for sandboxed `srcDoc` preview. */
 export function inlineHtmlImgDataUrls(html: string, replacements: ReadonlyMap<string, string>): string {
   if (replacements.size === 0) return html

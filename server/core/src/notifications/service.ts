@@ -8,7 +8,7 @@ export interface NotificationView { id: number; kind: string; title: string; bod
 export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number; dedupeKey?: string; bypassQuiet?: boolean }
 
 const PUSH_NOTIFICATION_KINDS = new Set([
-  'task_review', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
+  'task_review', 'acceptance_stale', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
   'approval_waiting', 'agent_stuck', 'task_stall',
   'morning_brief', 'evening_brief', 'daily_digest', 'weekly_review', 'monthly_review', 'report_handoff', 'quiet_digest',
 ])
@@ -21,10 +21,21 @@ const encodeDocHash = (path: string): string => `#/docs/${encodeURIComponent(pat
 
 export function mapPushNotification(n: Pick<CreateNotification, 'kind' | 'ref'>): { kind: WebPushKind; url: string } {
   const ref = n.ref?.trim() ?? ''
-  if (ref.startsWith('#/')) return { kind: n.kind === 'task_review' ? 'task_review' : n.kind === 'reminder_due' ? 'reminder_due' : n.kind === 'approval_waiting' ? 'waiting_user' : 'notice', url: ref }
+  if (ref.startsWith('#/')) {
+    return {
+      kind: n.kind === 'task_review' || n.kind === 'acceptance_stale'
+        ? 'task_review'
+        : n.kind === 'reminder_due'
+          ? 'reminder_due'
+          : n.kind === 'approval_waiting'
+            ? 'waiting_user'
+            : 'notice',
+      url: ref,
+    }
+  }
   const docUrl = ref.startsWith('doc:') && ref.length > 4 ? encodeDocHash(ref.slice(4)) : undefined
   const chatUrl = ref === 'se_chief' || ref.startsWith('ses_') ? `#/chat/${encodeURIComponent(ref)}` : undefined
-  if (n.kind === 'task_review') return { kind: 'task_review', url: '#/inbox' }
+  if (n.kind === 'task_review' || n.kind === 'acceptance_stale') return { kind: 'task_review', url: '#/inbox' }
   if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? chatUrl ?? '#/today' }
   if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: docUrl ?? '#/today' }
   if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: chatUrl ?? '#/inbox' }
@@ -109,6 +120,22 @@ export class Notifications {
   }
   async readAll(): Promise<number> {
     const r = await this.db.query(`UPDATE user_notifications SET read_at=$1 WHERE read_at IS NULL AND dismissed_at IS NULL`, [this.now()])
+    const count = r.rowCount ?? 0
+    if (count > 0) inboxBus.emit()
+    return count
+  }
+  async markReadByRef(ref: string, kinds?: readonly string[]): Promise<number> {
+    const clean = ref.trim()
+    if (!clean) return 0
+    const r = kinds && kinds.length > 0
+      ? await this.db.query(
+          `UPDATE user_notifications SET read_at = $1 WHERE ref = $2 AND kind = ANY($3::text[]) AND read_at IS NULL AND dismissed_at IS NULL`,
+          [this.now(), clean, [...kinds]],
+        )
+      : await this.db.query(
+          `UPDATE user_notifications SET read_at = $1 WHERE ref = $2 AND read_at IS NULL AND dismissed_at IS NULL`,
+          [this.now(), clean],
+        )
     const count = r.rowCount ?? 0
     if (count > 0) inboxBus.emit()
     return count

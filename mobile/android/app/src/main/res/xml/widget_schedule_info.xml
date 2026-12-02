@@ -3,6 +3,7 @@
     android:configure="app.anywhereai.mobile.widget.WidgetConfigActivity"
     android:description="@string/widget_schedule_desc"
     android:initialLayout="@layout/widget_anywhere"
+    android:previewImage="@drawable/widget_preview_schedule"
     android:minWidth="250dp"
     android:minHeight="110dp"
     android:minResizeWidth="180dp"

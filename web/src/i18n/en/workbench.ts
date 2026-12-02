@@ -46,6 +46,8 @@ export default {
   "wb.preview.copyPath": "Copy path",
   "wb.preview.zoomIn": "Zoom in",
   "wb.preview.zoomOut": "Zoom out",
+  "wb.preview.zoomReset": "Reset zoom (100%)",
+  "wb.preview.zoomLabel": "Page zoom",
   "wb.preview.fitWidth": "Fit to width",
   "wb.preview.fitView": "Fit to view",
   "wb.preview.fitLabel": "Fit",

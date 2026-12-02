@@ -278,3 +278,33 @@ test('chief, project-bot, and subordinate-bot contracts forbid paraphrasing degr
     assert.ok(prompt.includes('严禁'), `${label} contract must strictly forbid paraphrasing digest as live answer`)
   }
 })
+
+test('all card-issuing roles (chief, project-bot, subordinate-bot) enforce in-place updates, default todo binding, 1-pending-card-per-todo, and closed-card exception', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const projectBot = mod.projectBotContract('/srv/vault', { name: 'AnywhereAI', rootPath: '/repo', docPath: 'projects/anywhereai' })
+  const subordinate = mod.platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '专员' })
+  for (const [label, prompt] of [['chief', chief], ['project-bot', projectBot], ['subordinate-bot', subordinate]] as const) {
+    for (const needle of [
+      '原卡更新铁律',
+      '补改动、补充说明',
+      '追加新要求',
+      '必须把更新回复到原审批卡上',
+      '另起新卡',
+      'card="acc_xxx"',
+      '仅当原卡已被用户通过或驳回（已结）',
+      '尽量绑定对应待办',
+      '确实没有对应待办时才允许不绑',
+      '同一条待办同一时间只能绑定一张未结验收卡',
+    ]) {
+      assert.ok(prompt.includes(needle), `${label} contract missing card/todo rule: ${needle}`)
+    }
+  }
+  // Non-card-issuing roles should not receive review_request card rules
+  for (const [label, prompt] of [
+    ['monitor', mod.platformContract('/srv/vault', 'monitor')],
+    ['reporter', mod.platformContract('/srv/vault', 'reporter')],
+    ['agent', mod.platformContract('/srv/vault', 'agent')],
+  ] as const) {
+    assert.ok(!prompt.includes('同一条待办同一时间只能绑定一张未结验收卡'), `${label} should not receive card-issuing rules`)
+  }
+})

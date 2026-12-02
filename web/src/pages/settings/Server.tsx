@@ -14,6 +14,8 @@ import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode,
 import { checkServer, setupValue } from '../../lib/setup'
 import { AgentSetupChat } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
+import { QuickApiModal } from './QuickApiModal'
+import { SetupAgentModal } from './SetupAgentModal'
 
 type CheckState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'ok'; devices: number; latencyMs?: number } | { kind: 'fail'; code: string; step: 'health' | 'auth' }
 
@@ -60,6 +62,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [browserStatus, setBrowserStatus] = useState<{ profileDir: string; cookies: { domain: string; count: number }[]; tabs: { tab: string; title: string; url: string }[] } | null>(null)
   const [browserBusy, setBrowserBusy] = useState(false)
   const [cookieJson, setCookieJson] = useState('')
+  const [chiefModelState, setChiefModelState] = useState<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean } | null>(null)
+  const [syncingChief, setSyncingChief] = useState(false)
+  const [desktopModelReady, setDesktopModelReady] = useState(false)
+  const [manageQuickApiOpen, setManageQuickApiOpen] = useState(false)
+  const [manageAgentOpen, setManageAgentOpen] = useState(false)
+  const [manageEngine, setManageEngine] = useState<'api' | 'cli'>('api')
+  const [manageCliId, setManageCliId] = useState<'claude' | 'codex'>('claude')
+  const [localBusy, setLocalBusy] = useState(false)
   const abort = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -70,10 +80,72 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     if (!window.aaSetup) return
     let alive = true
     void window.aaSetup.status().then((r) => {
-      if (alive && r.ok) setPublicUrl(r.value.serverUrl)
+      if (!alive || !r.ok) return
+      setPublicUrl(r.value.serverUrl)
+      setDesktopModelReady(Boolean(r.value.model?.configured))
     }).catch(() => undefined)
     return () => { alive = false }
   }, [hub?.url])
+
+  useEffect(() => {
+    if (!hub) { setChiefModelState(null); return }
+    let alive = true
+    void hubClient.get<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean }>('/api/v1/server/chief-model')
+      .then((res) => { if (alive) setChiefModelState(res) })
+      .catch(() => { if (alive) setChiefModelState(null) })
+    return () => { alive = false }
+  }, [hub?.url, hub?.token])
+
+  const syncChiefModelNow = async () => {
+    if (!window.aaSetup?.syncModelToServer || syncingChief) return
+    setSyncingChief(true)
+    try {
+      const res = await setupValue(window.aaSetup.syncModelToServer())
+      if (res.synced) {
+        toast(t('live.server.chiefSyncedOk'), { tone: 'ok' })
+        const next = await hubClient.get<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean }>('/api/v1/server/chief-model').catch(() => null)
+        if (next) setChiefModelState(next)
+      } else {
+        toast(t('live.server.chiefSyncNeedModel'), { tone: 'danger' })
+      }
+    } catch {
+      toast(t('live.err.E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setSyncingChief(false)
+    }
+  }
+
+  const startLocalMode = async () => {
+    if (!window.aaSetup?.startLocal || localBusy) return
+    setLocalBusy(true)
+    try {
+      const started = await setupValue(window.aaSetup.startLocal())
+      const checked = await checkServer(started.hub)
+      docSync.reset()
+      setHub(checked.hub)
+      setUrl(checked.hub.url)
+      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
+      toast(t('live.server.join.ok'), { tone: 'ok' })
+    } catch (e) {
+      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED')
+      toast(errText(t, code), { tone: 'danger' })
+    } finally {
+      setLocalBusy(false)
+    }
+  }
+
+  const openManageAgent = () => {
+    if (!window.aaSetup?.bootstrapStart) {
+      setDeployOpen(true)
+      return
+    }
+    if (desktopModelReady) {
+      setManageEngine('api')
+      setManageAgentOpen(true)
+    } else {
+      setManageQuickApiOpen(true)
+    }
+  }
 
   const loadBrowser = async () => {
     try {
@@ -213,15 +285,73 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               ? <code className="settings-conn-url">{hubDisplayUrl}</code>
               : <p className="settings-hint">{t('live.server.offHint')}</p>}
           </div>
-          {hub && (
+          {hub ? (
             <div className="row gap-2 wrap">
+              {window.aaSetup && (
+                <Button size="sm" variant="primary" icon={AiMark} onClick={openManageAgent}>
+                  {t('live.server.manageWithAgent')}
+                </Button>
+              )}
               <Button size="sm" icon={RefreshCw} disabled={check.kind === 'busy'} onClick={() => void test(hub)}>
                 {check.kind === 'busy' ? t('live.server.testing') : t('live.server.test')}
               </Button>
               <Button size="sm" variant="ghost" icon={Unplug} onClick={disconnect}>{t('live.server.disconnect')}</Button>
             </div>
-          )}
+          ) : window.aaSetup ? (
+            <div className="row gap-2 wrap">
+              <Button size="sm" variant="secondary" disabled={localBusy} onClick={() => void startLocalMode()}>
+                {localBusy ? t('first.busy') : t('first.server.start')}
+              </Button>
+            </div>
+          ) : null}
         </div>
+        {hub && chiefModelState && (
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center', paddingTop: 6 }}>
+            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+              <Pill tone={chiefModelState.chiefOnline ? 'ok' : undefined}>
+                {chiefModelState.chiefOnline ? t('live.server.chiefOnline') : t('live.server.chiefStandby')}
+              </Pill>
+              <span className="settings-hint">
+                {chiefModelState.configured && chiefModelState.primaryModel
+                  ? t('live.server.chiefModelInfo', { model: chiefModelState.primaryModel })
+                  : t('live.server.chiefModelMissing')}
+              </span>
+            </div>
+            {window.aaSetup?.syncModelToServer && desktopModelReady && !chiefModelState.configured && (
+              <Button size="sm" variant="secondary" disabled={syncingChief} onClick={() => void syncChiefModelNow()}>
+                {syncingChief ? t('first.busy') : t('live.server.syncChiefBtn')}
+              </Button>
+            )}
+          </div>
+        )}
+        <QuickApiModal
+          open={manageQuickApiOpen}
+          onClose={() => setManageQuickApiOpen(false)}
+          onReadyApi={() => {
+            setDesktopModelReady(true)
+            setManageQuickApiOpen(false)
+            setManageEngine('api')
+            setManageAgentOpen(true)
+          }}
+          onUseLocalCli={(cliId) => {
+            setManageQuickApiOpen(false)
+            setManageEngine('cli')
+            setManageCliId(cliId)
+            setManageAgentOpen(true)
+          }}
+        />
+        <SetupAgentModal
+          open={manageAgentOpen}
+          mode="manage-server"
+          engine={manageEngine}
+          cliId={manageCliId}
+          onClose={() => setManageAgentOpen(false)}
+          onConnected={(nextHub) => {
+            setHub(nextHub)
+            setUrl(nextHub.url)
+            toast(t('live.server.join.ok'), { tone: 'ok' })
+          }}
+        />
         {check.kind !== 'idle' && (
           <div role="status" aria-live="polite" className={cx('settings-conn-check', check.kind === 'ok' && 'is-ok', check.kind === 'fail' && 'is-bad')}>
             {check.kind === 'busy' && t('live.server.testing')}

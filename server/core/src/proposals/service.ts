@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto'
 import { applyTodoPatch, parseTodos } from '@anywhereai/docs'
 import {
+  ProtocolError,
   ProposalTarget,
   type Acceptance,
   type AcceptanceCompletedTodo,
@@ -15,6 +16,7 @@ import {
   type AcceptanceImage,
   type AcceptanceReply,
   type AcceptanceTodoLink,
+  type AcceptanceTurnState,
   type AcceptanceUrlLink,
   type AssessmentDraft as Assessment,
   type BlockerKind,
@@ -24,16 +26,22 @@ import {
   type Proposal,
   type SideEffect,
 } from '@anywhereai/protocol'
-import type { Db } from '../db/pool.ts'
+import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Hub } from '../hub/hub.ts'
 import type { ChiefEvents } from '../chief/events.ts'
+import {
+  ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
+  clampAcceptanceReplyTimeoutHours,
+  type ProactivitySettings,
+} from '../chief/proactivity.ts'
 import { TaskService } from '../chief/tasks.ts'
 import { newId } from '../util/ids.ts'
 import type { CandidateRow } from '../extract/candidates.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
 import { resolveModelEffort } from './model-select.ts'
 import type { PushService } from '../push/service.ts'
+import type { Notifications } from '../notifications/service.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 import { commit } from '../docs/commit.ts'
 import { getDoc } from '../docs/query.ts'
@@ -562,6 +570,10 @@ export interface AcceptanceRow {
   proposal_id: string | null
   task_id: string | null
   status: string
+  turn_state?: string | null
+  user_replied_at?: number | null
+  stale_notified_at?: number | null
+  last_read_at?: number | null
   title: string | null
   context: string | null
   action_needed?: string | null
@@ -892,6 +904,10 @@ export function acceptanceView(r: AcceptanceRow, deviceNames?: ReadonlyMap<strin
   const ownerSessionId = r.owner_session_id ?? r.proj_bot_session_id ?? r.owner_sess_id ?? undefined
   const ownerName = r.owner_name?.trim() || (ownerAgentId ? (r.proj_name ? `${r.proj_name} 管家` : ownerAgentId) : 'Anywhere')
   const replies = normalizeReplies(r.replies)
+  const turnState: AcceptanceTurnState =
+    r.turn_state === 'waiting_agent' || r.turn_state === 'stale_no_reply' || r.turn_state === 'needs_user'
+      ? r.turn_state
+      : 'needs_user'
   return {
     id: r.id,
     cardKind,
@@ -899,6 +915,10 @@ export function acceptanceView(r: AcceptanceRow, deviceNames?: ReadonlyMap<strin
     ...(r.proposal_id !== null && r.proposal_id !== undefined ? { proposalId: r.proposal_id } : {}),
     ...(r.task_id !== null && r.task_id !== undefined ? { taskId: r.task_id } : {}),
     status: r.status as Acceptance['status'],
+    turnState,
+    ...(r.user_replied_at !== null && r.user_replied_at !== undefined ? { userRepliedAt: Number(r.user_replied_at) } : {}),
+    ...(r.stale_notified_at !== null && r.stale_notified_at !== undefined ? { staleNotifiedAt: Number(r.stale_notified_at) } : {}),
+    ...(r.last_read_at !== null && r.last_read_at !== undefined ? { readAt: Number(r.last_read_at) } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(context !== undefined ? { context } : {}),
     ...(actionNeeded !== undefined ? { actionNeeded } : {}),
@@ -998,12 +1018,136 @@ export interface CreateAcceptanceInput {
 // All Hub attachments referenced by acceptance cards (images & Hub-staged deliverables) follow the
 // unified Hub attachment retention policy (`attachment_settings`, default 3 days) without permanent pinning.
 
+export interface PendingTodoAcceptanceConflict {
+  todoId: string
+  docPath: string
+  existingCardId: string
+  existingCardTitle: string | null
+  existingOwnerAgentId: string | null
+  existingOwnerName: string | null
+  existingProjectId: string | null
+  existingCreatedAt: number
+}
+
+function normalizeAcceptanceDocPath(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.md$/i, '').replace(/\/+$/, '')
+}
+
+async function lockAcceptanceTodos(tx: Tx, todos: AcceptanceTodoLink[]): Promise<void> {
+  const keys = [...new Set(todos.map((t) => `${normalizeAcceptanceDocPath(t.docPath)}#${t.todoId}`))].sort()
+  for (const key of keys) {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtext('acc_todo:' || $1)::bigint)`, [key])
+  }
+}
+
+/** Find existing pending acceptance cards that already bind any of `todos` (excluding `excludeAcceptanceId` if given). */
+export async function findPendingTodoAcceptanceConflicts(
+  q: Pick<Db, 'query'>,
+  todos: AcceptanceTodoLink[],
+  excludeAcceptanceId?: string | null,
+): Promise<PendingTodoAcceptanceConflict[]> {
+  if (todos.length === 0) return []
+  const wanted = new Map<string, AcceptanceTodoLink>()
+  const todoIds: string[] = []
+  const seenIds = new Set<string>()
+  for (const t of todos) {
+    const docPath = normalizeAcceptanceDocPath(t.docPath)
+    if (!t.todoId || !docPath) continue
+    wanted.set(`${docPath}#${t.todoId}`, { ...t, docPath })
+    if (!seenIds.has(t.todoId)) {
+      seenIds.add(t.todoId)
+      todoIds.push(t.todoId)
+    }
+  }
+  if (todoIds.length === 0) return []
+
+  const rows = (await q.query<{
+    id: string
+    title: string | null
+    owner_agent_id: string | null
+    owner_name: string | null
+    project_id: string | null
+    created_at: number
+    todo_id: string | null
+    doc_path: string | null
+  }>(
+    `SELECT a.id, a.title, a.owner_agent_id, a.owner_name, a.project_id, a.created_at,
+            elem->>'todoId' AS todo_id,
+            elem->>'docPath' AS doc_path
+       FROM acceptances a,
+            LATERAL jsonb_array_elements(COALESCE(a.linked_todos, '[]'::jsonb)) AS elem
+      WHERE a.status = 'pending'
+        AND a.card_kind = 'acceptance'
+        AND ($1::text IS NULL OR a.id <> $1)
+        AND (elem->>'todoId') = ANY($2::text[])
+      ORDER BY a.created_at ASC, a.id ASC`,
+    [excludeAcceptanceId ?? null, todoIds],
+  )).rows
+
+  const conflicts: PendingTodoAcceptanceConflict[] = []
+  const seenConflictKey = new Set<string>()
+  for (const r of rows) {
+    const tid = (r.todo_id ?? '').trim()
+    const dp = normalizeAcceptanceDocPath(r.doc_path ?? '')
+    const key = `${dp}#${tid}`
+    if (!tid || !dp || !wanted.has(key) || seenConflictKey.has(key)) continue
+    seenConflictKey.add(key)
+    conflicts.push({
+      todoId: tid,
+      docPath: dp,
+      existingCardId: r.id,
+      existingCardTitle: r.title,
+      existingOwnerAgentId: r.owner_agent_id,
+      existingOwnerName: r.owner_name,
+      existingProjectId: r.project_id,
+      existingCreatedAt: Number(r.created_at),
+    })
+  }
+  return conflicts
+}
+
+function throwPendingTodoAcceptanceConflict(
+  conflicts: PendingTodoAcceptanceConflict[],
+  caller?: { ownerAgentId?: string | null | undefined; isProjectBot?: boolean | undefined },
+): never {
+  const first = conflicts[0]!
+  const titlePart = first.existingCardTitle ? `（${first.existingCardTitle}）` : ''
+  const ownerLabel = first.existingOwnerName?.trim() || first.existingOwnerAgentId || '其他发起方'
+  const blockedByForeignOwner = caller?.isProjectBot === true && first.existingOwnerAgentId !== (caller.ownerAgentId ?? null)
+  const message = blockedByForeignOwner
+    ? `待办 "${first.todoId}" 已有由 ${ownerLabel} 发起的未结验收卡 "${first.existingCardId}"${titlePart}，同一待办同时只能绑定一张未结验收卡，不能新开第二张卡。`
+    : `待办 "${first.todoId}" 已有未结验收卡 "${first.existingCardId}"${titlePart}，同一待办同时只能绑定一张未结验收卡。请勿新开卡片，请在原卡上回复更新。`
+  const hint = blockedByForeignOwner
+    ? `请勿为待办 "${first.todoId}" 新开第二张验收卡；该未结卡 "${first.existingCardId}" 由 ${ownerLabel} 发起，请由原发起方在原卡上调用 review_request(card="${first.existingCardId}", reply="...") 回复更新，或待用户通过/驳回结单后再发新卡。`
+    : `请直接调用 review_request(card="${first.existingCardId}", reply="<补充更新说明>", result="<最新交付摘要>") 在原卡上回复并更新内容，不要新开第二张验收卡。`
+  throw new ProtocolError('E_CONFLICT', message, {
+    reason: 'todo_already_has_pending_acceptance',
+    existing_card_id: first.existingCardId,
+    existing_card_title: first.existingCardTitle,
+    existing_owner_agent_id: first.existingOwnerAgentId,
+    existing_owner_name: first.existingOwnerName,
+    existing_project_id: first.existingProjectId,
+    todo_id: first.todoId,
+    doc_path: first.docPath,
+    can_update_existing: !blockedByForeignOwner,
+    conflicts: conflicts.map((c) => ({
+      todo_id: c.todoId,
+      doc_path: c.docPath,
+      existing_card_id: c.existingCardId,
+      existing_card_title: c.existingCardTitle,
+      existing_owner_agent_id: c.existingOwnerAgentId,
+      existing_owner_name: c.existingOwnerName,
+    })),
+    hint,
+  })
+}
+
 /** Create a standalone/task-linked acceptance card or blocker/user-input request card directly from Chief / Super Agent / Project Bot. */
 export async function createAcceptance(
   db: Db,
   input: CreateAcceptanceInput,
   now = Date.now(),
-  opts?: { push?: PushService | undefined },
+  opts?: { push?: PushService | undefined; isProjectBot?: boolean | undefined },
 ): Promise<{ acceptance: Acceptance; created: boolean }> {
   const idemp = input.idempotencyKey?.trim() || null
   if (idemp !== null) {
@@ -1032,45 +1176,73 @@ export async function createAcceptance(
   const todos = normalizeTodoLinks(input.todos ?? [])
   const evidence = input.evidence !== undefined ? JSON.stringify(input.evidence) : null
 
-  const r = await db.query<{ id: string }>(
-    `INSERT INTO acceptances(
+  const insertSql = `INSERT INTO acceptances(
        id, card_kind, blocker_kind, proposal_id, task_id, status, title, context,
        action_needed, usage_hint, input_options, allow_custom_input, sensitive_input,
        criteria, summary, evidence, project_id, session_id, docs, files, links, images, linked_todos,
        owner_agent_id, owner_session_id, owner_name, replies, idempotency_key, created_at, updated_at
      ) VALUES ($1,$2,$3,NULL,$4,'pending',$5,$6,$7,$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14::jsonb,$15,$16,$17::jsonb,$18::jsonb,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,'[]'::jsonb,$25,$26,$26)
      ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-     RETURNING id`,
-    [
-      id,
-      cardKind,
-      blockerKind,
-      input.taskId ?? null,
-      title,
-      context,
-      actionNeeded,
-      usageHint,
-      JSON.stringify(options),
-      allowCustomInput,
-      sensitiveInput,
-      JSON.stringify(criteria),
-      summary,
-      evidence,
-      input.projectId ?? null,
-      input.sessionId ?? null,
-      JSON.stringify(docs),
-      JSON.stringify(files),
-      JSON.stringify(links),
-      JSON.stringify(images),
-      JSON.stringify(todos),
-      input.ownerAgentId ?? null,
-      input.ownerSessionId ?? null,
-      input.ownerName ?? null,
-      idemp,
-      now,
-    ],
-  )
-  const insertedId = r.rows[0]?.id
+     RETURNING id`
+  const insertParams = [
+    id,
+    cardKind,
+    blockerKind,
+    input.taskId ?? null,
+    title,
+    context,
+    actionNeeded,
+    usageHint,
+    JSON.stringify(options),
+    allowCustomInput,
+    sensitiveInput,
+    JSON.stringify(criteria),
+    summary,
+    evidence,
+    input.projectId ?? null,
+    input.sessionId ?? null,
+    JSON.stringify(docs),
+    JSON.stringify(files),
+    JSON.stringify(links),
+    JSON.stringify(images),
+    JSON.stringify(todos),
+    input.ownerAgentId ?? null,
+    input.ownerSessionId ?? null,
+    input.ownerName ?? null,
+    idemp,
+    now,
+  ]
+
+  let insertedId: string | undefined
+  let replayedId: string | undefined
+  if (cardKind === 'acceptance' && todos.length > 0) {
+    const txRes = await db.tx(async (tx) => {
+      await lockAcceptanceTodos(tx, todos)
+      if (idemp !== null) {
+        const existing = (await tx.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
+        if (existing) return { insertedId: undefined, replayedId: existing.id }
+      }
+      const conflicts = await findPendingTodoAcceptanceConflicts(tx, todos)
+      if (conflicts.length > 0) {
+        throwPendingTodoAcceptanceConflict(conflicts, {
+          ownerAgentId: input.ownerAgentId ?? null,
+          isProjectBot: opts?.isProjectBot === true,
+        })
+      }
+      const r = await tx.query<{ id: string }>(insertSql, insertParams)
+      return { insertedId: r.rows[0]?.id, replayedId: undefined }
+    })
+    insertedId = txRes.insertedId
+    replayedId = txRes.replayedId
+  } else {
+    const r = await db.query<{ id: string }>(insertSql, insertParams)
+    insertedId = r.rows[0]?.id
+  }
+
+  if (replayedId !== undefined) {
+    const view = await getAcceptanceView(db, replayedId)
+    if (view) return { acceptance: view, created: false }
+  }
   if (!insertedId && idemp !== null) {
     const existing = (await db.query<{ id: string }>(`SELECT id FROM acceptances WHERE idempotency_key = $1`, [idemp])).rows[0]
     if (existing) {
@@ -1114,22 +1286,24 @@ export interface UpdateAcceptanceInput {
   agentReply?: string | undefined
 }
 
-/** Update an existing pending inbox card (acceptance or blocker), append agent reply, and notify user via SSE + Web Push. */
+/** Update an existing pending inbox card (acceptance or blocker), append agent reply, re-activate it, and notify user via SSE + Web Push. */
 export async function updateAcceptance(
   db: Db,
   id: string,
   patch: UpdateAcceptanceInput,
   now = Date.now(),
-  opts?: { push?: PushService | undefined },
+  opts?: { push?: PushService | undefined; notifications?: Notifications | undefined; ownerAgentId?: string | null | undefined; isProjectBot?: boolean | undefined },
 ): Promise<Acceptance | undefined> {
-  const cur = (await db.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1`, [id])).rows[0]
-  if (!cur || cur.status !== 'pending') return undefined
-  const replies = normalizeReplies(cur.replies)
-  const explicitReply = patch.agentReply?.trim() ?? ''
-  const replyText = explicitReply || patch.summary?.trim() || patch.actionNeeded?.trim() || ''
-  let replyId: string | undefined
-  if (replyText) {
-    replyId = newId('rep')
+  const normalizedImages = patch.images !== undefined ? normalizeImages(patch.images) : undefined
+  const normalizedFiles = patch.files !== undefined ? normalizeFileLinks(patch.files) : undefined
+  const normalizedTodos = patch.todos !== undefined ? normalizeTodoLinks(patch.todos) : undefined
+
+  const applyUpdate = async (q: Pick<Db, 'query'>, cur: AcceptanceRow): Promise<{ replyId?: string; replyText: string }> => {
+    const replies = normalizeReplies(cur.replies)
+    const explicitReply = patch.agentReply?.trim() ?? ''
+    const derivedReply = explicitReply || patch.summary?.trim() || patch.actionNeeded?.trim() || ''
+    const replyText = derivedReply || '已更新卡片内容'
+    const replyId = newId('rep')
     replies.push({
       id: replyId,
       by: 'agent',
@@ -1137,46 +1311,75 @@ export async function updateAcceptance(
       text: replyText.slice(0, 4_000),
       createdAt: now,
     })
+    await q.query(
+      `UPDATE acceptances
+          SET title = COALESCE($2, title),
+              context = COALESCE($3, context),
+              action_needed = COALESCE($4, action_needed),
+              usage_hint = COALESCE($5, usage_hint),
+              input_options = COALESCE($6::jsonb, input_options),
+              criteria = COALESCE($7::jsonb, criteria),
+              summary = COALESCE($8, summary),
+              docs = COALESCE($9::jsonb, docs),
+              files = COALESCE($10::jsonb, files),
+              links = COALESCE($11::jsonb, links),
+              images = COALESCE($12::jsonb, images),
+              linked_todos = COALESCE($13::jsonb, linked_todos),
+              session_id = COALESCE($14, session_id),
+              replies = $15::jsonb,
+              turn_state = 'needs_user',
+              user_replied_at = NULL,
+              stale_notified_at = NULL,
+              last_read_at = NULL,
+              updated_at = $16
+        WHERE id = $1 AND status = 'pending'`,
+      [
+        id,
+        patch.title !== undefined ? patch.title.trim().slice(0, 500) : null,
+        patch.context !== undefined ? patch.context.trim().slice(0, 8_000) : null,
+        patch.actionNeeded !== undefined ? patch.actionNeeded.trim().slice(0, 4_000) : null,
+        patch.usageHint !== undefined ? patch.usageHint.trim().slice(0, 4_000) : null,
+        patch.options !== undefined ? JSON.stringify(normalizeInputOptions(patch.options)) : null,
+        patch.criteria !== undefined ? JSON.stringify(normalizeStringList(patch.criteria)) : null,
+        patch.summary !== undefined ? patch.summary.trim().slice(0, 20_000) : null,
+        patch.docs !== undefined ? JSON.stringify(normalizeDocLinks(patch.docs)) : null,
+        normalizedFiles !== undefined ? JSON.stringify(normalizedFiles) : null,
+        patch.links !== undefined ? JSON.stringify(normalizeUrlLinks(patch.links)) : null,
+        normalizedImages !== undefined ? JSON.stringify(normalizedImages) : null,
+        normalizedTodos !== undefined ? JSON.stringify(normalizedTodos) : null,
+        patch.sessionId ?? null,
+        JSON.stringify(replies.slice(-100)),
+        now,
+      ],
+    )
+    return { replyId, replyText }
   }
-  const normalizedImages = patch.images !== undefined ? normalizeImages(patch.images) : undefined
-  const normalizedFiles = patch.files !== undefined ? normalizeFileLinks(patch.files) : undefined
-  await db.query(
-    `UPDATE acceptances
-        SET title = COALESCE($2, title),
-            context = COALESCE($3, context),
-            action_needed = COALESCE($4, action_needed),
-            usage_hint = COALESCE($5, usage_hint),
-            input_options = COALESCE($6::jsonb, input_options),
-            criteria = COALESCE($7::jsonb, criteria),
-            summary = COALESCE($8, summary),
-            docs = COALESCE($9::jsonb, docs),
-            files = COALESCE($10::jsonb, files),
-            links = COALESCE($11::jsonb, links),
-            images = COALESCE($12::jsonb, images),
-            linked_todos = COALESCE($13::jsonb, linked_todos),
-            session_id = COALESCE($14, session_id),
-            replies = $15::jsonb,
-            updated_at = $16
-      WHERE id = $1 AND status = 'pending'`,
-    [
-      id,
-      patch.title !== undefined ? patch.title.trim().slice(0, 500) : null,
-      patch.context !== undefined ? patch.context.trim().slice(0, 8_000) : null,
-      patch.actionNeeded !== undefined ? patch.actionNeeded.trim().slice(0, 4_000) : null,
-      patch.usageHint !== undefined ? patch.usageHint.trim().slice(0, 4_000) : null,
-      patch.options !== undefined ? JSON.stringify(normalizeInputOptions(patch.options)) : null,
-      patch.criteria !== undefined ? JSON.stringify(normalizeStringList(patch.criteria)) : null,
-      patch.summary !== undefined ? patch.summary.trim().slice(0, 20_000) : null,
-      patch.docs !== undefined ? JSON.stringify(normalizeDocLinks(patch.docs)) : null,
-      normalizedFiles !== undefined ? JSON.stringify(normalizedFiles) : null,
-      patch.links !== undefined ? JSON.stringify(normalizeUrlLinks(patch.links)) : null,
-      normalizedImages !== undefined ? JSON.stringify(normalizedImages) : null,
-      patch.todos !== undefined ? JSON.stringify(normalizeTodoLinks(patch.todos)) : null,
-      patch.sessionId ?? null,
-      JSON.stringify(replies.slice(-100)),
-      now,
-    ],
-  )
+
+  let outcome: { replyId?: string; replyText: string } | undefined
+  if (normalizedTodos !== undefined && normalizedTodos.length > 0) {
+    outcome = await db.tx(async (tx) => {
+      await lockAcceptanceTodos(tx, normalizedTodos)
+      const cur = (await tx.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1 FOR UPDATE`, [id])).rows[0]
+      if (!cur || cur.status !== 'pending') return undefined
+      if ((cur.card_kind ?? 'acceptance') === 'acceptance') {
+        const conflicts = await findPendingTodoAcceptanceConflicts(tx, normalizedTodos, id)
+        if (conflicts.length > 0) {
+          throwPendingTodoAcceptanceConflict(conflicts, {
+            ownerAgentId: opts?.ownerAgentId ?? null,
+            isProjectBot: opts?.isProjectBot === true,
+          })
+        }
+      }
+      return applyUpdate(tx, cur)
+    })
+  } else {
+    const cur = (await db.query<AcceptanceRow>(`SELECT * FROM acceptances WHERE id=$1`, [id])).rows[0]
+    if (!cur || cur.status !== 'pending') return undefined
+    outcome = await applyUpdate(db, cur)
+  }
+  if (!outcome) return undefined
+  const { replyId, replyText } = outcome
+  await opts?.notifications?.markReadByRef(`#/inbox/${id}`)
   inboxBus.emit()
   const view = await getAcceptanceView(db, id)
   if (view && replyId && replyText) {
@@ -1553,9 +1756,18 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
     const cardReplyText = storedText(rawNote)
     replies.push({ id: replyId, by: 'user', action: 'reply', text: cardReplyText, createdAt: now })
     await deps.db.query(
-      `UPDATE acceptances SET replies=$2::jsonb, decision_note=$3, updated_at=$4 WHERE id=$1 AND status='pending'`,
+      `UPDATE acceptances
+          SET replies=$2::jsonb,
+              decision_note=$3,
+              turn_state='waiting_agent',
+              user_replied_at=$4,
+              stale_notified_at=NULL,
+              last_read_at=$4,
+              updated_at=$4
+        WHERE id=$1 AND status='pending'`,
       [id, JSON.stringify(replies.slice(-100)), cardReplyText, now],
     )
+    await deps.hub.notifications?.markReadByRef(`#/inbox/${id}`)
     inboxBus.emit()
     const updated = (await getAcceptanceView(deps.db, id)) ?? accBefore
     const wake = await enqueueAcceptanceActionWake(deps.hub, updated, 'reply', { note: rawNote, replyId, now })
@@ -1592,7 +1804,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
     if (prop !== undefined) {
       if (prop.task_id !== null) await deps.tasks.accept(prop.task_id, Array.isArray(accRow.evidence) ? (accRow.evidence as unknown[]).filter((x) => x !== null) : [], accRow.summary ?? undefined)
       await deps.db.query(
-        `UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos=$5::jsonb, updated_at=$2 WHERE id=$1`,
+        `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos=$5::jsonb, updated_at=$2 WHERE id=$1`,
         [id, now, cardDisplayLine === '' ? null : cardDisplayLine, JSON.stringify(replies.slice(-100)), JSON.stringify(completedTodos)],
       )
       await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [prop.id, now])
@@ -1607,7 +1819,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
         deps.events?.emit({ kind: 'task_done', taskId: accRow.task_id, summary: `task ${accRow.task_id} "${accBefore.title ?? accRow.task_id}" accepted by user${storedWhy !== '' ? `. User's reply: ${storedWhy}` : ''}`.slice(0, 1_000) })
       }
       await deps.db.query(
-        `UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos=$5::jsonb, updated_at=$2 WHERE id=$1`,
+        `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, replies=$4::jsonb, completed_todos=$5::jsonb, updated_at=$2 WHERE id=$1`,
         [id, now, cardDisplayLine === '' ? null : cardDisplayLine, JSON.stringify(replies.slice(-100)), JSON.stringify(completedTodos)],
       )
       deps.hub.analytics?.recordTaskReviewDecision({
@@ -1623,7 +1835,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
   } else {
     if (prop !== undefined) {
       if (prop.task_id !== null) await deps.db.query(`UPDATE tasks SET state='failed', updated_at=$2 WHERE id=$1`, [prop.task_id, now])
-      await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, storedWhy, storedWhy === '' ? null : storedWhy, JSON.stringify(replies.slice(-100))])
+      await deps.db.query(`UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, storedWhy, storedWhy === '' ? null : storedWhy, JSON.stringify(replies.slice(-100))])
       await deps.db.query(`UPDATE proposals SET status='failed', rejection_reason=$2, updated_at=$3 WHERE id=$1`, [prop.id, storedWhy, now])
       deps.events?.emit({ kind: 'task_failed', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" was rejected at delivery: ${storedWhy.slice(0, 300)}`.slice(0, 1_000) })
       deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'reject', by: 'user', note: storedWhy === '' ? null : storedWhy, reason: storedWhy === '' ? null : storedWhy, at: now })
@@ -1631,7 +1843,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
       if (accRow.task_id !== null && !isBlocker) {
         await deps.tasks.update(accRow.task_id, { state: 'running', ...(rawWhy !== '' ? { result: rawWhy } : {}) }).catch(() => undefined)
       }
-      await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, storedWhy, storedWhy === '' ? null : storedWhy, JSON.stringify(replies.slice(-100))])
+      await deps.db.query(`UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, replies=$5::jsonb, updated_at=$2 WHERE id=$1`, [id, now, storedWhy, storedWhy === '' ? null : storedWhy, JSON.stringify(replies.slice(-100))])
       deps.hub.analytics?.recordTaskReviewDecision({
         acceptanceId: id,
         taskId: accRow.task_id,
@@ -1643,6 +1855,7 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
       })
     }
   }
+  await deps.hub.notifications?.markReadByRef(`#/inbox/${id}`)
   inboxBus.emit()
   const updated = (await getAcceptanceView(deps.db, id)) ?? accBefore
   const wake = await enqueueAcceptanceActionWake(deps.hub, updated, input.action, {
@@ -1659,6 +1872,80 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
     ...(completedTodos.length > 0 ? { completedTodos } : {}),
     ...wake,
   }
+}
+
+export async function markAcceptanceRead(db: Db, id: string, now = Date.now()): Promise<boolean> {
+  const r = await db.query<{ id: string }>(
+    `UPDATE acceptances
+        SET last_read_at = GREATEST(COALESCE(last_read_at, 0), $2)
+      WHERE id = $1 AND status = 'pending'
+      RETURNING id`,
+    [id, now],
+  )
+  const changed = (r.rowCount ?? 0) > 0
+  if (changed) inboxBus.emit()
+  return changed
+}
+
+export interface SweepStaleAcceptancesDeps {
+  db: Db
+  notifications?: Notifications | undefined
+  proactivity?: ProactivitySettings | undefined
+  log?: Log | undefined
+}
+
+/**
+ * Re-activate pending acceptance/blocker cards that have been waiting for an assistant response
+ * longer than the configured threshold (default 4h, configurable 1–24h in proactivity settings).
+ * Strictly fires ONCE per wait cycle (`stale_notified_at IS NULL`) and NEVER closes/completes cards.
+ */
+export async function sweepStaleAcceptances(deps: SweepStaleAcceptancesDeps, now = Date.now()): Promise<number> {
+  const rawHours = deps.proactivity
+    ? (await deps.proactivity.get()).acceptanceReplyTimeoutHours
+    : ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS
+  const timeoutHours = clampAcceptanceReplyTimeoutHours(rawHours, ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS)
+  const cutoff = now - timeoutHours * 3_600_000
+  const transitioned = (await deps.db.query<{
+    id: string
+    card_kind: string | null
+    title: string | null
+    owner_name: string | null
+    owner_agent_id: string | null
+    user_replied_at: number
+  }>(
+    `UPDATE acceptances
+        SET turn_state = 'stale_no_reply',
+            stale_notified_at = $1,
+            last_read_at = NULL,
+            updated_at = $1
+      WHERE status = 'pending'
+        AND turn_state = 'waiting_agent'
+        AND user_replied_at IS NOT NULL
+        AND stale_notified_at IS NULL
+        AND user_replied_at <= $2
+      RETURNING id, card_kind, title, owner_name, owner_agent_id, user_replied_at`,
+    [now, cutoff],
+  )).rows
+  if (transitioned.length === 0) return 0
+  for (const row of transitioned) {
+    const cardTitle = (row.title?.trim() || (row.card_kind === 'blocker' ? '待处理卡点' : '待验收事项')).slice(0, 120)
+    const ownerLabel = row.owner_name?.trim() || '助理'
+    try {
+      await deps.notifications?.create({
+        kind: 'acceptance_stale',
+        title: `等待回应超时：${cardTitle}`.slice(0, 120),
+        body: `你回复过的这条已超过 ${String(timeoutHours)} 小时仍无${ownerLabel}回应，请点开查看或再次追问。`,
+        ref: `#/inbox/${row.id}`,
+        priority: 85,
+        ...(row.owner_agent_id ? { agentId: row.owner_agent_id } : {}),
+        dedupeKey: `acc-stale:${row.id}:${String(row.user_replied_at)}`,
+      })
+    } catch (err) {
+      deps.log?.warn({ err: err instanceof Error ? err.message : String(err), acceptanceId: row.id }, 'failed to create stale acceptance notification')
+    }
+  }
+  inboxBus.emit()
+  return transitioned.length
 }
 
 export async function listAcceptances(db: Db, f: { status?: string | undefined; limit: number }): Promise<Acceptance[]> {

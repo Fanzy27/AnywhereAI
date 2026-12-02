@@ -1,29 +1,53 @@
 #!/usr/bin/env bash
-# AnywhereAI personal server installer (2026-11-23).
-# One command: install Node runtime + core (+ optional chief), systemd, optional HTTPS, owner credentials,
-# then print a single connection card (URL + one-time connection codes). Idempotent: re-running upgrades.
+# AnywhereAI personal server one-command installer (unified Core + Web + Chief Super Agent + HTTPS).
 #
-# Usage (on a fresh Linux server, as root):
-#   bash install-server.sh --bundle https://example.com/aa-core.tgz \
-#     [--chief-bundle https://example.com/aa-chief.tgz] \
-#     [--domain hub.example.com --email me@example.com] \
-#     [--tunnel none|tailscale|cloudflare --public-url https://xxx.ts.net] \
-#     [--no-tls] [--dry-run] [--print-json]
+# Quick start (zero arguments required on a public Linux VPS — auto-selects arch bundle + IP HTTPS):
+#   curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
 #
-# This installer is intentionally self-contained: it never calls a control plane. A normal user gets the
-# printed connection card and pastes it into the desktop/mobile app; no admin/client tokens are hand-copied.
+# With custom domain (automatic Let's Encrypt HTTPS):
+#   curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+#     | sudo bash -s -- --domain hub.example.com --email me@example.com
+#
+# Options:
+#   --bundle <path-or-url>       Prebuilt server bundle (default: auto-resolved from GitHub Releases by CPU arch)
+#   --chief-bundle <path-or-url> Optional separate Chief runtime bundle (not needed with unified server bundles)
+#   --domain <host>              Custom domain with automatic Caddy Let's Encrypt HTTPS (ports 80/443)
+#   --email <addr>               Optional email for Let's Encrypt notices
+#   --public-ip <ip>             Override detected public IPv4 for Let's Encrypt shortlived IP HTTPS
+#   --tunnel none|tailscale|cloudflare
+#   --public-url <https://...>   Public URL exposed by tunnel (auto-detected for Tailscale when omitted)
+#   --mirror <prefix>            Mirror prefix for GitHub downloads (e.g. https://ghfast.top/)
+#   --with-browser               Also install Playwright Chromium + OS libs (skipped by default for fast low-RAM install)
+#   --no-tls                     Skip HTTPS setup (LAN / SSH tunnel mode; binds 127.0.0.1:8787 unless --lan is set)
+#   --lan                        With --no-tls, listen on 0.0.0.0:8787 for trusted LAN access
+#   --code-ttl <seconds>         One-time pairing code TTL (default: 3600)
+#   --dry-run                    Print planned operations without modifying the host
+#   --print-json                 Output single-line JSON connection card to stdout (diagnostics go to stderr)
+#
+# Idempotent: re-running upgrades /opt/anywhereai cleanly while preserving /var/lib/anywhereai/data and Postgres.
 set -euo pipefail
 
+GITHUB_REPO=${AA_GITHUB_REPO:-Fanzy27/AnywhereAI}
+RELEASE_TAG=${AA_RELEASE_TAG:-latest}
 ROOT=${AA_INSTALL_ROOT:-/opt/anywhereai}
 STATE_DIR=${AA_STATE_DIR:-/etc/anywhereai}
 DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
+CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
 SERVICE_USER=${AA_SERVICE_USER:-anywhereai}
+CHIEF_USER=${AA_CHIEF_USER:-anywhereai-chief}
 NODE_VERSION=${AA_NODE_VERSION:-24.22.3}
+MIRROR_PREFIX=${AA_MIRROR_PREFIX:-}
+MIRROR_FALLBACKS=${AA_MIRROR_FALLBACKS:-"https://ghfast.top/ https://gh-proxy.com/"}
+NODE_MIRROR_BASE=${AA_NODE_MIRROR_BASE:-https://npmmirror.com/mirrors/node}
+
 BUNDLE=""
 CHIEF_BUNDLE=""
 DOMAIN=""
 EMAIL=""
+PUBLIC_IP_OVERRIDE=""
 NO_TLS=0
+LAN_BIND=0
+WITH_BROWSER=0
 TUNNEL="none"
 PUBLIC_URL=""
 DRY_RUN=0
@@ -36,143 +60,438 @@ while [ $# -gt 0 ]; do
     --chief-bundle) CHIEF_BUNDLE=${2:?}; shift 2 ;;
     --domain) DOMAIN=${2:?}; shift 2 ;;
     --email) EMAIL=${2:?}; shift 2 ;;
+    --public-ip) PUBLIC_IP_OVERRIDE=${2:?}; shift 2 ;;
     --no-tls) NO_TLS=1; shift ;;
+    --lan) LAN_BIND=1; shift ;;
+    --with-browser) WITH_BROWSER=1; shift ;;
     --tunnel) TUNNEL=${2:?}; shift 2 ;;
     --public-url) PUBLIC_URL=${2:?}; shift 2 ;;
+    --mirror) MIRROR_PREFIX=${2:?}; shift 2 ;;
     --code-ttl) CODE_TTL=${2:?}; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --print-json) PRINT_JSON=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-say() { printf '[anywhereai] %s\n' "$*"; }
+say() {
+  if [ "$PRINT_JSON" = 1 ]; then
+    printf '[anywhereai] %s\n' "$*" >&2
+  else
+    printf '[anywhereai] %s\n' "$*"
+  fi
+}
 die() { printf '[anywhereai] ERROR: %s\n' "$*" >&2; exit 1; }
 run() { if [ "$DRY_RUN" = 1 ]; then say "DRY: $*"; else "$@"; fi; }
 
-[ -n "$BUNDLE" ] || die "--bundle <path-or-url> is required (build it with ops/build-release.mjs)"
 case "$TUNNEL" in none|tailscale|cloudflare) ;; *) die "--tunnel must be none|tailscale|cloudflare";; esac
-[ "$(uname -s)" = "Linux" ] || die "server installation requires Linux (this host is $(uname -s))"
 if [ "$DRY_RUN" = 0 ]; then
-  [ "$(id -u)" = 0 ] || die "run as root"
+  [ "$(uname -s)" = "Linux" ] || die "server installation requires Linux (this host is $(uname -s))"
+  [ "$(id -u)" = 0 ] || die "run as root (e.g. sudo bash install-server.sh)"
   command -v curl >/dev/null || die "curl is required"
   command -v tar >/dev/null || die "tar is required"
   command -v systemctl >/dev/null || die "systemd is required"
 fi
-# Node runtime, embedded Postgres and cloudflared are per-CPU builds; the bundle itself is architecture-neutral.
+
 case "$(uname -m)" in
   x86_64|amd64) ARCH=x64; DEB_ARCH=amd64 ;;
   aarch64|arm64) ARCH=arm64; DEB_ARCH=arm64 ;;
   *) die "unsupported CPU architecture: $(uname -m) (x86_64 and aarch64 are supported)" ;;
 esac
 
+if [ -z "$BUNDLE" ]; then
+  if [ "$RELEASE_TAG" = "latest" ]; then
+    BUNDLE="https://github.com/${GITHUB_REPO}/releases/latest/download/anywhereai-server-linux-${ARCH}.tar.gz"
+  else
+    BUNDLE="https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/anywhereai-server-linux-${ARCH}.tar.gz"
+  fi
+fi
+
+normalize_mirror() {
+  local m=$1
+  [ -n "$m" ] || return 0
+  case "$m" in
+    */) printf '%s' "$m" ;;
+    *) printf '%s/' "$m" ;;
+  esac
+}
+MIRROR_PREFIX=$(normalize_mirror "$MIRROR_PREFIX")
+
+download_url() {
+  local url=$1 dest=$2
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: download $url -> $dest"
+    return 0
+  fi
+  local candidates=()
+  case "$url" in
+    https://github.com/*|https://raw.githubusercontent.com/*)
+      if [ -n "$MIRROR_PREFIX" ]; then
+        candidates+=("${MIRROR_PREFIX}${url}" "$url")
+      else
+        candidates+=("$url")
+        for m in $MIRROR_FALLBACKS; do
+          m=$(normalize_mirror "$m")
+          [ -n "$m" ] && candidates+=("${m}${url}")
+        done
+      fi
+      ;;
+    https://nodejs.org/dist/*)
+      local rel=${url#https://nodejs.org/dist/}
+      if [ -n "$MIRROR_PREFIX" ]; then
+        candidates+=("${NODE_MIRROR_BASE}/${rel}" "$url")
+      else
+        candidates+=("$url" "${NODE_MIRROR_BASE}/${rel}")
+      fi
+      ;;
+    *)
+      candidates+=("$url")
+      ;;
+  esac
+
+  local last_err=""
+  for cand in "${candidates[@]}"; do
+    say "downloading: $cand"
+    if curl -fsSL --connect-timeout 15 --max-time 600 --retry 2 "$cand" -o "$dest"; then
+      return 0
+    fi
+    last_err="failed: $cand"
+    rm -f "$dest"
+  done
+  die "failed to download $url ($last_err). If on a restricted network, pass --mirror <prefix>."
+}
+
+fetch_bundle() {
+  local src=$1 dest=$2
+  case "$src" in
+    http://*|https://*) download_url "$src" "$dest" ;;
+    *)
+      if [ -d "$src" ]; then
+        die "internal: fetch_bundle expects file or url"
+      fi
+      run cp "$src" "$dest"
+      ;;
+  esac
+}
+
+is_public_ipv4() {
+  local ip=$1
+  printf '%s' "$ip" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || return 1
+  local a b c d
+  IFS=. read -r a b c d <<< "$ip"
+  for n in "$a" "$b" "$c" "$d"; do
+    [ "$n" -ge 0 ] && [ "$n" -le 255 ] || return 1
+  done
+  # Reject loopback, RFC1918 private, CGNAT, link-local, multicast/reserved
+  [ "$a" -eq 0 ] || [ "$a" -eq 10 ] || [ "$a" -eq 127 ] && return 1
+  [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 1
+  [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 1
+  [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 1
+  [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 1
+  [ "$a" -ge 224 ] && return 1
+  return 0
+}
+
+detect_public_ip() {
+  if [ -n "$PUBLIC_IP_OVERRIDE" ]; then
+    printf '%s' "$PUBLIC_IP_OVERRIDE"
+    return 0
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '203.0.113.10'
+    return 0
+  fi
+  local ip=""
+  for ep in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
+    ip=$(curl -fsS -4 --connect-timeout 4 --max-time 6 "$ep" 2>/dev/null | tr -d '[:space:]' || true)
+    if is_public_ipv4 "$ip"; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
+install_caddy() {
+  if command -v caddy >/dev/null 2>&1; then
+    return 0
+  fi
+  say "installing Caddy reverse proxy..."
+  if command -v apt-get >/dev/null 2>&1; then
+    if apt-get update -qq >/dev/null 2>&1 \
+      && apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null 2>&1 \
+      && curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null \
+      && curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list \
+      && apt-get update -qq >/dev/null 2>&1 \
+      && apt-get install -y -qq caddy >/dev/null 2>&1; then
+      return 0
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if dnf install -y -q 'dnf-command(copr)' >/dev/null 2>&1 && dnf copr enable -y @caddy/caddy >/dev/null 2>&1 && dnf install -y -q caddy >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
+  # Universal static binary fallback (works on Alibaba Linux, Rocky, Alpine-glibc, restricted apt/dnf networks)
+  local caddy_ver=${AA_CADDY_VERSION:-2.9.1}
+  local caddy_arch=$DEB_ARCH
+  local caddy_url="https://github.com/caddyserver/caddy/releases/download/v${caddy_ver}/caddy_${caddy_ver}_linux_${caddy_arch}.tar.gz"
+  local tmp
+  tmp=$(mktemp -d)
+  download_url "$caddy_url" "$tmp/caddy.tar.gz"
+  tar -xzf "$tmp/caddy.tar.gz" -C "$tmp" caddy
+  install -m 0755 "$tmp/caddy" /usr/local/bin/caddy
+  rm -rf "$tmp"
+  if ! id -u caddy >/dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy 2>/dev/null || true
+  fi
+  install -d -m 0755 /etc/caddy /var/lib/caddy
+  chown -R caddy:caddy /var/lib/caddy 2>/dev/null || true
+  if [ ! -f /etc/systemd/system/caddy.service ] && [ ! -f /lib/systemd/system/caddy.service ]; then
+    cat > /etc/systemd/system/caddy.service <<'CADDYUNIT'
+[Unit]
+Description=Caddy
+After=network.target network-online.target
+Requires=network-online.target
+
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+CADDYUNIT
+    systemctl daemon-reload
+  fi
+}
+
+write_caddy_site() {
+  local site_header=$1 tls_directive=$2 acme_webroot=$3
+  local web_block=""
+  if [ -d "$ROOT/current/web" ]; then
+    chmod o+x "$(readlink -f "$ROOT/current")" 2>/dev/null || true
+    chmod -R o+rX "$ROOT/current/web" 2>/dev/null || true
+    web_block="	@web not path /api/* /healthz /.well-known/acme-challenge/*
+	handle @web {
+		root * $ROOT/current/web
+		try_files {path} /index.html
+		file_server
+	}"
+  fi
+  local acme_block=""
+  if [ -n "$acme_webroot" ]; then
+    acme_block="	handle /.well-known/acme-challenge/* {
+		root * $acme_webroot
+		file_server
+	}"
+  fi
+  cat <<SITE
+$site_header {
+${tls_directive:+	$tls_directive}
+	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
+	encode @compressible gzip
+$acme_block
+$web_block
+	handle {
+		reverse_proxy 127.0.0.1:8787 {
+			flush_interval -1
+		}
+	}
+}
+SITE
+}
+
+apply_caddyfile() {
+  local match_key=$1 site_block=$2
+  local caddyfile=/etc/caddy/Caddyfile
+  install -d -m 0755 /etc/caddy
+  if [ ! -s "$caddyfile" ] || (grep -q '/usr/share/caddy' "$caddyfile" && ! grep -qE '^[^#[:space:]][^{]*\{' "$caddyfile"); then
+    printf '%s\n' "$site_block" > "$caddyfile"
+  elif grep -Fq "$match_key {" "$caddyfile"; then
+    local backup="$caddyfile.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
+    cp "$caddyfile" "$backup"
+    # Replace existing managed site cleanly only if marked, else leave intact
+    if grep -q '# BEGIN ANYWHEREAI' "$caddyfile"; then
+      awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' "$backup" > "$caddyfile"
+      printf '\n# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" >> "$caddyfile"
+    else
+      say "Caddy already has a site for $match_key; leaving it unchanged"
+    fi
+  else
+    local backup="$caddyfile.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
+    cp "$caddyfile" "$backup"
+    printf '\n# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" >> "$caddyfile"
+    if ! caddy validate --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1; then
+      cp "$backup" "$caddyfile"
+      die "Caddy rejected the new site; restored $backup"
+    fi
+    say "appended site to existing Caddyfile (backup: $backup)"
+  fi
+  systemctl enable --now caddy >/dev/null 2>&1 || true
+  systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy
+}
+
 say "release bundle: $BUNDLE"
-[ -n "$CHIEF_BUNDLE" ] && say "chief bundle: $CHIEF_BUNDLE" || say "chief bundle: (not provided; core-only install)"
-[ -n "$DOMAIN" ] && say "domain: $DOMAIN" || say "domain: (none)"
+[ -n "$CHIEF_BUNDLE" ] && say "chief bundle (separate): $CHIEF_BUNDLE"
+[ -n "$DOMAIN" ] && say "domain: $DOMAIN" || say "domain: (none — will auto-configure public IP HTTPS if reachable)"
 say "tunnel: $TUNNEL"
 say "architecture: linux-$ARCH"
+[ -n "$MIRROR_PREFIX" ] && say "mirror prefix: $MIRROR_PREFIX"
 [ "$DRY_RUN" = 1 ] && say "dry run: no changes will be made"
 
-# ── 1. Location and user ─────────────────────────────────────────────────────────────────────────────────────
+# ── 1. Directories and system users ──────────────────────────────────────────────────────────────────────────
 run install -d -m 0755 "$ROOT"
-if [ "$DRY_RUN" = 0 ] && ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
-  useradd --system --home-dir "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null || adduser --system --home "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
+if [ "$DRY_RUN" = 0 ]; then
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --home-dir "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
+      || adduser --system --home "$ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
+  fi
+  if ! id -u "$CHIEF_USER" >/dev/null 2>&1; then
+    useradd --system --gid "$SERVICE_USER" --home-dir "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
+      || adduser --system --ingroup "$SERVICE_USER" --home "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER" 2>/dev/null \
+      || useradd --system --home-dir "$CHIEF_HOME" --shell /usr/sbin/nologin "$CHIEF_USER"
+  fi
+  usermod -aG "$SERVICE_USER" "$CHIEF_USER" 2>/dev/null || true
 fi
-run install -d -m 0700 "$STATE_DIR"
-run install -d -m 0700 "$DATA_DIR"
+run install -d -m 0750 "$STATE_DIR"
+run install -d -m 0750 "$DATA_DIR" "$DATA_DIR/vault"
+run install -d -m 0700 "$CHIEF_HOME"
+if [ "$DRY_RUN" = 0 ]; then
+  chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
+  chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/vault"
+  chmod 2770 "$DATA_DIR/vault"
+  chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME"
+fi
 
-# ── 2. Node 24 runtime ──────────────────────────────────────────────────────────────────────────────────────
+# ── 2. Node 24 runtime ───────────────────────────────────────────────────────────────────────────────────────
 node_ok() { command -v node >/dev/null 2>&1 && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>24||(a===24&&b>=9)?0:1)' 2>/dev/null; }
 NODE_BIN=""
-if node_ok; then NODE_BIN=$(command -v node); say "using existing Node $(node -v)"
+if node_ok; then
+  NODE_BIN=$(command -v node)
+  say "using existing Node $(node -v)"
 else
   NODE_DIR="$ROOT/runtime/node-v$NODE_VERSION-linux-$ARCH"
-  if [ -x "$NODE_DIR/bin/node" ]; then NODE_BIN="$NODE_DIR/bin/node"; say "using installed Node runtime $NODE_BIN"
+  if [ -x "$NODE_DIR/bin/node" ]; then
+    NODE_BIN="$NODE_DIR/bin/node"
+    say "using installed Node runtime $NODE_BIN"
   else
-    URL=${AA_NODE_TARBALL_URL:-https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$ARCH.tar.xz}
-    say "downloading Node runtime: $URL"
-    if [ "$DRY_RUN" = 1 ]; then say "DRY: download and extract $URL"; NODE_BIN="$NODE_DIR/bin/node"
+    NODE_URL=${AA_NODE_TARBALL_URL:-https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$ARCH.tar.xz}
+    if [ "$DRY_RUN" = 1 ]; then
+      say "DRY: download and extract $NODE_URL"
+      NODE_BIN="$NODE_DIR/bin/node"
     else
-      command -v xz >/dev/null || die "xz is required to extract the Node runtime"
-      tmp=$(mktemp -d); curl -fsSL "$URL" -o "$tmp/node.tar.xz" || die "failed to download Node (set AA_NODE_TARBALL_URL for offline install)"
-      mkdir -p "$ROOT/runtime"; tar -xJf "$tmp/node.tar.xz" -C "$ROOT/runtime"; rm -rf "$tmp"
-      NODE_BIN="$NODE_DIR/bin/node"; [ -x "$NODE_BIN" ] || die "Node runtime missing"
+      command -v xz >/dev/null || die "xz is required to extract the Node runtime (install xz-utils)"
+      tmp=$(mktemp -d)
+      download_url "$NODE_URL" "$tmp/node.tar.xz"
+      mkdir -p "$ROOT/runtime"
+      tar -xJf "$tmp/node.tar.xz" -C "$ROOT/runtime"
+      rm -rf "$tmp"
+      NODE_BIN="$NODE_DIR/bin/node"
+      [ -x "$NODE_BIN" ] || die "Node runtime missing after extraction"
     fi
   fi
 fi
+run mkdir -p "$ROOT/runtime"
 run ln -sfn "$(dirname "$NODE_BIN")" "$ROOT/runtime/current-bin" 2>/dev/null || true
 
-# ── 3. Core release ─────────────────────────────────────────────────────────────────────────────────────────
+# ── 3. Unpack unified server bundle (zero npm ci when preinstalled!) ─────────────────────────────────────────
 STAMP=$(date +%Y%m%d%H%M%S)
 CORE_DIR="$ROOT/releases/$STAMP"
 run install -d -m 0755 "$ROOT/releases" "$CORE_DIR"
-fetch() {
-  local src=$1 dest=$2
-  case "$src" in
-    http://*|https://*) if [ "$DRY_RUN" = 1 ]; then say "DRY: download $src -> $dest"; else curl -fsSL "$src" -o "$dest"; fi ;;
-    *) if [ -d "$src" ]; then run cp -a "$src"/. "$dest"/; else run tar -xzf "$src" -C "$dest"; fi ;;
-  esac
-}
-CORE_TGZ=""
-if [ -d "$BUNDLE" ]; then run cp -a "$BUNDLE"/. "$CORE_DIR"/; else CORE_TGZ=$(mktemp); fetch "$BUNDLE" "$CORE_TGZ"; run tar -xzf "$CORE_TGZ" -C "$CORE_DIR"; rm -f "$CORE_TGZ"; fi
-[ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/package.json" ] || die "bundle does not look like a core release (package.json missing)"
-say "installing core dependencies (npm ci)..."
+
+if [ -d "$BUNDLE" ]; then
+  run cp -a "$BUNDLE"/. "$CORE_DIR"/
+else
+  CORE_TGZ=$(mktemp)
+  fetch_bundle "$BUNDLE" "$CORE_TGZ"
+  run tar -xzf "$CORE_TGZ" -C "$CORE_DIR"
+  rm -f "$CORE_TGZ"
+fi
+
+[ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/package.json" ] || die "bundle does not look like an AnywhereAI server release (package.json missing)"
+
 if [ "$DRY_RUN" = 0 ]; then
-  # Optional dependencies stay on: the embedded Postgres binaries are optional per-platform packages and npm installs
-  # only the one matching this CPU.
-  ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --ignore-scripts --omit=dev --no-audit --no-fund >/dev/null )
   PG_PKG="$CORE_DIR/node_modules/@embedded-postgres/linux-$ARCH"
-  [ -d "$PG_PKG" ] || die "embedded Postgres for linux-$ARCH was not installed (bundle lockfile too old?)"
-  [ -f "$PG_PKG/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$PG_PKG/scripts/hydrate-symlinks.js" || true
-  # Super Agent headless browser: Playwright Chromium + its OS libraries (persistent login profile).
-  if [ -f "$CORE_DIR/node_modules/playwright-core/cli.js" ]; then
+  if [ -d "$PG_PKG" ]; then
+    say "using preinstalled dependencies from release bundle (zero npm ci)"
+  else
+    say "installing server dependencies (npm ci / install)..."
+    NPM_REG_ARGS=()
+    if ! curl -fsSI --connect-timeout 5 https://registry.npmjs.org >/dev/null 2>&1; then
+      say "npmjs.org unreachable; falling back to https://registry.npmmirror.com"
+      NPM_REG_ARGS+=(--registry=https://registry.npmmirror.com)
+    fi
+    if [ -f "$CORE_DIR/package-lock.json" ]; then
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+    else
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+    fi
+  fi
+  [ -d "$PG_PKG" ] || die "embedded Postgres for linux-$ARCH was not installed"
+  [ -f "$PG_PKG/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$PG_PKG/scripts/hydrate-symlinks.js" >/dev/null 2>&1 || true
+
+  # Optional headless browser for Super Agent (skipped by default for fast/low-RAM installs)
+  if [ "$WITH_BROWSER" = 1 ] && [ -f "$CORE_DIR/node_modules/playwright-core/cli.js" ]; then
+    say "installing Playwright Chromium (--with-browser)..."
     PLAYWRIGHT_BROWSERS_PATH="$DATA_DIR/browser/browsers" "$NODE_BIN" "$CORE_DIR/node_modules/playwright-core/cli.js" install chromium >/dev/null 2>&1 || true
-    if command -v apt-get >/dev/null; then
+    if command -v apt-get >/dev/null 2>&1; then
       ( cd "$CORE_DIR" && "$NODE_BIN" node_modules/playwright-core/cli.js install-deps chromium >/dev/null 2>&1 || true )
-    elif command -v dnf >/dev/null || command -v yum >/dev/null; then
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
       PM=$(command -v dnf || command -v yum)
       "$PM" install -y atk at-spi2-atk at-spi2-core cups-libs libdrm libxkbcommon libXcomposite libXdamage libXfixes libXrandr libXext libX11 libxcb mesa-libgbm pango cairo fontconfig freetype glib2 nss nspr alsa-lib >/dev/null 2>&1 || true
     fi
     chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/browser" 2>/dev/null || true
   fi
   chown -R "$SERVICE_USER:$SERVICE_USER" "$CORE_DIR"
+  chmod -R g+rX "$CORE_DIR"
 fi
 run ln -sfn "$CORE_DIR" "$ROOT/current"
 
-# ── 4. Owner credentials (no hand-copied admin token) ───────────────────────────────────────────────────────
+# ── 4. Core owner credentials & core.env ─────────────────────────────────────────────────────────────────────
 ENV_FILE="$STATE_DIR/core.env"
-# Public origin for OAuth callbacks: a desktop client loads its UI from a random loopback port, so the hub
-# needs its own stable address or every one-click sign-in would point at an unregistrable callback URL.
-if [ -n "$DOMAIN" ]; then OAUTH_PUBLIC_URL="https://$DOMAIN"
-elif [ -n "$PUBLIC_URL" ]; then OAUTH_PUBLIC_URL="$PUBLIC_URL"
-else OAUTH_PUBLIC_URL=""; fi
+CORE_HOST="127.0.0.1"
+if [ "$NO_TLS" = 1 ] && [ "$LAN_BIND" = 1 ]; then
+  CORE_HOST="0.0.0.0"
+fi
+
 if [ ! -f "$ENV_FILE" ]; then
   ADMIN_TOKEN="aa-admin-$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
-  if [ "$DRY_RUN" = 1 ]; then say "DRY: write $ENV_FILE with a generated owner token"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: write $ENV_FILE with generated owner token"
   else
     umask 077
     cat > "$ENV_FILE" <<ENV
-AA_HOST=127.0.0.1
+AA_HOST=$CORE_HOST
 AA_PORT=8787
 AA_DATA_DIR=$DATA_DIR
+AA_VAULT=$DATA_DIR/vault
 AA_LOG_LEVEL=info
 AA_ADMIN_TOKEN=$ADMIN_TOKEN
 PLAYWRIGHT_BROWSERS_PATH=$DATA_DIR/browser/browsers
 ENV
-    if [ -n "$OAUTH_PUBLIC_URL" ]; then printf 'AA_PUBLIC_URL=%s\n' "$OAUTH_PUBLIC_URL" >> "$ENV_FILE"; fi
-    chmod 600 "$ENV_FILE"
+    chown root:"$SERVICE_USER" "$ENV_FILE"
+    chmod 640 "$ENV_FILE"
   fi
-elif [ -n "$OAUTH_PUBLIC_URL" ] && ! grep -q '^AA_PUBLIC_URL=' "$ENV_FILE"; then
-  # Existing installs: add the public origin once so one-click sign-in callbacks stay stable.
-  if [ "$DRY_RUN" = 1 ]; then say "DRY: append AA_PUBLIC_URL=$OAUTH_PUBLIC_URL to $ENV_FILE"
-  else printf 'AA_PUBLIC_URL=%s\n' "$OAUTH_PUBLIC_URL" >> "$ENV_FILE"; fi
+else
+  if [ "$DRY_RUN" = 0 ] && ! grep -q '^AA_VAULT=' "$ENV_FILE"; then
+    printf 'AA_VAULT=%s\n' "$DATA_DIR/vault" >> "$ENV_FILE"
+  fi
 fi
 
-# ── 5. systemd: core ────────────────────────────────────────────────────────────────────────────────────────
+# ── 5. systemd: anywhereai-core ──────────────────────────────────────────────────────────────────────────────
 CORE_UNIT=/etc/systemd/system/anywhereai-core.service
-if [ "$DRY_RUN" = 1 ]; then say "DRY: write $CORE_UNIT"; else
-cat > "$CORE_UNIT" <<UNIT
+if [ "$DRY_RUN" = 1 ]; then
+  say "DRY: write and enable $CORE_UNIT"
+else
+  cat > "$CORE_UNIT" <<UNIT
 [Unit]
 Description=AnywhereAI core (hub)
 After=network-online.target
@@ -187,6 +506,7 @@ EnvironmentFile=$ENV_FILE
 ExecStart=$NODE_BIN packages/core/dist/main.js
 Restart=on-failure
 RestartSec=3
+UMask=0007
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -197,8 +517,9 @@ TimeoutStopSec=20
 [Install]
 WantedBy=multi-user.target
 UNIT
-systemctl daemon-reload
-systemctl enable --now anywhereai-core
+  systemctl daemon-reload
+  systemctl enable anywhereai-core >/dev/null 2>&1 || true
+  systemctl restart anywhereai-core
 fi
 
 wait_health() {
@@ -208,178 +529,399 @@ wait_health() {
   done
   return 1
 }
-if [ "$DRY_RUN" = 0 ]; then wait_health || die "core did not become healthy (journalctl -u anywhereai-core)"; fi
+if [ "$DRY_RUN" = 0 ]; then
+  wait_health || die "core did not become healthy (inspect: journalctl -u anywhereai-core -n 60)"
+fi
 
-# ── 6. Optional chief runtime (Super Agent) ─────────────────────────────────────────────────────────────────
+ADMIN_TOKEN=""
+if [ "$DRY_RUN" = 0 ]; then
+  ADMIN_TOKEN=$(sed -n 's/^AA_ADMIN_TOKEN=//p' "$ENV_FILE" 2>/dev/null | head -1)
+fi
+api() { curl -fsS --noproxy '*' -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' "$@"; }
+
+# ── 6. Unified Chief (Super Agent) automatic provisioning ────────────────────────────────────────────────────
+CHIEF_INSTALLED=false
+CHIEF_WORKDIR=""
+CHIEF_ENTRYPOINT=""
+
 if [ -n "$CHIEF_BUNDLE" ]; then
   CHIEF_DIR="$ROOT/chief/releases/$STAMP"
   run install -d -m 0755 "$ROOT/chief/releases" "$CHIEF_DIR"
-  if [ -d "$CHIEF_BUNDLE" ]; then run cp -a "$CHIEF_BUNDLE"/. "$CHIEF_DIR"/; else T=$(mktemp); fetch "$CHIEF_BUNDLE" "$T"; run tar -xzf "$T" -C "$CHIEF_DIR"; rm -f "$T"; fi
-  # Ensure Linux @vscode/ripgrep binary is present (chief bundles prepared on macOS only carry darwin-arm64).
-  if [ "$DRY_RUN" = 0 ] && [ -f "$CHIEF_DIR/node_modules/@vscode/ripgrep/package.json" ]; then
-    RG_PKG_DIR="$CHIEF_DIR/node_modules/@vscode/ripgrep-linux-$ARCH"
-    if [ ! -x "$RG_PKG_DIR/bin/rg" ]; then
-      RG_VER=$("$NODE_BIN" -e 'try{console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).version||"")}catch{}' "$CHIEF_DIR/node_modules/@vscode/ripgrep/package.json" 2>/dev/null || true)
-      if [ -n "$RG_VER" ]; then
-        RG_TMP=$(mktemp -d)
-        RG_TGZ=$(cd "$RG_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@vscode/ripgrep-linux-$ARCH@$RG_VER" --silent 2>/dev/null | tail -n 1 || true)
-        if [ -n "$RG_TGZ" ] && [ -f "$RG_TMP/$RG_TGZ" ]; then
-          mkdir -p "$RG_PKG_DIR"
-          tar -xzf "$RG_TMP/$RG_TGZ" -C "$RG_PKG_DIR" --strip-components=1 2>/dev/null || true
-          chmod 0755 "$RG_PKG_DIR/bin/rg" 2>/dev/null || true
-        fi
-        rm -rf "$RG_TMP"
-      fi
-    fi
-  fi
-  # Ensure Linux @img/sharp native binaries are present for multimodal image decoding (macOS bundles only carry darwin-arm64).
-  if [ "$DRY_RUN" = 0 ] && [ -f "$CHIEF_DIR/node_modules/sharp/package.json" ]; then
-    SHARP_PKG_DIR="$CHIEF_DIR/node_modules/@img/sharp-linux-$ARCH"
-    if [ ! -d "$SHARP_PKG_DIR/lib" ]; then
-      SHARP_VER=$("$NODE_BIN" -e 'try{const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));const k="@img/sharp-linux-"+process.argv[2];console.log((p.optionalDependencies&&p.optionalDependencies[k])||p.version||"")}catch{}' "$CHIEF_DIR/node_modules/sharp/package.json" "$ARCH" 2>/dev/null || true)
-      VIPS_VER=$("$NODE_BIN" -e 'try{const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));const k="@img/sharp-libvips-linux-"+process.argv[2];console.log((p.optionalDependencies&&p.optionalDependencies[k])||"")}catch{}' "$CHIEF_DIR/node_modules/sharp/package.json" "$ARCH" 2>/dev/null || true)
-      if [ -n "$SHARP_VER" ]; then
-        SHARP_TMP=$(mktemp -d)
-        SHARP_TGZ=$(cd "$SHARP_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@img/sharp-linux-$ARCH@$SHARP_VER" --silent 2>/dev/null | tail -n 1 || true)
-        if [ -n "$SHARP_TGZ" ] && [ -f "$SHARP_TMP/$SHARP_TGZ" ]; then
-          mkdir -p "$SHARP_PKG_DIR"
-          tar -xzf "$SHARP_TMP/$SHARP_TGZ" -C "$SHARP_PKG_DIR" --strip-components=1 2>/dev/null || true
-        fi
-        if [ -n "$VIPS_VER" ]; then
-          VIPS_PKG_DIR="$CHIEF_DIR/node_modules/@img/sharp-libvips-linux-$ARCH"
-          VIPS_TGZ=$(cd "$SHARP_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@img/sharp-libvips-linux-$ARCH@$VIPS_VER" --silent 2>/dev/null | tail -n 1 || true)
-          if [ -n "$VIPS_TGZ" ] && [ -f "$SHARP_TMP/$VIPS_TGZ" ]; then
-            mkdir -p "$VIPS_PKG_DIR"
-            tar -xzf "$SHARP_TMP/$VIPS_TGZ" -C "$VIPS_PKG_DIR" --strip-components=1 2>/dev/null || true
-          fi
-        fi
-        rm -rf "$SHARP_TMP"
-      fi
-    fi
+  if [ -d "$CHIEF_BUNDLE" ]; then
+    run cp -a "$CHIEF_BUNDLE"/. "$CHIEF_DIR"/
+  else
+    T=$(mktemp); fetch_bundle "$CHIEF_BUNDLE" "$T"; run tar -xzf "$T" -C "$CHIEF_DIR"; rm -f "$T"
   fi
   run ln -sfn "$CHIEF_DIR" "$ROOT/chief/current"
-  [ "$DRY_RUN" = 1 ] || chown -R "$SERVICE_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
-  say "chief runtime installed; set $STATE_DIR/chief.env (AA_HUB_URL/AA_HOME/model) and enable anywhereai-chief"
+  [ "$DRY_RUN" = 1 ] || chown -R "$CHIEF_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
+  CHIEF_WORKDIR="$ROOT/chief/current"
+  CHIEF_ENTRYPOINT="runtime/device.mjs"
+elif [ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]; then
+  CHIEF_WORKDIR="$ROOT/current"
+  CHIEF_ENTRYPOINT="packages/agents/runtime/device.mjs"
 fi
 
-# ── 7. HTTPS: own domain (Caddy) or tunnel ─────────────────────────────────────────────────────────────────
-EXTERNAL_URL=""
-if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
-  if [ "$DRY_RUN" = 1 ]; then say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:8787"; else
-    if ! command -v caddy >/dev/null; then
-      apt-get update -qq && apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl >/dev/null
-      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-      apt-get update -qq && apt-get install -y -qq caddy >/dev/null
+if [ -n "$CHIEF_WORKDIR" ]; then
+  CHIEF_ENV="$STATE_DIR/chief.env"
+  CHIEF_UNIT=/etc/systemd/system/anywhereai-chief.service
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: provision Chief pairing token, write $CHIEF_ENV, enable $CHIEF_UNIT"
+    CHIEF_INSTALLED=true
+  else
+    if [ ! -f "$CHIEF_ENV" ]; then
+      say "provisioning Chief (7x24 Super Agent) credentials..."
+      CHIEF_PAIR_CODE=$(api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+        -d '{"role":"device","scope":"full","ttlSeconds":3600,"label":"server chief"}' \
+        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
+      AGENT_PAIR_CODE=$(api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+        -d '{"role":"client","scope":"write","agent":true,"ttlSeconds":900,"label":"server chief agent"}' \
+        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
+      CHIEF_AGENT_TOKEN=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:8787/api/v1/pair" \
+        -H 'content-type: application/json' \
+        -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$AGENT_PAIR_CODE\",\"device\":{\"id\":\"server-chief-agent\",\"name\":\"AnywhereAI Chief\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}" \
+        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.deviceToken||"")')
+
+      umask 077
+      cat > "$CHIEF_ENV" <<CENV
+ANYWHERE_HUB_URL=http://127.0.0.1:8787
+AA_HOME=$CHIEF_HOME
+AA_VAULT=$DATA_DIR/vault
+AA_DSH_ROLE=chief
+AA_DSH_INSTALL_ANCHOR=$CHIEF_WORKDIR/package.json
+ANYWHERE_AGENT_TOKEN=$CHIEF_AGENT_TOKEN
+AA_PAIR_CODE=$CHIEF_PAIR_CODE
+CENV
+      chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_ENV"
+      chmod 600 "$CHIEF_ENV"
     fi
-    # The release's web build (ops/build-release.mjs --web) is served directly; everything else goes to core.
-    if [ -d "$ROOT/current/web" ]; then
-      chmod o+x "$(readlink -f "$ROOT/current")"; chmod -R o+rX "$ROOT/current/web"
-      SITE="$DOMAIN {
-	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
-	encode @compressible gzip
-	@web not path /api/* /healthz
-	handle @web {
-		root * $ROOT/current/web
-		try_files {path} /index.html
+
+    cat > "$CHIEF_UNIT" <<CUNIT
+[Unit]
+Description=AnywhereAI Super Agent (Chief)
+After=network-online.target anywhereai-core.service
+Wants=network-online.target anywhereai-core.service
+
+[Service]
+Type=simple
+User=$CHIEF_USER
+Group=$SERVICE_USER
+WorkingDirectory=$CHIEF_WORKDIR
+EnvironmentFile=$CHIEF_ENV
+ExecStart=$NODE_BIN $CHIEF_ENTRYPOINT
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$CHIEF_HOME $DATA_DIR/vault
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target
+CUNIT
+    systemctl daemon-reload
+    systemctl enable anywhereai-chief >/dev/null 2>&1 || true
+    systemctl restart anywhereai-chief
+    CHIEF_INSTALLED=true
+    say "Chief service enabled (awaits Model API from client if not preconfigured)"
+  fi
+fi
+
+# ── 7. HTTPS & phone-ready networking (Domain -> Auto Public IP shortlived -> Tunnel -> Local HTTP) ──────────
+EXTERNAL_URL=""
+TLS_MODE="none"
+TLS_WARNING=""
+
+setup_ip_shortlived_https() {
+  local ip=$1
+  say "configuring automatic Let's Encrypt shortlived HTTPS for public IP: $ip"
+  install_caddy
+  local acme_webroot="/var/lib/anywhereai/acme-webroot"
+  local cert_dir="$STATE_DIR/certs"
+  local acme_home="$ROOT/acme"
+  install -d -m 0755 "$acme_webroot/.well-known/acme-challenge" "$cert_dir" "$acme_home"
+  chmod o+rx "$STATE_DIR" "$cert_dir" 2>/dev/null || true
+
+  # Temporary HTTP-only Caddy listener on :80 for ACME HTTP-01 validation
+  local temp_site
+  temp_site=$(cat <<TMPSITE
+http://$ip {
+	handle /.well-known/acme-challenge/* {
+		root * $acme_webroot
 		file_server
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8787 {
-			flush_interval -1
-		}
+		reverse_proxy 127.0.0.1:8787
 	}
-}"
-    else
-      SITE="$DOMAIN {
-	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
-	encode @compressible gzip
-	reverse_proxy 127.0.0.1:8787 {
-		flush_interval -1
-	}
-}"
-    fi
-    CADDYFILE=/etc/caddy/Caddyfile
-    # A server that already runs other Caddy sites keeps them: append our site (after a backup) instead of replacing
-    # the file. Only the package's stock placeholder (or an empty file) is replaced.
-    if [ ! -s "$CADDYFILE" ] || grep -q '/usr/share/caddy' "$CADDYFILE" && ! grep -qE '^[^#[:space:]][^{]*\.[^{]*\{' "$CADDYFILE"; then
-      printf '%s\n' "$SITE" > "$CADDYFILE"
-    elif grep -qE "^$DOMAIN[[:space:]]*\{" "$CADDYFILE"; then
-      say "Caddy already has a site for $DOMAIN; leaving it unchanged"
-    else
-      BACKUP="$CADDYFILE.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
-      cp "$CADDYFILE" "$BACKUP"
-      printf '\n%s\n' "$SITE" >> "$CADDYFILE"
-      if ! caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-        cp "$BACKUP" "$CADDYFILE"; die "Caddy rejected the new site; restored $BACKUP"
+}
+TMPSITE
+)
+  apply_caddyfile "http://$ip" "$temp_site"
+
+  # Install acme.sh into /opt/anywhereai/acme
+  if [ ! -x "$acme_home/acme.sh" ]; then
+    local acme_tmp
+    acme_tmp=$(mktemp -d)
+    local acme_tar_url="https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz"
+    if download_url "$acme_tar_url" "$acme_tmp/acme.tar.gz"; then
+      tar -xzf "$acme_tmp/acme.tar.gz" -C "$acme_tmp"
+      local acme_src
+      acme_src=$(find "$acme_tmp" -maxdepth 1 -type d -name 'acme.sh-*' | head -n 1)
+      if [ -n "$acme_src" ] && [ -f "$acme_src/acme.sh" ]; then
+        ( cd "$acme_src" && ./acme.sh --install --nocron --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" >/dev/null 2>&1 ) || true
       fi
-      say "appended $DOMAIN to the existing Caddyfile (backup: $BACKUP)"
     fi
-    systemctl enable --now caddy; systemctl reload caddy || systemctl restart caddy
+    rm -rf "$acme_tmp"
+  fi
+  [ -x "$acme_home/acme.sh" ] || return 1
+
+  local email_args=()
+  [ -n "$EMAIL" ] && email_args=(--accountemail "$EMAIL")
+  "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
+    --register-account --server letsencrypt "${email_args[@]}" >/dev/null 2>&1 || true
+
+  if ! "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
+    --issue --server letsencrypt --cert-profile shortlived \
+    -d "$ip" --webroot "$acme_webroot" --keylength ec-256 >/dev/null 2>&1; then
+    # Retry only if an existing valid cert is already installed; otherwise clean temporary :80 ACME block.
+    if [ ! -s "$cert_dir/ip.fullchain.pem" ] || [ ! -s "$cert_dir/ip.key.pem" ]; then
+      if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
+        awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > /etc/caddy/Caddyfile.tmp.clean
+        mv /etc/caddy/Caddyfile.tmp.clean /etc/caddy/Caddyfile
+        systemctl reload caddy >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
+  fi
+
+  "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
+    --install-cert -d "$ip" --ecc \
+    --fullchain-file "$cert_dir/ip.fullchain.pem" \
+    --key-file "$cert_dir/ip.key.pem" \
+    --reloadcmd "systemctl reload caddy || systemctl restart caddy" >/dev/null 2>&1 || return 1
+
+  chown root:caddy "$cert_dir/ip.fullchain.pem" "$cert_dir/ip.key.pem" 2>/dev/null || true
+  chmod 644 "$cert_dir/ip.fullchain.pem"
+  chmod 640 "$cert_dir/ip.key.pem"
+
+  # Write final HTTPS + HTTP-01 Caddyfile for public IP
+  local final_site
+  final_site=$(cat <<IPSITE
+http://$ip {
+	handle /.well-known/acme-challenge/* {
+		root * $acme_webroot
+		file_server
+	}
+	handle {
+		redir https://$ip{uri} 308
+	}
+}
+
+$(write_caddy_site "https://$ip" "tls $cert_dir/ip.fullchain.pem $cert_dir/ip.key.pem" "$acme_webroot")
+IPSITE
+)
+  # Replace our managed block cleanly
+  if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
+    local b="/etc/caddy/Caddyfile.tmp.ip"
+    awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > "$b"
+    mv "$b" /etc/caddy/Caddyfile
+  elif [ -f /etc/caddy/Caddyfile ] && grep -Fq "http://$ip {" /etc/caddy/Caddyfile; then
+    : > /etc/caddy/Caddyfile
+  fi
+  apply_caddyfile "https://$ip" "$final_site"
+
+  # Systemd 6-hour automatic renewal timer (shortlived IP certs are valid ~6 days)
+  cat > /etc/systemd/system/anywhereai-ip-cert-renew.service <<RENEWSVC
+[Unit]
+Description=Renew AnywhereAI Let's Encrypt shortlived IP certificate
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$acme_home/acme.sh --cron --home $acme_home --config-home $acme_home/config --cert-home $acme_home/certs
+RENEWSVC
+  cat > /etc/systemd/system/anywhereai-ip-cert-renew.timer <<'RENEWTMR'
+[Unit]
+Description=Run AnywhereAI IP certificate renewal every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+RENEWTMR
+  systemctl daemon-reload
+  systemctl enable --now anywhereai-ip-cert-renew.timer >/dev/null 2>&1 || true
+  return 0
+}
+
+if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:8787"
+  else
+    install_caddy
+    SITE=$(write_caddy_site "$DOMAIN" "" "")
+    apply_caddyfile "$DOMAIN" "$SITE"
   fi
   EXTERNAL_URL="https://$DOMAIN"
-elif [ "$NO_TLS" = 1 ]; then
-  IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-  EXTERNAL_URL="http://${IP:-127.0.0.1}:8787"
-  say "no TLS: connection card uses $EXTERNAL_URL (LAN only; mobile clients need HTTPS)"
+  TLS_MODE="domain-https"
 elif [ "$TUNNEL" != "none" ]; then
-  [ -n "$PUBLIC_URL" ] || die "--public-url is required with --tunnel (the URL the tunnel exposes, e.g. https://xxx.ts.net)"
   if [ "$TUNNEL" = "tailscale" ]; then
-    if [ "$DRY_RUN" = 1 ]; then say "DRY: install Tailscale and funnel 443 -> http://127.0.0.1:8787"; else
-      command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sh
-      [ -n "${TAILSCALE_AUTHKEY:-}" ] && tailscale up --authkey "$TAILSCALE_AUTHKEY" --hostname anywhereai || tailscale up --hostname anywhereai
-      tailscale funnel --bg 443 http://127.0.0.1:8787
+    if [ "$DRY_RUN" = 1 ]; then
+      say "DRY: install Tailscale and funnel 443 -> http://127.0.0.1:8787"
+      EXTERNAL_URL="${PUBLIC_URL:-https://anywhereai.your-tailnet.ts.net}"
+    else
+      command -v tailscale >/dev/null 2>&1 || curl -fsSL https://tailscale.com/install.sh | sh
+      if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
+        tailscale up --authkey "$TAILSCALE_AUTHKEY" --hostname anywhereai
+      else
+        tailscale status >/dev/null 2>&1 || tailscale up --hostname anywhereai
+      fi
+      # Serve Web + API via loopback Caddy :8788 if web build exists, else proxy Core :8787 directly
+      TS_TARGET="http://127.0.0.1:8787"
+      if [ -d "$ROOT/current/web" ]; then
+        install_caddy || true
+        if command -v caddy >/dev/null 2>&1; then
+          TS_SITE=$(write_caddy_site "http://127.0.0.1:8788" "" "")
+          apply_caddyfile "http://127.0.0.1:8788" "$TS_SITE" || true
+          TS_TARGET="http://127.0.0.1:8788"
+        fi
+      fi
+      tailscale funnel --bg 443 "$TS_TARGET" || tailscale serve --bg 443 "$TS_TARGET"
+      if [ -z "$PUBLIC_URL" ]; then
+        TS_DNS=$(tailscale status --json 2>/dev/null | "$NODE_BIN" -e 'try{const s=JSON.parse(require("fs").readFileSync(0,"utf8"));const n=(s.Self&&s.Self.DNSName)||"";process.stdout.write(n.replace(/\.$/,""))}catch{}' || true)
+        [ -n "$TS_DNS" ] && PUBLIC_URL="https://$TS_DNS"
+      fi
+      [ -n "$PUBLIC_URL" ] || die "could not auto-detect Tailscale URL; re-run with --public-url https://<host>.ts.net"
+      EXTERNAL_URL="$PUBLIC_URL"
     fi
+    TLS_MODE="tunnel-tailscale"
   else
-    if [ "$DRY_RUN" = 1 ]; then say "DRY: install cloudflared with CLOUDFLARE_TUNNEL_TOKEN and route to 127.0.0.1:8787"; else
-      command -v cloudflared >/dev/null || { curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$DEB_ARCH -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; }
+    [ -n "$PUBLIC_URL" ] || die "--public-url is required with --tunnel cloudflare"
+    if [ "$DRY_RUN" = 1 ]; then
+      say "DRY: install cloudflared with CLOUDFLARE_TUNNEL_TOKEN and route to 127.0.0.1:8787"
+    else
+      if ! command -v cloudflared >/dev/null 2>&1; then
+        download_url "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$DEB_ARCH" /usr/local/bin/cloudflared
+        chmod +x /usr/local/bin/cloudflared
+      fi
       [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ] || die "CLOUDFLARE_TUNNEL_TOKEN is required for --tunnel cloudflare"
       cloudflared service install "$CLOUDFLARE_TUNNEL_TOKEN"
     fi
+    EXTERNAL_URL="$PUBLIC_URL"
+    TLS_MODE="tunnel-cloudflare"
   fi
-  EXTERNAL_URL="$PUBLIC_URL"
-else
-  IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+elif [ "$NO_TLS" = 1 ]; then
+  IP=$(detect_public_ip)
   EXTERNAL_URL="http://${IP:-127.0.0.1}:8787"
-  say "no domain/tunnel: connection card uses $EXTERNAL_URL (LAN only)"
+  TLS_MODE="http-no-tls"
+  say "no TLS: connection card uses $EXTERNAL_URL (LAN/SSH tunnel only; mobile apps require HTTPS)"
+else
+  # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (phone-ready!)
+  DETECTED_IP=$(detect_public_ip)
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h timer"
+    EXTERNAL_URL="https://$DETECTED_IP"
+    TLS_MODE="ip-https"
+  elif is_public_ipv4 "$DETECTED_IP" && setup_ip_shortlived_https "$DETECTED_IP"; then
+    EXTERNAL_URL="https://$DETECTED_IP"
+    TLS_MODE="ip-https"
+    say "public IP HTTPS ready: $EXTERNAL_URL (auto-renews every 6 hours)"
+  else
+    EXTERNAL_URL="http://${DETECTED_IP:-127.0.0.1}:8787"
+    TLS_MODE="http-local-only"
+    TLS_WARNING="ip_https_unavailable_ports_80_443_or_private_ip"
+    say "WARNING: could not issue public IP HTTPS certificate for $DETECTED_IP (ports 80/443 may be blocked or IP is private)."
+    say "To enable phone HTTPS access: open TCP 80 & 443 and re-run, OR run with --tunnel tailscale."
+  fi
 fi
 
-# ── 8. Connection codes + card ──────────────────────────────────────────────────────────────────────────────
-ADMIN_TOKEN=$(sed -n 's/^AA_ADMIN_TOKEN=//p' "$ENV_FILE" 2>/dev/null | head -1)
-api() { curl -fsS --noproxy '*' -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' "$@"; }
-mkcode() { api -X POST "http://127.0.0.1:8787/api/v1/pairing" -d "{\"role\":\"$1\",\"scope\":\"full\",\"ttlSeconds\":$CODE_TTL,\"label\":\"install card\"}" | sed -n 's/.*"pairingCode":"\([^"]*\)".*/\1/p'; }
+# Keep AA_PUBLIC_URL in sync with resolved HTTPS origin so OAuth callbacks work cleanly
+if [ "$DRY_RUN" = 0 ] && [[ "$EXTERNAL_URL" == https://* ]]; then
+  if grep -q '^AA_PUBLIC_URL=' "$ENV_FILE"; then
+    sed -i "s|^AA_PUBLIC_URL=.*|AA_PUBLIC_URL=$EXTERNAL_URL|" "$ENV_FILE"
+  else
+    printf 'AA_PUBLIC_URL=%s\n' "$EXTERNAL_URL" >> "$ENV_FILE"
+  fi
+  systemctl restart anywhereai-core
+  wait_health || die "core failed to restart after updating AA_PUBLIC_URL"
+fi
+
+# ── 8. Connection codes, Deep Link & Connection Card ─────────────────────────────────────────────────────────
+mkcode() {
+  api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+    -d "{\"role\":\"$1\",\"scope\":\"full\",\"ttlSeconds\":$CODE_TTL,\"label\":\"install card\"}" \
+    | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")'
+}
 DEVICE_CODE=""; CLIENT_CODE=""
 if [ "$DRY_RUN" = 0 ]; then
-  DEVICE_CODE=$(mkcode device); CLIENT_CODE=$(mkcode client)
+  DEVICE_CODE=$(mkcode device)
+  CLIENT_CODE=$(mkcode client)
   [ -n "$DEVICE_CODE" ] || die "failed to create the device connection code"
   [ -n "$CLIENT_CODE" ] || die "failed to create the client connection code"
 fi
 
+URL_ENCODED=$("${NODE_BIN:-node}" -e 'process.stdout.write(encodeURIComponent(process.argv[1]||""))' "$EXTERNAL_URL" 2>/dev/null || printf '%s' "$EXTERNAL_URL")
+DEEP_LINK="anywhereai://connect?url=${URL_ENCODED}&code=${DEVICE_CODE}"
+
 print_json() {
   local u=${EXTERNAL_URL:-"http://127.0.0.1:8787"}
-  printf '{"ok":true,"url":"%s","deviceCode":"%s","clientCode":"%s","dataDir":"%s","installRoot":"%s"}\n' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DATA_DIR" "$ROOT"
+  "${NODE_BIN:-node}" -e '
+    const out = {
+      ok: true,
+      url: process.argv[1],
+      deviceCode: process.argv[2],
+      clientCode: process.argv[3],
+      deepLink: process.argv[4],
+      tlsMode: process.argv[5],
+      ...(process.argv[6] ? { tlsWarning: process.argv[6] } : {}),
+      chiefInstalled: process.argv[7] === "true",
+      dataDir: process.argv[8],
+      installRoot: process.argv[9],
+    };
+    process.stdout.write(JSON.stringify(out) + "\n");
+  ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT"
 }
+
 print_card() {
   local u=${EXTERNAL_URL:-"http://127.0.0.1:8787"}
   cat <<CARD
 
 ============================================================
- AnywhereAI 服务器已就绪
+ AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · Chief: $CHIEF_INSTALLED)
  地址: $u
 
  电脑连接码: $DEVICE_CODE   （$( [ "$CODE_TTL" -ge 3600 ] && echo "$((CODE_TTL/3600)) 小时" || echo "$CODE_TTL 秒" )内有效，用一次）
  手机连接码: $CLIENT_CODE
 
- 打开客户端 →「连接我的服务器」→ 粘贴/扫码下面任意一行:
-   $u|$DEVICE_CODE
-   $u|$CLIENT_CODE
+ 1) 打开桌面/手机客户端 →「连接已装好的服务器」→ 粘贴下面任意一行:
+    电脑: $u|$DEVICE_CODE
+    手机: $u|$CLIENT_CODE
 
- 管理命令: systemctl status anywhereai-core
- 安装目录: $ROOT   数据目录: $DATA_DIR
+ 2) 电脑端一键拉起配对链接:
+    $DEEP_LINK
+
+ 3) 管理命令:
+    systemctl status anywhereai-core anywhereai-chief
+    安装目录: $ROOT   数据目录: $DATA_DIR
 ============================================================
 CARD
-  if command -v qrencode >/dev/null; then
-    printf '\n手机扫码（客户端连接码）:\n'; qrencode -t ANSIUTF8 "$u|$CLIENT_CODE" || true
+  if [ -n "$TLS_WARNING" ]; then
+    cat <<WARN
+[提示] 未能自动签发公网 IP HTTPS 证书（可能是安全组未放行 80/443 或为内网/国内未备案主机）。
+  • 海外/开放 80·443 的公网主机：放行 TCP 80 与 443 后重新运行本脚本即可自动升级为 HTTPS。
+  • 无公网 IP 或国内未备案主机：执行下方命令用 Tailscale 一键开启手机 HTTPS 访问：
+    sudo bash $0 --tunnel tailscale
+WARN
+  fi
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '\n手机扫码（客户端连接码）:\n'
+    qrencode -t ANSIUTF8 "$u|$CLIENT_CODE" || true
   fi
 }
 

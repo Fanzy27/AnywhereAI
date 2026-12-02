@@ -2,8 +2,9 @@
  * Reactive Desktop Pet bridge mounted once in Shell (and synchronized with Settings/Onboarding).
  *
  * - Pushes live/demo snapshots (todos, schedule, reminders, pending approvals/questions, Super Agent `Anywhere`
- *   conversation bubbles, real-time incoming messages, agent mood, theme/lang) to the always-on-top Electron
- *   Quiet Cat window via `window.aaPet.syncSnapshot(...)`.
+ *   conversation stream, agent mood, theme/lang) to the always-on-top Electron Quiet Cat window (`window.aaPet`).
+ * - Ordinary agent replies are NEVER raised as notifications — persistent alert cards appear strictly for
+ *   pending approvals/questions and imminent schedule/reminder alerts.
  * - Executes interactive actions triggered directly from the pet (chatAnywhere with file/image/screenshot
  *   attachments, toggleTodo, addTodo, quickCapture, quickReply, answerPending) against the real live Hub API
  *   or demo Store, and reports completion back so the cat celebrates!
@@ -11,7 +12,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from './store'
 import { hubClient, hubKey, useHub, useLiveMode } from './api'
-import { clientStream } from './api/clientStream'
 import { compressImageIfNeeded, uploadAttachment } from './api/attachments'
 import { useLiveInbox } from './api/inbox'
 import { newAnswerKey, submitAnswer, type AnswerPayload } from './api/answers'
@@ -22,7 +22,6 @@ import {
   extractPetChatMessages,
   type DesktopPetAction,
   type PetChatMessage,
-  type PetIncomingMessage,
   type PetUploadAttachment,
 } from './desktopPet'
 import { openLiveSession } from '../features/live/useLive'
@@ -58,8 +57,8 @@ function buildDemoAnywhereReply(
   }
   if (/待办|日程|安排|todo|schedule/i.test(text)) {
     return lang === 'zh'
-      ? `当前共有 ${openTodoCount} 条未完成待办。你可以点输入框右侧的 ☰ 直接勾选，或点任意卡片直达主窗查看详情。`
-      : `You currently have ${openTodoCount} open todos. Click ☰ to check them off or open full details in AnywhereAI.`
+      ? `当前共有 ${openTodoCount} 条未完成待办。你可以切到上方「待办」页签直接勾选，或点击任意条目直达主窗查看详情。`
+      : `You currently have ${openTodoCount} open todos. Switch to the Todos tab above to check them off or open full details in AnywhereAI.`
   }
   return lang === 'zh'
     ? `收到！「${text.slice(0, 36)}」已同步到 Anywhere 总管队列（当前为演示模式）。`
@@ -79,7 +78,6 @@ export function useDesktopPetSync(): void {
   const [chatTick, setChatTick] = useState(0)
   const [optimisticMsgs, setOptimisticMsgs] = useState<PetChatMessage[]>([])
   const [demoMsgs, setDemoMsgs] = useState<PetChatMessage[]>([])
-  const [incomingMsgs, setIncomingMsgs] = useState<PetIncomingMessage[]>([])
   const [overrideChiefSid, setOverrideChiefSid] = useState('')
 
   // Resolve top-level Super Agent ("Anywhere") and its active session
@@ -104,7 +102,6 @@ export function useDesktopPetSync(): void {
     prefs,
     optimisticMsgs,
     demoMsgs,
-    incomingMsgs,
   })
   latestRef.current = {
     store,
@@ -117,12 +114,10 @@ export function useDesktopPetSync(): void {
     prefs,
     optimisticMsgs,
     demoMsgs,
-    incomingMsgs,
   }
 
   const lastFingerprintRef = useRef('')
 
-  // Clear stale override once store.sessions includes the newly created chief session.
   useEffect(() => {
     if (overrideChiefSid && store.sessions.some((s) => s.id === overrideChiefSid)) {
       setOverrideChiefSid('')
@@ -136,7 +131,7 @@ export function useDesktopPetSync(): void {
     return () => window.clearInterval(id)
   }, [bridge])
 
-  // Subscribe to the Super Agent ("Anywhere") live transcript so Spotlight bubbles stream in real time.
+  // Subscribe to the Super Agent ("Anywhere") live transcript so Scheme A's Chat tab streams in real time.
   useEffect(() => {
     if (!bridge || !live || !hk || !chiefSessionId || !prefs.desktopPet.enabled) return
     const off = subscribeSession(hk, chiefSessionId, () => setChatTick((n) => n + 1))
@@ -148,74 +143,6 @@ export function useDesktopPetSync(): void {
     }
     return off
   }, [bridge, live, hk, chiefSessionId, prefs.desktopPet.enabled])
-
-  // Watch whole-shell SSE stream for newly completed assistant replies -> auto-pop persistent alert card!
-  useEffect(() => {
-    if (!bridge || !live || !hk || !prefs.desktopPet.enabled) return
-    const draftBySession = new Map<string, string>()
-    const off = clientStream().subscribe((frame) => {
-      if (frame.msg.type !== 'event') return
-      const ev = frame.msg.event
-      if (ev.agentPath && ev.agentPath.length > 0) return // ignore internal sub-agent noise
-      const sid = frame.sessionId || ev.sessionId
-      if (!sid) return
-
-      if (ev.kind === 'user_message' || ev.kind === 'turn_started') {
-        draftBySession.set(sid, '')
-        return
-      }
-      if (ev.kind === 'text_delta' && typeof ev.text === 'string') {
-        const prev = draftBySession.get(sid) ?? ''
-        if (prev.length < 700) draftBySession.set(sid, (prev + ev.text).slice(0, 700))
-        return
-      }
-      if (ev.kind === 'turn_ended') {
-        let text = (draftBySession.get(sid) ?? '').trim()
-        draftBySession.delete(sid)
-        if (!text) {
-          const view = storeView(hk, sid)
-          const nodes = view?.transcript.nodes ?? []
-          for (let i = nodes.length - 1; i >= 0; i--) {
-            const n = nodes[i]!
-            if (n.k === 'assistant' && n.text.trim()) {
-              text = n.text.trim()
-              break
-            }
-          }
-        }
-        if (!text) return
-
-        // Suppress persistent popup only if the user is actively looking straight at this session in a focused main window.
-        const focusedHere =
-          typeof document !== 'undefined' &&
-          document.visibilityState === 'visible' &&
-          document.hasFocus() &&
-          typeof window !== 'undefined' &&
-          window.location.hash.includes(sid)
-        if (focusedHere) return
-
-        const cur = latestRef.current
-        const sess = cur.store.sessions.find((s) => s.id === sid)
-        const ag = sess ? cur.store.agents.find((a) => a.id === sess.agentId) : undefined
-        const isChief = sid === cur.chiefSessionId || ag?.kind === 'super'
-        const agentName = ag?.name || sess?.title || cur.superAgent?.name || 'Anywhere'
-        const msgId = `msg:${sid}:${ev.seq ?? Date.now()}`
-        const item: PetIncomingMessage = {
-          id: msgId,
-          sessionId: sid,
-          agentName,
-          text: text.slice(0, 320),
-          at: Date.now(),
-          isChief,
-        }
-        setIncomingMsgs((prev) => {
-          if (prev.some((x) => x.id === msgId)) return prev
-          return [item, ...prev].slice(0, 6)
-        })
-      }
-    })
-    return off
-  }, [bridge, live, hk, prefs.desktopPet.enabled])
 
   // Sync Electron pet config <-> web prefs on mount & when toggled via OS Tray menu.
   useEffect(() => {
@@ -272,7 +199,7 @@ export function useDesktopPetSync(): void {
     return () => { alive = false; offCfg() }
   }, [bridge])
 
-  // Push deduplicated snapshots to the Electron pet window (faster 120ms cadence for snappy streaming bubbles!).
+  // Push deduplicated snapshots to the Electron pet window.
   useEffect(() => {
     if (!bridge) return
     const timer = window.setTimeout(() => {
@@ -282,17 +209,16 @@ export function useDesktopPetSync(): void {
       let chiefMessages: PetChatMessage[] = []
       if (cur.live && cur.hk && cur.chiefSessionId) {
         const view = storeView(cur.hk, cur.chiefSessionId)
-        const base = extractPetChatMessages(view?.transcript.nodes ?? [], 8)
-        // Append only optimistic user messages not yet echoed by the real transcript.
+        const base = extractPetChatMessages(view?.transcript.nodes ?? [], 10)
         const pendingOpt = cur.optimisticMsgs.filter((opt) => {
           const echoed = base.some((b) =>
             b.role === 'user' &&
             (b.at >= opt.at - 4_000 || b.text.trim() === opt.text.trim()))
           return !echoed
         })
-        chiefMessages = [...base, ...pendingOpt].slice(-8)
+        chiefMessages = [...base, ...pendingOpt].slice(-10)
       } else {
-        chiefMessages = cur.demoMsgs.slice(-8)
+        chiefMessages = cur.demoMsgs.slice(-10)
       }
 
       const snapshot = buildDesktopPetSnapshot({
@@ -310,7 +236,6 @@ export function useDesktopPetSync(): void {
         liveInbox: cur.liveInbox.data,
         serverReminders: cur.serverReminders,
         chiefMessages,
-        incomingMessages: cur.incomingMsgs,
       })
       const fp = JSON.stringify(snapshot)
       if (fp === lastFingerprintRef.current) return
@@ -339,7 +264,6 @@ export function useDesktopPetSync(): void {
     chatTick,
     optimisticMsgs,
     demoMsgs,
-    incomingMsgs,
   ])
 
   // Handle interactive quick actions dispatched from the Desktop Pet window!
@@ -384,7 +308,7 @@ export function useDesktopPetSync(): void {
         )
         const attSummaries = atts.map((a) => ({ name: a.name, kind: a.kind }))
 
-        // Demo mode: full interactive local Anywhere reply so pet works out-of-the-box without Hub
+        // Demo mode: interactive local Anywhere reply (NO notification popup on reply!)
         if (!cur.live) {
           const now = Date.now()
           const userMsg: PetChatMessage = {
@@ -396,7 +320,7 @@ export function useDesktopPetSync(): void {
           }
           const thinkingId = `demo_a_${now + 1}`
           setDemoMsgs((prev) => [
-            ...prev.slice(-6),
+            ...prev.slice(-8),
             userMsg,
             { id: thinkingId, role: 'agent', text: cur.store.lang === 'zh' ? '正在思考…' : 'Thinking…', streaming: true, at: now + 1 },
           ])
@@ -405,20 +329,12 @@ export function useDesktopPetSync(): void {
           const answerText = buildDemoAnywhereReply(displayText, atts, cur.store.lang, openCount)
           window.setTimeout(() => {
             setDemoMsgs((prev) => prev.map((m) => (m.id === thinkingId ? { ...m, text: answerText, streaming: false } : m)))
-            setIncomingMsgs((prev) => [{
-              id: `msg:demo:${thinkingId}`,
-              sessionId: 'chief',
-              agentName: cur.superAgent?.name || 'Anywhere',
-              text: answerText,
-              at: Date.now(),
-              isChief: true,
-            }, ...prev].slice(0, 6))
           }, 680)
           return
         }
 
-        // Live mode: target the top-level Super Agent (Anywhere), auto-opening its session if needed,
-        // upload any dropped/captured files through `/api/v1/attachments`, and stream reply right back!
+        // Live mode: target top-level Super Agent (Anywhere), auto-opening its session if needed,
+        // upload dropped/captured files through `/api/v1/attachments`, and stream reply in the Chat tab!
         const optId = `opt_u_${Date.now()}`
         const optAt = Date.now()
         setOptimisticMsgs((prev) => [
@@ -482,7 +398,6 @@ export function useDesktopPetSync(): void {
                 .then(() => setChatTick((n) => n + 1))
                 .catch(() => undefined)
             }
-            // Clear optimistic bubble after transcript catches up
             window.setTimeout(() => {
               setOptimisticMsgs((prev) => prev.filter((m) => m.id !== optId))
             }, 4_500)

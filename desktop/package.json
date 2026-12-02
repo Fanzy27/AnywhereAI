@@ -28,6 +28,18 @@
   "build": {
     "appId": "app.anywhereai.desktop",
     "productName": "AnywhereAI",
+    "compression": "maximum",
+    "protocols": [
+      {
+        "name": "AnywhereAI",
+        "schemes": [
+          "anywhereai"
+        ]
+      }
+    ],
+    "dmg": {
+      "format": "ULMO"
+    },
     "directories": {
       "output": "dist",
       "buildResources": "build"

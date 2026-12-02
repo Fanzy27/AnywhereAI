@@ -115,6 +115,8 @@ function dropDrafts(paths: Iterable<string>): void {
   for (const p of paths) delete drafts[p]
 }
 
+export type DocLoadStatus = 'loaded' | 'not_found' | 'forbidden' | 'offline' | 'error'
+
 export interface ConflictErrorInfo {
   code: string
   issues: DocIssue[]
@@ -450,6 +452,30 @@ export const docSync = {
   async declineApproval(): Promise<void> {
     const p = state.approval; set({ approval: null }); pendingApproval = null
     if (p) await docSync.reload(p.path)
+  },
+  /** Read-only on-demand fetch for deep-links (e.g. cross-project `[[...]]` links not yet in local cache). Never marks the path unsynced. */
+  async loadOnDemand(path: string): Promise<DocLoadStatus> {
+    const b = docBackend(); const h = host
+    if (!getHub() || b.kind !== 'http' || !h) return 'offline'
+    try {
+      const d = await b.get(path)
+      if (!d) return 'not_found'
+      latest.set(d.path, d.revision)
+      revisions.set(d.path, d.revision)
+      remember(d.path, d.body, d.revision)
+      h.putLocal(d.path, d.body)
+      return 'loaded'
+    } catch (e) {
+      if (isApiError(e)) {
+        if (e.status === 401 || e.status === 403 || e.code === 'E_FORBIDDEN' || e.code === 'E_UNAUTHENTICATED' || e.code === 'E_TOKEN_REVOKED' || e.code === 'E_SCOPE_DENIED') {
+          return 'forbidden'
+        }
+        if (e.status === 404 || e.code === 'E_NOT_FOUND' || e.code === 'E_DOC_NOT_FOUND') {
+          return 'not_found'
+        }
+      }
+      return 'error'
+    }
   },
   /** Drop the local version of `path` and take the hub's. */
   async reload(path: string): Promise<void> {

@@ -25,9 +25,9 @@ import { ProjectTranscriptContext } from './projectReceipts'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
-import { docPathFromHref, hubEventLabelKey, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, hubEventLabelKey, stripWikilinksForPreview, workerSessionFromHref } from '../chat/wikilinks'
 import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
-import { splitTextUrls } from '../chat/urlLinks'
+import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
@@ -260,33 +260,6 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   )
 }
 
-function PlainTextWithLinks({ text, onOpenUrl }: { text: string; onOpenUrl?: (url: string) => void }) {
-  const segments = useMemo(() => splitTextUrls(text), [text])
-  if (segments.length === 1 && segments[0]!.kind === 'text') return <>{text}</>
-  return (
-    <>
-      {segments.map((seg, i) =>
-        seg.kind === 'text' ? seg.value : (
-          <a
-            key={i}
-            className="cx-user-link"
-            href={seg.href}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={onOpenUrl ? (e) => {
-              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
-              e.preventDefault()
-              onOpenUrl(seg.href)
-            } : undefined}
-          >
-            {seg.label}
-          </a>
-        ),
-      )}
-    </>
-  )
-}
-
 const DISPATCH_OPEN_STORAGE_KEY = 'aa.dispatch-open.v1'
 const DISPATCH_OPEN_MAX = 200
 
@@ -325,13 +298,11 @@ function dispatchPromptSummary(text: string): string {
       continue
     }
     if (inFence) continue
-    const clean = line
+    const clean = stripWikilinksForPreview(line)
       .replace(/^#{1,6}\s+/, '')
       .replace(/^>\s?/, '')
       .replace(/^[-*+]\s+(?:\[[ xX]\]\s+)?/, '')
       .replace(/^\d+[.)]\s+/, '')
-      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
-      .replace(/\[\[([^\]]+)\]\]/g, (_m, target: string) => target.split('/').pop() || target)
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/[*_`~]+/g, '')
@@ -507,7 +478,7 @@ export const HubRow = memo(function HubRow({
   if (parsed === undefined) {
     return (
       <OrcaDisclosureRow className="cx-step cx-hub" anchorKey={anchorKey} groupIndex={groupIndex} icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>} title={t('cx.hub.automation')} open={open} expandable onToggle={() => setOpen((v) => !v)}>
-        {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw">{n.text}</pre></div>}
+        {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw"><PlainTextWithLinks text={n.text} onOpenDoc={(path) => go('docs', path)} /></pre></div>}
       </OrcaDisclosureRow>
     )
   }
@@ -543,7 +514,7 @@ export const HubRow = memo(function HubRow({
         <div className="cx-step-body cx-hub-body">
           <ul className="cx-hub-list">
             {parsed.items.map((item, index) => (
-              <li key={index}><code>{labelFor(item.type)}</code><span>{item.text === '' ? '—' : item.text}</span></li>
+              <li key={index}><code>{labelFor(item.type)}</code><span>{item.text === '' ? '—' : <PlainTextWithLinks text={item.text} onOpenDoc={(path) => go('docs', path)} />}</span></li>
             ))}
           </ul>
           {sessionId !== undefined && (

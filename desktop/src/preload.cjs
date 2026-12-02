@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld('aaNative', {
   setBadge: (n) => ipcRenderer.send('aa:badge', Number(n) | 0),
   onCapture: (cb) => sub('aa:capture', cb),
   onNavigate: (cb) => sub('aa:navigate', cb),
+  onDeepLink: (cb) => sub('aa:deep-link', cb),
+  consumeDeepLink: () => ipcRenderer.invoke('aa:consume-deep-link'),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
   writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 20000)),
   downloadFile: (input) => ipcRenderer.invoke('aa:download:start', {
@@ -82,8 +84,9 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', {
-  ...Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  ...Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
+  onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
 })
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 const secretCall = (method, ...args) => { const r = ipcRenderer.sendSync('aa:secrets:' + method, ...args); if (!r?.ok) throw new Error('E_SECURE_STORAGE_UNAVAILABLE'); return r.value }
@@ -162,4 +165,13 @@ contextBridge.exposeInMainWorld('aaPet', {
   notifyResult: (result) => ipcRenderer.send('aa:pet:result', result && typeof result === 'object' ? result : {}),
   onAction: (cb) => sub('aa:pet:action', cb),
   onConfig: (cb) => sub('aa:pet:config', cb),
+})
+
+// macOS Menu Bar (Tray) notification icon & popover bridge (strict allow-list, main-window origin only).
+contextBridge.exposeInMainWorld('aaTray', {
+  getState: () => call('aa:tray:get-state'),
+  setEnabled: (enabled) => call('aa:tray:set-enabled', Boolean(enabled)),
+  syncReminders: (payload) => ipcRenderer.send('aa:tray:sync', payload && typeof payload === 'object' ? payload : {}),
+  onState: (cb) => sub('aa:tray:state', cb),
+  onCommand: (cb) => sub('aa:tray:command', cb),
 })

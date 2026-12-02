@@ -1,0 +1,170 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { createBootstrapAgentManager } = require("../src/bootstrap-agent.cjs");
+
+test("BootstrapAgent: keeps SSH password out of LLM payloads, enforces install confirmation, and auto-connects + syncs Chief", async () => {
+  const SECRET_PASS = "TopSecretVpsPass#2026!";
+  const llmRequests = [];
+  const events = [];
+  const calls = [];
+
+  const mockSetup = {
+    getModelConfigInternal: () => ({
+      protocol: "openai",
+      url: "https://mock-llm.local/v1",
+      key: "sk-test-1234567890",
+      model: "deepseek-chat",
+    }),
+    status: async () => ({
+      mode: undefined,
+      sshHosts: [{ alias: "hk-vps", hostName: "203.0.113.10", user: "root", port: 22, source: "config" }],
+      sshKeys: ["~/.ssh/id_ed25519"],
+      model: { configured: true, model: "deepseek-chat" },
+    }),
+    probeServer: async (input) => {
+      calls.push({ op: "probeServer", passwordReceived: input.password === SECRET_PASS, host: input.host });
+      return {
+        ok: true,
+        target: `${input.user}@${input.host}`,
+        system: { distro: "Ubuntu 24.04", arch: "x86_64", memMb: 2048, diskFreeMb: 24000 },
+        blockers: [],
+        warnings: [],
+      };
+    },
+    provisionServer: async (input) => {
+      calls.push({ op: "provisionServer", confirmed: input.confirmed, passwordReceived: input.password === SECRET_PASS });
+      return {
+        ok: true,
+        url: "https://203.0.113.10",
+        deviceCode: "DEV1-AAAA",
+        clientCode: "MOB1-BBBB",
+        deepLink: "anywhereai://connect?url=https%3A%2F%2F203.0.113.10&code=DEV1-AAAA",
+        tlsMode: "ip-https",
+        chiefInstalled: true,
+        healthCheck: { reachable: true, remoteHealthy: true, checkedUrl: "https://203.0.113.10/healthz", latencyMs: 18 },
+      };
+    },
+    joinRemote: async (input) => {
+      calls.push({ op: "joinRemote", url: input.url, code: input.code });
+      return { hub: { url: input.url, token: "tok_123" }, deviceId: "dev_99" };
+    },
+    syncModelToServer: async () => {
+      calls.push({ op: "syncModelToServer" });
+      return { synced: true };
+    },
+    startLocal: async () => ({ hub: { url: "http://127.0.0.1:8787", token: "local_tok" }, deviceId: "dev_local" }),
+  };
+
+  let turn = 0;
+  const mockFetch = async (_url, opts) => {
+    const bodyText = String(opts.body || "");
+    llmRequests.push(bodyText);
+    assert.ok(!bodyText.includes(SECRET_PASS), "SSH password must NEVER appear in LLM request body");
+
+    turn++;
+    const reply = (content, toolCall) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{
+          message: {
+            content,
+            ...(toolCall ? {
+              tool_calls: [{
+                id: `tc_${turn}`,
+                type: "function",
+                function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args || {}) },
+              }],
+            } : {}),
+          },
+        }],
+      }),
+    });
+
+    if (turn === 1) return reply(null, { name: "scan_local_env", args: {} });
+    if (turn === 2) return reply("请提供密码以探测服务器", { name: "request_secret_card", args: { hostLabel: "203.0.113.10", user: "root", fields: ["password"] } });
+    if (turn === 3) {
+      // Attempt install BEFORE confirmation -> must be rejected by confirmation gate!
+      return reply(null, { name: "install_remote_server", args: { host: "203.0.113.10", user: "root", credentialRef: "cred_1" } });
+    }
+    if (turn === 4) {
+      assert.ok(bodyText.includes("E_CONFIRMATION_REQUIRED"), "Must reject install without explicit confirmation");
+      return reply(null, { name: "probe_server", args: { host: "203.0.113.10", user: "root", credentialRef: "cred_1" } });
+    }
+    if (turn === 5) {
+      return reply("探测通过，请确认改动清单", { name: "request_install_confirm", args: { target: "root@203.0.113.10", tlsSummary: "自动公网 IP HTTPS", actions: ["安装 /opt/anywhereai", "启用 core + chief"] } });
+    }
+    if (turn === 6) {
+      return reply(null, { name: "install_remote_server", args: { host: "203.0.113.10", user: "root", credentialRef: "cred_1" } });
+    }
+    if (turn === 7) {
+      return reply(null, { name: "connect_client_and_sync", args: { url: "https://203.0.113.10", deviceCode: "DEV1-AAAA", clientCode: "MOB1-BBBB", tlsMode: "ip-https" } });
+    }
+    return reply("服务器已装好并自动连上本机，手机扫码即可使用！");
+  };
+
+  let manager;
+  let connectedResolve;
+  const connectedDone = new Promise((r) => { connectedResolve = r; });
+
+  manager = createBootstrapAgentManager({
+    setup: mockSetup,
+    fetchImpl: mockFetch,
+    emitEvent: (evt) => {
+      events.push(evt);
+      if (evt.type === "secret_card") {
+        void manager.submitSecret({ sessionId: evt.sessionId, requestId: evt.requestId, secrets: { password: SECRET_PASS } });
+      } else if (evt.type === "confirm_card") {
+        void manager.submitConfirm({ sessionId: evt.sessionId, requestId: evt.requestId, approved: true });
+      } else if (evt.type === "thinking" && evt.active === false) {
+        connectedResolve();
+      }
+    },
+  });
+
+  const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  await connectedDone;
+
+  // Verify every single stage succeeded & secrets never leaked into events or LLM payloads.
+  assert.ok(calls.some((c) => c.op === "probeServer" && c.passwordReceived === true));
+  assert.ok(calls.some((c) => c.op === "provisionServer" && c.confirmed === true && c.passwordReceived === true));
+  assert.ok(calls.some((c) => c.op === "joinRemote" && c.url === "https://203.0.113.10"));
+  assert.ok(calls.some((c) => c.op === "syncModelToServer"));
+  const connectedEvt = events.find((e) => e.type === "connected_card");
+  assert.ok(connectedEvt && connectedEvt.chiefSynced === true && connectedEvt.clientCode === "MOB1-BBBB");
+  assert.ok(!JSON.stringify(events).includes(SECRET_PASS), "Secret must never appear in UI events");
+
+  await manager.close({ sessionId });
+});
+
+test("BootstrapAgent: supports local authenticated CLI engine without Model API key for local setup", async () => {
+  const events = [];
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  let cliCalls = 0;
+  const manager = createBootstrapAgentManager({
+    setup: {
+      getModelConfigInternal: () => null,
+      status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      startLocal: async () => ({ hub: { url: "http://127.0.0.1:8787", token: "tok" }, deviceId: "local-1" }),
+    },
+    runCliImpl: async (cliId) => {
+      assert.equal(cliId, "claude");
+      cliCalls++;
+      if (cliCalls === 1) return JSON.stringify({ reply: "正在为你启动本地一体版…", tool_call: { name: "setup_local_server", args: {} } });
+      return JSON.stringify({ reply: "本地版已就绪！", tool_call: null });
+    },
+    emitEvent: (evt) => {
+      events.push(evt);
+      if (evt.type === "thinking" && evt.active === false) doneResolve();
+    },
+  });
+
+  const { sessionId } = await manager.start({ mode: "setup-local", lang: "zh", engine: "cli", cliId: "claude" });
+  await done;
+  assert.ok(events.some((e) => e.type === "connected_card" && e.mode === "local"));
+  await manager.close({ sessionId });
+});

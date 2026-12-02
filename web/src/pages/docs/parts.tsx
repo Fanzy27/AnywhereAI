@@ -1,6 +1,6 @@
 // Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, FileCode2, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, Undo2, UserRound, type LucideIcon } from 'lucide-react'
+import { BookOpen, Briefcase, FileCode2, FileQuestion, FolderOpen, Heart, History, ListChecks, Loader2, MoreHorizontal, RefreshCw, ScrollText, Scale, SearchX, Undo2, UserRound, WifiOff, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode, ProjectView, Session } from '../../data/types'
 import { sessionTitle } from '../../features/chat/sessionTitle'
@@ -441,9 +441,57 @@ export function SearchResults({ q, hits, mode, degradedReason, loading, onOpen, 
   )
 }
 
-export function NotFound({ path, onHome }: { path: string; onHome: () => void }) {
+export type NotFoundReason = 'loading' | 'not_found' | 'forbidden' | 'offline' | 'error'
+
+export function NotFound({
+  path,
+  reason = 'not_found',
+  onHome,
+  onRetry,
+}: {
+  path: string
+  reason?: NotFoundReason
+  onHome: () => void
+  onRetry?: () => void
+}) {
   const t = useT()
-  return <EmptyState icon={FileQuestion} title={t('docs.nf.title')} body={t('docs.nf.body', { path })} action={<Button variant="primary" onClick={onHome}>{t('docs.nf.home')}</Button>} />
+  if (reason === 'loading') {
+    return (
+      <EmptyState
+        icon={Loader2}
+        title={t('docs.nf.loading')}
+        body={path}
+      />
+    )
+  }
+  const icon = reason === 'forbidden' ? Lock : reason === 'offline' ? WifiOff : FileQuestion
+  const title = reason === 'forbidden'
+    ? t('docs.nf.forbiddenTitle')
+    : reason === 'offline'
+      ? t('docs.nf.offlineTitle')
+      : reason === 'error'
+        ? t('docs.nf.errorTitle')
+        : t('docs.nf.title')
+  const body = reason === 'forbidden'
+    ? t('docs.nf.forbiddenBody', { path })
+    : reason === 'offline'
+      ? t('docs.nf.offlineBody', { path })
+      : reason === 'error'
+        ? t('docs.nf.errorBody', { path })
+        : t('docs.nf.body', { path })
+  return (
+    <EmptyState
+      icon={icon}
+      title={title}
+      body={body}
+      action={
+        <div className="row gap-2 wrap" data-testid="docs-not-found" data-reason={reason}>
+          {onRetry && <Button variant="secondary" icon={RefreshCw} onClick={onRetry}>{t('docs.nf.retry')}</Button>}
+          <Button variant="primary" onClick={onHome}>{t('docs.nf.home')}</Button>
+        </div>
+      }
+    />
+  )
 }
 
 /* ---------- outline helper ---------- */

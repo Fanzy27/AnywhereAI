@@ -11,10 +11,8 @@
   <div id="pet-stage" class="pet-stage">
     <!-- Anchored at exact (localX, localY) matching global screen anchor -->
     <div id="pet-anchor" class="pet-anchor">
-      <!-- Warm terracotta drop halo (glows when dragging files/images over the cat) -->
-      <div id="pet-drop-halo" class="pet-drop-halo is-hidden" aria-hidden="true">
-        <span id="pet-drop-hint" class="pet-drop-hint">松手交给 Anywhere</span>
-      </div>
+      <!-- Warm terracotta drop halo around the Q-cat when dragging files from Finder -->
+      <div id="pet-drop-halo" class="pet-drop-halo is-hidden" aria-hidden="true"></div>
 
       <!-- Rotatable Q-Cat container (0deg bottom/free, +90deg left bezel, -90deg right bezel) -->
       <div id="pet-orient" class="pet-orient">
@@ -98,8 +96,8 @@
         <div id="orb-hitbox" class="pet-interactive orb-hitbox" aria-label="Spirit orb"></div>
       </div>
 
-      <!-- Subtle idle badge count (ONLY when snoozed/pending items exist in minimal idle mode) -->
-      <button id="idle-badge" type="button" class="pet-interactive idle-badge is-hidden" aria-label="Pending items"></button>
+      <!-- Subtle idle badge count (ONLY when snoozed approvals remain in minimal idle mode) -->
+      <button id="idle-badge" type="button" class="pet-interactive idle-badge is-hidden" aria-label="Pending approvals"></button>
 
       <!-- 1+2 Hybrid Slim Frosted Mini-Ledge (ONLY when dragged into free space!) -->
       <div id="pet-ledge" class="pet-interactive pet-ledge is-hidden" aria-hidden="true">
@@ -108,25 +106,47 @@
         <span class="ledge-accent" id="ledge-accent"></span>
       </div>
 
-      <!-- Persistent Compact Auto-Alert Card (new messages / approvals / schedule alerts — stays until acted on or snoozed!) -->
-      <section id="pet-alert" class="pet-interactive pet-alert is-hidden" role="region" aria-label="AnywhereAI Notification"></section>
+      <!-- Persistent Compact Auto-Alert Card (Approvals / Questions / Schedule Reminders ONLY — stays until acted on or "稍后处理"!) -->
+      <section id="pet-alert" class="pet-interactive pet-alert is-hidden" role="region" aria-label="AnywhereAI Alert"></section>
 
-      <!-- Scheme B: Floating Spotlight Stack (collapsible ☰ Tools Card + Floating Bubbles + Intent Chips + Pill Composer) -->
-      <section id="pet-spotlight" class="pet-interactive pet-spotlight is-hidden" role="dialog" aria-label="AnywhereAI Spotlight">
-        <div id="sp-tools" class="sp-tools is-hidden"></div>
-        <div id="sp-bubbles" class="sp-bubbles"></div>
-        <div id="sp-intent" class="sp-intent is-hidden"></div>
-        <div id="sp-toast" class="sp-toast is-hidden" role="status"></div>
-        <form id="sp-composer" class="sp-composer">
-          <button id="sp-snip-btn" type="button" class="sp-icon-btn" title="框选截图问 Anywhere">✂</button>
-          <button id="sp-file-btn" type="button" class="sp-icon-btn" title="添加文件或图片">📎</button>
-          <input id="sp-input" type="text" class="sp-input" autocomplete="off" maxlength="2000" placeholder="随时问 Anywhere…" />
-          <button id="sp-tools-btn" type="button" class="sp-icon-btn sp-tools-btn" title="审批 · 待办 · 日程">
-            <span>☰</span>
-            <span id="sp-tools-dot" class="sp-tools-dot is-hidden"></span>
-          </button>
-          <button id="sp-send-btn" type="submit" class="sp-send-btn" title="发给 Anywhere 总管">↵</button>
+      <!-- Scheme A: 4-Tab Integrated Panel (对话 · 审批 · 待办 · 日程 + Attachment Bar + ✂ Screenshot + 📎 Picker) -->
+      <section id="pet-panel" class="pet-interactive pet-panel is-hidden" role="dialog" aria-label="AnywhereAI Companion Panel">
+        <header class="pp-head">
+          <div class="pp-brand">
+            <span class="pp-dot" id="pp-mood-dot"></span>
+            <strong class="pp-title" id="pp-title">Anywhere</strong>
+            <span class="pp-mood" id="pp-mood-label"></span>
+          </div>
+          <div class="pp-head-actions">
+            <button id="pp-menu-btn" type="button" class="pp-icon-btn" title="更多">⋯</button>
+            <button id="pp-open-main" type="button" class="pp-icon-btn" title="打开主窗">↗</button>
+            <button id="pp-close" type="button" class="pp-icon-btn" title="收起">✕</button>
+          </div>
+          <div id="pp-menu" class="pp-menu is-hidden">
+            <button type="button" class="pp-menu-item" data-pet-act="resetPosition" id="pp-act-reset">回到默认底边</button>
+            <button type="button" class="pp-menu-item is-danger" data-pet-act="hidePet" id="pp-act-hide">暂时隐藏桌宠</button>
+          </div>
+        </header>
+
+        <nav class="pp-tabs" role="tablist" id="pp-tabs"></nav>
+
+        <div class="pp-body" id="pp-body"></div>
+
+        <div class="pp-toast is-hidden" id="pp-toast" role="status"></div>
+        <div class="pp-atts is-hidden" id="pp-atts"></div>
+
+        <!-- Pinned Anywhere Chat Composer (✂ Region Screenshot + 📎 Files + Input + ↵) -->
+        <form id="pp-composer" class="pp-composer">
+          <button id="pp-snip-btn" type="button" class="pp-tool-btn" title="框选截图问 Anywhere">✂</button>
+          <button id="pp-file-btn" type="button" class="pp-tool-btn" title="添加图片或文件">📎</button>
+          <input id="pp-input" type="text" class="pp-input" autocomplete="off" maxlength="2000" placeholder="直接问 Anywhere，或拖文件到这里…" />
+          <button id="pp-send-btn" type="submit" class="pp-send-btn" title="发给 Anywhere 总管">↵</button>
         </form>
+
+        <!-- Full-Panel Drop Scrim when dragging Finder files over open Scheme A panel -->
+        <div id="pp-drop-scrim" class="pp-drop-scrim is-hidden">
+          <div class="pp-drop-box" id="pp-drop-text">松手添加到 Anywhere 对话附件</div>
+        </div>
       </section>
     </div>
   </div>

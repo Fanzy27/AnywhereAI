@@ -9,7 +9,7 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { useLiveInbox } from '../../lib/api/inbox'
-import { useExtractionInbox } from '../../lib/api/extraction'
+import { activeAcceptancesOf, markAcceptanceRead, useExtractionInbox } from '../../lib/api/extraction'
 import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
 import {
   markAllUserNotificationsRead,
@@ -144,10 +144,18 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
 
   const unreadItems = useMemo(() => items.filter((x) => !x.read), [items])
   const unreadCount = unreadItems.length
-  const extraUnreadCount = useMemo(
-    () => unreadItems.filter((x) => x.source === 'notification' || x.source === 'reminder' || x.source === 'local').length,
-    [unreadItems],
-  )
+  const extraUnreadCount = useMemo(() => {
+    const activeAccIds = new Set(activeAcceptancesOf(ext.data).map((a) => a.id))
+    return unreadItems.filter((x) => {
+      if (x.source === 'reminder' || x.source === 'local') return true
+      if (x.source !== 'notification') return false
+      // Stale acceptance notifications correspond to an active acceptance already counted in `livePending` (`ext.count`).
+      if (x.notificationKind === 'acceptance_stale' && x.target.page === 'inbox' && x.target.param && activeAccIds.has(x.target.param)) {
+        return false
+      }
+      return true
+    }).length
+  }, [unreadItems, ext.data])
 
   // Detect brand-new unread arrivals and surface the anchored Top-Bar Notification Box.
   useEffect(() => {
@@ -261,13 +269,16 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     if (item.source === 'notification' && item.notificationId !== undefined && !callOpts?.localOnly) {
       void markUserNotificationRead(item.notificationId)
     }
+    if (live && item.source === 'extraction' && item.acceptanceId && !callOpts?.localOnly) {
+      void markAcceptanceRead(item.acceptanceId)
+    }
     recordReadIds([item.id])
     setArrivalBanner((prev) => {
       if (!prev) return null
       const rest = prev.items.filter((x) => x.id !== item.id)
       return rest.length > 0 ? { ...prev, items: rest } : null
     })
-  }, [recordReadIds])
+  }, [live, recordReadIds])
 
   const markAllRead = useCallback(() => {
     const unreadNotifs = unreadItems.filter((x) => x.source === 'notification' && x.notificationKind !== 'task_review')
@@ -281,6 +292,14 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
           if (n.notificationId !== undefined) void markUserNotificationRead(n.notificationId)
         }
       }
+    }
+    if (live) {
+      const accIds = new Set(
+        unreadItems
+          .filter((x) => x.source === 'extraction' && x.acceptanceId)
+          .map((x) => x.acceptanceId!),
+      )
+      for (const accId of accIds) void markAcceptanceRead(accId)
     }
     recordReadIds(unreadItems.map((x) => x.id))
     setArrivalBanner(null)

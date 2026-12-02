@@ -29,10 +29,9 @@ test('extractPetChatMessages filters transcript nodes down to user & assistant b
   assert.equal(msgs[1]?.streaming, true)
 })
 
-test('buildDesktopPetSnapshot prioritizes waiting approvals, chief messages, incoming alerts, overdue todos, and quiet sleep', () => {
+test('buildDesktopPetSnapshot prioritizes waiting approvals, chief messages, overdue todos, and quiet sleep (no agent-reply alerts)', () => {
   const now = new Date(2026, 11, 2, 13, 50, 0) // 2026-12-02 13:50
 
-  // 1. Live waiting approval takes top priority -> petMood = waiting
   const withApproval = buildDesktopPetSnapshot({
     now,
     lang: 'zh',
@@ -71,7 +70,6 @@ test('buildDesktopPetSnapshot prioritizes waiting approvals, chief messages, inc
     }],
     serverReminders: [],
     chiefMessages: [{ id: 'm1', role: 'agent', text: 'Ready to help', at: now.getTime() }],
-    incomingMessages: [{ id: 'inc1', sessionId: 's_chief', agentName: 'Anywhere', text: 'Build finished', at: now.getTime(), isChief: true }],
   })
 
   assert.equal(withApproval.petMood, 'waiting')
@@ -84,9 +82,8 @@ test('buildDesktopPetSnapshot prioritizes waiting approvals, chief messages, inc
   assert.equal(withApproval.upcomingAlert?.kind, 'event')
   assert.equal(withApproval.chiefSessionId, 's_chief')
   assert.equal(withApproval.chiefMessages.length, 1)
-  assert.equal(withApproval.incomingMessages.length, 1)
+  assert.equal('incomingMessages' in withApproval, false)
 
-  // 2. Quiet hours with nothing waiting or running -> petMood = sleep
   const quietNight = buildDesktopPetSnapshot({
     now: new Date(2026, 11, 2, 23, 30, 0),
     lang: 'en',

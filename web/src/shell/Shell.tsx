@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import type { LucideIcon } from 'lucide-react'
+import { Compass, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Search, Settings, Radio } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
@@ -17,8 +17,11 @@ import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webP
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
 import { isImeComposing } from '../features/command/commandModel'
+import { FeatureGuide } from '../features/guide/FeatureGuide'
+import { openFeatureGuide, useGuideState } from '../features/guide/guideModel'
 import { TopBarNotifications } from '../features/notifications/TopBarNotifications'
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
+import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
 
@@ -40,6 +43,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const bp = useBreakpoint(); const t = useT()
   const windowBar = useWindowBarHost()
   const { inbox, commandOpen, captureOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
+  const guideOpen = useGuideState().phase !== 'closed'
   const commandOpenRef = useRef(commandOpen)
   commandOpenRef.current = commandOpen
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
@@ -55,6 +59,10 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, phone arrival alerts, and settings badge.
   const noticeUnread = useNotificationPush()
   const reminderCenter = useReminderCenter({ enabled: true })
+  useDesktopTraySync(reminderCenter, go)
+  // Electron desktop hands reminders off to the macOS/OS menu bar icon + popover;
+  // Web browsers and mobile shells keep the in-app top-bar notification entry.
+  const isDesktopApp = typeof window !== 'undefined' && Boolean(window.aaNative)
 
   // Native shells: app-icon badge mirrors pending items + unread server notifications/reminders; global shortcut opens capture; tray/menu/local-notification navigates.
   const appBadge = live ? livePending + reminderCenter.extraUnreadCount : blocking + reminderCenter.extraUnreadCount
@@ -127,13 +135,15 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     <TopStrip
       page={page}
       phone={bp === 'phone'}
+      showNotifications={!isDesktopApp}
       refs={windowBar.refs}
       panelWidth={windowBar.panelWidth}
       shortcutHint={shortcutHint}
       onOpenCommand={() => setCommandOpen(true)}
+      onOpenGuide={() => openFeatureGuide()}
       go={go}
       reminderCenter={reminderCenter}
-      externalOverlayOpen={commandOpen || captureOpen}
+      externalOverlayOpen={commandOpen || captureOpen || guideOpen}
     />
   )
 
@@ -151,23 +161,24 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
             go={go}
             refs={windowBar.refs}
             reminderCenter={reminderCenter}
-            externalOverlayOpen={commandOpen || captureOpen}
+            externalOverlayOpen={commandOpen || captureOpen || guideOpen}
+            showNotifications={!isDesktopApp}
           />
-        ) : (
+        ) : !isDesktopApp ? (
           <TopBarNotifications
             center={reminderCenter}
             go={go}
             panelWidth={0}
-            externalOverlayOpen={commandOpen || captureOpen}
+            externalOverlayOpen={commandOpen || captureOpen || guideOpen}
             floatingOnly
           />
-        )}
+        ) : null}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
           {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
           {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => navGo('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
-        <Overlays go={go} />
+        <Overlays page={page} go={go} />
         <Toasts items={toasts} onDismiss={dismissToast} />
       </div></WindowBarProvider>
     )
@@ -192,7 +203,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
           {detail}
         </div>
       </div>
-      <Overlays go={go} />
+      <Overlays page={page} go={go} />
       <Toasts items={toasts} onDismiss={dismissToast} />
     </div></WindowBarProvider>
   )
@@ -207,13 +218,15 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
+function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHint, onOpenCommand, onOpenGuide, go, reminderCenter, externalOverlayOpen }: {
   page: PageId
   phone: boolean
+  showNotifications: boolean
   refs: ReturnType<typeof useWindowBarHost>['refs']
   panelWidth: number
   shortcutHint: string
   onOpenCommand: () => void
+  onOpenGuide: () => void
   go: (p: PageId, param?: string) => void
   reminderCenter: ReminderCenterController
   externalOverlayOpen: boolean
@@ -236,17 +249,28 @@ function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand, 
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
         {!phone && (
-          <button
-            type="button"
-            className="strip-action strip-search"
-            onClick={onOpenCommand}
-            aria-label={t('shell.search')}
-            title={`${t('shell.search')} (${shortcutHint})`}
-          >
-            <Search size={14} strokeWidth={1.75} aria-hidden />
-          </button>
+          <>
+            <button
+              type="button"
+              className="strip-action strip-guide"
+              onClick={onOpenGuide}
+              aria-label={t('guide.entry.title')}
+              title={t('guide.entry.title')}
+            >
+              <Compass size={14} strokeWidth={1.75} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="strip-action strip-search"
+              onClick={onOpenCommand}
+              aria-label={t('shell.search')}
+              title={`${t('shell.search')} (${shortcutHint})`}
+            >
+              <Search size={14} strokeWidth={1.75} aria-hidden />
+            </button>
+          </>
         )}
-        {!phone && (
+        {!phone && showNotifications && (
           <TopBarNotifications
             center={reminderCenter}
             go={go}
@@ -344,13 +368,14 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
 const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false }
-function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen }: {
+function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen, showNotifications = true }: {
   page: PageId
   param?: string
   go: (p: PageId, param?: string) => void
   refs: ReturnType<typeof useWindowBarHost>['refs']
   reminderCenter: ReminderCenterController
   externalOverlayOpen: boolean
+  showNotifications?: boolean
 }) {
   const t = useT()
   const large = phoneHasLargeTitle(page, param)
@@ -379,12 +404,14 @@ function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpe
       <div className="phone-bar-side is-end" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
-        <TopBarNotifications
-          center={reminderCenter}
-          go={go}
-          panelWidth={0}
-          externalOverlayOpen={externalOverlayOpen}
-        />
+        {showNotifications && (
+          <TopBarNotifications
+            center={reminderCenter}
+            go={go}
+            panelWidth={0}
+            externalOverlayOpen={externalOverlayOpen}
+          />
+        )}
         <div className="strip-slot strip-panel-tabs" ref={refs.panelTabs} hidden />
         <div className="strip-slot strip-panel-tools" ref={refs.panelTools} hidden />
         <div className="strip-slot strip-panel-toggle" ref={refs.panel} hidden />
@@ -398,7 +425,7 @@ function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpe
 const SideItem = memo(function SideItem({ n, active, go, badgeN, badgeTone, badgeDot }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; badgeDot?: boolean }) {
   const t = useT(); const I = n.icon
   return (
-    <button className={cx('side-item', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={t('nav.' + n.id)} title={t('nav.' + n.id)}
+    <button className={cx('side-item', active && 'active')} data-tour-nav={n.id} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={t('nav.' + n.id)} title={t('nav.' + n.id)}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
       <I size={20} strokeWidth={1.8} aria-hidden /><span className="side-label">{t('nav.' + n.id)}</span>
       {badgeN ? <span className="side-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="side-badge-dot" aria-hidden /> : null}
@@ -408,7 +435,7 @@ const SideItem = memo(function SideItem({ n, active, go, badgeN, badgeTone, badg
 const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeDot, label }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; badgeDot?: boolean; label?: string }) {
   const t = useT(); const I = n.icon
   return (
-    <button className={cx('tab', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}
+    <button className={cx('tab', active && 'active')} data-tour-nav={n.id} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
       <span className="tab-ic"><I size={22} strokeWidth={active ? 2.1 : 1.7} aria-hidden />{badgeN ? <span className="tab-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="tab-badge-dot" aria-hidden /> : null}</span>
       <span>{label ?? t(`nav.${n.id}`)}</span>
@@ -416,11 +443,12 @@ const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeD
   )
 })
 
-function Overlays({ go }: { go: (p: PageId, param?: string) => void }) {
+function Overlays({ page, go }: { page: PageId; go: (p: PageId, param?: string) => void }) {
   return (
     <>
       <CaptureSheet />
       <CommandPalette go={go} />
+      <FeatureGuide page={page} go={go} />
     </>
   )
 }

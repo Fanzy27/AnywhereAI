@@ -12,7 +12,11 @@ mobile/android/app/build/
 mobile/ios/App/Pods/
 
 # local tooling / machine-specific
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/install-anywhereai/
+OPEN_SOURCE_AUDIT.md
 .env
 .env.*
 !.env.example

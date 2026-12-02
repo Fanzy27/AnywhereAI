@@ -1,9 +1,8 @@
 'use strict';
 /**
- * AnywhereAI Desktop Pet Renderer — Scheme B (Spotlight Floating Bubble Stream + Intent Chips)
- * + Compact Persistent Auto-Alert Card + 100% Original Q-Style Closed-Eye Edge-Peeking Guardian.
- *
- * Zero external dependencies, strict CSP compliant, 60/120fps frame-rate-independent rAF.
+ * AnywhereAI Desktop Pet Renderer — Scheme A (4-Tab Integrated Panel: 对话 / 审批 / 待办 / 日程)
+ * + Compact Persistent Approval/Schedule Alert Card (NO agent-reply notifications!)
+ * + 100% Original Q-Style Closed-Eye Edge-Peeking Guardian + Full Finder Drag-and-Drop (even while alerts show!).
  */
 ;(function () {
   const bridge = window.aaPetWindow || null
@@ -16,27 +15,18 @@
 
   const TEXT = {
     zh: {
-      chiefTitle: 'Anywhere 总管',
-      chiefSub: '直连对话',
-      openMain: '主窗 ↗',
-      close: '收起',
-      dropHint: '松手交给 Anywhere',
-      alertKind: {
-        approval: '待审批',
-        question: '等你回复',
-        message: '新消息',
-        schedule: '日程提醒',
-      },
+      mood: { idle: '守望中', working: '运行中', thinking: '思考中', waiting: '等你处理', done: '已完成', sleep: '勿扰小憩' },
+      tabs: { chat: '对话', inbox: '审批', todos: '待办', schedule: '日程' },
+      alertKind: { approval: '待审批', question: '等你回复', schedule: '日程提醒' },
       viewDetail: '详情 ↗',
       clickToInspect: '点击卡片打开 Anywhere 查看详细审批 ↗',
-      clickToOpenChat: '点击卡片前往主窗查看完整对话 ↗',
-      approve: '允许',
       allowOnce: '允许一次',
+      allowAlways: '始终允许',
+      approve: '允许',
       deny: '拒绝',
-      quickReply: '快捷回复',
       later: '稍后处理',
+      replyNow: '展开对话回复',
       openSchedule: '打开日程',
-      tabs: { inbox: '审批', todos: '待办', schedule: '日程' },
       emptyInbox: '暂无待审批项，一切顺利',
       emptyTodos: '今日未完成待办已清空',
       emptySchedule: '今天暂无更多日程或提醒',
@@ -45,52 +35,34 @@
       overdue: '已逾期',
       allDay: '全天',
       reminder: '提醒',
-      resetPos: '回默认底边',
-      hidePet: '隐藏桌宠',
-      inputPh: '随时问 Anywhere…',
-      welcomeMsg: '嗨，我是 Anywhere 总管。可以直接发消息、把文件或图片拖到我身上，或点 ✂ 框选截图问我。',
+      resetPos: '回到默认底边',
+      hidePet: '暂时隐藏桌宠',
+      inputPh: '直接问 Anywhere，或拖文件到这里…',
+      welcomeMsg: '嗨，我是 Anywhere 总管。可以直接发消息、把文件/图片拖到我身上，或点 ✂ 框选截图问我。',
       thinking: '正在思考…',
+      dropAlertHint: '松手发给 Anywhere 总管',
+      dropPanelHint: '松手添加到 Anywhere 对话附件',
+      attachedToast: (n) => `已吸附 ${n} 个附件`,
       sentDone: '已勾选完成',
       sentTodo: '已加入待办',
       sentAnswer: '已提交处理',
-      sentChat: '已发给 Anywhere',
-      snoozed: '已稍后处理',
       fileTooLarge: '单个文件需小于 12 MB',
       snipPermErr: '请在「系统设置 › 隐私 › 屏幕录制」中允许 AnywhereAI 截图',
       snipFail: '截图失败，请重试',
-      intentsImage: [
-        { label: '🔍 解释报错', prompt: '请帮我解释这张截图/图片里的报错或问题，并给出修复建议', primary: true },
-        { label: '📝 提取文字', prompt: '请提取这张图片里的全部文字和关键信息' },
-        { label: '✨ 总结内容', prompt: '请帮我总结这张图片的核心内容和要点' },
-      ],
-      intentsFile: [
-        { label: '✨ 总结要点', prompt: '请帮我通读这份文件并提炼核心要点', primary: true },
-        { label: '✅ 提取待办', prompt: '请从这份文件中提取可执行待办清单' },
-        { label: '💬 帮我分析', prompt: '请帮我分析这份文件的内容并指出关键风险或建议' },
-      ],
     },
     en: {
-      chiefTitle: 'Anywhere',
-      chiefSub: 'Super Agent',
-      openMain: 'Open ↗',
-      close: 'Close',
-      dropHint: 'Drop to send to Anywhere',
-      alertKind: {
-        approval: 'Approval',
-        question: 'Needs Reply',
-        message: 'New Message',
-        schedule: 'Reminder',
-      },
+      mood: { idle: 'Watching', working: 'Working', thinking: 'Thinking', waiting: 'Needs you', done: 'Done', sleep: 'Quiet nap' },
+      tabs: { chat: 'Chat', inbox: 'Approvals', todos: 'Todos', schedule: 'Schedule' },
+      alertKind: { approval: 'Approval', question: 'Needs Reply', schedule: 'Reminder' },
       viewDetail: 'Details ↗',
       clickToInspect: 'Click card to inspect full approval in AnywhereAI ↗',
-      clickToOpenChat: 'Click card to open full thread in AnywhereAI ↗',
-      approve: 'Allow',
       allowOnce: 'Allow once',
+      allowAlways: 'Always allow',
+      approve: 'Allow',
       deny: 'Deny',
-      quickReply: 'Quick Reply',
       later: 'Later',
+      replyNow: 'Open Chat',
       openSchedule: 'Open Calendar',
-      tabs: { inbox: 'Approvals', todos: 'Todos', schedule: 'Schedule' },
       emptyInbox: 'Nothing waiting on you right now',
       emptyTodos: 'No open todos — all caught up',
       emptySchedule: 'No more events or reminders today',
@@ -99,29 +71,20 @@
       overdue: 'Overdue',
       allDay: 'All day',
       reminder: 'Reminder',
-      resetPos: 'Reset dock',
-      hidePet: 'Hide pet',
-      inputPh: 'Ask Anywhere…',
-      welcomeMsg: 'Hi, I am Anywhere. Ask me directly, drop files/images onto me, or click ✂ to capture a region.',
+      resetPos: 'Reset to bottom edge',
+      hidePet: 'Hide desktop pet',
+      inputPh: 'Ask Anywhere, or drop files here…',
+      welcomeMsg: 'Hi, I am Anywhere. Ask directly, drop files/images onto me, or click ✂ to capture a region.',
       thinking: 'Thinking…',
+      dropAlertHint: 'Drop to send to Anywhere',
+      dropPanelHint: 'Drop to attach for Anywhere',
+      attachedToast: (n) => `Attached ${n} item(s)`,
       sentDone: 'Marked done',
       sentTodo: 'Todo added',
       sentAnswer: 'Response submitted',
-      sentChat: 'Sent to Anywhere',
-      snoozed: 'Snoozed for later',
       fileTooLarge: 'Each file must be under 12 MB',
       snipPermErr: 'Grant Screen Recording permission in System Settings to capture',
       snipFail: 'Screen capture failed',
-      intentsImage: [
-        { label: '🔍 Explain Error', prompt: 'Explain the error or issue shown in this screenshot and suggest a fix', primary: true },
-        { label: '📝 Extract Text', prompt: 'Extract all text and key details from this image' },
-        { label: '✨ Summarize', prompt: 'Summarize the key content shown in this image' },
-      ],
-      intentsFile: [
-        { label: '✨ Summarize', prompt: 'Read this file and summarize the key takeaways', primary: true },
-        { label: '✅ Action Items', prompt: 'Extract actionable todos from this file' },
-        { label: '💬 Analyze', prompt: 'Analyze this file and highlight key risks or next steps' },
-      ],
     },
   }
 
@@ -132,13 +95,13 @@
     scaleFactor: 1.0,
     autoSleep: true,
     showProactivePill: true,
-    viewMode: 'idle', // 'idle' | 'alert' | 'spotlight'
+    viewMode: 'idle', // 'idle' | 'alert' | 'panel'
     panelOpen: false,
     panelSide: 'above',
-    localX: 80,
-    localY: 96,
-    winWidth: 160,
-    winHeight: 108,
+    localX: 60,
+    localY: 72,
+    winWidth: 128,
+    winHeight: 84,
   }
 
   let snap = {
@@ -163,13 +126,12 @@
     events: [],
     reminders: [],
     chiefMessages: [],
-    incomingMessages: [],
   }
 
-  let toolsOpen = false
-  let activeToolTab = 'inbox' // 'inbox' | 'todos' | 'schedule'
+  let activeTab = 'chat' // 'chat' | 'inbox' | 'todos' | 'schedule'
+  let menuOpen = false
   let alertCursor = 0
-  let pendingAttachments = [] // [{ id, name, kind, mediaType, size, dataBase64, previewDataUrl, width?, height? }]
+  let pendingAttachments = []
   let isDragging = false
   let dragMoved = false
   let dragFileDepth = 0
@@ -212,6 +174,7 @@
     else if (name === 'shy_hide') { rig.sx = 1.08; rig.sy = 0.90 }
   }
 
+  // Strictly ONLY pending Approvals, Agent Questions, and Imminent Schedule Reminders — NEVER agent replies!
   function getActiveAlerts() {
     const out = []
     for (const w of snap.waiting) {
@@ -220,15 +183,6 @@
           id: w.id,
           kind: w.kind === 'question' ? 'question' : 'approval',
           item: w,
-        })
-      }
-    }
-    for (const m of snap.incomingMessages) {
-      if (m.id && !dismissedAlerts.has(m.id)) {
-        out.push({
-          id: m.id,
-          kind: 'message',
-          msg: m,
         })
       }
     }
@@ -252,7 +206,6 @@
     return 'idle'
   }
 
-  // Occasional subtle life Easter eggs during calm idle
   setInterval(() => {
     if (winState.viewMode !== 'idle' || isDragging || tempAnim) return
     if (effectiveAnim() !== 'idle') return
@@ -262,7 +215,7 @@
   }, 24000)
 
   function showToast(msg) {
-    const el = $('sp-toast')
+    const el = $('pp-toast')
     if (!el) return
     el.textContent = msg
     el.classList.remove('is-hidden')
@@ -286,59 +239,41 @@
     return target ? `#/inbox/${encodeURIComponent(target)}` : '#/inbox'
   }
 
-  function chatDeepLink(sessionId) {
-    if (sessionId) return `#/chat/${encodeURIComponent(sessionId)}`
-    if (snap.chiefSessionId) return `#/chat/${encodeURIComponent(snap.chiefSessionId)}`
-    return '#/chat/chief'
+  function chatDeepLink() {
+    return snap.chiefSessionId ? `#/chat/${encodeURIComponent(snap.chiefSessionId)}` : '#/chat/chief'
   }
 
   /* =====================================================================
-   * View Mode Transitions (`idle` <-> `alert` <-> `spotlight`)
+   * View Mode Transitions (`idle` <-> `alert` <-> `panel`)
    * ===================================================================== */
   function setMode(nextMode, focus = false) {
     winState.viewMode = nextMode
-    winState.panelOpen = nextMode === 'spotlight'
-    if (nextMode === 'spotlight') {
-      // Mark currently visible incoming messages as seen so closing Spotlight won't re-pop them.
-      for (const m of snap.incomingMessages) {
-        if (m.id) dismissedAlerts.add(m.id)
-      }
-    }
+    winState.panelOpen = nextMode === 'panel'
+    if (nextMode !== 'panel') menuOpen = false
     bridge?.setViewMode(nextMode, focus)
     renderUI()
-    if (nextMode === 'spotlight' && focus) {
-      setTimeout(() => $('sp-input')?.focus(), 70)
+    if (nextMode === 'panel' && focus) {
+      setTimeout(() => $('pp-input')?.focus(), 70)
     }
   }
 
   function reconcileViewMode() {
-    if (isDragging) return
-    if (winState.viewMode === 'spotlight') {
-      for (const m of snap.incomingMessages) {
-        if (m.id) dismissedAlerts.add(m.id)
-      }
-      return
-    }
+    if (isDragging || winState.viewMode === 'panel') return
     const alerts = getActiveAlerts()
     if (winState.showProactivePill !== false && alerts.length > 0) {
-      if (winState.viewMode !== 'alert') {
-        setMode('alert', false)
-      }
+      if (winState.viewMode !== 'alert') setMode('alert', false)
     } else if (winState.viewMode === 'alert') {
       setMode('idle', false)
     }
   }
 
-  function openSpotlight({ openTools = false, toolTab = null, focusInput = true } = {}) {
-    if (openTools) {
-      toolsOpen = true
-      if (toolTab) activeToolTab = toolTab
-    }
-    setMode('spotlight', focusInput)
+  function openPanel(tab = 'chat', focusInput = true) {
+    activeTab = tab
+    setMode('panel', focusInput)
   }
 
-  function collapseSpotlight() {
-    toolsOpen = false
+  function collapsePanel() {
+    menuOpen = false
     const alerts = getActiveAlerts()
     if (winState.showProactivePill !== false && alerts.length > 0) {
       setMode('alert', false)
@@ -433,49 +368,42 @@
   }
 
   /* =====================================================================
-   * Pixel-Locked Layout Positioning for Cat, Mini-Ledge, Alert & Spotlight
+   * Pixel-Locked Layout Positioning
    * ===================================================================== */
-  function positionFloatingCard(el, cardW, gapFromCat) {
+  function positionCard(el, cardW, cardH, gapFromCat) {
     const pad = 10
     const side = winState.panelSide
     el.style.top = ''
     el.style.bottom = ''
     el.style.left = ''
     el.style.right = ''
-    el.style.transform = ''
 
     if (side === 'right') {
-      const left = 64
-      const clampedTop = Math.max(pad - winState.localY, Math.min(winState.winHeight - pad - 180 - winState.localY, -90))
-      el.style.left = `${left}px`
-      if (winState.viewMode === 'spotlight') {
-        el.style.bottom = `${Math.min(0, winState.localY - winState.winHeight + pad)}px`
-      } else {
-        el.style.top = `${clampedTop}px`
-      }
+      el.style.left = '62px'
+      const topMin = pad - winState.localY
+      const topMax = winState.winHeight - pad - cardH - winState.localY
+      el.style.top = `${Math.max(topMin, Math.min(topMax, -Math.round(cardH / 2)))}px`
       return
     }
     if (side === 'left') {
-      el.style.right = '64px'
-      if (winState.viewMode === 'spotlight') {
-        el.style.bottom = `${Math.min(0, winState.localY - winState.winHeight + pad)}px`
-      } else {
-        el.style.top = `${Math.max(pad - winState.localY, Math.min(winState.winHeight - pad - 180 - winState.localY, -90))}px`
-      }
+      el.style.right = '62px'
+      const topMin = pad - winState.localY
+      const topMax = winState.winHeight - pad - cardH - winState.localY
+      el.style.top = `${Math.max(topMin, Math.min(topMax, -Math.round(cardH / 2)))}px`
       return
     }
 
-    // Bottom or Free: center horizontally around cat anchor, clamped cleanly within window bounds
     const desiredLeft = -Math.round(cardW / 2)
     const minLeft = pad - winState.localX
     const maxLeft = winState.winWidth - pad - cardW - winState.localX
-    const clampedLeft = Math.max(minLeft, Math.min(maxLeft, desiredLeft))
-    el.style.left = `${clampedLeft}px`
+    el.style.left = `${Math.max(minLeft, Math.min(maxLeft, desiredLeft))}px`
 
     if (side === 'below') {
-      el.style.top = `${winState.dock === 'free' ? 32 : 20}px`
+      el.style.top = `${winState.dock === 'free' ? 30 : 18}px`
+      el.style.maxHeight = `${Math.max(220, winState.winHeight - winState.localY - (winState.dock === 'free' ? 38 : 26))}px`
     } else {
       el.style.bottom = `${gapFromCat}px`
+      el.style.maxHeight = `${Math.max(220, winState.localY - gapFromCat - pad)}px`
     }
   }
 
@@ -490,31 +418,26 @@
     orient.style.transform = `rotate(${deg}deg) scale(${sf})`
     if (fixedPhase !== null) orient.style.transition = 'none'
 
-    // Slim mini-ledge only when floating in free space
     $('pet-ledge').classList.toggle('is-hidden', winState.dock !== 'free')
 
-    // Subtle idle badge ONLY in idle mode when user has snoozed pending approvals/items
+    // Subtle idle badge ONLY in idle mode when user clicked "稍后处理" on pending approvals
     const badge = $('idle-badge')
     const showBadge = winState.viewMode === 'idle' && snap.waiting.length > 0
     badge.classList.toggle('is-hidden', !showBadge)
     if (showBadge) {
       badge.textContent = String(Math.min(99, snap.waiting.length))
-      if (winState.dock === 'left') {
-        badge.style.left = '44px'; badge.style.top = '-34px'
-      } else if (winState.dock === 'right') {
-        badge.style.left = '-62px'; badge.style.top = '-34px'
-      } else {
-        badge.style.left = '34px'; badge.style.top = '-46px'
-      }
+      if (winState.dock === 'left') { badge.style.left = '42px'; badge.style.top = '-34px' }
+      else if (winState.dock === 'right') { badge.style.left = '-60px'; badge.style.top = '-34px' }
+      else { badge.style.left = '34px'; badge.style.top = '-46px' }
     }
 
-    // Drop halo
-    $('pet-drop-halo').classList.toggle('is-hidden', dragFileDepth <= 0)
-    $('pet-drop-hint').textContent = L().dropHint
+    // Drag-over visual cues (work in idle, alert, AND panel modes!)
+    $('pet-drop-halo').classList.toggle('is-hidden', dragFileDepth <= 0 || winState.viewMode === 'panel')
+    $('pp-drop-scrim').classList.toggle('is-hidden', !(dragFileDepth > 0 && winState.viewMode === 'panel'))
+    $('pp-drop-text').textContent = L().dropPanelHint
 
-    // Position Persistent Alert Card & Spotlight Stack
-    positionFloatingCard($('pet-alert'), 300, 66)
-    positionFloatingCard($('pet-spotlight'), 332, 68)
+    positionCard($('pet-alert'), 304, 176, 64)
+    positionCard($('pet-panel'), 334, 416, 64)
   }
 
   /* =====================================================================
@@ -525,14 +448,21 @@
     const alerts = getActiveAlerts()
     if (winState.viewMode !== 'alert' || alerts.length === 0) {
       el.classList.add('is-hidden')
+      el.classList.remove('is-drop-hover')
       el.innerHTML = ''
       return
     }
     el.classList.remove('is-hidden')
+    el.classList.toggle('is-drop-hover', dragFileDepth > 0)
+
     const idx = ((alertCursor % alerts.length) + alerts.length) % alerts.length
     alertCursor = idx
     const cur = alerts[idx]
     const t = L()
+
+    const dropBanner = dragFileDepth > 0
+      ? `<div class="al-drop-banner"><div class="al-drop-pill">${esc(t.dropAlertHint)}</div></div>`
+      : ''
 
     const pagerHtml = alerts.length > 1
       ? `<span class="al-pager">
@@ -562,9 +492,10 @@
           ? w.options.slice(0, 2).map((o, oi) =>
               `<button type="button" class="btn-pill ${oi === 0 ? 'is-primary' : 'is-secondary'}" data-al-approve="${esc(w.id)}" data-opt-id="${esc(o.id)}" data-opt-kind="${esc(o.kind)}" data-opt-label="${esc(o.label)}">${esc(o.label)}</button>`
             ).join('')
-          : `<button type="button" class="btn-pill is-primary" data-al-open-chat="${esc(cur.id)}">${esc(t.quickReply)}</button>`
+          : `<button type="button" class="btn-pill is-primary" data-al-open-panel="inbox">${esc(t.replyNow)}</button>`
 
       el.innerHTML = `
+        ${dropBanner}
         <div class="al-head">
           <div class="al-head-left">
             <span class="al-dot"></span>
@@ -578,7 +509,7 @@
         </div>
         <button type="button" class="al-body" data-al-nav="${esc(hash)}" data-al-id="${esc(cur.id)}">
           <div class="al-title">${esc(w.title || w.questionText)}</div>
-          ${w.detail && w.detail !== w.title ? `<div class="al-detail is-mono">${esc(w.detail)}</div>` : ''}
+          ${w.detail && w.detail !== w.title ? `<div class="al-detail">${esc(w.detail)}</div>` : ''}
           <div class="al-hint">${esc(t.clickToInspect)}</div>
         </button>
         <div class="al-actions">
@@ -588,37 +519,10 @@
       return
     }
 
-    if (cur.kind === 'message') {
-      const m = cur.msg
-      const hash = chatDeepLink(m.sessionId)
-      el.innerHTML = `
-        <div class="al-head">
-          <div class="al-head-left">
-            <span class="al-dot"></span>
-            <span class="al-kind">${esc(t.alertKind.message)}</span>
-            <span class="al-agent">${esc(m.agentName || snap.chiefLabel || 'Anywhere')}</span>
-          </div>
-          <div class="al-head-right">
-            ${pagerHtml}
-            <button type="button" class="al-open-link" data-al-nav="${esc(hash)}" data-al-id="${esc(cur.id)}">${esc(t.openMain)}</button>
-          </div>
-        </div>
-        <button type="button" class="al-body" data-al-nav="${esc(hash)}" data-al-id="${esc(cur.id)}">
-          <div class="al-detail" style="color:var(--pet-fg);-webkit-line-clamp:3">${esc(m.text)}</div>
-          <div class="al-hint">${esc(t.clickToOpenChat)}</div>
-        </button>
-        <div class="al-actions">
-          <div class="al-btn-group">
-            <button type="button" class="btn-pill is-primary" data-al-open-chat="${esc(cur.id)}">${esc(t.quickReply)}</button>
-          </div>
-          <button type="button" class="btn-pill is-ghost" data-al-snooze="${esc(cur.id)}">${esc(t.later)}</button>
-        </div>`
-      return
-    }
-
     // Schedule / Reminder alert
     const a = cur.alert
     el.innerHTML = `
+      ${dropBanner}
       <div class="al-head">
         <div class="al-head-left">
           <span class="al-dot"></span>
@@ -642,73 +546,128 @@
   }
 
   /* =====================================================================
-   * Render Scheme B Spotlight Stack (`viewMode === 'spotlight'`)
+   * Render Scheme A: 4-Tab Integrated Panel (`viewMode === 'panel'`)
    * ===================================================================== */
-  function renderToolsDrawer() {
-    const el = $('sp-tools')
-    const btn = $('sp-tools-btn')
-    const dot = $('sp-tools-dot')
-    btn.classList.toggle('is-active', toolsOpen)
-    dot.classList.toggle('is-hidden', snap.waiting.length === 0)
-
-    if (!toolsOpen) {
+  function renderAttachmentTray() {
+    const el = $('pp-atts')
+    if (pendingAttachments.length === 0) {
       el.classList.add('is-hidden')
       el.innerHTML = ''
       return
     }
     el.classList.remove('is-hidden')
-    const t = L()
-    const openTodos = snap.todos.filter((td) => !optimisticDoneTodos.has(td.id))
+    el.innerHTML = pendingAttachments.map((a, i) => {
+      const thumb = a.kind === 'image' && a.previewDataUrl
+        ? `<img class="att-thumb" src="${a.previewDataUrl}" alt="" />`
+        : `<span class="att-icon">${a.kind === 'image' ? '🖼' : '📄'}</span>`
+      const meta = [
+        a.width && a.height ? `${a.width}×${a.height}` : '',
+        fmtBytes(a.size),
+      ].filter(Boolean).join(' · ')
+      return `
+        <div class="att-row">
+          ${thumb}
+          <div class="att-info">
+            <div class="att-name">${esc(a.name)}</div>
+            ${meta ? `<div class="att-meta">${esc(meta)}</div>` : ''}
+          </div>
+          <button type="button" class="att-rm" data-rm-att="${i}" aria-label="Remove">✕</button>
+        </div>`
+    }).join('')
+  }
 
-    const tabsHtml = [
+  function renderPanel() {
+    const panel = $('pet-panel')
+    if (winState.viewMode !== 'panel') {
+      panel.classList.add('is-hidden')
+      return
+    }
+    panel.classList.remove('is-hidden')
+    const t = L()
+    const eff = effectiveAnim()
+    const moodKey = t.mood[eff] ? eff : 'idle'
+
+    $('pp-title').textContent = snap.chiefLabel || 'Anywhere'
+    $('pp-mood-label').textContent = t.mood[moodKey]
+    $('pp-input').placeholder = t.inputPh
+    $('pp-act-reset').textContent = t.resetPos
+    $('pp-act-hide').textContent = t.hidePet
+    $('pp-menu').classList.toggle('is-hidden', !menuOpen)
+
+    const openTodos = snap.todos.filter((td) => !optimisticDoneTodos.has(td.id))
+    $('pp-tabs').innerHTML = [
+      ['chat', t.tabs.chat, 0],
       ['inbox', t.tabs.inbox, snap.waiting.length],
       ['todos', t.tabs.todos, openTodos.length],
       ['schedule', t.tabs.schedule, snap.events.length + snap.reminders.length],
     ].map(([id, label, count]) => `
-      <button type="button" class="sp-tab ${activeToolTab === id ? 'is-active' : ''}" data-tool-tab="${id}">
+      <button type="button" role="tab" aria-selected="${activeTab === id}" class="pp-tab ${activeTab === id ? 'is-active' : ''}" data-tab="${id}">
         <span>${esc(label)}</span>
-        ${id === 'inbox' && count > 0 ? `<span class="sp-tab-badge">${count}</span>` : ''}
+        ${id === 'inbox' && count > 0 ? `<span class="pp-tab-badge">${count}</span>` : ''}
       </button>`).join('')
 
-    let bodyHtml = ''
-    if (activeToolTab === 'inbox') {
+    const body = $('pp-body')
+    if (activeTab === 'chat') {
+      const msgs = snap.chiefMessages.length > 0
+        ? snap.chiefMessages.slice(-10)
+        : [{ id: 'welcome', role: 'agent', text: t.welcomeMsg, streaming: false, attachments: [] }]
+      body.innerHTML = msgs.map((m) => {
+        const isUser = m.role === 'user'
+        const attsHtml = Array.isArray(m.attachments) && m.attachments.length > 0
+          ? `<div class="chat-atts">${m.attachments.map((a) =>
+              `<span class="chat-att-pill">${a.kind === 'image' ? '🖼' : '📄'} ${esc(a.name)}</span>`
+            ).join('')}</div>`
+          : ''
+        const textHtml = m.text ? esc(m.text) : (m.streaming ? esc(t.thinking) : '')
+        const dots = m.streaming ? `<span class="stream-dots"><i></i><i></i><i></i></span>` : ''
+        return `
+          <div class="chat-row ${isUser ? 'is-user' : 'is-agent'}">
+            <div class="chat-bubble">${attsHtml}${textHtml}${dots}</div>
+          </div>`
+      }).join('')
+      body.scrollTop = body.scrollHeight
+    } else if (activeTab === 'inbox') {
       if (snap.waiting.length === 0) {
-        bodyHtml = `<div class="empty-note">${esc(t.emptyInbox)}</div>`
+        body.innerHTML = `<div class="empty-note">${esc(t.emptyInbox)}</div>`
       } else {
-        bodyHtml = snap.waiting.map((w, idx) => {
+        body.innerHTML = snap.waiting.map((w, idx) => {
           const hash = approvalDeepLink(w)
           const isQ = w.kind === 'question'
           const allowOpt = !isQ
-            ? (w.options.find((o) => o.kind === 'allow_once') || w.options.find((o) => o.kind === 'allow_always') || { id: 'approve', label: t.allowOnce, kind: 'allow_once' })
+            ? (w.options.find((o) => o.kind === 'allow_once') || { id: 'approve', label: t.allowOnce, kind: 'allow_once' })
             : null
+          const alwaysOpt = !isQ ? w.options.find((o) => o.kind === 'allow_always') : null
           const denyOpt = !isQ
             ? (w.options.find((o) => o.kind === 'deny') || { id: 'reject', label: t.deny, kind: 'deny' })
             : null
+
           const btns = !isQ
             ? `
-              <button type="button" class="btn-pill is-primary" data-tool-approve="${idx}" data-opt-id="${esc(allowOpt.id)}" data-opt-kind="${esc(allowOpt.kind)}" data-opt-label="${esc(allowOpt.label)}">${esc(allowOpt.label || t.approve)}</button>
-              <button type="button" class="btn-pill is-danger" data-tool-approve="${idx}" data-opt-id="${esc(denyOpt.id)}" data-opt-kind="deny" data-opt-label="${esc(denyOpt.label)}">${esc(denyOpt.label || t.deny)}</button>`
-            : w.options.slice(0, 2).map((o, oi) =>
-                `<button type="button" class="btn-pill ${oi === 0 ? 'is-primary' : 'is-secondary'}" data-tool-approve="${idx}" data-opt-id="${esc(o.id)}" data-opt-kind="${esc(o.kind)}" data-opt-label="${esc(o.label)}">${esc(o.label)}</button>`
+              <button type="button" class="btn-pill is-primary" data-panel-approve="${idx}" data-opt-id="${esc(allowOpt.id)}" data-opt-kind="${esc(allowOpt.kind)}" data-opt-label="${esc(allowOpt.label)}">${esc(allowOpt.label || t.allowOnce)}</button>
+              ${alwaysOpt ? `<button type="button" class="btn-pill is-secondary" data-panel-approve="${idx}" data-opt-id="${esc(alwaysOpt.id)}" data-opt-kind="allow_always" data-opt-label="${esc(alwaysOpt.label)}">${esc(alwaysOpt.label || t.allowAlways)}</button>` : ''}
+              <button type="button" class="btn-pill is-danger" data-panel-approve="${idx}" data-opt-id="${esc(denyOpt.id)}" data-opt-kind="deny" data-opt-label="${esc(denyOpt.label)}">${esc(denyOpt.label || t.deny)}</button>`
+            : w.options.slice(0, 3).map((o, oi) =>
+                `<button type="button" class="btn-pill ${oi === 0 ? 'is-primary' : 'is-secondary'}" data-panel-approve="${idx}" data-opt-id="${esc(o.id)}" data-opt-kind="${esc(o.kind)}" data-opt-label="${esc(o.label)}">${esc(o.label)}</button>`
               ).join('')
 
           return `
-            <div class="tool-card">
-              <button type="button" class="tool-card-hit" data-nav="${esc(hash)}" title="${esc(t.clickToInspect)}">
-                <div class="tool-card-top">
-                  <span class="tool-card-title">${esc(w.title || w.questionText)}</span>
+            <div class="appr-card">
+              <button type="button" class="appr-hit" data-nav="${esc(hash)}" data-dismiss-id="${esc(w.id)}">
+                <div class="appr-top">
+                  <span class="appr-title">${esc(w.title || w.questionText)}</span>
                   <span class="al-open-link">${esc(t.viewDetail)}</span>
                 </div>
-                ${w.detail && w.detail !== w.title ? `<div class="tool-card-detail">${esc(w.detail)}</div>` : ''}
+                ${w.detail && w.detail !== w.title ? `<div class="appr-detail">${esc(w.detail)}</div>` : ''}
+                <div class="appr-hint">${esc(t.clickToInspect)}</div>
               </button>
-              ${btns ? `<div class="tool-card-actions">${btns}</div>` : ''}
+              ${btns ? `<div class="appr-actions">${btns}</div>` : ''}
             </div>`
         }).join('')
       }
-    } else if (activeToolTab === 'todos') {
-      const listHtml = openTodos.length === 0
+    } else if (activeTab === 'todos') {
+      const rows = openTodos.length === 0
         ? `<div class="empty-note">${esc(t.emptyTodos)}</div>`
-        : openTodos.slice(0, 6).map((td) => {
+        : openTodos.slice(0, 8).map((td) => {
             const done = optimisticDoneTodos.has(td.id)
             const navHash = td.docPath ? `#/docs/${encodeURIComponent(td.docPath)}` : '#/today'
             return `
@@ -720,15 +679,15 @@
                 </button>
               </div>`
           }).join('')
-      bodyHtml = `
-        ${listHtml}
-        <form class="todo-quick-form" data-todo-form>
-          <input type="text" name="todo" class="todo-quick-input" placeholder="${esc(t.addTodoPh)}" maxlength="200" />
+      body.innerHTML = `
+        ${rows}
+        <form class="todo-add-form" data-todo-form>
+          <input type="text" name="todo" class="todo-add-input" placeholder="${esc(t.addTodoPh)}" maxlength="200" />
           <button type="submit" class="btn-pill is-primary">+</button>
         </form>`
     } else {
       const items = [
-        ...snap.events.slice(0, 5).map((ev) => `
+        ...snap.events.slice(0, 6).map((ev) => `
           <button type="button" class="sched-row" data-nav="#/calendar">
             <span class="sched-bar"></span>
             <div style="min-width:0;flex:1">
@@ -739,134 +698,30 @@
               </div>
             </div>
           </button>`),
-        ...snap.reminders.slice(0, 3).map((r) => `
+        ...snap.reminders.slice(0, 4).map((r) => `
           <button type="button" class="sched-row" data-nav="#/calendar">
             <span class="sched-bar"></span>
             <div style="min-width:0;flex:1">
               <div class="sched-title">${esc(r.title)}</div>
-              <div class="sched-time">
-                <span>${esc(t.reminder)} · ${esc(r.timeLabel)}</span>
-              </div>
+              <div class="sched-time"><span>${esc(t.reminder)} · ${esc(r.timeLabel)}</span></div>
             </div>
           </button>`),
       ]
-      bodyHtml = items.length ? items.join('') : `<div class="empty-note">${esc(t.emptySchedule)}</div>`
+      body.innerHTML = items.length ? items.join('') : `<div class="empty-note">${esc(t.emptySchedule)}</div>`
     }
 
-    el.innerHTML = `
-      <div class="sp-tools-head">
-        <div class="sp-tabs">${tabsHtml}</div>
-        <button type="button" class="sp-mini-btn" data-close-tools>${esc(t.close)}</button>
-      </div>
-      <div class="sp-tools-body">${bodyHtml}</div>
-      <div class="sp-tools-foot">
-        <button type="button" class="sp-mini-btn" data-pet-act="resetPosition">${esc(t.resetPos)}</button>
-        <button type="button" class="sp-mini-btn" data-pet-act="hidePet">${esc(t.hidePet)}</button>
-      </div>`
-  }
-
-  function renderSpotlightBubbles() {
-    const el = $('sp-bubbles')
-    const t = L()
-    const msgs = snap.chiefMessages.length > 0
-      ? snap.chiefMessages.slice(-4)
-      : [{ id: 'welcome', role: 'agent', text: t.welcomeMsg, streaming: false, at: 0, attachments: [] }]
-
-    const listHtml = msgs.map((m) => {
-      const isUser = m.role === 'user'
-      const attsHtml = Array.isArray(m.attachments) && m.attachments.length > 0
-        ? `<div class="sp-bubble-atts">${m.attachments.map((a) =>
-            `<span class="sp-bubble-att">${a.kind === 'image' ? '🖼' : '📄'} ${esc(a.name)}</span>`
-          ).join('')}</div>`
-        : ''
-      const bodyText = m.text ? esc(m.text) : (m.streaming ? esc(t.thinking) : '')
-      const streamDots = m.streaming ? `<span class="sp-stream-dots"><i></i><i></i><i></i></span>` : ''
-      return `
-        <div class="sp-row ${isUser ? 'is-user' : 'is-agent'}">
-          <div class="sp-bubble">${attsHtml}${bodyText}${streamDots}</div>
-        </div>`
-    }).join('')
-
-    el.innerHTML = `
-      <div class="sp-chat-bar">
-        <div class="sp-chat-brand">
-          <span class="al-dot"></span>
-          <span>${esc(snap.chiefLabel || t.chiefTitle)}</span>
-          <span class="sp-chat-sub">${esc(t.chiefSub)}</span>
-        </div>
-        <div class="sp-chat-bar-actions">
-          <button type="button" class="sp-mini-btn" data-nav="${esc(chatDeepLink(snap.chiefSessionId))}">${esc(t.openMain)}</button>
-          <button type="button" class="sp-mini-btn" data-sp-close title="${esc(t.close)}">✕</button>
-        </div>
-      </div>
-      <div class="sp-bubble-list" id="sp-bubble-list">${listHtml}</div>`
-
-    const scroll = $('sp-bubble-list')
-    if (scroll) scroll.scrollTop = scroll.scrollHeight
-  }
-
-  function renderIntentCard() {
-    const el = $('sp-intent')
-    if (pendingAttachments.length === 0) {
-      el.classList.add('is-hidden')
-      el.innerHTML = ''
-      return
-    }
-    el.classList.remove('is-hidden')
-    const t = L()
-    const hasImage = pendingAttachments.some((a) => a.kind === 'image')
-    const chips = hasImage ? t.intentsImage : t.intentsFile
-
-    const attsHtml = pendingAttachments.map((a, i) => {
-      const thumb = a.kind === 'image' && a.previewDataUrl
-        ? `<img class="sp-att-thumb" src="${a.previewDataUrl}" alt="" />`
-        : `<span class="sp-att-icon">${a.kind === 'image' ? '🖼' : '📄'}</span>`
-      const meta = [
-        a.width && a.height ? `${a.width}×${a.height}` : '',
-        fmtBytes(a.size),
-      ].filter(Boolean).join(' · ')
-      return `
-        <div class="sp-att-item">
-          ${thumb}
-          <div class="sp-att-meta">
-            <div class="sp-att-name">${esc(a.name)}</div>
-            ${meta ? `<div class="sp-att-size">${esc(meta)}</div>` : ''}
-          </div>
-          <button type="button" class="sp-att-rm" data-rm-att="${i}" aria-label="Remove">✕</button>
-        </div>`
-    }).join('')
-
-    const chipsHtml = chips.map((c, idx) =>
-      `<button type="button" class="sp-chip ${c.primary ? 'is-primary' : ''}" data-intent-idx="${idx}">${esc(c.label)}</button>`
-    ).join('')
-
-    el.innerHTML = `
-      <div class="sp-att-list">${attsHtml}</div>
-      <div class="sp-chips">${chipsHtml}</div>`
-  }
-
-  function renderSpotlight() {
-    const sp = $('pet-spotlight')
-    if (winState.viewMode !== 'spotlight') {
-      sp.classList.add('is-hidden')
-      return
-    }
-    sp.classList.remove('is-hidden')
-    $('sp-input').placeholder = L().inputPh
-    renderToolsDrawer()
-    renderSpotlightBubbles()
-    renderIntentCard()
+    renderAttachmentTray()
   }
 
   function renderUI() {
     applyThemeColors()
     layoutAll()
     renderAlertCard()
-    renderSpotlight()
+    renderPanel()
   }
 
   /* =====================================================================
-   * Attachments & Direct Anywhere Super-Agent Chat
+   * Attachments (Finder Drops + Picker + Screenshot + Clipboard Paste)
    * ===================================================================== */
   function addAttachments(items) {
     if (!items || !items.length) return
@@ -887,10 +742,11 @@
     }
     pendingAttachments = next
     triggerTempAnim('done', 1000)
-    openSpotlight({ focusInput: true })
+    openPanel('chat', true)
+    showToast(L().attachedToast(items.length))
   }
 
-  function readBrowserFiles(fileList) {
+  function readBrowserFilesFallback(fileList) {
     const files = Array.from(fileList || []).slice(0, MAX_ATTACHMENTS)
     if (!files.length) return
     const loaded = []
@@ -917,7 +773,7 @@
         const comma = res.indexOf(',')
         if (comma >= 0) {
           const b64 = res.slice(comma + 1)
-          const mediaType = f.type || (/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name) ? 'image/png' : 'application/octet-stream')
+          const mediaType = f.type || (/\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(f.name) ? 'image/png' : 'application/octet-stream')
           const kind = mediaType.startsWith('image/') ? 'image' : 'file'
           loaded.push({
             name: f.name || (kind === 'image' ? `pasted-${Date.now()}.png` : 'file'),
@@ -935,6 +791,21 @@
     }
   }
 
+  async function handleDroppedFiles(fileList) {
+    if (!fileList || fileList.length === 0) return
+    if (bridge && typeof bridge.readDroppedFiles === 'function') {
+      try {
+        const res = await bridge.readDroppedFiles(fileList)
+        if (res?.skippedTooLarge > 0) showToast(L().fileTooLarge)
+        if (res?.ok && Array.isArray(res.files) && res.files.length > 0) {
+          addAttachments(res.files)
+          return
+        }
+      } catch { /* fallback below */ }
+    }
+    readBrowserFilesFallback(fileList)
+  }
+
   function sendChatToAnywhere(text) {
     const clean = (text || '').trim()
     const atts = pendingAttachments.map((a) => ({
@@ -946,19 +817,18 @@
     }))
     if (!clean && atts.length === 0) return
     pendingAttachments = []
-    $('sp-input').value = ''
-    renderIntentCard()
+    $('pp-input').value = ''
+    activeTab = 'chat'
+    renderPanel()
     triggerTempAnim('working', 1400)
 
     if (!bridge) {
-      // Local QA / browser preview fallback
       const now = Date.now()
       snap.chiefMessages = [
-        ...snap.chiefMessages.slice(-6),
+        ...snap.chiefMessages.slice(-8),
         { id: `u_${now}`, role: 'user', text: clean || atts[0].name, at: now, attachments: atts.map((a) => ({ name: a.name, kind: a.kind })) },
-        { id: `a_${now}`, role: 'agent', text: L().sentChat, streaming: false, at: now + 1, attachments: [] },
       ]
-      renderSpotlightBubbles()
+      renderPanel()
       return
     }
 
@@ -1218,25 +1088,9 @@
   }
 
   /* =====================================================================
-   * Dynamic Mouse Pass-Through, Cat Drag, File Drop & Interactions
+   * Drag-and-Drop (Works in Idle, Alert, AND Panel!), Gaze & Interactions
    * ===================================================================== */
-  let lastInteractiveSent = null
-  function syncMousePassThrough(clientX, clientY) {
-    if (!bridge) return
-    if (winState.viewMode === 'spotlight' || isDragging || dragFileDepth > 0) {
-      if (lastInteractiveSent !== true) { lastInteractiveSent = true; bridge.setInteractive(true) }
-      return
-    }
-    const el = document.elementFromPoint(clientX, clientY)
-    const hit = Boolean(el && el.closest && el.closest('.pet-interactive'))
-    if (hit !== lastInteractiveSent) {
-      lastInteractiveSent = hit
-      bridge.setInteractive(hit)
-    }
-  }
-
   window.addEventListener('mousemove', (e) => {
-    syncMousePassThrough(e.clientX, e.clientY)
     const dx = (e.clientX - winState.localX) / 80
     const dy = (e.clientY - winState.localY) / 80
     rig.targetGazeX = Math.max(-1, Math.min(1, dx))
@@ -1245,41 +1099,48 @@
 
   window.addEventListener('mouseleave', () => {
     rig.targetGazeX = 0; rig.targetGazeY = 0
-    if (!isDragging && winState.viewMode !== 'spotlight' && dragFileDepth === 0) {
-      if (bridge && lastInteractiveSent !== false) { lastInteractiveSent = false; bridge.setInteractive(false) }
-    }
   })
 
-  // Native OS file / image drag-and-drop directly onto the Q-Cat or Spotlight!
-  window.addEventListener('dragenter', (e) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return
+  function hasFilePayload(dt) {
+    if (!dt) return false
+    if (dt.files && dt.files.length > 0) return true
+    if (dt.types && (Array.from(dt.types).includes('Files') || Array.from(dt.types).includes('public.file-url'))) return true
+    return false
+  }
+
+  document.addEventListener('dragenter', (e) => {
+    if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
     dragFileDepth++
     bridge?.setInteractive(true)
     layoutAll()
-  })
+    if (winState.viewMode === 'alert') renderAlertCard()
+  }, true)
 
-  window.addEventListener('dragover', (e) => {
-    if (!e.dataTransfer?.types?.includes('Files')) return
+  document.addEventListener('dragover', (e) => {
+    if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-  })
+  }, true)
 
-  window.addEventListener('dragleave', () => {
+  document.addEventListener('dragleave', (e) => {
     if (dragFileDepth > 0) dragFileDepth--
-    if (dragFileDepth === 0) layoutAll()
-  })
+    if (e.relatedTarget === null) dragFileDepth = 0
+    if (dragFileDepth === 0) {
+      layoutAll()
+      if (winState.viewMode === 'alert') renderAlertCard()
+    }
+  }, true)
 
-  window.addEventListener('drop', (e) => {
+  document.addEventListener('drop', (e) => {
+    if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
     dragFileDepth = 0
     layoutAll()
-    if (e.dataTransfer?.files?.length) {
-      readBrowserFiles(e.dataTransfer.files)
-    }
-  })
+    if (winState.viewMode === 'alert') renderAlertCard()
+    void handleDroppedFiles(e.dataTransfer.files)
+  }, true)
 
-  // Paste image / screenshot directly via Cmd+V / Ctrl+V inside Spotlight
   window.addEventListener('paste', (e) => {
     const items = e.clipboardData?.items
     if (!items) return
@@ -1292,7 +1153,7 @@
     }
     if (files.length > 0) {
       e.preventDefault()
-      readBrowserFiles(files)
+      readBrowserFilesFallback(files)
     }
   })
 
@@ -1327,11 +1188,11 @@
     }
     clearTimeout(clickTimer)
     clickTimer = setTimeout(() => {
-      if (winState.viewMode === 'spotlight') {
-        collapseSpotlight()
+      if (winState.viewMode === 'panel') {
+        collapsePanel()
       } else {
         triggerTempAnim('pet', 1200)
-        openSpotlight({ focusInput: true })
+        openPanel('chat', true)
       }
     }, 175)
   }
@@ -1341,7 +1202,7 @@
   hitbox.addEventListener('dblclick', (e) => {
     e.stopPropagation()
     clearTimeout(clickTimer)
-    collapseSpotlight()
+    collapsePanel()
     triggerTempAnim('shy_hide', 2600)
   })
 
@@ -1352,26 +1213,19 @@
 
   $('idle-badge').addEventListener('click', (e) => {
     e.stopPropagation()
-    openSpotlight({ openTools: true, toolTab: 'inbox', focusInput: false })
+    openPanel('inbox', false)
   })
 
-  // Persistent Auto-Alert Card interactions
+  // Persistent Alert Card interactions
   $('pet-alert').addEventListener('click', (e) => {
     if (e.target.closest('[data-al-prev]')) { alertCursor--; renderAlertCard(); return }
     if (e.target.closest('[data-al-next]')) { alertCursor++; renderAlertCard(); return }
 
     const snoozeBtn = e.target.closest('[data-al-snooze]')
-    if (snoozeBtn) {
-      snoozeAlert(snoozeBtn.dataset.alSnooze)
-      return
-    }
+    if (snoozeBtn) { snoozeAlert(snoozeBtn.dataset.alSnooze); return }
 
-    const openChatBtn = e.target.closest('[data-al-open-chat]')
-    if (openChatBtn) {
-      if (openChatBtn.dataset.alOpenChat) dismissedAlerts.add(openChatBtn.dataset.alOpenChat)
-      openSpotlight({ focusInput: true })
-      return
-    }
+    const openTab = e.target.closest('[data-al-open-panel]')
+    if (openTab) { openPanel(openTab.dataset.alOpenPanel || 'chat', true); return }
 
     const apprBtn = e.target.closest('[data-al-approve]')
     if (apprBtn) {
@@ -1393,9 +1247,7 @@
         optionLabel: apprBtn.dataset.optLabel || '',
         questionId: item.questionId || '',
       }, {
-        onDone: (res) => {
-          if (res?.ok) triggerTempAnim('done', 1800)
-        },
+        onDone: (res) => { if (res?.ok) triggerTempAnim('done', 1800) },
       })
       return
     }
@@ -1404,37 +1256,49 @@
     if (navEl) {
       const hash = navEl.dataset.alNav
       const id = navEl.dataset.alId
-      // Clicking an approval/message card body opens AnywhereAI directly to its details!
       if (id) dismissedAlerts.add(id)
       reconcileViewMode()
       if (hash) sendAction({ type: 'navigate', hash })
     }
   })
 
-  // Spotlight Stack delegated clicks
-  $('pet-spotlight').addEventListener('click', (e) => {
-    if (e.target.closest('[data-sp-close]')) { collapseSpotlight(); return }
-    if (e.target.closest('[data-close-tools]')) { toolsOpen = false; renderToolsDrawer(); return }
+  // Scheme A Panel interactions
+  $('pp-close').addEventListener('click', () => collapsePanel())
+  $('pp-open-main').addEventListener('click', () => {
+    const hash = activeTab === 'inbox' ? '#/inbox' : activeTab === 'schedule' ? '#/calendar' : activeTab === 'todos' ? '#/today' : chatDeepLink()
+    sendAction({ type: 'navigate', hash })
+  })
+  $('pp-menu-btn').addEventListener('click', (e) => {
+    e.stopPropagation()
+    menuOpen = !menuOpen
+    $('pp-menu').classList.toggle('is-hidden', !menuOpen)
+  })
 
-    const tabBtn = e.target.closest('[data-tool-tab]')
-    if (tabBtn) { activeToolTab = tabBtn.dataset.toolTab; renderToolsDrawer(); return }
+  $('pet-panel').addEventListener('click', (e) => {
+    if (menuOpen && !e.target.closest('#pp-menu') && !e.target.closest('#pp-menu-btn')) {
+      menuOpen = false
+      $('pp-menu').classList.add('is-hidden')
+    }
+
+    const tabBtn = e.target.closest('[data-tab]')
+    if (tabBtn) { activeTab = tabBtn.dataset.tab; renderPanel(); return }
 
     const toggleTodo = e.target.closest('[data-toggle-todo]')
     if (toggleTodo) {
       const id = toggleTodo.dataset.toggleTodo
       optimisticDoneTodos.add(id)
-      renderToolsDrawer()
+      renderPanel()
       triggerTempAnim('done', 1400)
       showToast(L().sentDone)
       sendAction({ type: 'toggleTodo', id })
       return
     }
 
-    const toolAppr = e.target.closest('[data-tool-approve]')
-    if (toolAppr) {
-      const item = snap.waiting[Number(toolAppr.dataset.toolApprove)]
+    const panelAppr = e.target.closest('[data-panel-approve]')
+    if (panelAppr) {
+      const item = snap.waiting[Number(panelAppr.dataset.panelApprove)]
       if (!item) return
-      const optKind = toolAppr.dataset.optKind
+      const optKind = panelAppr.dataset.optKind
       const decision = ['allow_once', 'allow_always', 'deny'].includes(optKind) ? optKind : undefined
       dismissedAlerts.add(item.id)
       sendAction({
@@ -1444,13 +1308,11 @@
         sessionId: item.sessionId,
         requestId: item.requestId,
         ...(decision ? { decision } : {}),
-        optionId: toolAppr.dataset.optId || '',
-        optionLabel: toolAppr.dataset.optLabel || '',
+        optionId: panelAppr.dataset.optId || '',
+        optionLabel: panelAppr.dataset.optLabel || '',
         questionId: item.questionId || '',
       }, {
-        onDone: (res) => {
-          if (res?.ok) { triggerTempAnim('done', 1800); showToast(L().sentAnswer) }
-        },
+        onDone: (res) => { if (res?.ok) { triggerTempAnim('done', 1800); showToast(L().sentAnswer) } },
       })
       return
     }
@@ -1458,34 +1320,26 @@
     const rmAtt = e.target.closest('[data-rm-att]')
     if (rmAtt) {
       pendingAttachments.splice(Number(rmAtt.dataset.rmAtt), 1)
-      renderIntentCard()
-      return
-    }
-
-    const intentBtn = e.target.closest('[data-intent-idx]')
-    if (intentBtn) {
-      const t = L()
-      const chips = pendingAttachments.some((a) => a.kind === 'image') ? t.intentsImage : t.intentsFile
-      const chosen = chips[Number(intentBtn.dataset.intentIdx)]
-      if (chosen) sendChatToAnywhere(chosen.prompt)
+      renderAttachmentTray()
       return
     }
 
     const petAct = e.target.closest('[data-pet-act]')
     if (petAct) {
+      menuOpen = false
       sendAction({ type: petAct.dataset.petAct })
-      if (petAct.dataset.petAct === 'resetPosition') collapseSpotlight()
+      if (petAct.dataset.petAct === 'resetPosition') collapsePanel()
       return
     }
 
     const navEl = e.target.closest('[data-nav]')
     if (navEl) {
+      if (navEl.dataset.dismissId) dismissedAlerts.add(navEl.dataset.dismissId)
       sendAction({ type: 'navigate', hash: navEl.dataset.nav })
     }
   })
 
-  // Quick add todo form inside ☰ Tools Card
-  $('pet-spotlight').addEventListener('submit', (e) => {
+  $('pet-panel').addEventListener('submit', (e) => {
     const todoForm = e.target.closest('[data-todo-form]')
     if (todoForm) {
       e.preventDefault()
@@ -1499,20 +1353,12 @@
     }
   })
 
-  // Spotlight Pill Composer controls
-  $('sp-composer').addEventListener('submit', (e) => {
+  $('pp-composer').addEventListener('submit', (e) => {
     e.preventDefault()
-    sendChatToAnywhere($('sp-input').value)
+    sendChatToAnywhere($('pp-input').value)
   })
 
-  $('sp-tools-btn').addEventListener('click', () => {
-    toolsOpen = !toolsOpen
-    if (toolsOpen && snap.waiting.length > 0) activeToolTab = 'inbox'
-    else if (toolsOpen && activeToolTab === 'inbox' && snap.waiting.length === 0) activeToolTab = 'todos'
-    renderToolsDrawer()
-  })
-
-  $('sp-snip-btn').addEventListener('click', async () => {
+  $('pp-snip-btn').addEventListener('click', async () => {
     if (!bridge || typeof bridge.captureScreen !== 'function') return
     const res = await bridge.captureScreen()
     if (res?.ok && res.attachment) {
@@ -1522,7 +1368,7 @@
     }
   })
 
-  $('sp-file-btn').addEventListener('click', async () => {
+  $('pp-file-btn').addEventListener('click', async () => {
     if (!bridge || typeof bridge.pickFiles !== 'function') return
     const res = await bridge.pickFiles()
     if (res?.ok && Array.isArray(res.files) && res.files.length > 0) {
@@ -1532,8 +1378,8 @@
   })
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && winState.viewMode === 'spotlight') {
-      collapseSpotlight()
+    if (e.key === 'Escape' && winState.viewMode === 'panel') {
+      collapsePanel()
     }
   })
 
@@ -1545,8 +1391,8 @@
       if (!next || typeof next !== 'object') return
       const prevMode = winState.viewMode
       winState = { ...winState, ...next }
-      if (!isDragging && prevMode === 'spotlight' && winState.viewMode === 'idle') {
-        toolsOpen = false
+      if (!isDragging && prevMode === 'panel' && winState.viewMode === 'idle') {
+        menuOpen = false
         reconcileViewMode()
       }
       renderUI()
@@ -1573,26 +1419,25 @@
     })
     bridge.ready()
   } else {
-    // Standalone browser / headless Chrome QA mode
+    // Standalone headless Chrome QA mode
     const qp = new URLSearchParams(window.location.search)
     const mode = qp.get('mode') || 'idle'
     const theme = qp.get('theme') === 'dark' ? 'dark' : 'light'
     const dock = ['bottom', 'left', 'right', 'free'].includes(qp.get('dock')) ? qp.get('dock') : 'bottom'
-    const wantTools = qp.get('tools') === '1'
+    const tab = ['chat', 'inbox', 'todos', 'schedule'].includes(qp.get('tab')) ? qp.get('tab') : 'chat'
     const wantAtt = qp.get('att') === '1'
     const wantDrop = qp.get('drop') === '1'
-    const wantMsg = qp.get('msg') === '1'
     if (qp.get('phase') !== null) fixedPhase = parseFloat(qp.get('phase'))
 
     const W = window.innerWidth || 500
     const H = window.innerHeight || 560
-    const viewMode = mode === 'spotlight' ? 'spotlight' : mode === 'alert' ? 'alert' : 'idle'
+    const viewMode = mode === 'panel' ? 'panel' : mode === 'alert' ? 'alert' : 'idle'
 
     winState = {
       ...winState,
       dock,
       viewMode,
-      panelOpen: viewMode === 'spotlight',
+      panelOpen: viewMode === 'panel',
       panelSide: dock === 'left' ? 'right' : dock === 'right' ? 'left' : 'above',
       localX: dock === 'left' ? 14 : dock === 'right' ? W - 14 : Math.round(W / 2),
       localY: dock === 'left' || dock === 'right' ? Math.round(H * 0.56) : H - (dock === 'free' ? 46 : 16),
@@ -1600,17 +1445,18 @@
       winHeight: H,
     }
 
-    const demoWaiting = wantMsg ? [] : [{
+    const demoWaiting = [{
       id: 'w1',
       kind: 'approval',
       source: 'demo',
       sessionId: 's1',
       requestId: 'req_build_1',
-      title: '允许执行桌面构建与测试',
-      detail: 'npm run build && npm test',
+      title: '允许执行桌面端构建与单元测试',
+      detail: 'npm --prefix platform/desktop test && npm --prefix platform/web run build',
       agentName: 'Claude',
       options: [
         { id: 'allow', label: '允许一次', kind: 'allow_once' },
+        { id: 'always', label: '始终允许', kind: 'allow_always' },
         { id: 'deny', label: '拒绝', kind: 'deny' },
       ],
       questionId: '',
@@ -1618,40 +1464,30 @@
       allowFreeText: false,
     }]
 
-    const demoIncoming = wantMsg ? [{
-      id: 'msg_demo_1',
-      sessionId: 's_chief',
-      agentName: 'Anywhere 总管',
-      text: '已定位到 desktopPet.ts:289 的类型不匹配问题并生成修复方案，点击卡片可直达查看详情，或直接在这里快捷回复我。',
-      at: Date.now(),
-      isChief: true,
-    }] : []
-
     snap = {
       ...snap,
       theme,
       petMood: demoWaiting.length ? 'waiting' : 'idle',
       waitingCount: demoWaiting.length,
       waiting: demoWaiting,
-      incomingMessages: demoIncoming,
       todos: [
-        { id: 't1', text: '验收窗沿灵猫 Scheme B 对话与截图', due: '今天', overdue: false, project: '', docPath: 'inbox/tasks' },
+        { id: 't1', text: '验收方案 A（4 页签 + 常驻审批卡 + 访达拖入）', due: '今天', overdue: false, project: '', docPath: 'inbox/tasks' },
         { id: 't2', text: '核对桌面端首次安装引导文案', due: '昨天', overdue: true, project: '', docPath: 'inbox/tasks' },
       ],
       events: [
-        { id: 'e1', title: '桌宠交互评审', start: '', end: '', timeLabel: '15:00–15:45', countdownLabel: '12 分钟后', minutesUntil: 12, ongoing: false, allDay: false, location: '' },
+        { id: 'e1', title: '桌宠方案 A 验收', start: '', end: '', timeLabel: '16:30–17:00', countdownLabel: '10 分钟后', minutesUntil: 10, ongoing: false, allDay: false, location: '' },
       ],
       chiefMessages: [
-        { id: 'm1', role: 'user', text: '帮我看看这个 TS 报错怎么修？', at: 1, attachments: [{ name: 'screenshot-1456.png', kind: 'image' }] },
+        { id: 'm1', role: 'user', text: '帮我看看这个 TS 报错怎么修？', at: 1, attachments: [{ name: 'screenshot-1630.png', kind: 'image' }] },
         { id: 'm2', role: 'agent', text: '这是 TodoItem.doc 联合类型导致的：建议先判断 typeof td.doc === "string" 再取 path。要我直接改掉并跑一遍测试吗？', streaming: false, at: 2, attachments: [] },
       ],
     }
 
-    if (wantTools) { toolsOpen = true; activeToolTab = 'inbox' }
+    activeTab = tab
     if (wantAtt) {
       pendingAttachments = [{
         id: 'a1',
-        name: 'screenshot-1502.png',
+        name: 'screenshot-1634.png',
         kind: 'image',
         mediaType: 'image/png',
         size: 148200,
@@ -1662,9 +1498,10 @@
       }]
     }
     if (wantDrop) dragFileDepth = 1
-    if (mode === 'idle') {
-      // Simulate minimal idle state with snoozed badge if ?badge=1
-      if (qp.get('badge') !== '1') { snap.waiting = []; snap.waitingCount = 0; snap.petMood = 'idle' }
+    if (mode === 'idle' && qp.get('badge') !== '1') {
+      snap.waiting = []
+      snap.waitingCount = 0
+      snap.petMood = 'idle'
     }
     renderUI()
   }

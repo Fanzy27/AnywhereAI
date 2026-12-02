@@ -98,15 +98,6 @@ export interface PetChatMessage {
   attachments?: PetChatAttachmentSummary[]
 }
 
-export interface PetIncomingMessage {
-  id: string
-  sessionId: string
-  agentName: string
-  text: string
-  at: number
-  isChief?: boolean
-}
-
 export interface PetUploadAttachment {
   name: string
   kind: 'image' | 'file'
@@ -137,7 +128,6 @@ export interface DesktopPetSnapshot {
   events: PetEventEntry[]
   reminders: PetReminderEntry[]
   chiefMessages: PetChatMessage[]
-  incomingMessages: PetIncomingMessage[]
 }
 
 export type DesktopPetAction =
@@ -282,7 +272,6 @@ export interface BuildPetSnapshotInput {
   liveInbox: readonly InboxPending[]
   serverReminders: readonly ServerReminder[]
   chiefMessages?: readonly PetChatMessage[]
-  incomingMessages?: readonly PetIncomingMessage[]
 }
 
 export function buildDesktopPetSnapshot(input: BuildPetSnapshotInput): DesktopPetSnapshot {
@@ -451,8 +440,7 @@ export function buildDesktopPetSnapshot(input: BuildPetSnapshotInput): DesktopPe
   const queuedCount = input.sessions.filter((s) => s.state === 'queued').length
   const quietNow = isWithinQuietHours(now, input.quietHours)
 
-  const chiefMessages = (input.chiefMessages ?? []).slice(-8).map((m) => ({ ...m }))
-  const incomingMessages = (input.incomingMessages ?? []).slice(0, 6).map((m) => ({ ...m }))
+  const chiefMessages = (input.chiefMessages ?? []).slice(-10).map((m) => ({ ...m }))
 
   let petMood: DesktopPetMood = 'idle'
   if (waiting.length > 0 || upcomingAlert) petMood = 'waiting'
@@ -492,6 +480,5 @@ export function buildDesktopPetSnapshot(input: BuildPetSnapshotInput): DesktopPe
     events: events.slice(0, 8),
     reminders,
     chiefMessages,
-    incomingMessages,
   }
 }

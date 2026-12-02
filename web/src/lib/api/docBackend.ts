@@ -517,7 +517,8 @@ export function createHttpBackend(client: HubClient): DocBackend {
     },
     async get(path) {
       try {
-        const r = await client.get<{ doc: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updated_at: number } }>(`/api/v1/docs/${path}`)
+        const encoded = path.split('/').map((s) => encodeURIComponent(s)).join('/')
+        const r = await client.get<{ doc: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updated_at: number } }>(`/api/v1/docs/${encoded}`)
         return { path: r.doc.path, revision: r.doc.revision, body: r.doc.body, lang: r.doc.lang, updatedAt: r.doc.updated_at }
       } catch (e) { if (e instanceof ApiError && (e.code === 'E_NOT_FOUND' || e.code === 'E_DOC_NOT_FOUND')) return null; throw e }
     },

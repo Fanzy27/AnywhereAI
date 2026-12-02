@@ -31,7 +31,8 @@ import { isApiError } from './api/client'
 import { clientStream, type ClientStreamState } from './api/clientStream'
 import { computeOnlineState } from './connectivity'
 
-export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
+export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger'; groupKey?: string; count?: number }
+export interface ToastOptions { undo?: () => void; tone?: Toast['tone']; groupKey?: string; durationMs?: number }
 interface ApproveOptions { edited?: boolean; title?: string; agentId?: string; events?: CalEvent[] }
 type DocumentMeta = Pick<DocNode, 'updatedAt' | 'by'>
 const readDocumentMeta = (): Record<string, DocumentMeta> => {
@@ -141,7 +142,7 @@ interface Store extends Mock {
   // ui
   commandOpen: boolean; setCommandOpen: (v: boolean) => void
   captureOpen: boolean; setCaptureOpen: (v: boolean) => void
-  toasts: Toast[]; toast: (text: string, o?: { undo?: () => void; tone?: Toast['tone'] }) => void; dismissToast: (id: number) => void
+  toasts: Toast[]; toast: (text: string, o?: ToastOptions) => void; dismissToast: (id: number) => void
   online: boolean
 }
 
@@ -512,11 +513,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return () => { window.removeEventListener('hashchange', onHash); offNative() }
   }, [])
 
-  const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), [])
-  const toast = useCallback((text: string, o?: { undo?: () => void; tone?: Toast['tone'] }) => {
-    const id = nextToast.current++
-    setToasts((t) => [...t.slice(-2), { id, text, undo: o?.undo, tone: o?.tone }])
-    window.setTimeout(() => dismissToast(id), o?.undo ? 6000 : 3500)
+  const toastsRef = useRef<Toast[]>([])
+  const toastTimers = useRef(new Map<number, number>())
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimers.current.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      toastTimers.current.delete(id)
+    }
+    const next = toastsRef.current.filter((x) => x.id !== id)
+    toastsRef.current = next
+    setToasts(next)
+  }, [])
+  useEffect(() => () => {
+    for (const timer of toastTimers.current.values()) window.clearTimeout(timer)
+    toastTimers.current.clear()
+  }, [])
+  const toast = useCallback((text: string, o?: ToastOptions) => {
+    const tone = o?.tone ?? 'default'
+    const duration = o?.durationMs ?? (o?.undo ? 6000 : tone === 'danger' ? 3800 : 2400)
+    const groupKey = o?.groupKey ?? (!o?.undo ? `${tone}:${text}` : undefined)
+    const prev = toastsRef.current
+    const existingIdx = groupKey && !o?.undo
+      ? prev.findIndex((x) => x.groupKey === groupKey && !x.undo)
+      : -1
+    let id: number
+    let next: Toast[]
+    if (existingIdx >= 0) {
+      const cur = prev[existingIdx]!
+      id = cur.id
+      next = prev.slice()
+      next[existingIdx] = { ...cur, text, tone: o?.tone, count: (cur.count ?? 1) + 1 }
+    } else {
+      id = nextToast.current++
+      const dropped = prev.slice(0, Math.max(0, prev.length - 1))
+      for (const d of dropped) {
+        const dt = toastTimers.current.get(d.id)
+        if (dt !== undefined) { window.clearTimeout(dt); toastTimers.current.delete(d.id) }
+      }
+      next = [...prev.slice(-1), { id, text, undo: o?.undo, tone: o?.tone, groupKey, count: 1 }]
+    }
+    toastsRef.current = next
+    setToasts(next)
+    const prevTimer = toastTimers.current.get(id)
+    if (prevTimer !== undefined) window.clearTimeout(prevTimer)
+    toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), duration))
   }, [dismissToast])
 
   const tr = useCallback((k: string, p?: Record<string, string | number>) => translate(lang, k, p), [lang])

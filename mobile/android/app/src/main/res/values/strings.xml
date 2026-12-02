@@ -14,4 +14,27 @@
     <string name="widget_cfg_project">项目筛选 / Project filter</string>
     <string name="widget_cfg_days">日程范围 / Schedule range</string>
     <string name="widget_cfg_count">显示条数 / Max items</string>
+    <string name="widget_preview_todo_title">待办列表</string>
+    <string name="widget_preview_todo_chip">产品迭代</string>
+    <string name="widget_preview_todo_r1_title">整理周报与版本发布清单</string>
+    <string name="widget_preview_todo_r1_meta">已逾期 12-01 · 产品迭代</string>
+    <string name="widget_preview_todo_r2_title">确认移动端小组件验收项</string>
+    <string name="widget_preview_todo_r2_meta">今天 · 移动端</string>
+    <string name="widget_preview_todo_r3_title">同步接口文档与测试用例</string>
+    <string name="widget_preview_todo_r3_meta">12-04 · 平台中枢</string>
+    <string name="widget_preview_inbox_title">收件箱</string>
+    <string name="widget_preview_inbox_r1_title">审批：执行部署构建脚本</string>
+    <string name="widget_preview_inbox_r1_meta">阻塞 · Claude Code</string>
+    <string name="widget_preview_inbox_r2_title">提问：选择默认发布环境</string>
+    <string name="widget_preview_inbox_r2_meta">阻塞 · 项目管家</string>
+    <string name="widget_preview_inbox_r3_title">待验收：小组件预览样式</string>
+    <string name="widget_preview_inbox_r3_meta">待处理 · 交付验收</string>
+    <string name="widget_preview_schedule_title">日程</string>
+    <string name="widget_preview_schedule_r1_title">产品需求评审会</string>
+    <string name="widget_preview_schedule_r1_meta">今天 10:00–11:00 · 会议室 A</string>
+    <string name="widget_preview_schedule_r2_title">客户端构建与真机验收</string>
+    <string name="widget_preview_schedule_r2_meta">今天 14:30–15:30 · 线上会议</string>
+    <string name="widget_preview_schedule_r3_title">版本发布截止</string>
+    <string name="widget_preview_schedule_r3_meta">明天 全天 · 里程碑</string>
+    <string name="widget_preview_footer">更新于 09:30</string>
 </resources>

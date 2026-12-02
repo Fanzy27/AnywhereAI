@@ -25,6 +25,7 @@ import { hubClient, useLiveMode } from './api'
 import { clientStream } from './api/clientStream'
 import { notifyNow } from './native'
 import { notificationTargetHash } from '../features/notifications/reminderCenterModel'
+import { formatReminderPlainText } from '../features/notifications/reminderSummary'
 
 /** localStorage key for announced notification ids. */
 export const NOTIFIED_KEY = 'aa.notifications.notified'
@@ -75,10 +76,10 @@ export function newUnreadNotifications(seen: NotifiedMap, items: readonly UserNo
   return fresh
 }
 
-/** Text actually shown by the OS. Server-supplied title/body only; never invent content. */
+/** Text actually shown by the OS. Server-supplied title/body cleaned of Markdown & raw wikilinks. */
 export function notificationText(n: UserNotification): { title: string; body: string } {
-  const title = (n.title ?? '').trim() || FALLBACK_TITLE
-  return { title: title.slice(0, 200), body: (n.body ?? '').trim().slice(0, 500) }
+  const title = formatReminderPlainText(n.title, 200) || FALLBACK_TITLE
+  return { title, body: formatReminderPlainText(n.body, 500) }
 }
 
 export interface PushTickOptions {
@@ -174,9 +175,10 @@ function sameNotifications(a: readonly UserNotification[], b: readonly UserNotif
 
 export function setNotificationUnread(n: number): void {
   const next = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
-  if (next === sharedSnapshot.unread && (next > 0 || sharedSnapshot.items.length === 0)) return
+  if (next === sharedSnapshot.unread && (next > 0 || sharedSnapshot.items.every((x) => x.readAt != null))) return
+  const now = Date.now()
   sharedSnapshot = {
-    items: next === 0 ? [] : sharedSnapshot.items,
+    items: next === 0 ? sharedSnapshot.items.map((x) => (x.readAt == null ? { ...x, readAt: now } : x)) : sharedSnapshot.items,
     unread: next,
     hydrated: sharedSnapshot.hydrated,
   }
@@ -184,22 +186,46 @@ export function setNotificationUnread(n: number): void {
 }
 
 export function setNotificationState(items: readonly UserNotification[], unread?: number, hydrated = true): void {
-  const unreadItems = items.filter((n) => n.readAt == null)
-  const nextUnread = unread !== undefined && Number.isFinite(unread) ? Math.max(0, Math.floor(unread)) : unreadItems.length
+  const incomingUnread = items.filter((n) => n.readAt == null)
+  const nextUnread = unread !== undefined && Number.isFinite(unread) ? Math.max(0, Math.floor(unread)) : incomingUnread.length
+  const incomingIds = new Set(items.map((n) => n.id))
+  const isUnreadOnlyBatch = items.every((n) => n.readAt == null)
+  const now = Date.now()
+
+  // Preserve recently-read items in memory so the "All" tab in the Menu Bar popover and Web Notification Center
+  // still lets users review & open notifications they just marked read, without altering the unread poll query.
+  const preservedRead: UserNotification[] = []
+  for (const prev of sharedSnapshot.items) {
+    if (incomingIds.has(prev.id)) continue
+    if (prev.readAt != null) preservedRead.push(prev)
+    else if (isUnreadOnlyBatch) preservedRead.push({ ...prev, readAt: now })
+  }
+
+  const combined = [...items, ...preservedRead]
+  combined.sort((a, b) => {
+    const aRead = a.readAt != null ? 1 : 0
+    const bRead = b.readAt != null ? 1 : 0
+    if (aRead !== bRead) return aRead - bRead
+    return (b.createdAt ?? 0) - (a.createdAt ?? 0) || b.id - a.id
+  })
+  const capped = combined.slice(0, Math.max(30, incomingUnread.length))
+
   if (
     sharedSnapshot.unread === nextUnread
     && sharedSnapshot.hydrated === hydrated
-    && sameNotifications(sharedSnapshot.items, unreadItems)
+    && sameNotifications(sharedSnapshot.items, capped)
   ) return
-  sharedSnapshot = { items: unreadItems, unread: nextUnread, hydrated }
+  sharedSnapshot = { items: capped, unread: nextUnread, hydrated }
   emitUnread()
 }
 
 export function markNotificationReadLocal(id: number): void {
-  const existed = sharedSnapshot.items.some((n) => n.id === id)
-  if (!existed && sharedSnapshot.unread <= 0) return
-  const nextItems = sharedSnapshot.items.filter((n) => n.id !== id)
-  const nextUnread = existed ? Math.max(0, sharedSnapshot.unread - 1) : sharedSnapshot.unread
+  const target = sharedSnapshot.items.find((n) => n.id === id)
+  const wasUnread = Boolean(target && target.readAt == null)
+  if (!wasUnread && sharedSnapshot.unread <= 0) return
+  const now = Date.now()
+  const nextItems = sharedSnapshot.items.map((n) => (n.id === id ? { ...n, readAt: n.readAt ?? now } : n))
+  const nextUnread = wasUnread ? Math.max(0, sharedSnapshot.unread - 1) : sharedSnapshot.unread
   sharedSnapshot = { items: nextItems, unread: nextUnread, hydrated: sharedSnapshot.hydrated }
   emitUnread()
 }
@@ -219,7 +245,12 @@ export async function markUserNotificationRead(id: number): Promise<boolean> {
 
 export async function markAllUserNotificationsRead(): Promise<boolean> {
   const prev = sharedSnapshot
-  sharedSnapshot = { items: [], unread: 0, hydrated: prev.hydrated }
+  const now = Date.now()
+  sharedSnapshot = {
+    items: prev.items.map((n) => (n.readAt == null ? { ...n, readAt: now } : n)),
+    unread: 0,
+    hydrated: prev.hydrated,
+  }
   emitUnread()
   try {
     await hubClient.post('/api/v1/notifications/read-all', {})

@@ -23,13 +23,14 @@ import { WindowBarContent } from '../../shell/WindowBar'
 import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
-  batchDecideCandidates, candidateCardsOf, decideCandidate, docPatchPayloadOf, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, todoPayloadOf, useExtractionInbox,
+  batchDecideCandidates, candidateCardsOf, decideCandidate, docPatchPayloadOf, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, isAcceptanceWaitingAgent, shortId, taskCandidatesOf, todoPayloadOf, useExtractionInbox,
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { normalizeProjectDocPath } from '../../lib/api/projects'
 import { isHtmlDocPath } from '../docs/docMedia'
 import { usePrefs } from '../settings/prefs'
 import { MobileInboxView } from './MobileInboxView'
+import { useMobileBackLayer } from './mobileBackStack'
 import { formatCompactSource, type MobileCardIcon, type MobileCardTone, type MobileInboxCardItem, type MobileInboxFilterId } from './mobileInboxModel'
 import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { Inspector } from '../../features/inspector/Inspector'
@@ -86,7 +87,7 @@ type LiveEntry =
   | { key: string; group: 'candidates'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; candidate: Candidate }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; proposal: Proposal }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; dispatchNotice: { id: string; title: string; code: string } }
-  | { key: string; group: 'decisions' | 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
+  | { key: string; group: 'decisions' | 'acceptances'; blocking: boolean; waitingAgent?: boolean; staleNoReply?: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
 
 const INBOX_LAYOUT_KEY = 'aa.inbox-layout.v1'
 const INBOX_INSPECTOR_STORAGE_KEY = 'aa.inspector.inbox.v1'
@@ -281,17 +282,21 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     for (const a of ext.data.acceptances.filter((x) => x.cardKind === 'blocker')) {
       const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
       const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
+      const waitingAgent = isAcceptanceWaitingAgent(a)
+      const staleNoReply = isAcceptanceStaleNoReply(a)
       const meta = [
         a.projectName ?? proj?.name,
         a.ownerName,
         a.blockerKind ? t(`inbox.extract.blocker.kind.${a.blockerKind}`) : undefined,
-        lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
+        !waitingAgent && !staleNoReply && lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
       ].filter(Boolean).join(' · ')
       const title = a.title?.trim() || a.actionNeeded?.trim() || a.context?.trim() || t('inbox.extract.group.blockers')
       out.push({
         key: `acc:${a.id}`,
         group: 'decisions',
-        blocking: true,
+        blocking: !waitingAgent,
+        waitingAgent,
+        staleNoReply,
         kindLabel: t('inbox.extract.group.blockers'),
         meta,
         title,
@@ -332,10 +337,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     for (const a of ext.data.acceptances.filter((x) => x.cardKind !== 'blocker')) {
       const proj = a.projectId ? liveProjects.data.find((x) => x.id === a.projectId) : undefined
       const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
+      const waitingAgent = isAcceptanceWaitingAgent(a)
+      const staleNoReply = isAcceptanceStaleNoReply(a)
       const meta = [
         a.projectName ?? proj?.name,
         a.ownerName,
-        lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
+        !waitingAgent && !staleNoReply && lastRep?.by === 'agent' ? t('inbox.extract.acceptance.repliedBadge') : undefined,
       ].filter(Boolean).join(' · ')
         || (a.proposalId ? shortId(a.proposalId) : '')
       const title = a.title?.trim()
@@ -344,7 +351,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       out.push({
         key: `acc:${a.id}`,
         group: 'acceptances',
-        blocking: false,
+        blocking: staleNoReply,
+        waitingAgent,
+        staleNoReply,
         kindLabel: t('inbox.extract.group.acceptances'),
         meta,
         title,
@@ -412,7 +421,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         candidate: c,
       })
     }
-    return out
+    const activeOut = out.filter((e) => !('acceptance' in e && e.waitingAgent))
+    const waitingOut = out.filter((e) => 'acceptance' in e && e.waitingAgent)
+    return [...activeOut, ...waitingOut]
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, confirmations, calendarConflicts, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, liveSessions.data, liveProjects.data, lang, t])
 
@@ -600,11 +611,32 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
 
+  const closeModalFile = useCallback(() => {
+    setModalFileOpen(false)
+    setModalFileFullscreen(false)
+  }, [])
+  const closePreviewDoc = useCallback(() => setPreviewDoc(null), [])
+  const closeLightbox = useCallback(() => setLightbox(null), [])
+
+  // System Back Layer 2 (phone only): unwind nested preview overlays before dismissing the detail sheet/push view.
+  useMobileBackLayer(phone && onActive && modalActiveFile !== undefined, closeModalFile)
+  useMobileBackLayer(phone && onActive && previewDoc !== null, closePreviewDoc)
+  useMobileBackLayer(phone && onActive && lightbox !== null, closeLightbox)
+
+  // Closing mobile detail always clears any open mobile preview overlay so nothing lingers over the list.
+  useEffect(() => {
+    if (!phone || mobileOpenKey !== null) return
+    setModalFileOpen(false)
+    setModalFileFullscreen(false)
+    setPreviewDoc(null)
+    setLightbox(null)
+  }, [phone, mobileOpenKey])
+
   const previewOverlays = (
     <>
       <Overlay
         open={modalActiveFile !== undefined}
-        onClose={() => { setModalFileOpen(false); setModalFileFullscreen(false) }}
+        onClose={closeModalFile}
         title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
         headerActions={
           <IconButton
@@ -627,7 +659,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       </Overlay>
       <Overlay
         open={previewDoc !== null}
-        onClose={() => setPreviewDoc(null)}
+        onClose={closePreviewDoc}
         title={previewDoc?.title ?? ''}
         wide
       >
@@ -667,7 +699,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       </Overlay>
       <Overlay
         open={lightbox !== null}
-        onClose={() => setLightbox(null)}
+        onClose={closeLightbox}
         title={lightbox ? (lightbox.image.title?.trim() || lightbox.image.caption?.trim() || (lightbox.image.path ? baseName(lightbox.image.path) : t('inbox.extract.acceptance.images'))) : ''}
         wide
       >
@@ -826,6 +858,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     setSelectedKey(match.key)
     if (phone) {
       setMobileOpenKey(match.key)
+      go('inbox', undefined, { replace: true })
       return
     }
     requestAnimationFrame(() => {
@@ -833,7 +866,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       el?.scrollIntoView({ block: 'center' })
       el?.focus({ preventScroll: true })
     })
-  }, [onActive, param, allEntries, phone])
+  }, [onActive, param, allEntries, phone, go])
 
   // Unified rapid keyboard navigation on desktop & tablet live triage
   useEffect(() => {
@@ -957,7 +990,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         const projName = a.projectName ?? proj?.name
         const owner = a.ownerName ?? 'Anywhere'
         const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
-        const hasNewAgentReply = lastRep?.by === 'agent'
+        const waitingAgent = isAcceptanceWaitingAgent(a)
+        const staleNoReply = isAcceptanceStaleNoReply(a)
+        const hasNewAgentReply = !waitingAgent && !staleNoReply && lastRep?.by === 'agent'
         const sortTs = a.updatedAt ?? a.createdAt ?? 0
         if (isBlocker) {
           const bk = a.blockerKind ?? 'input'
@@ -968,11 +1003,11 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           out.push({
             key: entry.key,
             group: 'decisions',
-            blocking: true,
+            blocking: !waitingAgent,
             batchEligible: false,
             kindLabel: t(`inbox.mobile.blockerKind.${bk}`),
             shortTag: t(`inbox.mobile.shortTag.blocker.${bk}`),
-            tone: 'terra',
+            tone: waitingAgent ? 'muted' : 'terra',
             icon,
             title: entry.title,
             projectId: a.projectId ?? proj?.id,
@@ -982,8 +1017,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             time: entry.time,
             sortTs,
             microSignal,
-            focusCue: a.actionNeeded?.trim() || a.context?.trim(),
+            focusCue: staleNoReply ? t('inbox.extract.acceptance.staleCue') : (a.actionNeeded?.trim() || a.context?.trim()),
             hasNewAgentReply,
+            waitingAgent,
+            staleNoReply,
           })
         } else {
           const htmlDocsCount = (a.docs ?? []).filter((d) => isHtmlDocPath(d.path)).length
@@ -996,11 +1033,11 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           out.push({
             key: entry.key,
             group: 'acceptances',
-            blocking: false,
+            blocking: staleNoReply,
             batchEligible: false,
             kindLabel: t('inbox.extract.group.acceptances'),
             shortTag: t('inbox.mobile.shortTag.acceptance'),
-            tone: 'ok',
+            tone: waitingAgent ? 'muted' : staleNoReply ? 'terra' : 'ok',
             icon: 'checkCircle',
             title: entry.title,
             projectId: a.projectId ?? proj?.id,
@@ -1010,9 +1047,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             time: entry.time,
             sortTs,
             microSignal: microParts.join(' · ') || undefined,
+            focusCue: staleNoReply ? t('inbox.extract.acceptance.staleCue') : undefined,
             filesCount: filesCount || undefined,
             todosCount: todosCount || undefined,
             hasNewAgentReply,
+            waitingAgent,
+            staleNoReply,
           })
         }
       } else if ('confirmation' in entry) {
@@ -1250,6 +1290,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         activeFileKey={desktop ? (inspector.visible ? inspector.activePath : null) : (modalActiveFile ? openFileKey(modalActiveFile) : null)}
         emphasized
         stickyDock
+        mobileNewestFirst={phone}
       />
     )
   }
@@ -1268,15 +1309,55 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
 
   /* Desktop 2-column Rapid Triage Split-Pane */
   if (desktop && !loadingNow && !emptyNow) {
-    const blockerCount = ext.data.acceptances.filter((a) => a.cardKind === 'blocker').length
-    const regularAcceptanceCount = ext.data.acceptances.length - blockerCount
+    const activeAcceptances = ext.data.acceptances.filter((a) => isAcceptanceActiveForUser(a))
+    const blockerCount = activeAcceptances.filter((a) => a.cardKind === 'blocker').length
+    const regularAcceptanceCount = activeAcceptances.length - blockerCount
+    const activeFilteredEntries = filteredEntries.filter((e) => !('acceptance' in e && e.waitingAgent))
+    const waitingFilteredEntries = filteredEntries.filter((e) => 'acceptance' in e && e.waitingAgent)
+    const activeAllCount = allEntries.filter((e) => !('acceptance' in e && e.waitingAgent)).length
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
-      { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
+      { id: 'all', label: t('inbox.live.filter.all'), count: activeAllCount },
       { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + blockerCount + confirmations.length + calendarConflicts.length },
       { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: regularAcceptanceCount + reviews.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
       { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
     ]
+    const renderDesktopQueueRow = (entry: LiveEntry) => {
+      const selected = activeEntry?.key === entry.key
+      const eligible = isBatchEligibleLive(entry)
+      const checked = eligible && selectedBatchKeys.has(entry.key)
+      const isWaiting = 'acceptance' in entry && entry.waitingAgent === true
+      const isStale = 'acceptance' in entry && entry.staleNoReply === true
+      return (
+        <div
+          key={entry.key}
+          className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked', isWaiting && 'is-waiting')}
+          data-turn-state={isWaiting ? 'waiting_agent' : isStale ? 'stale_no_reply' : 'needs_user'}
+        >
+          {eligible && (
+            <span className="inbox-qrow-check" onClick={(e) => e.stopPropagation()}>
+              <Check_
+                checked={checked}
+                onChange={() => toggleBatchSelect(entry.key)}
+                label={t('inbox.batch.selectItem', { title: entry.title })}
+              />
+            </span>
+          )}
+          <button id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
+            className={cx('inbox-qrow', selected && 'is-sel', isWaiting && 'is-waiting')}
+            onClick={() => setSelectedKey(entry.key)}>
+            <div className="inbox-qrow-top">
+              {entry.blocking && !isWaiting && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
+              <span className="inbox-qrow-kind">{entry.kindLabel}{entry.meta ? ` · ${entry.meta}` : ''}</span>
+              {isWaiting && <span className="inbox-qrow-wait-pill">{t('inbox.extract.acceptance.waitingAgentTag')}</span>}
+              {isStale && <span className="inbox-qrow-stale-pill">{t('inbox.extract.acceptance.staleBadge')}</span>}
+              {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
+            </div>
+            <div className="inbox-qrow-title clamp-2">{entry.title}</div>
+          </button>
+        </div>
+      )
+    }
     return (
       <div className="page-full inbox-split">
         <aside className="inbox-rail" aria-label={t('inbox.live.title')}>
@@ -1284,7 +1365,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             <div className="row between gap-2">
               <div className="row gap-2" style={{ alignItems: 'baseline' }}>
                 <h2 className="inbox-rail-title">{t('inbox.live.title')}</h2>
-                <span className="inbox-count">{total}</span>
+                <span className="inbox-count" data-testid="desktop-inbox-active-count">{total}</span>
               </div>
               <IconButton icon={RefreshCw} label={t('inbox.live.refresh')} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading || calSync.loading} />
             </div>
@@ -1322,34 +1403,23 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           <div className="inbox-rail-list" role="listbox" aria-label={t('inbox.listLabel')}>
             {filteredEntries.length === 0 ? (
               <p className="inbox-rail-empty">{t('inbox.live.emptyFilter')}</p>
-            ) : filteredEntries.map((entry) => {
-              const selected = activeEntry?.key === entry.key
-              const eligible = isBatchEligibleLive(entry)
-              const checked = eligible && selectedBatchKeys.has(entry.key)
-              return (
-                <div key={entry.key} className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked')}>
-                  {eligible && (
-                    <span className="inbox-qrow-check" onClick={(e) => e.stopPropagation()}>
-                      <Check_
-                        checked={checked}
-                        onChange={() => toggleBatchSelect(entry.key)}
-                        label={t('inbox.batch.selectItem', { title: entry.title })}
-                      />
-                    </span>
-                  )}
-                  <button id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
-                    className={cx('inbox-qrow', selected && 'is-sel')}
-                    onClick={() => setSelectedKey(entry.key)}>
-                    <div className="inbox-qrow-top">
-                      {entry.blocking && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
-                      <span className="inbox-qrow-kind">{entry.kindLabel}{entry.meta ? ` · ${entry.meta}` : ''}</span>
-                      {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
+            ) : (
+              <>
+                {activeFilteredEntries.length === 0 && waitingFilteredEntries.length > 0 && (
+                  <p className="inbox-rail-empty is-compact" role="status">{t('inbox.live.allWaitingHint')}</p>
+                )}
+                {activeFilteredEntries.map(renderDesktopQueueRow)}
+                {waitingFilteredEntries.length > 0 && (
+                  <div className="inbox-qgroup is-waiting" data-testid="desktop-inbox-waiting-section">
+                    <div className="inbox-qgroup-h">
+                      <span>{t('inbox.extract.acceptance.waitingAgentSection')}</span>
+                      <span className="inbox-count">{waitingFilteredEntries.length}</span>
                     </div>
-                    <div className="inbox-qrow-title clamp-2">{entry.title}</div>
-                  </button>
-                </div>
-              )
-            })}
+                    {waitingFilteredEntries.map(renderDesktopQueueRow)}
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           <div className="inbox-rail-foot">
@@ -1658,7 +1728,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   {items.map((it) => <div key={inboxItemKey(it)} id={`live-inbox-dec:${inboxItemKey(it)}`} tabIndex={-1}>{card(it)}</div>)}
                 </section>
               )}
-              {extCount > 0 && (
+              {(extCount > 0 || ext.data.acceptances.length > 0) && (
                 <ExtractionSection
                   data={ext.data}
                   refresh={refreshExtAndSessions}
@@ -1775,6 +1845,11 @@ function DemoPage({ param, go }: PageProps) {
   const focusedId = focusedItem?.id ?? null
   const editItem = inbox.find((i) => i.id === editId) ?? null
   useEffect(() => { if (editId && !editItem) setEditId(null) }, [editId, editItem])
+  const closeEditItem = useCallback(() => setEditId(null), [])
+  useMobileBackLayer(phone && onActive && editItem !== null, closeEditItem)
+  useEffect(() => {
+    if (phone && mobileOpenKey === null) setEditId(null)
+  }, [phone, mobileOpenKey])
 
   useEffect(() => {
     if (!param) return
@@ -1783,6 +1858,7 @@ function DemoPage({ param, go }: PageProps) {
     setFocusIdx(i)
     if (phone) {
       setMobileOpenKey(param)
+      go('inbox', undefined, { replace: true })
       return
     }
     requestAnimationFrame(() => {

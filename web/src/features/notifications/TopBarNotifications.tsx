@@ -7,6 +7,8 @@ import { useLiveMode } from '../../lib/api'
 import { relTime } from '../../lib/format'
 import type { PageId } from '../../lib/router'
 import { cx } from '../../ui'
+import { openExternal } from '../../lib/native'
+import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import type { ReminderCenterController } from './useReminderCenter'
 import { isReportNotificationKind, type ReminderCategory, type ReminderFeedItem } from './reminderCenterModel'
 
@@ -69,6 +71,7 @@ function formatItemTime(item: ReminderFeedItem, lang: 'zh' | 'en'): string {
 }
 
 function categoryKey(category: ReminderCategory, notificationKind?: string): string {
+  if (notificationKind === 'acceptance_stale') return 'notifCenter.cat.staleNoReply'
   if (isReportNotificationKind(notificationKind)) return 'notifCenter.cat.report'
   return `notifCenter.cat.${category}`
 }
@@ -207,6 +210,11 @@ export function TopBarNotifications({
     openItem(item, go)
   }, [openItem, go])
 
+  const handleOpenDoc = useCallback((item: ReminderFeedItem, docPath: string) => {
+    setOpen(false)
+    openItem({ ...item, target: { page: 'docs', param: docPath } }, go)
+  }, [openItem, go])
+
   const handleOpenDropdownFromArrival = useCallback(() => {
     dismissArrival()
     setFilter('unread')
@@ -296,20 +304,43 @@ export function TopBarNotifications({
             </button>
           </div>
 
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             className="aa-notif-arrival-body"
             data-testid="topbar-notif-arrival-open"
-            onClick={() => handleOpenItem(primaryArrival)}
+            onClick={(e) => {
+              if ((e.target as HTMLElement | null)?.closest('a')) return
+              handleOpenItem(primaryArrival)
+            }}
+            onKeyDown={(e) => {
+              if ((e.target as HTMLElement | null)?.closest('a')) return
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                handleOpenItem(primaryArrival)
+              }
+            }}
           >
-            <div className="aa-notif-title clamp-2">{primaryArrival.title}</div>
+            <div className="aa-notif-title clamp-2">
+              <PlainTextWithLinks
+                text={primaryArrival.richTitle ?? primaryArrival.title}
+                onOpenDoc={(docPath) => handleOpenDoc(primaryArrival, docPath)}
+                onOpenUrl={openExternal}
+              />
+            </div>
             {primaryArrival.body && (
-              <div className="aa-notif-snippet clamp-2">{primaryArrival.body}</div>
+              <div className="aa-notif-snippet clamp-2">
+                <PlainTextWithLinks
+                  text={primaryArrival.richBody ?? primaryArrival.body}
+                  onOpenDoc={(docPath) => handleOpenDoc(primaryArrival, docPath)}
+                  onOpenUrl={openExternal}
+                />
+              </div>
             )}
             {primaryArrival.meta && (
               <div className="aa-notif-meta clamp-1">{primaryArrival.meta}</div>
             )}
-          </button>
+          </div>
 
           <div className="aa-notif-arrival-actions">
             <button
@@ -448,10 +479,21 @@ export function TopBarNotifications({
                     data-item-id={item.id}
                     data-read={item.read ? 'true' : 'false'}
                   >
-                    <button
-                      type="button"
+                    <div
+                      role="button"
+                      tabIndex={0}
                       className="aa-notif-row-main"
-                      onClick={() => handleOpenItem(item)}
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement | null)?.closest('a')) return
+                        handleOpenItem(item)
+                      }}
+                      onKeyDown={(e) => {
+                        if ((e.target as HTMLElement | null)?.closest('a')) return
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          handleOpenItem(item)
+                        }
+                      }}
                     >
                       <span className={cx('aa-notif-row-dot', !item.read && 'is-on', item.urgent && 'is-urgent')} aria-hidden />
                       <div className="aa-notif-row-content">
@@ -460,10 +502,24 @@ export function TopBarNotifications({
                           {item.meta && <span className="aa-notif-meta clamp-1">{item.meta}</span>}
                           {when && <span className="aa-notif-time">{when}</span>}
                         </div>
-                        <div className="aa-notif-title clamp-2">{item.title}</div>
-                        {item.body && <div className="aa-notif-snippet clamp-2">{item.body}</div>}
+                        <div className="aa-notif-title clamp-2">
+                          <PlainTextWithLinks
+                            text={item.richTitle ?? item.title}
+                            onOpenDoc={(docPath) => handleOpenDoc(item, docPath)}
+                            onOpenUrl={openExternal}
+                          />
+                        </div>
+                        {item.body && (
+                          <div className="aa-notif-snippet clamp-2">
+                            <PlainTextWithLinks
+                              text={item.richBody ?? item.body}
+                              onOpenDoc={(docPath) => handleOpenDoc(item, docPath)}
+                              onOpenUrl={openExternal}
+                            />
+                          </div>
+                        )}
                       </div>
-                    </button>
+                    </div>
                     {!item.read && (
                       <button
                         type="button"

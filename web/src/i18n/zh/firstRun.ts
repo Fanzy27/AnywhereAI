@@ -216,4 +216,5 @@ export default {
   "first.server.codeHint": "可选：如果要让这台电脑作为执行设备在线，请填入从已连设备「设置 › 设备 › 添加设备」生成的配对码。",
   "first.server.allowHttpConfirm": "我确认这是受信任的局域网/专网地址，允许使用未加密 HTTP 连接（公网强烈建议改用 HTTPS 或 SSH 隧道）",
   "first.server.okVerified": "连通性已验证：{url} · 延迟 {ms}ms · {n} 台设备 · {m} 篇文档",
+  "first.local.agentBtn": "让 AI 助手帮我配置本地版",
 }

@@ -50,6 +50,16 @@ export interface QuietDecision {
   windowActive: boolean
 }
 
+export const ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS = 4
+export const ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS = 1
+export const ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS = 24
+
+export function clampAcceptanceReplyTimeoutHours(raw: unknown, fallback = ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS): number {
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS, Math.max(ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS, Math.round(n)))
+}
+
 export interface ProactivityData {
   enabled: boolean
   timezone: string
@@ -60,6 +70,7 @@ export interface ProactivityData {
   quietHours: QuietHoursConfig
   maxWakesPerDay: number
   maxModelTurnsPerDay: number
+  acceptanceReplyTimeoutHours: number
   kinds: Record<string, KindRule>
   briefs: ProactivityBriefs
   updatedAt: number
@@ -120,6 +131,7 @@ const DEFAULTS: ProactivityData = {
   quietHours: { ...DEFAULT_QUIET_HOURS, categories: { ...DEFAULT_QUIET_CATEGORIES } },
   maxWakesPerDay: 60,
   maxModelTurnsPerDay: 30,
+  acceptanceReplyTimeoutHours: ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS,
   kinds: DEFAULT_KINDS,
   briefs: {
     morning: { enabled: true, time: '08:30' },
@@ -147,6 +159,7 @@ const APPROVAL_QUIET_KINDS = new Set([
   'approval_waiting',
   'task_review',
   'acceptance_decided',
+  'acceptance_stale',
 ])
 
 const URGENT_QUIET_KINDS = new Set([
@@ -375,6 +388,10 @@ export class ProactivitySettings {
       quietHours,
       maxWakesPerDay: Number(row['max_wakes_per_day'] ?? DEFAULTS.maxWakesPerDay),
       maxModelTurnsPerDay: Number(row['max_model_turns_per_day'] ?? DEFAULTS.maxModelTurnsPerDay),
+      acceptanceReplyTimeoutHours: clampAcceptanceReplyTimeoutHours(
+        row['acceptance_reply_timeout_hours'],
+        DEFAULTS.acceptanceReplyTimeoutHours,
+      ),
       kinds: { ...DEFAULT_KINDS, ...rawKinds },
       briefs: { ...DEFAULTS.briefs, ...((row['briefs'] ?? {}) as ProactivityBriefs) },
       updatedAt: Number(row['updated_at'] ?? 0),
@@ -428,13 +445,16 @@ export class ProactivitySettings {
       quietHours: nextQuietHours,
       ...(patch.maxWakesPerDay !== undefined ? { maxWakesPerDay: patch.maxWakesPerDay } : {}),
       ...(patch.maxModelTurnsPerDay !== undefined ? { maxModelTurnsPerDay: patch.maxModelTurnsPerDay } : {}),
+      acceptanceReplyTimeoutHours: patch.acceptanceReplyTimeoutHours !== undefined
+        ? clampAcceptanceReplyTimeoutHours(patch.acceptanceReplyTimeoutHours, cur.acceptanceReplyTimeoutHours)
+        : cur.acceptanceReplyTimeoutHours,
       kinds: { ...cur.kinds, ...(patch.kinds ?? {}) },
       briefs: { ...cur.briefs, ...(patch.briefs ?? {}) },
       updatedAt: this.now(),
     }
     await this.db.query(
-      `INSERT INTO proactivity_settings(id,enabled,timezone,quiet_enabled,quiet_start,quiet_end,quiet_min_priority,quiet_policy,max_wakes_per_day,max_model_turns_per_day,kinds,briefs,updated_at)
-       VALUES('default',$1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::jsonb,$11::jsonb,$12)
+      `INSERT INTO proactivity_settings(id,enabled,timezone,quiet_enabled,quiet_start,quiet_end,quiet_min_priority,quiet_policy,max_wakes_per_day,max_model_turns_per_day,acceptance_reply_timeout_hours,kinds,briefs,updated_at)
+       VALUES('default',$1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12::jsonb,$13)
        ON CONFLICT (id) DO UPDATE SET
          enabled=EXCLUDED.enabled,
          timezone=EXCLUDED.timezone,
@@ -445,6 +465,7 @@ export class ProactivitySettings {
          quiet_policy=EXCLUDED.quiet_policy,
          max_wakes_per_day=EXCLUDED.max_wakes_per_day,
          max_model_turns_per_day=EXCLUDED.max_model_turns_per_day,
+         acceptance_reply_timeout_hours=EXCLUDED.acceptance_reply_timeout_hours,
          kinds=EXCLUDED.kinds,
          briefs=EXCLUDED.briefs,
          updated_at=EXCLUDED.updated_at`,
@@ -458,6 +479,7 @@ export class ProactivitySettings {
         JSON.stringify(quietPolicyJson),
         next.maxWakesPerDay,
         next.maxModelTurnsPerDay,
+        next.acceptanceReplyTimeoutHours,
         JSON.stringify(next.kinds),
         JSON.stringify(next.briefs),
         next.updatedAt,

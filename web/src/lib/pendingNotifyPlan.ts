@@ -4,7 +4,7 @@
  */
 import type { TFn } from './i18n'
 import { inboxItemKey, type InboxPending } from './api/inbox'
-import { candidateCardsOf, type ExtractionInboxData } from './api/extraction'
+import { candidateCardsOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './api/extraction'
 
 export const SEEN_KEY = 'aa.pending.seen'
 export type SeenMap = Record<string, number>
@@ -43,21 +43,23 @@ export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): Ex
   const out: ExtNotice[] = []
   for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title })
   for (const a of data.acceptances) {
+    // Waiting-on-assistant cards are inactive; stale cards notify via the dedicated server `acceptance_stale` row.
+    if (!isAcceptanceActiveForUser(a) || isAcceptanceStaleNoReply(a)) continue
     const baseKey = `ext:acc:${a.id}`
     const isBlocker = a.cardKind === 'blocker'
     const baseTitle = (a.title ?? a.actionNeeded ?? a.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
-    if (seen[baseKey] === undefined) {
-      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle })
-    } else if (a.replies && a.replies.length > 0) {
-      const lastAgentReply = [...a.replies].reverse().find((r) => r.by === 'agent')
-      if (lastAgentReply) {
-        const repKey = `ext:acc:${a.id}:rep:${lastAgentReply.id}`
-        if (seen[repKey] === undefined) {
-          const owner = a.ownerName?.trim() || 'Anywhere'
-          const preview = lastAgentReply.text.replace(/\s+/g, ' ').trim().slice(0, 60)
-          out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle })
-        }
+    const lastAgentReply = a.replies && a.replies.length > 0
+      ? [...a.replies].reverse().find((r) => r.by === 'agent')
+      : undefined
+    if (lastAgentReply) {
+      const repKey = `ext:acc:${a.id}:rep:${lastAgentReply.id}`
+      if (seen[repKey] === undefined) {
+        const owner = a.ownerName?.trim() || 'Anywhere'
+        const preview = lastAgentReply.text.replace(/\s+/g, ' ').trim().slice(0, 60)
+        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle })
       }
+    } else if (seen[baseKey] === undefined) {
+      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle })
     }
   }
   for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title })

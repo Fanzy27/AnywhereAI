@@ -9,6 +9,8 @@ import { usePrefs } from './pages/settings/prefs'
 import { useT } from './lib/i18n'
 import { Button } from './ui'
 import { ReportWorkerDrawer } from './features/reports/ReportWorkerDrawer'
+import { consumeNativeDeepLink, onNativeDeepLink } from './lib/native'
+import { extractConnectCodeFromUrl, setPendingConnectCode } from './lib/api/join'
 
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
@@ -49,6 +51,20 @@ export function App() {
     }
     go(target)
   }, [go])
+
+  // Handle `anywhereai://connect?url=...&code=...` deep links sent by Electron desktop shell (e.g. from external AI Agents or installer).
+  useEffect(() => {
+    const handleLink = (rawUrl: string | null) => {
+      if (!rawUrl) return
+      const code = extractConnectCodeFromUrl(rawUrl)
+      if (!code) return
+      setSetupPaused(false)
+      setPendingConnectCode(code)
+      if (prefs.onboardingDone) go('settings', 'server')
+    }
+    void consumeNativeDeepLink().then(handleLink)
+    return onNativeDeepLink(handleLink)
+  }, [prefs.onboardingDone, go])
 
   // Reconcile the slot list with the route: reuse the page's slot (keeping its state), else mount a new one, then evict.
   useEffect(() => {

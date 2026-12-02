@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <style>html,body{margin:0;padding:0;background:#fff;overscroll-behavior:contain;}</style>
+</head>
+<body>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var sid = params.get('sid') || '';
+  var rendered = false;
+
+  function applyZoom(z) {
+    if (typeof z !== 'number' || !isFinite(z) || z <= 0) return;
+    var clamped = Math.max(0.5, Math.min(2.5, z));
+    try {
+      document.documentElement.style.zoom = String(clamped);
+    } catch (_) {}
+  }
+
+  function installZoomListener() {
+    window.addEventListener('message', function (ev) {
+      if (ev.source !== window.parent) return;
+      var data = ev.data;
+      if (!data || typeof data !== 'object' || data.sid !== sid) return;
+      if (data.type === 'aa-html-sandbox:zoom') {
+        applyZoom(data.zoom);
+      }
+    });
+  }
+
+  window.addEventListener('message', function onInit(ev) {
+    if (ev.source !== window.parent) return;
+    var data = ev.data;
+    if (!data || typeof data !== 'object' || data.sid !== sid) return;
+    if (data.type === 'aa-html-sandbox:zoom') {
+      applyZoom(data.zoom);
+      return;
+    }
+    if (data.type === 'aa-html-sandbox:render' && typeof data.html === 'string' && !rendered) {
+      rendered = true;
+      window.removeEventListener('message', onInit);
+      document.open();
+      document.write(data.html);
+      document.close();
+      // `document.open()` clears window event listeners per HTML spec, so re-attach zoom bridge afterwards.
+      installZoomListener();
+      if (typeof data.zoom === 'number' && data.zoom !== 1) {
+        applyZoom(data.zoom);
+      }
+      try {
+        window.parent.postMessage({ type: 'aa-html-sandbox:rendered', sid: sid }, '*');
+      } catch (_) {}
+    }
+  });
+
+  try {
+    window.parent.postMessage({ type: 'aa-html-sandbox:ready', sid: sid }, '*');
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@ import { getHub } from '../../lib/api/hub'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { loadDraftBlob } from './draftBlobStore'
+import { PlainTextWithLinks } from './PlainTextWithLinks'
 
 export interface PendingSend { text: string; at: number; attachments?: UserAttachment[] }
 
@@ -114,7 +115,7 @@ export const OptimisticBubble = memo(function OptimisticBubble({ text, attachmen
             {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
           </div>
         ) : null}
-        {text}
+        {text ? <PlainTextWithLinks text={text} /> : null}
       </UserMessageBubble>
     </div>
   )
@@ -132,7 +133,7 @@ export function OptimisticSend({ text, attachments, at, showHeader = true, showB
                 {attachments.map((a) => <OptimisticAttachmentChip key={a.id} a={a} />)}
               </div>
             ) : null}
-            {text}
+            {text ? <PlainTextWithLinks text={text} /> : null}
           </UserMessageBubble>
         </div>
       )}

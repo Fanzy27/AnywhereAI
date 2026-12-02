@@ -54,6 +54,10 @@ export interface MobileInboxCardItem {
   dueText?: string
   hasNewAgentReply?: boolean
   highRisk?: boolean
+  /** True when the user replied and the card is waiting for the assistant (excluded from active counts & alerts). */
+  waitingAgent?: boolean
+  /** True when a waiting card timed out with no assistant reply and was re-activated once. */
+  staleNoReply?: boolean
 }
 
 export interface MobileInboxGroup {
@@ -85,11 +89,31 @@ export function formatCompactSource(projectName?: string, ownerName?: string): s
   return `${proj} · ${owner}`
 }
 
-/** Blocking items first, then newest timestamp descending (stable on ties). */
+/** Partition mobile inbox items into active items needing user action vs waiting-on-assistant items. */
+export function splitActiveAndWaitingMobileItems(items: readonly MobileInboxCardItem[]): {
+  active: MobileInboxCardItem[]
+  waiting: MobileInboxCardItem[]
+} {
+  const active: MobileInboxCardItem[] = []
+  const waiting: MobileInboxCardItem[] = []
+  for (const it of items) {
+    if (it.waitingAgent) waiting.push(it)
+    else active.push(it)
+  }
+  return {
+    active,
+    waiting: sortMobileInboxByTime(waiting),
+  }
+}
+
+/** Active items before waiting-on-assistant items; blocking first, then newest timestamp descending (stable on ties). */
 export function sortMobileInboxItems(items: readonly MobileInboxCardItem[]): MobileInboxCardItem[] {
   return items
     .map((item, idx) => ({ item, idx }))
     .sort((a, b) => {
+      const aw = a.item.waitingAgent ? 1 : 0
+      const bw = b.item.waitingAgent ? 1 : 0
+      if (aw !== bw) return aw - bw
       if (a.item.blocking !== b.item.blocking) return a.item.blocking ? -1 : 1
       if (a.item.sortTs !== b.item.sortTs) return b.item.sortTs - a.item.sortTs
       return a.idx - b.idx
@@ -122,7 +146,14 @@ export function countMobileInboxFilters(items: readonly MobileInboxCardItem[]) {
   let candidates = 0
   let blocking = 0
   let eligible = 0
+  let waiting = 0
+  let activeAll = 0
   for (const it of items) {
+    if (it.waitingAgent) {
+      waiting++
+      continue
+    }
+    activeAll++
     if (it.group === 'decisions') decisions++
     else if (it.group === 'acceptances') acceptances++
     else if (it.group === 'proposals') proposals++
@@ -131,13 +162,14 @@ export function countMobileInboxFilters(items: readonly MobileInboxCardItem[]) {
     if (it.batchEligible) eligible++
   }
   return {
-    all: items.length,
+    all: activeAll,
     decisions,
     acceptances,
     proposals,
     candidates,
     blocking,
     eligible,
+    waiting,
   }
 }
 
@@ -202,20 +234,24 @@ export function groupMobileInboxByType(
   return out
 }
 
-/** Mutually exclusive split for Scheme D: blocking items on the top horizontal rail, non-blocking below. */
+/** Mutually exclusive split for Scheme D: active blocking on the top rail, active non-blocking below, waiting-on-assistant separated. */
 export function splitFocusItems(items: readonly MobileInboxCardItem[]): {
   urgent: MobileInboxCardItem[]
   rest: MobileInboxCardItem[]
+  waiting: MobileInboxCardItem[]
 } {
   const urgent: MobileInboxCardItem[] = []
   const rest: MobileInboxCardItem[] = []
+  const waiting: MobileInboxCardItem[] = []
   for (const it of items) {
-    if (it.blocking) urgent.push(it)
+    if (it.waitingAgent) waiting.push(it)
+    else if (it.blocking) urgent.push(it)
     else rest.push(it)
   }
   return {
     urgent: sortMobileInboxByTime(urgent),
     rest: sortMobileInboxByTime(rest),
+    waiting: sortMobileInboxByTime(waiting),
   }
 }
 
@@ -266,4 +302,30 @@ export function resolveNextAfterRemoval(opts: {
     }
   }
   return { nextKey: null, clearedGroup: null }
+}
+
+/**
+ * Mobile acceptance detail ordering: newest replies first (descending `createdAt`, breaking ties by
+ * reverse append order so later entries stay on top). Never mutates the input array.
+ */
+export function orderAcceptanceRepliesForMobile<T extends { createdAt: number }>(replies: readonly T[]): T[] {
+  return replies
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const ta = Number.isFinite(a.item.createdAt) ? a.item.createdAt : 0
+      const tb = Number.isFinite(b.item.createdAt) ? b.item.createdAt : 0
+      if (ta !== tb) return tb - ta
+      return b.idx - a.idx
+    })
+    .map((x) => x.item)
+}
+
+/**
+ * Mobile acceptance detail ordering: deliverable attachments (files / HTML docs / links / images)
+ * are appended chronologically by agents, so reversing surfaces the latest deliverable first.
+ * Never mutates the input array.
+ */
+export function orderAttachmentsNewestFirst<T>(items: readonly T[]): T[] {
+  if (items.length <= 1) return [...items]
+  return [...items].reverse()
 }

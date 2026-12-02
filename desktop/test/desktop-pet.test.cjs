@@ -6,6 +6,7 @@ const assert = require('node:assert/strict')
 const {
   resolvePetDock,
   computePetWindowBounds,
+  isCursorInPetZone,
   normalizePetConfig,
   sanitizePetSnapshot,
   sanitizePetAction,
@@ -32,7 +33,7 @@ test('resolvePetDock snaps cleanly to bottom, left, right bezels and keeps free 
   assert.equal(f.anchorY, 360)
 })
 
-test('computePetWindowBounds keeps cat pixel-locked across idle, persistent alert, and Spotlight modes', () => {
+test('computePetWindowBounds keeps cat pixel-locked across idle, persistent alert, and Scheme A panel modes', () => {
   const cases = [
     { dock: 'bottom', anchorX: 1120, anchorY: WA.y + WA.height },
     { dock: 'bottom', anchorX: 90, anchorY: WA.y + WA.height }, // near left corner
@@ -45,14 +46,14 @@ test('computePetWindowBounds keeps cat pixel-locked across idle, persistent aler
   for (const c of cases) {
     const idle = computePetWindowBounds({ ...c, wa: WA, viewMode: 'idle' })
     const alert = computePetWindowBounds({ ...c, wa: WA, viewMode: 'alert' })
-    const spot = computePetWindowBounds({ ...c, wa: WA, viewMode: 'spotlight' })
+    const panel = computePetWindowBounds({ ...c, wa: WA, viewMode: 'panel' })
 
-    // Minimal idle footprint check
+    // Minimal snug idle footprint check (so Finder behind the cat stays unobstructed!)
     if (c.dock === 'bottom') {
-      assert.ok(idle.bounds.width <= 160 && idle.bounds.height <= 112, 'idle bottom footprint stays ultra-compact')
+      assert.ok(idle.bounds.width <= 132 && idle.bounds.height <= 88, 'idle bottom footprint hugs cat snugly')
     }
 
-    for (const [label, lay] of [['idle', idle], ['alert', alert], ['spotlight', spot]]) {
+    for (const [label, lay] of [['idle', idle], ['alert', alert], ['panel', panel]]) {
       assert.equal(lay.bounds.x + lay.localX, lay.anchorX, `${label} X pixel-lock for ${c.dock}`)
       assert.equal(lay.bounds.y + lay.localY, lay.anchorY, `${label} Y pixel-lock for ${c.dock}`)
       assert.equal(lay.anchorX, idle.anchorX, `${label} anchorX preserved for ${c.dock}`)
@@ -63,11 +64,26 @@ test('computePetWindowBounds keeps cat pixel-locked across idle, persistent aler
     }
   }
 
-  const nearTop = computePetWindowBounds({ dock: 'free', anchorX: 680, anchorY: 130, wa: WA, viewMode: 'spotlight' })
+  const nearTop = computePetWindowBounds({ dock: 'free', anchorX: 680, anchorY: 130, wa: WA, viewMode: 'panel' })
   assert.equal(nearTop.panelSide, 'below')
 })
 
-test('normalizePetConfig, sanitizePetAction (including chatAnywhere attachments) and sanitizePetSnapshot validate strictly', () => {
+test('isCursorInPetZone catches Finder drags over both cat and persistent alert card while passing transparent corners', () => {
+  const alertLayout = computePetWindowBounds({ dock: 'bottom', anchorX: 1120, anchorY: WA.y + WA.height, wa: WA, viewMode: 'alert' })
+
+  // Over the Q-cat itself
+  assert.equal(isCursorInPetZone({ x: 1120, y: WA.y + WA.height - 25 }, alertLayout), true)
+  // Over the persistent alert card directly above the cat
+  assert.equal(isCursorInPetZone({ x: 1120, y: alertLayout.bounds.y + 60 }, alertLayout), true)
+  // Far outside in Finder window -> click-through
+  assert.equal(isCursorInPetZone({ x: 300, y: 300 }, alertLayout), false)
+
+  // Idle & panel modes snugly bound interactive surfaces so Finder drops always hit
+  const idleLayout = computePetWindowBounds({ dock: 'bottom', anchorX: 1120, anchorY: WA.y + WA.height, wa: WA, viewMode: 'idle' })
+  assert.equal(isCursorInPetZone({ x: 1120, y: WA.y + WA.height - 20 }, idleLayout), true)
+})
+
+test('normalizePetConfig, sanitizePetAction (including chatAnywhere attachments) and sanitizePetSnapshot exclude agent-reply alerts', () => {
   const cfg = normalizePetConfig({ enabled: true, dock: 'bogus', scale: 'huge', anchorX: 500.4 })
   assert.equal(cfg.enabled, true)
   assert.equal(cfg.dock, 'bottom')
@@ -83,7 +99,6 @@ test('normalizePetConfig, sanitizePetAction (including chatAnywhere attachments)
   })
   assert.equal(sanitizePetAction({ type: 'addTodo', text: '   ' }), null)
 
-  // chatAnywhere: accepts attachment-only send and strips invalid base64
   assert.equal(sanitizePetAction({ type: 'chatAnywhere', text: '   ', attachments: [] }), null)
   const chatWithAtt = sanitizePetAction({
     type: 'chatAnywhere',
@@ -105,7 +120,7 @@ test('normalizePetConfig, sanitizePetAction (including chatAnywhere attachments)
     petMood: 'hacked',
     waiting: [{ id: '1', kind: 'approval', title: 'Run build' }],
     chiefMessages: [{ id: 'm1', role: 'agent', text: 'Fixed it', streaming: true, at: 100 }],
-    incomingMessages: [{ id: 'inc1', sessionId: 's_chief', agentName: 'Anywhere', text: 'Done!', at: 200, isChief: true }],
+    incomingMessages: [{ id: 'inc1', text: 'Should be stripped' }],
   })
   assert.equal(snap.lang, 'en')
   assert.equal(snap.theme, 'dark')
@@ -113,6 +128,5 @@ test('normalizePetConfig, sanitizePetAction (including chatAnywhere attachments)
   assert.equal(snap.waiting.length, 1)
   assert.equal(snap.chiefMessages.length, 1)
   assert.equal(snap.chiefMessages[0].streaming, true)
-  assert.equal(snap.incomingMessages.length, 1)
-  assert.equal(snap.incomingMessages[0].isChief, true)
+  assert.equal('incomingMessages' in snap, false)
 })

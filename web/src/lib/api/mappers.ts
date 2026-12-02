@@ -9,7 +9,7 @@ import type {
 } from '../../data/types'
 import type { AgentDeliveryCapabilities, AgentModeDecl, AskMode, BackgroundTaskSummary, DeliveryMode, SessionMeta, SlashCommandDecl, WorkingMode } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
-import { candidateCardsOf, failedTaskCandidatesOf, type ExtractionInboxData } from './extraction'
+import { candidateCardsOf, failedTaskCandidatesOf, isAcceptanceActiveForUser, isAcceptanceStaleNoReply, type ExtractionInboxData } from './extraction'
 import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
 
 const PLATFORMS: readonly Platform[] = ['macos', 'windows', 'linux', 'android', 'ios', 'web']
@@ -296,7 +296,7 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
       agentId,
     })
   }
-  for (const a of ext.acceptances.filter((x) => x.cardKind === 'blocker')) {
+  for (const a of ext.acceptances.filter((x) => x.cardKind === 'blocker' && isAcceptanceActiveForUser(x))) {
     const at = iso(a.createdAt || 0)
     out.push({
       id: `acc:${a.id}`,
@@ -348,12 +348,12 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
       agentId: '',
     })
   }
-  for (const a of ext.acceptances.filter((x) => x.cardKind !== 'blocker')) {
+  for (const a of ext.acceptances.filter((x) => x.cardKind !== 'blocker' && isAcceptanceActiveForUser(x))) {
     const at = iso(a.createdAt || 0)
     out.push({
       id: `acc:${a.id}`,
       kind: 'confirm',
-      urgency: 'pending',
+      urgency: isAcceptanceStaleNoReply(a) ? 'blocking' : 'pending',
       title: a.title?.trim() || a.summary?.trim() || a.proposalId || a.id,
       why: a.context?.trim() || a.summary?.trim() || '',
       impact: a.criteria ?? [],

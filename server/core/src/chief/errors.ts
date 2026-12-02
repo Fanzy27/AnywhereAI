@@ -19,7 +19,12 @@ const HINTS: Partial<Record<string, string>> = {
 
 export function toToolError(e: unknown, extra: { hint?: string; details?: JsonValue } = {}): AgentToolError {
   if (e instanceof ProtocolError) {
-    const hint = extra.hint ?? HINTS[e.code]
+    const detailHint = e.details && typeof e.details === 'object' && !Array.isArray(e.details)
+      && typeof (e.details as Record<string, unknown>)['hint'] === 'string'
+      && String((e.details as Record<string, unknown>)['hint']).trim() !== ''
+      ? String((e.details as Record<string, unknown>)['hint']).trim().slice(0, 1_000)
+      : undefined
+    const hint = extra.hint ?? detailHint ?? HINTS[e.code]
     const details = extra.details ?? e.details
     return { ok: false, code: e.code, message: e.message, retryable: isRetryable(e.code), ...(hint ? { hint } : {}), ...(details !== undefined ? { details } : {}) }
   }

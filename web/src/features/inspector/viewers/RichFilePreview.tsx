@@ -14,13 +14,15 @@
  * - Code & Plain Text (`CodeBlock` with line numbers, wrap toggle, and line highlight/scroll when opened at `:line`)
  * - Non-previewable Binaries (metadata card + Download)
  */
-import { Suspense, lazy, useEffect, useMemo, useRef } from 'react'
+import { Suspense, lazy, memo, useEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent } from 'react'
 import { Loader2 } from 'lucide-react'
 import { CodeBlock, MarkdownDelegateProvider, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { useT } from '../../../lib/i18n'
 import { dirnameOfPath, normalizeMarkdownFileLinks, resolveChatFilePath } from '../../chat/fileLinks'
 import { normalizeMarkdownBareUrls } from '../../chat/urlLinks'
+import { docPathFromHref, encodeInternalMarkdownLinks, linkifyDocRefs, workerSessionFromHref } from '../../chat/wikilinks'
+import { openWorkerDrawer } from '../../../lib/api/reports'
 import { isBinaryText } from '../model'
 import { classifyFileKind, hasSourceToggle, type ViewerKind } from './fileKind'
 import type { PdfRangeSource } from './PdfViewer'
@@ -122,7 +124,7 @@ function CodePreviewWithLine({
   )
 }
 
-export function RichFilePreview({
+export const RichFilePreview = memo(function RichFilePreview({
   path,
   text,
   eof,
@@ -243,7 +245,8 @@ export function RichFilePreview({
 
   if (effectiveKind === 'markdown') {
     const clipped = truncated || text.length > MAX_CODE_PREVIEW
-    const shown = normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(text.length > MAX_CODE_PREVIEW ? text.slice(0, MAX_CODE_PREVIEW) : text))
+    const rawShown = text.length > MAX_CODE_PREVIEW ? text.slice(0, MAX_CODE_PREVIEW) : text
+    const shown = normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(rawShown))))
     const baseDir = dirnameOfPath(path)
     const handleMdOpenFile = onOpenLinkedFile
       ? (targetPath: string, options?: { line?: number }) => {
@@ -251,8 +254,26 @@ export function RichFilePreview({
           onOpenLinkedFile({ path: resolved.path, ...(options?.line ?? resolved.line ? { line: options?.line ?? resolved.line } : {}) })
         }
       : undefined
+    const handleMdClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented) return
+      const anchor = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+      const href = anchor?.getAttribute('href') ?? null
+      if (!href) return
+      const workerId = workerSessionFromHref(href)
+      if (workerId !== undefined) {
+        e.preventDefault()
+        openWorkerDrawer(workerId, { title: anchor?.textContent?.trim() || undefined })
+        return
+      }
+      const docPath = docPathFromHref(href)
+      if (docPath !== undefined) {
+        e.preventDefault()
+        const encoded = docPath.split('/').map((s) => encodeURIComponent(s)).join('/')
+        window.location.hash = `#/docs/${encoded}`
+      }
+    }
     return (
-      <div className="cx-file-md orca-fe-md" data-preview="markdown">
+      <div className="cx-file-md orca-fe-md" data-preview="markdown" onClick={handleMdClick}>
         <MarkdownDelegateProvider openFile={handleMdOpenFile} openExternalLink={onOpenExternalUrl}>
           <MarkdownText text={shown} streaming={!eof} labels={labels} />
         </MarkdownDelegateProvider>
@@ -271,4 +292,4 @@ export function RichFilePreview({
       truncated={truncated}
     />
   )
-}
+})

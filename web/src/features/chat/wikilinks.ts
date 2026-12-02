@@ -5,24 +5,41 @@
  * 2. Map internal runtime notice codes and hub event names to human-friendly i18n keys.
  */
 
-const SAFE_DOC_PATH = /^[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-./ \u4e00-\u9fff]{0,160}$/
+import { splitTextUrls } from './urlLinks.ts'
+
+const SAFE_DOC_PATH = /^[A-Za-z0-9_\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af][A-Za-z0-9_\-./ ()@+,&\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]{0,240}$/
 const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{3,120}$/
+const WIKILINK_RE = /\[\[([^\]|\uFF5C\n]+?)(?:\\?[|\uFF5C]([^\]\n]+?))?\]\]/g
 
 function isSafeWorkerSessionId(id: string): boolean {
   return SAFE_WORKER_SESSION_ID.test(id) && !id.includes('..')
 }
 
-function normalizeDocTarget(raw: string): string | undefined {
+export function normalizeDocTarget(raw: string): string | undefined {
   const hashIdx = raw.indexOf('#')
   const withoutFrag = hashIdx > 0 ? raw.slice(0, hashIdx) : raw
-  const trimmed = withoutFrag.trim().replace(/^\/+/, '')
-  if (!trimmed || trimmed.includes('..') || trimmed.includes('://') || !SAFE_DOC_PATH.test(trimmed)) return undefined
+  const trimmed = withoutFrag
+    .trim()
+    .replace(/\\+$/, '')
+    .trim()
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+  if (
+    !trimmed
+    || trimmed.includes('..')
+    || trimmed.includes('://')
+    || trimmed.includes('\\')
+    || !SAFE_DOC_PATH.test(trimmed)
+  ) {
+    return undefined
+  }
   if (trimmed === 'AGENTS.md' || trimmed.endsWith('/AGENTS.md')) return trimmed
   return trimmed.endsWith('.md') ? trimmed.slice(0, -3) : trimmed
 }
 
-function normalizeWorkerTarget(raw: string): string | undefined {
-  const trimmed = raw.trim()
+export function normalizeWorkerTarget(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\\+$/, '').trim()
   const match = /^worker[:：](.*)$/.exec(trimmed)
   if (!match) return undefined
   const id = match[1]!.trim()
@@ -38,8 +55,16 @@ function encodeDocHash(path: string): string {
   return '#/docs/' + path.split('/').map((s) => encodeURIComponent(s)).join('/')
 }
 
+export function encodeDocHref(path: string): string {
+  return 'aa-doc:' + path.split('/').map((s) => encodeURIComponent(s)).join('/')
+}
+
 function encodeWorkerHash(sessionId: string): string {
   return '#/worker-session/' + encodeURIComponent(sessionId)
+}
+
+export function encodeWorkerHref(sessionId: string): string {
+  return 'aa-worker:' + encodeURIComponent(sessionId)
 }
 
 /** Replace `[[path|title]]`, `[[path]]`, and `[[worker:<sessionId>|label]]` outside code fences/spans with Markdown links. */
@@ -55,7 +80,7 @@ export function linkifyDocRefs(text: string): string {
       return inlineParts
         .map((seg, i) => {
           if (i % 2 === 1 || !seg.includes('[[')) return seg
-          return seg.replace(/\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g, (full, rawTarget: string, rawLabel?: string) => {
+          return seg.replace(WIKILINK_RE, (full, rawTarget: string, rawLabel?: string) => {
             const workerId = normalizeWorkerTarget(rawTarget)
             if (workerId !== undefined) {
               const label = (rawLabel?.trim() || '查看工作过程').replace(/[[\]]/g, '')
@@ -70,6 +95,103 @@ export function linkifyDocRefs(text: string): string {
         .join('')
     })
     .join('')
+}
+
+export type PlainTextToken =
+  | { kind: 'text'; value: string }
+  | { kind: 'url'; href: string; label: string }
+  | { kind: 'doc'; path: string; href: string; label: string }
+  | { kind: 'worker'; sessionId: string; href: string; label: string }
+
+function pushTextWithUrls(out: PlainTextToken[], text: string): void {
+  if (!text) return
+  for (const seg of splitTextUrls(text)) {
+    if (seg.kind === 'url') {
+      out.push(seg)
+    } else if (seg.value) {
+      const prev = out[out.length - 1]
+      if (prev && prev.kind === 'text') prev.value += seg.value
+      else out.push({ kind: 'text', value: seg.value })
+    }
+  }
+}
+
+/**
+ * Split plain text (user bubbles, automated hub events, acceptance user replies) into literal text runs,
+ * clickable HTTP(S) URLs, `[[doc|label]]` vault links, and `[[worker:id|label]]` trace links while preserving
+ * fenced and inline code spans verbatim.
+ */
+export function splitPlainTextTokens(text: string): PlainTextToken[] {
+  if (!text) return [{ kind: 'text', value: '' }]
+  const hasWiki = text.includes('[[')
+  const hasUrl = /https?:\/\//i.test(text)
+  if (!hasWiki && !hasUrl) return [{ kind: 'text', value: text }]
+
+  const out: PlainTextToken[] = []
+  const fenceParts = text.split(/(```[\s\S]*?```)/g)
+  for (let fi = 0; fi < fenceParts.length; fi++) {
+    const fpart = fenceParts[fi]!
+    if (!fpart) continue
+    if (fi % 2 === 1) {
+      const prev = out[out.length - 1]
+      if (prev && prev.kind === 'text') prev.value += fpart
+      else out.push({ kind: 'text', value: fpart })
+      continue
+    }
+    const inlineParts = fpart.split(/(`[^`\n]+`)/g)
+    for (let ii = 0; ii < inlineParts.length; ii++) {
+      const seg = inlineParts[ii]!
+      if (!seg) continue
+      if (ii % 2 === 1) {
+        const prev = out[out.length - 1]
+        if (prev && prev.kind === 'text') prev.value += seg
+        else out.push({ kind: 'text', value: seg })
+        continue
+      }
+      if (!seg.includes('[[')) {
+        pushTextWithUrls(out, seg)
+        continue
+      }
+      let last = 0
+      WIKILINK_RE.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = WIKILINK_RE.exec(seg)) !== null) {
+        const start = m.index
+        const full = m[0]
+        const rawTarget = m[1]!
+        const rawLabel = m[2]
+        const workerId = normalizeWorkerTarget(rawTarget)
+        if (workerId !== undefined) {
+          if (start > last) pushTextWithUrls(out, seg.slice(last, start))
+          const label = (rawLabel?.trim() || '查看工作过程').replace(/[[\]]/g, '')
+          out.push({ kind: 'worker', sessionId: workerId, href: encodeWorkerHref(workerId), label })
+          last = start + full.length
+          continue
+        }
+        const docPath = normalizeDocTarget(rawTarget)
+        if (docPath !== undefined) {
+          if (start > last) pushTextWithUrls(out, seg.slice(last, start))
+          const label = (rawLabel?.trim() || defaultDocLabel(docPath)).replace(/[[\]]/g, '')
+          out.push({ kind: 'doc', path: docPath, href: encodeDocHref(docPath), label })
+          last = start + full.length
+        }
+      }
+      if (last < seg.length) pushTextWithUrls(out, seg.slice(last))
+    }
+  }
+  return out.length > 0 ? out : [{ kind: 'text', value: text }]
+}
+
+/** Replace `[[path|label]]`, `[[path]]`, and `[[worker:id|label]]` with clean human labels for single-line previews. */
+export function stripWikilinksForPreview(text: string): string {
+  if (!text.includes('[[')) return text
+  return text.replace(WIKILINK_RE, (full, rawTarget: string, rawLabel?: string) => {
+    const workerId = normalizeWorkerTarget(rawTarget)
+    if (workerId !== undefined) return rawLabel?.trim() || '查看工作过程'
+    const docPath = normalizeDocTarget(rawTarget)
+    if (docPath !== undefined) return rawLabel?.trim() || defaultDocLabel(docPath)
+    return full
+  })
 }
 
 /**

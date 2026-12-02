@@ -1,0 +1,437 @@
+/* Plan 2 Feature Guide — Scenario Picker + Live Multi-Page In-Place Spotlight */
+
+.fg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 620;
+  pointer-events: none;
+}
+
+/* 1-Card Scenario Picker Modal */
+.fg-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 640;
+  background: rgba(16, 16, 18, 0.36);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  pointer-events: auto;
+  animation: fgFade 160ms var(--ease);
+}
+
+:root[data-theme="dark"] .fg-picker-backdrop {
+  background: rgba(0, 0, 0, 0.58);
+}
+
+.fg-picker-card {
+  width: 100%;
+  max-width: 468px;
+  background: var(--surface-float);
+  border: 1px solid var(--line-strong);
+  border-radius: 20px;
+  padding: 22px 20px 16px;
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+}
+
+.fg-pk-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.fg-pk-logo {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: #f6f2ea;
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: #1c1f26;
+}
+
+.fg-pk-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: var(--fw-strong);
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.fg-pk-sub {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.fg-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-bottom: 14px;
+}
+
+.fg-pick-btn {
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 12px 13px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color var(--t-micro) var(--ease), background var(--t-micro) var(--ease), transform var(--t-micro) var(--ease);
+}
+
+.fg-pick-btn:hover {
+  border-color: color-mix(in srgb, var(--terra) 42%, transparent);
+  background: var(--surface-2);
+  transform: translateY(-1px);
+}
+
+.fg-pick-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.fg-pick-ic {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  background: var(--surface-float);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+}
+
+.fg-pick-btn.is-featured .fg-pick-ic {
+  background: var(--terra-soft);
+  border-color: color-mix(in srgb, var(--terra) 36%, transparent);
+  color: var(--terra);
+}
+
+.fg-pick-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.fg-pick-name {
+  font-size: 13.5px;
+  font-weight: var(--fw-strong);
+  color: var(--text);
+}
+
+.fg-pick-desc {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-top: 2px;
+  line-height: 1.42;
+}
+
+.fg-pick-arrow {
+  color: var(--text-3);
+  flex: none;
+}
+
+.fg-pk-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+/* Floating Top 3-Flow Switcher Pill (Active during Tour) */
+.fg-flow-bar {
+  position: fixed;
+  top: calc(var(--strip-h) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--surface-float);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-float);
+  pointer-events: auto;
+  max-width: calc(100vw - 24px);
+}
+
+.fg-flow-bar.is-phone {
+  top: calc(var(--topbar-h) + var(--safe-top) + 6px);
+}
+
+.fg-flow-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: var(--fw-semi);
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+
+.fg-flow-tab:hover {
+  color: var(--text);
+}
+
+.fg-flow-tab.is-active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.fg-flow-chk {
+  color: var(--ok);
+  display: inline-flex;
+}
+
+.fg-flow-tab.is-active .fg-flow-chk {
+  color: var(--on-accent);
+}
+
+.fg-flow-bar.is-phone .fg-flow-tab {
+  font-size: 11px;
+  padding: 5px 8px;
+}
+
+/* Rounded-Cutout SVG Spotlight Mask + Terracotta Ring */
+.fg-spot-svg {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: block;
+  pointer-events: none;
+  z-index: 620;
+}
+
+.fg-spot-ring {
+  position: fixed;
+  z-index: 625;
+  border: 2px solid var(--terra);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--terra) 20%, transparent);
+  pointer-events: none;
+}
+
+.fg-spot-ring.is-smooth {
+  transition:
+    top 220ms var(--ease),
+    left 220ms var(--ease),
+    width 220ms var(--ease),
+    height 220ms var(--ease),
+    border-radius 220ms var(--ease);
+}
+
+/* Compact In-Place Coachmark Popover */
+.fg-pop {
+  position: fixed;
+  z-index: 650;
+  width: 304px;
+  max-width: calc(100vw - 24px);
+  background: var(--surface-float);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  padding: 13px 15px 12px;
+  box-shadow: var(--shadow-float);
+  pointer-events: auto;
+  color: var(--text);
+}
+
+.fg-pop.is-smooth {
+  transition: top 220ms var(--ease), left 220ms var(--ease);
+}
+
+.fg-pop-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.fg-pop-step {
+  font-size: 11px;
+  font-weight: var(--fw-strong);
+  color: var(--terra);
+}
+
+.fg-pop-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.fg-pop-close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.fg-pop-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: var(--fw-strong);
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.fg-pop-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+/* Zero-Pollution Interactive Micro-Widgets inside Popover */
+.fg-mini-card {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fg-mini-card.is-terra {
+  background: var(--terra-soft);
+  border-color: color-mix(in srgb, var(--terra) 34%, transparent);
+}
+
+.fg-mini-card.is-ok {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  color: var(--ok);
+  font-size: 12px;
+  font-weight: var(--fw-semi);
+}
+
+.fg-mini-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fg-mini-title {
+  font-size: 12.5px;
+  font-weight: var(--fw-strong);
+  color: var(--text);
+}
+
+.fg-mini-meta {
+  font-size: 11px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+.fg-mini-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fg-file-chip {
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--surface-float);
+  border: 1px solid var(--line);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.fg-route-chip {
+  margin-top: 9px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--terra-soft);
+  border: 1px solid color-mix(in srgb, var(--terra) 32%, transparent);
+  color: var(--terra-ink);
+  font-size: 11.5px;
+  font-weight: var(--fw-semi);
+  line-height: 1.4;
+}
+
+.fg-pet-chip {
+  margin-top: 9px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.fg-doc-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.fg-doc-tab {
+  border: 1px solid var(--line);
+  background: var(--surface-float);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: var(--fw-semi);
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.fg-doc-tab.is-on {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+}
+
+.fg-doc-line {
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-2);
+}
+
+.fg-pop-foot {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@keyframes fgFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

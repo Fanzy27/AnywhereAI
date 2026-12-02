@@ -100,11 +100,13 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
   const finishOrAdvance = async (checked: { hub: HubConfig; devices: number; documents: number }) => {
     const remoteDaily = await loadDailyFromHub(checked.hub)
     if (shouldSkipMobileDailySetup(checked)) {
+      const cur = getPrefs()
       setPrefs({
         packApplied: true,
         onboardingDone: true,
+        guideDone: cur.onboardingDone ? cur.guideDone : false,
         setup: {
-          ...getPrefs().setup,
+          ...cur.setup,
           version: 4,
           mode: 'remote',
           ...(remoteDaily ? { dailyEnabled: remoteDaily.enabled, dailyTime: remoteDaily.localTime } : {}),
@@ -135,10 +137,12 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
         const r = await initializeDocuments(checked.hub, p.pack, lang, p.setup.documentTypes)
         docSync.acceptCommitted(r.documents)
       }
+      const cur = getPrefs()
       setPrefs({
         packApplied: true,
         onboardingDone: true,
-        setup: { ...getPrefs().setup, version: 4, mode: 'remote', dailyEnabled, dailyTime },
+        guideDone: cur.onboardingDone ? cur.guideDone : false,
+        setup: { ...cur.setup, version: 4, mode: 'remote', dailyEnabled, dailyTime },
       })
       go('today')
     } catch (e) {

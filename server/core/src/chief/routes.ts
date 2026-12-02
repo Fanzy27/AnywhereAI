@@ -70,6 +70,14 @@ const DigestGatewaySyncBody = z.object({
   primaryModel: z.string().max(200).optional(),
   models: z.array(z.string().max(200)).max(128).optional(),
 }).strict()
+const ChiefModelConfigBody = z.object({
+  protocol: z.enum(['openai', 'anthropic']),
+  wireApi: z.enum(['anthropic-messages', 'openai-responses', 'openai-completions']).optional(),
+  baseUrl: z.string().min(1).max(500),
+  apiKey: z.string().max(1000).optional(),
+  primaryModel: z.string().min(1).max(200),
+  models: z.array(z.string().max(200)).max(64).optional(),
+}).strict()
 const DigestTestBody = z.object({
   protocol: z.enum(['openai', 'anthropic']).optional(),
   baseUrl: z.string().max(500).optional(),
@@ -145,6 +153,44 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await userAuth(req, 'write')
     const b = parse(DigestTestBody, req.body ?? {})
     return chief.digest.testAiSummarizer(b)
+  })
+  const isChiefOnline = async (): Promise<boolean> => {
+    const onlineIds = hub.onlineDevices
+    if (onlineIds.length === 0) return false
+    const rows = (await hub.db.query<{ id: string; node_hello: { agents?: { kind?: string }[] } | null }>(
+      `SELECT id, node_hello FROM devices WHERE revoked = false AND id = ANY($1::text[])`,
+      [onlineIds],
+    )).rows
+    return rows.some((r) => (r.node_hello?.agents ?? []).some((a) => a.kind === 'super'))
+  }
+  app.get('/api/v1/server/chief-model', async (req) => {
+    await userAuth(req)
+    return chief.modelConfig.getPublic(await isChiefOnline())
+  })
+  app.put('/api/v1/server/chief-model', async (req) => {
+    const p = await userAuth(req, 'write')
+    const b = parse(ChiefModelConfigBody, req.body ?? {})
+    const updated = await chief.modelConfig.update(b, await isChiefOnline())
+    // Keep digest memory summarizer gateway synced too (best-effort, non-blocking on failures).
+    await chief.digest.syncGatewaySettings({
+      protocol: b.protocol,
+      baseUrl: b.baseUrl,
+      ...(b.apiKey ? { apiKey: b.apiKey } : {}),
+      primaryModel: b.primaryModel,
+      ...(b.models ? { models: b.models } : {}),
+    }).catch(() => undefined)
+    await hub.auth.audit(p, 'chief.model_config.update', 'chief_model_config', '1', {
+      protocol: updated.protocol,
+      wireApi: updated.wireApi,
+      primaryModel: updated.primaryModel,
+      modelsCount: updated.models.length,
+    })
+    return updated
+  })
+  app.get('/api/v1/chief/runtime-model', async (req) => {
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief runtime model config')
+    return chief.modelConfig.getRuntime()
   })
   app.get('/api/v1/digest/weekly', async (req) => {
     await userAuth(req)

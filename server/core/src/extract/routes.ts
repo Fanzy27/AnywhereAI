@@ -20,7 +20,18 @@ import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
 import type { SourceRow } from '../sources/types.ts'
-import { listProposals, getProposalRow, proposalView, decideProposal, listAcceptances, getAcceptanceView, decideAcceptance, sweepAcceptances } from '../proposals/service.ts'
+import {
+  listProposals,
+  getProposalRow,
+  proposalView,
+  decideProposal,
+  listAcceptances,
+  getAcceptanceView,
+  decideAcceptance,
+  markAcceptanceRead,
+  sweepAcceptances,
+  sweepStaleAcceptances,
+} from '../proposals/service.ts'
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
 import { inboxBus } from './inbox-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
@@ -47,10 +58,21 @@ export interface ExtractRouteDeps {
   worker?: ExtractionWorker | undefined
   tokenize?: Tokenizer | undefined
   emit?: DocEventSink | undefined
+  now?: (() => number) | undefined
 }
 
 export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRouteDeps): Promise<void> {
   const { hub, log } = d
+  const nowFn = d.now ?? Date.now
+  const sweepStale = () => sweepStaleAcceptances(
+    {
+      db: hub.db,
+      ...(hub.notifications ? { notifications: hub.notifications } : {}),
+      ...(hub.proactivity ? { proactivity: hub.proactivity } : {}),
+      log,
+    },
+    nowFn(),
+  )
   const rates = new RateLimiter(hub.cfg.AA_REST_RATE_PER_MIN, 60_000)
   const bearer = (req: FastifyRequest): string | undefined => { const h = req.headers.authorization; return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined }
   const client = async (req: FastifyRequest, write = false): Promise<void> => {
@@ -338,16 +360,26 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   // ── delivery & Super Agent acceptances ─────────────────────────────────────────────────────────────────
   app.get('/api/v1/acceptances', async (req) => {
     await client(req)
+    await sweepStale()
     const q = parse(z.object({ status: z.string().max(40).optional(), limit: Limit }), req.query)
     return { acceptances: await listAcceptances(hub.db, { limit: q.limit, ...(q.status !== undefined ? { status: q.status } : {}) }) }
   })
 
   app.get('/api/v1/acceptances/:id', async (req) => {
     await client(req)
+    await sweepStale()
     const id = parse(z.object({ id: Id }), req.params).id
     const acceptance = await getAcceptanceView(hub.db, id)
     if (acceptance === undefined) throw new ProtocolError('E_NOT_FOUND', 'acceptance not found')
     return { acceptance }
+  })
+
+  app.post('/api/v1/acceptances/:id/read', async (req) => {
+    await client(req, true)
+    const id = parse(z.object({ id: Id }), req.params).id
+    const ok = await markAcceptanceRead(hub.db, id, nowFn())
+    await hub.notifications?.markReadByRef(`#/inbox/${id}`)
+    return { ok }
   })
 
   app.post('/api/v1/acceptances/:id/decide', async (req) => {
@@ -366,6 +398,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       },
       id,
       body,
+      nowFn(),
     )
     if (!r.ok) throw new ProtocolError((r.code ?? 'E_INTERNAL') as never, 'acceptance decision failed')
     return {
@@ -456,7 +489,8 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     await client(req)
     const candidates = [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
     const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
-    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) })
+    await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) }, nowFn())
+    await sweepStale()
     const acceptances = await listAcceptances(hub.db, { status: 'pending', limit: 50 })
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
     const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []

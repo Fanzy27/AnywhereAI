@@ -1,6 +1,17 @@
 // Unit tests for chat readability helpers (wikilink conversion, notice mapping, hub event labels).
 import assert from 'node:assert/strict'
-import { docPathFromHref, encodeInternalMarkdownLinks, friendlyNoticeKey, hubEventLabelKey, linkifyDocRefs, workerSessionFromHref } from '../src/features/chat/wikilinks.ts'
+import {
+  docPathFromHref,
+  encodeInternalMarkdownLinks,
+  friendlyNoticeKey,
+  hubEventLabelKey,
+  linkifyDocRefs,
+  normalizeDocTarget,
+  splitPlainTextTokens,
+  stripWikilinksForPreview,
+  workerSessionFromHref,
+} from '../src/features/chat/wikilinks.ts'
+import { stripPreviewText } from '../src/features/chat/sessionPreview.ts'
 
 // 1. [[path|title]] and [[path]] become clickable #/docs/ links
 assert.equal(
@@ -76,6 +87,67 @@ const withCodeHref = '看 [清单](#/docs/a/b) 但 `[清单](#/docs/a/b)` 与\n`
 assert.equal(
   encodeInternalMarkdownLinks(withCodeHref),
   '看 [清单](aa-doc:a/b) 但 `[清单](#/docs/a/b)` 与\n```md\n[清单](#/docs/a/b)\n```',
+)
+
+// 9. Exact cross-project sample & plain-text tokenizer (UserMsg / OptimisticBubble / HubRow / Acceptance user reply)
+const crossProjectSample = '记好了，报告已整理成一份独立文档：[[projects/internal-action-rl/reference-trajectory-engineering|参考轨迹工程]]。'
+assert.equal(
+  encodeInternalMarkdownLinks(linkifyDocRefs(crossProjectSample)),
+  '记好了，报告已整理成一份独立文档：[参考轨迹工程](aa-doc:projects/internal-action-rl/reference-trajectory-engineering)。',
+)
+assert.deepEqual(splitPlainTextTokens(crossProjectSample), [
+  { kind: 'text', value: '记好了，报告已整理成一份独立文档：' },
+  {
+    kind: 'doc',
+    path: 'projects/internal-action-rl/reference-trajectory-engineering',
+    href: 'aa-doc:projects/internal-action-rl/reference-trajectory-engineering',
+    label: '参考轨迹工程',
+  },
+  { kind: 'text', value: '。' },
+])
+
+// Mixed URL + cross-project doc + worker link + inline code span in plain-text messages
+const mixedPlain = '详见 https://example.com/a 和 [[projects/internal-action-rl/reference-trajectory-engineering|参考轨迹工程]] 及 [[worker:ses_daily_20261202|查看过程]]，但 `[[projects/a|保留原样]]` 不转换。'
+assert.deepEqual(splitPlainTextTokens(mixedPlain), [
+  { kind: 'text', value: '详见 ' },
+  { kind: 'url', href: 'https://example.com/a', label: 'https://example.com/a' },
+  { kind: 'text', value: ' 和 ' },
+  {
+    kind: 'doc',
+    path: 'projects/internal-action-rl/reference-trajectory-engineering',
+    href: 'aa-doc:projects/internal-action-rl/reference-trajectory-engineering',
+    label: '参考轨迹工程',
+  },
+  { kind: 'text', value: ' 及 ' },
+  {
+    kind: 'worker',
+    sessionId: 'ses_daily_20261202',
+    href: 'aa-worker:ses_daily_20261202',
+    label: '查看过程',
+  },
+  { kind: 'text', value: '，但 `[[projects/a|保留原样]]` 不转换。' },
+])
+
+// 10. Full-width pipe `｜`, table-escaped pipe `\|`, leading `./`, and preview stripping
+assert.equal(
+  encodeInternalMarkdownLinks(linkifyDocRefs('[[projects/internal-action-rl/reference-trajectory-engineering｜参考轨迹工程]]')),
+  '[参考轨迹工程](aa-doc:projects/internal-action-rl/reference-trajectory-engineering)',
+)
+assert.equal(
+  encodeInternalMarkdownLinks(linkifyDocRefs('| 文档 | [[projects/internal-action-rl/reference-trajectory-engineering\\|参考轨迹工程]] |')),
+  '| 文档 | [参考轨迹工程](aa-doc:projects/internal-action-rl/reference-trajectory-engineering) |',
+)
+assert.equal(
+  normalizeDocTarget('./projects/internal-action-rl/reference-trajectory-engineering.md#总结'),
+  'projects/internal-action-rl/reference-trajectory-engineering',
+)
+assert.equal(
+  stripWikilinksForPreview(crossProjectSample),
+  '记好了，报告已整理成一份独立文档：参考轨迹工程。',
+)
+assert.equal(
+  stripPreviewText(crossProjectSample),
+  '记好了，报告已整理成一份独立文档：参考轨迹工程。',
 )
 
 console.log('PASS chat-readability helpers (all assertions passed)')

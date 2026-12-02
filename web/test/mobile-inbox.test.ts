@@ -275,3 +275,269 @@ test('SSR: MobileInboxStylePicker renders all 4 options and Scheme B cards omit 
   // Critical user requirement: Scheme B MUST NOT render body summary line!
   assert.doesNotMatch(cardsHtml, /BODY_SUMMARY_MUST_NOT_APPEAR_ON_SCHEME_B/)
 })
+
+test('mobileInboxModel: newest-first ordering for mobile acceptance replies & attachments preserves immutability', async () => {
+  const m = await loadTs<typeof import('../src/pages/inbox/mobileInboxModel.ts')>('../src/pages/inbox/mobileInboxModel.ts')
+
+  const replies = [
+    { id: 'r1', by: 'agent' as const, text: 'first', createdAt: 1000 },
+    { id: 'r2', by: 'user' as const, text: 'second', createdAt: 2000 },
+    { id: 'r3', by: 'agent' as const, text: 'third-tie-a', createdAt: 3000 },
+    { id: 'r4', by: 'user' as const, text: 'fourth-tie-b', createdAt: 3000 },
+  ]
+  const ordered = m.orderAcceptanceRepliesForMobile(replies)
+  // Latest timestamp first; on equal timestamps, later-appended item comes first
+  assert.deepEqual(ordered.map((r) => r.id), ['r4', 'r3', 'r2', 'r1'])
+  // Original array is never mutated
+  assert.deepEqual(replies.map((r) => r.id), ['r1', 'r2', 'r3', 'r4'])
+
+  const files = ['draft-v1.md', 'revised-v2.md', 'final-v3.html']
+  assert.deepEqual(m.orderAttachmentsNewestFirst(files), ['final-v3.html', 'revised-v2.md', 'draft-v1.md'])
+  assert.deepEqual(files, ['draft-v1.md', 'revised-v2.md', 'final-v3.html'])
+  assert.deepEqual(m.orderAttachmentsNewestFirst([]), [])
+  assert.deepEqual(m.orderAttachmentsNewestFirst(['only.md']), ['only.md'])
+})
+
+test('mobileBackStack: unwinds nested preview -> detail step-by-step and handles manual close, rapid reopen & forward nav safely', async () => {
+  const mod = await loadTs<typeof import('../src/pages/inbox/mobileBackStack.ts')>('../src/pages/inbox/mobileBackStack.ts')
+
+  // Minimal faithful in-memory browser History mock (async popstate queue like real browsers)
+  const createMockWindow = (initialHash = '#/inbox') => {
+    const entries: Array<{ hash: string; state: unknown }> = [
+      { hash: '#/today', state: null },
+      { hash: initialHash, state: null },
+    ]
+    let idx = 1
+    const listeners: Record<'popstate' | 'hashchange', Set<() => void>> = {
+      popstate: new Set(),
+      hashchange: new Set(),
+    }
+    const pendingBackQueue: Array<() => void> = []
+    const emit = (type: 'popstate' | 'hashchange') => {
+      for (const fn of [...listeners[type]]) fn()
+    }
+    const win = {
+      location: {
+        get hash() { return entries[idx]!.hash },
+        get href() { return `http://localhost:4179/${entries[idx]!.hash}` },
+      },
+      history: {
+        get state() { return entries[idx]!.state },
+        pushState(data: unknown, _unused: string, _url?: string | URL | null) {
+          entries.length = idx + 1
+          entries.push({ hash: entries[idx]!.hash, state: data })
+          idx = entries.length - 1
+        },
+        replaceState(data: unknown, _unused: string, _url?: string | URL | null) {
+          entries[idx] = { hash: entries[idx]!.hash, state: data }
+        },
+        back() {
+          pendingBackQueue.push(() => {
+            if (idx <= 0) return
+            const prevHash = entries[idx]!.hash
+            idx--
+            emit('popstate')
+            if (entries[idx]!.hash !== prevHash) emit('hashchange')
+          })
+        },
+      },
+      addEventListener(type: 'popstate' | 'hashchange', fn: () => void) { listeners[type].add(fn) },
+      removeEventListener(type: 'popstate' | 'hashchange', fn: () => void) { listeners[type].delete(fn) },
+    }
+    const flushOneBack = () => {
+      const fn = pendingBackQueue.shift()
+      if (fn) fn()
+    }
+    const flushAllBacks = () => {
+      while (pendingBackQueue.length > 0) flushOneBack()
+    }
+    const navigateHash = (hash: string) => {
+      entries.length = idx + 1
+      entries.push({ hash, state: null })
+      idx = entries.length - 1
+      emit('hashchange')
+    }
+    const userBack = () => {
+      win.history.back()
+      flushOneBack()
+    }
+    return { win, entries, getIdx: () => idx, flushOneBack, flushAllBacks, navigateHash, userBack }
+  }
+
+  // 1) Detail -> Preview -> System Back #1 closes preview only -> System Back #2 closes detail -> Back #3 leaves inbox
+  {
+    const env = createMockWindow('#/inbox')
+    const ctrl = mod.createMobileBackLayerController(env.win)
+    const closed: string[] = []
+    let releasePreview: (() => void) | null = null
+    let releaseDetail: (() => void) | null = null
+
+    releaseDetail = ctrl.push(() => { closed.push('detail'); releaseDetail?.() })
+    releasePreview = ctrl.push(() => { closed.push('preview'); releasePreview?.() })
+    assert.equal(env.getIdx(), 3)
+    assert.equal(env.win.location.hash, '#/inbox')
+
+    env.userBack()
+    assert.deepEqual(closed, ['preview'])
+    assert.equal(env.win.location.hash, '#/inbox')
+    assert.equal(ctrl.depth(), 1)
+
+    env.userBack()
+    assert.deepEqual(closed, ['preview', 'detail'])
+    assert.equal(env.win.location.hash, '#/inbox')
+    assert.equal(ctrl.depth(), 0)
+
+    env.userBack()
+    assert.equal(env.win.location.hash, '#/today')
+    ctrl.dispose()
+  }
+
+  // 2) Manual close Preview A, then immediately open Preview B before async popstate settles
+  {
+    const env = createMockWindow('#/inbox')
+    const ctrl = mod.createMobileBackLayerController(env.win)
+    const closed: string[] = []
+    const relDetail = ctrl.push(() => closed.push('detail'))
+    const relPrevA = ctrl.push(() => closed.push('previewA'))
+
+    // User taps X on Preview A (queues async history.back)
+    relPrevA()
+    // Before async popstate fires, user immediately taps another attachment (Preview B)
+    const relPrevB = ctrl.push(() => closed.push('previewB'))
+    // Async popstate from Preview A's cleanup now settles
+    env.flushAllBacks()
+
+    // Neither detail nor Preview B was mistakenly closed!
+    assert.deepEqual(closed, [])
+    assert.equal(ctrl.depth(), 2)
+
+    // System Back closes Preview B first, then detail
+    env.userBack()
+    assert.deepEqual(closed, ['previewB'])
+    relPrevB()
+    env.userBack()
+    assert.deepEqual(closed, ['previewB', 'detail'])
+    relDetail()
+    ctrl.dispose()
+  }
+
+  // 3) Forward route navigation (#/inbox -> #/chat/s1) does NOT trigger history.back(); returning reuses stale entry
+  {
+    const env = createMockWindow('#/inbox')
+    const ctrl = mod.createMobileBackLayerController(env.win)
+    const closed: string[] = []
+    const relDetail1 = ctrl.push(() => closed.push('detail1'))
+    assert.equal(env.getIdx(), 2)
+
+    // User taps "Open session" from inside detail
+    env.navigateHash('#/chat/s1')
+    assert.equal(env.getIdx(), 3)
+    // MobileInboxView becomes inactive and releases its layer
+    relDetail1()
+    env.flushAllBacks()
+    // Still on #/chat/s1 — NOT bounced back!
+    assert.equal(env.win.location.hash, '#/chat/s1')
+    assert.equal(env.getIdx(), 3)
+
+    // User presses Back from #/chat/s1 -> lands back on #/inbox with detail still mounted -> re-pushes
+    env.userBack()
+    assert.equal(env.win.location.hash, '#/inbox')
+    const idxBeforeReuse = env.getIdx()
+    const relDetail2 = ctrl.push(() => closed.push('detail2'))
+    // Reused stale entry via replaceState instead of pushing a duplicate!
+    assert.equal(env.getIdx(), idxBeforeReuse)
+
+    // Single Back now cleanly closes detail and returns to base #/inbox
+    env.userBack()
+    assert.deepEqual(closed, ['detail2'])
+    relDetail2()
+    assert.equal(env.getIdx(), 1)
+    assert.equal(env.win.location.hash, '#/inbox')
+    ctrl.dispose()
+  }
+
+  // 4) Synchronous multi-layer cleanup (detail + preview close together) unwinds both entries cleanly
+  {
+    const env = createMockWindow('#/inbox')
+    const ctrl = mod.createMobileBackLayerController(env.win)
+    const relDetail = ctrl.push(() => {})
+    const relPreview = ctrl.push(() => {})
+    assert.equal(env.getIdx(), 3)
+    relDetail()
+    relPreview()
+    env.flushAllBacks()
+    assert.equal(env.getIdx(), 1)
+    assert.equal(env.win.location.hash, '#/inbox')
+    ctrl.dispose()
+  }
+})
+
+test('SSR: AcceptanceCard mobileNewestFirst surfaces latest files & replies above report while desktop keeps original order', async () => {
+  const mod = await loadInlineTsx<{ renderCard: (mobileNewestFirst: boolean) => string }>(`
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { I18nProvider } from './src/lib/i18n'
+    import { StoreProvider } from './src/lib/store'
+    import { AcceptanceCard } from './src/features/extraction/ExtractionCards'
+
+    const sampleAcceptance = {
+      id: 'acc_order_test',
+      cardKind: 'acceptance' as const,
+      title: '移动端验收顺序测试',
+      ownerName: '开发助理',
+      summary: 'INITIAL_REPORT_SUMMARY_MARKER',
+      files: [
+        { deviceId: 'dev_1', path: '/tmp/v1-oldest.md', title: 'FILE_OLDEST_V1' },
+        { deviceId: 'dev_1', path: '/tmp/v2-middle.md', title: 'FILE_MIDDLE_V2' },
+        { deviceId: 'dev_1', path: '/tmp/v3-newest.md', title: 'FILE_NEWEST_V3' },
+      ],
+      links: [
+        { url: 'https://example.com/v1', title: 'LINK_OLDEST_V1' },
+        { url: 'https://example.com/v2', title: 'LINK_NEWEST_V2' },
+      ],
+      replies: [
+        { id: 'rep_1', by: 'agent' as const, action: 'reply' as const, text: 'REPLY_OLDEST_1', createdAt: 1000 },
+        { id: 'rep_2', by: 'user' as const, action: 'reply' as const, text: 'REPLY_MIDDLE_2', createdAt: 2000 },
+        { id: 'rep_3', by: 'agent' as const, action: 'reply' as const, text: 'REPLY_NEWEST_3', createdAt: 3000 },
+      ],
+      createdAt: 500,
+      updatedAt: 3000,
+      status: 'pending' as const,
+    }
+
+    export function renderCard(mobileNewestFirst: boolean) {
+      return renderToStaticMarkup(
+        <I18nProvider lang="zh">
+          <StoreProvider>
+            <AcceptanceCard
+              acceptance={sampleAcceptance}
+              onChanged={async () => {}}
+              mobileNewestFirst={mobileNewestFirst}
+            />
+          </StoreProvider>
+        </I18nProvider>
+      )
+    }
+  `)
+
+  // Mobile (mobileNewestFirst = true): newest files & newest replies appear ABOVE original summary, in reverse order
+  const mobHtml = mod.renderCard(true)
+  assert.match(mobHtml, /data-newest-first="true"/)
+  assert.ok(mobHtml.indexOf('FILE_NEWEST_V3') < mobHtml.indexOf('FILE_MIDDLE_V2'), 'mobile: newest file before middle file')
+  assert.ok(mobHtml.indexOf('FILE_MIDDLE_V2') < mobHtml.indexOf('FILE_OLDEST_V1'), 'mobile: middle file before oldest file')
+  assert.ok(mobHtml.indexOf('LINK_NEWEST_V2') < mobHtml.indexOf('LINK_OLDEST_V1'), 'mobile: newest link before oldest link')
+  assert.ok(mobHtml.indexOf('REPLY_NEWEST_3') < mobHtml.indexOf('REPLY_MIDDLE_2'), 'mobile: newest reply before middle reply')
+  assert.ok(mobHtml.indexOf('REPLY_MIDDLE_2') < mobHtml.indexOf('REPLY_OLDEST_1'), 'mobile: middle reply before oldest reply')
+  assert.ok(mobHtml.indexOf('FILE_NEWEST_V3') < mobHtml.indexOf('INITIAL_REPORT_SUMMARY_MARKER'), 'mobile: deliverables appear above initial summary')
+  assert.ok(mobHtml.indexOf('REPLY_NEWEST_3') < mobHtml.indexOf('INITIAL_REPORT_SUMMARY_MARKER'), 'mobile: latest reply appears above initial summary')
+
+  // Desktop (mobileNewestFirst = false): original summary appears ABOVE files & replies; files & replies keep original order
+  const deskHtml = mod.renderCard(false)
+  assert.doesNotMatch(deskHtml, /data-newest-first="true"/)
+  assert.ok(deskHtml.indexOf('INITIAL_REPORT_SUMMARY_MARKER') < deskHtml.indexOf('FILE_OLDEST_V1'), 'desktop: summary appears above files')
+  assert.ok(deskHtml.indexOf('FILE_OLDEST_V1') < deskHtml.indexOf('FILE_MIDDLE_V2'), 'desktop: files stay in original order')
+  assert.ok(deskHtml.indexOf('FILE_MIDDLE_V2') < deskHtml.indexOf('FILE_NEWEST_V3'), 'desktop: files stay in original order (2)')
+  assert.ok(deskHtml.indexOf('LINK_OLDEST_V1') < deskHtml.indexOf('LINK_NEWEST_V2'), 'desktop: links stay in original order')
+  assert.ok(deskHtml.indexOf('INITIAL_REPORT_SUMMARY_MARKER') < deskHtml.indexOf('REPLY_OLDEST_1'), 'desktop: summary appears above replies')
+  assert.ok(deskHtml.indexOf('REPLY_OLDEST_1') < deskHtml.indexOf('REPLY_MIDDLE_2'), 'desktop: replies stay oldest-first')
+  assert.ok(deskHtml.indexOf('REPLY_MIDDLE_2') < deskHtml.indexOf('REPLY_NEWEST_3'), 'desktop: replies stay oldest-first (2)')
+})

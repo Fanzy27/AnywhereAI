@@ -4,7 +4,7 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { Activity, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Badge, cx } from '../../ui'
@@ -36,6 +36,7 @@ import ConsolePage from '../console'
 import { useMcpServers } from '../../features/mcp/mcpStore'
 import { mcpAuthNeedsSignIn } from '../../lib/api/mcp'
 import { usePrefs, applyFontSize, getPrefs } from './prefs'
+import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
@@ -121,12 +122,23 @@ export default function Page({ param, go }: PageProps) {
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
   const open = (s: SectionId) => go('settings', s)
+  const startGuide = () => {
+    go('today')
+    openFeatureGuide()
+  }
   const onboardCard = (
-    <button className="settings-onboard" onClick={() => go('settings', 'onboarding')}>
-      <span className="tile tile-accent" aria-hidden><AiMark size={18} strokeWidth={1.75} /></span>
-      <span className="grow stack"><strong>{t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first')}</strong><span className="settings-hint">{t('settings.onboard.sub')}</span></span>
-      <ChevronRight size={18} strokeWidth={1.8} aria-hidden />
-    </button>
+    <div className="stack gap-1">
+      <button className="settings-onboard" onClick={() => go('settings', 'onboarding')}>
+        <span className="tile tile-accent" aria-hidden><AiMark size={18} strokeWidth={1.75} /></span>
+        <span className="grow stack"><strong>{t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first')}</strong><span className="settings-hint">{t('settings.onboard.sub')}</span></span>
+        <ChevronRight size={18} strokeWidth={1.8} aria-hidden />
+      </button>
+      <button className="settings-onboard" data-settings-guide="true" onClick={startGuide}>
+        <span className="tile" aria-hidden><Compass size={18} strokeWidth={1.75} /></span>
+        <span className="grow stack"><strong>{t('guide.entry.title')}</strong><span className="settings-hint">{t('guide.entry.sub')}</span></span>
+        <ChevronRight size={18} strokeWidth={1.8} aria-hidden />
+      </button>
+    </div>
   )
 
   /* ---------- phone: the "More" tab — iOS Settings-style grouped list → pushed sub-page ---------- */
@@ -194,6 +206,7 @@ export default function Page({ param, go }: PageProps) {
                         ? sums.voice
                         : undefined,
                 ))}
+                {g.id === 'app' && row('guide', Compass, 't-indigo', t('guide.entry.title'), startGuide)}
                 {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
               </ul>
             </section>

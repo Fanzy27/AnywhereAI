@@ -23,8 +23,9 @@
 </p>
 
 <h3 align="center">
-  <a href="#快速开始"><ins>体验演示</ins></a> &nbsp;·&nbsp;
-  <a href="docs/guide/getting-started.md"><ins>自托管部署</ins></a> &nbsp;·&nbsp;
+  <a href="#快速开始"><ins>一键安装</ins></a> &nbsp;·&nbsp;
+  <a href="docs/AGENT_INSTALL.md"><ins>交给 AI Agent 自动装</ins></a> &nbsp;·&nbsp;
+  <a href="docs/guide/getting-started.md"><ins>自托管指南</ins></a> &nbsp;·&nbsp;
   <a href="#文档导航"><ins>完整文档 →</ins></a>
 </h3>
 
@@ -232,48 +233,64 @@ AnywhereAI 把**状态与规则**（`@anywhereai/core`）、**调度**（`@anywh
 
 ## 快速开始
 
-### 1. 体验演示（不需要服务器）
+### 方式 1：直接下载客户端（最推荐，零命令行）
 
-Web 客户端自带一套完整的中英双语演示数据。
+前往 **[GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest)** 下载预打包好的桌面安装包（内置完整本地服务端，下载即用）：
+
+- **macOS**：`AnywhereAI-mac-arm64.dmg`（Apple Silicon）或 `AnywhereAI-mac-x64.dmg`（Intel）
+- **Windows**：`AnywhereAI-win-x64.exe`
+- **Linux**：`AnywhereAI-linux-x64.AppImage` / `AnywhereAI-linux-x64.deb`
+
+打开客户端后，在「选择服务端」界面可三选一：
+1. **配置远程 7×24 服务器（推荐）**：点击 **「让 AI 助手帮我配置」**，只需接入一个模型 API（或复用本机已登录的 Claude Code / Codex），在对话中告诉助手服务器信息即可自动探测、通过原生加密卡片安全输入密码、一键装好服务端与 HTTPS（无域名公网机也自动配好受信任 HTTPS 供手机直连）并自动接入本机。
+2. **连接已装好的服务器**：粘贴连接码或扫码即可接入；已连接后也可随时在 **设置 → 服务器** 让 AI 助手升级或维护配置。
+3. **只使用本地版**：零服务器、点一下 **「启动本机服务」** 直接在本机运行完整版（也支持让 AI 助手协助配置）。
+
+---
+
+### 方式 2：把本页面发给你的 AI Agent 自动装 🤖
+
+如果你已经在用 **Claude Code、Codex、Cursor、Antigravity 或 OpenCode**，直接把本 GitHub 链接发给它并说一句：
+
+> **「帮我安装并配置 AnywhereAI」**
+
+<!-- AGENT_INSTALL_ENTRYPOINT -->
+> **给 AI Agent 的执行说明**：请先完整阅读 [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)（仓库亦内置标准技能 `.claude/skills/install-anywhereai/SKILL.md`）。
+> **强制第一步**：动手前必须先向用户确认部署模式——**A. 全本地版（仅本机运行）** 还是 **B. 远程 7×24 Linux 服务器 + 客户端**；优先使用 GitHub Releases 预编译安装包与一行安装脚本，不要要求用户在聊天中发送 SSH 密码或私钥原文，装完后验证健康状态并完成配对。
+
+---
+
+### 方式 3：Linux 7×24 服务端一行命令安装（无需 `git clone` / 无需预装 Node）
+
+预编译单包已内置 **Core + Web + 7×24 总管（Chief）+ 嵌入式 PostgreSQL**，自动适配 `x86_64` / `arm64`（国内服务器内置自动镜像回退，也可显式加 `--mirror https://ghfast.top/`）：
+
+```bash
+# 公网服务器（无域名自动签发 Let's Encrypt 公网 IP 短期 HTTPS，手机可直接连）：
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
+
+# 绑定自有域名（自动 Caddy HTTPS）：
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --domain hub.example.com --email you@example.com
+
+# 内网主机 / 国内未备案服务器（走 Tailscale 自动 HTTPS，无需开放 80/443）：
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --tunnel tailscale
+```
+
+安装完成后会打印**电脑/手机连接码**与一键配对链接（`anywhereai://connect?...`）。连接后在客户端保存一次模型 API，即自动加密同步激活远端 7×24 总管，无需手改任何 `.env`。
+
+<details>
+<summary><strong>只想先看 UI 演示，或从源码开发运行？展开查看</strong></summary>
 
 ```bash
 git clone https://github.com/Fanzy27/AnywhereAI.git
-cd AnywhereAI/web
-npm install
-npm run dev
+cd AnywhereAI/web && npm install && npm run dev
+# 浏览器打开 http://127.0.0.1:5180/?aa-demo 体验内置中英双语演示数据
 ```
 
-浏览器打开 **http://127.0.0.1:5180/?aa-demo**。任意页面按 `⌘K` / `Ctrl+K`；语言和主题在 **设置 → 外观与语言** 里切换。
-<!-- DEMO LINK：GitHub Pages 在线演示上线后，把「体验演示」指向它。 -->
+完整自托管进阶配置、Cloudflare Tunnel 与移动端安装说明见 **[快速开始与自托管指南 →](docs/guide/getting-started.md)** 与 **[移动端说明 →](mobile/README.md)**。
 
-### 2. 自托管 7×24 中枢（Linux）
-
-```bash
-# 构建发布包（需要 Node >= 24.9）
-npm install && npm run build
-(cd web && npm install && npm run build)
-node ops/build-release.mjs
-
-# 在服务器上安装 Core + 总管 + systemd + HTTPS，并打印连接卡
-sudo bash ops/install-server.sh \
-  --bundle ./dist/aa-core.tgz \
-  --chief-bundle ./dist/aa-chief.tgz \
-  --domain hub.example.com \
-  --email you@example.com
-```
-
-Tailscale 和 Cloudflare Tunnel 的接法见 **[快速开始与自托管指南 →](docs/guide/getting-started.md)**。
-
-### 3. 安装客户端并配对设备
-
-```bash
-cd desktop && npm install
-npm run start         # 本地启动（macOS / Windows / Linux）
-npm run dist:mac      # 打包 macOS .dmg（另有 dist:win、dist:linux）
-```
-
-把服务器打印的**连接卡**粘贴进桌面端或手机端即可配对。Android 与 iOS 的构建方法见 **[移动端说明 →](mobile/README.md)**。
-<!-- RELEASES：安装包发布到 GitHub Releases 后，这一步先给下载链接。 -->
+</details>
 
 ---
 

@@ -7,6 +7,7 @@ import { hubClient, useHub } from './api'
 import { notifyNow } from './native'
 import { useStore } from './store'
 import { useT } from './i18n'
+import { formatReminderPlainText } from '../features/notifications/reminderSummary'
 
 export interface ServerReminder {
   id: string
@@ -92,7 +93,11 @@ const map = (r: ListResponse['reminders']): ServerReminder[] => r.map((x) => ({
   ...(x.agentId ? { agentId: x.agentId } : {}),
   ...(typeof x.createdAt === 'number' ? { createdAt: x.createdAt } : {}),
 }))
-const fmt = (r: ServerReminder) => `${r.title}${r.body ? ' — ' + r.body : ''}`
+const fmt = (r: ServerReminder) => {
+  const title = formatReminderPlainText(r.title, 160)
+  const body = formatReminderPlainText(r.body, 280)
+  return `${title}${body ? ' — ' + body : ''}`
+}
 
 /** Pending reminders, refreshed once a minute; empty without a hub. */
 export function useServerReminders(): ServerReminder[] {
@@ -131,7 +136,7 @@ export function useReminderAlerts(): void {
           alerted.current.add(item.id)
           pushTriggeredReminder(item)
           void notifyNow(t('reminders.notify.title'), fmt(item))
-          toast(t('reminders.notify.toast', { title: item.title }), { tone: 'default' })
+          toast(t('reminders.notify.toast', { title: formatReminderPlainText(item.title, 120) || item.title }), { tone: 'default' })
           try { await hubClient.post(`/api/v1/reminders/${encodeURIComponent(item.id)}/ack`, {}) } catch { alerted.current.delete(item.id) }
         }
       } catch { /* offline: retry next tick */ }

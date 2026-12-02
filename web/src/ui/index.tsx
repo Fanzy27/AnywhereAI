@@ -192,18 +192,25 @@ export function ConfirmDialog({ open, title, body, confirmLabel, onConfirm, onCl
 }
 
 /* ---------- Toasts ---------- */
-export function Toasts({ items, onDismiss }: { items: { id: number; text: string; undo?: () => void; tone?: string }[]; onDismiss: (id: number) => void }) {
+export function Toasts({ items, onDismiss }: { items: { id: number; text: string; undo?: () => void; tone?: string; count?: number }[]; onDismiss: (id: number) => void }) {
   const t = useT()
-  return (
-    <div className="toasts" role="status" aria-live="polite">
+  const el = (
+    <div className="toasts" role="status" aria-live="polite" data-testid="toast-region">
       {items.map((x) => (
-        <div key={x.id} className={cx('toast', x.tone === 'ok' && 'toast-ok', x.tone === 'danger' && 'toast-danger')}>
+        <div
+          key={x.id}
+          data-testid="toast-item"
+          data-count={String(x.count ?? 1)}
+          className={cx('toast', x.tone === 'ok' && 'toast-ok', x.tone === 'danger' && 'toast-danger', x.undo && 'has-action')}
+        >
           <span className="grow">{x.text}</span>
-          {x.undo && <button onClick={() => { x.undo!(); onDismiss(x.id) }}>{t('common.undo')}</button>}
+          {x.count && x.count > 1 && <span className="toast-count" aria-label={`×${x.count}`}>×{x.count}</span>}
+          {x.undo && <button type="button" onClick={() => { x.undo!(); onDismiss(x.id) }}>{t('common.undo')}</button>}
         </div>
       ))}
     </div>
   )
+  return typeof document !== 'undefined' && document.body ? createPortal(el, document.body) : el
 }
 export * from './QrCode'
 export * from './ScanCode'

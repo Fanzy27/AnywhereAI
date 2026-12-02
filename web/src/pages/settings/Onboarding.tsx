@@ -22,6 +22,8 @@ import { docSync } from '../../features/live/docSync'
 import { AgentSetupChat } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
+import { QuickApiModal } from './QuickApiModal'
+import { SetupAgentModal } from './SetupAgentModal'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
 import { electronPet } from '../../lib/desktopPet'
 import './settings.css'
@@ -116,6 +118,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [doneMeta, setDoneMeta] = useState<{ created: number; totalDocs: number } | null>(null)
   const [paused, setPaused] = useState(false)
   const [assistantSession, setAssistantSession] = useState<string | null>(null)
+  const [localQuickApiOpen, setLocalQuickApiOpen] = useState(false)
+  const [localAgentOpen, setLocalAgentOpen] = useState(false)
+  const [localAgentEngine, setLocalAgentEngine] = useState<'api' | 'cli'>('api')
+  const [localAgentCliId, setLocalAgentCliId] = useState<'claude' | 'codex'>('claude')
 
   const root = useRef<HTMLDivElement>(null)
   const head = useRef<HTMLHeadingElement>(null)
@@ -388,6 +394,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     const cur = getPrefs()
     setPrefs({
       onboardingDone: true,
+      guideDone: cur.onboardingDone ? cur.guideDone : false,
       desktopPet: { ...cur.desktopPet, enabled: petEnabled },
       setup: { ...cur.setup, version: 4, step: 1, dailyEnabled, dailyTime },
     })
@@ -687,23 +694,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     })}
                   </div>
 
-                  {/* Per-scenario summary: prerequisites, what to fill, what happens if filled wrong */}
-                  <div className="onb-scenario-meta">
-                    <div>
-                      <strong>{t('first.scenario.metaPrereq')}</strong>
-                      <span>{t(`first.scenario.${scenario}.prereq`)}</span>
-                    </div>
-                    <div>
-                      <strong>{t('first.scenario.metaFields')}</strong>
-                      <span>{t(`first.scenario.${scenario}.fields`)}</span>
-                    </div>
-                    <div>
-                      <strong>{t('first.scenario.metaWrong')}</strong>
-                      <span>{t(`first.scenario.${scenario}.wrong`)}</span>
-                    </div>
-                  </div>
-
-                  {/* Scenario 1: Have a server, NOT installed yet -> Agent / Guided SSH install */}
+                  {/* Scenario 1: Have a server, NOT installed yet -> Conversational AI Agent (zero forms by default) */}
                   {scenario === 'install' && (
                     <div className="stack gap-3 onb-server-card">
                       <AgentSetupChat
@@ -863,16 +854,71 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     </div>
                   )}
 
-                  {/* Scenario 3 (Desktop): Local all-in-one mode */}
+                  {/* Scenario 3 (Desktop): Local all-in-one mode (one-click start OR guided by Setup Agent) */}
                   {scenario === 'local' && desktop && (
-                    <div className="onb-server-card row between gap-3 wrap" style={{ alignItems: 'center' }}>
-                      <div className="stack gap-1 grow">
-                        <strong>{t('first.local.readyCardTitle')}</strong>
-                        <span className="settings-hint">{t('first.local.startHint')}</span>
+                    <div className="onb-server-card stack gap-3">
+                      <div className="row between gap-3 wrap" style={{ alignItems: 'center' }}>
+                        <div className="stack gap-1 grow">
+                          <strong>{t('first.local.readyCardTitle')}</strong>
+                          <span className="settings-hint">{t('first.local.startHint')}</span>
+                        </div>
+                        <div className="row gap-2 wrap">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            icon={AiMark}
+                            disabled={busy}
+                            onClick={() => {
+                              if (modelSaved) {
+                                setLocalAgentEngine('api')
+                                setLocalAgentOpen(true)
+                              } else {
+                                setLocalQuickApiOpen(true)
+                              }
+                            }}
+                          >
+                            {t('first.local.agentBtn')}
+                          </Button>
+                          <Button variant={connected ? 'ghost' : 'primary'} disabled={busy} onClick={() => void connect()}>
+                            {t(busy ? 'first.busy' : connected ? 'first.local.recheck' : 'first.server.start')}
+                          </Button>
+                        </div>
                       </div>
-                      <Button variant={connected ? 'ghost' : 'primary'} disabled={busy} onClick={() => void connect()}>
-                        {t(busy ? 'first.busy' : connected ? 'first.local.recheck' : 'first.server.start')}
-                      </Button>
+                      <QuickApiModal
+                        open={localQuickApiOpen}
+                        onClose={() => setLocalQuickApiOpen(false)}
+                        onReadyApi={(info) => {
+                          setModelSaved(true)
+                          setModelSummary(info.model)
+                          setLocalQuickApiOpen(false)
+                          setLocalAgentEngine('api')
+                          setLocalAgentOpen(true)
+                        }}
+                        onUseLocalCli={(cliId) => {
+                          setLocalQuickApiOpen(false)
+                          setLocalAgentEngine('cli')
+                          setLocalAgentCliId(cliId)
+                          setLocalAgentOpen(true)
+                        }}
+                      />
+                      <SetupAgentModal
+                        open={localAgentOpen}
+                        mode="setup-local"
+                        engine={localAgentEngine}
+                        cliId={localAgentCliId}
+                        onClose={() => setLocalAgentOpen(false)}
+                        onConnected={async (nextHub) => {
+                          try {
+                            const checked = await checkServer(nextHub)
+                            docSync.reset()
+                            setHub(checked.hub)
+                            setConnection(checked)
+                            patch({ mode: 'local', serverUrl: checked.hub.url || '/' })
+                          } catch (e) {
+                            setError(errorCode(e))
+                          }
+                        }}
+                      />
                     </div>
                   )}
 

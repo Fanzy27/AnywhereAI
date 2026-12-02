@@ -17,6 +17,16 @@ export interface QuietHoursConfig {
   onEnd: QuietEndAction
 }
 
+export const ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS = 4
+export const ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS = 1
+export const ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS = 24
+
+export function clampAcceptanceReplyTimeoutHours(raw: unknown, fallback = ACCEPTANCE_REPLY_TIMEOUT_DEFAULT_HOURS): number {
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS, Math.max(ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS, Math.round(n)))
+}
+
 export interface ProactivitySettingsView {
   enabled: boolean
   timezone?: string
@@ -26,6 +36,7 @@ export interface ProactivitySettingsView {
   quietMinPriority?: number
   quietHours?: Partial<QuietHoursConfig> & { categories?: Partial<Record<QuietCategory, boolean>> }
   maxWakesPerDay: number
+  acceptanceReplyTimeoutHours?: number
   kinds: Record<string, { leadMin?: number; enabled?: boolean }>
   briefs?: Record<string, { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }>
 }

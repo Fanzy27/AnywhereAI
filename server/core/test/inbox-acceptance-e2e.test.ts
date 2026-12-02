@@ -1618,4 +1618,240 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       await env.close()
     }
   })
+
+  test('One-pending-acceptance-per-todo invariant: same-role & cross-role duplicate blocked with hint, in-place reply succeeds, unbound allowed, concurrent race safe, and re-opening after reject/accept works', async () => {
+    const env = await makeEnv()
+    try {
+      let botSeq = 0
+      const p1 = await env.pairDevice('mac-one-card-per-todo')
+      const dev1 = new TestDevice(env, p1.token, 'mac-one-card-per-todo')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere'), botDecl('bot_sub_dup', '专项助理')]
+      wireDeviceHandlers(dev1, { nextBotId: () => `bot_onecard_${++botSeq}` })
+      await dev1.connect()
+
+      const cAlpha = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/onecard-alpha', name: 'OneCardAlpha', slug: 'onecard-alpha', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cAlpha.status, 201, JSON.stringify(cAlpha.body))
+      const alpha = cAlpha.body.project
+
+      const chiefTok = await pairChiefToken(env)
+      const provAlpha = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefTok,
+        body: { agentId: alpha.botAgentId, projectId: alpha.id },
+      })
+      assert.equal(provAlpha.status, 200, JSON.stringify(provAlpha.body))
+      const alphaTok = provAlpha.body.token as string
+
+      // Seed 3 todos in Alpha project via Project Bot `todo_add`
+      const t1Res = await mcpCall(env, alphaTok, 'todo_add', { text: '修复 404 与后台任务状态', prio: 'high', request_id: 'oc-td-1' })
+      const t2Res = await mcpCall(env, alphaTok, 'todo_add', { text: '跨角色重复发卡防护', prio: 'medium', request_id: 'oc-td-2' })
+      const t3Res = await mcpCall(env, alphaTok, 'todo_add', { text: '并发发卡竞态防护', prio: 'medium', request_id: 'oc-td-3' })
+      assert.equal(t1Res.ok, true, JSON.stringify(t1Res))
+      assert.equal(t2Res.ok, true, JSON.stringify(t2Res))
+      assert.equal(t3Res.ok, true, JSON.stringify(t3Res))
+      const td1 = t1Res.todo_id as string
+      const td2 = t2Res.todo_id as string
+      const td3 = t3Res.todo_id as string
+
+      const countPendingCardsForTodo = async (todoId: string): Promise<number> => {
+        const inbox = await env.http('GET', '/api/v1/extraction/inbox')
+        assert.equal(inbox.status, 200)
+        return (inbox.body.acceptances as any[]).filter(
+          (a) => a.status === 'pending' && Array.isArray(a.todos) && a.todos.some((t: any) => t.todoId === todoId),
+        ).length
+      }
+
+      // 1) Project Bot opens first acceptance card bound to td1 -> succeeds with explicit in-place update hint
+      const first = await mcpCall(env, alphaTok, 'review_request', {
+        title: '404 与后台任务修复（初版）',
+        result: '已完成首版修复并跑通单测。',
+        todo: td1,
+        request_id: 'oc-rev-1',
+      })
+      assert.equal(first.ok, true, JSON.stringify(first))
+      assert.equal(first.created, true)
+      const acc1 = first.acceptance_id as string
+      assert.ok(typeof first.hint === 'string' && first.hint.includes(`card="${acc1}"`), `expected update hint with card id, got: ${String(first.hint)}`)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // Idempotent replay with exact same request_id still succeeds (created=false), never spuriously conflicts
+      const replay = await mcpCall(env, alphaTok, 'review_request', {
+        title: '404 与后台任务修复（初版）',
+        result: '已完成首版修复并跑通单测。',
+        todo: td1,
+        request_id: 'oc-rev-1',
+      })
+      assert.equal(replay.ok, true, JSON.stringify(replay))
+      assert.equal(replay.created, false)
+      assert.equal(replay.acceptance_id, acc1)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // 2) Same role (Project Bot) tries to open a SECOND acceptance card for td1 -> REJECTED with E_CONFLICT + existing_card_id + actionable hint!
+      const dupSameRole = await mcpCall(env, alphaTok, 'review_request', {
+        title: '404 与后台任务修复（最终版）',
+        result: '补了一项边界修复，误开了第二张卡。',
+        todo: td1,
+        request_id: 'oc-rev-1-dup',
+      })
+      assert.equal(dupSameRole.ok, false, `duplicate card for same todo must be rejected: ${JSON.stringify(dupSameRole)}`)
+      assert.equal(dupSameRole.code, 'E_CONFLICT')
+      assert.equal(dupSameRole.details?.reason, 'todo_already_has_pending_acceptance')
+      assert.equal(dupSameRole.details?.existing_card_id, acc1)
+      assert.equal(dupSameRole.details?.todo_id, td1)
+      assert.equal(dupSameRole.details?.can_update_existing, true)
+      assert.ok(typeof dupSameRole.hint === 'string' && dupSameRole.hint.includes(`card="${acc1}"`), `expected actionable hint pointing to ${acc1}, got: ${String(dupSameRole.hint)}`)
+      assert.equal(await countPendingCardsForTodo(td1), 1, 'inbox must still contain strictly 1 pending card for td1')
+
+      // 3) Project Bot follows the hint and replies/updates acc1 in place -> succeeds, still 1 card in inbox
+      const updated = await mcpCall(env, alphaTok, 'review_request', {
+        card: acc1,
+        reply: '已按最终版补全边界修复，请在这张原卡上直接验收。',
+        result: '最终版已完成修复并通过全部回归。',
+        todo: td1, // passing the same todo on its own card is allowed
+      })
+      assert.equal(updated.ok, true, JSON.stringify(updated))
+      assert.equal(updated.updated, true)
+      assert.equal(updated.acceptance_id, acc1)
+      assert.equal(updated.acceptance.replies.length, 1)
+      assert.match(updated.acceptance.summary, /最终版/)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // 4) Cross-role conflict (Project Bot owns acc1 on td1 -> Chief tries to open a new card for td1 -> E_CONFLICT!)
+      const chiefDup = await mcpCall(env, chiefTok, 'review_request', {
+        title: '总管误重复发 td1 验收卡',
+        result: '不应生成第二张卡',
+        todo: td1,
+        request_id: 'oc-chief-dup-td1',
+      })
+      assert.equal(chiefDup.ok, false, JSON.stringify(chiefDup))
+      assert.equal(chiefDup.code, 'E_CONFLICT')
+      assert.equal(chiefDup.details?.existing_card_id, acc1)
+      assert.equal(chiefDup.details?.existing_owner_agent_id, alpha.botAgentId)
+      assert.equal(chiefDup.details?.can_update_existing, true)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // 5) Cross-role conflict reverse direction (Chief owns acc2 on td2 -> Project Bot & Custom Subordinate Bot both blocked with E_CONFLICT!)
+      const chiefCard = await mcpCall(env, chiefTok, 'review_request', {
+        title: '总管发起的 td2 验收卡',
+        result: '已完成并请验收',
+        todo: td2,
+        request_id: 'oc-chief-td2',
+      })
+      assert.equal(chiefCard.ok, true, JSON.stringify(chiefCard))
+      const acc2 = chiefCard.acceptance_id as string
+      assert.equal(await countPendingCardsForTodo(td2), 1)
+
+      const botDupTd2 = await mcpCall(env, alphaTok, 'review_request', {
+        title: '项目管家重复发 td2 验收卡',
+        result: '不应生成第二张卡',
+        todo: td2,
+        request_id: 'oc-bot-dup-td2',
+      })
+      assert.equal(botDupTd2.ok, false, JSON.stringify(botDupTd2))
+      assert.equal(botDupTd2.code, 'E_CONFLICT')
+      assert.equal(botDupTd2.details?.existing_card_id, acc2)
+      assert.equal(botDupTd2.details?.existing_owner_agent_id, null)
+      assert.equal(botDupTd2.details?.can_update_existing, false, 'Project Bot cannot mutate Chief-owned card directly')
+      assert.match(String(botDupTd2.hint), /原发起方|原卡/)
+
+      const subDupTd2 = await mcpCall(
+        env,
+        chiefTok,
+        'review_request',
+        { title: '下级 Bot 重复发 td2 验收卡', result: '不应生成第二张卡', todo: td2, request_id: 'oc-sub-dup-td2' },
+        { 'x-anywhere-bot-id': 'bot_sub_dup' },
+      )
+      assert.equal(subDupTd2.ok, false, JSON.stringify(subDupTd2))
+      assert.equal(subDupTd2.code, 'E_CONFLICT')
+      assert.equal(subDupTd2.details?.existing_card_id, acc2)
+      assert.equal(await countPendingCardsForTodo(td2), 1)
+
+      // 6) Unbound acceptance cards remain allowed (no hard block), while trying to bind an already-pending todo via update mode is blocked
+      const unbound = await mcpCall(env, alphaTok, 'review_request', {
+        title: '无对应待办的临时交付',
+        result: '确实没有待办，允许直接发验收卡。',
+        request_id: 'oc-unbound-1',
+      })
+      assert.equal(unbound.ok, true, JSON.stringify(unbound))
+      assert.equal(unbound.created, true)
+      assert.equal(unbound.warnings, undefined)
+      assert.match(String(unbound.hint), /未绑定待办/)
+      const accUnbound = unbound.acceptance_id as string
+
+      const bypassViaUpdate = await mcpCall(env, alphaTok, 'review_request', {
+        card: accUnbound,
+        reply: '试图把已绑在 acc1 的 td1 再绑到另一张未结卡',
+        todo: td1,
+      })
+      assert.equal(bypassViaUpdate.ok, false, JSON.stringify(bypassViaUpdate))
+      assert.equal(bypassViaUpdate.code, 'E_CONFLICT')
+      assert.equal(bypassViaUpdate.details?.existing_card_id, acc1)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // 7) Concurrent cross-role race on td3: strictly 1 succeeds and 1 gets E_CONFLICT pointing to the winner!
+      const [raceBot, raceChief] = await Promise.all([
+        mcpCall(env, alphaTok, 'review_request', { title: '并发卡-管家', result: '管家发卡', todo: td3, request_id: 'oc-race-bot' }),
+        mcpCall(env, chiefTok, 'review_request', { title: '并发卡-总管', result: '总管发卡', todo: td3, request_id: 'oc-race-chief' }),
+      ])
+      const raceWinners = [raceBot, raceChief].filter((r) => r.ok === true)
+      const raceLosers = [raceBot, raceChief].filter((r) => r.ok === false)
+      assert.equal(raceWinners.length, 1, `expected strictly 1 winner, got ${JSON.stringify([raceBot, raceChief])}`)
+      assert.equal(raceLosers.length, 1)
+      assert.equal(raceLosers[0]!.code, 'E_CONFLICT')
+      assert.equal(raceLosers[0]!.details?.existing_card_id, raceWinners[0]!.acceptance_id)
+      assert.equal(await countPendingCardsForTodo(td3), 1)
+
+      // 8) Exception after closed: rejecting acc1 leaves historical acc1 intact (`rejected`) AND allows opening a new card for td1!
+      const rejAcc1 = await env.http('POST', `/api/v1/acceptances/${acc1}/decide`, {
+        body: { action: 'reject', reason: '还需要补一条边界场景' },
+      })
+      assert.equal(rejAcc1.status, 200, JSON.stringify(rejAcc1.body))
+      assert.equal(await countPendingCardsForTodo(td1), 0)
+
+      const reopenAfterReject = await mcpCall(env, alphaTok, 'review_request', {
+        title: '404 与后台任务修复（驳回后重提）',
+        result: '已按驳回意见补齐边界场景并重测通过。',
+        todo: td1,
+        request_id: 'oc-rev-1-v2',
+      })
+      assert.equal(reopenAfterReject.ok, true, JSON.stringify(reopenAfterReject))
+      assert.equal(reopenAfterReject.created, true)
+      const acc1V2 = reopenAfterReject.acceptance_id as string
+      assert.notEqual(acc1V2, acc1)
+      assert.equal(await countPendingCardsForTodo(td1), 1)
+
+      // Accept acc1V2 -> td1 auto-flips to `- [x]`, while historical acc1 stays `rejected` & acc1V2 stays `accepted`
+      const acceptV2 = await env.http('POST', `/api/v1/acceptances/${acc1V2}/decide`, {
+        body: { action: 'accept', note: '通过' },
+      })
+      assert.equal(acceptV2.status, 200, JSON.stringify(acceptV2.body))
+      assert.equal(acceptV2.body.completedTodos[0].todoId, td1)
+
+      const histRows = (await env.db.query<{ id: string; status: string }>(
+        `SELECT id, status FROM acceptances WHERE id = ANY($1::text[]) ORDER BY created_at ASC`,
+        [[acc1, acc1V2]],
+      )).rows
+      assert.deepEqual(histRows, [
+        { id: acc1, status: 'rejected' },
+        { id: acc1V2, status: 'accepted' },
+      ])
+
+      // Subsequent follow-up work opens a new card bound to a fresh todo cleanly
+      const t4Res = await mcpCall(env, alphaTok, 'todo_add', { text: '404 验收通过后的新后续需求', prio: 'low', request_id: 'oc-td-4' })
+      assert.equal(t4Res.ok, true)
+      const followupCard = await mcpCall(env, alphaTok, 'review_request', {
+        title: '后续新增功能验收',
+        result: '已完成并绑定新待办。',
+        todo: t4Res.todo_id,
+        request_id: 'oc-rev-4',
+      })
+      assert.equal(followupCard.ok, true, JSON.stringify(followupCard))
+      assert.equal(followupCard.created, true)
+
+      dev1.close()
+    } finally {
+      await env.close()
+    }
+  })
 })

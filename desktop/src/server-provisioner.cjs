@@ -19,12 +19,13 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
-const DEFAULT_SERVER_INSTALLER_URL =
-  process.env.AA_SERVER_INSTALLER_URL ||
-  "https://releases.anywhereai.app/install-server.sh";
-const DEFAULT_SERVER_BUNDLE_URL =
-  process.env.AA_SERVER_BUNDLE_URL ||
-  "https://releases.anywhereai.app/core-linux-x64.tar.gz";
+const {
+  DEFAULT_SERVER_INSTALLER_URL,
+  DEFAULT_SERVER_BUNDLE_URL,
+  DEFAULT_MIRROR_PREFIX,
+  DEFAULT_MIRROR_FALLBACKS,
+  normalizeMirrorPrefix,
+} = require("./release-config.cjs");
 
 const SUPPORTED_ARCHES = new Set(["x86_64", "amd64", "aarch64", "arm64"]);
 
@@ -262,10 +263,19 @@ function validateServerInput(input, homeDir = os.homedir()) {
     input?.bundleUrl ?? DEFAULT_SERVER_BUNDLE_URL,
   ).trim();
   const domain = String(input?.domain ?? "").trim();
+  const tunnel = String(input?.tunnel ?? "none").trim().toLowerCase();
+  const publicUrl = String(input?.publicUrl ?? "").trim();
+  const mirror = normalizeMirrorPrefix(input?.mirror ?? DEFAULT_MIRROR_PREFIX);
+  const noTls = input?.noTls === true;
+  const withBrowser = input?.withBrowser === true;
 
   const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
   if (!urlish(installerUrl)) throw makeError("E_VALIDATION");
-  if (!urlish(bundleUrl)) throw makeError("E_VALIDATION");
+  if (bundleUrl && !urlish(bundleUrl)) throw makeError("E_VALIDATION");
+  if (!["none", "tailscale", "cloudflare"].includes(tunnel)) {
+    throw makeError("E_VALIDATION");
+  }
+  if (publicUrl && !urlish(publicUrl)) throw makeError("E_VALIDATION");
   if (
     domain &&
     (!/^[A-Za-z0-9.-]{1,253}$/.test(domain) || domain.startsWith("-"))
@@ -293,6 +303,11 @@ function validateServerInput(input, homeDir = os.homedir()) {
     installerUrl,
     bundleUrl,
     domain,
+    tunnel,
+    publicUrl,
+    mirror,
+    noTls,
+    withBrowser,
     confirmed: input?.confirmed === true,
     target: authMode === "alias" ? sshAlias : `${user}@${host}`,
     secrets,
@@ -891,7 +906,11 @@ async function probeServer(input, hooks = {}) {
       hasCaddyfile: kv.AA_HAS_CADDYFILE === "1",
     };
 
-    const portsNeeded = cfg.domain ? [22, 80, 443] : [22, 8787];
+    const portsNeeded = cfg.noTls
+      ? [22, 8787]
+      : cfg.tunnel && cfg.tunnel !== "none"
+        ? [22]
+        : [22, 80, 443];
     const firewall = {
       tool: kv.AA_FW || "none",
       active: kv.AA_FW_ACTIVE === "1",
@@ -980,12 +999,18 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
     return hooks.buildInstallCommand(cfg, { useSudo, useSudoStdin });
   }
   const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-  const installArgs = [
-    "--bundle",
-    sq(cfg.bundleUrl),
-    ...(cfg.domain ? ["--domain", sq(cfg.domain)] : []),
-    "--print-json",
-  ].join(" ");
+  const argList = [];
+  if (cfg.bundleUrl) argList.push("--bundle", sq(cfg.bundleUrl));
+  if (cfg.domain) argList.push("--domain", sq(cfg.domain));
+  if (cfg.tunnel && cfg.tunnel !== "none") {
+    argList.push("--tunnel", sq(cfg.tunnel));
+    if (cfg.publicUrl) argList.push("--public-url", sq(cfg.publicUrl));
+  }
+  if (cfg.mirror) argList.push("--mirror", sq(cfg.mirror));
+  if (cfg.noTls) argList.push("--no-tls");
+  if (cfg.withBrowser) argList.push("--with-browser");
+  argList.push("--print-json");
+  const installArgs = argList.join(" ");
 
   const runner = useSudo
     ? useSudoStdin
@@ -993,10 +1018,26 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
       : `sudo -n bash /tmp/aa-install.sh ${installArgs}`
     : `bash /tmp/aa-install.sh ${installArgs}`;
 
+  // Support automatic mirror fallback when downloading install-server.sh from GitHub on mainland China VPS.
+  const dlCandidates = [];
+  if (cfg.mirror && cfg.installerUrl.startsWith("https://github.com/")) {
+    dlCandidates.push(`${cfg.mirror}${cfg.installerUrl}`, cfg.installerUrl);
+  } else if (cfg.installerUrl.startsWith("https://github.com/")) {
+    dlCandidates.push(cfg.installerUrl);
+    for (const m of DEFAULT_MIRROR_FALLBACKS) {
+      dlCandidates.push(`${m}${cfg.installerUrl}`);
+    }
+  } else {
+    dlCandidates.push(cfg.installerUrl);
+  }
+  const downloadStep = dlCandidates
+    .map((u) => `curl -fsSL --connect-timeout 15 --max-time 120 ${sq(u)} -o /tmp/aa-install.sh`)
+    .join(" || ");
+
   return [
     "set -euo pipefail",
     "echo '[aa-progress:download] Downloading server installer...'",
-    `curl -fsSL ${sq(cfg.installerUrl)} -o /tmp/aa-install.sh`,
+    `( ${downloadStep} )`,
     "echo '[aa-progress:install] Running server installer...'",
     runner,
   ].join(" && ");
@@ -1212,6 +1253,10 @@ async function provisionServer(input, hooks = {}) {
       url: card.url,
       deviceCode: card.deviceCode,
       clientCode: card.clientCode,
+      ...(typeof card.deepLink === "string" && card.deepLink ? { deepLink: card.deepLink } : {}),
+      ...(typeof card.tlsMode === "string" && card.tlsMode ? { tlsMode: card.tlsMode } : {}),
+      ...(typeof card.tlsWarning === "string" && card.tlsWarning ? { tlsWarning: card.tlsWarning } : {}),
+      ...(typeof card.chiefInstalled === "boolean" ? { chiefInstalled: card.chiefInstalled } : {}),
       dataDir: card.dataDir || "/var/lib/anywhereai/data",
       installRoot: card.installRoot || "/opt/anywhereai",
       healthCheck,

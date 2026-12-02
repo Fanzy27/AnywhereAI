@@ -128,6 +128,7 @@ export default {
   "notifCenter.cat.candidate": "待确认整理",
   "notifCenter.cat.calendar": "日程提醒",
   "notifCenter.cat.report": "定期报告",
+  "notifCenter.cat.staleNoReply": "超时未回应",
   "notifCenter.cat.notice": "新通知",
   "pick.model": "模型",
   "pick.effort": "思考强度",

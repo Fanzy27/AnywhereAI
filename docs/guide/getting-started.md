@@ -44,47 +44,50 @@ Open **http://127.0.0.1:5173/?aa-demo** in your browser.
 
 For 24/7 operation (always-on Super Agent, cloud information source connectors, Web Push notifications, and multi-device sync), deploy the Hub on a personal Linux VPS or home server.
 
-### 1. Build Release Bundles
+### 1. One-Command Prebuilt Linux Server Install (Recommended)
 
-From the repository root on your build machine:
-
-```bash
-npm install
-npm run build
-cd web && npm install && npm run build && cd ..
-
-# Package self-contained Core + Web and Chief runtime tarballs
-node ops/build-release.mjs
-```
-
-### 2. One-Command Linux Server Install
-
-Run `ops/install-server.sh` on a fresh Linux host (as `root`). It provisions Node 24, systemd services (`anywhereai-core` and `anywhereai-chief`), PostgreSQL integration, optional HTTPS or tunnel routing, and prints a one-time **Connection Card** (URL + pairing code):
+No `git clone`, no local Node 24 installation, and no `npm ci` on your server. Run `install-server.sh` on a fresh Linux `x86_64` or `arm64` host (as `root`). It automatically fetches the matching prebuilt unified bundle (**Core + Web UI + 24/7 Chief Super Agent + embedded PostgreSQL**), provisions `anywhereai-core` and `anywhereai-chief` systemd services, sets up phone-ready HTTPS, and prints a one-time **Connection Card** + `anywhereai://connect` deep link:
 
 ```bash
-# With your own domain + automatic HTTPS
-sudo bash ops/install-server.sh \
-  --bundle ./dist/aa-core.tgz \
-  --chief-bundle ./dist/aa-chief.tgz \
-  --domain hub.example.com \
-  --email you@example.com
+# Public VPS without a domain — automatically issues Let's Encrypt shortlived public-IP HTTPS (auto-renews every 6h):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
 
-# Or behind Tailscale / Cloudflare Tunnel
-sudo bash ops/install-server.sh \
-  --bundle ./dist/aa-core.tgz \
-  --chief-bundle ./dist/aa-chief.tgz \
-  --tunnel tailscale \
-  --public-url https://anywhereai.your-tailnet.ts.net
+# With your own domain + automatic Caddy HTTPS:
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --domain hub.example.com --email you@example.com
+
+# Behind NAT or firewall blocking 80/443 (Tailscale HTTPS):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --tunnel tailscale
+
+# Mainland China / restricted networks (automatic mirror fallback is built in; or specify explicitly):
+curl -fsSL https://ghfast.top/https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --mirror https://ghfast.top/
 ```
 
-> Re-running `install-server.sh` is idempotent and upgrades your installation cleanly without touching your Postgres database or Markdown Vault.
+> Re-running `install-server.sh` is idempotent and upgrades your installation cleanly without touching your Postgres database or Markdown Vault. Once paired in the Desktop App, saving your Model API automatically syncs to the remote 24/7 Chief — no manual `/etc/anywhereai/chief.env` editing is required.
+
+### 2. Building Your Own Server Bundle from Source (Optional)
+
+If you want to package a custom server tarball yourself (requires Node >= 24.9):
+
+```bash
+npm ci && npm run build
+(cd agents && npm run build)
+(cd web && npm ci && npm run build)
+node ops/build-server-bundle.mjs --arch x64 --install-deps --out ./dist
+sudo bash ops/install-server.sh --bundle ./dist/anywhereai-server-linux-x64.tar.gz --domain hub.example.com
+```
 
 ### 3. Verify Server Health
 
 ```bash
-curl https://hub.example.com/healthz
+systemctl is-active anywhereai-core anywhereai-chief
+curl https://<your-domain-or-ip>/healthz
 # => {"ok":true}
 ```
+
+> **Using your own AI Agent to install?** Point Claude Code, Codex, Cursor, or Antigravity at [AGENT_INSTALL.md](../AGENT_INSTALL.md).
 
 ---
 

@@ -31,12 +31,17 @@ import type { Tokenizer } from '../docs/tokenize.ts'
 import type { EmbeddingClient } from '../docs/embeddings.ts'
 import { requireScope } from '../auth/service.ts'
 import type { ChiefService } from '../chief/service.ts'
-import { HHMM_RE, isValidTimezone } from '../chief/proactivity.ts'
+import {
+  ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS,
+  ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS,
+  HHMM_RE,
+  isValidTimezone,
+} from '../chief/proactivity.ts'
 import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
-import { enqueueAcceptanceActionWake, getAcceptanceView } from '../proposals/service.ts'
+import { enqueueAcceptanceActionWake, getAcceptanceView, sweepStaleAcceptances } from '../proposals/service.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
@@ -153,12 +158,13 @@ const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), lim
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER)]).optional() })
 
-export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
+export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** clock for proactive / acceptance timers (tests) */ chiefNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
   embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
+  const nowFn = chiefNow ?? Date.now
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -519,6 +525,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
       }).optional(),
       maxWakesPerDay: z.number().int().min(0).max(500).optional(),
       maxModelTurnsPerDay: z.number().int().min(0).max(500).optional(),
+      acceptanceReplyTimeoutHours: z.number().int().min(ACCEPTANCE_REPLY_TIMEOUT_MIN_HOURS).max(ACCEPTANCE_REPLY_TIMEOUT_MAX_HOURS).optional(),
       kinds: z.record(z.string(), z.object({ enabled: z.boolean().optional(), cooldownSec: z.number().int().min(0).max(86_400).optional(), leadMin: z.number().int().min(0).max(10_080).optional() })).optional(),
       briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(HHMM_RE).optional(), weekday: z.number().int().min(0).max(6).optional(), dayOfMonth: z.union([z.literal('last'), z.number().int().min(1).max(28)]).optional() })).optional(),
     }), req.body ?? {})
@@ -529,6 +536,17 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
       ...(kinds ? { kinds } : {}),
       ...(briefs ? { briefs } : {}),
     })
+    if (b.acceptanceReplyTimeoutHours !== undefined) {
+      await sweepStaleAcceptances(
+        {
+          db: hub.db,
+          ...(hub.notifications ? { notifications: hub.notifications } : {}),
+          proactivity: hub.proactivity,
+          log,
+        },
+        nowFn(),
+      )
+    }
     return { settings: s }
   })
 
@@ -1561,9 +1579,10 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
       if (pendingAcc) {
         await hub.db.query(
-          `UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3, updated_at=$2 WHERE id=$1 AND status='pending'`,
+          `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, updated_at=$2 WHERE id=$1 AND status='pending'`,
           [pendingAcc.id, now, note === '' ? null : note],
         )
+        await hub.notifications?.markReadByRef(`#/inbox/${pendingAcc.id}`)
         inboxBus.emit()
         const view = await getAcceptanceView(hub.db, pendingAcc.id)
         if (view) await enqueueAcceptanceActionWake(hub, view, 'accept', { note, now })
@@ -1575,9 +1594,10 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
     if (pendingAcc) {
       await hub.db.query(
-        `UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4, updated_at=$2 WHERE id=$1 AND status='pending'`,
+        `UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, updated_at=$2 WHERE id=$1 AND status='pending'`,
         [pendingAcc.id, now, note, note === '' ? null : note],
       )
+      await hub.notifications?.markReadByRef(`#/inbox/${pendingAcc.id}`)
       inboxBus.emit()
       const view = await getAcceptanceView(hub.db, pendingAcc.id)
       if (view) await enqueueAcceptanceActionWake(hub, view, 'reject', { note, reason: note, now })
@@ -1586,7 +1606,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     return { task, decision: 'reject' }
   })
   if (taskStore !== undefined) {
-    await registerExtractRoutes(app, { hub, log, tasks: taskStore, ...(monitor !== undefined ? { worker: monitor } : {}), ...(tokenize ? { tokenize } : {}), ...(chief !== undefined ? { events: chief.events } : {}), emit: timelineSink(hub.store) })
+    await registerExtractRoutes(app, { hub, log, tasks: taskStore, ...(monitor !== undefined ? { worker: monitor } : {}), ...(tokenize ? { tokenize } : {}), ...(chief !== undefined ? { events: chief.events } : {}), emit: timelineSink(hub.store), now: nowFn })
   }
   if (chief) await registerChiefRoutes(app, { hub, chief, rest })
   if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })

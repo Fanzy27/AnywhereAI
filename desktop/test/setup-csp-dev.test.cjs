@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { createSetupRuntime } = require("../src/setup.cjs");
-const { UI_CSP, resolveDevOrigin, applyPackagedUiCsp } = require("../src/csp.cjs");
+const { UI_CSP, HTML_SANDBOX_CSP, resolveDevOrigin, applyPackagedUiCsp } = require("../src/csp.cjs");
 
 function makeSafeStorage() {
   return {
@@ -247,6 +247,18 @@ test("main.cjs CSP guard preserves attachment default-src 'none' and skips /api/
   const applied = applyPackagedUiCsp(bareUiHeaders, "http://127.0.0.1:12345/index.html");
   assert.deepEqual(applied["Content-Security-Policy"], [UI_CSP]);
   assert.match(applied["Content-Security-Policy"][0], /\bimg-src\b[^;]*\bblob:/i);
+
+  // Serves /html-sandbox.html with HTML_SANDBOX_CSP (allows inline interactive scripts while blocking all network/exfiltration)
+  const sandboxApplied = applyPackagedUiCsp(bareUiHeaders, "http://127.0.0.1:12345/html-sandbox.html?sid=sb_1");
+  assert.deepEqual(sandboxApplied["Content-Security-Policy"], [HTML_SANDBOX_CSP]);
+  const sbDirs = parseCspDirectives(sandboxApplied["Content-Security-Policy"][0]);
+  assert.equal(sbDirs["default-src"], "'none'");
+  assert.equal(sbDirs["connect-src"], "'none'");
+  assert.equal(sbDirs["frame-src"], "'none'");
+  assert.equal(sbDirs["object-src"], "'none'");
+  assert.equal(sbDirs["form-action"], "'none'");
+  assert.match(sbDirs["script-src"] || "", /'unsafe-inline'/);
+  assert.doesNotMatch(sbDirs["img-src"] || "", /https?:/i);
 
   // resolveDevOrigin only resolves when dev === true and scheme is http(s)
   assert.equal(resolveDevOrigin({ dev: false, devUrl: "http://127.0.0.1:5180/" }), undefined);

@@ -682,3 +682,42 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+
+/* Inline [[wikilink]] document & worker links inside reminder summaries */
+.aa-notif-arrival a.cx-doc-pill,
+.aa-notif-arrival a.cx-worker-pill,
+.aa-notif-popover a.cx-doc-pill,
+.aa-notif-popover a.cx-worker-pill,
+.aa-notif-inline-links a.cx-doc-pill,
+.aa-notif-inline-links a.cx-worker-pill {
+  display: inline;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--info-soft);
+  color: var(--info);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--info) 42%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+  transition: background var(--t-micro), text-decoration-color var(--t-micro);
+}
+
+.aa-notif-arrival a.cx-doc-pill:hover,
+.aa-notif-arrival a.cx-worker-pill:hover,
+.aa-notif-popover a.cx-doc-pill:hover,
+.aa-notif-popover a.cx-worker-pill:hover,
+.aa-notif-inline-links a.cx-doc-pill:hover,
+.aa-notif-inline-links a.cx-worker-pill:hover {
+  background: color-mix(in srgb, var(--info) 18%, transparent);
+  text-decoration-color: var(--info);
+}
+
+.aa-notif-arrival a.cx-user-link,
+.aa-notif-popover a.cx-user-link,
+.aa-notif-inline-links a.cx-user-link {
+  color: var(--info);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--info) 42%, transparent);
+  text-underline-offset: 2px;
+}

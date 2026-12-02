@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:;" />
+  <title>AnywhereAI Menu Bar</title>
+  <link rel="stylesheet" href="./tray.css" />
+</head>
+<body data-theme="light" data-mode="hidden">
+  <div id="tray-root" class="tray-root">
+    <!-- Mode 1: Anchored Arrival Notification Box (non-focus-stealing, 8s auto-dismiss) -->
+    <section id="alert-card" class="tray-card tray-alert is-hidden" role="status" aria-live="polite">
+      <span class="tray-caret" aria-hidden="true"></span>
+      <div class="alert-head">
+        <span id="alert-dot" class="live-dot is-urgent" aria-hidden="true"></span>
+        <span id="alert-cat" class="cat-label"></span>
+        <span id="alert-time" class="time-label"></span>
+        <span id="alert-more-pill" class="more-pill is-hidden"></span>
+        <button id="alert-close" type="button" class="icon-btn" aria-label="关闭">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="alert-body" role="button" tabindex="0" class="alert-body">
+        <div id="alert-title" class="item-title clamp-2"></div>
+        <div id="alert-snippet" class="item-snippet clamp-2"></div>
+        <div id="alert-meta" class="item-meta clamp-1 is-hidden"></div>
+      </div>
+      <div class="alert-actions">
+        <button id="alert-view" type="button" class="pill-btn pill-btn-primary"></button>
+        <button id="alert-read" type="button" class="pill-btn"></button>
+        <button id="alert-all" type="button" class="text-link is-hidden"></button>
+      </div>
+      <div class="alert-progress-track" aria-hidden="true">
+        <div id="alert-progress-bar" class="alert-progress-bar"></div>
+      </div>
+    </section>
+
+    <!-- Mode 2: Clicked Menu Bar Small Window (quick toggle + pet status + unread list + shortcuts) -->
+    <section id="popover-card" class="tray-card tray-popover is-hidden" role="region" aria-label="AnywhereAI 菜单栏">
+      <span class="tray-caret" aria-hidden="true"></span>
+
+      <header class="pop-head">
+        <div class="pop-brand">
+          <span class="brand-cat" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M5.2 4.3c.6-.3 1.4 0 2 .6l1.9 2.1c.9-.3 1.9-.5 2.9-.5s2 .2 2.9.5l1.9-2.1c.6-.6 1.4-.9 2-.6.6.3.9 1 .8 1.9l-.3 3.3c.8 1.2 1.2 2.6 1.2 4.2 0 4.2-3.8 6.8-8.5 6.8s-8.5-2.6-8.5-6.8c0-1.6.4-3 1.2-4.2l-.3-3.3c-.1-.9.2-1.6.8-1.9Z"/></svg>
+          </span>
+          <span class="pop-title">AnywhereAI</span>
+          <span id="pop-count" class="count-pill is-hidden">0</span>
+        </div>
+        <div class="pop-head-tools">
+          <button id="pop-read-all" type="button" class="text-btn is-hidden" data-testid="tray-read-all"></button>
+          <button id="pop-refresh" type="button" class="pop-icon-btn" data-testid="tray-refresh" aria-label="刷新" title="刷新">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          </button>
+          <button id="pop-open-main" type="button" class="text-btn text-btn-strong"></button>
+        </div>
+      </header>
+
+      <!-- Direct 1-click Menu Bar Notification Switch (no digging into Settings!) -->
+      <div class="toggle-strip" data-testid="tray-notify-control">
+        <div class="toggle-row">
+          <div class="toggle-copy">
+            <div id="toggle-label" class="toggle-label"></div>
+            <div id="toggle-sub" class="toggle-sub"></div>
+          </div>
+          <button id="toggle-switch" type="button" class="switch" role="switch" aria-checked="true" data-testid="tray-notify-switch"></button>
+        </div>
+        <div id="pet-notice" class="pet-notice is-hidden" data-testid="tray-pet-notice">
+          <span class="pet-notice-dot" aria-hidden="true"></span>
+          <span id="pet-notice-text" class="pet-notice-text"></span>
+          <button id="pet-notice-btn" type="button" class="pet-notice-btn"></button>
+        </div>
+      </div>
+
+      <!-- Unread / All reminder filter tabs -->
+      <div class="pop-tabs" role="tablist" aria-label="筛选提醒" data-testid="tray-filter-tabs">
+        <button id="tab-unread" type="button" role="tab" aria-selected="true" class="pop-tab is-active" data-testid="tray-tab-unread"></button>
+        <button id="tab-all" type="button" role="tab" aria-selected="false" class="pop-tab" data-testid="tray-tab-all"></button>
+      </div>
+
+      <!-- Live reminder list (unread & all) -->
+      <div id="pop-list" class="pop-list" data-testid="tray-reminder-list"></div>
+
+      <!-- Quick footer shortcuts -->
+      <footer class="pop-foot">
+        <div class="foot-left">
+          <button id="foot-inbox" type="button" class="foot-btn" data-testid="tray-open-inbox"></button>
+          <button id="foot-settings" type="button" class="foot-btn" data-testid="tray-open-settings"></button>
+          <button id="foot-pet" type="button" class="foot-btn" data-testid="tray-toggle-pet"></button>
+        </div>
+        <button id="foot-quit" type="button" class="foot-btn foot-btn-muted"></button>
+      </footer>
+    </section>
+  </div>
+  <script src="./tray-renderer.js"></script>
+</body>
+</html>

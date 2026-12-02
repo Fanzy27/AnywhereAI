@@ -1260,6 +1260,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .chat-resizer:focus-visible { outline: 2px solid var(--accent, var(--dsw-alias-brand-primary)); outline-offset: -2px; border-radius: 3px; }
 body.is-pane-resizing { cursor: col-resize; user-select: none; }
 body.is-pane-resizing * { cursor: col-resize !important; user-select: none !important; }
+body.is-pane-resizing iframe { pointer-events: none !important; }
 .chat-phone .chat-resizer, .chat-tablet .chat-resizer { display: none; }
 /* Compact session rows (owner feedback): no agent icon/name, one line, DSH-style title marquee on hover when truncated. */
 .chat-session-row { min-height: 31px; padding: 5px 8px; gap: 7px; }
@@ -1422,7 +1423,10 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body a[href^="#/docs/"],
 .page.chat .cx-assistant-body a[href^="aa-doc:"],
 .page.chat .cx-thought a[href^="#/docs/"],
-.page.chat .cx-thought a[href^="aa-doc:"] {
+.page.chat .cx-thought a[href^="aa-doc:"],
+.page.chat .cx-user-bubble a[href^="aa-doc:"],
+.page.chat .cx-hub-body a[href^="aa-doc:"],
+.cx-file-md a[href^="aa-doc:"] {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -1440,10 +1444,16 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
+.page.chat .cx-user-bubble a[href^="aa-doc:"] {
+  background: var(--surface-card, var(--surface));
+}
 .page.chat .cx-assistant-body a[href^="#/docs/"]:hover,
 .page.chat .cx-assistant-body a[href^="aa-doc:"]:hover,
 .page.chat .cx-thought a[href^="#/docs/"]:hover,
-.page.chat .cx-thought a[href^="aa-doc:"]:hover {
+.page.chat .cx-thought a[href^="aa-doc:"]:hover,
+.page.chat .cx-user-bubble a[href^="aa-doc:"]:hover,
+.page.chat .cx-hub-body a[href^="aa-doc:"]:hover,
+.cx-file-md a[href^="aa-doc:"]:hover {
   background: var(--surface-3);
   border-color: color-mix(in srgb, var(--text) 28%, transparent);
   text-decoration: none;
@@ -1452,7 +1462,10 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body a[href^="#/worker-session/"],
 .page.chat .cx-assistant-body a[href^="aa-worker:"],
 .page.chat .cx-thought a[href^="#/worker-session/"],
-.page.chat .cx-thought a[href^="aa-worker:"] {
+.page.chat .cx-thought a[href^="aa-worker:"],
+.page.chat .cx-user-bubble a[href^="aa-worker:"],
+.page.chat .cx-hub-body a[href^="aa-worker:"],
+.cx-file-md a[href^="aa-worker:"] {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1473,7 +1486,10 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body a[href^="#/worker-session/"]:hover,
 .page.chat .cx-assistant-body a[href^="aa-worker:"]:hover,
 .page.chat .cx-thought a[href^="#/worker-session/"]:hover,
-.page.chat .cx-thought a[href^="aa-worker:"]:hover {
+.page.chat .cx-thought a[href^="aa-worker:"]:hover,
+.page.chat .cx-user-bubble a[href^="aa-worker:"]:hover,
+.page.chat .cx-hub-body a[href^="aa-worker:"]:hover,
+.cx-file-md a[href^="aa-worker:"]:hover {
   background: color-mix(in srgb, var(--terra, #d97757) 16%, var(--surface));
   border-color: color-mix(in srgb, var(--terra, #d97757) 56%, transparent);
   text-decoration: none;
@@ -1481,7 +1497,10 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 :root[data-theme="dark"] .page.chat .cx-assistant-body a[href^="aa-worker:"],
 :root[data-theme="dark"] .page.chat .cx-assistant-body a[href^="#/worker-session/"],
 :root[data-theme="dark"] .page.chat .cx-thought a[href^="aa-worker:"],
-:root[data-theme="dark"] .page.chat .cx-thought a[href^="#/worker-session/"] {
+:root[data-theme="dark"] .page.chat .cx-thought a[href^="#/worker-session/"],
+:root[data-theme="dark"] .page.chat .cx-user-bubble a[href^="aa-worker:"],
+:root[data-theme="dark"] .page.chat .cx-hub-body a[href^="aa-worker:"],
+:root[data-theme="dark"] .cx-file-md a[href^="aa-worker:"] {
   color: var(--terra, #e69275);
   background: color-mix(in srgb, var(--terra, #e69275) 14%, var(--surface));
   border-color: color-mix(in srgb, var(--terra, #e69275) 36%, var(--line-strong));
@@ -1489,12 +1508,16 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body a[href^="aa-doc:"] > svg,
 .page.chat .cx-assistant-body a[href^="aa-worker:"] > svg,
 .page.chat .cx-thought a[href^="aa-doc:"] > svg,
-.page.chat .cx-thought a[href^="aa-worker:"] > svg {
+.page.chat .cx-thought a[href^="aa-worker:"] > svg,
+.cx-file-md a[href^="aa-doc:"] > svg,
+.cx-file-md a[href^="aa-worker:"] > svg {
   display: none;
 }
 @media (max-width: 719px) {
   .page.chat .cx-assistant-body a[href^="aa-worker:"],
-  .page.chat .cx-assistant-body a[href^="#/worker-session/"] {
+  .page.chat .cx-assistant-body a[href^="#/worker-session/"],
+  .page.chat .cx-user-bubble a[href^="aa-worker:"],
+  .page.chat .cx-hub-body a[href^="aa-worker:"] {
     padding: 3px 11px;
     line-height: 1.7;
   }
