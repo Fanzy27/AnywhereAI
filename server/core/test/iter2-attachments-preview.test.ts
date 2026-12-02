@@ -93,41 +93,37 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
   // Unsupported MIME returns structured details
   const unsupportedRes = await fetch(`${env.base}/api/v1/attachments`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'application/x-msdownload', 'x-attachment-name': 'app.exe' },
-    body: Buffer.from('MZ'),
+    headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'application/x-unknown-vendor-test', 'x-attachment-name': 'weird.zzz' },
+    body: Buffer.from('ZZ'),
   })
   assert.equal(unsupportedRes.status, 400)
   const unsupportedBody = (await unsupportedRes.json()) as { error: any }
   assert.equal(unsupportedBody.error?.code, 'E_VALIDATION')
-  assert.equal(unsupportedBody.error?.details?.mime, 'application/x-msdownload')
+  assert.equal(unsupportedBody.error?.details?.mime, 'application/x-unknown-vendor-test')
   assert.equal(unsupportedBody.error?.details?.reason, 'unsupported_mime')
 
-  // Upload > 25 MiB rejected (413)
-  const tooBig = Buffer.alloc(25 * 1024 * 1024 + 1, 0x61)
+  // Upload > 100 MiB rejected (413) upfront via Content-Length without buffering 100 MiB in RAM
+  const overMaxLength = 100 * 1024 * 1024 + 1
   const bigRes = await new Promise<{ status: number; body: any }>((resolve, reject) => {
     let settled = false
     let gotResponse = false
-    let stopped = false
-    let startTimer: ReturnType<typeof setTimeout> | undefined
     let req: ReturnType<typeof httpRequest>
     const done = (val: { status: number; body: any }) => {
-      if (!settled) { settled = true; stopped = true; clearTimeout(startTimer); req?.destroy(); resolve(val) }
+      if (!settled) { settled = true; req?.destroy(); resolve(val) }
     }
     const fail = (err: unknown) => {
-      if (!settled) { settled = true; stopped = true; clearTimeout(startTimer); req?.destroy(); reject(err) }
+      if (!settled) { settled = true; req?.destroy(); reject(err) }
     }
     req = httpRequest(`${env.base}/api/v1/attachments`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${clientWrite.token}`,
-        'content-type': 'application/octet-stream',
-        'x-attachment-name': 'big.bin',
-        'content-length': String(tooBig.length),
+        'content-type': 'application/x-apple-diskimage',
+        'x-attachment-name': 'oversized.dmg',
+        'content-length': String(overMaxLength),
       },
     }, (res) => {
       gotResponse = true
-      stopped = true
-      clearTimeout(startTimer)
       const chunks: Buffer[] = []
       res.on('data', (c: Buffer) => chunks.push(c))
       res.on('error', fail)
@@ -142,32 +138,15 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
       })
     })
     req.on('error', (err: NodeJS.ErrnoException) => {
-      // If Fastify already started replying 413 and closed the socket while writing, let res finish.
       if (gotResponse && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) return
       fail(err)
     })
-    // Flush headers first so Fastify rejects Content-Length > bodyLimit with 413 before any chunk writes hit EPIPE.
     req.flushHeaders()
-    let offset = 0
-    const CHUNK = 64 * 1024
-    const pump = () => {
-      if (stopped) return
-      if (offset >= tooBig.length) {
-        req.end()
-        return
-      }
-      const end = Math.min(offset + CHUNK, tooBig.length)
-      const ok = req.write(tooBig.subarray(offset, end))
-      offset = end
-      if (stopped) return
-      if (ok) setImmediate(pump)
-      else req.once('drain', pump)
-    }
-    startTimer = setTimeout(pump, 200)
   })
   assert.equal(bigRes.status, 413)
   assert.equal(bigRes.body?.error?.code, 'E_PAYLOAD_TOO_LARGE')
-  assert.equal(bigRes.body?.error?.details?.maxBytes, 26_214_400)
+  assert.equal(bigRes.body?.error?.details?.maxBytes, 104_857_600)
+  assert.equal(bigRes.body?.error?.details?.sizeBytes, overMaxLength)
   assert.equal(bigRes.body?.error?.details?.reason, 'exceeds_max_bytes')
 
   // Upload PNG + duplicate PNG (SHA-256 deduplicated on disk)
@@ -288,9 +267,12 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
     assert.equal(deliveredToDevice.length, 1)
     assert.equal(deliveredToDevice[0].attachments[0].ref, att1.ref)
 
-    // Pinned attachment now has expires_at = NULL
-    const row1 = (await env.db.query<{ expires_at: number | null; session_id: string | null }>(`SELECT expires_at, session_id FROM attachments WHERE id=$1`, [att1.id])).rows[0]
-    assert.equal(row1?.expires_at, null)
+    // Delivered attachment binds session_id and obeys the unified 3-day retention policy (no hidden permanent exemption)
+    const row1 = (await env.db.query<{ created_at: string | number; expires_at: string | number | null; session_id: string | null }>(
+      `SELECT created_at, expires_at, session_id FROM attachments WHERE id=$1`,
+      [att1.id],
+    )).rows[0]
+    assert.equal(Number(row1?.expires_at), Number(row1?.created_at) + 3 * 86_400_000)
     assert.equal(row1?.session_id, 'ses-att-1')
 
     // Appending user_message preserves mediaType & ref in snapshot
@@ -308,12 +290,109 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
     dev.close()
   }
 
-  // GC: att2 shares sha256 with pinned att1 -> att2 deleted from DB, blob KEPT on disk; attJson has unique sha256 -> deleted from DB AND blob unlinked
-  const future = Date.now() + 5 * 86_400_000
-  const purged = await purgeExpiredAttachments(env.db, tmpDir, future)
+  // GC with shared sha256: age att2 & attJson past 3 days while att1 stays fresh -> att2 & attJson deleted, shared blob KEPT for live att1
+  const oldTs = Date.now() - 4 * 86_400_000
+  await env.db.query(`UPDATE attachments SET created_at = $1, expires_at = $2 WHERE id = ANY($3::text[])`, [
+    oldTs,
+    oldTs + 3 * 86_400_000,
+    [att2.id, attJson.id],
+  ])
+  const purged = await purgeExpiredAttachments(env.db, tmpDir, Date.now())
   assert.equal(purged, 2)
-  assert.equal(existsSync(blobFile), true, 'shared sha256 blob kept while att1 still references it')
+  assert.equal(existsSync(blobFile), true, 'shared sha256 blob kept while live att1 still references it')
   assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), attJson.sha256)), false, 'unreferenced blob must be unlinked')
+
+  // Once att1 itself exceeds the 3-day unified retention window, it is purged too and its blob is unlinked
+  const purgedAtt1 = await purgeExpiredAttachments(env.db, tmpDir, Date.now() + 4 * 86_400_000)
+  assert.equal(purgedAtt1, 1)
+  assert.equal(existsSync(blobFile), false, 'shared blob unlinked once all referencing attachments expire')
+})
+
+test('Attachments retention policy: default 3 days, forever disables cleanup, switching back purges expired immediately, and historical NULL rows obey policy', async () => {
+  const clientRead = await env.pairDevice('ret-read', 'client', 'read')
+  const clientWrite = await env.pairDevice('ret-write', 'client', 'write')
+
+  // 1. Default policy is 3 days
+  const initial = await env.http('GET', '/api/v1/attachments/settings', { token: clientRead.token })
+  assert.equal(initial.status, 200, JSON.stringify(initial.body))
+  assert.equal(initial.body.settings.retentionDays, 3)
+  assert.equal(initial.body.settings.defaultDays, 3)
+
+  // Read-only client cannot mutate retention settings; invalid values rejected with 400
+  const roPatch = await env.http('PATCH', '/api/v1/attachments/settings', { token: clientRead.token, body: { retentionDays: 7 } })
+  assert.equal(roPatch.status, 403)
+  for (const bad of [0, -2, 3651, 1.5, '7']) {
+    const badRes = await env.http('PATCH', '/api/v1/attachments/settings', { token: clientWrite.token, body: { retentionDays: bad } })
+    assert.equal(badRes.status, 400, `expected 400 for retentionDays=${String(bad)}`)
+  }
+
+  // 2. Upload two attachments: make one historical/expired (4 days old, simulating legacy pinned expires_at = NULL) and one fresh
+  const uploadOne = async (name: string, payload: string) => {
+    const res = await fetch(`${env.base}/api/v1/attachments`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'application/octet-stream', 'x-attachment-name': name },
+      body: Buffer.from(payload, 'utf8'),
+    })
+    assert.equal(res.status, 201)
+    return ((await res.json()) as { attachment: any }).attachment
+  }
+  const expiredAtt = await uploadOne('legacy-pinned.dmg', 'legacy-pinned-payload-' + randomUUID())
+  const freshAtt = await uploadOne('fresh.dmg', 'fresh-payload-' + randomUUID())
+  const fourDaysAgo = Date.now() - 4 * 86_400_000
+  await env.db.query(`UPDATE attachments SET created_at = $1, expires_at = NULL WHERE id = $2`, [fourDaysAgo, expiredAtt.id])
+
+  // Under default 3-day policy, purgeExpiredAttachments removes the 4-day-old historical row even if expires_at was NULL
+  const purgedDefault = await purgeExpiredAttachments(env.db, tmpDir, Date.now())
+  assert.equal(purgedDefault, 1)
+  assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), expiredAtt.sha256)), false)
+  assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), freshAtt.sha256)), true)
+
+  // Expired attachment GET returns 404 with reason='attachment_not_found'
+  const goneRes = await fetch(`${env.base}${expiredAtt.ref}`, { headers: { authorization: `Bearer ${clientRead.token}` } })
+  assert.equal(goneRes.status, 404)
+  const goneBody = (await goneRes.json()) as { error: any }
+  assert.equal(goneBody.error?.code, 'E_NOT_FOUND')
+  assert.equal(goneBody.error?.details?.reason, 'attachment_not_found')
+
+  // 3. Switch to keep forever (retentionDays: null) -> nothing is purged even years later
+  const toForever = await env.http('PATCH', '/api/v1/attachments/settings', {
+    token: clientWrite.token,
+    body: { retentionDays: null },
+  })
+  assert.equal(toForever.status, 200, JSON.stringify(toForever.body))
+  assert.equal(toForever.body.settings.retentionDays, null)
+  assert.equal(toForever.body.purged, 0)
+
+  const foreverAtt = await uploadOne('keep-me.dmg', 'forever-payload-' + randomUUID())
+  const tenDaysAgo = Date.now() - 10 * 86_400_000
+  await env.db.query(`UPDATE attachments SET created_at = $1 WHERE id = $2`, [tenDaysAgo, foreverAtt.id])
+  const purgedWhileForever = await purgeExpiredAttachments(env.db, tmpDir, Date.now() + 365 * 86_400_000)
+  assert.equal(purgedWhileForever, 0)
+  assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), foreverAtt.sha256)), true)
+
+  // 4. Switch from forever back to short-term (3 days) -> 10-day-old attachment is IMMEDIATELY purged, fresh stays!
+  const backToShort = await env.http('PATCH', '/api/v1/attachments/settings', {
+    token: clientWrite.token,
+    body: { retentionDays: 3 },
+  })
+  assert.equal(backToShort.status, 200, JSON.stringify(backToShort.body))
+  assert.equal(backToShort.body.settings.retentionDays, 3)
+  assert.equal(backToShort.body.purged, 1)
+  assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), foreverAtt.sha256)), false)
+  assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), freshAtt.sha256)), true)
+
+  // 5. Custom duration (e.g. 7 days) persists in DB across new queries
+  const custom7 = await env.http('PATCH', '/api/v1/attachments/settings', {
+    token: clientWrite.token,
+    body: { retentionDays: 7 },
+  })
+  assert.equal(custom7.status, 200)
+  assert.equal(custom7.body.settings.retentionDays, 7)
+  const persisted = await env.http('GET', '/api/v1/attachments/settings', { token: clientRead.token })
+  assert.equal(persisted.body.settings.retentionDays, 7)
+
+  // Restore default 3 days for any subsequent tests sharing env
+  await env.http('PATCH', '/api/v1/attachments/settings', { token: clientWrite.token, body: { retentionDays: 3 } })
 })
 
 test('Attachments: expanded MIME allowlist, .ts video/mp2t fallback, and strict attachment-disposition for non-raster/html filenames', async () => {
@@ -328,6 +407,11 @@ test('Attachments: expanded MIME allowlist, .ts video/mp2t fallback, and strict 
     { name: 'script.py', contentType: 'application/octet-stream', expectedMime: 'text/x-python', expectedKind: 'file', payload: 'print(1)\n' },
     { name: 'config.yaml', contentType: 'application/octet-stream', expectedMime: 'application/yaml', expectedKind: 'file', payload: 'a: 1\n' },
     { name: 'bundle.zip', contentType: 'application/zip', expectedMime: 'application/zip', expectedKind: 'file', payload: 'PK\x03\x04dummy' },
+    { name: 'AnywhereAI.dmg', contentType: 'application/x-apple-diskimage', expectedMime: 'application/x-apple-diskimage', expectedKind: 'file', payload: 'dmg-binary-payload-0123456789' },
+    { name: 'AnywhereAI.pkg', contentType: 'application/x-newton-compatible-pkg', expectedMime: 'application/x-newton-compatible-pkg', expectedKind: 'file', payload: 'xar-pkg-payload-0123456789' },
+    { name: 'app.apk', contentType: 'application/vnd.android.package-archive', expectedMime: 'application/vnd.android.package-archive', expectedKind: 'file', payload: 'apk-payload-0123456789' },
+    { name: 'setup.exe', contentType: 'application/x-msdownload', expectedMime: 'application/x-msdownload', expectedKind: 'file', payload: 'MZ-exe-payload-0123456789' },
+    { name: 'package.deb', contentType: 'application/vnd.debian.binary-package', expectedMime: 'application/vnd.debian.binary-package', expectedKind: 'file', payload: '!<arch>\ndeb-payload' },
     { name: 'report.docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', expectedMime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', expectedKind: 'file', payload: 'docx-bytes' },
     { name: 'photo.heic', contentType: 'image/heic', expectedMime: 'image/heic', expectedKind: 'image', payload: 'heic-bytes' },
     { name: 'photo2.heif', contentType: 'image/heif', expectedMime: 'image/heif', expectedKind: 'image', payload: 'heif-bytes' },
@@ -354,7 +438,20 @@ test('Attachments: expanded MIME allowlist, .ts video/mp2t fallback, and strict 
     assert.equal(dl.status, 200)
     assert.equal(dl.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(dl.headers.get('content-security-policy'), "default-src 'none'")
+    assert.equal(dl.headers.get('x-content-sha256'), att.sha256)
+    assert.equal(dl.headers.get('accept-ranges'), 'bytes')
     assert.match(dl.headers.get('content-disposition') ?? '', /^attachment;/, `${c.name} must never be inline`)
+    await dl.arrayBuffer()
+
+    // Verify HTTP Range (206) on installer payload
+    if (c.name === 'AnywhereAI.dmg') {
+      const rangeDl = await fetch(`${env.base}${att.ref}`, {
+        headers: { authorization: `Bearer ${clientRead.token}`, range: 'bytes=0-7' },
+      })
+      assert.equal(rangeDl.status, 206)
+      assert.equal(rangeDl.headers.get('content-range'), `bytes 0-7/${Buffer.byteLength(c.payload)}`)
+      assert.equal(Buffer.from(await rangeDl.arrayBuffer()).toString('utf8'), c.payload.slice(0, 8))
+    }
   }
 })
 

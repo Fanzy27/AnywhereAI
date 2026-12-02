@@ -187,5 +187,15 @@ export function useAgentCatalog(agentId: string | undefined, deviceId?: string |
   return { data, loading, error, refresh }
 }
 
+/** Invalidate the cached model catalogue for one agent (e.g. immediately after completing CLI sign-in). */
+export function invalidateAgentCatalog(agentId: string, deviceId?: string | null): void {
+  const wire = wireCatalogAgentId(agentId)
+  if (!wire) return
+  const suffix = `:${deviceId ?? ''}:${wire}`
+  for (const k of cache.keys()) {
+    if (k.endsWith(suffix)) cache.delete(k)
+  }
+}
+
 /** Test/QA hook: forget every cached catalogue. */
 export function __clearCatalogCache() { cache.clear(); inflight.clear() }

@@ -1,5 +1,5 @@
 /** Core-side proactive scheduler (P0-3): scans reminders and due/overdue Markdown todos, enqueues durable wakes. */
-import { parseTodos, parseEvents, type CalEvent } from '@anywhereai/docs'
+import { isTemplatePlaceholderText, parseTodos, parseEvents, type CalEvent } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from './wakes.ts'
@@ -7,6 +7,7 @@ import type { Reminders } from '../reminders/service.ts'
 import type { DailyDigest } from '../digest/daily.ts'
 import type { ProactivitySettings } from './proactivity.ts'
 import type { Rules } from './rules.ts'
+import type { WatchersService } from './watchers.ts'
 import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
@@ -55,7 +56,7 @@ const docSummary = (body: string): string | undefined => {
     const v = fmValue(body, k)
     if (v) {
       const c = cleanBrief(v, 120)
-      if (c) return c
+      if (c && !isTemplatePlaceholderText(c)) return c
     }
   }
   const content = stripFm(body)
@@ -63,10 +64,10 @@ const docSummary = (body: string): string | undefined => {
   for (const raw of content.split(/\r?\n/)) {
     const t = raw.trim()
     if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
-    if (inFence || !t || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--')) continue
+    if (inFence || !t || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--') || t.startsWith('>')) continue
     if (/^[-*]\s+\[[ xX]\]\s+/.test(t)) continue
-    const c = cleanBrief(t.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''), 120)
-    if (c.length >= 4) return c
+    const c = cleanBrief(t.replace(/^[-*]\s+/, ''), 120)
+    if (c.length >= 4 && !isTemplatePlaceholderText(c)) return c
   }
   return undefined
 }
@@ -85,9 +86,9 @@ const docNextStep = (body: string): string | undefined => {
       inNext = h === '下一步' || h === 'next steps' || h === '当前下一步'
       continue
     }
-    if (!inNext || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---')) continue
-    const c = cleanBrief(t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, '').replace(/^>\s*/, ''), 120)
-    if (c.length >= 2) return c
+    if (!inNext || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---') || t.startsWith('>')) continue
+    const c = cleanBrief(t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, ''), 120)
+    if (c.length >= 2 && !isTemplatePlaceholderText(c)) return c
   }
   return undefined
 }
@@ -174,11 +175,13 @@ export class ProactiveScheduler {
   private readonly daily: DailyDigest | undefined
   private readonly policy: ProactivitySettings | undefined
   private readonly rules: Rules | undefined
+  private readonly watchers: WatchersService | undefined
   private readonly reports: PeriodicReportRunner | undefined
   private readonly push: PushService | undefined
+  private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; reports?: PeriodicReportRunner; push?: PushService; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.reports = o.reports; this.push = o.push; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; push?: PushService; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.push = o.push; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -218,7 +221,32 @@ export class ProactiveScheduler {
       if (this.stopped) return
       if (this.reports) await this.reports.sweep(this.now())
       if (this.stopped) return
-      if (this.rules) { for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) await this.wakes.enqueue(a) }
+      if (this.rules) {
+        for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) {
+          await this.wakes.enqueue({ ...a, hidden: true })
+          if (a.payload.actionKind !== 'ignore') {
+            this.push?.dispatchAsync({
+              payload: {
+                title: `定时提醒：${a.payload.ruleName}`.slice(0, 120),
+                body: a.text.slice(0, 180),
+                kind: 'reminder_due',
+                tag: `rule:${a.payload.ruleId}`,
+                url: '#/chat',
+                priority: a.priority,
+                ts: this.now(),
+              },
+              dedupeKey: `push:${a.dedupeKey}`,
+              urgency: a.priority >= 80 ? 'high' : 'normal',
+            })
+          }
+        }
+      }
+      if (this.stopped) return
+      if (this.watchers) {
+        await this.watchers.tick().catch((err: unknown) => {
+          this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'watchers tick failed')
+        })
+      }
     } finally { this.busy = false }
   }
 
@@ -284,20 +312,24 @@ export class ProactiveScheduler {
       }
     }
 
-    // Daily digest routed into the same daily worker session when periodic report workers are enabled
-    if (useWorkers && this.reports && this.daily) {
+    // Daily digest: routed into the daily report worker session when enabled & available, else into Chief's unified wake queue.
+    if (this.daily) {
       const ds = await this.daily.get()
       if (ds.enabled) {
         const dLocal = localParts(now, ds.timezone)
-        if (dLocal.date !== ds.lastRunDate && dLocal.time >= ds.localTime && await this.reports.isAvailable()) {
-          const claimed = await this.daily.claimDueDate()
-          if (claimed) {
-            await this.reports.dispatchReport({
-              reportKind: 'daily_digest',
-              date: claimed.date,
-              timezone: claimed.timezone,
-              dedupeKey: `daily_digest:${claimed.date}`,
-            })
+        if (dLocal.date !== ds.lastRunDate && dLocal.time >= ds.localTime) {
+          if (useWorkers && this.reports && await this.reports.isAvailable()) {
+            const claimed = await this.daily.claimDueDate()
+            if (claimed) {
+              await this.reports.dispatchReport({
+                reportKind: 'daily_digest',
+                date: claimed.date,
+                timezone: claimed.timezone,
+                dedupeKey: `daily_digest:${claimed.date}`,
+              })
+            }
+          } else if (this.enqueueManagedDailyDigest) {
+            await this.enqueueManagedDailyDigest()
           }
         }
       }

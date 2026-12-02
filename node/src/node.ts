@@ -8,7 +8,7 @@ import { join, isAbsolute, dirname, basename } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, deliveryCapabilitiesOf, isUserQueueOrigin, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   type LiveSessionReport, type SessionStatusReport,
@@ -20,6 +20,7 @@ import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
 import type { TokenStore } from './link/token-store.ts'
 import type { AgentAdapter, AdapterSession, CatalogInfo, ConfigureSessionOptions, ConfigureSessionResult, CommandListResult } from './adapters/types.ts'
+import { getAcpAgentSpec } from './adapters/acp-dialects.ts'
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue } from './queue.ts'
@@ -106,7 +107,7 @@ export interface TerminalController {
   closeAll(): Promise<void>
 }
 
-export interface AgentEntry { id: string; adapter: AgentAdapter; name?: string; kind?: string; model?: string; defaultPermission?: 'read' | 'write' | 'full'; /** Server runtimes can emit independently of user sends. Restore their observer on startup. */ eagerResume?: boolean }
+export interface AgentEntry { id: string; adapter: AgentAdapter; name?: string; kind?: string; model?: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; /** Server runtimes can emit independently of user sends. Restore their observer on startup. */ eagerResume?: boolean }
 
 export interface DeviceTool { decl: ToolDecl; run: (args: Record<string, unknown>) => Promise<unknown> }
 
@@ -145,6 +146,8 @@ export interface DeviceNodeOptions {
   /** Explicit transcript roots for CLI-session discovery. Absent = no discovery (the real ~/.claude is never guessed). */
   discovery?: DiscoveryRoots
   discoveryIntervalMs?: number
+  /** Background recheck interval (ms) while any agent is in `needs_login`. Default 12 000 ms; 0 disables. */
+  authRecheckIntervalMs?: number
   tools?: DeviceTool[]
   /** Optional capabilities advertised in node.hello `meta.capabilities`. */
   capabilities?: string[]
@@ -377,6 +380,18 @@ const WORKSPACE_CRUMBS_LIMIT = 100
 
 /** After this long failing to flush while online, `node.sessions.status` stops reporting `flushing` and falls back to authoritative digest/transcript state. */
 const OUTBOX_FLUSH_STALL_FALLBACK_MS = 120_000
+/** Synthetic sessionId used by Hub device-level terminals (`/api/v1/devices/:id/terminals`, e.g. in-platform CLI login). */
+const DEVICE_TERMINAL_SESSION_ID = '__device__'
+const DEFAULT_AUTH_RECHECK_INTERVAL_MS = 12_000
+
+function defaultLoginHintForAgent(a: AgentEntry): string | undefined {
+  if (a.loginHint?.trim()) return a.loginHint.trim().slice(0, 300)
+  const runtime = a.adapter.kind.startsWith('acp:') ? a.adapter.kind.slice(4) : a.adapter.kind
+  if (a.id === 'claude' || runtime === 'claude') return 'Run `claude login` in terminal'
+  if (a.id === 'codex' || runtime === 'codex') return 'Run `codex login` in terminal'
+  const spec = getAcpAgentSpec(a.id) ?? getAcpAgentSpec(runtime)
+  return spec?.loginHint?.slice(0, 300)
+}
 
 /** Filter local store fs.watch filenames: ignore SQLite WAL `-shm` index & `.lock` files touched by read-only scans. */
 export function isRelevantLocalStoreWatchFile(filename: string | null | undefined): boolean {
@@ -400,6 +415,9 @@ export class DeviceNode {
   private leaseTimer: NodeJS.Timeout | undefined
   private scanTimer: NodeJS.Timeout | undefined
   private activeScanTimer: NodeJS.Timeout | undefined
+  private authRecheckTimer: NodeJS.Timeout | undefined
+  private readonly recheckInFlight = new Map<string, Promise<{ agents: AgentDecl[]; changed: boolean }>>()
+  private readonly recheckedExitedTerminals = new Set<string>()
   private fsWatchDebounceTimer: NodeJS.Timeout | undefined
   private readonly storeWatchers = new Map<string, FSWatcher>()
   private readonly activeFileWatchers = new Map<string, FSWatcher>()
@@ -510,10 +528,12 @@ export class DeviceNode {
       // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
       const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
       const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
+      const loginHint = defaultLoginHintForAgent(a)
       out.push({
         id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
         engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
         state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
+        ...(loginHint ? { loginHint } : {}),
         capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined },
         defaultPermission: a.defaultPermission ?? this.workspace.permissionMode,
       })
@@ -527,10 +547,10 @@ export class DeviceNode {
    * options). The current model/effort is the last value an adapter actually applied (a runtime fact), else the
    * catalogue's own default.
    */
-  async agentCatalog(agentId: string): Promise<AgentCatalog> {
+  async agentCatalog(agentId: string, opts: { bypassCache?: boolean } = {}): Promise<AgentCatalog> {
     const cached = this.catalogCache.get(agentId)
     const ttlMs = cached !== undefined && cached.catalog.models.length === 0 ? 5_000 : 60_000
-    if (cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
+    if (!opts.bypassCache && cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
     const a = this.agent(agentId)
     // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
     let timer: NodeJS.Timeout | undefined
@@ -574,26 +594,184 @@ export class DeviceNode {
     this.catalogCache.set(agentId, { at: Date.now(), catalog })
     // Self-heal agents that booted as `needs_login` once the user authenticates their CLI and a live catalog succeeds.
     if (catalog.models.length > 0) {
-      const prev = this.agentDecls.find((d) => d.id === agentId)
-      if (prev && prev.state === 'needs_login') {
-        const nextModel = catalog.model ?? catalog.models[0]?.id
-        this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
-          ...d,
-          state: 'ready',
-          ...(nextModel ? { engine: { ...d.engine, model: nextModel } } : {}),
-        })
-        this.revision++
-        if (this.link.state() === 'online') {
-          void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
-        }
-      }
+      this.markAgentReady(agentId, catalog.model ?? catalog.models[0]?.id)
     }
     return catalog
+  }
+
+  /**
+   * Promote an agent currently marked `needs_login` to `ready` once authentication is proven
+   * (e.g. a live catalog probe or session open succeeds), and push `core.node.update` immediately.
+   */
+  private markAgentReady(agentId: string, model?: string): boolean {
+    const prev = this.agentDecls.find((d) => d.id === agentId)
+    if (!prev || prev.state !== 'needs_login') return false
+    this.agentDecls = this.agentDecls.map((d) => d.id !== agentId ? d : {
+      ...d,
+      state: 'ready',
+      ...(model ? { engine: { ...d.engine, model } } : {}),
+    })
+    this.revision++
+    this.syncAuthRecheckTimer()
+    if (this.link.state() === 'online') {
+      void this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+    }
+    return true
+  }
+
+  private clearAgentCaches(agentId: string): void {
+    this.catalogCache.delete(agentId)
+    for (const k of this.commandsCache.keys()) {
+      if (k.startsWith(`${agentId}\u0000`)) this.commandsCache.delete(k)
+    }
+  }
+
+  /**
+   * Start or stop the lightweight background auth-recheck timer.
+   * Runs ONLY while the link is online AND at least one agent is `needs_login` so logged-in setups
+   * incur zero background polling overhead and zero status flicker.
+   */
+  private syncAuthRecheckTimer(): void {
+    const interval = this.o.authRecheckIntervalMs ?? DEFAULT_AUTH_RECHECK_INTERVAL_MS
+    const needPoll = interval > 0 && this.link.state() === 'online' && this.agentDecls.some((d) => d.state === 'needs_login')
+    if (!needPoll) {
+      if (this.authRecheckTimer !== undefined) {
+        clearInterval(this.authRecheckTimer)
+        this.authRecheckTimer = undefined
+      }
+      return
+    }
+    if (this.authRecheckTimer === undefined) {
+      this.authRecheckTimer = setInterval(() => {
+        void this.recheckAgents({ passive: true }).catch(() => undefined)
+      }, interval)
+      this.authRecheckTimer.unref()
+    }
+  }
+
+  /**
+   * Re-probe CLI sign-in / readiness for one agent (or all currently `needs_login` agents).
+   * Anti-flicker invariant:
+   *  - Transient probe errors or `signedIn === 'unknown'` NEVER flip `ready` -> `needs_login` or `needs_login` -> `ready`.
+   *  - Passive background polling ONLY inspects `needs_login` agents and never downgrades an already-`ready` agent.
+   *  - When a state transition happens, publishes `core.node.update` before returning so the Hub & SSE clients see it immediately.
+   */
+  async recheckAgents(opts: {
+    agentId?: string
+    passive?: boolean
+    forceCatalogOnUnknown?: boolean
+  } = {}): Promise<{ agents: AgentDecl[]; changed: boolean }> {
+    const key = opts.agentId ? `one:${opts.agentId}` : opts.passive ? 'passive' : 'all'
+    const inflight = this.recheckInFlight.get(key)
+    if (inflight) return inflight
+    const run = this.doRecheckAgents(opts).finally(() => {
+      if (this.recheckInFlight.get(key) === run) this.recheckInFlight.delete(key)
+    })
+    this.recheckInFlight.set(key, run)
+    return run
+  }
+
+  private async doRecheckAgents(opts: {
+    agentId?: string
+    passive?: boolean
+    forceCatalogOnUnknown?: boolean
+  }): Promise<{ agents: AgentDecl[]; changed: boolean }> {
+    const targets = opts.agentId !== undefined
+      ? [this.agent(opts.agentId)]
+      : this.o.agents.filter((a) => {
+          const decl = this.agentDecls.find((d) => d.id === a.id)
+          if (!decl) return false
+          return opts.passive ? decl.state === 'needs_login' : (decl.state === 'needs_login' || decl.state === 'unavailable')
+        })
+    if (targets.length === 0) {
+      this.syncAuthRecheckTimer()
+      return { agents: this.agentDecls, changed: false }
+    }
+
+    let changed = false
+    for (const a of targets) {
+      const prev = this.agentDecls.find((d) => d.id === a.id)
+      if (!prev) continue
+      let d: { found: boolean; signedIn: 'yes' | 'no' | 'unknown'; version?: string } | undefined
+      try {
+        d = await a.adapter.detect()
+      } catch {
+        // Transient probe failure (e.g. SSH blip): preserve previous readiness to prevent flicker.
+        continue
+      }
+
+      let nextState = prev.state
+      let nextModel = prev.engine.model
+      let nextVersion = d.version ?? prev.engine.version
+
+      if (!d.found) {
+        if (!opts.passive) nextState = 'unavailable'
+      } else if (d.signedIn === 'yes') {
+        nextState = 'ready'
+      } else if (d.signedIn === 'no') {
+        // Passive polling only probes `needs_login` agents; explicit manual recheck honors confirmed `signedIn === 'no'`.
+        nextState = 'needs_login'
+      } else {
+        // `signedIn === 'unknown'`: never flicker a `ready` agent; for `needs_login`, only promote if an explicit live catalog succeeds.
+        if (prev.state === 'unavailable') {
+          nextState = 'ready'
+        } else if (prev.state === 'needs_login' && opts.forceCatalogOnUnknown) {
+          this.clearAgentCaches(a.id)
+          const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
+          if (cat && cat.models.length > 0) {
+            nextState = 'ready'
+            nextModel = cat.model ?? cat.models[0]?.id ?? nextModel
+          }
+        }
+      }
+
+      if (prev.state !== 'ready' && nextState === 'ready') {
+        this.clearAgentCaches(a.id)
+        await a.adapter.probeCapabilities?.().catch(() => undefined)
+        const cat = await this.agentCatalog(a.id, { bypassCache: true }).catch(() => undefined)
+        nextModel = cat?.model ?? cat?.models[0]?.id ?? nextModel
+      }
+
+      const loginHint = defaultLoginHintForAgent(a)
+      const nextCaps = {
+        ...a.adapter.capabilities(),
+        discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined,
+      }
+      const declChanged =
+        nextState !== prev.state
+        || nextModel !== prev.engine.model
+        || nextVersion !== prev.engine.version
+        || loginHint !== prev.loginHint
+      if (declChanged) {
+        this.agentDecls = this.agentDecls.map((item) => item.id !== a.id ? item : {
+          ...item,
+          state: nextState,
+          ...(loginHint ? { loginHint } : {}),
+          engine: {
+            ...item.engine,
+            ...(nextModel ? { model: nextModel } : {}),
+            ...(nextVersion ? { version: nextVersion } : {}),
+          },
+          capabilities: nextCaps,
+        })
+        changed = true
+      }
+    }
+
+    this.syncAuthRecheckTimer()
+    if (changed) {
+      this.revision++
+      if (this.link.state() === 'online') {
+        await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
+      }
+    }
+    return { agents: this.agentDecls, changed }
   }
   private agentDecls: AgentDecl[] = []
   async refreshAgents(opts: { eagerOpen?: boolean } = {}): Promise<void> {
     this.agentDecls = await this.declareAgents()
     this.revision++
+    this.syncAuthRecheckTimer()
     // Restore any persisted sessions belonging to newly registered agents (e.g. Project Bots discovered from DS-Bot
     // runtime-state after DeviceNode construction) and eagerly observe non-worker `eagerResume` sessions.
     const added = this.restoreSessions()
@@ -1323,7 +1501,7 @@ export class DeviceNode {
           })
           continue
         }
-        const activeTaskCount = Math.max(r.session.activeTasks(), r.gate.activeBackgroundCount())
+        const activeTaskCount = r.gate.activeBackgroundCount()
         const gateMode = r.gate.workingMode()
         if (st === 'running' || r.gate.isHeld()) {
           if (outboxPending > 0) void this.link.flush()
@@ -1822,6 +2000,8 @@ export class DeviceNode {
 
   async stop(): Promise<void> {
     this.stopExternalWatchers()
+    clearInterval(this.authRecheckTimer)
+    this.authRecheckTimer = undefined
     clearTimeout(this.leaseTimer)
     this.localSources.stop()
     await this.terminals.closeAll()
@@ -1849,6 +2029,7 @@ export class DeviceNode {
 
   private onLinkState(s: LinkState): void {
     if (s === 'backoff' || s === 'revoked' || s === 'stopped') void this.terminals.closeAll()
+    this.syncAuthRecheckTimer()
     if (s === 'online') {
       this.offlineSince = undefined
       clearTimeout(this.leaseTimer)
@@ -2415,6 +2596,8 @@ export class DeviceNode {
       system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
     })
     r.session = s
+    // Opening a live session proves the CLI is authenticated: immediately clear any stale `needs_login` badge.
+    this.markAgentReady(r.meta.agentId, r.meta.model)
     const openTracker = { sawCommandsUpdated: false, sawCommandsUpdatedWithModes: false, sawModeChanged: false }
     this.openEventTrackers.set(r.meta.id, openTracker)
     try {
@@ -2784,7 +2967,10 @@ export class DeviceNode {
         when: q.when,
         ...(q.interruptRequested ? { interruptRequested: true } : {}),
         ...(q.origin ? { origin: q.origin } : {}),
-        preview: (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? '')).slice(0, 200),
+        cancellable: isUserQueueOrigin(q.origin),
+        preview: (q.preview && q.preview.trim() !== ''
+          ? q.preview.trim()
+          : (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? ''))).slice(0, 200),
         enqueuedAt: q.enqueuedAt,
       })),
     }
@@ -2802,15 +2988,42 @@ export class DeviceNode {
     L.handle('node.mcp.test', (async (p: ParamsOf<'node.mcp.test'>) => probeStdioMcpServer(p)) as never)
     L.handle('node.mcp.sync', (async (p: ParamsOf<'node.mcp.sync'>) => this.handleMcpSync(p)) as never)
     L.handle('node.terminal.open', (async (p: ParamsOf<'node.terminal.open'>) => {
+      if (p.sessionId === DEVICE_TERMINAL_SESSION_ID) {
+        const cwd = await this.validateCwd(this.o.locations.workspace.path)
+        return this.terminals.open({ ...p, cwd })
+      }
       const r = this.rec(p.sessionId)
       if (r.meta.state === 'archived') throw new ProtocolError('E_FORBIDDEN', 'the session is archived')
       const cwd = await this.validateCwd(r.meta.cwd ?? this.o.locations.workspace.path)
       return this.terminals.open({ ...p, cwd })
     }) as never)
-    L.handle('node.terminal.read', ((p: ParamsOf<'node.terminal.read'>) => this.terminals.read(p)) as never)
+    L.handle('node.terminal.read', ((p: ParamsOf<'node.terminal.read'>) => {
+      const res = this.terminals.read(p)
+      if (
+        p.sessionId === DEVICE_TERMINAL_SESSION_ID
+        && res.status === 'exited'
+        && !this.recheckedExitedTerminals.has(p.terminalId)
+        && this.agentDecls.some((d) => d.state === 'needs_login')
+      ) {
+        this.recheckedExitedTerminals.add(p.terminalId)
+        if (this.recheckedExitedTerminals.size > 64) {
+          const oldest = this.recheckedExitedTerminals.values().next().value
+          if (oldest !== undefined) this.recheckedExitedTerminals.delete(oldest)
+        }
+        void this.recheckAgents({ forceCatalogOnUnknown: true }).catch(() => undefined)
+      }
+      return res
+    }) as never)
     L.handle('node.terminal.input', ((p: ParamsOf<'node.terminal.input'>) => this.terminals.input(p)) as never)
     L.handle('node.terminal.resize', ((p: ParamsOf<'node.terminal.resize'>) => this.terminals.resize(p)) as never)
-    L.handle('node.terminal.close', ((p: ParamsOf<'node.terminal.close'>) => this.terminals.close(p)) as never)
+    L.handle('node.terminal.close', (async (p: ParamsOf<'node.terminal.close'>) => {
+      const res = await this.terminals.close(p)
+      this.recheckedExitedTerminals.delete(p.terminalId)
+      if (p.sessionId === DEVICE_TERMINAL_SESSION_ID && this.agentDecls.some((d) => d.state === 'needs_login')) {
+        void this.recheckAgents({ forceCatalogOnUnknown: true }).catch(() => undefined)
+      }
+      return res
+    }) as never)
     L.handle('node.workspace.list', (() => ({ ...this.workspaceDefaults(), home: this.o.remoteFs ? this.o.homeDir : this.deviceHome() })) as never)
     /**
      * Read-only directory browser over the DEVICE's own filesystem (the device is the authority; the hub never reads
@@ -2829,6 +3042,8 @@ export class DeviceNode {
       }
     }) as never)
     L.handle('node.agent.catalog', ((p: ParamsOf<'node.agent.catalog'>) => this.agentCatalog(p.agentId)) as never)
+    L.handle('node.agent.recheck', ((p: ParamsOf<'node.agent.recheck'>) =>
+      this.recheckAgents({ ...(p.agentId !== undefined ? { agentId: p.agentId } : {}), forceCatalogOnUnknown: true })) as never)
     L.handle('node.agent.commands', (async (p: ParamsOf<'node.agent.commands'>) => {
       const a = this.agent(p.agentId)
       const cwd = p.cwd !== undefined ? await this.validateCwd(p.cwd) : this.o.locations.workspace.path
@@ -3348,6 +3563,8 @@ export class DeviceNode {
             ...(p.attachments?.length ? { attachments: p.attachments } : {}),
             ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
             ...(p.origin ? { origin: p.origin } : {}),
+            ...(typeof p.preview === 'string' && p.preview.trim() !== '' ? { preview: p.preview.trim().slice(0, 400) } : {}),
+            ...(p.hidden === true ? { hidden: true } : {}),
           },
           s,
           (atts) => this.attachments.prepare(p.sessionId, atts),
@@ -3379,12 +3596,22 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => {
       const r = this.rec(p.sessionId)
+      const entry = r.queue.get(p.inputId)
+      if (entry === undefined) return { withdrawn: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+      if (!isUserQueueOrigin(entry.origin)) {
+        return { withdrawn: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+      }
       const ok = r.queue.withdraw(p.inputId)
       if (ok) this.pushQueue(r)
       return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
     }) as never)
     L.handle('node.session.queue_edit', ((p: ParamsOf<'node.session.queue_edit'>) => {
       const r = this.rec(p.sessionId)
+      const entry = r.queue.get(p.inputId)
+      if (entry === undefined) return { updated: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+      if (!isUserQueueOrigin(entry.origin)) {
+        return { updated: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+      }
       const ok = r.queue.update(p.inputId, p.text)
       if (ok) this.pushQueue(r)
       return { updated: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
@@ -3393,6 +3620,9 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       const initial = r.queue.get(p.inputId)
       if (initial === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+      if (!isUserQueueOrigin(initial.origin)) {
+        return { steered: false, code: 'not_cancellable', queue: this.queueSnapshot(r) }
+      }
       try {
         const s = await this.ensureOpen(r)
         const entry = r.queue.get(p.inputId)
@@ -3727,10 +3957,22 @@ export class DeviceNode {
     const lastTurnId = t.rec?.session?.lastTurnId?.()
     const asOf = snap.asOf
     try {
-      const r = await adapter.askSide!({ mode: p.mode as 'fork' | 'snapshot', cwd, engineRef: t.meta.engineRef, lastTurnId, question: p.question, snapshot: snap.text, timeoutMs: p.timeoutMs, maxReplyChars: p.maxReplyChars })
-      return { answer: r.text, modeUsed: p.mode, basedOn: { turn: snap.turn, asOf, includesInflight: p.mode === 'fork' && lastTurnId === undefined && t.rec?.session?.state() === 'running' }, ...(r.forkRef ? { forkRef: r.forkRef } : {}) } as never
+      const r = await adapter.askSide!({ mode: p.mode as 'fork' | 'snapshot', sessionId: p.sessionId, cwd, engineRef: t.meta.engineRef, lastTurnId, question: p.question, snapshot: snap.text, timeoutMs: p.timeoutMs, maxReplyChars: p.maxReplyChars })
+      return {
+        answer: r.text,
+        modeUsed: p.mode,
+        basedOn: {
+          turn: snap.turn,
+          asOf,
+          includesInflight: r.includesInflight ?? (p.mode === 'fork' && lastTurnId === undefined && t.rec?.session?.state() === 'running'),
+        },
+        ...(r.forkRef ? { forkRef: r.forkRef } : {}),
+      } as never
     } catch (e) {
-      if ((e as { code?: string }).code === 'TIMEOUT') throw new ProtocolError('E_ASK_TIMEOUT', 'the side question timed out; its thread was reclaimed')
+      const code = (e as { code?: string }).code
+      if (code === 'TIMEOUT' || code === 'E_ASK_TIMEOUT') throw new ProtocolError('E_ASK_TIMEOUT', 'the side question timed out; its thread was reclaimed')
+      if (code === 'E_FORK_UNSUPPORTED') throw new ProtocolError('E_FORK_UNSUPPORTED', e instanceof Error ? e.message : `${adapter.kind} cannot serve ask mode '${p.mode}' on this device`, { hint, requested: p.mode } as never)
+      if (code === 'E_NO_ENGINE_REF') throw new ProtocolError('E_NO_ENGINE_REF', e instanceof Error ? e.message : 'session has no engine session to ask')
       throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'side question failed')
     }
   }

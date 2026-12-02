@@ -1,6 +1,6 @@
 /**
  * Regression tests for the Super Agent 4-stage tool & browser refinement:
- *  - Exact per-role MCP tool counts (31 total: Chief 24, Custom Bot 11, Project Bot 16, Monitor 11, Reporter 13)
+ *  - Exact per-role MCP tool counts (32 total: Chief 25, Custom Bot 11, Project Bot 17, Monitor 11, Reporter 13)
  *  - All 27 removed/merged tools stay absent from tools/list and return E_UNSUPPORTED_METHOD
  *  - Chief cannot call worker-only tools (E_FORBIDDEN)
  *  - `chief_board` marks unread `chief_notices` read ONLY for Chief, NEVER for Reporter
@@ -56,10 +56,13 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
   try {
     const chiefTok = await pairAgentToken(env)
 
-    // 1. Chief sees exact 24 tools (< 40 KB schema) and ZERO worker-only or removed tools
+    // 1. Chief sees exact 27 tools (< 40 KB schema) and ZERO worker-only or removed tools
     const chiefTools = await mcpList(env, chiefTok)
     const chiefNames = chiefTools.map((t) => t.name)
-    assert.equal(chiefNames.length, 24)
+    assert.equal(chiefNames.length, 27)
+    assert.ok(chiefNames.includes('todo_add'))
+    assert.ok(chiefNames.includes('schedule'))
+    assert.ok(chiefNames.includes('watcher'))
     assert.deepEqual([...chiefNames].sort(), [...CHIEF_TOOL_NAMES].sort())
     assert.ok(Buffer.byteLength(JSON.stringify(chiefTools), 'utf8') < 40_000, 'Chief MCP schema must stay under 40 KB')
 
@@ -88,15 +91,22 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
       assert.equal(res.code, 'E_FORBIDDEN', `Chief calling ${workerTool} must return E_FORBIDDEN`)
     }
 
-    // 3. Custom subordinate Bot sees exact 11 default tools
+    // 3. Custom subordinate Bot sees exact 11 default tools (must NOT receive todo_add)
     const subTools = await mcpList(env, chiefTok, { 'x-anywhere-bot-id': 'bot_custom_1' })
     assert.equal(subTools.length, 11)
+    assert.equal(subTools.some((t) => t.name === 'todo_add'), false, 'Custom subordinate Bot must not see todo_add')
     assert.deepEqual(subTools.map((t) => t.name).sort(), [...CUSTOM_BOT_DEFAULT_TOOL_NAMES].sort())
+    const subTodoDenied = await mcpCall(env, chiefTok, 'todo_add', { text: 'Not allowed for custom bot' }, { 'x-anywhere-bot-id': 'bot_custom_1' })
+    assert.equal(subTodoDenied.ok, false)
+    assert.equal(subTodoDenied.code, 'E_FORBIDDEN')
 
-    // 4. Monitor (11) & Reporter (13) & Project Bot (16) tool sets match protocol/runner constants
+    // 4. Monitor (11) & Reporter (13) & Project Bot (17) tool sets match protocol/runner constants
     assert.equal(MONITOR_BOT_TOOLS.length, 11)
     assert.equal(REPORTER_BOT_TOOLS.length, 13)
-    assert.equal(PROJECT_BOT_TOOLS.length, 16)
+    assert.equal(PROJECT_BOT_TOOLS.length, 17)
+    assert.equal((MONITOR_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
+    assert.equal((REPORTER_BOT_TOOLS as readonly string[]).includes('todo_add'), false)
+    assert.equal((PROJECT_BOT_TOOLS as readonly string[]).includes('todo_add'), true)
 
     // 5. Reporter calling `chief_board` NEVER marks Chief's unread notices read; Chief calling `chief_board` DOES
     const repProv = await env.http('POST', '/api/v1/chief/reporter-bot', { body: { agentId: 'bot_rep_refined' } })
@@ -104,6 +114,18 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
     const repTok = repProv.body.token as string
     const repTools = await mcpList(env, repTok)
     assert.deepEqual(repTools.map((t) => t.name).sort(), [...REPORTER_BOT_TOOLS].sort())
+    const repTodoDenied = await mcpCall(env, repTok, 'todo_add', { text: 'Not allowed for reporter' })
+    assert.equal(repTodoDenied.ok, false)
+    assert.equal(repTodoDenied.code, 'E_TOOL_NOT_DECLARED')
+
+    const monProv = await env.http('POST', '/api/v1/chief/monitor-bot', { body: { agentId: 'bot_mon_refined' } })
+    assert.equal(monProv.status, 200, JSON.stringify(monProv.body))
+    const monTok = monProv.body.token as string
+    const monTools = await mcpList(env, monTok)
+    assert.equal(monTools.some((t) => t.name === 'todo_add'), false)
+    const monTodoDenied = await mcpCall(env, monTok, 'todo_add', { text: 'Not allowed for monitor' })
+    assert.equal(monTodoDenied.ok, false)
+    assert.equal(monTodoDenied.code, 'E_TOOL_NOT_DECLARED')
 
     await env.db.query(
       `INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at)

@@ -300,10 +300,13 @@ test('GET/POST /api/v1/sessions/:id/commands: auth, attachments pinning, persist
   assert.equal(execCalls.length, 1)
   assert.equal(execCalls[0].attachments[0].ref, att.ref)
 
-  // Attachment is now pinned
-  const attRow = (await env.db.query<{ expires_at: number | null; session_id: string | null }>(`SELECT expires_at, session_id FROM attachments WHERE id=$1`, [att.id])).rows[0]
-  assert.equal(attRow?.expires_at, null)
+  // Attachment is associated with the session and follows the unified 3-day retention policy
+  const attRow = (await env.db.query<{ created_at: string | number; expires_at: string | number | null; session_id: string | null }>(
+    `SELECT created_at, expires_at, session_id FROM attachments WHERE id=$1`,
+    [att.id],
+  )).rows[0]
   assert.equal(attRow?.session_id, sid)
+  assert.equal(Number(attRow?.expires_at), Number(attRow?.created_at) + 3 * 86_400_000)
 
     // Audit log entry recorded
     const auditRow = (await env.db.query<{ action: string; details: any }>(`SELECT action, details FROM audit_log WHERE action='session.command' AND target_id=$1`, [sid])).rows[0]

@@ -14,6 +14,14 @@ let turn = 0
 const finish = () => out({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'done', usage: { input_tokens: 3, output_tokens: 2 } })
 rl.on('line', (line) => {
   let m; try { m = JSON.parse(line) } catch { return }
+  if (m.type === 'control_request' && m.request?.subtype === 'initialize') {
+    out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { commands: [] } } })
+    return
+  }
+  if (m.type === 'control_request' && m.request?.subtype === 'side_question') {
+    out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { response: `side-claude:${String(m.request?.question ?? '')}`, synthetic: false } } })
+    return
+  }
   if (m.type === 'control_request' && m.request?.subtype === 'list_models') {
     out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { models: [
       { value: 'default', resolvedModel: 'claude-opus-5.5', displayName: 'Default (recommended)', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },

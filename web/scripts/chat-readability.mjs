@@ -63,6 +63,14 @@ assert.equal(docPathFromHref('aa-doc:projects/data-efficient-rl/algorithm-direct
 assert.equal(docPathFromHref('aa-doc:notes/%E4%BC%9A%E8%AE%AE%E7%BA%AA%E8%A6%81'), 'notes/会议纪要')
 assert.equal(docPathFromHref('aa-doc:reports/chart.html'), 'reports/chart.html')
 assert.equal(workerSessionFromHref('aa-worker:ses_report_20261130'), 'ses_report_20261130')
+assert.equal(
+  encodeInternalMarkdownLinks(linkifyDocRefs('[[worker:ses_daily_20261202|查看本次日报工作过程]] 与 [[worker：ses_alt_01]]')),
+  '[查看本次日报工作过程](aa-worker:ses_daily_20261202) 与 [查看工作过程](aa-worker:ses_alt_01)',
+)
+assert.equal(
+  encodeInternalMarkdownLinks('直接看 [查看过程](worker:ses_direct_01) 即可'),
+  '直接看 [查看过程](aa-worker:ses_direct_01) 即可',
+)
 // Code spans and fences stay untouched by encodeInternalMarkdownLinks
 const withCodeHref = '看 [清单](#/docs/a/b) 但 `[清单](#/docs/a/b)` 与\n```md\n[清单](#/docs/a/b)\n```'
 assert.equal(

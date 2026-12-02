@@ -22,6 +22,7 @@ import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
+import { ServerSetupGuide } from './ServerSetupGuide'
 import './settings.css'
 
 const localTimeZone = () => {
@@ -275,6 +276,11 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
             <Button variant="primary" size="lg" block disabled={busy || (code.trim() === '' && (!url.trim() || !token.trim()))} onClick={() => void connect()}>
               {busy ? t('mobileSetup.connecting') : t('mobileSetup.connect')}
             </Button>
+            <ServerSetupGuide
+              compact
+              defaultTab="installed"
+              tabs={['installed', 'credentials', 'prereqs']}
+            />
             <p className="settings-hint">{t('mobileSetup.note')}</p>
           </>
         ) : (

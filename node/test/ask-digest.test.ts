@@ -49,8 +49,8 @@ test('hello declares fork/ask capability probes per adapter (codex and claude na
     const agents = (s.hub.hellos[0] as any).node.agents as any[]
     const cx = agents.find((a) => a.id === 'codex-1').capabilities, cl = agents.find((a) => a.id === 'claude-1').capabilities
     assert.equal(cx.fork, 'native'); assert.deepEqual(cx.ask, ['fork', 'snapshot']); assert.equal(cx.forkProbe, 'schema_confirmed_turn_unverified')
-    // Claude's transcript can be cloned to a new engine id; ask modes remain unsupported (no side-chat adapter).
-    assert.equal(cl.fork, 'native'); assert.deepEqual(cl.ask, []); assert.equal(cl.forkProbe, 'verified')
+    // Claude's transcript can be cloned to a new engine id AND supports native side_question via snapshot mode.
+    assert.equal(cl.fork, 'native'); assert.deepEqual(cl.ask, ['snapshot']); assert.equal(cl.forkProbe, 'verified')
   } finally { await finish(s) }
 })
 
@@ -104,10 +104,22 @@ test('ask ladder: fork + snapshot answered on an ephemeral thread; target lease,
     // no tools, ever
     await assert.rejects(s.hub.call('node.session.ask', { sessionId: 'T1', question: 'x', mode: 'fork', allowTools: true }), (e: any) => e.code === 'E_VALIDATION')
 
-    // claude has no one-shot: explicit E_FORK_UNSUPPORTED + hint; digest mode is the hub's own
-    await s.hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: s.cwd('c'), writes: false, sessionId: 'C1' })
-    for (const mode of ['fork', 'snapshot', 'digest', 'readonly_resume']) {
-      await assert.rejects(s.hub.call('node.session.ask', { sessionId: 'C1', question: 'x', mode }), (e: any) => e.code === 'E_FORK_UNSUPPORTED' && JSON.stringify(e.details.hint) === '["digest"]', mode)
+    // claude supports native snapshot side_question mid-turn without interrupting, queuing, or mutating target events
+    await s.hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: s.cwd('c'), writes: true, sessionId: 'C1' })
+    await s.hub.call('node.session.send', { sessionId: 'C1', inputId: U(4), text: 'SLOW claude turn', when: 'now' })
+    await waitFor(() => s.node.sessionMeta('C1')?.state === 'running', 3000, 'claude running')
+    const claudeEventsBefore = s.hub.eventsOf('C1').length
+    const claudeDigestBefore = s.node.digest.lastSeq()
+    const claudeSide = await s.hub.call('node.session.ask', { sessionId: 'C1', question: 'what are you doing?', mode: 'snapshot' })
+    assert.equal(claudeSide.modeUsed, 'snapshot')
+    assert.equal(claudeSide.answer, 'side-claude:what are you doing?')
+    assert.equal(claudeSide.basedOn.includesInflight, true)
+    assert.equal(s.node.sessionMeta('C1')!.queued, 0, 'claude side-ask never queues')
+    assert.equal(s.node.digest.lastSeq(), claudeDigestBefore, 'claude side-ask writes nothing to digest')
+    assert.ok(!s.hub.eventsOf('C1').slice(claudeEventsBefore).some((e) => JSON.stringify(e.draft).includes('side-claude:')), 'side-ask never enters claude event stream')
+    await waitFor(() => s.node.sessionMeta('C1')?.state === 'idle', 6000, 'claude slow turn finishes undisturbed')
+    for (const mode of ['fork', 'digest', 'readonly_resume']) {
+      await assert.rejects(s.hub.call('node.session.ask', { sessionId: 'C1', question: 'x', mode }), (e: any) => e.code === 'E_FORK_UNSUPPORTED' && JSON.stringify(e.details.hint) === '["snapshot","digest"]', mode)
     }
     await assert.rejects(s.hub.call('node.session.ask', { sessionId: 'NOPE', question: 'x', mode: 'fork' }), (e: any) => e.code === 'E_SESSION_NOT_FOUND')
   } finally { await finish(s) }

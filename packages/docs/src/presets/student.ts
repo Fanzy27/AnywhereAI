@@ -48,15 +48,15 @@ const courseGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', '# 
   '- Keep the `## Timetable` heading (home embed depends on it); change only the classes the user named; never delete earlier terms.',
   '- When helping with homework explain, check and organise; do not write the work the user must hand in.')
 const ttZh = md('---', 'type: note', 'created: 2026-11-18', 'summary: 本学期周课表，首页直接嵌入「课表」小节。', '---', '# 课表', '',
-  '## 课表', '- 周一 08:00 课程名 @ 教室', '- 按这个格式继续添加，一行一节课。')
+  '## 课表', '> 按 `- 周一 08:00 课程名 @ 教室` 的格式添加本学期课程，一行一节课。')
 const ttEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Weekly class schedule; the Timetable section is embedded on Home.', '---', '# Timetable', '',
-  '## Timetable', '- Mon 08:00 Course name @ room', '- Keep adding in this format, one class per line.')
+  '## Timetable', '> Add classes one per line using the format `- Mon 08:00 Course name @ room`.')
 const asZh = md('---', 'type: tasks', 'created: 2026-11-18', 'summary: 课程作业与考试复习待办清单。', '---', '# 作业', '',
-  '## 待办', '在这里按 `- [ ] 内容` 写作业，截止日用 `@due` 标记。', '',
-  '## 等待与搁置', '- 尚未发布题目或后续学期的作业与考试提醒放这里。')
+  '## 待办', '> 在这里按 `- [ ] 内容` 添加真实作业，截止日用 `@due(YYYY-MM-DD)` 标记。', '',
+  '## 等待与搁置', '> 尚未发布题目或后续学期的作业与考试提醒可放在这里。')
 const asEn = md('---', 'type: tasks', 'created: 2026-11-18', 'summary: Course assignments and exam prep checklist.', '---', '# Assignments', '',
-  '## Tasks', 'Write assignments here as `- [ ] text`, with the deadline in an `@due` tag.', '',
-  '## Waiting / upcoming', '- Upcoming exams or assignments not yet released go here.')
+  '## Tasks', '> Add real assignments here as `- [ ] text`, with the deadline in `@due(YYYY-MM-DD)`.', '',
+  '## Waiting / upcoming', '> Keep upcoming exams or unreleased assignments here.')
 
 export const student: PackDef = {
   id: 'student',

@@ -26,13 +26,7 @@ import {
 import { clip, isObj, readJsonlWindow, readPossiblyZstText, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession } from './types.ts'
 import type { ExternalRunState, ImportedHistoryBatch } from '../adapters/types.ts'
-import {
-  detectBackgroundToolLaunch,
-  detectBackgroundTaskStopCall,
-  extractBackgroundTaskIdFromResult,
-  parseTaskNotificationXml,
-  type BackgroundToolHint,
-} from '../adapters/background-helpers.ts'
+import { extractToolCallDescription } from '../adapters/background-helpers.ts'
 
 const MAX_IMPORT_FILE_BYTES = 24 * 1024 * 1024 // 24 MiB safety ceiling per transcript
 const MAX_IMPORT_LONG_TEXT = 180_000
@@ -819,9 +813,8 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
   let yieldedMonitoring = false
   const bgTracker = new BackgroundTaskTracker()
-  const pendingBgTools = new Map<string, BackgroundToolHint>()
-  const toolUseToTaskId = new Map<string, string>()
-  const pendingStopTools = new Map<string, string>()
+  /** Display-only fallback descriptions keyed by tool_use_id (attached only when an authoritative `system:task_started` omits description). */
+  const toolCallDescriptions = new Map<string, string>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -872,17 +865,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
         const taskId = str(rec['task_id'])!
         const rawType = str(rec['task_type'])
         const toolUseId = str(rec['tool_use_id'])
-        const hint = toolUseId ? pendingBgTools.get(toolUseId) : undefined
-        if (toolUseId) {
-          pendingBgTools.delete(toolUseId)
-          const prevFallbackId = toolUseToTaskId.get(toolUseId)
-          if (prevFallbackId && prevFallbackId !== taskId && bgTracker.has(prevFallbackId)) {
-            const retireEv = { kind: 'task_ended', taskId: prevFallbackId, status: 'stopped' as const }
-            bgTracker.apply({ ...retireEv, receivedAt: at })
-            emit(retireEv, at)
-          }
-          toolUseToTaskId.set(toolUseId, taskId)
-        }
+        const fallbackDesc = toolUseId ? toolCallDescriptions.get(toolUseId) : undefined
         const taskType = rawType === 'monitor' || rawType === 'tool'
           ? 'tool'
           : rawType === 'workflow' || rawType === 'local_workflow'
@@ -891,15 +874,15 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
               ? 'shell'
               : rawType && rawType.includes('agent')
                 ? 'agent'
-                : (hint?.taskType ?? 'other')
-        const isBg = rec['background'] === true || rec['is_backgrounded'] === true || rawType === 'monitor' || taskType === 'workflow' || hint !== undefined
-        const persistent = rec['persistent'] === true || hint?.persistent === true
-        const desc = str(rec['description']) ?? hint?.description
+                : 'other'
+        const isBg = rec['background'] === true || rec['is_backgrounded'] === true || rawType === 'monitor' || taskType === 'workflow'
+        const persistent = rec['persistent'] === true
+        const desc = str(rec['description']) ?? fallbackDesc
         const ev = {
           kind: 'task_started',
           taskId,
           taskType,
-          ...(rawType ? { nativeType: rawType.slice(0, 100) } : hint?.nativeType ? { nativeType: hint.nativeType } : {}),
+          ...(rawType ? { nativeType: rawType.slice(0, 100) } : {}),
           ...(desc ? { description: desc.slice(0, 2_000) } : {}),
           ...(toolUseId ? { toolCallId: toolUseId } : {}),
           background: isBg,
@@ -932,28 +915,79 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
         }
       } else if (sub === 'task_updated' && str(rec['task_id'])) {
         const taskId = str(rec['task_id'])!
-        const st = str(rec['status'])?.toLowerCase()
+        const patch = isObj(rec['patch']) ? rec['patch'] : rec
+        const st = str(patch['status'])?.toLowerCase()
         if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
           const finalStatus = st === 'completed' || st === 'done'
             ? 'completed'
             : st === 'failed' || st === 'error'
               ? 'failed'
               : 'stopped'
-          const ev = { kind: 'task_ended', taskId, status: finalStatus, ...(str(rec['summary']) ? { summary: str(rec['summary']) } : {}) }
+          const ev = { kind: 'task_ended', taskId, status: finalStatus, ...(str(patch['summary']) ? { summary: str(patch['summary']) } : {}) }
           bgTracker.apply({ ...ev, receivedAt: at })
           emit(ev, at)
         } else {
-          const desc = str(rec['description']) ?? str(rec['summary'])
+          const desc = str(patch['description']) ?? str(patch['summary'])
           const ev = {
             kind: 'task_updated',
             taskId,
             ...(st ? { status: st } : {}),
             ...(desc ? { description: desc } : {}),
-            ...(rec['background'] === true || rec['is_backgrounded'] === true ? { background: true } : {}),
-            ...(rec['persistent'] === true ? { persistent: true } : {}),
+            ...(patch['background'] === true || patch['is_backgrounded'] === true ? { background: true } : {}),
+            ...(patch['persistent'] === true ? { persistent: true } : {}),
           }
           bgTracker.apply({ ...ev, receivedAt: at })
           emit(ev, at)
+        }
+      } else if (sub === 'background_tasks_changed') {
+        const rawList = Array.isArray(rec['tasks']) ? rec['tasks'] : []
+        const seenLive = new Set<string>()
+        for (const item of rawList) {
+          if (!isObj(item)) continue
+          const taskId = str(item['task_id']) ?? str(item['id'])
+          if (!taskId) continue
+          const st = str(item['status'])?.toLowerCase() ?? 'running'
+          if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
+            if (bgTracker.has(taskId)) {
+              const finalStatus = st === 'completed' || st === 'done' ? 'completed' : st === 'failed' || st === 'error' ? 'failed' : 'stopped'
+              const ev = { kind: 'task_ended', taskId, status: finalStatus }
+              bgTracker.apply({ ...ev, receivedAt: at })
+              emit(ev, at)
+            }
+            continue
+          }
+          seenLive.add(taskId)
+          if (!bgTracker.has(taskId)) {
+            const rawType = str(item['task_type'])
+            const taskType = rawType === 'monitor' || rawType === 'tool'
+              ? 'tool'
+              : rawType === 'workflow' || rawType === 'local_workflow'
+                ? 'workflow'
+                : rawType === 'local_bash' || rawType === 'bash' || rawType === 'shell' || rawType === 'background_shell'
+                  ? 'shell'
+                  : rawType && rawType.includes('agent')
+                    ? 'agent'
+                    : 'other'
+            const desc = str(item['description'])
+            const ev = {
+              kind: 'task_started',
+              taskId,
+              taskType,
+              ...(rawType ? { nativeType: rawType.slice(0, 100) } : {}),
+              ...(desc ? { description: desc.slice(0, 2_000) } : {}),
+              background: true,
+              ...(item['persistent'] === true ? { persistent: true } : {}),
+            }
+            bgTracker.apply({ ...ev, receivedAt: at })
+            emit(ev, at)
+          }
+        }
+        for (const prev of bgTracker.liveBackgroundTasks()) {
+          if (!seenLive.has(prev.taskId)) {
+            const ev = { kind: 'task_ended', taskId: prev.taskId, status: 'completed' as const }
+            bgTracker.apply({ ...ev, receivedAt: at })
+            emit(ev, at)
+          }
         }
       }
       continue
@@ -987,34 +1021,6 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           result: tr['is_error'] === true ? 'failed' : 'ok',
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
         }, at)
-        const bgHint = pendingBgTools.get(callId)
-        if (tr['is_error'] === true) {
-          pendingBgTools.delete(callId)
-        } else if (bgHint) {
-          const parsedTid = extractBackgroundTaskIdFromResult(tr['content'], rawOut)
-          if (parsedTid && !bgTracker.has(parsedTid) && !toolUseToTaskId.has(callId)) {
-            toolUseToTaskId.set(callId, parsedTid)
-            const ev = {
-              kind: 'task_started',
-              taskId: parsedTid,
-              taskType: bgHint.taskType,
-              ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
-              ...(bgHint.description ? { description: bgHint.description } : {}),
-              toolCallId: callId,
-              background: true,
-              ...(bgHint.persistent ? { persistent: true } : {}),
-            }
-            bgTracker.apply({ ...ev, receivedAt: at })
-            emit(ev, at)
-          }
-        }
-        const stopTarget = pendingStopTools.get(callId)
-        pendingStopTools.delete(callId)
-        if (stopTarget && tr['is_error'] !== true && bgTracker.has(stopTarget)) {
-          const ev = { kind: 'task_ended', taskId: stopTarget, status: 'stopped' as const }
-          bgTracker.apply({ ...ev, receivedAt: at })
-          emit(ev, at)
-        }
         turnLifecycle = 'working'
         yieldedMonitoring = false
       }
@@ -1028,18 +1034,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
         yieldedMonitoring = false
         continue
       }
-      const taskNotif = parseTaskNotificationXml(userText)
-      if (taskNotif) {
-        if (taskNotif.status === 'completed' || taskNotif.status === 'failed' || taskNotif.status === 'stopped') {
-          const ev = {
-            kind: 'task_ended',
-            taskId: taskNotif.taskId,
-            status: taskNotif.status,
-            ...(taskNotif.summary ? { summary: taskNotif.summary } : {}),
-          }
-          bgTracker.apply({ ...ev, receivedAt: at })
-          emit(ev, at)
-        }
+      if (userText.startsWith('<task-notification')) {
         if (openTurn) {
           emit({ kind: 'turn_active' }, at)
         } else {
@@ -1092,10 +1087,8 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
             const callId = String(block['id'] ?? `tu-${seq}`)
             const toolName = String(block['name'] ?? 'tool')
             const inputObj = block['input']
-            const bgHint = detectBackgroundToolLaunch(callId, toolName, inputObj)
-            if (bgHint) pendingBgTools.set(callId, bgHint)
-            const stopTarget = detectBackgroundTaskStopCall(toolName, inputObj)
-            if (stopTarget) pendingStopTools.set(callId, stopTarget)
+            const desc = extractToolCallDescription(inputObj)
+            if (desc) toolCallDescriptions.set(callId, desc)
             const canon = canonicalizeToolStart(toolName, inputObj)
             const inputStr = inputObj !== undefined && inputObj !== null ? JSON.stringify(inputObj) : undefined
             emit({
@@ -1473,46 +1466,15 @@ export function findAntigravityTranscriptFile(
   return undefined
 }
 
-const AGY_BG_TASK_START_RE = /background task with task id:\s*([^\s\n]+)/gi
-const AGY_BG_TASK_SENDER_RE = /sender=([^\s\]]+)/g
-const AGY_BG_TASK_DONE_RE = /Task id "([^"]+)" finished/g
-
-function extractAntigravityBgTaskIds(content: string): string[] {
-  const out: string[] = []
-  for (const m of content.matchAll(AGY_BG_TASK_START_RE)) {
-    const id = m[1]?.trim()
-    if (id) out.push(id)
-  }
-  return out
-}
-
-function extractAntigravityCompletedBgTaskIds(content: string): string[] {
-  const seen = new Set<string>()
-  for (const m of content.matchAll(AGY_BG_TASK_SENDER_RE)) {
-    const id = m[1]?.trim()
-    if (id) seen.add(id)
-  }
-  for (const m of content.matchAll(AGY_BG_TASK_DONE_RE)) {
-    const id = m[1]?.trim()
-    if (id) seen.add(id)
-  }
-  return [...seen]
-}
-
-function isAntigravityTaskFailure(content: string): boolean {
-  const exitMatch = /Command exited with code\s+(\d+)/i.exec(content)
-  if (exitMatch && Number(exitMatch[1]) !== 0) return true
-  if (/failed with error|Tool execution failed/i.test(content)) return true
-  return false
-}
-
 /**
  * Lightweight tail probe of an Antigravity `transcript*.jsonl` file used when `conversation_summaries.db`
  * lags behind recent writes to `transcript_full.jsonl`.
+ *
+ * Uses ONLY structured step fields (`source`, `type`, `status`, `tool_calls`); never scrapes command output
+ * or system message text for background task IDs.
  */
 function probeAntigravityTranscriptWorking(file: string): {
   working: boolean
-  hasOpenBgTasks: boolean
   lastUserAt?: number
   lastAt?: number
 } {
@@ -1522,7 +1484,6 @@ function probeAntigravityTranscriptWorking(file: string): {
     let lastAt: number | undefined
     let lastUserAt: number | undefined
     let working = false
-    const openBg = new Set<string>()
     for (const rec of recs) {
       if (!isObj(rec)) continue
       const src = str(rec['source'])
@@ -1532,31 +1493,13 @@ function probeAntigravityTranscriptWorking(file: string): {
       if (at !== undefined) lastAt = Math.max(lastAt ?? 0, at)
       const content = str(rec['content']) ?? str(rec['response']) ?? ''
       if ((src === 'USER_EXPLICIT' || src === 'USER') && (typ === 'USER_INPUT' || typ === 'REQUEST')) {
-        openBg.clear()
         if (at !== undefined) lastUserAt = Math.max(lastUserAt ?? 0, at)
         working = true
-      } else if (src === 'SYSTEM' && typ === 'SYSTEM_MESSAGE') {
-        const doneIds = extractAntigravityCompletedBgTaskIds(content)
-        for (const tid of doneIds) openBg.delete(tid)
-        if (doneIds.length > 0) working = true
       } else if (src === 'MODEL' && typ === 'GENERIC') {
         working = true
-        if (recStatus === 'RUNNING') {
-          for (const tid of extractAntigravityBgTaskIds(content)) openBg.add(tid)
-        }
       } else if (src === 'MODEL' && typ === 'PLANNER_RESPONSE') {
         const toolCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'].filter(isObj) : []
-        for (const tc of toolCalls) {
-          if (str(tc['name']) === 'manage_task' && isObj(tc['args']) && str(tc['args']['Action']) === 'kill') {
-            const target = str(tc['args']['TaskId'])
-            if (target) {
-              for (const tid of [...openBg]) {
-                if (tid === target || tid.endsWith(`/${target}`)) openBg.delete(tid)
-              }
-            }
-          }
-        }
-        if (toolCalls.length > 0 || recStatus === 'RUNNING' || openBg.size > 0) {
+        if (toolCalls.length > 0 || recStatus === 'RUNNING') {
           working = true
         } else if (content.trim().length > 0) {
           working = false
@@ -1564,13 +1507,12 @@ function probeAntigravityTranscriptWorking(file: string): {
       }
     }
     return {
-      working: working || openBg.size > 0,
-      hasOpenBgTasks: openBg.size > 0,
+      working,
       ...(lastUserAt !== undefined ? { lastUserAt } : {}),
       ...(lastAt !== undefined ? { lastAt } : {}),
     }
   } catch {
-    return { working: false, hasOpenBgTasks: false }
+    return { working: false }
   }
 }
 
@@ -1591,8 +1533,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   let openTurn = false
   let transcriptWorking = false
   let hasFinalReplyAfterTools = false
-  const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown; isDaemon: boolean }> = []
-  const openBgTasks = new Map<string, { callId: string; toolName: string; argsObj: unknown }>()
+  const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown }> = []
   const callMeta = new Map<string, { toolName: string; argsObj: unknown }>()
   const events: SessionEventDraft[] = []
 
@@ -1604,17 +1545,6 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
       receivedAt: at ?? lastAt ?? Date.now(),
       source: { streamId, seq: seq++, index: 0 },
     } as unknown as SessionEventDraft)
-  }
-
-  const emitAttached = (body: Record<string, unknown>, at?: number): void => {
-    const ev = {
-      ...body,
-      sessionId: opts.sessionId,
-      agentPath: [],
-      receivedAt: at ?? lastAt ?? Date.now(),
-    } as unknown as SessionEventDraft
-    attachToPrevSeqEvents.add(ev)
-    events.push(ev)
   }
 
   for (const rawLine of lines) {
@@ -1642,10 +1572,9 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     if ((source === 'USER_EXPLICIT' || source === 'USER') && (type === 'USER_INPUT' || type === 'REQUEST')) {
       const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
       if (!text) continue
-      // Drop any unmatched prior-turn pending calls / background tasks so the new turn's GENERIC steps cannot bind to them;
+      // Drop any unmatched prior-turn pending calls so the new turn's GENERIC steps cannot bind to them;
       // finalizeImportedEvents closes those prior calls cleanly at `(lastRealSeq, index: 1..k)` with derived diffs.
       pendingCalls.length = 0
-      openBgTasks.clear()
       if (at !== undefined) lastUserAt = Math.max(lastUserAt ?? 0, at)
       firstUser ??= text
       emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
@@ -1657,32 +1586,6 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     }
 
     if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
-      const content = str(rec['content']) ?? ''
-      const completedIds = extractAntigravityCompletedBgTaskIds(content)
-      if (completedIds.length > 0) {
-        transcriptWorking = true
-        const failed = isAntigravityTaskFailure(content)
-        const bounded = content ? boundText(content, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
-        for (const tid of completedIds) {
-          const info = openBgTasks.get(tid)
-          if (!info) continue
-          openBgTasks.delete(tid)
-          callMeta.delete(info.callId)
-          const diffs = deriveDiffs(info.toolName, info.argsObj)
-          emitAttached({
-            kind: 'tool_call_ended',
-            callId: info.callId,
-            result: failed ? 'failed' : 'ok',
-            ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
-            ...(diffs.length > 0 ? { diff: diffs } : {}),
-          }, at)
-          emitAttached({
-            kind: 'task_ended',
-            taskId: tid,
-            status: failed ? 'failed' : 'completed',
-          }, at)
-        }
-      }
       continue
     }
 
@@ -1709,23 +1612,10 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
         const toolName = str(rawCall['name']) ?? 'tool'
         const callId = str(rawCall['id']) ?? `agy-${seq}`
         const argsObj = rawCall['args']
-        const isDaemon = isObj(argsObj) && argsObj['IsDaemon'] === true
-        if (toolName === 'manage_task' && isObj(argsObj) && str(argsObj['Action']) === 'kill') {
-          const target = str(argsObj['TaskId'])
-          if (target) {
-            for (const [tid, info] of [...openBgTasks.entries()]) {
-              if (tid === target || tid.endsWith(`/${target}`)) {
-                openBgTasks.delete(tid)
-                callMeta.delete(info.callId)
-                emitAttached({ kind: 'tool_call_ended', callId: info.callId, result: 'ok' }, at)
-              }
-            }
-          }
-        }
         const canon = canonicalizeToolStart(toolName, argsObj)
         const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
         const meta = { toolName, argsObj }
-        pendingCalls.push({ callId, ...meta, isDaemon })
+        pendingCalls.push({ callId, ...meta })
         callMeta.set(callId, meta)
         emit({
           kind: 'tool_call_started',
@@ -1742,9 +1632,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
         hasFinalReplyAfterTools = false
       } else if (content && content.trim().length > 0) {
         hasFinalReplyAfterTools = true
-        transcriptWorking = openBgTasks.size > 0
-      } else if (openBgTasks.size > 0) {
-        transcriptWorking = true
+        transcriptWorking = false
       }
       continue
     }
@@ -1756,36 +1644,15 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
         const pending = pendingCalls.shift()!
         const rawOut = str(rec['content']) ?? ''
         const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
-        const bgIds = recStatus === 'RUNNING' ? extractAntigravityBgTaskIds(rawOut) : []
-        if (bgIds.length > 0 && !pending.isDaemon) {
-          // Keep the tool open as `running` while the background task executes; `SYSTEM_MESSAGE` completion
-          // will attach `tool_call_ended` at `(lastRealSeq, index: 1..k)` without shifting `nextRealSeq`.
-          openBgTasks.set(bgIds[0]!, { callId: pending.callId, toolName: pending.toolName, argsObj: pending.argsObj })
-          emit({
-            kind: 'task_started',
-            taskId: bgIds[0]!,
-            taskType: 'shell',
-            nativeType: 'background_shell',
-            description: pending.toolName,
-            toolCallId: pending.callId,
-            background: true,
-          }, at)
-          emit({
-            kind: 'tool_call_progress',
-            callId: pending.callId,
-            ...(bounded ? { output: bounded } : {}),
-          }, at)
-        } else {
-          callMeta.delete(pending.callId)
-          const diffs = deriveDiffs(pending.toolName, pending.argsObj)
-          emit({
-            kind: 'tool_call_ended',
-            callId: pending.callId,
-            result: recStatus === 'ERROR' ? 'failed' : 'ok',
-            ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
-            ...(diffs.length > 0 ? { diff: diffs } : {}),
-          }, at)
-        }
+        callMeta.delete(pending.callId)
+        const diffs = deriveDiffs(pending.toolName, pending.argsObj)
+        emit({
+          kind: 'tool_call_ended',
+          callId: pending.callId,
+          result: recStatus === 'ERROR' ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at)
       }
     }
   }
@@ -1802,19 +1669,17 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
         now,
       })
     : undefined
-  const recentTranscript = isFreshExternalActivity(now, openBgTasks.size > 0 ? BG_MONITORING_RECENCY_MS : TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
+  const recentTranscript = isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
   const newTurnAfterDb = lastUserAt !== undefined && summaryMeta?.lastAt !== undefined && lastUserAt > summaryMeta.lastAt + 1_000
-  const transcriptActiveNow = (transcriptWorking || pendingCalls.length > 0 || openBgTasks.size > 0) && openTurn && recentTranscript
+  const transcriptActiveNow = (transcriptWorking || pendingCalls.length > 0) && openTurn && recentTranscript
   const resolvedState: ExternalRunState = opts.externalState
     ?? (dbKilled
       ? 'idle'
       : dbState === 'running' || dbState === 'waiting_user'
         ? dbState
-        : (openBgTasks.size > 0 && openTurn && recentTranscript)
+        : (newTurnAfterDb && transcriptActiveNow)
           ? 'running'
-          : (newTurnAfterDb && transcriptActiveNow)
-            ? 'running'
-            : dbState ?? (transcriptActiveNow ? 'running' : 'idle'))
+          : dbState ?? (transcriptActiveNow ? 'running' : 'idle'))
   const keepOpen = resolvedState === 'running' || resolvedState === 'waiting_user'
 
   const dbClaimedRunning = summaryMeta !== undefined && (
@@ -1827,7 +1692,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     dbKilled
     || (!hasFinalReplyAfterTools && (
       (dbClaimedRunning && dbState === 'idle')
-      || ((transcriptWorking || pendingCalls.length > 0 || openBgTasks.size > 0) && !recentTranscript)
+      || ((transcriptWorking || pendingCalls.length > 0) && !recentTranscript)
     ))
   )
   const finalized = finalizeImportedEvents(events, {
@@ -1851,7 +1716,6 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
   const effectiveLastAt = Math.max(lastAt ?? 0, summaryMeta?.lastAt ?? 0) || undefined
-  const workingMode = inProgress && openBgTasks.size > 0 && hasFinalReplyAfterTools ? ('monitoring' as const) : undefined
   return {
     ...(finalTitle ? { title: finalTitle } : {}),
     ...(normCwd ? { cwd: normCwd } : {}),
@@ -1860,7 +1724,6 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     ...(effectiveLastAt !== undefined ? { lastAt: effectiveLastAt } : {}),
     inProgress,
     externalState,
-    ...(workingMode ? { workingMode } : {}),
     ...paged,
   }
 }
@@ -2353,7 +2216,8 @@ function scanAntigravityAppDataStore(
               const newTurnAfterDb = probed.lastUserAt !== undefined
                 && (dbLastAt === undefined || probed.lastUserAt > dbLastAt + 1_000)
               if (
-                (probed.hasOpenBgTasks || (newTurnAfterDb && probed.working))
+                newTurnAfterDb
+                && probed.working
                 && isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, tfMtime, probed.lastAt)
               ) {
                 externalState = 'running'

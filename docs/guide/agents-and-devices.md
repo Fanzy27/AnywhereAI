@@ -39,7 +39,18 @@ Device (MacBook Pro / Windows PC / Linux Server / SSH Host)
 1. **Directory-Level Single-Writer Leases**: Only one active session may hold a write lease on a given `(device, working directory)` at a time; other sessions on that directory safely run read-only until the lease is released.
 2. **Native Session Discovery & Interop**: Sessions you start directly in your laptop's terminal (e.g., Claude Code or Codex CLI) are automatically discovered and surfaced in AnywhereAI so you can monitor or continue them from your phone.
 3. **Queue & Steer Without Breaking Turns**: Sending a message while an agent is mid-turn places it in the durable session queue (`QueueDock`), where you can edit, withdraw, or steer immediately without aborting in-progress work.
-4. **Crash Recovery & Boot Reconciliation**: Every Device Node runs child agents under a POSIX process-group supervisor with an ownership journal and reconnect `bootId` reconciliation so restarts cleanly settle orphaned turns.
+4. **Read-Only Side-Ask (`agent_ask`) & Billing Transparency**: Asking a side question never interrupts the running turn, never takes a write lease, and never appends to the target session transcript. Support depends on whether the executor exposes a native read-only protocol channel:
+
+| Executor | Live Side-Ask | Native Channel & Mode | Extra Cloud LLM Call / Billing |
+| --- | --- | --- | --- |
+| **Claude Code** | ✅ Yes (`snapshot`) | Native `side_question` control channel (`queryHandle.askSideQuestion` / stream-json `control_request`, same wire path as `/btw`; cold `--no-session-persistence --resume` fallback) | **Yes** — 1 extra read-only cloud LLM call (no tools, `skipCacheWrite`, reuses active prompt cache) |
+| **OpenAI Codex** | ✅ Yes (`fork`, `snapshot`) | Ephemeral `codex app-server` `thread/fork` (`ephemeral: true`, read-only sandbox, `approvalPolicy: never`) / `thread/start` | **Yes** — 1 extra read-only cloud LLM call on an ephemeral thread |
+| **DeepSeek Harness (DSH)** | ✅ Yes (`snapshot`) | Native in-memory session snapshot (`requestHeader` + `trimToolBoundary(deriveMessages)`) streamed via `ctx.get('llm').stream()` with zero tools and zero session writes | **Yes** — 1 extra read-only cloud LLM call (reuses prompt prefix cache) |
+| **Antigravity (`agy`)** | ❌ Digest only (`digest`) | `/btw` is TUI-only (`agy -p` rejects it; ACP exposes no fork/side RPC) — degrades to Hub historical digest with explicit UI & response notice | **No** — zero model call, zero extra cost |
+| **Cursor (`cursor-agent`)** | ❌ Digest only (`digest`) | `/btw` is TUI-only (ACP exposes no fork/side RPC) — degrades to Hub historical digest with explicit UI & response notice | **No** — zero model call, zero extra cost |
+
+Whenever side-ask degrades to `digest` (executor unsupported, device offline, native call failure, or timeout), the server returns `model_asked: false`, `degraded: true`, `degradation_reason`, and `degradation_notice`, and the chat transcript explicitly flags that no model was asked.
+5. **Crash Recovery & Boot Reconciliation**: Every Device Node runs child agents under a POSIX process-group supervisor with an ownership journal and reconnect `bootId` reconciliation so restarts cleanly settle orphaned turns.
 
 ---
 

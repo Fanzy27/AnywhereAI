@@ -566,17 +566,17 @@
 .page.chat .cx-assistant-body ul ul {
   list-style-type: circle;
 }
-.page.chat .cx-assistant-body a:not(.cx-doc-pill) {
+.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]) {
   color: var(--text);
   text-decoration: underline;
   text-decoration-color: var(--line-strong);
   text-underline-offset: 3px;
   font-weight: 400;
 }
-.page.chat .cx-assistant-body a:not(.cx-doc-pill):hover {
+.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]):hover {
   text-decoration-color: var(--text);
 }
-:root[data-theme="dark"] .page.chat .cx-assistant-body a:not(.cx-doc-pill) {
+:root[data-theme="dark"] .page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]) {
   color: var(--text);
 }
 .page.chat .cx-assistant-body .md-code-block {
@@ -1351,6 +1351,140 @@
 .chat-msg-chief.is-agent .chat-who b {
   color: var(--agent);
 }
+
+/* Collapsible Markdown dispatch prompt (chief / project_bot task kickoff) */
+.chat-msg-chief.cx-dispatch {
+  padding: 0;
+  border-left: 0;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-2);
+  overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
+}
+.chat-msg-chief.cx-dispatch.is-agent {
+  border-color: color-mix(in srgb, var(--agent) 28%, var(--line));
+}
+.cx-dispatch-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 120ms ease;
+}
+.cx-dispatch-head:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.cx-dispatch-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.cx-dispatch-who b {
+  font-weight: 500;
+  color: var(--text);
+}
+.chat-msg-chief.cx-dispatch.is-agent .cx-dispatch-who b {
+  color: var(--agent);
+}
+.cx-dispatch-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+.cx-dispatch-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.cx-dispatch-chev {
+  transition: transform 150ms ease;
+}
+.cx-dispatch-chev.is-open {
+  transform: rotate(180deg);
+}
+.chat-msg-chief.cx-dispatch .cx-dispatch-body {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.65;
+  white-space: normal;
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h1,
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h2,
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h3,
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h4 {
+  margin: 12px 0 6px;
+  font-weight: var(--fw-strong, 600);
+  line-height: 1.4;
+  color: var(--text);
+}
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h1 { font-size: 1.14em; }
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h2 { font-size: 1.08em; }
+.chat-msg-chief.cx-dispatch .cx-dispatch-body h3 { font-size: 1.02em; }
+.chat-msg-chief.cx-dispatch .cx-dispatch-body > :first-child { margin-top: 0; }
+.chat-msg-chief.cx-dispatch .cx-dispatch-body > :last-child { margin-bottom: 0; }
+.chat-msg-chief.cx-dispatch .cx-dispatch-body pre,
+.chat-msg-chief.cx-dispatch .cx-dispatch-body pre code {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+@media (max-width: 719px) {
+  .cx-dispatch-head {
+    min-height: 40px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .chat-msg-chief.cx-dispatch .cx-dispatch-body {
+    padding: 10px 12px;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+}
+.cx-load-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 16px;
+}
+.cx-skel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cx-skel-row.is-you {
+  align-items: flex-end;
+}
+.cx-skel-row.is-agent {
+  align-items: flex-start;
+  max-width: 88%;
+}
+
 .aa-receipt {
   border-left: 2px solid var(--line-strong);
   padding: 3px 0 3px 10px;

@@ -87,6 +87,7 @@ export const DEFAULT_QUIET_HOURS: QuietHoursConfig = {
 
 export const DEFAULT_KINDS: Record<string, KindRule> = {
   turn_done: { enabled: true, cooldownSec: 0 },
+  user_turn_report: { enabled: true, cooldownSec: 0 },
   task_candidate: { enabled: true },
   task_review: { enabled: true },
   task_failed: { enabled: true },
@@ -104,6 +105,9 @@ export const DEFAULT_KINDS: Record<string, KindRule> = {
   todo_due: { enabled: true, leadMin: 1440 },
   calendar_soon: { enabled: true, leadMin: 15 },
   daily_digest: { enabled: true },
+  custom_rule: { enabled: true },
+  watcher_triggered: { enabled: true },
+  watcher_failed: { enabled: true },
 }
 
 const DEFAULTS: ProactivityData = {

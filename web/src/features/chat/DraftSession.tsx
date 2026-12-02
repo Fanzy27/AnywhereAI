@@ -7,27 +7,31 @@
  * the message, and the page hands the new session back to the chat page. While this page is shown, `+` does nothing
  * (the shared window bar focuses this draft instead of creating another; switching agents opens that agent's own draft).
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Folder, Send } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Copy, Folder, KeyRound, RefreshCw, Send, Terminal } from 'lucide-react'
 import type { Agent, ProjectView } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
-import { patchAgentPreferences, type AgentPreferencePatch } from '../live/useLive'
+import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog, wireCatalogAgentId } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
 import type { AgentModeDecl } from '../../lib/api/protocol'
 import { permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
+import { AgentLoginModal } from './AgentLoginModal'
 import { Composer } from './Composer'
 import { WorkspaceControl } from './WorkspaceControl'
 import { deriveDraftPermissionTier, resolveInitialDraftConfig } from './agentConfig'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
+import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
-import { Dot, cx, platformIcon } from '../../ui'
+import { Button, Dot, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
 import './chat-draft.css'
+import './chat-ext.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
 export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string }
@@ -44,6 +48,7 @@ export function DraftSession({
   initialPlanMode,
   initialModeId,
   onStart,
+  onAgentsChanged,
 }: {
   agent: Agent
   /** When launched from a Project (`+` or Project Context Bar), lock device & root path to this project. */
@@ -59,6 +64,8 @@ export function DraftSession({
   initialModeId?: string
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
   onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => void
+  /** Optional callback invoked when an agent's login state recovers after recheck / terminal sign-in. */
+  onAgentsChanged?: () => void
 }) {
   const t = useT()
   const { devices, toast, online } = useStore()
@@ -223,10 +230,55 @@ export function DraftSession({
   }
 
   const offlineReason = !online ? t('chat.netOffline', { name: agent.name }) : !deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined
-  const loginNeeded = deviceOnline && agent.state === 'blocked'
+  const loginNeeded = deviceOnline && (agent.needsLogin === true || agent.state === 'blocked')
+  const [loginModalOpen, setLoginModalOpen] = useState(false)
+  const [rechecking, setRechecking] = useState(false)
+  const prevLoginNeededRef = useRef(loginNeeded)
+  const loginSpec = useMemo(
+    () => buildLoginTerminalCommand(agent.id, agent.runtime, agent.loginHint),
+    [agent.id, agent.runtime, agent.loginHint],
+  )
+  const deviceLabel = device?.name ?? agent.deviceName ?? agent.deviceId ?? ''
+
+  // As soon as background polling / SSE or manual recheck clears `needs_login`, reload models & commands automatically.
+  useEffect(() => {
+    const wasNeeded = prevLoginNeededRef.current
+    prevLoginNeededRef.current = loginNeeded
+    if (wasNeeded && !loginNeeded && deviceOnline) {
+      void catalog.refresh()
+      void cmdState.refresh()
+    }
+  }, [loginNeeded, deviceOnline, catalog, cmdState])
+
+  const handleRecheck = useCallback(async () => {
+    if (!agent.deviceId || rechecking) return
+    setRechecking(true)
+    try {
+      const res = await recheckAgentAuth(agent.id, agent.deviceId)
+      if (res.agent?.state === 'ready') {
+        onAgentsChanged?.()
+        await Promise.all([catalog.refresh(), cmdState.refresh()]).catch(() => undefined)
+        toast(t('cx.login.ready', { name: agent.name }), { tone: 'ok' })
+      } else {
+        toast(t('cx.login.stillNeeded', { name: agent.name }))
+      }
+    } catch (err) {
+      toast(isApiError(err) ? errText(t, err.code, undefined, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setRechecking(false)
+    }
+  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, onAgentsChanged, rechecking, t, toast])
+
+  const copyLoginCommand = useCallback(() => {
+    const text = loginSpec.command ?? agent.loginHint
+    if (!text) return
+    void navigator.clipboard?.writeText(text).then(() => {
+      toast(t('cx.login.copied'), { tone: 'ok' })
+    }).catch(() => undefined)
+  }, [agent.loginHint, loginSpec.command, t, toast])
+
   const notes = [
     ...(offlineReason ? [offlineReason] : []),
-    ...(loginNeeded ? [t('cx.model.needsLogin')] : []),
   ]
 
   return (
@@ -246,6 +298,43 @@ export function DraftSession({
             <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span><span className="chat-draft-device-state">· {presenceLabel}</span>
           </span>}
         </div>
+        {loginNeeded && (
+          <div className="agent-login-banner" role="status" data-testid="draft-login-banner">
+            <div className="agent-login-banner-head">
+              <KeyRound size={15} aria-hidden />
+              <strong>{t('cx.login.title', { name: agent.name })}</strong>
+            </div>
+            <p className="agent-login-banner-desc">
+              {deviceLabel ? t('cx.login.where', { device: deviceLabel }) : t('cx.login.whereGeneric')}
+            </p>
+            {(loginSpec.command || agent.loginHint) && (
+              <div className="agent-login-cmd-inline">
+                <span className="agent-login-cmd-label">{t('cx.login.cmdLabel')}</span>
+                <code className="agent-login-cmd">{loginSpec.command ?? agent.loginHint}</code>
+                {loginSpec.mode === 'slash_login' && loginSpec.followUp && (
+                  <span className="agent-login-cmd-followup">→ <code>{loginSpec.followUp}</code></span>
+                )}
+              </div>
+            )}
+            <div className="row gap-2 wrap">
+              {agent.deviceId && (
+                <Button type="button" size="sm" variant="primary" icon={Terminal} onClick={() => setLoginModalOpen(true)}>
+                  {t('cx.login.openTerminal')}
+                </Button>
+              )}
+              {agent.deviceId && (
+                <Button type="button" size="sm" variant="secondary" icon={RefreshCw} disabled={rechecking} onClick={() => void handleRecheck()}>
+                  {rechecking ? t('cx.login.rechecking') : t('cx.login.recheck')}
+                </Button>
+              )}
+              {(loginSpec.command || agent.loginHint) && (
+                <Button type="button" size="sm" variant="ghost" icon={Copy} onClick={copyLoginCommand}>
+                  {t('cx.login.copyCommand')}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
         <Composer
           name={agent.name}
           agentLabel={agent.name}
@@ -314,6 +403,16 @@ export function DraftSession({
         />
         <p className="chat-draft-note" role="note">{t('chat.draft.notCreated')}</p>
       </div>
+      <AgentLoginModal
+        open={loginModalOpen}
+        agent={agent}
+        deviceOnline={deviceOnline}
+        onClose={() => setLoginModalOpen(false)}
+        onAuthenticated={async () => {
+          onAgentsChanged?.()
+          await Promise.all([catalog.refresh(), cmdState.refresh()]).catch(() => undefined)
+        }}
+      />
     </section>
   )
 }

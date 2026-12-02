@@ -2,10 +2,11 @@
  * Content-addressed binary attachment storage (`${AA_DATA_DIR}/attachments/<prefix>/<sha256>`). Own work.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { createReadStream, existsSync, type ReadStream } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, type ReadStream } from 'node:fs'
 import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
 import { dirname, join } from 'node:path'
-import { ATTACHMENT_LIMITS, ProtocolError, type DeliverParams } from '@anywhereai/protocol'
+import { ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, ProtocolError, type DeliverParams } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import { newId } from '../util/ids.ts'
@@ -75,13 +76,29 @@ export const ALLOWED_ATTACHMENT_MIMES: ReadonlySet<string> = new Set([
   'text/x-patch',
   'application/rtf',
   'text/rtf',
-  // Archives
+  // Archives & installers (always served as attachment + nosniff + CSP: default-src 'none')
   'application/zip',
   'application/x-zip-compressed',
   'application/gzip',
   'application/x-gzip',
   'application/x-tar',
   'application/x-7z-compressed',
+  'application/x-bzip2',
+  'application/x-xz',
+  'application/vnd.rar',
+  'application/x-rar-compressed',
+  'application/x-apple-diskimage',
+  'application/x-newton-compatible-pkg',
+  'application/vnd.apple.installer+xml',
+  'application/vnd.android.package-archive',
+  'application/vnd.microsoft.portable-executable',
+  'application/x-msdownload',
+  'application/x-dosexec',
+  'application/x-msi',
+  'application/x-ole-storage',
+  'application/vnd.debian.binary-package',
+  'application/x-rpm',
+  'application/x-redhat-package-manager',
   // Office documents
   'application/msword',
   'application/vnd.ms-excel',
@@ -169,8 +186,22 @@ const EXTENSION_MIME_FALLBACK: Readonly<Record<string, string>> = {
   '.zip': 'application/zip',
   '.gz': 'application/gzip',
   '.gzip': 'application/gzip',
+  '.tgz': 'application/gzip',
   '.tar': 'application/x-tar',
   '.7z': 'application/x-7z-compressed',
+  '.bz2': 'application/x-bzip2',
+  '.xz': 'application/x-xz',
+  '.rar': 'application/vnd.rar',
+  '.dmg': 'application/x-apple-diskimage',
+  '.pkg': 'application/x-newton-compatible-pkg',
+  '.mpkg': 'application/x-newton-compatible-pkg',
+  '.apk': 'application/vnd.android.package-archive',
+  '.ipa': 'application/octet-stream',
+  '.exe': 'application/vnd.microsoft.portable-executable',
+  '.msi': 'application/x-msi',
+  '.deb': 'application/vnd.debian.binary-package',
+  '.rpm': 'application/x-rpm',
+  '.appimage': 'application/octet-stream',
   '.doc': 'application/msword',
   '.xls': 'application/vnd.ms-excel',
   '.ppt': 'application/vnd.ms-powerpoint',
@@ -301,20 +332,150 @@ async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<void> {
   }
 }
 
+export interface AttachmentRetentionStats {
+  count: number
+  totalBytes: number
+  uniqueBlobs: number
+  diskBytes: number
+}
+
+export interface AttachmentRetentionSettings {
+  /** Days to retain Hub attachments before automatic cleanup; `null` means keep forever. */
+  retentionDays: number | null
+  updatedAt: number
+  defaultDays: number
+  minDays: number
+  maxDays: number
+  stats?: AttachmentRetentionStats
+}
+
+const MS_PER_DAY = 86_400_000
+
+interface Queryable {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: R[] }>
+}
+
+async function readRetentionRow(q: Queryable, lockShare = false): Promise<{ retention_days: number | null; updated_at: number }> {
+  const sql = `SELECT retention_days, updated_at FROM attachment_settings WHERE id = 'default'${lockShare ? ' FOR SHARE' : ''}`
+  const r = await q.query<{ retention_days: number | null; updated_at: string | number }>(sql)
+  const row = r.rows[0]
+  if (!row) {
+    return { retention_days: ATTACHMENT_RETENTION_LIMITS.defaultDays, updated_at: 0 }
+  }
+  return {
+    retention_days: row.retention_days === null ? null : Number(row.retention_days),
+    updated_at: Number(row.updated_at ?? 0),
+  }
+}
+
+export async function getAttachmentRetentionDays(db: Db): Promise<number | null> {
+  return (await readRetentionRow(db, false)).retention_days
+}
+
+export async function getAttachmentSettings(
+  db: Db,
+  opts?: { includeStats?: boolean },
+): Promise<AttachmentRetentionSettings> {
+  const row = await readRetentionRow(db, false)
+  let stats: AttachmentRetentionStats | undefined
+  if (opts?.includeStats !== false) {
+    const sr = await db.query<{ count: string; total_bytes: string; unique_blobs: string; disk_bytes: string }>(
+      `SELECT
+         COUNT(*)::bigint AS count,
+         COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes,
+         COUNT(DISTINCT sha256)::bigint AS unique_blobs,
+         COALESCE((SELECT SUM(b.size_bytes) FROM (SELECT DISTINCT ON (sha256) size_bytes FROM attachments) b), 0)::bigint AS disk_bytes
+       FROM attachments`,
+    )
+    const s = sr.rows[0]
+    stats = {
+      count: Number(s?.count ?? 0),
+      totalBytes: Number(s?.total_bytes ?? 0),
+      uniqueBlobs: Number(s?.unique_blobs ?? 0),
+      diskBytes: Number(s?.disk_bytes ?? 0),
+    }
+  }
+  return {
+    retentionDays: row.retention_days,
+    updatedAt: row.updated_at,
+    defaultDays: ATTACHMENT_RETENTION_LIMITS.defaultDays,
+    minDays: ATTACHMENT_RETENTION_LIMITS.minDays,
+    maxDays: ATTACHMENT_RETENTION_LIMITS.maxDays,
+    ...(stats ? { stats } : {}),
+  }
+}
+
+/**
+ * Update the unified Hub attachment retention policy (`retentionDays = null` means keep forever),
+ * immediately recalculate `expires_at` across all existing Hub attachments, and run an immediate
+ * cleanup sweep when switching to a finite retention period.
+ * Only Hub copies (`${dataDir}/attachments`) are ever deleted; original files on user devices are untouched.
+ */
+export async function updateAttachmentRetention(
+  db: Db,
+  dataDir: string,
+  retentionDays: number | null,
+  now = Date.now(),
+): Promise<{ settings: AttachmentRetentionSettings; purged: number }> {
+  if (
+    retentionDays !== null &&
+    (!Number.isInteger(retentionDays) ||
+      retentionDays < ATTACHMENT_RETENTION_LIMITS.minDays ||
+      retentionDays > ATTACHMENT_RETENTION_LIMITS.maxDays)
+  ) {
+    throw new ProtocolError(
+      'E_VALIDATION',
+      `retentionDays must be null (forever) or an integer between ${String(ATTACHMENT_RETENTION_LIMITS.minDays)} and ${String(ATTACHMENT_RETENTION_LIMITS.maxDays)}`,
+      { retentionDays, minDays: ATTACHMENT_RETENTION_LIMITS.minDays, maxDays: ATTACHMENT_RETENTION_LIMITS.maxDays },
+    )
+  }
+
+  await db.tx(async (tx) => {
+    await tx.query(
+      `INSERT INTO attachment_settings(id, retention_days, updated_at)
+       VALUES ('default', $1, $2)
+       ON CONFLICT (id) DO UPDATE SET retention_days = EXCLUDED.retention_days, updated_at = EXCLUDED.updated_at`,
+      [retentionDays, now],
+    )
+    if (retentionDays === null) {
+      await tx.query(`UPDATE attachments SET expires_at = NULL`)
+    } else {
+      await tx.query(`UPDATE attachments SET expires_at = created_at + ($1::bigint * $2::bigint)`, [retentionDays, MS_PER_DAY])
+    }
+  })
+
+  const purged = retentionDays === null ? 0 : await purgeExpiredAttachments(db, dataDir, now)
+  const settings = await getAttachmentSettings(db, { includeStats: true })
+  return { settings, purged }
+}
+
+/**
+ * Delete all Hub attachments that have exceeded the unified Hub retention period and unlink
+ * any content-addressed blobs under `${dataDir}/attachments` that are no longer referenced.
+ * When retention is set to keep forever (`retention_days IS NULL`), nothing is deleted.
+ * Never touches user files on paired devices.
+ */
 export async function purgeExpiredAttachments(db: Db, dataDir: string, now = Date.now()): Promise<number> {
   const rootDir = join(dataDir, 'attachments')
   return db.tx(async (tx) => {
+    const policy = await readRetentionRow(tx, true)
+    if (policy.retention_days === null) return 0
+    const cutoff = now - policy.retention_days * MS_PER_DAY
     const expired = (await tx.query<{ sha256: string }>(
-      `SELECT DISTINCT sha256 FROM attachments WHERE expires_at IS NOT NULL AND expires_at < $1 ORDER BY sha256`,
-      [now],
+      `SELECT DISTINCT sha256 FROM attachments
+       WHERE created_at < $1 OR (expires_at IS NOT NULL AND expires_at < $2)
+       ORDER BY sha256`,
+      [cutoff, now],
     )).rows
     if (expired.length === 0) return 0
     for (const { sha256 } of expired) {
       await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
     }
     const del = await tx.query<{ sha256: string }>(
-      `DELETE FROM attachments WHERE expires_at IS NOT NULL AND expires_at < $1 RETURNING sha256`,
-      [now],
+      `DELETE FROM attachments
+       WHERE created_at < $1 OR (expires_at IS NOT NULL AND expires_at < $2)
+       RETURNING sha256`,
+      [cutoff, now],
     )
     const count = del.rowCount ?? 0
     if (count === 0) return 0
@@ -344,6 +505,14 @@ export class AttachmentStore {
     this.rootDir = join(opts.cfg.AA_DATA_DIR, 'attachments')
   }
 
+  async getSettings(opts?: { includeStats?: boolean }): Promise<AttachmentRetentionSettings> {
+    return getAttachmentSettings(this.db, opts)
+  }
+
+  async updateRetention(retentionDays: number | null): Promise<{ settings: AttachmentRetentionSettings; purged: number }> {
+    return updateAttachmentRetention(this.db, this.cfg.AA_DATA_DIR, retentionDays, this.now())
+  }
+
   blobPath(sha256: string): string {
     return attachmentBlobPath(this.rootDir, sha256)
   }
@@ -352,8 +521,157 @@ export class AttachmentStore {
     return /^[0-9a-f]{64}$/.test(sha256) && existsSync(this.blobPath(sha256))
   }
 
-  openReadStream(sha256: string): ReadStream {
-    return createReadStream(this.blobPath(sha256))
+  openReadStream(sha256: string, opts?: { start?: number; end?: number }): ReadStream {
+    return createReadStream(this.blobPath(sha256), opts)
+  }
+
+  private validateMeta(input: { name?: string | undefined; kind?: AttachmentKind | undefined; mediaType?: string | undefined }): {
+    name: string
+    mediaType: string
+    kind: AttachmentKind
+  } {
+    const name = sanitizeAttachmentName(input.name)
+    const mediaType = resolveAttachmentMime(input.mediaType, input.name)
+    if (mediaType.length > 100) {
+      throw new ProtocolError('E_VALIDATION', 'unsupported attachment media type', {
+        mime: mediaType.slice(0, 100),
+        mediaType: mediaType.slice(0, 100),
+        reason: 'mime_too_long',
+      })
+    }
+    const blocked = BLOCKED_ATTACHMENT_MIMES.has(mediaType)
+    if (blocked || !ALLOWED_ATTACHMENT_MIMES.has(mediaType)) {
+      throw new ProtocolError(
+        'E_VALIDATION',
+        blocked ? 'attachment media type is blocked for security' : 'unsupported attachment media type',
+        {
+          mime: mediaType,
+          mediaType,
+          reason: blocked ? 'blocked_mime' : 'unsupported_mime',
+        },
+      )
+    }
+    const kind: AttachmentKind = input.kind === 'paste'
+      ? 'paste'
+      : (mediaType.startsWith('image/') ? 'image' : (input.kind ?? 'file'))
+    return { name, mediaType, kind }
+  }
+
+  /**
+   * Stream raw attachment bytes directly to disk while computing SHA-256 and enforcing `ATTACHMENT_LIMITS.maxBytes`
+   * without buffering up to 100 MiB in the Node heap.
+   */
+  async saveStream(input: {
+    stream: AsyncIterable<Uint8Array>
+    expectedBytes?: number | undefined
+    name?: string | undefined
+    kind?: AttachmentKind | undefined
+    mediaType?: string | undefined
+    sessionId?: string | undefined
+    createdBy?: string | undefined
+  }): Promise<SavedAttachment> {
+    if (input.expectedBytes !== undefined && Number.isFinite(input.expectedBytes) && input.expectedBytes > ATTACHMENT_LIMITS.maxBytes) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
+        maxBytes: ATTACHMENT_LIMITS.maxBytes,
+        sizeBytes: Math.floor(input.expectedBytes),
+        reason: 'exceeds_max_bytes',
+      })
+    }
+    const { name, mediaType, kind } = this.validateMeta(input)
+    await mkdir(this.rootDir, { recursive: true })
+    const tmpPath = join(this.rootDir, `.incoming-${randomBytes(8).toString('hex')}.tmp`)
+    const hash = createHash('sha256')
+    let sizeBytes = 0
+    const ws = createWriteStream(tmpPath, { mode: 0o600 })
+    let wsClosed = false
+    const closeWs = async (): Promise<void> => {
+      if (wsClosed) return
+      wsClosed = true
+      await new Promise<void>((resolve, reject) => {
+        ws.once('error', reject)
+        ws.end(() => resolve())
+      }).catch(() => undefined)
+    }
+    const destroyWs = (): void => {
+      if (wsClosed) return
+      wsClosed = true
+      try { ws.destroy() } catch { /* ignore */ }
+    }
+    try {
+      for await (const rawChunk of input.stream) {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+        if (chunk.length === 0) continue
+        sizeBytes += chunk.length
+        if (sizeBytes > ATTACHMENT_LIMITS.maxBytes) {
+          destroyWs()
+          throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
+            maxBytes: ATTACHMENT_LIMITS.maxBytes,
+            sizeBytes,
+            reason: 'exceeds_max_bytes',
+          })
+        }
+        hash.update(chunk)
+        if (!ws.write(chunk)) {
+          await once(ws, 'drain')
+        }
+      }
+      await closeWs()
+      if (sizeBytes === 0) {
+        throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', { reason: 'empty_body' })
+      }
+      const sha256 = hash.digest('hex')
+      const dest = this.blobPath(sha256)
+      const id = newId('att')
+      const now = this.now()
+      let tmpConsumed = false
+
+      await this.db.tx(async (tx) => {
+        const policy = await readRetentionRow(tx, true)
+        const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
+        await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+        await withShaLock(sha256, async () => {
+          let haveBlob = false
+          try {
+            const st = await stat(dest)
+            haveBlob = st.isFile() && st.size === sizeBytes
+          } catch { /* move temp blob into place below */ }
+          if (!haveBlob) {
+            await mkdir(dirname(dest), { recursive: true })
+            await rename(tmpPath, dest)
+            tmpConsumed = true
+          }
+
+          let boundSessionId: string | null = null
+          if (input.sessionId) {
+            const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
+            if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
+          }
+
+          await tx.query(
+            `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            [id, sha256, name, kind, mediaType, sizeBytes, boundSessionId, input.createdBy ?? null, now, expiresAt],
+          )
+        })
+      })
+
+      if (!tmpConsumed) {
+        await unlink(tmpPath).catch(() => undefined)
+      }
+      return {
+        id,
+        name,
+        kind,
+        mediaType,
+        size: sizeBytes,
+        sha256,
+        ref: `/api/v1/attachments/${id}`,
+      }
+    } catch (e) {
+      destroyWs()
+      await unlink(tmpPath).catch(() => undefined)
+      throw e
+    }
   }
 
   async save(input: {
@@ -402,9 +720,10 @@ export class AttachmentStore {
     const dest = this.blobPath(sha256)
     const id = newId('att')
     const now = this.now()
-    const expiresAt = now + this.cfg.AA_RAW_RETENTION_DAYS * 86_400_000
 
     await this.db.tx(async (tx) => {
+      const policy = await readRetentionRow(tx, true)
+      const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
       await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
       await withShaLock(sha256, async () => {
         await ensureBlobOnDisk(dest, input.data)
@@ -443,6 +762,10 @@ export class AttachmentStore {
     return r.rows[0]
   }
 
+  /**
+   * Verify referenced attachments exist on disk and associate them with `sessionId`.
+   * Does NOT exempt them from the unified Hub attachment retention policy.
+   */
   async verifyAndPin(sessionId: string, attachments: NonNullable<DeliverParams['attachments']>): Promise<void> {
     const ids: string[] = []
     for (const att of attachments) {
@@ -464,12 +787,12 @@ export class AttachmentStore {
     for (const id of uniqueIds) {
       const sha = byId.get(id)
       if (!sha || !this.blobExists(sha)) {
-        throw new ProtocolError('E_NOT_FOUND', 'referenced attachment not found', { id })
+        throw new ProtocolError('E_NOT_FOUND', 'referenced attachment not found', { id, reason: 'attachment_not_found' })
       }
     }
 
     await this.db.query(
-      `UPDATE attachments SET expires_at = NULL, session_id = COALESCE(session_id, $2) WHERE id = ANY($1::text[])`,
+      `UPDATE attachments SET session_id = COALESCE(session_id, $2) WHERE id = ANY($1::text[])`,
       [uniqueIds, sessionId],
     )
   }

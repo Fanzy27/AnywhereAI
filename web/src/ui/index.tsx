@@ -146,7 +146,7 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
 }
 
 /** Phone → bottom sheet; larger screens → centered modal. */
-export function Overlay({ open, onClose, title, ariaLabel, children, wide, compact, phoneSheet = true, className, scrimClassName }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean; className?: string; scrimClassName?: string }) {
+export function Overlay({ open, onClose, title, headerActions, ariaLabel, children, wide, compact, phoneSheet = true, className, scrimClassName }: { open: boolean; onClose: () => void; title?: ReactNode; headerActions?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean; className?: string; scrimClassName?: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
   // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
@@ -170,7 +170,7 @@ export function Overlay({ open, onClose, title, ariaLabel, children, wide, compa
       <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless', className)} style={desktopStyle}>
         {useSheet && <div className="sheet-grip" />}
         {title !== undefined && (
-          <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
+          <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3>{headerActions}<IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
         )}
         <div className="sheet-body">{children}</div>
       </div>

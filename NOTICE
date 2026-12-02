@@ -162,12 +162,14 @@ Changes:   Rewritten/adapted to AnywhereAI's Postgres durable timeline, device W
 ------------------------------------------------------------------------------------------------------------------
 Brand marks for connected agents, model providers, device platforms and sources  (web/src/ui/brands/*.svg)
 ------------------------------------------------------------------------------------------------------------------
-@lobehub/icons-static-svg 1.106.0  —  MIT License, Copyright (c) LobeHub  (https://github.com/lobehub/lobe-icons)
-  Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic, microsoft
+@lobehub/icons-static-svg (MIT License, Copyright (c) LobeHub, https://github.com/lobehub/lobe-icons)
+  Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic, microsoft,
+         antigravity, antigravity-color, codebuddy, codebuddy-color, grok, zhipu, zhipu-color, kiro,
+         kilocode (kilo.svg), goose, qoder, devin, trae
 simple-icons 16.38.1  —  CC0-1.0  (https://github.com/simple-icons/simple-icons)
   Used:  apple, android, linux, wechat, obsidian, gmail, google, discord, telegram, qq, whatsapp, imessage,
          cursor, gemini (googlegemini), copilot (githubcopilot), opencode, kimi, qwen, cline, mistral (mistralai),
-         jetbrains, minimax, codebuddy (tencenthy)
+         jetbrains, minimax
 gilbarbara/logos (via @iconify-json/logos 1.2.21)  —  CC0-1.0  (https://github.com/gilbarbara/logos)
   Used:  slack-icon  →  slack-color.svg (original colours) and slack.svg (same paths in currentColor)
 Ant Design Icons (via @iconify-json/ant-design 1.2.5)  —  MIT License, Copyright (c) Ant Design team

@@ -285,3 +285,121 @@ test('GET /devices/:id/files* provides read-only multi-device preview (stat/raw/
   assert.equal(offRes.status, 503)
   assert.equal(offRes.body.error.code, 'E_DEVICE_OFFLINE')
 })
+
+test('POST /api/v1/files/download-ticket enforces pre-flight limits (100 MiB vs 50 MiB preview), online status, and resource-bound ticket auth', async () => {
+  reset()
+  await dev.upsertSession('fs-ticket')
+  const dmgBytes = Buffer.from('DMG-BINARY-CONTENT-0123456789abcdef', 'utf8')
+  binaryFiles.set('/dist/AnywhereAI.dmg', { buf: dmgBytes, mtimeMs: 1_700_000_001_000, mimeType: 'application/x-apple-diskimage' })
+
+  // Mock virtual sizes in stat/read_chunk for 55 MiB (between preview 50 MiB and download 100 MiB) and 100 MiB + 1 B (over cap)
+  const virtualSizes = new Map<string, number>([
+    ['/dist/mid-55mb.dmg', 55 * 1024 * 1024],
+    ['/dist/huge-101mb.dmg', 100 * 1024 * 1024 + 1],
+  ])
+  const origStat = dev.handlers.get('node.file.stat')!
+  const origChunk = dev.handlers.get('node.file.read_chunk')!
+  dev.handlers.set('node.file.stat', (params: any) => {
+    const vSize = virtualSizes.get(params.path)
+    if (vSize !== undefined) return { path: params.path, kind: 'file', size: vSize, mtimeMs: 1_700_000_002_000, mimeType: 'application/x-apple-diskimage' }
+    return origStat(params)
+  })
+  dev.handlers.set('node.file.read_chunk', (params: any) => {
+    const vSize = virtualSizes.get(params.path)
+    if (vSize !== undefined) {
+      const len = Math.min(params.length, Math.max(0, vSize - params.offset))
+      const buf = Buffer.alloc(len, 0x42)
+      return { path: params.path, offset: params.offset, bytesRead: len, size: vSize, mtimeMs: 1_700_000_002_000, eof: params.offset + len >= vSize, contentBase64: buf.toString('base64') }
+    }
+    return origChunk(params)
+  })
+
+  try {
+    // 1. Device download ticket -> streams exact bytes WITHOUT Authorization header
+    const devTick = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'device', deviceId: devId, path: '/dist/AnywhereAI.dmg' },
+    })
+    assert.equal(devTick.status, 200, JSON.stringify(devTick.body))
+    assert.match(String(devTick.body.ticket), /^dlk_/)
+    assert.equal(devTick.body.size, dmgBytes.length)
+    assert.equal(devTick.body.name, 'AnywhereAI.dmg')
+
+    const dlViaTicket = await fetch(`${env.base}${devTick.body.url}`)
+    assert.equal(dlViaTicket.status, 200)
+    assert.match(dlViaTicket.headers.get('content-disposition') ?? '', /^attachment;/)
+    assert.equal(Buffer.compare(Buffer.from(await dlViaTicket.arrayBuffer()), dmgBytes), 0)
+
+    // 2. Resource binding: using that ticket for a different path must fail with 401
+    const wrongPath = await fetch(
+      `${env.base}/api/v1/devices/${devId}/files/raw?path=${encodeURIComponent('/dist/other.dmg')}&download=1&ticket=${encodeURIComponent(devTick.body.ticket)}`,
+    )
+    assert.equal(wrongPath.status, 401)
+
+    // 3. Session download ticket -> streams exact bytes
+    const sesTick = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'session', sessionId: 'fs-ticket', path: '/dist/AnywhereAI.dmg' },
+    })
+    assert.equal(sesTick.status, 200, JSON.stringify(sesTick.body))
+    const sesDl = await fetch(`${env.base}${sesTick.body.url}`)
+    assert.equal(sesDl.status, 200)
+    assert.equal(Buffer.compare(Buffer.from(await sesDl.arrayBuffer()), dmgBytes), 0)
+
+    // 4. 55 MiB file: inline preview (no download=1) is rejected with 413 (50 MiB preview cap),
+    //    whereas download ticket succeeds (under 100 MiB download cap) and supports Range download!
+    const preview55 = await env.http('GET', `/api/v1/devices/${devId}/files/raw?path=${encodeURIComponent('/dist/mid-55mb.dmg')}`)
+    assert.equal(preview55.status, 413)
+    assert.equal(preview55.body.error.code, 'E_PAYLOAD_TOO_LARGE')
+    assert.equal(preview55.body.error.details.maxBytes, 52_428_800)
+
+    const tick55 = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'device', deviceId: devId, path: '/dist/mid-55mb.dmg' },
+    })
+    assert.equal(tick55.status, 200, JSON.stringify(tick55.body))
+    const range55 = await fetch(`${env.base}${tick55.body.url}`, { headers: { range: 'bytes=0-15' } })
+    assert.equal(range55.status, 206)
+    assert.equal((await range55.arrayBuffer()).byteLength, 16)
+
+    // 5. 100 MiB + 1 B file: pre-flight download-ticket rejects with 413 E_PAYLOAD_TOO_LARGE & structured details
+    const tickHuge = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'device', deviceId: devId, path: '/dist/huge-101mb.dmg' },
+    })
+    assert.equal(tickHuge.status, 413, JSON.stringify(tickHuge.body))
+    assert.equal(tickHuge.body.error.code, 'E_PAYLOAD_TOO_LARGE')
+    assert.equal(tickHuge.body.error.details.maxBytes, 104_857_600)
+    assert.equal(tickHuge.body.error.details.sizeBytes, 100 * 1024 * 1024 + 1)
+    assert.equal(tickHuge.body.error.details.reason, 'exceeds_max_bytes')
+
+    // 6. Offline device pre-flight rejects with 503 E_DEVICE_OFFLINE
+    const offPair = await env.pairDevice('fa-ticket-off')
+    const tickOff = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'device', deviceId: offPair.deviceId, path: '/dist/AnywhereAI.dmg' },
+    })
+    assert.equal(tickOff.status, 503)
+    assert.equal(tickOff.body.error.code, 'E_DEVICE_OFFLINE')
+
+    // 7. Hub attachment download ticket includes sha256 and works without Authorization header
+    const up = await fetch(`${env.base}/api/v1/attachments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${ADMIN}`,
+        'content-type': 'application/x-apple-diskimage',
+        'x-attachment-name': 'hub-installer.dmg',
+      },
+      body: dmgBytes,
+    })
+    assert.equal(up.status, 201)
+    const att = ((await up.json()) as { attachment: any }).attachment
+    const attTick = await env.http('POST', '/api/v1/files/download-ticket', {
+      body: { kind: 'attachment', attachmentId: att.id },
+    })
+    assert.equal(attTick.status, 200, JSON.stringify(attTick.body))
+    assert.equal(attTick.body.sha256, att.sha256)
+    const attDl = await fetch(`${env.base}${attTick.body.url}`)
+    assert.equal(attDl.status, 200)
+    assert.equal(attDl.headers.get('x-content-sha256'), att.sha256)
+    assert.equal(Buffer.compare(Buffer.from(await attDl.arrayBuffer()), dmgBytes), 0)
+  } finally {
+    dev.handlers.set('node.file.stat', origStat)
+    dev.handlers.set('node.file.read_chunk', origChunk)
+  }
+})

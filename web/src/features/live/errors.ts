@@ -57,6 +57,9 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     if (reason === 'no_such_route' || /^no such route$/i.test(rawMsg)) {
       return t('live.err.notFound.unsupportedRoute')
     }
+    if (reason === 'attachment_not_found' || typeof d?.attachmentId === 'string' || /^attachment not found$/i.test(rawMsg)) {
+      return t('live.err.notFound.attachment')
+    }
     if (reason === 'device_not_found' || typeof d?.deviceId === 'string' || /^device not found$/i.test(rawMsg)) {
       return t('live.err.notFound.device')
     }
@@ -86,6 +89,9 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
     if (detail) return t('live.err.validation.withDetail', { detail })
   }
   if (code === 'E_FORBIDDEN') {
+    if (d?.code === 'not_cancellable') {
+      return t('cx.queue.notCancellable')
+    }
     if (reason === 'agent_other_device' || typeof d?.otherDeviceId === 'string') {
       return t('live.err.project.agentOtherDevice')
     }

@@ -46,10 +46,18 @@ export const LIMITS = {
 
 /** Attachment size and count limits enforced across protocol, Core upload, and Web/Mobile UI. */
 export const ATTACHMENT_LIMITS = {
-  maxBytes: 25 * 1024 * 1024,
+  maxBytes: 100 * 1024 * 1024,
   maxImageBytes: 10 * 1024 * 1024,
   maxPasteBytes: 2 * 1024 * 1024,
   maxCount: 20,
+} as const
+
+/** Unified Hub attachment retention bounds (days; `null` = keep forever). */
+export const ATTACHMENT_RETENTION_LIMITS = {
+  defaultDays: 3,
+  minDays: 1,
+  maxDays: 3_650,
+  presets: [1, 3, 7, 30] as const,
 } as const
 
 /** UTF-8 byte length without Node/DOM APIs (the package is isomorphic). */

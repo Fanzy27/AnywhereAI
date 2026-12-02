@@ -14,10 +14,11 @@ const protocolProject = await import('../../packages/protocol/src/project.ts' as
   PROJECT_BOT_MCP_TOOLS: readonly string[]
 }
 
-test('PROJECT_BOT_MCP_TOOLS matches exact 16 canonical tools in @anywhereai/protocol', () => {
+test('PROJECT_BOT_MCP_TOOLS matches exact 17 canonical tools in @anywhereai/protocol', () => {
   assert.equal(PROJECT_BOT_MCP_TOOL, 'mcp__anywhere__project_board')
-  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 16)
+  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 17)
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__inbox_request'))
+  assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__todo_add'))
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__device_list'))
   assert.ok(PROJECT_BOT_MCP_TOOLS.has('mcp__anywhere__session_list'))
   assert.deepEqual([...PROJECT_BOT_MCP_TOOLS].sort(), [...protocolProject.PROJECT_BOT_MCP_TOOLS].sort())
@@ -27,7 +28,7 @@ test('PROJECT_BOT_MCP_TOOLS matches exact 16 canonical tools in @anywhereai/prot
   )
 })
 
-test('isProjectBotToolAllowed permits 16 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
+test('isProjectBotToolAllowed permits 17 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
   for (const ok of [
     ...PROJECT_BOT_NATIVE_READ_TOOLS,
     ...PROJECT_BOT_NATIVE_WRITE_TOOLS,
@@ -172,6 +173,7 @@ test('enforceProjectBotPolicy applies 4-layer isolation, strips bot-identity, su
     assert.deepEqual(await guard({ name: 'mcp__anywhere__device_list', input: {} }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__device_call', input: { tool: 'fs.list', args: { path: '/work/app' } } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__session_list', input: {} }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'mcp__anywhere__todo_add', input: { text: 'demo' } }, nextAllow), { kind: 'allow' })
 
     assert.equal((await guard({ name: 'bash', input: { cmd: 'ls' } }, nextAllow)).reason, PROJECT_BOT_DENY_REASON)
     assert.equal((await guard({ name: 'browser_task', input: { goal: 'open' } }, nextAllow)).kind, 'deny')

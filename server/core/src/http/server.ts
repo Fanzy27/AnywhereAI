@@ -12,8 +12,8 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
-  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, fileMimeTypeForPath,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, DeliverWhenSchema, DeliveryModeSchema, AskModeSchema, deliveryCapabilitiesOf, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, fileMimeTypeForPath,
   type AgentCapabilities, type ErrorObject, type JsonValue, type ResultOf, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -45,6 +45,8 @@ import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
 import { registerMcpRoutes } from '../mcp/routes.ts'
 import { registerProjectRoutes } from '../projects/routes.ts'
 import { ProjectsService } from '../projects/service.ts'
+import { registerSpeechRoutes } from '../speech/routes.ts'
+import { HubSpeechService } from '../speech/service.ts'
 import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
@@ -154,9 +156,9 @@ const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().i
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
-  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined }
+  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined; speech?: HubSpeechService | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder, projects }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -193,6 +195,22 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
     principalOf.set(req, p)
     return p
   }
+  const clientOrChiefAuth = async (req: FastifyRequest, need: 'read' | 'write' = 'read'): Promise<Principal> => {
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearerOf(req), req.ip, { allowAgent: true })
+    if (p.kind === 'token') {
+      if (p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client, chief agent, or admin token is required')
+      if (p.agent === true) {
+        if (p.agentId !== undefined || p.projectId !== undefined) {
+          throw new ProtocolError('E_FORBIDDEN', 'subordinate or project bots cannot manage schedules or watchers')
+        }
+      } else if (need !== 'read') {
+        requireScope(p, need, 'this operation')
+      }
+    }
+    principalOf.set(req, p)
+    return p
+  }
   terminalRoutes(app, hub, clientAuth)
   const parse = <T extends z.ZodType>(schema: T, data: unknown): z.infer<T> => {
     const r = schema.safeParse(data)
@@ -219,7 +237,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,range,x-attachment-name,x-attachment-kind,x-session-id,x-asset-path,x-doc-path,x-asset-name,x-watcher-token')
+    reply.header('access-control-expose-headers', 'content-disposition,content-length,content-range,etag,x-content-sha256')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -349,32 +368,121 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
     if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     return { revoked: await hub.auth.revokeDevice(p, id) }
   })
-  // ── user-defined proactive rules (P2-1) ─────────────────────────────────────────────────────────────────
+  // ── user-defined proactive rules (P2-1 + recurring interval/daily schedules) ────────────────────────────
   app.get('/api/v1/proactive/rules', async (req) => {
-    await clientAuth(req)
+    await clientOrChiefAuth(req, 'read')
     return { rules: (await hub.rules?.list()) ?? [] }
   })
   app.post('/api/v1/proactive/rules', async (req) => {
-    await clientAuth(req, 'write')
+    const p = await clientOrChiefAuth(req, 'write')
     if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
-    return { rule: await hub.rules.create((req.body ?? {}) as never) }
+    const rule = await hub.rules.create((req.body ?? {}) as never)
+    await hub.auth.audit(p, 'rule.create', 'rule', rule.id, { triggerKind: rule.triggerKind, name: rule.name })
+    return { rule }
   })
   app.patch('/api/v1/proactive/rules/:id', async (req) => {
-    await clientAuth(req, 'write')
+    const p = await clientOrChiefAuth(req, 'write')
     if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
-    return { rule: await hub.rules.update(id, (req.body ?? {}) as never) }
+    const rule = await hub.rules.update(id, (req.body ?? {}) as never)
+    await hub.auth.audit(p, 'rule.update', 'rule', rule.id, { enabled: rule.enabled })
+    return { rule }
   })
   app.delete('/api/v1/proactive/rules/:id', async (req) => {
-    await clientAuth(req, 'write')
+    const p = await clientOrChiefAuth(req, 'write')
     if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
     const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
-    return { ok: await hub.rules.remove(id) }
+    const ok = await hub.rules.remove(id)
+    if (ok) await hub.auth.audit(p, 'rule.delete', 'rule', id, {})
+    return { ok }
   })
   app.get('/api/v1/proactive/rules/preview', async (req) => {
-    await clientAuth(req)
+    await clientOrChiefAuth(req, 'read')
     const q = (req.query ?? {}) as Record<string, string | undefined>
-    return { preview: (await hub.rules?.preview(q['id'], { timezone: 'Asia/Shanghai' })) ?? [] }
+    const tz = (await hub.proactivity?.get().catch(() => undefined))?.timezone ?? 'Asia/Shanghai'
+    return { preview: (await hub.rules?.preview(q['id'], { timezone: tz })) ?? [] }
+  })
+
+  // ── server-managed conditional self-wake watchers (sandboxed read-only checkers + scoped trigger) ───────
+  app.get('/api/v1/watchers', async (req) => {
+    await clientOrChiefAuth(req, 'read')
+    return { watchers: (await hub.watchers?.list()) ?? [] }
+  })
+  app.post('/api/v1/watchers', async (req) => {
+    const p = await clientOrChiefAuth(req, 'write')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const createdBy = p.kind === 'token' && p.agent === true ? 'chief' : 'user'
+    const res = await hub.watchers.create({ ...((req.body ?? {}) as Record<string, unknown>), createdBy } as never)
+    await hub.auth.audit(p, 'watcher.create', 'watcher', res.watcher.id, {
+      name: res.watcher.name,
+      evaluatorKind: res.watcher.evaluatorKind,
+      everyMinutes: res.watcher.everyMinutes,
+    })
+    return res
+  })
+  app.get('/api/v1/watchers/:id', async (req) => {
+    await clientOrChiefAuth(req, 'read')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const watcher = await hub.watchers.get(id)
+    if (!watcher) throw new ProtocolError('E_NOT_FOUND', 'watcher not found')
+    return { watcher, runs: await hub.watchers.listRuns(id, 20) }
+  })
+  app.patch('/api/v1/watchers/:id', async (req) => {
+    const p = await clientOrChiefAuth(req, 'write')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const res = await hub.watchers.update(id, (req.body ?? {}) as never)
+    await hub.auth.audit(p, 'watcher.update', 'watcher', res.watcher.id, { enabled: res.watcher.enabled })
+    return res
+  })
+  app.delete('/api/v1/watchers/:id', async (req) => {
+    const p = await clientOrChiefAuth(req, 'write')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const ok = await hub.watchers.remove(id)
+    if (ok) await hub.auth.audit(p, 'watcher.delete', 'watcher', id, {})
+    return { ok }
+  })
+  app.post('/api/v1/watchers/:id/run', async (req) => {
+    const p = await clientOrChiefAuth(req, 'write')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const b = parse(z.object({ dryRun: z.boolean().default(false) }), req.body ?? {})
+    const res = await hub.watchers.runNow(id, { dryRun: b.dryRun })
+    await hub.auth.audit(p, 'watcher.run', 'watcher', id, { dryRun: b.dryRun, outcome: res.run.outcome, woke: res.run.woke })
+    return res
+  })
+  app.get('/api/v1/watchers/:id/runs', async (req) => {
+    await clientOrChiefAuth(req, 'read')
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(20) }), req.query ?? {})
+    return { runs: await hub.watchers.listRuns(id, q.limit) }
+  })
+  /** Restricted self-wake trigger for a registered watcher (scoped `X-Watcher-Token` OR Chief/write token; zero extra privileges). */
+  app.post('/api/v1/watchers/:id/trigger', async (req) => {
+    rest.hit(req.ip)
+    if (!hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const watcherTok = typeof req.headers['x-watcher-token'] === 'string' ? req.headers['x-watcher-token'].trim() : undefined
+    let privileged = false
+    if (!watcherTok) {
+      await clientOrChiefAuth(req, 'write')
+      privileged = true
+    }
+    const b = parse(z.object({
+      title: z.string().trim().min(1).max(200).optional(),
+      summary: z.string().trim().min(1).max(2_000),
+      dedupeKey: z.string().trim().min(1).max(200).optional(),
+      data: z.record(z.string(), z.unknown()).optional(),
+    }), req.body ?? {})
+    return hub.watchers.triggerExternal(id, {
+      ...(b.title !== undefined ? { title: b.title } : {}),
+      summary: b.summary,
+      ...(b.dedupeKey !== undefined ? { dedupeKey: b.dedupeKey } : {}),
+      ...(b.data !== undefined ? { data: b.data } : {}),
+    }, { triggerToken: watcherTok, privileged })
   })
 
   // ── proactive wake policy (P0-2/P0-3) ───────────────────────────────────────────────────────────────────
@@ -536,6 +644,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const q = parse(CatalogQuery, req.query)
     return { catalog: await hub.agentCatalog(id, q.deviceId) }
+  })
+  /** Re-probe CLI sign-in / readiness on the agent's device and publish updated state immediately. */
+  app.post('/api/v1/agents/:id/recheck', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(CatalogQuery, req.query)
+    return hub.recheckAgent(id, q.deviceId)
   })
   /** Adaptive `/` commands and modes exposed by one agent (cached 60 s per device + agent + cwd). */
   app.get('/api/v1/agents/:id/commands', async (req) => {
@@ -726,7 +841,34 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   const FileRawQuery = z.object({
     path: z.string().min(1).max(4_000),
     download: z.enum(['0', '1', 'true', 'false']).optional(),
+    ticket: z.string().min(8).max(200).optional(),
   })
+  const DownloadTicketBody = z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('device'), deviceId: Id, path: z.string().min(1).max(4_000) }).strict(),
+    z.object({ kind: z.literal('session'), sessionId: Id, path: z.string().min(1).max(4_000) }).strict(),
+    z.object({ kind: z.literal('attachment'), attachmentId: Id }).strict(),
+  ])
+
+  const verifyDownloadTicket = async (req: FastifyRequest, ticket: string, resource: string): Promise<Principal> => {
+    rest.hit(req.ip)
+    const t = hub.downloadTickets.use(ticket, resource)
+    if (!t) {
+      await hub.auth.failures.check('auth:' + req.ip)
+      hub.auth.failures.fail('auth:' + req.ip)
+      throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired download ticket')
+    }
+    if (t.principal.kind === 'token') {
+      const valid = await hub.db.query(
+        'SELECT 1 FROM device_tokens dt JOIN devices d ON d.id = dt.device_id WHERE dt.id = $1 AND dt.revoked_at IS NULL AND d.revoked_at IS NULL',
+        [t.principal.tokenId],
+      )
+      if ((valid.rowCount ?? 0) === 0) {
+        throw new ProtocolError('E_TOKEN_REVOKED', 'download ticket token has been revoked')
+      }
+    }
+    principalOf.set(req, t.principal)
+    return t.principal
+  }
 
   /** Shared raw file streamer with HTTP Range (206), `nosniff`, and sandboxed CSP for both session & device routes. */
   const streamRawFile = async (
@@ -746,7 +888,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const mimeType = stat.mimeType || fileMimeTypeForPath(stat.path)
     const fileName = stat.path.split(/[\\/]/).filter(Boolean).pop() || 'file'
     const asciiName = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file'
-    const disposition = (q.download === '1' || q.download === 'true') ? 'attachment' : 'inline'
+    const isDownload = q.download === '1' || q.download === 'true'
+    const disposition = isDownload ? 'attachment' : 'inline'
+    const maxBytes = isDownload ? FILE_DOWNLOAD_MAX_BYTES : FILE_RAW_MAX_BYTES
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
 
     let start = 0
@@ -780,8 +924,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     }
 
     const spanLength = end >= start ? (end - start + 1) : 0
-    if (spanLength > FILE_RAW_MAX_BYTES) {
-      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'requested file slice exceeds preview size limit', { size: totalSize, spanLength, maxBytes: FILE_RAW_MAX_BYTES })
+    if (spanLength > maxBytes) {
+      throw new ProtocolError(
+        'E_PAYLOAD_TOO_LARGE',
+        isDownload ? 'file exceeds maximum download size limit' : 'requested file slice exceeds preview size limit',
+        { size: totalSize, sizeBytes: totalSize, spanLength, maxBytes, reason: 'exceeds_max_bytes' },
+      )
     }
 
     if (spanLength === 0) {
@@ -800,7 +948,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
     // Size raw chunks to fit comfortably inside the configured WS `AA_MAX_FRAME_BYTES` (accounting for base64 + JSON framing).
     const maxRawForFrame = Math.max(4_096, Math.floor(((hub.cfg.AA_MAX_FRAME_BYTES - 4_096) * 3) / 4))
-    const chunkCap = Math.min(FILE_CHUNK_DEFAULT_BYTES, maxRawForFrame)
+    const chunkCap = Math.min(FILE_CHUNK_MAX_BYTES, maxRawForFrame)
 
     // Pull the first chunk eagerly BEFORE setting binary headers so device/permission errors become clean JSON HTTP errors.
     const firstLen = Math.min(chunkCap, spanLength)
@@ -827,22 +975,38 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       return reply.send(firstSlice)
     }
 
+    // Pipeline up to 3 chunk reads in flight while yielding strictly in offset order so 100 MiB downloads stay fast
+    // over WAN links without buffering more than ~1.5 MiB in memory.
+    const PIPELINE_DEPTH = 3
     const stream = Readable.from((async function* () {
       yield firstSlice
-      let cursor = start + firstSlice.length
+      let nextOffset = start + firstSlice.length
       let remaining = spanLength - firstSlice.length
-      while (remaining > 0) {
-        const len = Math.min(chunkCap, remaining)
-        const chunk = await ops.readChunk(stat.path, cursor, len)
+      const queue: Array<{ expected: number; promise: Promise<ResultOf<'node.file.read_chunk'>> }> = []
+      const enqueue = () => {
+        while (remaining > 0 && queue.length < PIPELINE_DEPTH) {
+          const len = Math.min(chunkCap, remaining)
+          const off = nextOffset
+          nextOffset += len
+          remaining -= len
+          const promise = ops.readChunk(stat.path, off, len)
+          // Prevent unhandled rejection if an earlier chunk fails or downstream closes early.
+          promise.catch(() => undefined)
+          queue.push({ expected: len, promise })
+        }
+      }
+      enqueue()
+      while (queue.length > 0) {
+        const next = queue.shift()!
+        const chunk = await next.promise
         if (chunk.size !== totalSize || chunk.mtimeMs !== stat.mtimeMs) {
           throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: stat.path })
         }
         const buf = Buffer.from(chunk.contentBase64, 'base64')
-        const piece = buf.length > remaining ? buf.subarray(0, remaining) : buf
+        const piece = buf.length > next.expected ? buf.subarray(0, next.expected) : buf
         if (piece.length === 0) break
+        enqueue()
         yield piece
-        cursor += piece.length
-        remaining -= piece.length
         if (chunk.eof) break
       }
     })())
@@ -870,11 +1034,70 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(FileChunkQuery, req.query)
     return hub.readFileChunk(id, q.path, q.offset, q.length)
   })
+  /** Issue a short-lived, resource-bound download ticket after pre-flight checking online status, permissions, and 100 MiB cap. */
+  app.post('/api/v1/files/download-ticket', async (req, reply) => {
+    const p = await clientAuth(req, 'read')
+    const b = parse(DownloadTicketBody, req.body)
+    void reply.header('cache-control', 'no-store')
+    if (b.kind === 'attachment') {
+      const store = hub.attachments
+      if (!store) throw new ProtocolError('E_NOT_FOUND', 'attachment storage is not enabled')
+      const row = await store.get(b.attachmentId)
+      if (!row || !store.blobExists(row.sha256)) {
+        throw new ProtocolError('E_NOT_FOUND', 'attachment not found', { attachmentId: b.attachmentId, reason: 'attachment_not_found' })
+      }
+      if (row.size_bytes > ATTACHMENT_LIMITS.maxBytes) {
+        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'file exceeds maximum download size limit', {
+          size: row.size_bytes, sizeBytes: row.size_bytes, maxBytes: ATTACHMENT_LIMITS.maxBytes, reason: 'exceeds_max_bytes',
+        })
+      }
+      const issued = hub.downloadTickets.issue(p, `attachment:${row.id}`)
+      return {
+        ...issued,
+        url: `/api/v1/attachments/${encodeURIComponent(row.id)}?download=1&ticket=${encodeURIComponent(issued.ticket)}`,
+        name: row.name,
+        size: row.size_bytes,
+        mimeType: row.media_type,
+        sha256: row.sha256,
+      }
+    }
+    const stat = b.kind === 'device'
+      ? await hub.statDeviceFile(b.deviceId, b.path)
+      : await hub.statFile(b.sessionId, b.path)
+    if (stat.kind !== 'file') {
+      throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: stat.path })
+    }
+    if (stat.size > FILE_DOWNLOAD_MAX_BYTES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'file exceeds maximum download size limit', {
+        size: stat.size, sizeBytes: stat.size, maxBytes: FILE_DOWNLOAD_MAX_BYTES, reason: 'exceeds_max_bytes',
+      })
+    }
+    const resource = b.kind === 'device'
+      ? `device:${b.deviceId}:${b.path}`
+      : `session:${b.sessionId}:${b.path}`
+    const issued = hub.downloadTickets.issue(p, resource)
+    const base = b.kind === 'device'
+      ? `/api/v1/devices/${encodeURIComponent(b.deviceId)}/files/raw`
+      : `/api/v1/sessions/${encodeURIComponent(b.sessionId)}/files/raw`
+    const name = stat.path.split(/[\\/]/).filter(Boolean).pop() || 'file'
+    return {
+      ...issued,
+      url: `${base}?path=${encodeURIComponent(b.path)}&download=1&ticket=${encodeURIComponent(issued.ticket)}`,
+      name,
+      size: stat.size,
+      mimeType: stat.mimeType || fileMimeTypeForPath(stat.path),
+    }
+  })
+
   /** Stream raw file bytes with HTTP Range (206 Partial Content) support for PDF/image/audio/video/download previews. */
   app.get('/api/v1/sessions/:id/files/raw', async (req, reply) => {
-    await clientAuth(req)
     const { id } = parse(IdParam, req.params)
     const q = parse(FileRawQuery, req.query)
+    if (q.ticket !== undefined) {
+      await verifyDownloadTicket(req, q.ticket, `session:${id}:${q.path}`)
+    } else {
+      await clientAuth(req)
+    }
     return streamRawFile(req, reply, q, {
       stat: (path) => hub.statFile(id, path),
       readChunk: (path, offset, length) => hub.readFileChunk(id, path, offset, length),
@@ -912,9 +1135,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   })
   /** Stream raw file bytes directly from a paired device with Range 206 + sandboxed CSP (read-only). */
   app.get('/api/v1/devices/:id/files/raw', async (req, reply) => {
-    await clientAuth(req)
     const { id } = parse(IdParam, req.params)
     const q = parse(FileRawQuery, req.query)
+    if (q.ticket !== undefined) {
+      await verifyDownloadTicket(req, q.ticket, `device:${id}:${q.path}`)
+    } else {
+      await clientAuth(req)
+    }
     return streamRawFile(req, reply, q, {
       stat: (path) => hub.statDeviceFile(id, path),
       readChunk: (path, offset, length) => hub.readDeviceFileChunk(id, path, offset, length),
@@ -1179,7 +1406,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     req.socket?.setTimeout?.(0)
     const raw = reply.raw
     raw.setTimeout?.(0)
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
+    const initialCursor = hub.sseReplay ? hub.sseReplay.lastKnownSeq('client') : undefined
+    raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-store, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+      'access-control-allow-origin': '*',
+      ...(initialCursor !== undefined ? { 'x-sse-cursor': String(initialCursor), 'access-control-expose-headers': 'x-sse-cursor' } : {}),
+    })
     raw.write(': ok\n\n')
     const maxBacklog = 4_000_000
     let closed = false
@@ -1355,7 +1590,25 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   }
   if (chief) await registerChiefRoutes(app, { hub, chief, rest })
   if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })
-  if (hub.attachments) await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth })
+  if (hub.attachments) {
+    app.get('/api/v1/attachments/settings', async (req) => {
+      await clientAuth(req, 'read')
+      return { settings: await hub.attachments!.getSettings({ includeStats: true }) }
+    })
+    app.patch('/api/v1/attachments/settings', async (req) => {
+      const p = await clientAuth(req, 'write')
+      const b = parse(z.object({
+        retentionDays: z.number().int().min(ATTACHMENT_RETENTION_LIMITS.minDays).max(ATTACHMENT_RETENTION_LIMITS.maxDays).nullable(),
+      }).strict(), req.body ?? {})
+      const res = await hub.attachments!.updateRetention(b.retentionDays)
+      await hub.auth.audit(p, 'attachments.retention.update', 'attachment_settings', 'default', {
+        retentionDays: b.retentionDays,
+        purged: res.purged,
+      })
+      return res
+    })
+    await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth, verifyDownloadTicket })
+  }
   if (hub.calendarSync) registerCalendarSyncRoutes(app, { service: hub.calendarSync, clientAuth })
   if (hub.mcp) {
     registerMcpRoutes(app, {
@@ -1370,6 +1623,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   const projectSvc = projects ?? hub.projects ?? new ProjectsService({ db: hub.db, hub, cfg, log, tokenize })
   hub.projects = projectSvc
   registerProjectRoutes(app, { hub, projects: projectSvc, rest })
+  if (speech) await registerSpeechRoutes(app, { service: speech, clientAuth })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

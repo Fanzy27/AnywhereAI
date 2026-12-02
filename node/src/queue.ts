@@ -18,6 +18,8 @@ export interface QueueEntry {
   when: DeliverWhen
   stopAndSend?: boolean
   origin?: InputOrigin
+  preview?: string
+  hidden?: boolean
   interruptRequested?: boolean
   enqueuedAt: number
 }
@@ -34,6 +36,7 @@ export interface DeliverDecision {
 export class SessionQueue {
   private revision = 0
   private readonly items: QueueEntry[] = []
+  private flushing = false
 
   /** Idempotent by inputId (same id already there = skip; same client msg id = skip). */
   enqueue(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string; clientMessageId?: string }): { status: 'queued' | 'duplicate' | 'full' } {
@@ -96,13 +99,21 @@ export class SessionQueue {
     const when = entry.when
     const idle = session.state() === 'idle'
     const turnHeld = opts?.isTurnHeld?.() === true
+    const queueEmpty = this.items.length === 0 && !this.flushing
+    const noFlushableAhead = !this.flushing && !this.items.some((i) => !turnHeld || (i.when !== 'after_turn' && i.when !== 'when_idle'))
     // Immediate (`now` / `interrupt`) prompts fire whenever the foreground model is idle — including during
     // background monitoring so the user can always chat with the agent immediately!
-    // Deferred (`after_turn` / `when_idle`) prompts wait until a held monitored turn finishes.
-    const canPromptNow = idle && (when === 'now' || when === 'interrupt' || (!turnHeld && (when === 'after_turn' || when === 'when_idle')))
+    // Deferred (`after_turn` / `when_idle`) prompts wait until a held monitored turn finishes, and non-interrupt
+    // inputs never cut ahead of already-queued flushable items waiting in FIFO order.
+    const canPromptNow = idle && (
+      when === 'interrupt'
+      || (when === 'now' && noFlushableAhead)
+      || (queueEmpty && !turnHeld && (when === 'after_turn' || when === 'when_idle'))
+    )
     if (canPromptNow) {
       const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
-      await session.prompt(inputId, entry.text, entry.origin, local)
+      if (entry.hidden === true) await session.prompt(inputId, entry.text, entry.origin, local, { hidden: true })
+      else await session.prompt(inputId, entry.text, entry.origin, local)
       return {
         landed: 'prompt',
         ...(when === 'interrupt' ? { mode: 'interrupt' as const } : (when === 'after_turn' || when === 'when_idle') ? { mode: 'queue' as const } : {}),
@@ -164,20 +175,27 @@ export class SessionQueue {
 
   /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
   async flush(session: AdapterSession, prepare?: AttachmentPreparer, opts?: { isTurnHeld?: () => boolean }): Promise<number> {
+    if (this.flushing) return 0
+    this.flushing = true
     let count = 0
-    while (session.state() === 'idle') {
-      const next = this.peek()
-      if (next === undefined) break
-      if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
-      const local = next.attachments?.length && prepare ? await prepare(next.attachments) : undefined
-      if (session.state() !== 'idle') break
-      if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
-      this.drain()
-      await session.prompt(next.inputId, next.text, next.origin, local)
-      count++
-      // small yield so the session state can update from the synchronous pump
-      await Promise.resolve()
+    try {
+      while (session.state() === 'idle') {
+        const next = this.peek()
+        if (next === undefined) break
+        if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
+        const local = next.attachments?.length && prepare ? await prepare(next.attachments) : undefined
+        if (session.state() !== 'idle') break
+        if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
+        this.drain()
+        if (next.hidden === true) await session.prompt(next.inputId, next.text, next.origin, local, { hidden: true })
+        else await session.prompt(next.inputId, next.text, next.origin, local)
+        count++
+        // small yield so the session state can update from the synchronous pump
+        await Promise.resolve()
+      }
+      return count
+    } finally {
+      this.flushing = false
     }
-    return count
   }
 }

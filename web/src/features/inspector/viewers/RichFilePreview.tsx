@@ -30,7 +30,7 @@ import { CsvViewer } from './CsvViewer'
 import { IpynbViewer } from './IpynbViewer'
 import { HtmlViewer } from './HtmlViewer'
 import { JsonViewer } from './JsonViewer'
-import { BinaryViewer } from './BinaryViewer'
+import { BinaryViewer, type BinaryDownloadState } from './BinaryViewer'
 
 const PdfViewer = lazy(() => import('./PdfViewer'))
 const MermaidViewer = lazy(() => import('./MermaidViewer'))
@@ -51,7 +51,10 @@ export interface RichFilePreviewProps {
   truncated?: boolean
   line?: number
   viewMode?: 'preview' | 'source'
+  downloadState?: BinaryDownloadState
   onDownload?: () => void
+  onRevealDownloaded?: () => void
+  onOpenDownloaded?: () => void
   onOpenLinkedFile?: (req: { path: string; line?: number }) => void
   onOpenExternalUrl?: (url: string) => void
   resolveHtmlLocalImage?: (rawSrc: string) => Promise<string | null>
@@ -133,7 +136,10 @@ export function RichFilePreview({
   truncated = false,
   line,
   viewMode = 'preview',
+  downloadState,
   onDownload,
+  onRevealDownloaded,
+  onOpenDownloaded,
   onOpenLinkedFile,
   onOpenExternalUrl,
   resolveHtmlLocalImage,
@@ -147,17 +153,18 @@ export function RichFilePreview({
   const effectiveKind: ViewerKind = viewerKind ?? classified.kind
   const effectiveMime = mimeType ?? classified.mimeType
   const showSource = viewMode === 'source' && hasSourceToggle(effectiveKind)
+  const binaryProps = { filePath: path, mimeType: effectiveMime, byteSize, downloadState, onDownload, onReveal: onRevealDownloaded, onOpenLocal: onOpenDownloaded }
 
   // Oversized file guard
   if (tooLarge) {
-    return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} tooLarge onDownload={onDownload} />
+    return <BinaryViewer {...binaryProps} tooLarge />
   }
 
   // PDF (Orca PDF.js viewer)
   if (effectiveKind === 'pdf') {
     if (!pdfBytes && !pdfRange) {
       if (!eof) return <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
-      return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
+      return <BinaryViewer {...binaryProps} />
     }
     return (
       <Suspense fallback={<div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>}>
@@ -172,7 +179,7 @@ export function RichFilePreview({
       return <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
     }
     if (!blobUrl) {
-      return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
+      return <BinaryViewer {...binaryProps} />
     }
     return <ImageViewer filePath={path} blobUrl={blobUrl} byteSize={byteSize} onDownload={onDownload} />
   }
@@ -183,14 +190,14 @@ export function RichFilePreview({
       return <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
     }
     if (!blobUrl) {
-      return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
+      return <BinaryViewer {...binaryProps} />
     }
     return <MediaViewer filePath={path} blobUrl={blobUrl} kind={effectiveKind} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
   }
 
   // Known non-previewable binary
   if (effectiveKind === 'binary') {
-    return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
+    return <BinaryViewer {...binaryProps} />
   }
 
   // Text-based viewers below
@@ -198,7 +205,7 @@ export function RichFilePreview({
     return <div className="orca-pane-empty">{eof ? t('insp.files.emptyContent') : t('insp.files.loading')}</div>
   }
   if (isBinaryText(text)) {
-    return <BinaryViewer filePath={path} mimeType={effectiveMime} byteSize={byteSize} onDownload={onDownload} />
+    return <BinaryViewer {...binaryProps} />
   }
 
   // Explicit Source mode for dual-mode formats (Markdown, SVG, CSV, IPYNB, Mermaid, HTML, JSON)

@@ -5,6 +5,7 @@ import {
   classifyBackgroundTaskKind,
   foldChildWorkLiveness,
   foldFiniteChildWorkLiveness,
+  foldPersistentChildWorkLiveness,
   isBackgroundTaskSignal,
   isWorkingTimeAccruing,
   SessionMetaSchema,
@@ -38,6 +39,10 @@ describe('protocol background tasks & turn_yielded', () => {
     assert.equal(foldFiniteChildWorkLiveness([persistentMonitor]), null)
     assert.equal(foldChildWorkLiveness([persistentMonitor]), 'monitoring')
     assert.equal(foldFiniteChildWorkLiveness([persistentMonitor, monitor]), 'monitoring')
+    assert.equal(foldPersistentChildWorkLiveness([monitor]), null)
+    assert.equal(foldPersistentChildWorkLiveness([subagent]), null)
+    assert.equal(foldPersistentChildWorkLiveness([persistentMonitor]), 'monitoring')
+    assert.equal(foldPersistentChildWorkLiveness([monitor, persistentMonitor]), 'monitoring')
     assert.equal(isWorkingTimeAccruing('running', undefined), true)
     assert.equal(isWorkingTimeAccruing('running', 'monitoring'), false)
     assert.equal(isWorkingTimeAccruing('idle', undefined), false)

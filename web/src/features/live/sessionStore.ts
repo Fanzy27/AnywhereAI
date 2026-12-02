@@ -939,7 +939,7 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
     entry.carry = []
     seedWindow(entry)
   }
-  schedulePersist(entry)
+  flushEntry(entry.hub, entry.id)
 }
 
 async function fetchPage(sid: string, before: number, limit = BLOCK_PAGE): Promise<{ events: SessionEvent[]; hasMore: boolean; nextBefore: number | null }> {
@@ -1322,12 +1322,86 @@ export async function healInternalGaps(hub: string, sid: string): Promise<void> 
   return run
 }
 
+function isSaveDataNetwork(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+  if (!conn) return false
+  return conn.saveData === true || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g'
+}
+
+/**
+ * Zero-network local cache pre-hydration for visible session lists (especially mobile):
+ * populates in-memory `entries` from IndexedDB / JSONL so tapping any previously visited session paints in 0ms.
+ * Strictly deduped per session via `entry.hydrated` + `hydration` map; never hits the network.
+ */
+export function prehydrateCachedSessions(hub: string, sids: readonly string[]): void {
+  if (!hub || sids.length === 0) return
+  const seen = new Set<string>()
+  for (const sid of sids) {
+    if (!sid || seen.has(sid)) continue
+    seen.add(sid)
+    const entry = entries.get(keyOf(hub, sid))
+    if (entry && (entry.hydrated || entry.fetchedAt > 0)) continue
+    void hydrateFromCache(hub, sid).catch(() => undefined)
+  }
+}
+
 /** Background warm-up: make opening this session a local 0ms paint. Safe to call repeatedly (TTL + in-flight dedupe). */
 export function prefetchSession(hub: string, sid: string, maxAgeMs = PREFETCH_TTL_MS): void {
   if (!hub || !sid) return
-  const entry = entries.get(keyOf(hub, sid))
-  if (entry && entry.fetchedAt > 0 && Date.now() - entry.fetchedAt < maxAgeMs) return
+  const key = keyOf(hub, sid)
+  const entry = entries.get(key)
+  if (!entry || (!entry.hydrated && entry.fetchedAt === 0)) {
+    void hydrateFromCache(hub, sid).catch(() => undefined)
+  }
+  if (isSaveDataNetwork()) return
+  if (inflight.has(key)) return
+  if (entry && entry.fetchedAt > 0 && !entry.stale && Date.now() - entry.fetchedAt < maxAgeMs) return
   void ensureSnapshot(hub, sid, { history: false, prefetch: true }).catch(() => { /* prefetch failures stay silent; opening retries */ })
+}
+
+/**
+ * Bounded-concurrency, deduplicated batch prefetch for session lists (desktop & mobile).
+ *  1. Immediately pre-hydrates local IndexedDB cache for all candidate IDs (0 network bytes).
+ *  2. Respects `Save-Data` / `2g` (skips speculative network fetches while keeping local cache instant).
+ *  3. Runs at most `concurrency` (default 2) `/snapshot?prefetch=1` requests at once so mobile bandwidth is never saturated.
+ */
+export function prefetchSessions(
+  hub: string,
+  sids: readonly string[],
+  opts: { concurrency?: number; maxAgeMs?: number } = {},
+): void {
+  if (!hub || sids.length === 0) return
+  const maxAgeMs = opts.maxAgeMs ?? PREFETCH_TTL_MS
+  const concurrency = Math.max(1, Math.min(4, opts.concurrency ?? 2))
+  const queue: string[] = []
+  const seen = new Set<string>()
+  for (const sid of sids) {
+    if (!sid || seen.has(sid)) continue
+    seen.add(sid)
+    const key = keyOf(hub, sid)
+    const entry = entries.get(key)
+    if (!entry || (!entry.hydrated && entry.fetchedAt === 0)) {
+      void hydrateFromCache(hub, sid).catch(() => undefined)
+    }
+    if (inflight.has(key)) continue
+    if (entry && entry.fetchedAt > 0 && !entry.stale && Date.now() - entry.fetchedAt < maxAgeMs) continue
+    queue.push(sid)
+  }
+  if (queue.length === 0 || isSaveDataNetwork()) return
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    while (cursor < queue.length) {
+      const sid = queue[cursor++]!
+      const key = keyOf(hub, sid)
+      const cur = entries.get(key)
+      if (inflight.has(key)) continue
+      if (cur && cur.fetchedAt > 0 && !cur.stale && Date.now() - cur.fetchedAt < maxAgeMs) continue
+      await ensureSnapshot(hub, sid, { history: false, prefetch: true }).catch(() => undefined)
+    }
+  }
+  const n = Math.min(concurrency, queue.length)
+  for (let i = 0; i < n; i++) void worker()
 }
 
 /** Mark all cached sessions for `hub` as stale without wiping `events`/`fetchedAt` (0ms warm paint, background revalidate). */

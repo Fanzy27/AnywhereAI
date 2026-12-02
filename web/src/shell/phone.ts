@@ -1,14 +1,13 @@
 // Phone (iOS-first) chrome rules shared by the shell (top bar) and the page slots (large titles).
 import type { PageId } from '../lib/router'
 
-const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'sources', 'home', 'appearance', 'data', 'about'])
+const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'sources', 'home', 'appearance', 'data', 'about'])
 
 /**
  * i18n key of the iOS large title the page slot renders above the page, or null when the page draws its own header
  * (today's greeting, the chat list, a calendar grid, an open document or conversation).
  */
 export function phoneLargeTitle(page: PageId, param?: string): string | null {
-  if (page === 'inbox') return 'nav.inbox'
   if (page === 'sources') return 'nav.sources'
   if (page === 'docs') return param ? null : 'nav.docs'
   if (page === 'settings') return !param ? 'nav.more' : SETTINGS_SECTIONS.has(param) ? `settings.sec.${param}` : null
@@ -17,7 +16,7 @@ export function phoneLargeTitle(page: PageId, param?: string): string | null {
 
 /** The page shows a big title (its own or the slot's): the small centred top-bar title fades in only after scrolling. */
 export function phoneHasLargeTitle(page: PageId, param?: string): boolean {
-  if (page === 'today') return true
+  if (page === 'today' || page === 'inbox') return true
   if (page === 'chat') return !param
   return phoneLargeTitle(page, param) !== null
 }

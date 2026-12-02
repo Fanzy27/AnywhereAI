@@ -20,7 +20,9 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
+import { syncBuiltinSkills } from './builtin-skills.mjs'
 import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
+import { askDshSideQuestion } from './host-side-ask.mjs'
 import { createHostMcpSyncController } from './mcp-sync.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
@@ -103,6 +105,7 @@ if (role === 'agent') {
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
+  syncBuiltinSkills({ dshHome: process.env.DSH_HOME || (process.env.AA_HOME ? join(process.env.AA_HOME, 'dsh') : undefined) })
   const ripgrepStatus=ensureRipgrepSupport({anchorPath:ANCHOR})
   const app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
   runningApp=app
@@ -752,7 +755,10 @@ if (role === 'agent') {
           await pinBotTools({id:chief.id,sessionId,name:chief.name}).catch(()=>emit({type:'status',code:'E_DSH_CHIEF_TOOLS'}))
         }
         const isBotChat=heldBinding?.pinned!==true
-        const parsed=parseSlashInput(p.text??'')
+        const isAutomationOrigin=Boolean(p.origin&&typeof p.origin==='object'&&p.origin.kind&&p.origin.kind!=='user')
+        const automationSource=isAutomationOrigin&&typeof p.origin.source==='string'?p.origin.source:''
+        const isWakeOrDailyAutomation=p.hidden===true||(isAutomationOrigin&&(automationSource==='daily_digest'||automationSource==='anywhere-daily-digest'||automationSource.startsWith('wake:')||automationSource.startsWith('report_handoff')))
+        const parsed=isAutomationOrigin?null:parseSlashInput(p.text??'')
         let handledCmd
         if(parsed){
           if(isBotChat&&parsed.name==='goal'){
@@ -790,6 +796,40 @@ if (role === 'agent') {
             text:p.text??'',
             attachments:p.attachments,
           })
+        }else if(isWakeOrDailyAutomation){
+          if(!heldBinding?.pinned)await readPendingState().catch(()=>{})
+          const liveSid=nativeFor(p.platformSessionId)
+          const controller=ctx.get('sessionController')
+          const resolved=controller?await controller.resolveAgent(liveSid).catch(()=>undefined):undefined
+          const agent=resolved&&'agent' in resolved?resolved.agent:undefined
+          if(agent&&typeof agent.followup==='function'){
+            const llm=await import('@deepseek-ai/dsh-llm').catch(()=>undefined)
+            const anywhereKind=p.hidden===true?'anywhere-daily-digest':'anywhere-event'
+            const source={
+              kind:'bot',
+              role:'anywhere-wake',
+              anywhereKind,
+              ...(p.origin?{anywhereOrigin:p.origin}:{}),
+              ...(typeof p.inputId==='string'&&p.inputId!==''?{anywhereInputId:p.inputId}:{}),
+              form:'notice',
+              summary:String(p.text??'').split('\n')[0]?.slice(0,120)||anywhereKind,
+            }
+            const msg=llm?.createUserMessage
+              ? llm.createUserMessage({content:[{type:'text',text:p.text??''}],source})
+              : {role:'user',content:[{type:'text',text:p.text??''}],source}
+            agent.followup(msg)
+            const sessionsSvc=ctx.get('sessions')
+            if(typeof sessionsSvc?.flush==='function'&&agent.session){
+              let flushTimer
+              await Promise.race([
+                sessionsSvc.flush(agent.session).catch(()=>undefined),
+                new Promise(resolve=>{flushTimer=setTimeout(resolve,5000);flushTimer.unref?.()}),
+              ]).finally(()=>{if(flushTimer)clearTimeout(flushTimer)})
+            }
+            value={sent:true,via:'followup'}
+          }else{
+            value=await api('send',{sessionId:liveSid,text:p.text})
+          }
         }else{
           value=await api('send',{sessionId,text:p.text})
         }
@@ -831,6 +871,17 @@ if (role === 'agent') {
           }
           value={archived:true,closed:true}
         }else value=await api('stop-chat',{botId:held?.botId??chief.id})
+      }
+      else if(message.method==='ask.side'){
+        const boundSid=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined
+        const targetSid=boundSid||(typeof p.engineRef==='string'&&p.engineRef!==''?p.engineRef:undefined)
+        value=await askDshSideQuestion({
+          ctx,
+          sessionId:targetSid,
+          question:p.question,
+          timeoutMs:p.timeoutMs,
+          maxReplyChars:p.maxReplyChars,
+        })
       }
       else if(message.method==='state')value=await readPendingState()
       // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ──────────────────────────────────────

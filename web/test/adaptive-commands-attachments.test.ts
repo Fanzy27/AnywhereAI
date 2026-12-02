@@ -594,6 +594,11 @@ test('Feature #12: errText formats structured E_VALIDATION / E_PAYLOAD_TOO_LARGE
 
   assert.ok(!errText(tEn, 'E_UNAVAILABLE').includes('E_UNAVAILABLE'))
   assert.ok(!errText(tZh, 'E_UNAVAILABLE').includes('E_UNAVAILABLE'))
+
+  const attMissingZh = errText(tZh, 'E_NOT_FOUND', { attachmentId: 'att_1', reason: 'attachment_not_found' })
+  const attMissingEn = errText(tEn, 'E_NOT_FOUND', { attachmentId: 'att_1', reason: 'attachment_not_found' })
+  assert.match(attMissingZh, /保留期|清理/)
+  assert.match(attMissingEn, /retention|cleaned/i)
 })
 
 test('Feature #12: draftBlobStore & draft persistence helpers preserve images, strip blob: URLs, and normalize uploading -> error', async () => {

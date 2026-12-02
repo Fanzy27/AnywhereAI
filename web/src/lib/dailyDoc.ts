@@ -7,13 +7,13 @@ const isoOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.
 /** Physical sharded journal path: journal/YYYY/MM/YYYY-MM-DD. */
 export const dailyDocPath = (d: Date): string => `journal/${d.getFullYear()}/${pad(d.getMonth() + 1)}/${isoOf(d)}`
 
-/** Valid `daily` Markdown (required sections 今日重点 / 记录 + cognitive evening closure 收尾与明日). */
+/** Valid `daily` Markdown (required sections 今日重点 / 记录 + cognitive evening closure 收尾与明日; no placeholder todos or dummy bullets). */
 export function dailyDocBody(d: Date, lang: 'zh' | 'en'): string {
   const iso = isoOf(d)
   const weekday = d.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { weekday: 'long' })
   return lang === 'zh'
-    ? `---\ntype: daily\ncreated: ${iso}\n---\n\n# ${iso} ${weekday}\n\n## 今日重点\n\n- 1. 今天最核心的一件事\n\n## 记录\n\n- \n\n## 收尾与明日\n\n- 今日收获 / 卡点：\n- 明日第一步：\n`
-    : `---\ntype: daily\ncreated: ${iso}\n---\n\n# ${iso} ${weekday}\n\n## Focus\n\n- 1. Highest-leverage outcome today\n\n## Notes\n\n- \n\n## Wrap-up & tomorrow\n\n- Wins / lessons:\n- First step tomorrow:\n`
+    ? `---\ntype: daily\ncreated: ${iso}\n---\n\n# ${iso} ${weekday}\n\n## 今日重点\n\n## 记录\n\n## 收尾与明日\n`
+    : `---\ntype: daily\ncreated: ${iso}\n---\n\n# ${iso} ${weekday}\n\n## Focus\n\n## Notes\n\n## Wrap-up & tomorrow\n`
 }
 
 export function hasDocPath(nodes: DocNode[], path: string): boolean {

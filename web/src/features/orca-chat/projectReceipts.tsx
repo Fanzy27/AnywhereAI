@@ -331,6 +331,114 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
   )
 })
 
+const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
+  n,
+  parsed,
+  env,
+}: {
+  n: ToolNode
+  parsed: Extract<ParsedProjectToolReceipt, { kind: 'agent_ask' }>
+  env: ProjectTranscriptEnv | null
+}) {
+  const t = useT()
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const validSessionId = parsed.sessionId && parsed.sessionId !== 'new' ? parsed.sessionId : undefined
+  const targetSession = validSessionId ? env?.sessions.find((s) => s.id === validSessionId) : undefined
+  const { agentName, deviceName } = resolveAgentLabel(env, targetSession?.agentId, parsed.agentRef, parsed.deviceId)
+  const title = targetSession ? sessionTitle(targetSession.title, t) : (validSessionId ?? t('chat.new.untitled'))
+  const failed = hasErrorReceiptOutput(n)
+  const running = !failed && n.status === 'running'
+  const isDigestOnly = !running && !failed && !parsed.modelAsked
+  const toneClass = failed || isDigestOnly ? 'is-terra' : (!running ? 'is-ok' : '')
+
+  const reasonLabel = parsed.degradationReason === 'agent_unsupported'
+    ? t('projects.receipt.askReason.agentUnsupported')
+    : parsed.degradationReason === 'device_offline'
+      ? t('projects.receipt.askReason.deviceOffline')
+      : parsed.degradationReason === 'fork_failed'
+        ? t('projects.receipt.askReason.forkFailed')
+        : parsed.degradationReason === 'timeout'
+          ? t('projects.receipt.askReason.timeout')
+          : t('projects.receipt.askReason.digestOnly')
+
+  const liveModeLabel = parsed.modeUsed === 'fork'
+    ? t('projects.receipt.askMode.fork')
+    : parsed.degraded
+      ? t('projects.receipt.askMode.snapshotFallback')
+      : t('projects.receipt.askMode.snapshot')
+
+  const headline = running
+    ? t('projects.receipt.askRunning')
+    : failed
+      ? t('projects.receipt.askFailed')
+      : isDigestOnly
+        ? (parsed.degraded ? t('projects.receipt.askDegraded') : t('projects.receipt.askDigestOnly'))
+        : t('projects.receipt.askLive')
+
+  const statusText = running
+    ? t('chat.s.running')
+    : failed
+      ? t('cx.tool.failed')
+      : isDigestOnly
+        ? reasonLabel
+        : liveModeLabel
+
+  const subNotice = isDigestOnly
+    ? (parsed.degradationNotice || parsed.disclaimer || t('projects.receipt.askDegradedSubnote'))
+    : undefined
+
+  return (
+    <div
+      className={cx('aa-receipt', toneClass)}
+      data-receipt-kind="agent_ask"
+      data-model-asked={String(parsed.modelAsked)}
+      data-degraded={String(parsed.degraded)}
+      data-mode-used={parsed.modeUsed ?? ''}
+    >
+      <div className="aa-receipt-line">
+        <button type="button" className="aa-receipt-main" onClick={() => setDetailsOpen((v) => !v)}>
+          <span className="aa-receipt-ic" aria-hidden>
+            {running ? <Loader2 size={13} className="cx-spin" />
+              : (failed || isDigestOnly) ? <AlertCircle size={13} />
+                : <Check size={13} />}
+          </span>
+          <span>
+            <strong>{headline}</strong>
+            {' · '}
+            {agentName}{deviceName ? ` (${deviceName})` : ''} · 「{title}」 ·{' '}
+            <span className={cx((failed || isDigestOnly) && 'aa-receipt-terra', !running && !failed && !isDigestOnly && 'aa-receipt-ok')}>
+              {statusText}
+            </span>
+          </span>
+        </button>
+        {validSessionId && env?.go && (
+          <button
+            type="button"
+            className={cx('aa-receipt-link', (failed || isDigestOnly) && 'is-terra', !running && !failed && !isDigestOnly && 'is-ok')}
+            onClick={() => env.go?.('chat', validSessionId)}
+          >
+            {t('projects.receipt.viewSession')}
+          </button>
+        )}
+      </div>
+      {subNotice && (
+        <div className="aa-receipt-hops">
+          <div className="aa-receipt-hop" data-testid="agent-ask-degradation-notice">
+            <span className="aa-receipt-hop-copy aa-receipt-terra">└─ {subNotice}</span>
+          </div>
+        </div>
+      )}
+      {detailsOpen && (
+        <div className="aa-receipt-detail">
+          {parsed.question && <div className="settings-hint" style={{ marginBottom: 6 }}>Q: {parsed.question}</div>}
+          {parsed.answer && <pre className="cx-out">{parsed.answer}</pre>}
+          {!parsed.answer && n.output && <pre className="cx-out">{n.output}</pre>}
+        </div>
+      )}
+    </div>
+  )
+})
+
 export const ProjectReceiptRow = memo(function ProjectReceiptRow({
   n,
   parsed,
@@ -339,6 +447,9 @@ export const ProjectReceiptRow = memo(function ProjectReceiptRow({
   parsed: ParsedProjectToolReceipt
 }) {
   const env = useContext(ProjectTranscriptContext)
+  if (parsed.kind === 'agent_ask') {
+    return <AgentAskReceiptRow n={n} parsed={parsed} env={env} />
+  }
   if (parsed.kind === 'bot_route' || parsed.kind === 'anywhere_send') {
     return <BotRouteReceiptRow n={n} parsed={parsed} env={env} />
   }

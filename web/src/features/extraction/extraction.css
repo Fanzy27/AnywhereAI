@@ -522,6 +522,7 @@
 .ext-acc-att-chip.is-offline { opacity: .72; }
 .ext-acc-att-chip > svg { flex: none; color: var(--text-2); }
 .ext-acc-att-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.ext-acc-att-size { font-size: 11px; color: var(--text-3); font-family: var(--mono); flex: none; }
 .ext-acc-att-ext { color: var(--text-3); margin-left: 1px; }
 .ext-acc-off-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
 .ext-acc-url-chip-wrap { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; flex: none; }

@@ -7,12 +7,14 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ExternalLink, FileText, RefreshCw } from 'lucide-react'
+import { Archive, ExternalLink, FileText, Info, Lock, RefreshCw } from 'lucide-react'
 import { X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, IconButton } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { getHub } from '../../lib/api/hub'
 import { loadProtocol, type SessionEvent, type SessionMeta } from '../../lib/api/protocol'
 import { projectAll } from '../../lib/api/timeline'
 import { EMPTY_TRANSCRIPT, foldEvents, type Transcript } from '../../lib/agentEvents'
@@ -50,12 +52,41 @@ function foldSessionEvents(
   return foldEvents(tl.events)
 }
 
+type DrawerIssue =
+  | { kind: 'not_found' }
+  | { kind: 'forbidden' }
+  | { kind: 'archived' }
+  | { kind: 'offline' }
+  | { kind: 'network' }
+
+function classifyDrawerError(err: unknown): DrawerIssue {
+  if (isApiError(err)) {
+    if (err.status === 404 || err.code === 'E_SESSION_NOT_FOUND' || err.code === 'E_NOT_FOUND') {
+      return { kind: 'not_found' }
+    }
+    if (
+      err.status === 401
+      || err.status === 403
+      || err.code === 'E_FORBIDDEN'
+      || err.code === 'E_UNAUTHENTICATED'
+      || err.code === 'E_TOKEN_REVOKED'
+      || err.code === 'E_SCOPE_DENIED'
+    ) {
+      return { kind: 'forbidden' }
+    }
+    if (err.status === 410 || err.code === 'E_SESSION_ARCHIVED' || err.code === 'E_ARCHIVED') {
+      return { kind: 'archived' }
+    }
+  }
+  return { kind: 'network' }
+}
+
 export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   const t = useT()
   const [target, setTarget] = useState<WorkerDrawerTarget | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [issue, setIssue] = useState<DrawerIssue | null>(null)
   const [meta, setMeta] = useState<SessionMeta | null>(null)
   const [transcript, setTranscript] = useState<Transcript>(EMPTY_TRANSCRIPT)
   const [hasMore, setHasMore] = useState(false)
@@ -70,12 +101,17 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   const loadSnapshot = useCallback(async (sessionId: string) => {
     const reqId = ++reqIdRef.current
     setLoading(true)
-    setError(null)
+    setIssue(null)
     setMeta(null)
     setTranscript(EMPTY_TRANSCRIPT)
     setHasMore(false)
     rawEventsRef.current = []
     firstSeqRef.current = null
+    if (!getHub()) {
+      setIssue({ kind: 'offline' })
+      setLoading(false)
+      return
+    }
     try {
       const [proto, raw] = await Promise.all([
         loadProtocol(),
@@ -89,13 +125,13 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
       setMeta(parsed.session)
       setHasMore(parsed.hasMore === true)
       setTranscript(foldSessionEvents(proto, parsed.events))
-    } catch {
+    } catch (e) {
       if (reqId !== reqIdRef.current) return
-      setError(t('reports.drawer.loadFailed'))
+      setIssue(classifyDrawerError(e))
     } finally {
       if (reqId === reqIdRef.current) setLoading(false)
     }
-  }, [t])
+  }, [])
 
   useEffect(() => {
     if (!target) return
@@ -141,12 +177,20 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
 
   if (!target) return null
 
-  const title = target.title || meta?.title || t('reports.drawer.defaultTitle')
-  const stateLabel = meta?.state === 'running'
-    ? t('reports.state.running')
-    : meta?.state === 'archived' || target.workerState === 'archived'
+  const title = meta?.title?.trim() || target.title || t('reports.drawer.defaultTitle')
+  const isArchived = meta?.state === 'archived' || target.workerState === 'archived'
+  const stateLabel = meta
+    ? meta.state === 'running'
+      ? t('reports.state.running')
+      : meta.state === 'archived'
+        ? t('reports.state.archived')
+        : t('reports.state.done')
+    : target.workerState === 'archived'
       ? t('reports.state.archived')
-      : t('reports.state.done')
+      : null
+
+  const effectiveIssue: DrawerIssue | null = issue
+    ?? (!loading && isArchived && transcript.nodes.length === 0 ? { kind: 'archived' } : null)
 
   const handleGo: PageProps['go'] = (page, param) => {
     closeWorkerDrawer()
@@ -161,6 +205,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        data-testid="report-worker-drawer"
       >
         <header className="rw-head">
           <div className="rw-head-main">
@@ -176,7 +221,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
                 const k = REPORT_KIND_KEY[kind as ReportKind]
                 return <span key={kind} className="rw-tag">{k ? t(k) : kind}</span>
               })}
-              <span className="rw-tag">{stateLabel}</span>
+              {stateLabel && <span className="rw-tag">{stateLabel}</span>}
             </div>
           </div>
           <div className="rw-head-actions">
@@ -203,28 +248,76 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
         <div className="rw-body page chat">
           {loading ? (
             <div className="rw-state">{t('common.loading')}</div>
-          ) : error ? (
-            <div className="rw-state">
-              <span>{error}</span>
-              <Button size="sm" icon={RefreshCw} onClick={() => void loadSnapshot(target.sessionId)}>
-                {t('live.server.browser.refresh')}
-              </Button>
+          ) : effectiveIssue ? (
+            <div className="rw-state rw-unavailable" role="status" data-testid="rw-unavailable" data-reason={effectiveIssue.kind}>
+              {effectiveIssue.kind === 'forbidden' ? (
+                <Lock size={20} className="rw-state-ic" aria-hidden />
+              ) : effectiveIssue.kind === 'archived' ? (
+                <Archive size={20} className="rw-state-ic" aria-hidden />
+              ) : (
+                <Info size={20} className="rw-state-ic" aria-hidden />
+              )}
+              {effectiveIssue.kind === 'not_found' && (
+                <>
+                  <strong className="rw-state-title">{t('reports.drawer.notFoundTitle')}</strong>
+                  <p className="rw-state-desc">{t('reports.drawer.notFoundBody')}</p>
+                </>
+              )}
+              {effectiveIssue.kind === 'forbidden' && (
+                <>
+                  <strong className="rw-state-title">{t('reports.drawer.forbiddenTitle')}</strong>
+                  <p className="rw-state-desc">{t('reports.drawer.forbiddenBody')}</p>
+                </>
+              )}
+              {effectiveIssue.kind === 'archived' && (
+                <>
+                  <strong className="rw-state-title">{t('reports.drawer.archivedTitle')}</strong>
+                  <p className="rw-state-desc">{t('reports.drawer.archivedBody')}</p>
+                </>
+              )}
+              {effectiveIssue.kind === 'offline' && (
+                <>
+                  <strong className="rw-state-title">{t('reports.drawer.offlineTitle')}</strong>
+                  <p className="rw-state-desc">{t('reports.drawer.offlineBody')}</p>
+                </>
+              )}
+              {effectiveIssue.kind === 'network' && (
+                <p className="rw-state-desc">{t('reports.drawer.loadFailed')}</p>
+              )}
+              <span className="rw-state-ref">{t('reports.drawer.sessionRef', { id: target.sessionId })}</span>
+              {effectiveIssue.kind === 'network' ? (
+                <Button size="sm" icon={RefreshCw} onClick={() => void loadSnapshot(target.sessionId)}>
+                  {t('live.server.browser.refresh')}
+                </Button>
+              ) : (
+                <Button size="sm" variant="secondary" onClick={closeWorkerDrawer}>
+                  {t('common.close')}
+                </Button>
+              )}
             </div>
           ) : (
-            <OrcaTranscript
-              nodes={transcript.nodes}
-              turns={transcript.turns}
-              running={meta?.state === 'running'}
-              chiefSession={false}
-              canResult={false}
-              onResult={NOOP}
-              go={handleGo}
-              hasMoreHistory={hasMore}
-              loadingHistory={loadingOlder}
-              onLoadOlder={() => void loadOlder()}
-              empty={<div className="rw-state">{t('reports.drawer.empty')}</div>}
-              loading={<div className="rw-state">{t('common.loading')}</div>}
-            />
+            <>
+              {isArchived && (
+                <div className="rw-archived-banner" role="status" data-testid="rw-archived-banner">
+                  <Archive size={14} aria-hidden />
+                  <span>{t('reports.drawer.archivedBanner')}</span>
+                </div>
+              )}
+              <OrcaTranscript
+                nodes={transcript.nodes}
+                turns={transcript.turns}
+                running={meta?.state === 'running'}
+                chiefSession={false}
+                canResult={false}
+                onResult={NOOP}
+                go={handleGo}
+                hasMoreHistory={hasMore}
+                loadingHistory={loadingOlder}
+                onLoadOlder={() => void loadOlder()}
+                empty={<div className="rw-state">{t('reports.drawer.empty')}</div>}
+                loading={<div className="rw-state">{t('common.loading')}</div>}
+              />
+            </>
           )}
         </div>
 

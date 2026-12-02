@@ -6,7 +6,11 @@
  */
 
 const SAFE_DOC_PATH = /^[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-./ \u4e00-\u9fff]{0,160}$/
-const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9_-]{6,120}$/
+const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{3,120}$/
+
+function isSafeWorkerSessionId(id: string): boolean {
+  return SAFE_WORKER_SESSION_ID.test(id) && !id.includes('..')
+}
 
 function normalizeDocTarget(raw: string): string | undefined {
   const hashIdx = raw.indexOf('#')
@@ -19,9 +23,10 @@ function normalizeDocTarget(raw: string): string | undefined {
 
 function normalizeWorkerTarget(raw: string): string | undefined {
   const trimmed = raw.trim()
-  if (!trimmed.startsWith('worker:')) return undefined
-  const id = trimmed.slice('worker:'.length).trim()
-  return SAFE_WORKER_SESSION_ID.test(id) ? id : undefined
+  const match = /^worker[:：](.*)$/.exec(trimmed)
+  if (!match) return undefined
+  const id = match[1]!.trim()
+  return isSafeWorkerSessionId(id) ? id : undefined
 }
 
 function defaultDocLabel(path: string): string {
@@ -73,7 +78,7 @@ export function linkifyDocRefs(text: string): string {
  * clickable same-window `<a>` elements instead of stripping hash-relative links to plain text.
  */
 export function encodeInternalMarkdownLinks(text: string): string {
-  if (!text.includes('#/docs/') && !text.includes('#/worker-session/')) return text
+  if (!text.includes('#/docs/') && !text.includes('#/worker-session/') && !text.includes('](worker:')) return text
   const fenceParts = text.split(/(```[\s\S]*?```)/g)
   return fenceParts
     .map((part, idx) => {
@@ -81,12 +86,14 @@ export function encodeInternalMarkdownLinks(text: string): string {
       const inlineParts = part.split(/(`[^`\n]+`)/g)
       return inlineParts
         .map((seg, i) => {
-          if (i % 2 === 1 || (!seg.includes('#/docs/') && !seg.includes('#/worker-session/'))) return seg
+          if (i % 2 === 1 || (!seg.includes('#/docs/') && !seg.includes('#/worker-session/') && !seg.includes('](worker:'))) return seg
           return seg.replace(
-            /\]\((#\/(?:docs|worker-session)\/[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
-            (_full, dest: string, titlePart: string) => {
+            /\]\((#\/(?:docs|worker-session)\/[^)\s]+|worker:[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
+            (full, dest: string, titlePart: string) => {
               if (dest.startsWith('#/docs/')) return `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})`
-              return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
+              if (dest.startsWith('#/worker-session/')) return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
+              const wid = normalizeWorkerTarget(dest)
+              return wid !== undefined ? `](aa-worker:${encodeURIComponent(wid)}${titlePart})` : full
             },
           )
         })
@@ -108,7 +115,7 @@ export function workerSessionFromHref(href: string | null): string | undefined {
   if (!raw) return undefined
   try {
     const decoded = decodeURIComponent(raw).trim()
-    return SAFE_WORKER_SESSION_ID.test(decoded) ? decoded : undefined
+    return isSafeWorkerSessionId(decoded) ? decoded : undefined
   } catch {
     return undefined
   }

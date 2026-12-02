@@ -27,6 +27,7 @@ import {
   WeeklyDigestExportBody,
   WeeklyDigestQuery,
 } from '../digest/weekly.ts'
+import { notifyForAckedWake } from './wake-dispatcher.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -290,7 +291,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     assertNotProjectBot(p, 'daily-digest/run')
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
-    // Never interrupt an active Super Agent session; wait until idle with an empty user queue before claiming today's run.
+    // When Super Agent is connected via DeviceNode, route due daily digests through the unified WakeDispatcher -> SessionQueue
+    // so they enter the same FIFO queue & QueueDock UI instead of bypassing DeviceNode via bridge followup.
+    if (await chief.wakeDispatcher.enqueueDueDailyDigestIfManaged()) {
+      return { ok: false, queuedByHub: true }
+    }
+    // Fallback for standalone/offline bridge runtimes without an online DeviceNode: wait until idle before claiming.
     const busyChief = (await hub.db.query<{ id: string }>(
       `SELECT s.id
          FROM sessions s
@@ -568,6 +574,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const q = parse(z.object({ targetAgentId: z.string().min(1).max(200).optional() }), {
       targetAgentId: rawQ['targetAgentId'] ?? rawQ['target_agent_id'],
     })
+    const excludeTargets = await chief.wakeDispatcher.managedTargets()
     if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
       if (q.targetAgentId !== undefined && q.targetAgentId !== p.agentId) {
         throw new ProtocolError('E_FORBIDDEN', 'agent token may only claim wakes targeted at itself')
@@ -575,14 +582,21 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       if (!p.agentId) {
         throw new ProtocolError('E_FORBIDDEN', 'project token missing agentId')
       }
-      const w = await chief.wakes.claim({ targetAgentId: p.agentId })
+      if (excludeTargets.excludeAgentIds.includes(p.agentId)) return { wake: null }
+      const w = await chief.wakes.claim({ targetAgentId: p.agentId, excludeTargets })
       return { wake: w ?? null }
     }
-    const w = q.targetAgentId === '*'
-      ? await chief.wakes.claim({ includeAnyTarget: true })
-      : q.targetAgentId
-        ? await chief.wakes.claim({ targetAgentId: q.targetAgentId })
-        : await chief.wakes.claim({ targetAgentId: null })
+    if (q.targetAgentId === '*') {
+      const w = await chief.wakes.claim({ includeAnyTarget: true, excludeTargets })
+      return { wake: w ?? null }
+    }
+    if (q.targetAgentId) {
+      if (excludeTargets.excludeAgentIds.includes(q.targetAgentId)) return { wake: null }
+      const w = await chief.wakes.claim({ targetAgentId: q.targetAgentId, excludeTargets })
+      return { wake: w ?? null }
+    }
+    if (excludeTargets.excludeGlobal) return { wake: null }
+    const w = await chief.wakes.claim({ targetAgentId: null, excludeTargets })
     return { wake: w ?? null }
   })
   app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
@@ -608,116 +622,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       return { ok: true, deferred: true }
     }
     const wake = await chief.wakes.ack(id, b.ok, b.error)
-    // Note: `task_candidate` is intentionally NOT pushed directly to user_notifications before Anywhere vets it
-    // (otherwise dismissed noise still triggers alerts and leaks raw internal wake prompts). Proposals / inbox cards
-    // notify via real-time `inbox_changed` SSE once vetted.
-    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff','quiet_digest','project_escalation'])
-    // Only global Chief wakes (`targetAgentId === null`) push user notifications; folded Project Bot wakes stay quiet.
-    if (b.ok && wake && wake.targetAgentId === null && hub.notifications && notifyKinds.has(wake.kind)) {
-      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告', quiet_digest: '静默期汇总', project_escalation: '项目管家上抛' }
-      const p = wake.payload
-      const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
-      const num = (k: string): number | undefined => (typeof p[k] === 'number' ? p[k] as number : undefined)
-      let title = labels[wake.kind] ?? 'Anywhere 主动提醒'
-      let body: string
-      switch (wake.kind) {
-        case 'project_escalation': {
-          const projName = str('projectName')
-          const subj = str('subject')
-          title = projName ? `[${projName}] 项目管家上抛` : '项目管家上抛'
-          body = subj ?? '项目管家上抛了一项需要你关注的事项，请查看。'
-          break
-        }
-        case 'morning_brief': body = `今天（${str('date') ?? '今日'}）的早间简报已生成，点击查看今日重点与安排。`; break
-        case 'evening_brief': body = `今天（${str('date') ?? '今日'}）的晚间收尾已完成，点击查看总结与明日跟进。`; break
-        case 'weekly_review': body = `本周复盘已整理完毕，点击查看主线进展与下周重点。`; break
-        case 'monthly_review': body = `本月复盘（${str('periodKey') ?? ''}）已整理完毕，点击查看月度总结与下月重点。`; break
-        case 'report_handoff': {
-          const rLabel = str('reportLabel') ?? '定期报告'
-          const period = str('periodKey')
-          title = period ? `${rLabel} · ${period}` : rLabel
-          body = str('headline') ?? `${rLabel}已整理交付，点击查看完整内容。`
-          break
-        }
-        case 'quiet_digest': {
-          const items = Array.isArray(p['items']) ? (p['items'] as Array<Record<string, unknown>>) : []
-          const count = num('mergedCount') ?? items.length
-          title = count > 0 ? `静默期汇总（${count} 条）` : '静默期汇总'
-          const itemTitles = items
-            .map((it) => (typeof it['label'] === 'string' && it['label'].trim() !== '' ? it['label'].trim() : ''))
-            .filter(Boolean)
-            .slice(0, 3)
-          body = itemTitles.length > 0
-            ? `${itemTitles.join('、')}${count > itemTitles.length ? ` 等 ${count} 条` : ''}静默期消息已汇总送达。`
-            : `静默时段内排队的 ${count || 1} 条消息已汇总送达。`
-          break
-        }
-        case 'reminder_due': body = [str('title'), str('body')].filter(Boolean).join(' · ') || '有一条定时提醒已到期。'; break
-        case 'calendar_soon': {
-          const evTitle = str('title') ?? '日程'
-          const start = str('start')?.slice(11, 16)
-          const mins = num('minutes')
-          const loc = str('location')
-          const proj = str('project')
-          const people = Array.isArray(p['people']) ? (p['people'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
-          const linked = Array.isArray(p['linkedDocs']) ? (p['linkedDocs'] as Array<Record<string, unknown>>) : []
-          const primary = linked[0]
-          const primaryTitle = primary && typeof primary['title'] === 'string' && primary['title'].trim() !== '' ? primary['title'].trim() : undefined
-          const primarySummary = primary && typeof primary['summary'] === 'string' && primary['summary'].trim() !== '' ? primary['summary'].trim() : undefined
-          const ctxParts = [
-            proj ? `项目：${proj}` : '',
-            people.length > 0 ? `参与：${people.join('、')}` : '',
-            primarySummary ? `${primaryTitle ? primaryTitle + ' — ' : ''}${primarySummary}` : '',
-          ].filter(Boolean)
-          body = `${evTitle}${start ? `（${start}` + (mins !== undefined ? `，约 ${mins} 分钟后` : '') + '）' : ''}${loc ? ` · ${loc}` : ''}${ctxParts.length > 0 ? `｜${ctxParts.join(' · ')}` : ''}`
-          break
-        }
-        case 'todo_due': {
-          const overdue = num('overdueCount') ?? 0, todayN = num('dueTodayCount') ?? 0, upcoming = num('upcomingCount') ?? 0
-          const parts = [overdue > 0 ? `${overdue} 项逾期` : '', todayN > 0 ? `${todayN} 项今天到期` : '', upcoming > 0 ? `${upcoming} 项即将到期` : ''].filter(Boolean)
-          const top = Array.isArray(p['topItems']) ? (p['topItems'] as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 2) : []
-          body = parts.length > 0 ? `${parts.join('、')}${top.length > 0 ? `：${top.join('；')}` : ''}` : '有到期或逾期待办需要关注。'
-          break
-        }
-        case 'approval_waiting': body = str('title') ? `会话「${str('title')}」正在等待你的回复。` : '有一个会话正在等待你的回复。'; break
-        case 'task_stall': body = str('title') ? `任务「${str('title')}」已较长时间没有新进展。` : '有一项任务长时间未更新，请查看。'; break
-        default: {
-          // Strip internal model-facing instructions or raw IDs if falling back to wake.text
-          body = wake.text
-            .replace(/（内部编号[^）]*）/g, '')
-            .replace(/（reminder\s+[^）]*）/g, '')
-            .replace(/请用原生[\s\S]*$/g, '')
-            .replace(/请核对结果后[\s\S]*$/g, '')
-            .replace(/请用自然[\s\S]*$/g, '')
-            .trim() || (labels[wake.kind] ?? 'Anywhere 主动提醒')
-        }
-      }
-      const reminderId = wake.kind === 'reminder_due' && typeof wake.payload['reminderId'] === 'string' ? wake.payload['reminderId'] : undefined
-      let notifRef: string | undefined = typeof wake.payload['sessionId'] === 'string' ? wake.payload['sessionId'] : undefined
-      if (wake.kind === 'calendar_soon') {
-        const linked = Array.isArray(wake.payload['linkedDocs']) ? (wake.payload['linkedDocs'] as Array<Record<string, unknown>>) : []
-        const linkedPath = typeof linked[0]?.['path'] === 'string' ? linked[0]['path'] : undefined
-        const evPath = typeof wake.payload['path'] === 'string' ? wake.payload['path'] : undefined
-        if (linkedPath) notifRef = `doc:${linkedPath}`
-        else if (evPath) notifRef = `doc:${evPath}`
-      } else if (wake.kind === 'report_handoff') {
-        const docs = Array.isArray(wake.payload['docsUpdated']) ? (wake.payload['docsUpdated'] as Array<Record<string, unknown>>) : []
-        const primaryDoc = typeof docs[0]?.['path'] === 'string' && (docs[0]['path'] as string).trim() !== '' ? (docs[0]['path'] as string).trim() : undefined
-        if (primaryDoc) notifRef = `doc:${primaryDoc}`
-      } else if (wake.kind === 'quiet_digest') {
-        const items = Array.isArray(wake.payload['items']) ? (wake.payload['items'] as Array<Record<string, unknown>>) : []
-        const firstRef = items.find((it) => typeof it['ref'] === 'string' && (it['ref'] as string).trim() !== '')?.['ref']
-        if (typeof firstRef === 'string') notifRef = firstRef
-      }
-      await hub.notifications.create({
-        kind: wake.kind,
-        title,
-        body: body.slice(0, 240),
-        ...(notifRef !== undefined ? { ref: notifRef } : {}),
-        ...(reminderId !== undefined ? { dedupeKey: `push:rem:${reminderId}` } : {}),
-        priority: wake.priority,
-        agentId: 'chief',
-      }).catch(() => undefined)
+    if (b.ok && wake) {
+      await notifyForAckedWake(hub, wake)
     }
     return { ok: true }
   })

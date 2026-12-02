@@ -188,13 +188,15 @@ state_changed / approval_requested           → 只更新 head.state，不产�
 → `{items:[{head, entries:[{turn,query_summary,reply_summary,outcome,ended_at,files_touched?}]}], as_of, stale:[session…]}`
 只读 Hub DB，**不触达设备**（设备离线也可用）。`detail:'full'` 返回 reply_text（受隐私规则）。
 
-### 4.4 `agent_ask`（fork，不打扰）
+### 4.4 `agent_ask`（旁路只读提问，不打扰）
 `agent_ask({agent, session?, question, mode?:'auto'|'fork'|'snapshot'|'digest'|'readonly_resume', timeout_s?:90, max_reply_chars?:2000, allow_tools?:false, fork_point?:'last_turn_end'|'now'})`
-→ `{ok, answer, mode_used, fork_id?, based_on:{turn, as_of, includes_inflight:boolean}, cost:{in,out}, disclaimer}`
-- **不写入目标会话的模型可见历史，不取写租约**。`allow_tools=false`（默认）：只回答，不执行任何工具（沿用 side 的约束与「答案若自称执行了操作不可信」标注）。
-- `fork_point:'last_turn_end'`（默认）：从最后一个**完成的**轮次边界 fork；与 side 的「工具调用都有结果」边界同理，进行中的那一批看不到（`btw.md`）。需要 in-flight 信息时总管应 `agent_transcript(tail)`。
-- 返回必含 `based_on`，让总管知道答案可能落后。
-- 产生的 fork 会话（`fork_id`）：`startedBy:'chief'`、`kind:'ask-fork'`、**不出现在用户会话列表**（折叠到来源会话的「总管追问」里，并在账本留痕），问完即回收（见 §5.4）。
+→ `{ok, answer, answer_kind, mode_used, requested_mode, available_modes, model_asked, degraded, degradation_reason, degradation_notice, fork_id?, based_on:{turn, as_of, includes_inflight:boolean}, disclaimer}`
+- **不写入目标会话的模型可见历史，不取写租约，不入队，不打断进行中回合**。`allow_tools=false`（默认）：只回答，不执行任何工具。
+- **降级结构化字段**：
+  - `model_asked: boolean`：`true` 表示真的走原生只读通道问到了模型（`fork` / `snapshot`）；`false` 表示**未问任何模型**，仅返回 Hub 历史已完成轮次摘要（`digest`）。
+  - `degraded: boolean`：实际模式低于请求意图时为 `true`（如 `mode:'auto'` 降级到 `digest`，或 `fork` 回退到 `snapshot`）。
+  - `degradation_reason: 'agent_unsupported' | 'device_offline' | 'fork_failed' | 'timeout' | null` 与 `degradation_notice: string | null`：向调用方和前端对话回执明确说明降级原因，严禁把摘要当成目标 Agent 的现场答复转述。
+- **额外云端调用与计费**：走原生只读通道（Claude Code `side_question` / Codex ephemeral `thread/fork` / DSH 只读快照 `llm.stream`）时会额外产生 **1 次只读云端模型调用**及对应 token 费用（Claude Code 与 DSH 通常复用主会话前缀缓存）；降级到 `digest` 时不调用模型、无额外费用。
 - 幂等：`request_id` 相同返回同一答案。
 
 ### 4.5 `agent_send`（派活，异步）

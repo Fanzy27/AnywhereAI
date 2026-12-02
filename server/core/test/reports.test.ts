@@ -18,6 +18,8 @@ import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../
 import { buildReportHandoffWakeText, buildReportWorkerPrompt } from '../src/reports/prompts.ts'
 import { ProactiveScheduler } from '../src/chief/proactive.ts'
 import { localDayStart } from '../src/digest/daily.ts'
+import { inboxBus } from '../src/extract/inbox-bus.ts'
+import { mapPushNotification } from '../src/notifications/service.ts'
 
 const decl = (id: string, kind: string, name: string) => ({
   ...(nodeHello().agents[0] as any),
@@ -556,5 +558,95 @@ test('daily_digest prompt enforces project/mainline grouping, cause-and-effect, 
     '350–750 字',
   ]) {
     assert.ok(prompt.includes(needle), `daily_digest prompt missing: ${needle}`)
+  }
+})
+
+test('daily_digest delivery emits real-time SSE + unread notification immediately (even before Chief wake ack), dedupes on ack, and resolves clickable report targets', async () => {
+  const runner = env.hub.reports!
+  const prevSettings = await env.core.chief.proactivity.get()
+  const prevNow = nowMs
+  let sseInboxPings = 0
+  const unsubBus = inboxBus.subscribe(() => { sseInboxPings++ })
+  try {
+    // 23:03 CST with reports exempted from quiet hours (simulating live evening/daily delivery)
+    nowMs = localDayStart('2026-12-04', 'Asia/Shanghai') + 23 * 3_600_000 + 3 * 60_000
+    await env.core.chief.proactivity.update({
+      enabled: true,
+      quietHours: { enabled: true, start: '23:00', end: '07:30', categories: { reports: false }, onEnd: 'digest' },
+      timezone: 'Asia/Shanghai',
+    })
+
+    // Write the actual daily journal document into Core's document store (as 报告员 does before report_deliver)
+    const docPath = 'journal/2026/12/2026-12-04'
+    const docBody = '---\ntype: daily\ncreated: 2026-12-04\n---\n# 2026-12-04 日记\n\n## 今日重点\n- 验证日报生成后用户侧可感知提醒与一键直达文档。\n\n## 记录\n### AnywhereAI\n- **【已完成】日报投递与客户端到达感补齐**：打通实时 SSE 广播、点击跳转与手机端展示。\n'
+    await env.db.query(
+      `INSERT INTO documents(path, session, lang, revision, body, body_hash, created_at, updated_at)
+       VALUES ($1, 'agent:reporter', 'zh', 1, $2, repeat('a', 64), $3, $3)
+       ON CONFLICT (path) DO UPDATE SET body = EXCLUDED.body, updated_at = EXCLUDED.updated_at`,
+      [docPath, docBody, nowMs],
+    )
+
+    const dd = await runner.dispatchReport({ reportKind: 'daily_digest', date: '2026-12-04', timezone: 'Asia/Shanghai' })
+    assert.equal(dd.dispatched, true)
+
+    const beforeCount = Number((await env.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM user_notifications WHERE kind='report_handoff' AND ref=$1`, [`doc:${docPath}`])).rows[0]?.n ?? 0)
+    const del: any = await env.core.chief.router.call('report_deliver', {
+      run_id: dd.runId,
+      headline: '12-04 日报已生成：完成日报提醒与直达链路补齐',
+      handoff_markdown: '### 今日总览\n日报已写入文档，点击通知可直接打开。',
+      docs_updated: [{ path: docPath, title: '2026-12-04 日记' }],
+    }, { kind: 'admin' })
+    assert.equal(del.ok, true)
+    assert.ok(del.wake_id)
+
+    // Allow coalesced inboxBus (40ms) to flush
+    await new Promise((r) => setTimeout(r, 80))
+    assert.ok(sseInboxPings >= 1, 'Notifications.create must emit real-time inboxBus signal for SSE clients')
+
+    // Even BEFORE Chief claims/acks the wake (simulating stalled local outbox/bridge), user_notifications ALREADY has the unread report!
+    const unreadRes = await env.http('GET', '/api/v1/notifications?status=unread&limit=20')
+    assert.equal(unreadRes.status, 200)
+    const reportNotif = unreadRes.body.notifications.find((n: any) => n.kind === 'report_handoff' && n.ref === `doc:${docPath}`)
+    assert.ok(reportNotif, 'user must see unread report notification immediately after report_deliver even before wake ack')
+    assert.equal(reportNotif.title, '每日日报 · 2026-12-04')
+    assert.equal(reportNotif.body, '12-04 日报已生成：完成日报提醒与直达链路补齐')
+
+    // Clicking the resolved push/notification route hits the exact readable document via /api/v1/docs/:path
+    const pushTarget = mapPushNotification({ kind: reportNotif.kind, ref: reportNotif.ref })
+    assert.equal(pushTarget.url, `#/docs/${docPath}`)
+    const fetchedDoc = await env.http('GET', `/api/v1/docs/${encodeURIComponent(docPath)}`)
+    assert.equal(fetchedDoc.status, 200)
+    assert.ok(String(fetchedDoc.body.body ?? fetchedDoc.body.doc?.body ?? '').includes('日报投递与客户端到达感补齐'))
+
+    // When Chief subsequently acks the wake, NO duplicate user_notification is created!
+    await env.db.query(`UPDATE chief_wakes SET status='delivered' WHERE id=$1`, [del.wake_id])
+    const ackRes = await env.http('POST', `/api/v1/chief/wakes/${String(del.wake_id)}/ack`, { body: { ok: true } })
+    assert.equal(ackRes.status, 200)
+    const afterCount = Number((await env.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM user_notifications WHERE kind='report_handoff' AND ref=$1`, [`doc:${docPath}`])).rows[0]?.n ?? 0)
+    assert.equal(afterCount, beforeCount + 1, 'wake ack must not duplicate the direct report_deliver notification')
+
+    // Read-only morning_brief (no docs_updated): notifies on wake ack and resolves ref to Chief chat (`se_chief`), never dead-end settings!
+    const mb = await runner.dispatchReport({ reportKind: 'morning_brief', date: '2026-12-05', timezone: 'Asia/Shanghai' })
+    assert.equal(mb.dispatched, true)
+    const mbDel: any = await env.core.chief.router.call('report_deliver', {
+      run_id: mb.runId,
+      headline: '今日早间简报：2 项高优待办与 1 场评审会',
+      handoff_markdown: '### 今日重点\n上午先收口回归测试。',
+      docs_updated: [],
+    }, { kind: 'admin' })
+    assert.equal(mbDel.ok, true)
+    await env.db.query(`UPDATE chief_wakes SET status='delivered' WHERE id=$1`, [mbDel.wake_id])
+    const mbAck = await env.http('POST', `/api/v1/chief/wakes/${String(mbDel.wake_id)}/ack`, { body: { ok: true } })
+    assert.equal(mbAck.status, 200)
+    const mbNotif = (await env.db.query<{ kind: string; title: string; ref: string | null }>(
+      `SELECT kind, title, ref FROM user_notifications WHERE kind='report_handoff' AND title='早间简报 · 2026-12-05' ORDER BY id DESC LIMIT 1`,
+    )).rows[0]
+    assert.ok(mbNotif)
+    assert.equal(mbNotif.ref, 'se_chief', 'read-only morning_brief must route to Chief chat instead of null/settings')
+    assert.equal(mapPushNotification({ kind: mbNotif.kind, ref: mbNotif.ref ?? undefined }).url, '#/chat/se_chief')
+  } finally {
+    unsubBus()
+    nowMs = prevNow
+    await env.core.chief.proactivity.update(prevSettings)
   }
 })

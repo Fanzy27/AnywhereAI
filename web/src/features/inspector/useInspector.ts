@@ -33,9 +33,10 @@ import {
 } from './viewers/fileKind'
 import {
   MAX_PREVIEW_BINARY_BYTES, MAX_PREVIEW_TEXT_BYTES, PDF_RANGE_THRESHOLD_BYTES,
-  downloadSessionFile, fetchSessionFileBlobUrl, fetchSessionFileBytes, fileApiBase, statSessionFile,
-  type FileApiTarget,
+  downloadAttachmentFile, downloadSessionFile, fetchSessionFileBlobUrl, fetchSessionFileBytes, fileApiBase, statSessionFile,
+  type DownloadProgress, type DownloadResult, type FileApiTarget,
 } from './viewers/fileLoader'
+import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import type { PdfRangeSource } from './viewers/PdfViewer'
 
 export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser'
@@ -43,12 +44,15 @@ export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'bro
 export type FileSource = 'user' | 'agent'
 
 export interface OpenFile {
-  /** Optional unique key for multi-device preview (`device:<deviceId>:<path>`); omitted for single-session files so key === path. */
+  /** Optional unique key for multi-device or Hub-hosted preview (`device:<deviceId>:<path>` or `att:<id>`). */
   id?: string
   path: string
   /** Optional explicit device attribution (set for multi-device previews such as acceptance card deliverables). */
   deviceId?: string
   deviceName?: string
+  /** Optional Hub-hosted attachment ID (`att_*`) for offline-resilient deliverable downloads. */
+  attachmentId?: string
+  sha256?: string
   title?: string
   text: string
   eof: boolean
@@ -68,11 +72,12 @@ export interface OpenFile {
   line?: number
 }
 
-/** Stable identifier for an open/presented file (path alone in single-session Chat; device-qualified in multi-device views). */
-export function openFileKey(item: { id?: string; path: string; deviceId?: string }): string {
+/** Stable identifier for an open/presented file (path alone in single-session Chat; device/attachment-qualified in multi-device views). */
+export function openFileKey(item: { id?: string; path?: string; deviceId?: string; attachmentId?: string }): string {
   if (item.id) return item.id
-  if (item.deviceId) return `device:${item.deviceId}:${item.path}`
-  return item.path
+  if (item.deviceId && item.path) return `device:${item.deviceId}:${item.path}`
+  if (item.attachmentId) return `att:${item.attachmentId}`
+  return item.path ?? ''
 }
 
 export interface DirEntry {
@@ -128,7 +133,7 @@ export interface InspectorStore {
   openFile: (target: FileOpenRequest) => void
   openPresented: (path: string) => void
   reloadFile: (path: string) => void
-  downloadFile: (path: string) => Promise<boolean>
+  downloadFile: (path: string, opts?: { onProgress?: (p: DownloadProgress) => void }) => Promise<DownloadResult>
   setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
   listDirectory: (path: string) => Promise<DirListResult>
@@ -485,11 +490,25 @@ export function useInspector(options: {
     fallback?: string,
     description?: string,
     line?: number,
-    opts?: { background?: boolean; deviceId?: string; deviceName?: string; title?: string },
+    opts?: {
+      background?: boolean
+      deviceId?: string
+      deviceName?: string
+      attachmentId?: string
+      byteSize?: number
+      mimeType?: string
+      sha256?: string
+      title?: string
+    },
   ) => {
     const at = Date.now()
     const reqDeviceId = opts?.deviceId
-    const key = openFileKey({ path, ...(reqDeviceId ? { deviceId: reqDeviceId } : {}) })
+    const reqAttachmentId = opts?.attachmentId
+    const key = openFileKey({
+      path,
+      ...(reqDeviceId ? { deviceId: reqDeviceId } : {}),
+      ...(reqAttachmentId ? { attachmentId: reqAttachmentId } : {}),
+    })
     const cacheKey = fileCacheKeyRef.current
     const generation = fileGeneration.current
     const seq = (fileSeq.current.get(key) ?? 0) + 1
@@ -498,15 +517,18 @@ export function useInspector(options: {
     const ctl = new AbortController()
     fileAbort.current.set(key, ctl)
 
-    const initialClass = classifyFileKind(path)
+    const initialClass = classifyFileKind(path, opts?.mimeType)
     if (line !== undefined) writeSessionFileViewMode(cacheKey, key, undefined)
     commitFiles(
       (current) => {
         const index = current.findIndex((file) => openFileKey(file) === key)
         const prev = index >= 0 ? current[index] : undefined
         const entry: OpenFile = {
-          ...(reqDeviceId ? { id: key, deviceId: reqDeviceId } : {}),
+          ...(reqDeviceId || reqAttachmentId ? { id: key } : {}),
+          ...(reqDeviceId ? { deviceId: reqDeviceId } : prev?.deviceId ? { deviceId: prev.deviceId } : {}),
           ...(opts?.deviceName ? { deviceName: opts.deviceName } : prev?.deviceName ? { deviceName: prev.deviceName } : {}),
+          ...(reqAttachmentId ? { attachmentId: reqAttachmentId } : prev?.attachmentId ? { attachmentId: prev.attachmentId } : {}),
+          ...(opts?.sha256 ? { sha256: opts.sha256 } : prev?.sha256 ? { sha256: prev.sha256 } : {}),
           ...(opts?.title ? { title: opts.title } : prev?.title ? { title: prev.title } : {}),
           path,
           text: fallback ? cleanReadOutput(fallback) : (prev?.text ?? ''),
@@ -516,8 +538,8 @@ export function useInspector(options: {
           loading: true,
           error: undefined,
           viewerKind: prev?.viewerKind ?? initialClass.kind,
-          mimeType: prev?.mimeType ?? initialClass.mimeType,
-          byteSize: prev?.byteSize,
+          mimeType: opts?.mimeType ?? prev?.mimeType ?? initialClass.mimeType,
+          byteSize: opts?.byteSize ?? prev?.byteSize,
           blobUrl: prev?.blobUrl,
           pdfBytes: prev?.pdfBytes,
           pdfRange: prev?.pdfRange,
@@ -548,6 +570,31 @@ export function useInspector(options: {
 
     void (async () => {
       const { target, online } = resolveFileTarget(reqDeviceId)
+      // Hub-hosted attachment file (when no device path is bound, OR source device is offline): render metadata/image
+      // directly from Hub attachment storage so installers and deliverables stay downloadable offline.
+      if (reqAttachmentId && (!target || !online)) {
+        if (!hub) {
+          patchFile({ loading: false, eof: true, error: 'E_DEVICE_OFFLINE' })
+          return
+        }
+        if (initialClass.kind === 'image') {
+          try {
+            const url = await fetchAttachmentBlobUrl(reqAttachmentId)
+            if (isStale()) return
+            patchFile({ viewerKind: 'image', mimeType: opts?.mimeType ?? initialClass.mimeType, blobUrl: url, loading: false, eof: true, error: undefined })
+            return
+          } catch { /* fall through to binary card with Download */ }
+        }
+        patchFile({
+          viewerKind: 'binary',
+          mimeType: opts?.mimeType ?? initialClass.mimeType,
+          ...(opts?.byteSize !== undefined ? { byteSize: opts.byteSize } : {}),
+          loading: false,
+          eof: true,
+          error: undefined,
+        })
+        return
+      }
       if (!target || !hub || !online) {
         patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_DEVICE_OFFLINE' }) })
         return
@@ -816,11 +863,15 @@ export function useInspector(options: {
   }, [commitPanelState])
 
   const openFile = useCallback((target: FileOpenRequest) => {
-    const effectiveDeviceId = target.deviceId ?? (!effectiveFileSessionId ? defaultDeviceId : undefined)
-    const known = effectiveDeviceId ? undefined : clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
+    const effectiveDeviceId = target.deviceId ?? (!target.attachmentId && !effectiveFileSessionId ? defaultDeviceId : undefined)
+    const known = effectiveDeviceId || target.attachmentId ? undefined : clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
     showFile(target.path, 'user', target.text || known?.text, target.description, target.line, {
       ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
       ...(target.deviceName ? { deviceName: target.deviceName } : {}),
+      ...(target.attachmentId ? { attachmentId: target.attachmentId } : {}),
+      ...(target.byteSize !== undefined ? { byteSize: target.byteSize } : {}),
+      ...(target.mimeType ? { mimeType: target.mimeType } : {}),
+      ...(target.sha256 ? { sha256: target.sha256 } : {}),
       ...(target.title ? { title: target.title } : {}),
     })
   }, [clickable, effectiveFileSessionId, defaultDeviceId, showFile])
@@ -834,6 +885,10 @@ export function useInspector(options: {
     showFile(item.path, 'agent', undefined, item.description, undefined, {
       ...(item.deviceId ? { deviceId: item.deviceId } : {}),
       ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+      ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
+      ...(item.byteSize !== undefined ? { byteSize: item.byteSize } : {}),
+      ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+      ...(item.sha256 ? { sha256: item.sha256 } : {}),
       ...(item.title ? { title: item.title } : {}),
     })
   }, [presented, showFile])
@@ -844,19 +899,32 @@ export function useInspector(options: {
     showFile(existing.path, existing.source, undefined, existing.description, existing.line, {
       ...(existing.deviceId ? { deviceId: existing.deviceId } : {}),
       ...(existing.deviceName ? { deviceName: existing.deviceName } : {}),
+      ...(existing.attachmentId ? { attachmentId: existing.attachmentId } : {}),
+      ...(existing.byteSize !== undefined ? { byteSize: existing.byteSize } : {}),
+      ...(existing.mimeType ? { mimeType: existing.mimeType } : {}),
+      ...(existing.sha256 ? { sha256: existing.sha256 } : {}),
       ...(existing.title ? { title: existing.title } : {}),
     })
   }, [showFile])
 
-  const downloadFile = useCallback(async (keyOrPath: string): Promise<boolean> => {
+  const downloadFile = useCallback(async (
+    keyOrPath: string,
+    opts?: { onProgress?: (p: DownloadProgress) => void },
+  ): Promise<DownloadResult> => {
     const existing = filesRef.current.find((f) => openFileKey(f) === keyOrPath || f.path === keyOrPath)
     const filePath = existing?.path ?? keyOrPath
     const { target, online } = resolveFileTarget(existing?.deviceId)
+    // Prefer Hub attachment when the file is Hub-hosted and has no online device backing (offline-resilient!).
+    if (existing?.attachmentId && (!target || !online)) {
+      if (!hub) return { ok: false, code: 'E_DEVICE_OFFLINE', message: 'not connected to hub' }
+      return downloadAttachmentFile(existing.attachmentId, existing.title || filePath.split(/[\\/]/).pop() || 'download', opts)
+    }
     return downloadSessionFile(
       hub && online ? target : undefined,
       filePath,
       existing?.text || undefined,
       existing?.mimeType || 'application/octet-stream',
+      opts,
     )
   }, [resolveFileTarget, hub])
 

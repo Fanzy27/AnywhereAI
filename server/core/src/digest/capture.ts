@@ -37,10 +37,14 @@ interface Block { id: string | undefined; phase: string | undefined; text: TextC
 export interface TurnFacts {
   queryText: string
   queryOrigin: string
+  /** True iff this turn contained a root `user_message` (excluding `nativeQuestionReply`) or a `turn_started.input`. */
+  hasUserQuery: boolean
   startedAt: number | undefined
   endedAt: number | undefined
   reply: { text: string; len: number; truncated: boolean } | null
   outcome: 'done' | 'stopped' | 'failed' | 'interrupted' | 'waiting_user'
+  /** Optional concise error detail carried by `turn_ended.outcome` when `outcome === 'failed'`. */
+  outcomeDetail: string | undefined
   toolsUsed: Record<string, number>
   files: { paths: string[]; total: number }
   /** the window held at least one root event that is part of a turn (not just a bare `turn_ended`) */
@@ -149,17 +153,27 @@ export class TurnFold {
     const best = this.lastFinalish ?? this.lastAny
     // text that precedes the turn's last tool call is narration, not a reply
     const reply = best && best.toolsBefore === this.toolCount ? best : undefined
-    const out = this.end?.payload['outcome'] as { kind?: string } | undefined
+    const out = this.end?.payload['outcome'] as { kind?: string; failure?: unknown; reason?: unknown; message?: unknown } | undefined
     const outcome: TurnFacts['outcome'] = out?.kind === 'aborted' ? (this.released ? 'interrupted' : 'stopped') : out?.kind === 'failed' ? 'failed' : 'done'
+    let outcomeDetail: string | undefined
+    if (outcome === 'failed' && out) {
+      const reason = typeof out.reason === 'string' && out.reason.trim() !== '' ? out.reason.trim() : undefined
+      const message = typeof out.message === 'string' && out.message.trim() !== '' ? out.message.trim() : undefined
+      const failure = typeof out.failure === 'string' && out.failure.trim() !== '' ? out.failure.trim() : undefined
+      const parts = [failure, reason ?? message].filter((x, i, arr): x is string => Boolean(x) && arr.indexOf(x) === i)
+      if (parts.length > 0) outcomeDetail = parts.join(': ').slice(0, 240)
+    }
     const v = reply?.text.value(maxReply)
     const paths = [...this.files]
     return {
       queryText: this.query ?? this.queryFromTurnStarted ?? '',
       queryOrigin: this.origin,
+      hasUserQuery: this.query !== undefined || this.queryFromTurnStarted !== undefined,
       startedAt: this.startedAt,
       endedAt: this.end?.receivedAt ?? this.lastReceivedAt,
       reply: reply && v ? { text: v.text, len: reply.text.len, truncated: v.truncated } : null,
       outcome,
+      outcomeDetail,
       toolsUsed: this.tools,
       files: { paths: paths.slice(0, 20), total: paths.length },
       hasContent: this.content,

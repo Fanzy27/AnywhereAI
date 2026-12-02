@@ -58,6 +58,10 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>AnywhereAI uses the camera to take photos to attach to your chat messages and scan server connection QR codes.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AnywhereAI uses the microphone for on-device voice input in chat.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>AnywhereAI uses on-device speech recognition to convert your speech into chat text without sending audio to third-party servers.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>AnywhereAI accesses your photo library so you can select and attach images to your chat messages.</string>
 </dict>

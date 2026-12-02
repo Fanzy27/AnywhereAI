@@ -4,8 +4,9 @@
  */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { createWriteStream, existsSync } from 'node:fs'
+import { mkdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { ATTACHMENT_LIMITS, ProtocolError, type InputAttachment } from '@anywhereai/protocol'
@@ -14,7 +15,7 @@ import type { LocalAttachment } from './adapters/types.ts'
 const execFileAsync = promisify(execFile)
 const MAX_BASE64_IMAGE_BYTES = ATTACHMENT_LIMITS.maxImageBytes
 const COMPRESS_TARGET_IMAGE_BYTES = 5 * 1024 * 1024
-const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10_000
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000
 const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 export interface RemoteAttachmentStager {
@@ -205,11 +206,10 @@ export class AttachmentCache {
             throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'attachment exceeds maximum allowed size', { id: att.id })
           }
         }
-        data = await this.readBounded(res, att.id)
         await mkdir(join(dest, '..'), { recursive: true })
         const tmp = `${dest}.tmp-${randomBytes(6).toString('hex')}`
         try {
-          await writeFile(tmp, data, { mode: 0o600 })
+          await this.streamToFile(res, tmp, att.id)
           await rename(tmp, dest)
         } catch (e) {
           await unlink(tmp).catch(() => undefined)
@@ -265,18 +265,36 @@ export class AttachmentCache {
     await this.remoteStager?.cleanupSession?.(sessionId)
   }
 
-  private async readBounded(res: Response, id: string): Promise<Buffer> {
-    if (!res.body) return Buffer.alloc(0)
-    const chunks: Buffer[] = []
-    let total = 0
-    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-      const b = Buffer.from(chunk)
-      total += b.length
-      if (total > this.maxBytes) {
-        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'attachment exceeds maximum allowed size', { id })
-      }
-      chunks.push(b)
+  private async streamToFile(res: Response, tmpPath: string, id: string): Promise<number> {
+    const ws = createWriteStream(tmpPath, { mode: 0o600 })
+    let closed = false
+    const destroyWs = () => {
+      if (closed) return
+      closed = true
+      try { ws.destroy() } catch { /* ignore */ }
     }
-    return Buffer.concat(chunks, total)
+    try {
+      let total = 0
+      if (res.body) {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          const b = Buffer.from(chunk)
+          total += b.length
+          if (total > this.maxBytes) {
+            destroyWs()
+            throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'attachment exceeds maximum allowed size', { id })
+          }
+          if (!ws.write(b)) await once(ws, 'drain')
+        }
+      }
+      closed = true
+      await new Promise<void>((resolve, reject) => {
+        ws.once('error', reject)
+        ws.end(() => resolve())
+      })
+      return total
+    } catch (e) {
+      destroyWs()
+      throw e
+    }
   }
 }

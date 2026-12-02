@@ -15,7 +15,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Code2, Download, Eye, EyeOff, FolderSearch, ListCollapse, ListFilter, Loader2, PackageCheck } from 'lucide-react'
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import { browserAvailable } from '../../lib/browserNative'
+import { openDownloadedFile, revealDownloadedFile } from '../../lib/native'
 import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
 import { baseName } from './model'
@@ -28,6 +30,7 @@ import { errText } from '../live/errors'
 import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
 import { fetchSessionFileBytes } from './viewers/fileLoader'
 import { RichFilePreview } from './viewers/RichFilePreview'
+import type { BinaryDownloadState } from './viewers/BinaryViewer'
 import { dirnameOfPath, resolveChatFilePath } from '../chat/fileLinks'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import { imageMimeFromPath } from '../../pages/docs/docMedia'
@@ -108,17 +111,46 @@ interface TreeRow {
 /** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
 export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: InspectorStore; file: OpenFile; hideBack?: boolean }) {
   const t = useT()
+  const { toast } = useStore()
   const fileKey = openFileKey(file)
   const classified = useMemo(() => classifyFileKind(file.path, file.mimeType), [file.path, file.mimeType])
   const effectiveKind = file.viewerKind ?? classified.kind
   const canToggleSource = hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0
   const isBinary = isBinaryViewerKind(effectiveKind)
   const sizeText = file.byteSize !== undefined && file.byteSize > 0 ? formatFileBytes(file.byteSize) : ''
+  const [downloadState, setDownloadState] = useState<BinaryDownloadState>({ busy: false })
   const [viewMode, setViewMode] = useState<FilePreviewMode>(() => {
     const saved = readSessionFileViewMode(store.cacheKey, fileKey)
     if (saved) return saved
     return file.line !== undefined && canToggleSource ? 'source' : 'preview'
   })
+
+  useEffect(() => {
+    setDownloadState({ busy: false })
+  }, [fileKey])
+
+  const handleDownload = useCallback(async () => {
+    setDownloadState({ busy: true, percent: 0 })
+    const res = await store.downloadFile(fileKey, {
+      onProgress: (p) => {
+        setDownloadState((prev) => (prev.busy ? { ...prev, percent: p.percent, received: p.received, total: p.total } : prev))
+      },
+    })
+    if (res.ok) {
+      if (res.savedPath) {
+        setDownloadState({ busy: false, percent: 100, savedPath: res.savedPath, savedName: res.name })
+        toast(t('wb.preview.downloadSaved', { name: res.name }), { tone: 'ok' })
+      } else {
+        setDownloadState({ busy: false })
+        toast(t('wb.preview.downloadStarted', { name: res.name }))
+      }
+      return
+    }
+    const reason = errText(t, res.code, res.details, res.message)
+    const fullMsg = t('wb.preview.downloadFailed', { reason })
+    setDownloadState({ busy: false, error: fullMsg })
+    toast(fullMsg, { tone: 'danger' })
+  }, [store, fileKey, toast, t])
 
   // Restore saved mode per file, or default to Source when a specific line is requested on dual-mode text.
   useEffect(() => {
@@ -241,9 +273,10 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
             className="orca-icon-btn"
             aria-label={t('wb.preview.download')}
             title={t('wb.preview.download')}
-            onClick={() => { void store.downloadFile(fileKey) }}
+            disabled={downloadState.busy}
+            onClick={() => { void handleDownload() }}
           >
-            <Download size={13} aria-hidden />
+            {downloadState.busy ? <Loader2 size={13} className="cx-spin" aria-hidden /> : <Download size={13} aria-hidden />}
           </button>
         </div>
       </div>
@@ -253,6 +286,9 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
           {file.deviceName && (
             <span className="orca-fe-size-pill" title={file.deviceId}>{file.deviceName}</span>
           )}
+          {file.attachmentId && (
+            <span className="orca-fe-size-pill" title={file.attachmentId}>{t('wb.preview.hubHosted')}</span>
+          )}
           <span className="orca-fe-preview-path" title={file.path}>
             {file.path}
             {file.line !== undefined ? `:${file.line}` : ''}
@@ -261,6 +297,11 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
         </div>
         {file.description && (
           <p className="orca-fe-preview-desc">{file.description}</p>
+        )}
+        {downloadState.error && !isBinary && !file.tooLarge && (
+          <p className="orca-fe-preview-err" role="alert" data-testid="file-download-error">
+            {downloadState.error}
+          </p>
         )}
         {file.error && !hasRenderablePayload && (
           <p className="orca-fe-preview-err" role="alert">
@@ -287,7 +328,10 @@ export function OrcaFilePreviewPane({ store, file, hideBack = false }: { store: 
               truncated={file.truncated}
               line={file.line}
               viewMode={viewMode}
-              onDownload={() => { void store.downloadFile(fileKey) }}
+              downloadState={downloadState}
+              onDownload={() => { void handleDownload() }}
+              onRevealDownloaded={downloadState.savedPath ? () => { void revealDownloadedFile(downloadState.savedPath!) } : undefined}
+              onOpenDownloaded={downloadState.savedPath ? () => { void openDownloadedFile(downloadState.savedPath!) } : undefined}
               onOpenLinkedFile={(req) => store.openFile({
                 ...req,
                 ...(file.deviceId ? { deviceId: file.deviceId } : {}),

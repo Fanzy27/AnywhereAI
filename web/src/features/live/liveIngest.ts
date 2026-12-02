@@ -9,6 +9,7 @@
 import { clientStream, type ClientFrame, type ClientStreamState } from '../../lib/api/clientStream'
 import { getHub, hubKey, onHubChange } from '../../lib/api/hub'
 import { refreshOpenSessions, storeApplyFrame, storeClear, storeMarkAllStale } from './sessionStore'
+import { patchCachedSessionLifecycle, patchCachedSessionMeta } from './useLive'
 import { docSync } from './docSync'
 
 let installed = false
@@ -26,6 +27,13 @@ function onFrame(frame: ClientFrame): void {
     void docSync.receiveWrite(e.path, e.revision, e.changesetId)
   }
   storeApplyFrame(hk, sessionId, msg)
+  // Keep the global sessions list cache live on EVERY tab (Home / Inbox / Docs / Chat) and during background-resume
+  // SSE delta replay, even before the user navigates back into the Chat page.
+  if (msg.type === 'meta') {
+    patchCachedSessionMeta(hk, msg.session)
+  } else if (msg.type === 'event') {
+    patchCachedSessionLifecycle(hk, msg.event)
+  }
 }
 
 /** Idempotent: installs the frame/state subscription and starts the mux. No-op without a hub. */
@@ -39,8 +47,12 @@ export function installLiveIngest(): void {
       const hub = getHub()
       if (hub && state === 'live' && lastState !== 'live') {
         const hk = hubKey(hub)
-        storeMarkAllStale(hk)
-        refreshOpenSessions(hk)
+        // When SSE reconnected with a valid replay cursor (`?after=`), Postgres replay streams all missed frames
+        // directly to `onFrame`; only mark stale & refetch snapshots on cursor-less connects or explicit `reset`.
+        if (!stream.lastConnectUsedCursor) {
+          storeMarkAllStale(hk)
+          refreshOpenSessions(hk)
+        }
       }
       lastState = state
     }),

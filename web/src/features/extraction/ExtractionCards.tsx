@@ -33,7 +33,7 @@ import { openFileKey } from '../inspector/useInspector'
 import { fetchDeviceImageBlobUrl } from '../inspector/viewers/fileLoader'
 import { docSync } from '../live/docSync'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
-import { errText } from '../live/errors'
+import { errText, formatBytes } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import { Rich } from '../orca-chat/OrcaRichText'
 import { docPathFromHref, workerSessionFromHref } from '../chat/wikilinks'
@@ -1532,14 +1532,20 @@ export function AcceptanceCard({
                 )
               })}
               {linkedFiles.map((f) => {
-                const dev = deviceById.get(f.deviceId)
-                const devName = f.deviceName ?? dev?.name ?? f.deviceId
-                const devOnline = dev ? dev.state !== 'offline' : true
-                const fileKey = openFileKey({ path: f.path, deviceId: f.deviceId })
+                const dev = f.deviceId ? deviceById.get(f.deviceId) : undefined
+                const devName = f.deviceId ? (f.deviceName ?? dev?.name ?? f.deviceId) : t('wb.preview.hubHosted')
+                const hasHubCopy = Boolean(f.attachmentId)
+                const devOnline = hasHubCopy || (dev ? dev.state !== 'offline' : true)
+                const displayPath = f.path || f.name || f.attachmentId || 'file'
+                const fileKey = openFileKey({ path: displayPath, deviceId: f.deviceId, attachmentId: f.attachmentId })
                 const isOpen = activeFileKey === fileKey
-                const label = f.title?.trim() || baseName(f.path)
+                const label = f.title?.trim() || f.name?.trim() || baseName(displayPath)
+                const sizeLabel = f.size !== undefined && f.size > 0 ? formatBytes(f.size) : undefined
                 const tip = [
-                  `${devName}${!devOnline ? ` (${t('inbox.extract.acceptance.deviceOffline')})` : ''} · ${f.path}`,
+                  f.deviceId && f.path
+                    ? `${devName}${!devOnline ? ` (${t('inbox.extract.acceptance.deviceOffline')})` : ''} · ${f.path}`
+                    : `${t('wb.preview.hubHosted')} · ${label}`,
+                  sizeLabel,
                   f.description?.trim(),
                 ].filter(Boolean).join('\n')
                 return (
@@ -1547,15 +1553,17 @@ export function AcceptanceCard({
                     key={fileKey}
                     type="button"
                     data-testid="acceptance-file-item"
-                    data-file-path={f.path}
-                    data-device-id={f.deviceId}
+                    data-file-path={f.path || undefined}
+                    data-device-id={f.deviceId || undefined}
+                    data-attachment-id={f.attachmentId || undefined}
                     aria-current={isOpen ? 'true' : undefined}
                     title={tip}
                     className={cx('ext-acc-att-chip', isOpen && 'is-active', !devOnline && 'is-offline')}
-                    onClick={() => onOpenFile?.({ ...f, deviceName: devName })}
+                    onClick={() => onOpenFile?.({ ...f, ...(f.deviceId ? { deviceName: devName } : {}) })}
                   >
-                    <FileTypeIcon name={baseName(f.path)} size={14} />
+                    <FileTypeIcon name={baseName(displayPath)} size={14} />
                     <span className="ext-acc-att-label">{label}</span>
+                    {sizeLabel && <span className="ext-acc-att-size">{sizeLabel}</span>}
                     {!devOnline && <span className="ext-acc-off-dot" title={t('inbox.extract.acceptance.deviceOffline')} aria-hidden />}
                   </button>
                 )

@@ -81,6 +81,8 @@ export function PhoneChatList({
   onCreateProject,
   onPickProject,
   onPickProjectKeeper,
+  onPrefetchSession,
+  onPrefetchAgent,
   initialKeepersExpanded,
 }: {
   agents: Agent[]; sessions: Session[]; allSessions?: readonly Session[]; unread: Record<string, boolean>; previews: Record<string, string>
@@ -101,6 +103,8 @@ export function PhoneChatList({
   onCreateProject?: () => void
   onPickProject?: (projectId: string) => void
   onPickProjectKeeper?: (entry: ProjectKeeperEntry) => void
+  onPrefetchSession?: (sessionId: string) => void
+  onPrefetchAgent?: (agent: Agent) => void
   initialKeepersExpanded?: boolean
 }) {
   const t = useT(); const lang = useLang(); const { devices } = useStore()
@@ -165,7 +169,7 @@ export function PhoneChatList({
     const isRunning = !offline && runningAgent(a)
     const isWaiting = !offline && waitingAgent(a)
     return (
-      <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onClick={() => onPickAgent(a)}
+      <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onPointerDown={() => onPrefetchAgent?.(a)} onClick={() => onPickAgent(a)}
         aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}`}>
         <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
           <AgentGlyph agent={a} size={24} />
@@ -238,6 +242,7 @@ export function PhoneChatList({
               className="ph-agent ph-agent-keeper"
               data-project-keeper={project.id}
               data-running={isRunning ? 'true' : undefined}
+              onPointerDown={() => { if (sessionId) onPrefetchSession?.(sessionId); else if (botAgent) onPrefetchAgent?.(botAgent) }}
               onClick={() => {
                 if (onPickProjectKeeper) onPickProjectKeeper(entry)
                 else if (sessionId) onPick(sessionId)
@@ -315,6 +320,7 @@ export function PhoneChatList({
                   type="button"
                   className={cx('ph-running-chip', item.monitoring && 'is-monitoring')}
                   data-running-session={item.sessionId}
+                  onPointerDown={() => onPrefetchSession?.(item.sessionId)}
                   onClick={() => onPick(item.sessionId)}
                 >
                   <span className={cx('ph-running-chip-ic', agentTone(item.agent))} aria-hidden>
@@ -478,7 +484,7 @@ export function PhoneChatList({
             : metaLabel
           return (
             <li key={s.id}>
-              <button type="button" className={cx('ph-session chat-session-item', running && 'is-running', waiting && !running && 'is-waiting')} data-session={s.id} onClick={() => onPick(s.id)}>
+              <button type="button" className={cx('ph-session chat-session-item', running && 'is-running', waiting && !running && 'is-waiting')} data-session={s.id} onPointerDown={() => onPrefetchSession?.(s.id)} onClick={() => onPick(s.id)}>
                 <span className={cx('ph-session-icon', agentTone(a), running && 'is-running')}>
                   <AgentGlyph agent={a} size={18} />
                   {running && <span className="ph-live-corner" aria-hidden />}
@@ -548,6 +554,7 @@ export function PhoneProjectDetail({
   deviceOnline,
   onBack,
   onPickSession,
+  onPrefetchSession,
   onOpenBot,
   onNewSession,
   onEditProject,
@@ -564,6 +571,7 @@ export function PhoneProjectDetail({
   deviceOnline: boolean
   onBack: () => void
   onPickSession: (sessionId: string) => void
+  onPrefetchSession?: (sessionId: string) => void
   onOpenBot: () => void
   onNewSession: () => void
   onEditProject: () => void
@@ -622,7 +630,7 @@ export function PhoneProjectDetail({
 
       <div className="ph-proj-body">
         {project.hasBot ? (
-          <div className={cx('ph-proj-bot-card', botRunning && 'is-running')} aria-label={t('projects.sidebar.keeper')} onClick={onOpenBot}>
+          <div className={cx('ph-proj-bot-card', botRunning && 'is-running')} aria-label={t('projects.sidebar.keeper')} onPointerDown={() => { if (botSession?.id) onPrefetchSession?.(botSession.id) }} onClick={onOpenBot}>
             <div className="ph-proj-bot-head">
               <div className="ph-proj-bot-who">
                 <BotAvatar agent={botAgent ?? { kind: 'server-bot', name: project.name }} size={22} />
@@ -663,7 +671,7 @@ export function PhoneProjectDetail({
                 : (a?.name || '')
               return (
                 <li key={s.id}>
-                  <button type="button" className={cx('ph-proj-sess-row', running && 'is-running')} onClick={() => onPickSession(s.id)}>
+                  <button type="button" className={cx('ph-proj-sess-row', running && 'is-running')} onPointerDown={() => onPrefetchSession?.(s.id)} onClick={() => onPickSession(s.id)}>
                     <span className="ph-proj-sess-dot" aria-hidden>
                       {waiting
                         ? <span className="ph-dot-terra" />

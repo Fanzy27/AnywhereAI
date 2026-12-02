@@ -1,7 +1,7 @@
 // Runtime policy for Managed Project Bots (项目管家).
 // A Project Bot acts as a lightweight Router + project collaborator with full native filesystem read/write access on the
 // host machine (`danger-full-access`, with Vault Markdown edits synchronously validated/synced by `vault-observer.mjs`),
-// `ask_user`, its 16 canonical granted `mcp__anywhere__*` tools (including `device_list` / `device_call` for project &
+// `ask_user`, its 17 canonical granted `mcp__anywhere__*` tools (including `device_list` / `device_call` for project &
 // host devices), and explicitly bound third-party user MCP tools.
 // Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools remain denied via
 // `policy-core.mjs` (`tools.restrict({ allow })`, `llm/stream`, `system-prompt/assemble`, and `tools/pre-execute`).
@@ -35,6 +35,7 @@ export const PROJECT_BOT_MCP_TOOLS = new Set([
   'mcp__anywhere__proposal_create',
   'mcp__anywhere__review_request',
   'mcp__anywhere__inbox_request',
+  'mcp__anywhere__todo_add',
   'mcp__anywhere__project_status_update',
   'mcp__anywhere__project_escalate',
 ])
@@ -53,7 +54,7 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 ])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 16 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 17 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export function isProjectBotToolAllowed(name, opts) {
   if (typeof name !== 'string' || name === '') return false
@@ -88,7 +89,7 @@ const agentStates = new WeakMap()
 
 /**
  * Configure one Project Bot agent scope with full native host filesystem read/write (`danger-full-access`), `ask_user`,
- * its 16 canonical `mcp__anywhere__*` tools, and explicitly bound third-party user MCP tools approved by `isUserMcpTool`.
+ * its 17 canonical `mcp__anywhere__*` tools, and explicitly bound third-party user MCP tools approved by `isUserMcpTool`.
  * Idempotent per agent instance; live updates to `docPath`, `configDocPath`, `contractText`, or `isUserMcpTool` refresh
  * enforcement and prompt sections without stacking listeners.
  */

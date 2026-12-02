@@ -8,7 +8,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
-  ProtocolError, LIMITS, ATTACHMENT_LIMITS, FILE_CHUNK_MAX_BYTES, Id, tierAtLeast, isRetryable, TaskStateSchema,
+  ProtocolError, LIMITS, ATTACHMENT_LIMITS, FILE_CHUNK_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, Id, tierAtLeast, isRetryable, TaskStateSchema,
   CHIEF_TOOL_NAMES, CUSTOM_BOT_DEFAULT_TOOL_NAMES, PROJECT_BOT_TOOLS,
   deliveryCapabilitiesOf, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
   type ToolDecl, type ErrorCode, type InputAttachment,
@@ -356,6 +356,11 @@ function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
     }
     normalizeDeviceInItems('files')
     normalizeDeviceInItems('images')
+  } else if (name === 'todo_add') {
+    moveAlias('text', 'title')
+    moveAlias('prio', 'priority')
+    moveAlias('acceptance', 'done_when')
+    moveAlias('doc_path', 'path')
   } else if (name === 'proposal_create') {
     if (a['target'] && typeof a['target'] === 'object' && !Array.isArray(a['target'])) {
       const t = { ...(a['target'] as Record<string, unknown>) }
@@ -379,6 +384,33 @@ function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
       }
       delete a['writes']
     }
+  } else if (name === 'watcher') {
+    const cfgAliases: Record<string, string> = {
+      code: 'code', url: 'url', json_path: 'jsonPath', jsonPath: 'jsonPath',
+      op: 'op', threshold: 'threshold', regex: 'regex', flags: 'flags',
+      capture_group: 'captureGroup', captureGroup: 'captureGroup',
+      min_number: 'minNumber', minNumber: 'minNumber',
+      max_number: 'maxNumber', maxNumber: 'maxNumber',
+      params: 'params', allowed_hosts: 'allowedHosts', allowedHosts: 'allowedHosts',
+      wake_prompt: 'wakePrompt', wakePrompt: 'wakePrompt',
+    }
+    const baseCfg = (a['config'] && typeof a['config'] === 'object' && !Array.isArray(a['config']))
+      ? { ...(a['config'] as Record<string, unknown>) }
+      : {}
+    let touched = false
+    for (const [k, targetKey] of Object.entries(cfgAliases)) {
+      if (a[k] !== undefined) {
+        if (baseCfg[targetKey] === undefined) baseCfg[targetKey] = a[k]
+        delete a[k]
+        touched = true
+      }
+      if (k !== targetKey && baseCfg[k] !== undefined) {
+        if (baseCfg[targetKey] === undefined) baseCfg[targetKey] = baseCfg[k]
+        delete baseCfg[k]
+        touched = true
+      }
+    }
+    if (touched || a['config'] !== undefined) a['config'] = baseCfg
   }
   return a
 }
@@ -410,12 +442,15 @@ const CardFilesSchema = z.array(z.union([
   z.string().trim().min(1).max(4_000),
   z.object({
     device: Id.optional(),
-    path: z.string().trim().min(1).max(4_000),
+    path: z.string().trim().min(1).max(4_000).optional(),
+    attachment_id: Id.optional(),
+    name: z.string().trim().min(1).max(500).optional(),
     title: z.string().trim().max(200).optional(),
     description: z.string().trim().max(500).optional(),
     mime_type: z.string().trim().max(120).optional(),
+    stage_to_hub: z.boolean().optional(),
   }).strict(),
-])).max(30).optional().describe('Deliverable/reference files on paired devices (reports/PDF/CSV/HTML; never source code)')
+])).max(30).optional().describe('Deliverable/reference files on paired devices or Hub attachments (reports/PDF/CSV/HTML/installers <=100 MiB; set stage_to_hub=true to cache a Hub copy under the unified attachment retention policy so downloads work even if the source device goes offline; never source code)')
 const CardLinksSchema = z.array(z.union([
   z.string().trim().min(1).max(4_000),
   z.object({ url: z.string().trim().min(1).max(4_000), title: z.string().trim().max(200).optional(), description: z.string().trim().max(500).optional() }).strict(),
@@ -531,7 +566,7 @@ export class ToolRouter {
           ...BypassProjectBotPick,
           request_id: RequestId.optional().describe('Idempotency key (required when delivering a message)'),
         }), (c, a) => this.agentSendEntry(c, a)),
-      t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running agent session WITHOUT interrupting, queuing, or taking a write lease. Always prefer agent_ask over agent_send for explanations, status, or read-only checks. Worker sessions are refused.', 'read',
+      t('agent_ask', 'Read-only side-channel question (旁路提问) to an existing/running agent session WITHOUT interrupting, queuing, or taking a write lease. Always prefer agent_ask over agent_send for explanations, status, or read-only checks. Worker sessions are refused. IMPORTANT: ALWAYS inspect `model_asked` / `mode_used` / `degraded` in the result. When `model_asked === false` (`mode_used === "digest"`), NO model was asked and only historical completed-turn digest entries were returned (in-flight work is NOT visible); you MUST explicitly tell the user that side-ask degraded to historical digest (with `degradation_reason`) and NEVER paraphrase digest entries as a live answer from the target agent.', 'read',
         z.object({
           ...Opt,
           session: Id.optional(),
@@ -594,6 +629,20 @@ export class ToolRouter {
           images: CardImagesSchema,
           request_id: RequestId.optional(),
         }), (c, a) => this.inboxRequest(c, a)),
+      t('todo_add', 'Create a Vault todo with a system-assigned td_* ID (or backfill a missing td_* ID onto a matching open unnumbered todo line in place) so review_request(todo="td_xxx") can auto-complete it on user acceptance. Project Bots write only inside their own project; Chief may target inbox/tasks, non-managed docs, or Plain Projects (Managed Projects still require project_dispatch).', 'act',
+        z.object({
+          text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended)'),
+          project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots; Plain Projects only for Chief)'),
+          doc_path: z.string().trim().min(1).max(400).optional().describe('Vault doc path without .md (defaults to project doc or inbox/tasks)'),
+          due: z.string().trim().min(1).max(40).optional().describe('YYYY-MM-DD due date'),
+          prio: z.enum(['high', 'medium', 'low']).optional(),
+          notes: z.string().max(10_000).optional().describe('Detailed requirements written to companion detail doc'),
+          acceptance: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable acceptance criteria written to companion detail doc'),
+          links: z.array(z.string().trim().min(1).max(400)).max(20).optional().describe('Related Vault doc paths or URLs'),
+          detail_doc: z.string().trim().min(1).max(400).optional().describe('Existing Vault detail doc path (without .md) to link instead of creating a new one'),
+          create_detail: z.boolean().optional(),
+          request_id: RequestId.optional(),
+        }), (c, a) => this.todoAddCall(c, a)),
       t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when content changes.`, 'read',
         z.object({}), (c) => this.board(c)),
       t('device_list', 'List accessible paired devices (for Project Bots: bound project device and host device) with online state, presence, agents, and every declared device tool (e.g. fs.list/fs.read/fs.write with tier).', 'read',
@@ -913,7 +962,7 @@ export class ToolRouter {
             apply: z.boolean().default(true).describe('true commits directly to Vault; false creates an Inbox approval card'),
           }).optional().describe('Optional atomic todo creation when outcome="todo"'),
         }), (c, a) => this.candidateResolveCall(c, a)),
-      t('reminder', 'Manage durable time-based reminders (notifies desktop & phone app when due). action="list" (read-only, available to Chief & Reporter), "create" (requires title + at ISO8601 or in_minutes), or "cancel" (requires id).', 'act',
+      t('reminder', 'Manage durable one-time reminders (notifies desktop & phone app when due). action="list" (read-only, available to Chief & Reporter), "create" (requires title + at ISO8601 or in_minutes), or "cancel" (requires id).', 'act',
         z.object({
           action: z.enum(['list', 'create', 'cancel']),
           title: z.string().min(1).max(500).optional(),
@@ -924,6 +973,41 @@ export class ToolRouter {
           status: z.enum(['pending', 'fired', 'cancelled']).optional().describe('Filter for action="list"'),
           limit: z.number().int().min(1).max(100).default(50),
         }), (c, a) => this.reminderCall(c, a)),
+      t('schedule', 'Chief-only: recurring tasks (every N min/hours, daily HH:MM, weekly, cron). See skill `scheduled-wake`.', 'act',
+        z.object({
+          action: z.enum(['list', 'create', 'update', 'pause', 'resume', 'delete', 'preview']),
+          id: z.string().min(3).max(100).optional(),
+          name: z.string().min(1).max(200).optional(),
+          text: z.string().max(4_000).optional(),
+          every_minutes: z.number().int().min(1).max(10_080).optional(),
+          every_hours: z.number().int().min(1).max(168).optional(),
+          time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+          repeat: z.enum(['daily', 'weekly', 'once', 'interval']).optional(),
+          weekdays: z.array(z.number().int().min(0).max(7)).min(1).max(7).optional(),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+          cron: z.string().min(1).max(120).optional(),
+          enabled: z.boolean().optional(),
+          quiet: z.boolean().optional(),
+          priority: z.number().int().min(0).max(100).optional(),
+        }), (c, a) => this.scheduleCall(c, a)),
+      t('watcher', 'Chief-only: server-hosted read-only conditional self-wake watchers (script/json_threshold/regex_match/trigger_only). Load skill `scheduled-wake` first.', 'act',
+        z.object({
+          action: z.enum(['list', 'create', 'update', 'pause', 'resume', 'delete', 'run', 'runs']),
+          id: z.string().min(3).max(100).optional(),
+          name: z.string().min(1).max(200).optional(),
+          evaluator_kind: z.enum(['script', 'json_threshold', 'regex_match', 'trigger_only']).optional(),
+          every_minutes: z.number().int().min(1).max(10_080).optional(),
+          cooldown_minutes: z.number().int().min(1).max(10_080).optional(),
+          max_wakes_per_day: z.number().int().min(1).max(24).optional(),
+          target_agent_id: z.string().min(1).max(120).nullable().optional(),
+          priority: z.number().int().min(0).max(100).optional(),
+          quiet_bypass: z.boolean().optional(),
+          enabled: z.boolean().optional(),
+          config: z.record(z.string(), z.unknown()).optional(),
+          issue_trigger_token: z.boolean().optional(),
+          dry_run: z.boolean().optional(),
+          limit: z.number().int().min(1).max(100).optional(),
+        }), (c, a) => this.watcherCall(c, a)),
       t('notify_anywhere', 'Send a short one-way note to your configured supervisor (default: built-in Chief Anywhere, or the supervisor configured in bots/org.md). Bounded and rate-limited.', 'act',
         z.object({ kind: z.enum(['note', 'question', 'blocker', 'done']), subject: z.string().min(1).max(200), text: z.string().min(1).max(2_000), refs: z.array(z.record(z.string(), z.unknown())).max(10).default([]) }), async (c, a) => {
           const from = this.callerAgentIdOf(c) ?? 'anywhere'
@@ -1134,7 +1218,7 @@ export class ToolRouter {
       return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
     }
 
-    if (info.name === 'project_board' || info.name === 'session_list' || info.name === 'project_status_update' || info.name === 'review_request' || info.name === 'inbox_request') {
+    if (info.name === 'project_board' || info.name === 'session_list' || info.name === 'project_status_update' || info.name === 'review_request' || info.name === 'inbox_request' || info.name === 'todo_add') {
       setPropDefault(props, 'project', scope.projectId, `(locked to ${scope.projectId})`)
       return { ...info, inputSchema: schema }
     }
@@ -1169,7 +1253,7 @@ export class ToolRouter {
   }
 
   /** Tools visible to this caller (strict per-role whitelists):
-   * - Built-in Chief (no agentId, no subordinate callerBotId): `CHIEF_TOOL_SET` (24 tools; excludes worker-only tools).
+   * - Built-in Chief (no agentId, no subordinate callerBotId): `CHIEF_TOOL_SET` (25 tools; excludes worker-only tools).
    * - Custom subordinate Bot (via `x-anywhere-bot-id`): `CUSTOM_BOT_DEFAULT_TOOL_SET` (11 tools + conditional `project_dispatch`).
    * - Bound Bot (Monitor / Reporter / Project Bot): explicit `agent_tool_policies` rows (fail closed). */
   async listFor(principal: Principal, meta?: ToolCallMeta): Promise<ToolInfo[]> {
@@ -2882,6 +2966,208 @@ export class ToolRouter {
     return { ok: true, reminder: { id: r.id, status: r.status } }
   }
 
+  private async scheduleCall(c: Ctx, a: {
+    action: 'list' | 'create' | 'update' | 'pause' | 'resume' | 'delete' | 'preview'
+    id?: string; name?: string; text?: string
+    every_minutes?: number; every_hours?: number
+    time?: string; repeat?: 'daily' | 'weekly' | 'once' | 'interval'; weekdays?: number[]; date?: string; cron?: string
+    enabled?: boolean; quiet?: boolean; priority?: number
+  }): Promise<Record<string, unknown>> {
+    this.assertChiefOnly(c.principal, 'schedule', c)
+    if (!this.hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'schedule rules are not configured')
+    const tz = (await this.hub.proactivity?.get().catch(() => undefined))?.timezone ?? 'Asia/Shanghai'
+
+    const formatRule = (r: Awaited<ReturnType<NonNullable<Hub['rules']>['list']>>[number]) => ({
+      id: r.id,
+      name: r.name,
+      enabled: r.enabled,
+      trigger_kind: r.triggerKind,
+      condition: r.condition,
+      text: r.action.text ?? '',
+      priority: r.priority,
+      quiet: r.quiet,
+      last_fired_at: r.lastFiredAt,
+      created_at: r.createdAt,
+      updated_at: r.updatedAt,
+    })
+
+    if (a.action === 'list') {
+      const all = await this.hub.rules.list()
+      const schedules = all.filter((r) => r.triggerKind === 'schedule')
+      const previews = await this.hub.rules.preview(undefined, { timezone: tz })
+      const previewById = new Map(previews.map((p) => [p.ruleId, p]))
+      return {
+        timezone: tz,
+        schedules: schedules.map((r) => {
+          const p = previewById.get(r.id)
+          return { ...formatRule(r), next_at: p?.nextAt ?? null, next_local: p?.nextLocal ?? null, explanation: p?.explanation ?? '' }
+        }),
+      }
+    }
+    if (a.action === 'preview') {
+      const previews = await this.hub.rules.preview(a.id, { timezone: tz })
+      return { timezone: tz, previews }
+    }
+
+    const buildCondition = (): Record<string, unknown> | undefined => {
+      const mins = a.every_minutes !== undefined ? a.every_minutes : (a.every_hours !== undefined ? a.every_hours * 60 : undefined)
+      if (a.every_minutes !== undefined && a.every_hours !== undefined) {
+        throw new ProtocolError('E_VALIDATION', 'specify either every_minutes or every_hours, not both')
+      }
+      const hasAny = mins !== undefined || a.time !== undefined || a.cron !== undefined || a.repeat !== undefined || a.weekdays !== undefined || a.date !== undefined
+      if (!hasAny) return undefined
+      if (mins !== undefined) return { everyMinutes: mins, repeat: 'interval' }
+      if (a.cron !== undefined) return { cron: a.cron }
+      return {
+        ...(a.time !== undefined ? { time: a.time } : {}),
+        ...(a.repeat !== undefined ? { repeat: a.repeat } : {}),
+        ...(a.weekdays !== undefined ? { weekdays: a.weekdays } : {}),
+        ...(a.date !== undefined ? { date: a.date } : {}),
+      }
+    }
+
+    if (a.action === 'create') {
+      if (!a.name || a.name.trim() === '') throw new ProtocolError('E_VALIDATION', 'name is required for schedule action="create"')
+      const condition = buildCondition()
+      if (!condition) throw new ProtocolError('E_VALIDATION', 'specify every_minutes, every_hours, time, or cron for schedule action="create"')
+      const rule = await this.hub.rules.create({
+        name: a.name,
+        triggerKind: 'schedule',
+        condition: condition as never,
+        action: { kind: 'wake', ...(a.text !== undefined ? { text: a.text } : {}) },
+        enabled: a.enabled ?? true,
+        quiet: a.quiet ?? false,
+        priority: a.priority ?? 80,
+      })
+      const preview = await this.hub.rules.previewOne(rule.id, { timezone: tz })
+      return { ok: true, schedule: { ...formatRule(rule), next_at: preview.nextAt, next_local: preview.nextLocal, explanation: preview.explanation } }
+    }
+
+    if (!a.id) throw new ProtocolError('E_VALIDATION', `id is required for schedule action="${a.action}"`)
+    if (a.action === 'pause' || a.action === 'resume') {
+      const rule = await this.hub.rules.update(a.id, { enabled: a.action === 'resume' })
+      const preview = await this.hub.rules.previewOne(rule.id, { timezone: tz })
+      return { ok: true, schedule: { ...formatRule(rule), next_at: preview.nextAt, next_local: preview.nextLocal, explanation: preview.explanation } }
+    }
+    if (a.action === 'delete') {
+      const removed = await this.hub.rules.remove(a.id)
+      if (!removed) throw new ProtocolError('E_NOT_FOUND', 'schedule rule not found')
+      return { ok: true, deleted: true, id: a.id }
+    }
+    // update
+    const cur = await this.hub.rules.get(a.id)
+    if (!cur) throw new ProtocolError('E_NOT_FOUND', 'schedule rule not found')
+    const condition = buildCondition()
+    const rule = await this.hub.rules.update(a.id, {
+      ...(a.name !== undefined ? { name: a.name } : {}),
+      ...(condition !== undefined ? { condition: condition as never } : {}),
+      ...(a.text !== undefined ? { action: { kind: cur.action.kind, text: a.text } } : {}),
+      ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+      ...(a.quiet !== undefined ? { quiet: a.quiet } : {}),
+      ...(a.priority !== undefined ? { priority: a.priority } : {}),
+    })
+    const preview = await this.hub.rules.previewOne(rule.id, { timezone: tz })
+    return { ok: true, schedule: { ...formatRule(rule), next_at: preview.nextAt, next_local: preview.nextLocal, explanation: preview.explanation } }
+  }
+
+  private async watcherCall(c: Ctx, a: {
+    action: 'list' | 'create' | 'update' | 'pause' | 'resume' | 'delete' | 'run' | 'runs'
+    id?: string; name?: string; evaluator_kind?: 'script' | 'json_threshold' | 'regex_match' | 'trigger_only'
+    every_minutes?: number; cooldown_minutes?: number; max_wakes_per_day?: number
+    target_agent_id?: string | null; priority?: number; quiet_bypass?: boolean; enabled?: boolean
+    config?: Record<string, unknown>; issue_trigger_token?: boolean
+    dry_run?: boolean; limit?: number
+  }): Promise<Record<string, unknown>> {
+    this.assertChiefOnly(c.principal, 'watcher', c)
+    if (!this.hub.watchers) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'watchers are not configured')
+
+    const formatWatcher = (w: Awaited<ReturnType<NonNullable<Hub['watchers']>['list']>>[number]) => ({
+      id: w.id,
+      name: w.name,
+      enabled: w.enabled,
+      evaluator_kind: w.evaluatorKind,
+      every_minutes: w.everyMinutes,
+      cooldown_minutes: w.cooldownMinutes,
+      max_wakes_per_day: w.maxWakesPerDay,
+      target_agent_id: w.targetAgentId,
+      priority: w.priority,
+      quiet_bypass: w.quietBypass,
+      has_trigger_token: w.hasTriggerToken,
+      last_status: w.lastStatus,
+      last_checked_at: w.lastCheckedAt,
+      next_check_at: w.nextCheckAt,
+      last_woke_at: w.lastWokeAt,
+      last_summary: w.lastSummary,
+      last_error: w.lastError,
+      consecutive_failures: w.consecutiveFailures,
+      config: w.config,
+    })
+
+    if (a.action === 'list') {
+      const ws = await this.hub.watchers.list()
+      return { watchers: ws.map(formatWatcher) }
+    }
+
+    const cfgObj = a.config && Object.keys(a.config).length > 0 ? a.config : undefined
+
+    if (a.action === 'create') {
+      if (!a.name || a.name.trim() === '') throw new ProtocolError('E_VALIDATION', 'name is required for watcher action="create"')
+      if (!a.evaluator_kind) throw new ProtocolError('E_VALIDATION', 'evaluator_kind is required for watcher action="create"')
+      const created = await this.hub.watchers.create({
+        name: a.name,
+        evaluatorKind: a.evaluator_kind,
+        ...(a.every_minutes !== undefined ? { everyMinutes: a.every_minutes } : {}),
+        ...(a.cooldown_minutes !== undefined ? { cooldownMinutes: a.cooldown_minutes } : {}),
+        ...(a.max_wakes_per_day !== undefined ? { maxWakesPerDay: a.max_wakes_per_day } : {}),
+        ...(a.target_agent_id !== undefined ? { targetAgentId: a.target_agent_id } : {}),
+        ...(a.priority !== undefined ? { priority: a.priority } : {}),
+        ...(a.quiet_bypass !== undefined ? { quietBypass: a.quiet_bypass } : {}),
+        ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+        ...(a.issue_trigger_token !== undefined ? { issueTriggerToken: a.issue_trigger_token } : {}),
+        config: (cfgObj ?? {}) as never,
+        createdBy: 'chief',
+      })
+      return {
+        ok: true,
+        watcher: formatWatcher(created.watcher),
+        ...(created.triggerToken ? { trigger_token: created.triggerToken, trigger_endpoint: `/api/v1/watchers/${created.watcher.id}/trigger` } : {}),
+      }
+    }
+
+    if (!a.id) throw new ProtocolError('E_VALIDATION', `id is required for watcher action="${a.action}"`)
+    if (a.action === 'pause' || a.action === 'resume') {
+      const updated = await this.hub.watchers.update(a.id, { enabled: a.action === 'resume' })
+      return { ok: true, watcher: formatWatcher(updated.watcher) }
+    }
+    if (a.action === 'delete') {
+      const removed = await this.hub.watchers.remove(a.id)
+      if (!removed) throw new ProtocolError('E_NOT_FOUND', 'watcher not found')
+      return { ok: true, deleted: true, id: a.id }
+    }
+    if (a.action === 'run') {
+      const res = await this.hub.watchers.runNow(a.id, { dryRun: a.dry_run === true })
+      return { ok: true, watcher: formatWatcher(res.watcher), run: res.run }
+    }
+    if (a.action === 'runs') {
+      const runs = await this.hub.watchers.listRuns(a.id, a.limit ?? 20)
+      return { watcher_id: a.id, runs }
+    }
+    // update
+    const updated = await this.hub.watchers.update(a.id, {
+      ...(a.name !== undefined ? { name: a.name } : {}),
+      ...(a.evaluator_kind !== undefined ? { evaluatorKind: a.evaluator_kind } : {}),
+      ...(a.every_minutes !== undefined ? { everyMinutes: a.every_minutes } : {}),
+      ...(a.cooldown_minutes !== undefined ? { cooldownMinutes: a.cooldown_minutes } : {}),
+      ...(a.max_wakes_per_day !== undefined ? { maxWakesPerDay: a.max_wakes_per_day } : {}),
+      ...(a.target_agent_id !== undefined ? { targetAgentId: a.target_agent_id } : {}),
+      ...(a.priority !== undefined ? { priority: a.priority } : {}),
+      ...(a.quiet_bypass !== undefined ? { quietBypass: a.quiet_bypass } : {}),
+      ...(a.enabled !== undefined ? { enabled: a.enabled } : {}),
+      ...(cfgObj !== undefined ? { config: cfgObj as never } : {}),
+    })
+    return { ok: true, watcher: formatWatcher(updated.watcher) }
+  }
+
   private async packCall(c: Ctx, a: {
     action: 'list' | 'diff' | 'reset'; pack?: string; scope?: 'home' | 'guides' | 'missing' | 'all-pack-docs'
     overwrite_starter: boolean; confirm: boolean; lang: 'zh' | 'en'; request_id?: string
@@ -3118,36 +3404,15 @@ export class ToolRouter {
             deviceId: resolvedDev.id,
             sizeBytes: statRes.size,
             maxBytes: ATTACHMENT_LIMITS.maxBytes,
+            reason: 'exceeds_max_bytes',
           })
         }
 
-        const chunks: Buffer[] = []
-        let offset = 0
-        while (offset < statRes.size) {
-          const want = Math.min(FILE_CHUNK_MAX_BYTES, statRes.size - offset)
-          const chunk = await this.hub.readDeviceFileChunk(resolvedDev.id, cleanPath, offset, want)
-          const buf = Buffer.from(chunk.contentBase64, 'base64')
-          if (buf.length === 0) break
-          chunks.push(buf)
-          offset += buf.length
-          if (offset > ATTACHMENT_LIMITS.maxBytes) {
-            throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
-              path: cleanPath,
-              deviceId: resolvedDev.id,
-              maxBytes: ATTACHMENT_LIMITS.maxBytes,
-            })
-          }
-          if (chunk.eof) break
-        }
-        const data = Buffer.concat(chunks)
-        const fileName = obj.name?.trim() || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'attachment'
-        const rawMime = obj.media_type?.trim()
-        const inferredMime = rawMime || (statRes.mimeType && statRes.mimeType !== 'application/octet-stream' ? statRes.mimeType : fileMimeTypeForPath(cleanPath))
-        const saved = await store.save({
-          data,
-          name: fileName,
-          ...(inferredMime && inferredMime !== 'application/octet-stream' ? { mediaType: inferredMime } : {}),
-          createdBy: opts.actor,
+        const saved = await this.stageDeviceFileToHub(resolvedDev.id, cleanPath, {
+          stat: statRes,
+          name: obj.name?.trim(),
+          mediaType: obj.media_type?.trim(),
+          actor: opts.actor,
         })
         out.push({
           id: saved.id,
@@ -3164,6 +3429,68 @@ export class ToolRouter {
     }
 
     return out
+  }
+
+  /** Stream a regular file from a paired device directly into Hub `AttachmentStore` without buffering 100 MiB in RAM. */
+  private async stageDeviceFileToHub(
+    deviceId: string,
+    cleanPath: string,
+    opts: {
+      stat?: Awaited<ReturnType<Hub['statDeviceFile']>> | undefined
+      name?: string | undefined
+      mediaType?: string | undefined
+      actor: string
+    },
+  ) {
+    const store = this.hub.attachments
+    if (!store) {
+      throw new ProtocolError('E_CONFLICT', 'attachment storage is not enabled on this hub')
+    }
+    const statRes = opts.stat ?? await this.hub.statDeviceFile(deviceId, cleanPath)
+    if (statRes.kind !== 'file') {
+      throw new ProtocolError('E_VALIDATION', 'file path is not a regular file', { path: cleanPath, deviceId })
+    }
+    if (statRes.size <= 0) {
+      throw new ProtocolError('E_VALIDATION', 'empty file cannot be staged to hub', { path: cleanPath, deviceId })
+    }
+    if (statRes.size > ATTACHMENT_LIMITS.maxBytes) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `file exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
+        path: cleanPath,
+        deviceId,
+        sizeBytes: statRes.size,
+        maxBytes: ATTACHMENT_LIMITS.maxBytes,
+        reason: 'exceeds_max_bytes',
+      })
+    }
+    const maxRawForFrame = Math.max(4_096, Math.floor(((this.hub.cfg.AA_MAX_FRAME_BYTES - 4_096) * 3) / 4))
+    const chunkCap = Math.min(FILE_CHUNK_MAX_BYTES, maxRawForFrame)
+    const hub = this.hub
+    const stream: AsyncIterable<Uint8Array> = {
+      async *[Symbol.asyncIterator]() {
+        let offset = 0
+        while (offset < statRes.size) {
+          const want = Math.min(chunkCap, statRes.size - offset)
+          const chunk = await hub.readDeviceFileChunk(deviceId, cleanPath, offset, want)
+          if (chunk.size !== statRes.size || chunk.mtimeMs !== statRes.mtimeMs) {
+            throw new ProtocolError('E_CONFLICT', 'file changed while staging to hub', { path: cleanPath, deviceId })
+          }
+          const buf = Buffer.from(chunk.contentBase64, 'base64')
+          if (buf.length === 0) break
+          offset += buf.length
+          yield buf
+          if (chunk.eof) break
+        }
+      },
+    }
+    const fileName = opts.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'attachment'
+    const inferredMime = opts.mediaType || (statRes.mimeType && statRes.mimeType !== 'application/octet-stream' ? statRes.mimeType : fileMimeTypeForPath(cleanPath))
+    return store.saveStream({
+      stream,
+      expectedBytes: statRes.size,
+      name: fileName,
+      ...(inferredMime && inferredMime !== 'application/octet-stream' ? { mediaType: inferredMime } : {}),
+      createdBy: opts.actor,
+    })
   }
 
   private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when?: 'after_turn' | 'when_idle'; reuse_sessions?: string[]; auto_reuse_context?: boolean; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
@@ -3624,14 +3951,57 @@ export class ToolRouter {
           catch (e) {
             const code = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
             // explicit fork never degrades; auto / snapshot continue down the ladder and say so
-            if (a.mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD')) throw e
+            if (a.mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD' || code === 'E_NO_ENGINE_REF' || code === 'E_AGENT_UNAVAILABLE')) throw e
             tried.push({ mode: m, code, message: e instanceof ProtocolError ? e.message : 'failed' })
           }
         }
         if (!answered) throw new ProtocolError('E_FORK_UNSUPPORTED', 'no ask mode available', { available })
-        const res = { ...answered, ...(tried.length > 0 ? { tried, downgraded_from: tried[0]?.mode } : {}), requested_mode: a.mode, available_modes: available, device: this.receipt(dev, sess.device_id), session_id: sess.id, ledger_id: intent }
-        await this.d.ledger.outcome(lc, 'answered', intent, `mode_used=${String(answered['mode_used'])}`, {
-          mode_used: answered['mode_used'] as JsonValue, based_on: answered['based_on'] as JsonValue, answer: typeof answered['answer'] === 'string' ? ledgerText(answered['answer'] as string, 600) : null, tried: tried as unknown as JsonValue })
+        const modeUsed = String(answered['mode_used'])
+        const modelAsked = modeUsed !== 'digest'
+        const degraded = (!modelAsked && a.mode !== 'digest') || tried.length > 0
+        const degradationReason = !degraded
+          ? null
+          : tried.some((x) => x.code === 'E_DEVICE_OFFLINE')
+            ? 'device_offline'
+            : tried.some((x) => x.code === 'E_ASK_TIMEOUT')
+              ? 'timeout'
+              : tried.length > 0
+                ? 'fork_failed'
+                : 'agent_unsupported'
+        const degradationNotice = !degraded
+          ? null
+          : !modelAsked
+            ? (degradationReason === 'device_offline'
+                ? '已降级为只读历史摘要（未向目标模型提问，原因：目标设备当前离线）。严禁将摘要当成目标会话的实时答复转述，回复中必须明确标出已降级。'
+                : degradationReason === 'timeout'
+                  ? '已降级为只读历史摘要（未向目标模型提问，原因：实时旁路提问超时）。严禁将摘要当成目标会话的实时答复转述，回复中必须明确标出已降级。'
+                  : degradationReason === 'fork_failed'
+                    ? '已降级为只读历史摘要（未向目标模型提问，原因：实时旁路调用失败）。严禁将摘要当成目标会话的实时答复转述，回复中必须明确标出已降级。'
+                    : '已降级为只读历史摘要（未向目标模型提问，原因：该执行器不支持真旁路问答）。严禁将摘要当成目标会话的实时答复转述，回复中必须明确标出已降级。')
+            : '原分叉旁路失败，已回退到无工具快照模式并向模型提问（不含进行中工作）。'
+        const res = {
+          ...answered,
+          model_asked: modelAsked,
+          degraded,
+          degradation_reason: degradationReason,
+          degradation_notice: degradationNotice,
+          ...(tried.length > 0 ? { tried, downgraded_from: tried[0]?.mode } : {}),
+          requested_mode: a.mode,
+          available_modes: available,
+          agent_id: sess.agent_id,
+          device: this.receipt(dev, sess.device_id),
+          session_id: sess.id,
+          ledger_id: intent,
+        }
+        await this.d.ledger.outcome(lc, 'answered', intent, `mode_used=${modeUsed}${degraded ? ` degraded=${String(degradationReason)}` : ''}`, {
+          mode_used: modeUsed,
+          model_asked: modelAsked,
+          degraded,
+          degradation_reason: degradationReason,
+          based_on: answered['based_on'] as JsonValue,
+          answer: typeof answered['answer'] === 'string' ? ledgerText(answered['answer'] as string, 600) : null,
+          tried: tried as unknown as JsonValue,
+        })
         return res
       } catch (e) {
         await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error', { code: e instanceof ProtocolError ? e.code : 'E_INTERNAL' }).catch(() => undefined)
@@ -3644,15 +4014,15 @@ export class ToolRouter {
     const dev = s.device_id as string
     const timeoutMs = a.timeout_s * 1_000
     try {
-      let forkRef: string | undefined
-      if (mode === 'fork') forkRef = (await this.hub.callDevice(dev, 'node.session.fork', { sessionId: s.id, boundary: a.fork_point, writes: false }, 15_000)).forkRef
+      // Delegate ephemeral fork / snapshot creation & cleanup atomically to `node.session.ask` so we never leak a
+      // persisted `node.session.fork` thread before `askSide()` creates its own ephemeral read-only fork.
       const r = await this.hub.callDevice(dev, 'node.session.ask', {
-        sessionId: s.id, ...(forkRef ? { forkRef } : {}), question: a.question, mode, timeoutMs: Math.max(1_000, timeoutMs), maxReplyChars: a.max_reply_chars, allowTools: a.allow_tools,
+        sessionId: s.id, question: a.question, mode, timeoutMs: Math.max(1_000, timeoutMs), maxReplyChars: a.max_reply_chars, allowTools: a.allow_tools,
       }, timeoutMs + 5_000)
       return {
-        answer: truncateText(scrubText(r.answer).text, a.max_reply_chars), answer_kind: 'model_answer', mode_used: r.modeUsed, fork_id: r.forkRef ?? forkRef ?? null,
+        answer: truncateText(scrubText(r.answer).text, a.max_reply_chars), answer_kind: 'model_answer', mode_used: r.modeUsed, fork_id: r.forkRef ?? null,
         based_on: snake(r.basedOn), cost: null,
-        disclaimer: r.modeUsed === 'fork' ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.' : 'Answered from a snapshot at the last completed turn boundary without tools; in-flight work is not visible. Claims of having executed actions are not trustworthy.',
+        disclaimer: r.modeUsed === 'fork' ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.' : 'Answered via read-only side question without tools; claims of having executed actions are not trustworthy.',
       }
     } catch (e) {
       if (e instanceof ProtocolError && (e.code === 'E_TIMEOUT' || e.code === 'E_OUTCOME_UNKNOWN')) throw new ProtocolError('E_ASK_TIMEOUT', 'the question timed out', { mode })
@@ -4145,17 +4515,55 @@ export class ToolRouter {
   }
 
   private async resolveReviewFiles(
-    rawFiles: Array<string | { device?: string; device_id?: string; path: string; title?: string; description?: string; mime_type?: string }> | undefined,
+    rawFiles: Array<string | { device?: string; device_id?: string; path?: string; attachment_id?: string; name?: string; title?: string; description?: string; mime_type?: string; stage_to_hub?: boolean }> | undefined,
     opts: { defaultDeviceId?: string | undefined; scope?: ProjectScope | undefined; ownerAgentId: string | null },
-  ): Promise<{ files: AcceptanceFileLink[]; codeFilePaths: string[] }> {
-    if (!Array.isArray(rawFiles) || rawFiles.length === 0) return { files: [], codeFilePaths: [] }
+  ): Promise<{ files: AcceptanceFileLink[]; codeFilePaths: string[]; oversizedWarnings: string[] }> {
+    if (!Array.isArray(rawFiles) || rawFiles.length === 0) return { files: [], codeFilePaths: [], oversizedWarnings: [] }
     const deviceCache = new Map<string, { id: string; name: string }>()
     const out: AcceptanceFileLink[] = []
     const codeFilePaths: string[] = []
+    const oversizedWarnings: string[] = []
     const seen = new Set<string>()
     for (const item of rawFiles.slice(0, 30)) {
       const isStr = typeof item === 'string'
-      const rawPath = isStr ? item : item.path
+      const trimmedStr = isStr ? item.trim() : ''
+      const strAttMatch = isStr
+        ? (/^(?:\/api\/v1\/attachments\/)?(att_[A-Za-z0-9_-]+)$/.exec(trimmedStr)?.[1])
+        : undefined
+      const rawAttId = isStr ? strAttMatch : item.attachment_id?.trim()
+      const title = isStr ? undefined : this.scrubCardText(item.title)?.slice(0, 200)
+      const description = isStr ? undefined : this.scrubCardText(item.description)?.slice(0, 500)
+      const rawMime = isStr ? undefined : item.mime_type?.trim().slice(0, 120)
+
+      if (rawAttId && (isStr || !item.path)) {
+        const cleanAttId = /^\/api\/v1\/attachments\/(att_[A-Za-z0-9_-]+)$/.exec(rawAttId)?.[1] ?? rawAttId
+        const store = this.hub.attachments
+        if (!store) throw new ProtocolError('E_CONFLICT', 'attachment storage is not enabled on this hub')
+        const row = await store.get(cleanAttId)
+        if (!row || !store.blobExists(row.sha256)) {
+          throw new ProtocolError('E_NOT_FOUND', `attachment "${cleanAttId}" not found`, { attachmentId: cleanAttId, field: 'files[].attachment_id' })
+        }
+        const key = `att:${row.id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const fileName = (!isStr && item.name?.trim()) || row.name
+        if (isSourceCodeFilePath(fileName)) codeFilePaths.push(fileName)
+        out.push({
+          attachmentId: row.id,
+          name: fileName,
+          size: row.size_bytes,
+          sha256: row.sha256,
+          ...(title ? { title } : {}),
+          ...(description ? { description } : {}),
+          ...(rawMime || row.media_type ? { mimeType: rawMime || row.media_type } : {}),
+        })
+        continue
+      }
+
+      const rawPath = isStr ? trimmedStr : item.path
+      if (!rawPath) {
+        throw new ProtocolError('E_VALIDATION', 'files[] entry requires path or attachment_id', { field: 'files' })
+      }
       const cleanPath = this.assertReviewDevicePath(rawPath, 'files[].path')
       const reqDev = isStr ? undefined : (item.device ?? item.device_id)
       const dev = await this.resolveReviewDevice(reqDev, opts.defaultDeviceId, opts.scope, opts.ownerAgentId, deviceCache, 'files[].device')
@@ -4163,20 +4571,52 @@ export class ToolRouter {
       if (seen.has(key)) continue
       seen.add(key)
       if (isSourceCodeFilePath(cleanPath)) codeFilePaths.push(cleanPath)
-      const title = isStr ? undefined : this.scrubCardText(item.title)?.slice(0, 200)
-      const description = isStr ? undefined : this.scrubCardText(item.description)?.slice(0, 500)
-      const rawMime = isStr ? undefined : item.mime_type?.trim().slice(0, 120)
-      const mimeType = rawMime || fileMimeTypeForPath(cleanPath)
+      const stageToHub = !isStr && item.stage_to_hub === true
+      const customName = !isStr ? item.name?.trim().slice(0, 500) : undefined
+      let attachmentId: string | undefined
+      let size: number | undefined
+      let sha256: string | undefined
+      let resolvedName: string | undefined = customName
+      let resolvedMime = rawMime || fileMimeTypeForPath(cleanPath)
+
+      if (stageToHub) {
+        const saved = await this.stageDeviceFileToHub(dev.id, cleanPath, {
+          name: customName,
+          mediaType: rawMime,
+          actor: opts.ownerAgentId ?? 'chief',
+        })
+        attachmentId = saved.id
+        size = saved.size
+        sha256 = saved.sha256
+        resolvedName = saved.name
+        resolvedMime = rawMime || saved.mediaType
+      } else if (this.hub.isOnline(dev.id)) {
+        // Best-effort stat to surface exact size in UI and warn early if exceeding the 100 MiB download ceiling.
+        const st = await this.hub.statDeviceFile(dev.id, cleanPath).catch(() => undefined)
+        if (st && st.kind === 'file') {
+          size = st.size
+          if (st.size > FILE_DOWNLOAD_MAX_BYTES) {
+            const sizeMb = (st.size / (1024 * 1024)).toFixed(1)
+            const capMb = Math.round(FILE_DOWNLOAD_MAX_BYTES / (1024 * 1024))
+            oversizedWarnings.push(`File "${cleanPath}" (${sizeMb} MiB) exceeds the ${capMb} MiB platform download ceiling and will be rejected when users try to download it.`)
+          }
+        }
+      }
+
       out.push({
         deviceId: dev.id,
         deviceName: dev.name,
         path: cleanPath,
+        ...(attachmentId ? { attachmentId } : {}),
+        ...(resolvedName ? { name: resolvedName } : {}),
+        ...(size !== undefined ? { size } : {}),
+        ...(sha256 ? { sha256 } : {}),
         ...(title ? { title } : {}),
         ...(description ? { description } : {}),
-        ...(mimeType && mimeType !== 'application/octet-stream' ? { mimeType } : {}),
+        ...(resolvedMime && resolvedMime !== 'application/octet-stream' ? { mimeType: resolvedMime } : {}),
       })
     }
-    return { files: out, codeFilePaths }
+    return { files: out, codeFilePaths, oversizedWarnings }
   }
 
   private resolveReviewLinks(
@@ -4381,9 +4821,13 @@ export class ToolRouter {
         { push: this.hub.push },
       )
       if (!updated) throw new ProtocolError('E_CONFLICT', 'acceptance card is no longer pending')
-      const warnings = resolvedFiles && resolvedFiles.codeFilePaths.length > 0
-        ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
-        : undefined
+      const warnList = [
+        ...(resolvedFiles && resolvedFiles.codeFilePaths.length > 0
+          ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
+          : []),
+        ...(resolvedFiles?.oversizedWarnings ?? []),
+      ]
+      const warnings = warnList.length > 0 ? warnList : undefined
       return {
         acceptance_id: updated.id,
         acceptance: updated,
@@ -4507,9 +4951,13 @@ export class ToolRouter {
       })
     }
 
-    const warnings = resolvedFiles.codeFilePaths.length > 0
-      ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
-      : undefined
+    const warnList = [
+      ...(resolvedFiles.codeFilePaths.length > 0
+        ? [`Source code files are not recommended as acceptance deliverables: ${resolvedFiles.codeFilePaths.join(', ')}`]
+        : []),
+      ...resolvedFiles.oversizedWarnings,
+    ]
+    const warnings = warnList.length > 0 ? warnList : undefined
 
     return {
       acceptance_id: acceptance.id,
@@ -5696,42 +6144,178 @@ export class ToolRouter {
     }
   }
 
-  private async projectTodoAddCall(c: Ctx, a: {
+  private async todoAddCall(c: Ctx, a: {
     text: string
     due?: string
     prio?: 'high' | 'medium' | 'low'
     notes?: string
     acceptance?: string[]
     links?: string[]
+    detail_doc?: string
     create_detail?: boolean
     project?: string
     project_id?: string
+    doc_path?: string
     request_id?: string
   }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
-      const scope = await this.requireProjectScope(c.principal)
-      const projectId = await this.resolveTargetProjectId(scope, a)
       if (a.due !== undefined && !isRealDate(a.due)) {
         throw new ProtocolError('E_VALIDATION', 'due must be a valid YYYY-MM-DD calendar date', { due: a.due })
       }
+      const cleanVaultPath = (raw: string, field: string): string => {
+        const trimmed = raw.trim()
+        if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed) || /^(\\\\|\/\/)/.test(trimmed)) {
+          throw new ProtocolError('E_VALIDATION', `${field} must be a valid Vault-relative document path`, { field, path: raw })
+        }
+        const clean = trimmed.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '').replace(/\/+$/g, '')
+        const segs = clean.split('/')
+        if (!clean || segs.some((s) => s === '' || s === '.' || s === '..')) {
+          throw new ProtocolError('E_VALIDATION', `${field} must be a valid Vault-relative document path`, { field, path: raw })
+        }
+        return clean
+      }
+
+      const scope = await this.requireProjectScope(c.principal)
+      const explicitProject = a.project !== undefined || a.project_id !== undefined
+      const projectId = scope
+        ? await this.resolveTargetProjectId(scope, a)
+        : (explicitProject ? await this.resolveTargetProjectId(undefined, a) : undefined)
+
       const run = async (): Promise<Record<string, unknown>> => {
-        const proj = (await this.hub.db.query<{
+        let proj: {
           id: string; name: string; slug: string; status: string; doc_path: string | null; bot_agent_id: string | null; bot_session_id: string | null
-        }>(`SELECT id, name, slug, status, doc_path, bot_agent_id, bot_session_id FROM projects WHERE id = $1`, [projectId])).rows[0]
-        if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
-        if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'archived project cannot add todos', { projectId })
-        if (!scope && proj.bot_agent_id !== null) {
-          throw new ProtocolError(
-            'E_FORBIDDEN',
-            `project "${proj.name}" (${proj.id} / ${proj.slug}) is a Managed Project managed by Project Bot "${proj.bot_agent_id}". Forward the task via project_dispatch(project="${proj.id}", goal=..., context=..., request_id=...) so the Project Bot can add todos and define details with full project context instead of Chief calling project_todo_add directly.`,
-            {
-              reason: 'managed_project_requires_project_dispatch',
-              tool: 'project_todo_add',
-              projectId: proj.id,
-              projectSlug: proj.slug,
-              botAgentId: proj.bot_agent_id,
-            },
-          )
+        } | undefined
+        if (projectId !== undefined) {
+          proj = (await this.hub.db.query<{
+            id: string; name: string; slug: string; status: string; doc_path: string | null; bot_agent_id: string | null; bot_session_id: string | null
+          }>(`SELECT id, name, slug, status, doc_path, bot_agent_id, bot_session_id FROM projects WHERE id = $1`, [projectId])).rows[0]
+          if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
+          if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'archived project cannot add todos', { projectId })
+          if (!scope && proj.bot_agent_id !== null) {
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `project "${proj.name}" (${proj.id} / ${proj.slug}) is a Managed Project managed by Project Bot "${proj.bot_agent_id}". Forward the task via project_dispatch(project="${proj.id}", goal=..., context=..., request_id=...) so the Project Bot can add todos and define details with full project context instead of Chief calling todo_add directly.`,
+              {
+                reason: 'managed_project_requires_project_dispatch',
+                tool: 'todo_add',
+                projectId: proj.id,
+                projectSlug: proj.slug,
+                botAgentId: proj.bot_agent_id,
+              },
+            )
+          }
+        }
+
+        const isBound = Boolean(proj && proj.doc_path !== null)
+        const boundRoot = isBound && proj?.doc_path ? cleanVaultPath(proj.doc_path, 'project.doc_path') : undefined
+        let targetPath: string
+        if (proj) {
+          const defaultTarget = boundRoot ?? 'inbox/tasks'
+          if (a.doc_path !== undefined) {
+            const reqDoc = cleanVaultPath(a.doc_path, 'doc_path')
+            if (forbiddenTarget(reqDoc) !== undefined) {
+              throw new ProtocolError('E_FORBIDDEN', 'target document path is forbidden', { path: reqDoc })
+            }
+            if (isBound && boundRoot !== undefined) {
+              if (reqDoc !== boundRoot && !reqDoc.startsWith(boundRoot + '/')) {
+                throw new ProtocolError('E_FORBIDDEN', `doc_path "${reqDoc}" is outside project "${proj.slug}" scope ("${boundRoot}")`, {
+                  projectId: proj.id,
+                  projectSlug: proj.slug,
+                  docPath: reqDoc,
+                  boundDocPath: boundRoot,
+                })
+              }
+            } else if (scope && reqDoc !== 'inbox/tasks') {
+              throw new ProtocolError('E_FORBIDDEN', `unbound project "${proj.slug}" can only add todos to "inbox/tasks"`, {
+                projectId: proj.id,
+                projectSlug: proj.slug,
+                docPath: reqDoc,
+              })
+            }
+            if (!scope) {
+              const managedByDoc = await this.findManagedProjectForTodoTarget(undefined, reqDoc)
+              if (managedByDoc) {
+                throw new ProtocolError(
+                  'E_FORBIDDEN',
+                  `doc_path "${reqDoc}" belongs to Managed Project "${managedByDoc.name}" (${managedByDoc.id} / ${managedByDoc.slug}). Forward via project_dispatch instead of calling todo_add directly.`,
+                  {
+                    reason: 'managed_project_requires_project_dispatch',
+                    tool: 'todo_add',
+                    projectId: managedByDoc.id,
+                    projectSlug: managedByDoc.slug,
+                    botAgentId: managedByDoc.bot_agent_id,
+                    docPath: reqDoc,
+                  },
+                )
+              }
+            }
+            targetPath = reqDoc
+          } else {
+            targetPath = defaultTarget
+          }
+        } else {
+          targetPath = a.doc_path !== undefined ? cleanVaultPath(a.doc_path, 'doc_path') : 'inbox/tasks'
+          if (forbiddenTarget(targetPath) !== undefined) {
+            throw new ProtocolError('E_FORBIDDEN', 'target document path is forbidden', { path: targetPath })
+          }
+          const managedByDoc = await this.findManagedProjectForTodoTarget(undefined, targetPath)
+          if (managedByDoc) {
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `doc_path "${targetPath}" belongs to Managed Project "${managedByDoc.name}" (${managedByDoc.id} / ${managedByDoc.slug}). Forward via project_dispatch instead of calling todo_add directly.`,
+              {
+                reason: 'managed_project_requires_project_dispatch',
+                tool: 'todo_add',
+                projectId: managedByDoc.id,
+                projectSlug: managedByDoc.slug,
+                botAgentId: managedByDoc.bot_agent_id,
+                docPath: targetPath,
+              },
+            )
+          }
+        }
+
+        if (forbiddenTarget(targetPath) !== undefined) {
+          throw new ProtocolError('E_FORBIDDEN', 'target document path is forbidden', { path: targetPath })
+        }
+
+        let explicitDetailDoc: string | undefined
+        if (a.detail_doc !== undefined) {
+          const reqDetail = cleanVaultPath(a.detail_doc, 'detail_doc')
+          if (forbiddenTarget(reqDetail) !== undefined) {
+            throw new ProtocolError('E_FORBIDDEN', 'detail_doc path is forbidden', { path: reqDetail })
+          }
+          if (scope) {
+            const allowedPrefix = boundRoot !== undefined ? `${boundRoot}/` : 'inbox/tasks/'
+            if (!reqDetail.startsWith(allowedPrefix)) {
+              throw new ProtocolError('E_FORBIDDEN', `detail_doc "${reqDetail}" is outside project "${scope.slug}" scope`, {
+                projectId: scope.projectId,
+                projectSlug: scope.slug,
+                detailDoc: reqDetail,
+              })
+            }
+          } else {
+            const managedDetail = await this.findManagedProjectForTodoTarget(undefined, reqDetail)
+            if (managedDetail) {
+              throw new ProtocolError(
+                'E_FORBIDDEN',
+                `detail_doc "${reqDetail}" belongs to Managed Project "${managedDetail.name}" (${managedDetail.id} / ${managedDetail.slug}). Forward via project_dispatch instead.`,
+                {
+                  reason: 'managed_project_requires_project_dispatch',
+                  tool: 'todo_add',
+                  projectId: managedDetail.id,
+                  projectSlug: managedDetail.slug,
+                  botAgentId: managedDetail.bot_agent_id,
+                  detailDoc: reqDetail,
+                },
+              )
+            }
+          }
+          const existingDetail = await getDoc(this.hub.db, reqDetail)
+          if (!existingDetail) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', `detail document "${reqDetail}" not found`, { path: reqDetail })
+          }
+          explicitDetailDoc = reqDetail
         }
 
         const nowMs = this.now()
@@ -5739,30 +6323,29 @@ export class ToolRouter {
         const tz = proactivity?.timezone ?? (await this.hub.dailyDigest?.get().catch(() => undefined))?.timezone ?? 'Asia/Shanghai'
         const today = localParts(nowMs, tz).date
 
-        const isBound = proj.doc_path !== null
-        const targetPath = isBound ? proj.doc_path! : 'inbox/tasks'
-        if (forbiddenTarget(targetPath) !== undefined) {
-          throw new ProtocolError('E_FORBIDDEN', 'target document path is forbidden', { path: targetPath })
-        }
-
         const safeLinks = a.links?.filter((l) => {
           const clean = l.trim().replace(/^\/+/, '').replace(/\.md$/i, '')
           return clean !== '' && forbiddenTarget(clean) === undefined
         })
         const effectiveLinks = safeLinks && safeLinks.length > 0 ? safeLinks : undefined
 
-        // Preserve notes/acceptance/links for BOTH bound projects (`<doc_path>/<slug>`) AND unbound projects (`inbox/tasks/<slug>-<id6>`).
-        // Server-side create-only (`base_revision: 0`) inside Core's atomic undoable changeset; native write tools stay blocked for unbound bots.
-        const wantsDetail = a.create_detail === true || Boolean(a.notes?.trim() || a.acceptance?.length || effectiveLinks?.length)
+        // Preserve notes/acceptance/links for bound projects, unbound projects, and Chief todos unless linking an existing detail_doc.
+        const wantsDetail = !explicitDetailDoc && (a.create_detail === true || Boolean(a.notes?.trim() || a.acceptance?.length || effectiveLinks?.length))
         const payloadHash = hashOf({
-          text: a.text,
+          targetPath,
+          text: a.text.trim(),
           due: a.due ?? null,
           prio: a.prio ?? null,
           notes: a.notes?.trim() || null,
           acceptance: a.acceptance && a.acceptance.length > 0 ? a.acceptance : null,
           links: effectiveLinks ?? null,
+          detail_doc: explicitDetailDoc ?? null,
           wants_detail: wantsDetail,
         })
+        const auditTargetKind = proj ? 'project' : 'doc'
+        const auditTargetId = proj ? proj.id : targetPath
+        const addUnboundProvenance = Boolean(scope && proj && !isBound)
+        const parseOpts = proj && isBound ? { defaultProject: proj.slug } : undefined
 
         const docDeps = {
           db: this.hub.db,
@@ -5773,12 +6356,13 @@ export class ToolRouter {
         const MAX_TODO_COMMIT_ATTEMPTS = 5
         let todoId = ''
         let detailPath: string | undefined
+        let backfilled = false
         let committed: Extract<Awaited<ReturnType<typeof commit>>, { ok: true }> | undefined
 
         for (let attempt = 0; attempt < MAX_TODO_COMMIT_ATTEMPTS; attempt++) {
           const doc = await getDoc(this.hub.db, targetPath)
-          if (isBound && !doc) {
-            throw new ProtocolError('E_DOC_NOT_FOUND', `bound project document "${targetPath}" not found`, { path: targetPath })
+          if ((isBound || targetPath !== 'inbox/tasks') && !doc) {
+            throw new ProtocolError('E_DOC_NOT_FOUND', `target document "${targetPath}" not found`, { path: targetPath })
           }
           if (doc && doc.agent_access !== undefined && doc.agent_access !== 'open') {
             throw new ProtocolError('E_FORBIDDEN', `target document "${targetPath}" has agent_access="${doc.agent_access}"`, {
@@ -5789,11 +6373,11 @@ export class ToolRouter {
 
           const baseBody = doc?.body ?? `---\ntype: tasks\ncreated: ${today}\n---\n# 待办\n\n## 待办\n`
           const docLang = doc?.lang ?? 'zh'
-          const existingTodos = parseTodos(targetPath, baseBody, isBound ? { defaultProject: proj.slug } : undefined)
+          const existingTodos = parseTodos(targetPath, baseBody, parseOpts)
           const existingIds = new Set(existingTodos.map((t) => t.id))
 
           // Fallback duplicate-retry guard when caller omitted request_id: within a short window, an identical call
-          // by the same actor on the same project replays the existing open todo instead of writing a second copy.
+          // by the same actor on the same target replays the existing open todo instead of writing a second copy.
           if (attempt === 0 && a.request_id === undefined && doc !== null) {
             const recent = (await this.hub.db.query<{
               details: {
@@ -5801,19 +6385,20 @@ export class ToolRouter {
                 changesetId?: string | null
                 revision?: number | null
                 detailDoc?: string | null
+                backfilled?: boolean
               } | null
             }>(
               `SELECT details
                  FROM audit_log
                 WHERE actor_id = $1
                   AND at >= $2
-                  AND action = 'project.todo_add'
-                  AND target_kind = 'project'
-                  AND target_id = $3
-                  AND details->>'payloadHash' = $4
+                  AND action = 'todo.add'
+                  AND target_kind = $3
+                  AND target_id = $4
+                  AND details->>'payloadHash' = $5
                 ORDER BY at DESC
                 LIMIT 1`,
-              [c.actor, nowMs - PROJECT_TODO_DEDUPE_WINDOW_MS, proj.id, payloadHash],
+              [c.actor, nowMs - PROJECT_TODO_DEDUPE_WINDOW_MS, auditTargetKind, auditTargetId, payloadHash],
             )).rows[0]
             const recentTodoId = typeof recent?.details?.todoId === 'string' ? recent.details.todoId : undefined
             const openMatch = recentTodoId ? existingTodos.find((t) => t.id === recentTodoId && !t.done) : undefined
@@ -5823,9 +6408,10 @@ export class ToolRouter {
               const prevDetail = openMatch.detailDoc ?? (typeof recent?.details?.detailDoc === 'string' ? recent.details.detailDoc : undefined)
               return {
                 ok: true,
-                project_id: proj.id,
+                ...(proj ? { project_id: proj.id } : {}),
                 doc_path: targetPath,
                 todo_id: openMatch.id,
+                ...(recent?.details?.backfilled ? { backfilled: true } : {}),
                 ...(prevChangeset ? { changeset_id: prevChangeset } : {}),
                 ...(prevRev !== undefined ? { revision: prevRev } : {}),
                 ...(prevDetail ? { detail_doc: prevDetail } : {}),
@@ -5839,72 +6425,120 @@ export class ToolRouter {
             while (existingIds.has(todoId)) todoId = 'td_' + newId('t').slice(2)
           }
 
+          // In-place ID backfill: when targetPath already has an open unnumbered todo line whose trimmed title matches
+          // `a.text.trim()`, stamp `<!-- todo:td_xxx by=agent -->` right onto that line without altering its title,
+          // detail wikilink, tags, detail doc, or any other line in the document.
+          const wantText = a.text.trim()
+          const rawLines = baseBody.split('\n')
+          const unnumberedMatch = doc !== null
+            ? existingTodos.find((t) => {
+                if (t.done) return false
+                if (t.text.trim() !== wantText) return false
+                const lineIdx = (t.doc?.line ?? 0) - 1
+                if (lineIdx < 0 || lineIdx >= rawLines.length) return false
+                const rawLine = rawLines[lineIdx]!
+                if (/<!--\s*todo:/.test(rawLine)) return false
+                if (explicitDetailDoc && t.detailDoc && t.detailDoc !== explicitDetailDoc) return false
+                return true
+              })
+            : undefined
+
           detailPath = undefined
           let detailWrite: { path: string; body: string; base_revision: number } | undefined
-          if (wantsDetail) {
-            const baseSegs = targetPath.split('/').length
-            const ownerDir = isBound ? (baseSegs <= 5 ? targetPath : todoDetailOwnerDir(targetPath)) : 'inbox/tasks'
-            await createFolder(this.hub.db, ownerDir, this.now)
-            const existingDocs = (await this.hub.db.query<{ path: string }>(
-              `SELECT path FROM documents WHERE path LIKE $1`,
-              [ownerDir.replace(/[\\%_]/g, (m) => '\\' + m) + '/%'],
-            )).rows.map((r) => r.path)
-            const slugName = todoDetailPath('projects/x', a.text, todoId).split('/').pop()!
-            let candidate = `${ownerDir}/${slugName}`
-            const taken = new Set(existingDocs)
-            let n = 2
-            while (taken.has(candidate)) { candidate = `${ownerDir}/${slugName}-${String(n)}`; n++ }
-            if (forbiddenTarget(candidate) !== undefined || !candidate.startsWith(ownerDir + '/')) {
-              throw new ProtocolError('E_FORBIDDEN', 'generated detail document path is forbidden', { path: candidate })
+          let nextBody: string
+
+          if (unnumberedMatch !== undefined) {
+            backfilled = true
+            const lineIdx = unnumberedMatch.doc!.line - 1
+            const rawLine = rawLines[lineIdx]!
+            const cr = rawLine.endsWith('\r') ? '\r' : ''
+            const bare = cr ? rawLine.slice(0, -1) : rawLine
+            const trailMatch = /(\s+<!--\s*(?:agent|from):[^>]*-->)\s*$/.exec(bare)
+            const trailingMarker = trailMatch ? trailMatch[1]! : ''
+            let head = trailMatch ? bare.slice(0, trailMatch.index) : bare.trimEnd()
+
+            if (unnumberedMatch.detailDoc) {
+              detailPath = unnumberedMatch.detailDoc
+            } else if (explicitDetailDoc) {
+              detailPath = explicitDetailDoc
+              const badge = `[[${explicitDetailDoc}|${docLang === 'en' ? 'Details' : '详情'}]]`
+              const tagIdx = head.search(/\s+@(?:due|prio|project)\(/)
+              head = tagIdx >= 0
+                ? `${head.slice(0, tagIdx).trimEnd()} ${badge} ${head.slice(tagIdx).trimStart()}`
+                : `${head} ${badge}`
             }
-            detailPath = candidate
-            detailWrite = {
-              path: detailPath,
-              body: serializeTodoDetailDoc({
-                title: a.text,
-                todoDocPath: targetPath,
-                due: a.due,
-                priority: a.prio,
-                project: proj.slug,
-                notes: a.notes,
-                acceptance: a.acceptance,
-                links: effectiveLinks,
-                created: today,
-                lang: docLang,
-              }),
-              base_revision: 0,
+
+            rawLines[lineIdx] = `${head} <!-- todo:${todoId} by=agent -->${trailingMarker}${cr}`
+            nextBody = rawLines.join('\n')
+          } else {
+            backfilled = false
+            if (explicitDetailDoc) {
+              detailPath = explicitDetailDoc
+            } else if (wantsDetail) {
+              const detailAnchor = boundRoot ?? targetPath
+              const ownerDir = isBound && detailAnchor.split('/').length <= 5 ? detailAnchor : todoDetailOwnerDir(detailAnchor)
+              await createFolder(this.hub.db, ownerDir, this.now)
+              const existingDocs = (await this.hub.db.query<{ path: string }>(
+                `SELECT path FROM documents WHERE path LIKE $1`,
+                [ownerDir.replace(/[\\%_]/g, (m) => '\\' + m) + '/%'],
+              )).rows.map((r) => r.path)
+              const slugName = todoDetailPath('projects/x', a.text, todoId).split('/').pop()!
+              let candidate = `${ownerDir}/${slugName}`
+              const taken = new Set(existingDocs)
+              let n = 2
+              while (taken.has(candidate)) { candidate = `${ownerDir}/${slugName}-${String(n)}`; n++ }
+              if (forbiddenTarget(candidate) !== undefined || !candidate.startsWith(ownerDir + '/')) {
+                throw new ProtocolError('E_FORBIDDEN', 'generated detail document path is forbidden', { path: candidate })
+              }
+              detailPath = candidate
+              detailWrite = {
+                path: detailPath,
+                body: serializeTodoDetailDoc({
+                  title: a.text,
+                  todoDocPath: targetPath,
+                  due: a.due,
+                  priority: a.prio,
+                  ...(proj ? { project: proj.slug } : {}),
+                  notes: a.notes,
+                  acceptance: a.acceptance,
+                  links: effectiveLinks,
+                  created: today,
+                  lang: docLang,
+                }),
+                base_revision: 0,
+              }
             }
-          }
 
-          const todoItem: TodoItem = {
-            id: todoId,
-            text: a.text,
-            done: false,
-            by: 'agent',
-            ...(a.due ? { due: a.due } : {}),
-            ...(a.prio ? { priority: a.prio } : {}),
-            project: proj.slug,
-            ...(detailPath ? { detailDoc: detailPath } : {}),
-            state: 'open',
-          }
+            const todoItem: TodoItem = {
+              id: todoId,
+              text: a.text,
+              done: false,
+              by: 'agent',
+              ...(a.due ? { due: a.due } : {}),
+              ...(a.prio ? { priority: a.prio } : {}),
+              ...(proj ? { project: proj.slug } : {}),
+              ...(detailPath ? { detailDoc: detailPath } : {}),
+              state: 'open',
+            }
 
-          let nextBody = appendTodo(baseBody, todoItem, {
-            section: TODO_SECTION,
-            lang: docLang,
-            ...(isBound ? { defaultProject: proj.slug } : {}),
-          })
+            nextBody = appendTodo(baseBody, todoItem, {
+              section: TODO_SECTION,
+              lang: docLang,
+              ...(parseOpts ?? {}),
+            })
 
-          if (!isBound) {
-            // Stamp literal project-bot provenance marker onto the newly appended line only.
-            const marker = ` <!-- from:project-bot:${proj.id} -->`
-            const lines = nextBody.split('\n')
-            const idx = lines.findIndex((l) => l.includes(`<!-- todo:${todoId}`))
-            if (idx >= 0) {
-              const rawLine = lines[idx]!
-              const cr = rawLine.endsWith('\r') ? '\r' : ''
-              const bare = cr ? rawLine.slice(0, -1) : rawLine
-              lines[idx] = bare + marker + cr
-              nextBody = lines.join('\n')
+            if (addUnboundProvenance && proj) {
+              // Stamp literal project-bot provenance marker onto the newly appended line only.
+              const marker = ` <!-- from:project-bot:${proj.id} -->`
+              const lines = nextBody.split('\n')
+              const idx = lines.findIndex((l) => l.includes(`<!-- todo:${todoId}`))
+              if (idx >= 0) {
+                const rawLine = lines[idx]!
+                const cr = rawLine.endsWith('\r') ? '\r' : ''
+                const bare = cr ? rawLine.slice(0, -1) : rawLine
+                lines[idx] = bare + marker + cr
+                nextBody = lines.join('\n')
+              }
             }
           }
 
@@ -5916,10 +6550,10 @@ export class ToolRouter {
           const res = await commit(
             {
               session: SYSTEM_SESSION,
-              sessionId: proj.bot_session_id ?? SYSTEM_SESSION,
+              sessionId: proj?.bot_session_id ?? SYSTEM_SESSION,
               lang: docLang,
               source: 'human',
-              description: `project_todo_add (${proj.slug})`,
+              description: proj ? `todo_add (${proj.slug})` : `todo_add (${targetPath})`,
               writes: [
                 ...(detailWrite ? [detailWrite] : []),
                 { path: targetPath, body: nextBody, base_revision: doc?.revision ?? 0 },
@@ -5934,18 +6568,18 @@ export class ToolRouter {
           if (res.code === 'E_CONFLICT' && attempt + 1 < MAX_TODO_COMMIT_ATTEMPTS) {
             continue
           }
-          throw new ProtocolError(res.code as ErrorCode, `project_todo_add commit failed: ${res.code}`, {
+          throw new ProtocolError(res.code as ErrorCode, `todo_add commit failed: ${res.code}`, {
             issues: res.issues as unknown as JsonValue,
           })
         }
         if (!committed) {
-          throw new ProtocolError('E_CONFLICT', 'project_todo_add commit failed after concurrent retries')
+          throw new ProtocolError('E_CONFLICT', 'todo_add commit failed after concurrent retries')
         }
 
-        // Post-write existence confirmation: never report ok:true unless the appended todo line
+        // Post-write existence confirmation: never report ok:true unless the appended/backfilled todo line
         // (and optional detail doc) is confirmed present in both Postgres AND the Vault disk mirror.
         const hasTodoInBody = (body: string | null | undefined): boolean =>
-          typeof body === 'string' && parseTodos(targetPath, body, isBound ? { defaultProject: proj.slug } : undefined).some((t) => t.id === todoId)
+          typeof body === 'string' && parseTodos(targetPath, body, parseOpts).some((t) => t.id === todoId)
 
         const verifiedDbDoc = await getDoc(this.hub.db, targetPath)
         const dbOk = hasTodoInBody(verifiedDbDoc?.body)
@@ -5980,7 +6614,7 @@ export class ToolRouter {
           }
           throw new ProtocolError(
             'E_CONFLICT',
-            `project_todo_add verification failed: todo "${todoId}" could not be confirmed in "${targetPath}"${!diskOk ? ' on Vault disk (unmerged local disk conflict)' : ' in database'}`,
+            `todo_add verification failed: todo "${todoId}" could not be confirmed in "${targetPath}"${!diskOk ? ' on Vault disk (unmerged local disk conflict)' : ' in database'}`,
             {
               path: targetPath,
               todoId,
@@ -5998,28 +6632,30 @@ export class ToolRouter {
         const mainRev = committed.revisions.find((r) => r.path === targetPath)?.revision
         await this.hub.db.query(
           `INSERT INTO audit_log(at, actor_kind, actor_id, action, target_kind, target_id, details)
-           VALUES ($1, 'system', $2, 'project.todo_add', 'project', $3, $4::jsonb)`,
-          [nowMs, c.actor, proj.id, JSON.stringify({
+           VALUES ($1, 'system', $2, 'todo.add', $3, $4, $5::jsonb)`,
+          [nowMs, c.actor, auditTargetKind, auditTargetId, JSON.stringify({
             todoId,
             docPath: targetPath,
             changesetId: committed.changeset_id ?? null,
             revision: mainRev ?? null,
             detailDoc: detailPath ?? null,
+            backfilled,
             payloadHash,
           })],
         )
 
         return {
           ok: true,
-          project_id: proj.id,
+          ...(proj ? { project_id: proj.id } : {}),
           doc_path: targetPath,
           todo_id: todoId,
+          ...(backfilled ? { backfilled: true } : {}),
           ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
           ...(mainRev !== undefined ? { revision: mainRev } : {}),
           ...(detailPath ? { detail_doc: detailPath } : {}),
         }
       }
-      return this.hub.projects ? this.hub.projects.runInLane(projectId, run) : run()
+      return projectId && this.hub.projects ? this.hub.projects.runInLane(projectId, run) : run()
     })
   }
 
@@ -6304,6 +6940,7 @@ export class ToolRouter {
            VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
           [c.actor, a.request_id, proj.bot_session_id, inputId, fromSession ?? null, a.reply_to, proj.id, proj.bot_agent_id, proj.bot_device_id ?? proj.device_id, a.task ?? null, intent, this.now()],
         )
+        const dispatchPreview = `[${proj.name}] ${a.goal.replace(/\s+/g, ' ').trim()}`.slice(0, 180)
         const res = await this.hub.deliver(proj.bot_session_id, {
           text,
           when: 'after_turn',
@@ -6311,6 +6948,7 @@ export class ToolRouter {
           clientMessageId: cmid,
           ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
           origin: { kind: 'automation', source: 'chief' },
+          preview: dispatchPreview,
         })
         if (res.landed === 'rejected') {
           await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null, project_id: proj.id })

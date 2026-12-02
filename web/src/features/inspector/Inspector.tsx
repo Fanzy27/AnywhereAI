@@ -40,7 +40,7 @@ const ACTIVITIES: readonly ActivitySpec[] = [
   { id: 'browser', icon: Globe, labelKey: 'wb.tabs.browser', shortcut: '⌘T' },
 ]
 
-export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, go }: {
+export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, fullscreenOverlay = false, go }: {
   store: InspectorStore
   sessionId: string
   /** Optional alternate session id for remote PTY HTTP transport (defaults to `sessionId`). */
@@ -54,12 +54,15 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
   events: AgentEvent[]
   /** Optional subset of sidebar tabs to expose (defaults to all 5 Orca tabs). */
   tabs?: readonly InspectorTab[]
+  /** When true (Inbox right sidebar), expanding fills the entire viewport cleanly with an in-panel exit bar instead of merely widening inside the split pane. */
+  fullscreenOverlay?: boolean
   go: PageProps['go']
 }) {
   const t = useT()
   const activePage = useActivePage()
   const panelRef = useRef<HTMLElement>(null)
   const expanded = store.expanded
+  const isViewportFullscreen = fullscreenOverlay && expanded && store.visible
   useWindowBarPanel(panelRef, `${store.visible ? 1 : 0}:${expanded ? 1 : 0}`)
   const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null)
   const [browserMountedFor, setBrowserMountedFor] = useState<string | null>(null)
@@ -129,6 +132,18 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
     return () => window.removeEventListener('keydown', onKey)
   }, [activePage, store, activeTab, hasTab, selectActivity, browserMounted])
 
+  useEffect(() => {
+    if (!activePage || !isViewportFullscreen) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (document.querySelector('[role=dialog]')) return
+      event.preventDefault()
+      store.toggleExpanded()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [activePage, isViewportFullscreen, store])
+
   const runningSubagents = useMemo(
     () => store.subagents.filter((entry) => entryStatus(entry) === 'running').length,
     [store.subagents],
@@ -147,79 +162,99 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
     return {}
   }
 
+  const activityTabList = (
+    <div className="orca-actbar" role="tablist" aria-label={t('wb.orca.rail')}>
+      {visibleActivities.map((item, index) => {
+        const Icon = item.icon
+        const active = activeTab === item.id
+        const label = t(item.labelKey)
+        const badge = badgeOf(item.id)
+        const title = item.shortcut ? `${label} (${item.shortcut})` : label
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            id={isViewportFullscreen ? `orca-fs-act-${item.id}` : `orca-act-${item.id}`}
+            data-activity-item-id={item.id}
+            aria-selected={active}
+            aria-controls={`orca-panel-${item.id}`}
+            aria-label={label}
+            title={title}
+            tabIndex={active ? 0 : -1}
+            className={cx('orca-act-btn', active && 'is-active')}
+            onClick={() => selectActivity(item.id)}
+            onKeyDown={(event) => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+              event.preventDefault()
+              const nextIndex = event.key === 'Home' ? 0
+                : event.key === 'End' ? visibleActivities.length - 1
+                  : (index + (event.key === 'ArrowRight' ? 1 : -1) + visibleActivities.length) % visibleActivities.length
+              const next = visibleActivities[nextIndex]!
+              selectActivity(next.id)
+              document.getElementById(isViewportFullscreen ? `orca-fs-act-${next.id}` : `orca-act-${next.id}`)?.focus()
+            }}
+          >
+            <Icon size={16} strokeWidth={1.75} aria-hidden />
+            {badge.count !== undefined && badge.count > 0 && !active ? (
+              <span className={cx('orca-act-count', badge.status === 'running' && 'is-running')} aria-hidden>
+                {badge.count > 99 ? '99+' : badge.count}
+              </span>
+            ) : badge.status === 'running' ? (
+              <span className="orca-act-status is-running" aria-hidden />
+            ) : null}
+            {active && <span className="orca-act-indicator" aria-hidden />}
+          </button>
+        )
+      })}
+    </div>
+  )
+
   return (
     <aside
       ref={panelRef}
-      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded')}
+      className={cx('cx-inspector orca-sidebar', expanded && 'orca-sidebar-expanded', isViewportFullscreen && 'is-viewport-fullscreen')}
       data-testid={store.visible ? 'inspector' : undefined}
       data-tab={activeTab}
       data-expanded={expanded ? 'true' : 'false'}
+      data-fullscreen={isViewportFullscreen ? 'true' : 'false'}
       aria-label={t('insp.panel.label')}
       aria-hidden={!store.visible || undefined}
       inert={!store.visible}
       style={!store.visible ? { display: 'none' } : undefined}
     >
-      {store.visible && (
+      {store.visible && !isViewportFullscreen && (
         <>
           <WindowBarContent slot="panelTabs">
-            <div className="orca-actbar" role="tablist" aria-label={t('wb.orca.rail')}>
-              {visibleActivities.map((item, index) => {
-                const Icon = item.icon
-                const active = activeTab === item.id
-                const label = t(item.labelKey)
-                const badge = badgeOf(item.id)
-                const title = item.shortcut ? `${label} (${item.shortcut})` : label
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="tab"
-                    id={`orca-act-${item.id}`}
-                    data-activity-item-id={item.id}
-                    aria-selected={active}
-                    aria-controls={`orca-panel-${item.id}`}
-                    aria-label={label}
-                    title={title}
-                    tabIndex={active ? 0 : -1}
-                    className={cx('orca-act-btn', active && 'is-active')}
-                    onClick={() => selectActivity(item.id)}
-                    onKeyDown={(event) => {
-                      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-                      event.preventDefault()
-                      const nextIndex = event.key === 'Home' ? 0
-                        : event.key === 'End' ? visibleActivities.length - 1
-                          : (index + (event.key === 'ArrowRight' ? 1 : -1) + visibleActivities.length) % visibleActivities.length
-                      const next = visibleActivities[nextIndex]!
-                      selectActivity(next.id)
-                      document.getElementById(`orca-act-${next.id}`)?.focus()
-                    }}
-                  >
-                    <Icon size={16} strokeWidth={1.75} aria-hidden />
-                    {badge.count !== undefined && badge.count > 0 && !active ? (
-                      <span className={cx('orca-act-count', badge.status === 'running' && 'is-running')} aria-hidden>
-                        {badge.count > 99 ? '99+' : badge.count}
-                      </span>
-                    ) : badge.status === 'running' ? (
-                      <span className="orca-act-status is-running" aria-hidden />
-                    ) : null}
-                    {active && <span className="orca-act-indicator" aria-hidden />}
-                  </button>
-                )
-              })}
-            </div>
+            {activityTabList}
           </WindowBarContent>
           <WindowBarContent slot="panelTools">
             <IconButton
               className="strip-action"
               size={15}
               icon={expanded ? Minimize2 : Maximize2}
-              label={t(expanded ? 'wb.panel.restore' : 'wb.panel.expand')}
+              label={t(fullscreenOverlay ? (expanded ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen') : (expanded ? 'wb.panel.restore' : 'wb.panel.expand'))}
               aria-pressed={expanded}
               data-testid="inspector-expand"
               onClick={store.toggleExpanded}
             />
           </WindowBarContent>
         </>
+      )}
+
+      {isViewportFullscreen && (
+        <header className="orca-fs-bar" data-testid="inspector-fullscreen-bar">
+          <div className="orca-fs-tabs">{activityTabList}</div>
+          <button
+            type="button"
+            className="orca-fs-exit"
+            data-testid="inspector-exit-fullscreen"
+            onClick={store.toggleExpanded}
+          >
+            <Minimize2 size={14} aria-hidden />
+            <span>{t('wb.panel.exitFullscreen')}</span>
+          </button>
+        </header>
       )}
 
       <div className="orca-sidebar-body">

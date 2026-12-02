@@ -226,9 +226,12 @@ test('fullscreen sidebar mode hides conversation/stage pane and resizer, and Cha
   assert.ok(chatSrc.includes('resolveSessionAgent('))
   assert.ok(chatSrc.includes('<PaneErrorBoundary'))
 
-  // Inbox hides `.inbox-stage` and inspector resizer when fullscreen expanded.
-  assert.ok(inboxSrc.includes("cx('inbox-stage', inspector.expanded && 'is-hidden-by-inspector')"))
+  // Inbox renders true viewport-fullscreen overlay (`fullscreenOverlay`) while marking `.inbox-stage` inert (preserving scroll/state) and hiding resizer.
+  assert.ok(inboxSrc.includes('aria-hidden={inspector.expanded || undefined}'))
+  assert.ok(inboxSrc.includes('inert={inspector.expanded}'))
+  assert.ok(inboxSrc.includes('fullscreenOverlay'))
   assert.ok(inboxSrc.includes('inspector.visible && !inspector.expanded && activeAcceptance'))
+  assert.ok(wbCss.includes('.orca-sidebar.is-viewport-fullscreen'))
 
   // Inspector delegates expanded state to the per-session store instead of component-local state.
   assert.ok(!inspSrc.includes('const [expanded, setExpanded] = useState(false)'))

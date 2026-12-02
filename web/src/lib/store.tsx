@@ -12,7 +12,8 @@ import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendar
 import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
-import { onNativeDeepLink, setStatusBarDark } from './native'
+import { getNativeLaunchUrl, onNativeDeepLink, setStatusBarDark } from './native'
+import { resolveWidgetDeepLink } from './mobileWidgets'
 import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFromUrl } from './api/join'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
@@ -484,9 +485,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [theme, accent, lang])
 
-  // Deep-link / `?connect=` connection code handoff (browser URL query/hash + Capacitor `appUrlOpen`).
+  // Deep-link / `?connect=` connection code & widget `anywhereai://open?...` handoff (browser URL + Capacitor `appUrlOpen` / `getLaunchUrl`).
   useEffect(() => {
     const handleUrl = (rawUrl: string) => {
+      const widgetHash = resolveWidgetDeepLink(rawUrl)
+      if (widgetHash) {
+        if (window.location.hash !== widgetHash) window.location.hash = widgetHash
+        return
+      }
       const code = extractConnectCodeFromUrl(rawUrl)
       if (!code) return
       setPendingConnectCode(code)
@@ -499,6 +505,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
     handleUrl(window.location.href)
+    void getNativeLaunchUrl().then((url) => { if (url) handleUrl(url) })
     const onHash = () => handleUrl(window.location.href)
     window.addEventListener('hashchange', onHash)
     const offNative = onNativeDeepLink(handleUrl)

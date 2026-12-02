@@ -24,12 +24,20 @@ interface ElectronBridge {
   onFullscreen?: (cb: (on: boolean) => void) => () => void
   toggleMaximize?: () => void
   setTitleBarOverlay?: (opts: { color: string; symbolColor: string; height?: number }) => void
-  notify(title: string, body: string): Promise<boolean>
+  notify(title: string, body: string, opts?: { hash?: string }): Promise<boolean>
   setBadge(n: number): void
   onCapture(cb: () => void): () => void
   onNavigate(cb: (hash: string) => void): () => void
   openExternal(url: string): void
   writeClipboard?(text: string): void
+  downloadFile?(input: { id: string; url: string; filename: string; expectedSize?: number; expectedSha256?: string }): Promise<
+    | { ok: true; value: { path: string; name: string; size: number; sha256: string } }
+    | { ok: false; error: { code: string; message?: string; details?: Record<string, unknown> } }
+  >
+  cancelDownload?(id: string): Promise<{ ok: boolean }>
+  onDownloadProgress?(cb: (ev: { id: string; received: number; total?: number; percent?: number }) => void): () => void
+  revealDownloadedFile?(savedPath: string): Promise<{ ok: boolean; error?: { code: string; message?: string } }>
+  openDownloadedFile?(savedPath: string): Promise<{ ok: boolean; error?: { code: string; message?: string } }>
 }
 interface CapacitorGlobal {
   isNativePlatform?: () => boolean
@@ -45,7 +53,116 @@ interface TerminalBridge {
   onExit(cb: (event: { id: string; exitCode: number; signal?: number }) => void): () => void
 }
 interface DeviceBridge { status(): Promise<{ ok: true; value: { deviceId?: string; state?: string } } | { ok: false; error: { code: string } }> }
-declare global { interface Window { aaNative?: ElectronBridge; aaTerminal?: TerminalBridge; aaDevice?: DeviceBridge; Capacitor?: CapacitorGlobal } }
+export type SpeechDownloadSource = 'auto' | 'huggingface' | 'hf-mirror'
+export type SpeechLanguage = 'auto' | 'zh' | 'en' | 'yue' | 'ja' | 'ko'
+export type LocalSpeechPhase =
+  | 'unavailable'
+  | 'unprepared'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'standby'
+  | 'waking'
+  | 'ready'
+  | 'failed'
+export interface LocalSpeechProgress {
+  resource: string
+  completedBytes: number
+  totalBytes: number
+  pct: number
+  source?: SpeechDownloadSource
+}
+export interface SpeechDirValidation {
+  ok: boolean
+  path: string
+  exists: boolean
+  writable: boolean
+  freeBytes: number | null
+  requiredBytes: number
+  recommendedBytes: number
+  enoughSpace: boolean
+  alreadyInstalled: boolean
+  errorCode?: string
+  message?: string
+}
+export interface LocalSpeechError {
+  code: string
+  message: string
+  source?: SpeechDownloadSource
+  resource?: string
+  host?: string
+  httpStatus?: number
+}
+export interface SpeechConfigPatch {
+  enabled?: boolean
+  modelDir?: string
+  downloadSource?: SpeechDownloadSource
+  language?: SpeechLanguage | string
+  inputDeviceId?: string
+  autoPromptDownload?: boolean
+}
+export interface ElectronSpeechStatus {
+  available: boolean
+  enabled?: boolean
+  workerRunning?: boolean
+  service?: 'sensevoice-int8'
+  phase: LocalSpeechPhase
+  language?: SpeechLanguage | string
+  downloadSource?: SpeechDownloadSource
+  inputDeviceId?: string
+  autoPromptDownload?: boolean
+  modelDir?: string
+  defaultModelDir?: string
+  customModelDir?: string
+  installed?: boolean
+  installedBytes?: number
+  freeBytes?: number | null
+  modelSizeMb: number
+  recommendedDiskMb?: number
+  estimatedRamMb?: number
+  maxAudioBytes: number
+  maxDurationSeconds: number
+  micPermission: 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown'
+  progress?: LocalSpeechProgress
+  error?: LocalSpeechError
+}
+export type SpeechIpcResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: string; message?: string } }
+export interface ElectronSpeechBridge {
+  status(): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  configure?(patch: SpeechConfigPatch): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  validateDir?(dirPath: string): Promise<SpeechIpcResult<SpeechDirValidation>>
+  pickDir?(): Promise<SpeechIpcResult<{ cancelled: boolean; validation?: SpeechDirValidation }>>
+  revealDir?(): Promise<SpeechIpcResult<{ revealed: boolean; path: string }>>
+  deleteModels?(): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  unload?(): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  requestMicPermission(): Promise<SpeechIpcResult<{ granted: boolean; status: string }>>
+  prepare(opts?: { downloadSource?: SpeechDownloadSource; modelDir?: string }): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  cancelPrepare(): Promise<SpeechIpcResult<ElectronSpeechStatus>>
+  transcribe(input: { audioBase64: string; language?: string }): Promise<SpeechIpcResult<{ text: string; audioSeconds: number; inferenceSeconds: number }>>
+  cancelTranscribe(): Promise<SpeechIpcResult<{ ok: boolean }>>
+  onStatus(cb: (status: ElectronSpeechStatus) => void): () => void
+}
+export interface CapacitorSpeechCapabilities {
+  platform: string
+  hasMicrophone: boolean
+  onDeviceAvailable: boolean
+  micPermission: string
+  speechPermission?: string
+}
+export interface CapacitorSpeechPlugin {
+  getCapabilities(opts?: { language?: string }): Promise<CapacitorSpeechCapabilities>
+  requestMicrophonePermission(): Promise<{ granted: boolean; status: string }>
+  start(opts?: { language?: string }): Promise<{ onDevice?: boolean }>
+  stop(): Promise<void>
+  cancel(): Promise<void>
+  addListener(
+    eventName: string,
+    listenerFunc: (data: any) => void,
+  ): Promise<{ remove: () => void | Promise<void> }> | { remove: () => void | Promise<void> }
+}
+declare global { interface Window { aaNative?: ElectronBridge; aaTerminal?: TerminalBridge; aaDevice?: DeviceBridge; aaSpeech?: ElectronSpeechBridge; Capacitor?: CapacitorGlobal } }
 
 export const kind = (): Kind => (window.aaNative ? 'electron' : window.Capacitor?.isNativePlatform?.() ? 'capacitor' : 'web')
 export const isNativeApp = () => kind() !== 'web'
@@ -56,24 +173,59 @@ export const nativePlatform = (): 'macos' | 'windows' | 'linux' | 'android' | 'i
 }
 
 const cap = (name: string) => (typeof window === 'undefined' ? undefined : window.Capacitor?.Plugins?.[name])
+export const electronSpeech = (): ElectronSpeechBridge | undefined =>
+  (typeof window === 'undefined' ? undefined : window.aaSpeech)
+export const capacitorSpeech = (): CapacitorSpeechPlugin | undefined =>
+  cap('AnywhereSpeech') as CapacitorSpeechPlugin | undefined
 
 /** Show a notification now. Returns false if nothing could be shown (permission denied etc.). */
-export async function notifyNow(title: string, body: string): Promise<boolean> {
+export async function notifyNow(title: string, body: string, opts?: { hash?: string }): Promise<boolean> {
+  const safeHash = typeof opts?.hash === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(opts.hash) ? opts.hash : undefined
   try {
-    if (window.aaNative) return await window.aaNative.notify(title, body)
+    if (window.aaNative) return await window.aaNative.notify(title, body, safeHash ? { hash: safeHash } : undefined)
     const ln = cap('LocalNotifications')
     if (ln) {
       const perm = await ln.requestPermissions()
       if (perm.display !== 'granted') return false
-      await ln.schedule({ notifications: [{ id: Math.floor(Math.random() * 2 ** 30), title, body, schedule: { at: new Date(Date.now() + 800) } }] })
+      await ln.schedule({
+        notifications: [{
+          id: Math.floor(Math.random() * 2 ** 30),
+          title,
+          body,
+          ...(safeHash ? { extra: { hash: safeHash } } : {}),
+          schedule: { at: new Date(Date.now() + 800) },
+        }],
+      })
       return true
     }
     if ('Notification' in window) {
       if (Notification.permission === 'default') await Notification.requestPermission()
-      if (Notification.permission === 'granted') { new Notification(title, { body, icon: '/icon.svg' }); return true }
+      if (Notification.permission === 'granted') {
+        const n = new Notification(title, { body, icon: '/icon.svg' })
+        n.onclick = () => {
+          try { window.focus() } catch { /* ignore */ }
+          if (safeHash) window.location.hash = safeHash
+          try { n.close() } catch { /* ignore */ }
+        }
+        return true
+      }
     }
   } catch { /* fall through */ }
   return false
+}
+
+/** Mobile (Capacitor): handle taps on scheduled local notifications carrying `extra.hash`. */
+export function onNativeNotificationClick(cb: (hash: string) => void): () => void {
+  const ln = cap('LocalNotifications')
+  if (!ln?.addListener) return () => {}
+  let handle: Promise<{ remove: () => void }> | undefined
+  try {
+    handle = Promise.resolve(ln.addListener('localNotificationActionPerformed', (ev: { notification?: { extra?: { hash?: unknown } } }) => {
+      const h = ev?.notification?.extra?.hash
+      if (typeof h === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(h)) cb(h)
+    }))
+  } catch { return () => {} }
+  return () => { void handle?.then((h) => h?.remove?.()).catch(() => {}) }
 }
 
 export function setBadge(n: number) {
@@ -115,6 +267,16 @@ export function openExternal(url: string) { if (window.aaNative) window.aaNative
 export function writeClipboard(text: string): boolean {
   try { if (window.aaNative?.writeClipboard) { window.aaNative.writeClipboard(text); return true } } catch { /* fall through */ }
   return false
+}
+
+export const hasNativeDownload = (): boolean => typeof window !== 'undefined' && typeof window.aaNative?.downloadFile === 'function'
+export const onNativeDownloadProgress = (cb: (ev: { id: string; received: number; total?: number; percent?: number }) => void) =>
+  window.aaNative?.onDownloadProgress?.(cb) ?? (() => {})
+export const revealDownloadedFile = async (savedPath: string): Promise<boolean> => {
+  try { return (await window.aaNative?.revealDownloadedFile?.(savedPath))?.ok === true } catch { return false }
+}
+export const openDownloadedFile = async (savedPath: string): Promise<boolean> => {
+  try { return (await window.aaNative?.openDownloadedFile?.(savedPath))?.ok === true } catch { return false }
 }
 
 /** Mobile: status-bar text colour follows the theme (dark UI → light icons). */
@@ -295,6 +457,16 @@ export function onNativeDeepLink(cb: (url: string) => void): () => void {
     }))
   } catch { return () => {} }
   return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }
+}
+
+/** Mobile (Capacitor): read the URL that cold-launched the app (e.g. tapping a Home Screen widget), if any. */
+export async function getNativeLaunchUrl(): Promise<string | null> {
+  const app = cap('App')
+  if (!app?.getLaunchUrl) return null
+  try {
+    const r = await app.getLaunchUrl()
+    return typeof r?.url === 'string' && r.url.trim() ? r.url.trim() : null
+  } catch { return null }
 }
 
 /** Mobile (Capacitor): listen for app foreground/background state changes (`appStateChange`). */

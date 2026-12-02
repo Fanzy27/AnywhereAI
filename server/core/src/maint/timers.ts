@@ -7,7 +7,7 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import type { AuthService } from '../auth/service.ts'
-import type { TicketStore } from '../auth/tickets.ts'
+import type { DownloadTicketStore, TicketStore } from '../auth/tickets.ts'
 import { purgeExpiredSources } from '../sources/service.ts'
 import { purgeExpiredAttachments } from '../attachments/store.ts'
 import { purgePushDedupe } from '../push/service.ts'
@@ -24,7 +24,7 @@ export interface MaintOpts {
   reconcileIntervalMs?: number | undefined
   now?: () => number
 }
-export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore; reconcileSessions?: () => Promise<number> }
+export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore; downloadTickets?: DownloadTicketStore; reconcileSessions?: () => Promise<number> }
 
 export async function purgeIdempotency(db: Db, ttlMs: number, now: number): Promise<number> {
   const r = await db.query(`DELETE FROM idempotency_keys WHERE created_at < $1`, [now - ttlMs])
@@ -59,10 +59,14 @@ export class Maintenance {
     this.every('pruneRaw', this.o.intervalMs, async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000))
     this.every('pairingCodes', this.o.intervalMs, async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000))
     this.every('idempotencyKeys', this.o.intervalMs, async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now))
-    this.every('streamTickets', this.o.ticketSweepMs, async () => this.d.tickets.sweep())
+    this.every('streamTickets', this.o.ticketSweepMs, async () => this.d.tickets.sweep() + (this.d.downloadTickets?.sweep() ?? 0))
     if (this.d.reconcileSessions) {
       const reconFn = this.d.reconcileSessions
       this.every('reconcileSessions', Math.max(5_000, this.o.reconcileIntervalMs ?? 120_000), async () => reconFn())
+    }
+    if (this.o.dataDir) {
+      const dataDir = this.o.dataDir
+      this.every('attachments', this.o.intervalMs, async () => purgeExpiredAttachments(this.d.db, dataDir, this.now))
     }
     const ttl = this.o.ledgerTtlDays
     if (ttl !== undefined) {
@@ -71,10 +75,6 @@ export class Maintenance {
         if (this.o.dataDir) {
           removed += await purgePushDedupe(this.d.db, this.now).catch((e: unknown) => {
             this.d.log.warn({ job: 'pushDedupe', err: (e as Error).message }, 'maintenance job failed')
-            return 0
-          })
-          removed += await purgeExpiredAttachments(this.d.db, this.o.dataDir, this.now).catch((e: unknown) => {
-            this.d.log.warn({ job: 'attachments', err: (e as Error).message }, 'maintenance job failed')
             return 0
           })
         }

@@ -4,8 +4,8 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { Bell, Bot, CalendarDays, ChevronRight, Info, Plug, Radio, Search, Smartphone, AiMark } from '../../ui/icons'
+import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { Bell, Bot, CalendarDays, ChevronRight, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Badge, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -25,7 +25,10 @@ import { MobileOnboarding } from './MobileOnboarding'
 import { Sources } from './Sources'
 import { Appearance } from './Appearance'
 import { Home } from './Home'
+import { WidgetsSettings } from './Widgets'
+import { VoiceInputSettings } from './VoiceInput'
 import { DataPrivacy } from './DataPrivacy'
+import { saveWidgetConfig, useWidgetConfig } from '../../lib/mobileWidgets'
 import { About } from './About'
 import { DailyDigestSettings } from './DailyDigest'
 import Onboarding from './Onboarding'
@@ -36,19 +39,19 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
+type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'console', icon: Activity }] },
   { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'daily', icon: CalendarClock }, { id: 'sources', icon: Radio }] },
-  { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'appearance', icon: Palette }, { id: 'data', icon: Database }, { id: 'about', icon: Info }] },
+  { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'widgets', icon: LayoutGrid }, { id: 'voice', icon: Mic }, { id: 'appearance', icon: Palette }, { id: 'data', icon: Database }, { id: 'about', icon: Info }] },
 ]
 
 /** Phone tile colours (iOS Settings style). */
 const TILE: Record<SectionId, string> = {
   server: 't-blue', devices: 't-green', agents: 't-teal', mcp: 't-indigo', console: 't-orange',
   notifications: 't-orange', autonomy: 't-indigo', daily: 't-violet', sources: 't-teal',
-  home: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
+  home: 't-blue', widgets: 't-indigo', voice: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
 }
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
 const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
@@ -62,6 +65,8 @@ const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   daily: (go) => <DailyDigestSettings go={go} />,
   sources: () => <Sources />,
   home: (go) => <Home go={go} />,
+  widgets: (go) => <WidgetsSettings go={go} />,
+  voice: (go) => <VoiceInputSettings go={go} />,
   appearance: () => <Appearance />,
   data: () => <DataPrivacy />,
   about: () => <About />,
@@ -73,6 +78,8 @@ function DevicesSection({ go }: { go: PageProps['go'] }) { return useLiveMode() 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
   const { devices, sources, agents, theme, accent, lang, documentBodies } = useStore()
+  const { voiceInput } = usePrefs()
+  const widgetConfig = useWidgetConfig()
   const hubOn = useLiveMode()
   const { servers: mcpServers } = useMcpServers(hubOn)
   const bad = sources.filter((s) => s.state === 'error').length
@@ -89,6 +96,8 @@ function useSummaries(): Record<SectionId, string> {
     daily: t('settings.sum.daily'),
     sources: !hubOn ? t('live.server.sum.off') : bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
     home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
+    widgets: widgetConfig.configured ? t('settings.sum.widgetsOn', { n: widgetConfig.enabledCategories.length }) : t('settings.sum.widgetsUnset'),
+    voice: voiceInput.enabled ? t('settings.sum.voiceOn') : t('settings.sum.voiceOff'),
     appearance: `${t(`settings.look.theme.${theme}`)} · ${t(`settings.look.accent.${accent}`)} · ${lang === 'zh' ? '中文' : 'English'}`,
     data: hubOn ? t('settings.sum.dataLive') : t('settings.sum.dataLocal'),
     about: `v${APP_VERSION.split(' ')[0]}`,
@@ -104,6 +113,7 @@ export default function Page({ param, go }: PageProps) {
   const sums = useSummaries()
   const hubOn = useLiveMode()
   const noticeUnread = useNotificationUnread()
+  const widgetConfig = useWidgetConfig()
 
   const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
   const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
@@ -140,6 +150,26 @@ export default function Page({ param, go }: PageProps) {
               <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
             </button></li>
           </ul>
+          {!widgetConfig.configured && !widgetConfig.promptDismissed && (
+            <div className="wg-nudge" role="region" aria-label={t('settings.widgets.nudge.title')}>
+              <button type="button" className="wg-nudge-main" onClick={() => open('widgets')}>
+                <span className="ph-tile t-indigo" aria-hidden><LayoutGrid strokeWidth={2} /></span>
+                <span className="stack grow">
+                  <strong>{t('settings.widgets.nudge.title')}</strong>
+                  <span className="settings-hint">{t('settings.widgets.nudge.sub')}</span>
+                </span>
+                <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+              </button>
+              <button
+                type="button"
+                className="wg-nudge-close"
+                aria-label={t('common.close')}
+                onClick={() => saveWidgetConfig({ promptDismissed: true })}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </div>
+          )}
           <ul className="ph-group has-tiles">
             {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
             {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
@@ -150,7 +180,20 @@ export default function Page({ param, go }: PageProps) {
             <section key={g.id} aria-labelledby={`settings-g-${g.id}`}>
               <h3 className="ph-sec" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
               <ul className="ph-group has-tiles">
-                {g.items.map((i) => row(i.id, i.icon, TILE[i.id], t(`settings.sec.${i.id}`), () => open(i.id), i.id === 'notifications' && noticeUnread > 0 ? t('settings.notif.server.sub', { n: noticeUnread }) : undefined))}
+                {g.items.map((i) => row(
+                  i.id,
+                  i.icon,
+                  TILE[i.id],
+                  t(`settings.sec.${i.id}`),
+                  () => open(i.id),
+                  i.id === 'notifications' && noticeUnread > 0
+                    ? t('settings.notif.server.sub', { n: noticeUnread })
+                    : i.id === 'widgets'
+                      ? sums.widgets
+                      : i.id === 'voice'
+                        ? sums.voice
+                        : undefined,
+                ))}
                 {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
               </ul>
             </section>

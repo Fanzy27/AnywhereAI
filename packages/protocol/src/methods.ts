@@ -292,6 +292,15 @@ export const BotCreateProjectMetaSchema = looseObject({
 })
 export type BotCreateProjectMeta = z.infer<typeof BotCreateProjectMetaSchema>
 
+export const AgentRecheckParamsSchema = looseObject({
+  /** When set, re-probe this single agent; when omitted, re-probe agents currently in `needs_login` / `unavailable`. */
+  agentId: Id.optional(),
+})
+export const AgentRecheckResultSchema = looseObject({
+  agents: z.array(AgentDeclSchema).max(100),
+  changed: z.boolean(),
+})
+
 export const BotCreateParamsSchema = looseObject({
   name: z.string().min(1).max(80),
   /** One-line role/duty written into the Bot's role. */
@@ -369,6 +378,8 @@ export const METHODS = {
   'node.workspace.create': m('hub_to_device', WorkspaceCreateParamsSchema, z.object({ cwd: z.string().max(4_096) }), 'device', true),
   'node.agent.catalog': m('hub_to_device', looseObject({ agentId: Id }), AgentCatalogSchema, 'device', false),
   'node.agent.commands': m('hub_to_device', AgentCommandsParamsSchema, AgentCommandsResultSchema, 'device', false),
+  /** Re-probe agent readiness / CLI sign-in status on the device (and push `core.node.update` if changed). */
+  'node.agent.recheck': m('hub_to_device', AgentRecheckParamsSchema, AgentRecheckResultSchema, 'device', false),
   /** Create one Bot on the device's runtime (a side effect: never auto-retried after a disconnect). */
   'node.bot.create': m('hub_to_device', BotCreateParamsSchema, BotCreateResultSchema, 'device', true),
   /** Delete one Bot runtime object (a side effect: never auto-retried after a disconnect). */

@@ -72,7 +72,7 @@ test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: stdout events map to protoco
   for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, String(e.kind))
 })
 
-test('claude dialect: interrupt request shape; native fork is advertised, ask modes are not', async () => {
+test('claude dialect: interrupt request shape; native fork and snapshot side-ask are advertised', async () => {
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-'))); const log = join(d, 'log.jsonl')
   const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: log } })
   try {
@@ -82,7 +82,7 @@ test('claude dialect: interrupt request shape; native fork is advertised, ask mo
     const m = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.kind === 'stdin').map((l) => l.v).find((v) => v.request?.subtype === 'interrupt')
     assert.equal(m.type, 'control_request'); assert.match(m.request_id, /^int-/)
     const c = a.capabilities()
-    assert.equal(c.fork, 'native'); assert.deepEqual(c.ask, []); assert.equal((c as any).forkProbe, 'verified')
+    assert.equal(c.fork, 'native'); assert.deepEqual(c.ask, ['snapshot']); assert.equal((c as any).forkProbe, 'verified')
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })
 

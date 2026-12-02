@@ -639,4 +639,81 @@ describe('web background monitoring fold, session mapping & SSR UI', () => {
       { sessionId: 's_run' },
     ])
   })
+
+  it('renders explicit waiting-on-background-task state + manual end-wait action (never Completed) when declared task never ends', async () => {
+    const mod = await loadInlineTsx<{
+      renderWaiting: () => { headerWaiting: string; headerWaitingBgAgent: string; stripWaitingUnstoppable: string; stripWaitingMulti: string }
+    }>(`
+      import React from 'react'
+      import { renderToStaticMarkup } from 'react-dom/server'
+      import { StoreProvider } from './src/lib/store'
+      import { TurnHeader } from './src/features/orca-chat/OrcaMessageRow'
+      import { OrcaBackgroundTasksStrip } from './src/features/orca-chat/OrcaBackgroundTasksStrip'
+
+      export function renderWaiting() {
+        const wrap = (node: React.ReactNode) => renderToStaticMarkup(<StoreProvider>{node}</StoreProvider>)
+        const headerWaiting = wrap(
+          <TurnHeader
+            turn={1}
+            foldable={true}
+            open={false}
+            onToggle={() => {}}
+            meta={{ startedAt: 1000, monitoring: true, yieldMode: 'monitoring', workedMs: 4000 }}
+          />
+        )
+        const headerWaitingBgAgent = wrap(
+          <TurnHeader
+            turn={1}
+            foldable={true}
+            open={false}
+            onToggle={() => {}}
+            meta={{ startedAt: 1000, monitoring: true, yieldMode: 'background_agent', workedMs: 4000 }}
+          />
+        )
+        const stripWaitingUnstoppable = wrap(
+          <OrcaBackgroundTasksStrip
+            monitoring={true}
+            waiting={true}
+            tasks={[{ taskId: 'acp_stuck_1', taskType: 'shell', description: 'Long ACP job', stoppable: false, startedAt: Date.now() - 900_000 }]}
+            onStopTask={async () => {}}
+            onStopAll={() => {}}
+            onEndWait={() => {}}
+          />
+        )
+        const stripWaitingMulti = wrap(
+          <OrcaBackgroundTasksStrip
+            monitoring={false}
+            waiting={true}
+            tasks={[
+              { taskId: 'sub_1', taskType: 'agent', description: 'Agent A', stoppable: true, startedAt: Date.now() - 900_000 },
+              { taskId: 'sub_2', taskType: 'agent', description: 'Agent B', stoppable: false, startedAt: Date.now() - 800_000 },
+            ]}
+            onStopTask={async () => {}}
+            onStopAll={() => {}}
+            onEndWait={() => {}}
+          />
+        )
+        return { headerWaiting, headerWaitingBgAgent, stripWaitingUnstoppable, stripWaitingMulti }
+      }
+    `)
+
+    const html = mod.renderWaiting()
+    // TurnHeader shows waiting status (NOT Completed / 已完成!)
+    assert.match(html.headerWaiting, /Waiting on background tasks|等待后台任务中/)
+    assert.doesNotMatch(html.headerWaiting, /Completed|已完成/)
+    assert.match(html.headerWaitingBgAgent, /Waiting on background subagent|等待后台子 Agent 完成/)
+    assert.doesNotMatch(html.headerWaitingBgAgent, /Completed|已完成/)
+
+    // Strip shows explicit waiting state + guaranteed manual-end button even when task.stoppable === false
+    assert.match(html.stripWaitingUnstoppable, /data-bg-waiting="true"/)
+    assert.match(html.stripWaitingUnstoppable, /Waiting on background task|等待后台任务/)
+    assert.match(html.stripWaitingUnstoppable, /Long ACP job/)
+    assert.match(html.stripWaitingUnstoppable, /data-testid="orca-bg-end-wait-btn"/)
+    assert.match(html.stripWaitingUnstoppable, /End wait|手动结束/)
+
+    // Strip ALSO renders for waiting background_agent even when monitoring === false
+    assert.match(html.stripWaitingMulti, /data-bg-waiting="true"/)
+    assert.match(html.stripWaitingMulti, /Waiting on 2 background tasks|等待 2 个后台任务/)
+    assert.match(html.stripWaitingMulti, /data-testid="orca-bg-end-wait-btn"/)
+  })
 })

@@ -122,6 +122,21 @@ export function foldFiniteChildWorkLiveness(tasks: readonly BackgroundTaskSummar
   return hasNonAgent ? 'monitoring' : null
 }
 
+/**
+ * Fold only persistent (`persistent: true`) live background tasks — used to decide whether a CLOSED (idle)
+ * session should still display `workingMode: 'monitoring'`. Finite tasks left behind by a failed/aborted turn
+ * must never disguise a closed session as still monitoring.
+ */
+export function foldPersistentChildWorkLiveness(tasks: readonly BackgroundTaskSummary[]): 'working' | 'monitoring' | null {
+  let hasNonAgent = false
+  for (const t of tasks) {
+    if (t.persistent !== true || isTerminalTaskStatus(t.status)) continue
+    if (isAgentBackgroundTask(t)) return 'working'
+    hasNonAgent = true
+  }
+  return hasNonAgent ? 'monitoring' : null
+}
+
 /** Working time accrues only during active reasoning/execution, never while passively monitoring background tasks. */
 export function isWorkingTimeAccruing(state: string, workingMode?: WorkingMode | null): boolean {
   return state === 'running' && workingMode !== 'monitoring'
@@ -194,7 +209,7 @@ export class BackgroundTaskTracker {
       const prev = this.tasks.get(taskId)
       const taskType = asTaskType(ev.taskType ?? prev?.taskType)
       const nativeType = typeof ev.nativeType === 'string' && ev.nativeType !== '' ? ev.nativeType.slice(0, 100) : prev?.nativeType
-      const background = prev?.background === true || isBackgroundTaskSignal({ background: ev.background, taskType, nativeType })
+      const background = prev?.background === true || isBackgroundTaskSignal({ background: ev.background, persistent: ev.persistent, taskType, nativeType })
       const description = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim().slice(0, 2_000) : prev?.description
       const persistent = typeof ev.persistent === 'boolean' ? ev.persistent : prev?.persistent
       const stoppable = typeof ev.stoppable === 'boolean' ? ev.stoppable : prev?.stoppable

@@ -257,7 +257,7 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
           const fallbackSid = opened.session.id
           await deps.tasks.bindSession(taskId, fallbackSid)
           const text = row.decision_note?.trim() ? `${row.message}\n\n——\n用户批注：${row.decision_note.trim()}` : row.message
-          await deps.hub.deliver(fallbackSid, { text, when: 'after_turn', clientMessageId: `proposal:${row.id}` })
+          await deps.hub.deliver(fallbackSid, { text, when: 'after_turn', clientMessageId: `proposal:${row.id}`, origin: { kind: 'automation', source: 'chief' } })
           await deps.db.query(`UPDATE proposals SET status='dispatched', updated_at=$2 WHERE id=$1`, [row.id, now])
           await deps.db.query(`UPDATE tasks SET state='running', updated_at=$2 WHERE id=$1 AND state IN ('queued','paused')`, [taskId, now])
           return { ok: true, sessionId: fallbackSid, taskId }
@@ -292,7 +292,8 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
          VALUES('chief',$1,$2,$3,NULL,'user',$4,1,$5,$6,$7,0,$8) ON CONFLICT DO NOTHING`,
         [cmid, sessionId, inputId, proj.id, proj.bot_agent_id, proj.bot_device_id ?? proj.device_id, taskId, now],
       )
-      await deps.hub.deliver(sessionId, { text, when: 'after_turn', inputId, clientMessageId: cmid, origin: { kind: 'automation', source: 'chief' } })
+      const proposalPreview = `[${proj.name}] ${row.title.replace(/\s+/g, ' ').trim()}`.slice(0, 180)
+      await deps.hub.deliver(sessionId, { text, when: 'after_turn', inputId, clientMessageId: cmid, origin: { kind: 'automation', source: 'chief' }, preview: proposalPreview })
       await deps.db.query(`UPDATE proposals SET status='dispatched', updated_at=$2 WHERE id=$1`, [row.id, now])
       await deps.db.query(`UPDATE tasks SET state='running', updated_at=$2 WHERE id=$1 AND state IN ('queued','paused')`, [taskId, now])
       return { ok: true, sessionId, taskId }
@@ -367,7 +368,7 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
       )
       await deps.hub.deliver(sessionId, { text, when: 'after_turn', inputId, clientMessageId: cmid, origin: { kind: 'automation', source: 'project_bot' } })
     } else {
-      await deps.hub.deliver(sessionId, { text, when: 'after_turn', clientMessageId: cmid })
+      await deps.hub.deliver(sessionId, { text, when: 'after_turn', clientMessageId: cmid, origin: { kind: 'automation', source: 'chief' } })
     }
     await deps.db.query(`UPDATE proposals SET status='dispatched', updated_at=$2 WHERE id=$1`, [row.id, now])
     await deps.db.query(`UPDATE tasks SET state='running', updated_at=$2 WHERE id=$1 AND state IN ('queued','paused')`, [taskId, now])
@@ -742,22 +743,30 @@ function normalizeFileLinks(raw: unknown, deviceNames?: ReadonlyMap<string, stri
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
-    const deviceId = typeof o['deviceId'] === 'string' ? o['deviceId'].trim().slice(0, 120) : ''
-    const path = typeof o['path'] === 'string' ? o['path'].trim().slice(0, 4_000) : ''
-    if (!deviceId || !isValidDeviceFilePath(path)) continue
-    const key = `${deviceId}\u0000${path}`
+    const rawDeviceId = typeof o['deviceId'] === 'string' ? o['deviceId'].trim().slice(0, 120) : ''
+    const rawPath = typeof o['path'] === 'string' ? o['path'].trim().slice(0, 4_000) : ''
+    const hasDevice = Boolean(rawDeviceId && isValidDeviceFilePath(rawPath))
+    const attachmentId = typeof o['attachmentId'] === 'string' && o['attachmentId'].trim() !== '' ? o['attachmentId'].trim().slice(0, 120) : undefined
+    if (!hasDevice && !attachmentId) continue
+    const key = hasDevice ? `dev:${rawDeviceId}\u0000${rawPath}` : `att:${attachmentId!}`
     if (seen.has(key)) continue
     seen.add(key)
-    const liveName = deviceNames?.get(deviceId)
+    const liveName = hasDevice ? deviceNames?.get(rawDeviceId) : undefined
     const storedName = typeof o['deviceName'] === 'string' && o['deviceName'].trim() !== '' ? o['deviceName'].trim().slice(0, 200) : undefined
-    const deviceName = (liveName && liveName.trim() !== '' ? liveName.trim().slice(0, 200) : storedName)
+    const deviceName = hasDevice ? (liveName && liveName.trim() !== '' ? liveName.trim().slice(0, 200) : storedName) : undefined
+    const name = typeof o['name'] === 'string' && o['name'].trim() !== '' ? o['name'].trim().slice(0, 500) : undefined
+    const size = typeof o['size'] === 'number' && Number.isFinite(o['size']) && o['size'] >= 0 ? Math.floor(o['size']) : undefined
+    const sha256 = typeof o['sha256'] === 'string' && /^[0-9a-f]{64}$/i.test(o['sha256'].trim()) ? o['sha256'].trim().toLowerCase() : undefined
     const title = typeof o['title'] === 'string' && o['title'].trim() !== '' ? o['title'].trim().slice(0, 200) : undefined
     const description = typeof o['description'] === 'string' && o['description'].trim() !== '' ? o['description'].trim().slice(0, 500) : undefined
     const mimeType = typeof o['mimeType'] === 'string' && o['mimeType'].trim() !== '' ? o['mimeType'].trim().slice(0, 120) : undefined
     out.push({
-      deviceId,
-      path,
+      ...(hasDevice ? { deviceId: rawDeviceId, path: rawPath } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),
+      ...(attachmentId !== undefined ? { attachmentId } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(size !== undefined ? { size } : {}),
+      ...(sha256 !== undefined ? { sha256 } : {}),
       ...(title !== undefined ? { title } : {}),
       ...(description !== undefined ? { description } : {}),
       ...(mimeType !== undefined ? { mimeType } : {}),
@@ -986,11 +995,8 @@ export interface CreateAcceptanceInput {
   idempotencyKey?: string | null | undefined
 }
 
-async function pinAcceptanceAttachments(db: Db, images: readonly AcceptanceImage[]): Promise<void> {
-  const attIds = [...new Set(images.map((i) => i.attachmentId).filter((x): x is string => typeof x === 'string' && x !== ''))]
-  if (attIds.length === 0) return
-  await db.query(`UPDATE attachments SET expires_at = NULL WHERE id = ANY($1::text[])`, [attIds]).catch(() => undefined)
-}
+// All Hub attachments referenced by acceptance cards (images & Hub-staged deliverables) follow the
+// unified Hub attachment retention policy (`attachment_settings`, default 3 days) without permanent pinning.
 
 /** Create a standalone/task-linked acceptance card or blocker/user-input request card directly from Chief / Super Agent / Project Bot. */
 export async function createAcceptance(
@@ -1073,7 +1079,6 @@ export async function createAcceptance(
     }
   }
   const finalId = insertedId ?? id
-  if (images.length > 0) await pinAcceptanceAttachments(db, images)
   inboxBus.emit()
   opts?.push?.dispatchAsync({
     payload: {
@@ -1134,6 +1139,7 @@ export async function updateAcceptance(
     })
   }
   const normalizedImages = patch.images !== undefined ? normalizeImages(patch.images) : undefined
+  const normalizedFiles = patch.files !== undefined ? normalizeFileLinks(patch.files) : undefined
   await db.query(
     `UPDATE acceptances
         SET title = COALESCE($2, title),
@@ -1162,7 +1168,7 @@ export async function updateAcceptance(
       patch.criteria !== undefined ? JSON.stringify(normalizeStringList(patch.criteria)) : null,
       patch.summary !== undefined ? patch.summary.trim().slice(0, 20_000) : null,
       patch.docs !== undefined ? JSON.stringify(normalizeDocLinks(patch.docs)) : null,
-      patch.files !== undefined ? JSON.stringify(normalizeFileLinks(patch.files)) : null,
+      normalizedFiles !== undefined ? JSON.stringify(normalizedFiles) : null,
       patch.links !== undefined ? JSON.stringify(normalizeUrlLinks(patch.links)) : null,
       normalizedImages !== undefined ? JSON.stringify(normalizedImages) : null,
       patch.todos !== undefined ? JSON.stringify(normalizeTodoLinks(patch.todos)) : null,
@@ -1171,7 +1177,6 @@ export async function updateAcceptance(
       now,
     ],
   )
-  if (normalizedImages && normalizedImages.length > 0) await pinAcceptanceAttachments(db, normalizedImages)
   inboxBus.emit()
   const view = await getAcceptanceView(db, id)
   if (view && replyId && replyText) {
@@ -1409,7 +1414,10 @@ export async function enqueueAcceptanceActionWake(
     lines.push(`关联文档：${acc.docs.map((d) => (d.title ? `[[${d.path}|${d.title}]]` : `[[${d.path}]]`)).join('、')}`)
   }
   if (acc.files && acc.files.length > 0) {
-    lines.push(`关联设备文件：${acc.files.map((f) => `${f.title ? `${f.title} (` : ''}${f.deviceName ?? f.deviceId}:${f.path}${f.title ? ')' : ''}`).join('、')}`)
+    lines.push(`关联设备文件：${acc.files.map((f) => {
+      const ref = f.deviceId && f.path ? `${f.deviceName ?? f.deviceId}:${f.path}` : (f.name ?? f.attachmentId ?? 'attachment')
+      return f.title ? `${f.title} (${ref})` : ref
+    }).join('、')}`)
   }
   if (acc.links && acc.links.length > 0) {
     lines.push(`关联链接：${acc.links.map((l) => (l.title ? `${l.title} (${l.url})` : l.url)).join('、')}`)

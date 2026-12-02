@@ -335,6 +335,10 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     })
     assert.equal(restAgyAsk.status, 200)
     assert.equal(restAgyAsk.body.modeUsed, 'digest')
+    assert.equal(restAgyAsk.body.modelAsked, false)
+    assert.equal(restAgyAsk.body.degraded, true)
+    assert.equal(restAgyAsk.body.degradationReason, 'agent_unsupported')
+    assert.ok(typeof restAgyAsk.body.degradationNotice === 'string' && restAgyAsk.body.degradationNotice.length > 0)
     assert.deepEqual(restAgyAsk.body.availableModes, ['digest'])
     assert.equal((await env.hub.store.require('ses_agy_user')).last_seq, seqBeforeAsk, 'ask never writes to main timeline')
 
@@ -382,8 +386,11 @@ test('delivery semantics end-to-end: interrupt / queue / ask across Antigravity 
     })
     assert.equal(restCodexAsk.status, 200)
     assert.equal(restCodexAsk.body.modeUsed, 'fork')
+    assert.equal(restCodexAsk.body.modelAsked, true)
+    assert.equal(restCodexAsk.body.degraded, false)
+    assert.equal(restCodexAsk.body.degradationReason, null)
     assert.match(String(restCodexAsk.body.answer), /Side answer for ses_codex_run/)
-    assert.equal(forks.length, 1)
+    assert.equal(forks.length, 0, 'hub ask must not pre-call node.session.fork (no double fork)')
     assert.equal(asks.length, 1)
     assert.equal((await env.hub.store.require('ses_codex_run')).last_seq, seqCodexBefore)
 

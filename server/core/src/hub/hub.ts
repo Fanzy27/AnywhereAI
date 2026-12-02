@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../digest/scrub.ts'
@@ -17,7 +17,7 @@ import { AgentPreferencesStore, type AgentPreference, type AgentPreferencePatch 
 import type { SessionRow } from '../store/rows.ts'
 import type { Fanout } from './fanout.ts'
 import { DeviceLink, CLOSE } from './link.ts'
-import { TicketStore } from '../auth/tickets.ts'
+import { DownloadTicketStore, TicketStore } from '../auth/tickets.ts'
 import { leases } from '../store/leases.ts'
 import { newId } from '../util/ids.ts'
 import { resolveMonitorBot, MONITOR_BOT_NAME } from '../extract/worker.ts'
@@ -115,6 +115,8 @@ export interface DeliverInput {
   inputId?: string | undefined
   clientMessageId?: string | undefined
   origin?: DeliverParams['origin'] | undefined
+  preview?: string | undefined
+  hidden?: boolean | undefined
   attachments?: DeliverParams['attachments'] | undefined
 }
 export interface SessionAskInput {
@@ -124,12 +126,18 @@ export interface SessionAskInput {
   maxReplyChars?: number | undefined
   forkPoint?: 'last_turn_end' | 'now' | undefined
 }
+export type AskDegradationReason = 'agent_unsupported' | 'device_offline' | 'fork_failed' | 'timeout'
+
 export interface SessionAskResult {
   sessionId: string
   modeUsed: 'fork' | 'snapshot' | 'digest'
   requestedMode: AskMode | 'auto'
   availableModes: AskMode[]
   answerKind: 'model_answer' | 'retrieved_entries'
+  modelAsked: boolean
+  degraded: boolean
+  degradationReason: AskDegradationReason | null
+  degradationNotice: string | null
   answer: string | null
   forkId?: string | null | undefined
   entries?: Array<Record<string, unknown>> | undefined
@@ -186,6 +194,7 @@ export class Hub {
   readonly db: Db; readonly log: Log; readonly cfg: Config; readonly auth: AuthService; readonly store: SessionStore; readonly fanout: Fanout; readonly serverVersion: string
   readonly agentPreferences: AgentPreferencesStore
   readonly tickets = new TicketStore()
+  readonly downloadTickets = new DownloadTicketStore()
   readonly metrics = { slowDeviceSockets: 0, connects: 0, replacedLinks: 0 }
   private readonly links = new Map<string, DeviceLink>()
   private readonly openLanes = new KeyedQueue()
@@ -244,6 +253,8 @@ export class Hub {
   proactivity: import('../chief/proactivity.ts').ProactivitySettings | undefined
   /** P2-1 user-defined proactive rules. */
   rules: import('../chief/rules.ts').Rules | undefined
+  /** Server-managed conditional self-wake watchers. */
+  watchers: import('../chief/watchers.ts').WatchersService | undefined
   /** Dual-placement information source connector manager (cloud 24/7 + local_device). */
   sources: import('../sources/manager.ts').SourceConnectorManager | undefined
   /** Periodic report worker runner (daily / weekly / monthly reports via built-in 报告员 bot). */
@@ -520,6 +531,8 @@ export class Hub {
       ...(input.stopAndSend === true ? { stopAndSend: true } : {}),
       ...(input.attachments ? { attachments: input.attachments } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
+      ...(input.preview !== undefined && input.preview.trim() !== '' ? { preview: input.preview.trim().slice(0, 400) } : {}),
+      ...(input.hidden === true ? { hidden: true } : {}),
       clientMessageId: cmid,
     }
     const ph = createHash('sha256').update(JSON.stringify({
@@ -528,6 +541,8 @@ export class Hub {
       ...(input.stopAndSend === true ? { s: true } : {}),
       a: input.attachments ?? null,
       o: input.origin ?? null,
+      ...(input.preview !== undefined && input.preview.trim() !== '' ? { p: input.preview.trim().slice(0, 400) } : {}),
+      ...(input.hidden === true ? { h: true } : {}),
       i: input.inputId ?? null,
     })).digest('hex')
     const now = Date.now()
@@ -1108,6 +1123,33 @@ export class Hub {
     this.catalogs.set(key, { at: now, value })
     if (this.catalogs.size > 500) for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
     return value
+  }
+
+  /**
+   * Re-probe an agent's readiness / CLI sign-in state on its device (`node.agent.recheck`), invalidating any stale
+   * Hub-side catalog/commands cache. Falls back gracefully to `node.agent.catalog` on older device nodes.
+   */
+  async recheckAgent(
+    agentId: string,
+    deviceIdHint?: string,
+  ): Promise<{ deviceId: string; agentId: string; agent?: AgentDecl; changed: boolean }> {
+    const deviceId = await this.resolveOnlineAgentDevice(agentId, deviceIdHint)
+    this.catalogs.delete(`${deviceId}\u0000${agentId}`)
+    for (const k of this.agentCommandsCache.keys()) {
+      if (k.startsWith(`${deviceId}\u0000${agentId}\u0000`)) this.agentCommandsCache.delete(k)
+    }
+    try {
+      const res = await this.callDevice(deviceId, 'node.agent.recheck', { agentId }, 25_000)
+      const agent = res.agents.find((a) => a.id === agentId)
+      return { deviceId, agentId, ...(agent ? { agent } : {}), changed: res.changed }
+    } catch (err) {
+      if (!(err instanceof ProtocolError && err.code === 'E_UNSUPPORTED_METHOD')) throw err
+      // Older nodes without `node.agent.recheck` still self-heal `needs_login` when `node.agent.catalog` returns models.
+      await this.callDevice(deviceId, 'node.agent.catalog', { agentId }, 25_000).catch(() => undefined)
+      const row = (await this.db.query<{ node_hello: { agents?: AgentDecl[] } | null }>('SELECT node_hello FROM devices WHERE id=$1', [deviceId])).rows[0]
+      const agent = row?.node_hello?.agents?.find((a) => a.id === agentId)
+      return { deviceId, agentId, ...(agent ? { agent } : {}), changed: false }
+    }
   }
 
   /** Per-agent slash commands and modes (`node.agent.commands`), cached for 60 s per (device, agent, cwd). */
@@ -3562,32 +3604,50 @@ export class Hub {
     return { stoppedSessions: stoppedIds.length, stoppedIds, failed, droppedInputs }
   }
 
-  /** Withdraw one queued input without disturbing the running turn. */
+  /** Withdraw one queued input without disturbing the running turn. Only human user inputs may be cancelled. */
   async withdrawQueuedInput(sessionId: string, inputId: string): Promise<{ ok: true; withdrawn: true; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
+    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
+      throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be cancelled', { code: 'not_cancellable', inputId })
+    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
     const r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
-    if (!r.withdrawn) throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
     const queue = (r as { queue?: SessionQueueState }).queue
     if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
+    if (!r.withdrawn) {
+      if (r.code === 'not_cancellable') {
+        throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be cancelled', { code: 'not_cancellable', inputId })
+      }
+      throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
+    }
     return { ok: true, withdrawn: true, inputId, ...(queue ? { queue } : {}) }
   }
 
-  /** Edit one still-queued input's text on the device. */
+  /** Edit one still-queued input's text on the device. Only human user inputs may be edited. */
   async editQueuedInput(sessionId: string, inputId: string, text: string): Promise<{ ok: true; updated: true; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
+    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
+      throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be edited', { code: 'not_cancellable', inputId })
+    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
     const r = await this.callDevice(s.device_id, 'node.session.queue_edit', { sessionId, inputId, text })
-    if (!r.updated) throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
+    if (!r.updated) {
+      if (r.code === 'not_cancellable') {
+        throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be edited', { code: 'not_cancellable', inputId })
+      }
+      throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
+    }
     return { ok: true, updated: true, inputId, ...(r.queue ? { queue: r.queue } : {}) }
   }
 
-  /** Promote one still-queued input immediately via prompt (when idle), steer (when capable), or cancel+send (`stopIfUnsupported`). */
+  /** Promote one still-queued input immediately via prompt (when idle), steer (when capable), or cancel+send (`stopIfUnsupported`). Only human user inputs may be promoted. */
   async steerQueuedInput(
     sessionId: string,
     inputId: string,
@@ -3595,6 +3655,10 @@ export class Hub {
   ): Promise<{ ok: true; steered: true; landed?: 'prompt' | 'steer' | 'stop_and_send'; interrupted?: boolean; stopAndSent?: boolean; inputId: string; queue?: SessionQueueState }> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    const cachedItem = this.store.queueOf(s).items.find((x) => x.inputId === inputId)
+    if (cachedItem && (cachedItem.cancellable === false || !isUserQueueOrigin(cachedItem.origin))) {
+      throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be promoted', { code: 'not_cancellable', inputId })
+    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
     const r = await this.callDevice(s.device_id, 'node.session.queue_steer', {
@@ -3602,8 +3666,13 @@ export class Hub {
       inputId,
       ...(opts?.stopIfUnsupported === true ? { stopIfUnsupported: true } : {}),
     })
-    if (!r.steered) throw new ProtocolError('E_CONFLICT', 'cannot steer queued message right now', { code: r.code ?? 'unsupported' })
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
+    if (!r.steered) {
+      if (r.code === 'not_cancellable') {
+        throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be promoted', { code: 'not_cancellable', inputId })
+      }
+      throw new ProtocolError('E_CONFLICT', 'cannot steer queued message right now', { code: r.code ?? 'unsupported' })
+    }
     return {
       ok: true,
       steered: true,
@@ -3792,7 +3861,7 @@ export class Hub {
     const mode = input.mode ?? 'auto'
     const timeoutMs = Math.max(1_000, Math.min(600_000, input.timeoutMs ?? 90_000))
     const maxReplyChars = Math.max(100, Math.min(20_000, input.maxReplyChars ?? 2_000))
-    const forkPoint = input.forkPoint ?? 'last_turn_end'
+    void input.forkPoint
     const { decl } = await this.resolveAgentDelivery(s.device_id, s.agent_id)
     const caps = decl?.capabilities
     const online = s.device_id !== null && this.isOnline(s.device_id)
@@ -3823,11 +3892,43 @@ export class Hub {
           : mode === 'fork' ? ['fork']
             : ['snapshot', 'digest']
 
+    const buildDegradation = (modeUsed: 'fork' | 'snapshot' | 'digest'): {
+      modelAsked: boolean
+      degraded: boolean
+      degradationReason: AskDegradationReason | null
+      degradationNotice: string | null
+    } => {
+      const modelAsked = modeUsed !== 'digest'
+      const degraded = (!modelAsked && mode !== 'digest') || tried.length > 0
+      const degradationReason: AskDegradationReason | null = !degraded
+        ? null
+        : tried.some((x) => x.code === 'E_DEVICE_OFFLINE')
+          ? 'device_offline'
+          : tried.some((x) => x.code === 'E_ASK_TIMEOUT')
+            ? 'timeout'
+            : tried.length > 0
+              ? 'fork_failed'
+              : 'agent_unsupported'
+      const degradationNotice = !degraded
+        ? null
+        : !modelAsked
+          ? (degradationReason === 'device_offline'
+              ? '已降级为只读历史摘要（未向目标模型提问，原因：目标设备当前离线）。'
+              : degradationReason === 'timeout'
+                ? '已降级为只读历史摘要（未向目标模型提问，原因：实时旁路提问超时）。'
+                : degradationReason === 'fork_failed'
+                  ? '已降级为只读历史摘要（未向目标模型提问，原因：实时旁路调用失败）。'
+                  : '已降级为只读历史摘要（未向目标模型提问，原因：该执行器不支持真旁路问答）。')
+          : '原分叉旁路失败，已回退到无工具快照模式并向模型提问。'
+      return { modelAsked, degraded, degradationReason, degradationNotice }
+    }
+
     for (const m of order) {
       if (m === 'digest') {
         const res = await this.askSessionDigest(s, input.question, maxReplyChars, digest)
         return {
           ...res,
+          ...buildDegradation('digest'),
           requestedMode: mode,
           availableModes,
           ...(tried.length > 0 ? { tried, downgradedFrom: tried[0]!.mode } : {}),
@@ -3846,32 +3947,31 @@ export class Hub {
         throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
       }
       try {
-        let forkRef: string | undefined
-        if (m === 'fork') {
-          forkRef = (await this.callDevice(s.device_id, 'node.session.fork', { sessionId: s.id, boundary: forkPoint, writes: false }, 15_000)).forkRef
-        }
+        // Delegate ephemeral fork / snapshot creation & cleanup atomically to `node.session.ask` so we never leak a
+        // persisted `node.session.fork` thread before `askSide()` creates its own ephemeral read-only fork.
         const r = await this.callDevice(s.device_id, 'node.session.ask', {
           sessionId: s.id,
-          ...(forkRef ? { forkRef } : {}),
           question: input.question,
           mode: m,
           timeoutMs,
           maxReplyChars,
           allowTools: false,
         }, timeoutMs + 5_000)
+        const modeUsed = r.modeUsed === 'fork' ? 'fork' : 'snapshot'
         return {
           sessionId: s.id,
-          modeUsed: r.modeUsed === 'fork' ? 'fork' : 'snapshot',
+          modeUsed,
           requestedMode: mode,
           availableModes,
           answerKind: 'model_answer',
+          ...buildDegradation(modeUsed),
           answer: truncateText(scrubText(r.answer).text, maxReplyChars),
-          forkId: r.forkRef ?? forkRef ?? null,
+          forkId: r.forkRef ?? null,
           question: input.question,
           basedOn: r.basedOn as unknown as Record<string, unknown>,
-          disclaimer: r.modeUsed === 'fork'
+          disclaimer: modeUsed === 'fork'
             ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.'
-            : 'Answered from a snapshot at the last completed turn boundary without tools; in-flight work is not visible.',
+            : 'Answered via read-only side question without tools; claims of having executed actions are not trustworthy.',
           ...(tried.length > 0 ? { tried, downgradedFrom: tried[0]!.mode } : {}),
         }
       } catch (e) {
@@ -3879,7 +3979,7 @@ export class Hub {
           ? new ProtocolError('E_ASK_TIMEOUT', 'the question timed out', { mode: m })
           : e
         const code = mapped instanceof ProtocolError ? mapped.code : 'E_INTERNAL'
-        if (mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD')) {
+        if (mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD' || code === 'E_NO_ENGINE_REF' || code === 'E_AGENT_UNAVAILABLE')) {
           throw mapped
         }
         tried.push({ mode: m, code, message: mapped instanceof ProtocolError ? mapped.message : 'failed' })
@@ -3893,7 +3993,7 @@ export class Hub {
     question: string,
     maxReplyChars: number,
     digest?: DigestService,
-  ): Promise<Omit<SessionAskResult, 'requestedMode' | 'availableModes' | 'tried' | 'downgradedFrom'>> {
+  ): Promise<Omit<SessionAskResult, 'requestedMode' | 'availableModes' | 'modelAsked' | 'degraded' | 'degradationReason' | 'degradationNotice' | 'tried' | 'downgradedFrom'>> {
     if (digest) {
       const r = await digest.forSession(s.id, { limit: 5 })
       const entries = r.entries

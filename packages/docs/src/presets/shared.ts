@@ -73,7 +73,7 @@ export function lifeSeed(): Part {
     '- 运动节奏：记录偏好的运动方式与每周频率。',
     '- 体检与健康提醒：记录体检周期、过敏项或需留意的指标。', '',
     '## 近期记录',
-    '- 按日期追加体检摘要、运动里程碑或身体状态变化（无需事无巨细）。', '',
+    '> 按日期追加体检摘要、运动里程碑或身体状态变化（无需事无巨细）。', '',
     '## 关联',
     '- [[life/overview|生活总览]]',
   )
@@ -85,7 +85,7 @@ export function lifeSeed(): Part {
     '- Exercise rhythm: record activities you enjoy and a sustainable weekly cadence.',
     '- Checkups & care: track annual checkup windows, allergies, or key reminders.', '',
     '## Recent notes',
-    '- Append brief dated entries for checkups, workouts, or notable changes.', '',
+    '> Append brief dated entries for checkups, workouts, or notable changes.', '',
     '## Links',
     '- [[life/overview|Life overview]]',
   )
@@ -153,8 +153,8 @@ export function journalSeed(): Part {
   const body = (lang: 'zh' | 'en'): string => {
     const base = newJournalDoc(date, lang)
     const note = lang === 'zh'
-      ? '这是启动包放进来的第一篇日记。一天一篇，路径按年/月分片（`journal/YYYY/MM/YYYY-MM-DD`），规则见 `journal/AGENTS.md`。'
-      : 'The first daily note from the starter pack. One note per day, sharded by year/month (`journal/YYYY/MM/YYYY-MM-DD`); rules in `journal/AGENTS.md`.'
+      ? '> 这是启动包放进来的第一篇日记。一天一篇，路径按年/月分片（`journal/YYYY/MM/YYYY-MM-DD`），规则见 `journal/AGENTS.md`。'
+      : '> The first daily note from the starter pack. One note per day, sharded by year/month (`journal/YYYY/MM/YYYY-MM-DD`); rules in `journal/AGENTS.md`.'
     const anchor = lang === 'zh' ? '## 记录\n' : '## Notes\n'
     return base.includes(anchor) ? base.replace(anchor, `${anchor}${note}\n`) : `${base.replace(/\n$/, '')}\n${note}\n`
   }
@@ -169,10 +169,10 @@ export function projectSeed(id: string, title: L10n, goal: L10n): Part {
   const base = `projects/${id}`
   const proj = (lang: 'zh' | 'en') => {
     const zh = lang === 'zh'
-    return md('---', 'type: project', `created: ${SEED_DATE}`, 'status: active', `summary: ${goal[lang]}`, '---', `# ${title[lang]}`, '',
-      `## ${zh ? '目标' : 'Goal'}`, goal[lang], '',
-      `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, zh ? '- 核心假设与主要难点写在这里。' : '- Core hypotheses and key challenges live here.', '',
-      `## ${zh ? '下一步' : 'Next steps'}`, zh ? '1. 写下最具体的第一步（≤ 3 条）。' : '1. Write down the first concrete next step (<= 3 items).', '',
+    return md('---', 'type: project', `created: ${SEED_DATE}`, 'status: active', 'summary: ', '---', `# ${title[lang]}`, '',
+      `## ${zh ? '目标' : 'Goal'}`, `> ${goal[lang]}`, '',
+      `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, zh ? '> 核心假设与主要难点写在这里。' : '> Core hypotheses and key challenges live here.', '',
+      `## ${zh ? '下一步' : 'Next steps'}`, zh ? '> 写下当下最具体的 1–3 步动作。' : '> Write down 1–3 concrete next steps here.', '',
       `## ${zh ? '待办' : 'Open tasks'}`, F3 + 'query', 'tasks project=self', F3, '',
       `## ${zh ? '近期日志' : 'Recent log'}`, `- [[${base}/log]]`, `- [[${base}/decisions]]`, '')
   }
@@ -182,10 +182,9 @@ export function projectSeed(id: string, title: L10n, goal: L10n): Part {
     '---',
     `# ${title[lang]} ${lang === 'zh' ? '- 日志' : '– Log'}`, '',
     `## ${lang === 'zh' ? '日志' : 'Log'}`,
-    `### ${SEED_DATE}`,
     lang === 'zh'
-      ? '- **结论**：项目已建立。按日期倒序追加，一天一个 `###` 小节，先写结论再写细节与链接。'
-      : '- **Takeaway**: Project initialized. Append newest first (one `###` per day), conclusion before details and links.',
+      ? '> 按日期倒序追加，一天一个 `### YYYY-MM-DD` 小节，先写结论再写细节与链接。'
+      : '> Append newest first (one `### YYYY-MM-DD` section per day), conclusion before details and links.',
     '',
   )
   const dec = (lang: 'zh' | 'en') => md(
@@ -195,8 +194,8 @@ export function projectSeed(id: string, title: L10n, goal: L10n): Part {
     `# ${title[lang]} ${lang === 'zh' ? '- 决策' : '– Decisions'}`, '',
     `## ${lang === 'zh' ? '决策' : 'Decisions'}`,
     lang === 'zh'
-      ? '- 只追加不删改，每条写清：**日期 · 决定 · 原因（以及放弃了什么备选）**。'
-      : '- Append only; for each entry state: **date · decision · rationale (and rejected alternatives)**.',
+      ? '> 只追加不删改，每条写清：**日期 · 决定 · 原因（以及放弃了什么备选）**。'
+      : '> Append only; for each entry state: **date · decision · rationale (and rejected alternatives)**.',
     '',
   )
   const L = (f: (l: 'zh' | 'en') => string): L10n => ({ zh: f('zh'), en: f('en') })

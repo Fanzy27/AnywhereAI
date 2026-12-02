@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:;" />
+  <title>AnywhereAI Desktop Pet</title>
+  <link rel="stylesheet" href="./pet.css" />
+</head>
+<body class="pet-body" data-theme="light" data-dock="bottom" data-mode="idle">
+  <div id="pet-stage" class="pet-stage">
+    <!-- Anchored at exact (localX, localY) matching global screen anchor -->
+    <div id="pet-anchor" class="pet-anchor">
+      <!-- Warm terracotta drop halo (glows when dragging files/images over the cat) -->
+      <div id="pet-drop-halo" class="pet-drop-halo is-hidden" aria-hidden="true">
+        <span id="pet-drop-hint" class="pet-drop-hint">松手交给 Anywhere</span>
+      </div>
+
+      <!-- Rotatable Q-Cat container (0deg bottom/free, +90deg left bezel, -90deg right bezel) -->
+      <div id="pet-orient" class="pet-orient">
+        <!-- 100% Original Version B Q-Style Closed-Eye Edge-Peeking Guardian Cat -->
+        <svg id="pet-svg" class="pet-svg" width="144" height="108" viewBox="-72 -68 144 108" aria-hidden="true">
+          <defs>
+            <clipPath id="clip-edge">
+              <rect x="-72" y="-68" width="144" height="69" />
+            </clipPath>
+          </defs>
+
+          <!-- Peeking Q-Cat clipped cleanly at rim y = 0 -->
+          <g clip-path="url(#clip-edge)">
+            <g id="cat-body-group">
+              <g id="cat-tail-wrap" transform="translate(31, 2)">
+                <path id="cat-tail-shape" d="M 0 6 C 5 -8 14 -17 10 -29 C 8 -34 3 -32 4 -27 C 5 -20 -1 -10 -6 4 Z" fill="#1b1e26" />
+              </g>
+              <g id="ear-l" transform="translate(-20, -26)">
+                <path id="ear-l-path" d="M -2 5 L -5 -16 C -5 -18.8 -1.4 -19.8 1.2 -17.2 L 11 -6 Z" fill="#1b1e26" />
+              </g>
+              <g id="ear-r" transform="translate(20, -26)">
+                <path id="ear-r-path" d="M 2 5 L 5 -16 C 5 -18.8 1.4 -19.8 -1.2 -17.2 L -11 -6 Z" fill="#1b1e26" />
+              </g>
+              <path id="cat-dome" d="M -28 10 C -28 -17 -24 -34 0 -34 C 24 -34 28 -17 28 10 Z" fill="#1b1e26" />
+              <g id="cat-face">
+                <g id="cat-eyes"></g>
+                <ellipse id="cat-mouth" cx="0" cy="-6.2" rx="0" ry="0" fill="#d97757" opacity="0" />
+              </g>
+              <g id="cat-blush" opacity="0">
+                <ellipse cx="-16" cy="-8.5" rx="3.0" ry="1.6" fill="#d97757" opacity="0.45" />
+                <ellipse cx="16" cy="-8.5" rx="3.0" ry="1.6" fill="#d97757" opacity="0.45" />
+              </g>
+            </g>
+          </g>
+
+          <!-- Original Clean Q-Style Bean Paws -->
+          <g id="paw-l" transform="translate(-16, 1.5)">
+            <ellipse id="paw-l-shape" cx="0" cy="0" rx="7.2" ry="4.5" fill="#1b1e26" stroke="#f3efe5" stroke-width="1.15" />
+          </g>
+          <g id="paw-r" transform="translate(16, 1.5)">
+            <ellipse id="paw-r-shape" cx="0" cy="0" rx="7.2" ry="4.5" fill="#1b1e26" stroke="#f3efe5" stroke-width="1.15" />
+          </g>
+
+          <!-- Thinking 3 minimal dots -->
+          <g id="fx-thinking" opacity="0">
+            <circle id="th-1" cx="29" cy="-34" r="2.0" fill="#1b1e26" />
+            <circle id="th-2" cx="35" cy="-42" r="2.6" fill="#1b1e26" />
+            <circle id="th-3" cx="43" cy="-51" r="3.4" fill="#d97757" />
+          </g>
+
+          <!-- Sleep drifting z z -->
+          <g id="fx-sleep" opacity="0">
+            <text id="sl-1" x="22" y="-22" font-size="10.5" font-weight="600" fill="#1b1e26">z</text>
+            <text id="sl-2" x="30" y="-30" font-size="8.5" font-weight="600" fill="#d97757">z</text>
+            <text id="sl-3" x="37" y="-38" font-size="7.2" font-weight="600" fill="#1b1e26">z</text>
+          </g>
+
+          <!-- Happy / Done minimal sparkles -->
+          <g id="fx-sparkles" opacity="0">
+            <circle id="sp-1" cx="0" cy="0" r="2.2" fill="#d97757" />
+            <circle id="sp-2" cx="0" cy="0" r="2.0" fill="#f2a88c" />
+            <path id="sp-3" d="M 0 -3.6 L 1 -1 L 3.6 0 L 1 1 L 0 3.6 L -1 1 L -3.6 0 L -1 -1 Z" fill="#d97757" />
+          </g>
+
+          <!-- Polite waiting concentric ripples -->
+          <g id="fx-ripples">
+            <circle id="rip-1" cx="38" cy="-12" r="5" fill="none" stroke="#d97757" stroke-width="1.6" opacity="0" />
+            <circle id="rip-2" cx="38" cy="-12" r="5" fill="none" stroke="#d97757" stroke-width="1.2" opacity="0" />
+          </g>
+
+          <!-- Original Flat 2-Circle Terracotta Spirit Orb -->
+          <g id="spirit-orb" transform="translate(42, -16)">
+            <circle id="orb-halo" cx="0" cy="0" r="9.2" fill="#d97757" opacity="0" />
+            <circle id="orb-core" cx="0" cy="0" r="4.9" fill="#d97757" />
+            <circle id="orb-hi" cx="-1.4" cy="-1.5" r="1.4" fill="#f2a88c" opacity="0.88" />
+          </g>
+        </svg>
+
+        <!-- Interactive hitboxes over cat and spirit orb -->
+        <div id="pet-hitbox" class="pet-interactive pet-hitbox" role="button" tabindex="0" aria-label="AnywhereAI Desktop Pet"></div>
+        <div id="orb-hitbox" class="pet-interactive orb-hitbox" aria-label="Spirit orb"></div>
+      </div>
+
+      <!-- Subtle idle badge count (ONLY when snoozed/pending items exist in minimal idle mode) -->
+      <button id="idle-badge" type="button" class="pet-interactive idle-badge is-hidden" aria-label="Pending items"></button>
+
+      <!-- 1+2 Hybrid Slim Frosted Mini-Ledge (ONLY when dragged into free space!) -->
+      <div id="pet-ledge" class="pet-interactive pet-ledge is-hidden" aria-hidden="true">
+        <span class="ledge-dot"></span>
+        <span class="ledge-bar"></span>
+        <span class="ledge-accent" id="ledge-accent"></span>
+      </div>
+
+      <!-- Persistent Compact Auto-Alert Card (new messages / approvals / schedule alerts — stays until acted on or snoozed!) -->
+      <section id="pet-alert" class="pet-interactive pet-alert is-hidden" role="region" aria-label="AnywhereAI Notification"></section>
+
+      <!-- Scheme B: Floating Spotlight Stack (collapsible ☰ Tools Card + Floating Bubbles + Intent Chips + Pill Composer) -->
+      <section id="pet-spotlight" class="pet-interactive pet-spotlight is-hidden" role="dialog" aria-label="AnywhereAI Spotlight">
+        <div id="sp-tools" class="sp-tools is-hidden"></div>
+        <div id="sp-bubbles" class="sp-bubbles"></div>
+        <div id="sp-intent" class="sp-intent is-hidden"></div>
+        <div id="sp-toast" class="sp-toast is-hidden" role="status"></div>
+        <form id="sp-composer" class="sp-composer">
+          <button id="sp-snip-btn" type="button" class="sp-icon-btn" title="框选截图问 Anywhere">✂</button>
+          <button id="sp-file-btn" type="button" class="sp-icon-btn" title="添加文件或图片">📎</button>
+          <input id="sp-input" type="text" class="sp-input" autocomplete="off" maxlength="2000" placeholder="随时问 Anywhere…" />
+          <button id="sp-tools-btn" type="button" class="sp-icon-btn sp-tools-btn" title="审批 · 待办 · 日程">
+            <span>☰</span>
+            <span id="sp-tools-dot" class="sp-tools-dot is-hidden"></span>
+          </button>
+          <button id="sp-send-btn" type="submit" class="sp-send-btn" title="发给 Anywhere 总管">↵</button>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <script src="./pet-renderer.js"></script>
+</body>
+</html>

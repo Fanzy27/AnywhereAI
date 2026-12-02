@@ -32,14 +32,22 @@ self.addEventListener('push', (event) => {
   }
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: './icon.svg',
-      badge: './icon.svg',
-      tag: payload.tag,
-      renotify: true,
-      data: { url: payload.url },
-    }),
+    Promise.all([
+      self.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: './icon.svg',
+        badge: './icon.svg',
+        tag: payload.tag,
+        renotify: true,
+        data: { url: payload.url },
+      }),
+      // Wake any open PWA/browser windows to immediately pull SSE deltas when a background push arrives.
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+        for (const client of clientList) {
+          try { client.postMessage({ type: 'aa:sync' }) } catch { /* ignore */ }
+        }
+      }).catch(() => undefined),
+    ]),
   )
 })
 

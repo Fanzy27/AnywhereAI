@@ -56,7 +56,13 @@ export const AgentCapabilitiesSchema = looseObject({
   ask: z.array(AskModeSchema).max(8),
   /** Real steering of a running turn (OAR optional capability `steer`). */
   steer: z.boolean(),
-  queue: looseObject({ supported: z.boolean(), /** survives a runtime restart (OAR `capabilities.queue.durable`) */ durable: z.boolean() }),
+  queue: looseObject({
+    supported: z.boolean(),
+    /** survives a runtime restart (OAR `capabilities.queue.durable`) */
+    durable: z.boolean(),
+    /** True when the runtime accepts automatic wakes/daily digests via `node.session.send` with `hidden`/`preview`/`origin` and non-cancellable protection. */
+    unifiedWakes: z.boolean().optional(),
+  }),
   /** Can take back a queued input by inputId (OAR `withdraw`). */
   withdraw: z.boolean(),
   /** Can list sessions the CLI created itself (discovery). */
@@ -97,6 +103,8 @@ export const AgentDeclSchema = looseObject({
   }),
   state: AgentReadinessSchema,
   name: z.string().max(200).optional(),
+  /** Non-secret sign-in instruction shown when `state === 'needs_login'` (e.g. `Run cursor-agent login in terminal`). */
+  loginHint: z.string().max(300).optional(),
   capabilities: AgentCapabilitiesSchema,
   defaultPermission: z.enum(['read','write','full']).optional(),
 })

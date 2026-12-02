@@ -16,7 +16,6 @@ import {
   isFreshExternalActivity,
   TRANSCRIPT_RUNNING_RECENCY_MS,
 } from './transcript-import.ts'
-import { detectBackgroundToolLaunch, detectBackgroundTaskStopCall, extractBackgroundTaskIdFromResult, parseTaskNotificationXml } from '../adapters/background-helpers.ts'
 
 const claudeTranscriptCache = new TranscriptReadCache<FileInfo>(1024)
 
@@ -45,8 +44,6 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
     recent: [], skipped: w.skipped, format: 'unknown', turnLifecycle: undefined, hasOpenBgMonitor: false,
   }
   const openBg = new Set<string>()
-  const pendingBg = new Map<string, boolean>()
-  const pendingStop = new Map<string, string>()
   const consider = (rec: unknown, isHead: boolean): void => {
     if (!isObj(rec)) { info.skipped++; return }
     if (rec.isMeta === true || rec.isSynthetic === true || rec.isCompactSummary === true) return
@@ -66,17 +63,40 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
     if (type === 'system') {
       const sub = str(rec.subtype)
       const tid = str(rec.task_id)
-      if (sub === 'task_started' && tid && (rec.background === true || rec.is_backgrounded === true || str(rec.task_type) === 'monitor')) {
-        if (rec.persistent !== true) openBg.add(tid)
+      if (sub === 'task_started' && tid) {
+        const taskType = str(rec.task_type)?.toLowerCase()
+        const isBg = rec.background === true || rec.is_backgrounded === true || taskType === 'monitor' || taskType === 'workflow' || taskType === 'local_workflow'
+        if (isBg && rec.persistent !== true) openBg.add(tid)
       } else if (sub === 'task_notification' && tid) {
         const st = str(rec.status)?.toLowerCase()
         if (st !== 'running' && st !== 'in_progress' && st !== 'event' && st !== 'update') {
           openBg.delete(tid)
         }
       } else if (sub === 'task_updated' && tid) {
-        const st = str(rec.status)?.toLowerCase()
+        const patch = isObj(rec.patch) ? rec.patch : rec
+        const st = str(patch.status)?.toLowerCase()
         if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
           openBg.delete(tid)
+        } else if ((patch.background === true || patch.is_backgrounded === true) && patch.persistent !== true) {
+          openBg.add(tid)
+        }
+      } else if (sub === 'background_tasks_changed') {
+        const rawList = Array.isArray(rec.tasks) ? rec.tasks : []
+        const seenLive = new Set<string>()
+        for (const item of rawList) {
+          if (!isObj(item)) continue
+          const id = str(item.task_id) ?? str(item.id)
+          if (!id) continue
+          const st = str(item.status)?.toLowerCase() ?? 'running'
+          if (st === 'completed' || st === 'done' || st === 'failed' || st === 'error' || st === 'stopped' || st === 'killed' || st === 'cancelled' || st === 'canceled') {
+            openBg.delete(id)
+          } else {
+            seenLive.add(id)
+            if (item.persistent !== true) openBg.add(id)
+          }
+        }
+        for (const prevId of [...openBg]) {
+          if (!seenLive.has(prevId)) openBg.delete(prevId)
         }
       }
       return
@@ -87,27 +107,8 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
         const msg = isObj(rec.message) ? rec.message : rec
         const content = msg.content
         const hasToolResult = Array.isArray(content) && content.some((item) => isObj(item) && item['type'] === 'tool_result')
-        if (Array.isArray(content)) {
-          for (const item of content) {
-            if (!isObj(item) || item['type'] !== 'tool_result') continue
-            const cid = str(item['tool_use_id'])
-            if (!cid) continue
-            const rawOut = typeof item['content'] === 'string' ? item['content'] : textOfContent(item['content'])
-            if (pendingBg.delete(cid) && item['is_error'] !== true) {
-              const tid = extractBackgroundTaskIdFromResult(item['content'], rawOut)
-              if (tid) openBg.add(tid)
-            }
-            const stopTid = pendingStop.get(cid)
-            pendingStop.delete(cid)
-            if (stopTid && item['is_error'] !== true) openBg.delete(stopTid)
-          }
-        }
         const rawText = textOfContent(content).trim()
-        const notif = parseTaskNotificationXml(rawText)
-        if (notif) {
-          if (notif.status === 'completed' || notif.status === 'failed' || notif.status === 'stopped') {
-            openBg.delete(notif.taskId)
-          }
+        if (rawText.startsWith('<task-notification')) {
           info.turnLifecycle = 'working'
         } else if (rawText.startsWith('[Request interrupted')) {
           info.turnLifecycle = 'interrupted'
@@ -118,18 +119,6 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
         }
       } else {
         const msg = isObj(rec.message) ? rec.message : rec
-        if (Array.isArray(msg.content)) {
-          for (const b of msg.content) {
-            if (!isObj(b) || b['type'] !== 'tool_use') continue
-            const cid = str(b['id'])
-            const name = str(b['name'])
-            if (!cid || !name) continue
-            const hint = detectBackgroundToolLaunch(cid, name, b['input'])
-            if (hint && hint.persistent !== true) pendingBg.set(cid, true)
-            const stopTid = detectBackgroundTaskStopCall(name, b['input'])
-            if (stopTid) pendingStop.set(cid, stopTid)
-          }
-        }
         const cls = classifyClaudeAssistantLifecycle(msg)
         if (cls !== undefined) info.turnLifecycle = cls
       }

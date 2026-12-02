@@ -1,0 +1,522 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const {
+  scrubSecrets,
+  inspectKeyContent,
+  inspectLocalKeyFile,
+  probeServer,
+  provisionServer,
+} = require("../src/server-provisioner.cjs");
+const { createSetupRuntime } = require("../src/setup.cjs");
+
+function makeSafeStorage() {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from(String(s), "utf8"),
+    decryptString: (b) => Buffer.from(b).toString("utf8"),
+  };
+}
+
+function makeFakeApp(userDataDir, homeDir) {
+  return {
+    getPath: (key) => (key === "userData" ? userDataDir : homeDir),
+    getVersion: () => "0.1.0-test",
+    isPackaged: false,
+  };
+}
+
+function makeFakeManager() {
+  const calls = [];
+  let online = false;
+  return {
+    calls,
+    storage: {
+      resolve: () => ({
+        home: { path: os.tmpdir() },
+        workspace: { path: os.tmpdir() },
+      }),
+    },
+    adoptDevice: async (args) => {
+      calls.push({ op: "adoptDevice", args });
+    },
+    pair: async (args) => {
+      calls.push({ op: "pair", args });
+    },
+    start: async () => {
+      calls.push({ op: "start" });
+      online = true;
+    },
+    stop: async () => {
+      calls.push({ op: "stop" });
+      online = false;
+    },
+    status: () => ({ state: online ? "online" : "stopped" }),
+  };
+}
+
+async function startMockHub() {
+  const validDeviceCode = "DEV1-2345";
+  const validClientCode = "CLI9-8765";
+  const issuedClientToken = "aa-client-token-verified-1234567890";
+  const issuedDeviceToken = "aa-device-token-verified-1234567890";
+  const requests = [];
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += String(chunk); });
+    req.on("end", () => {
+      requests.push({ method: req.method, url: req.url, auth: req.headers.authorization || "" });
+      const send = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.url === "/healthz" && req.method === "GET") {
+        return send(200, { ok: true });
+      }
+      if (req.url === "/api/v1/join" && req.method === "POST") {
+        const parsed = JSON.parse(body || "{}");
+        if (parsed.code === validDeviceCode) {
+          return send(200, {
+            role: "device",
+            deviceId: "dev-installed-01",
+            deviceToken: issuedDeviceToken,
+            clientToken: issuedClientToken,
+            scope: "full",
+          });
+        }
+        return send(401, { error: { code: "E_PAIRING_INVALID" } });
+      }
+      if (req.headers.authorization !== `Bearer ${issuedClientToken}`) {
+        return send(401, { error: { code: "E_UNAUTHORIZED" } });
+      }
+      if (req.url === "/api/v1/devices" && req.method === "GET") {
+        return send(200, { devices: [{ id: "dev-installed-01", state: "online" }] });
+      }
+      if (req.url === "/api/v1/docs" && req.method === "GET") {
+        return send(200, { docs: [{ path: "system/home" }] });
+      }
+      if (req.url === "/api/v1/docs/approvals" && req.method === "POST") {
+        return send(200, { token: "approval-once" });
+      }
+      send(404, { error: { code: "E_NOT_FOUND" } });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    validDeviceCode,
+    validClientCode,
+    issuedClientToken,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function writeExecutableScript(filePath, content) {
+  fs.writeFileSync(filePath, content, { mode: 0o755 });
+  fs.chmodSync(filePath, 0o755);
+}
+
+test("Path 1 (not installed -> read-only probe -> confirm -> password SSH install -> auto-join & verify)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-prov-e2e-"));
+  const hub = await startMockHub();
+  const fakeSsh = path.join(tmpDir, "fake-ssh.cjs");
+  const fakeKeyscan = path.join(tmpDir, "fake-keyscan.cjs");
+  const fakeKeygen = path.join(tmpDir, "fake-keygen.cjs");
+  const auditFile = path.join(tmpDir, "ssh-audit.jsonl");
+
+  t.after(async () => {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const secretSshPass = "SuperSecretSshPass!9876";
+  const secretSudoPass = "SuperSecretSudoPass!4321";
+
+  // Fake ssh-keyscan returns a deterministic key line
+  writeExecutableScript(
+    fakeKeyscan,
+    `#!${process.execPath}\nconsole.log("203.0.113.42 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForUnitTestOnly");\n`,
+  );
+  // Fake ssh-keygen: -F returns empty (new host), -lf - prints SHA256 fingerprint
+  writeExecutableScript(
+    fakeKeygen,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "-F") { process.exit(1); }
+console.log("256 SHA256:TestFingerprintABC1234567890 203.0.113.42 (ED25519)");
+`,
+  );
+  // Fake ssh: exercises real SSH_ASKPASS helper, verifies no secret in argv, handles probe/sudo/install
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const remoteCmd = args[args.length - 1] || "";
+
+// Security check: secrets must never appear in CLI argv
+const argvStr = args.join(" ");
+if (argvStr.includes(${JSON.stringify(secretSshPass)}) || argvStr.includes(${JSON.stringify(secretSudoPass)})) {
+  console.error("SECRET_LEAKED_IN_ARGV");
+  process.exit(99);
+}
+
+// Execute real SSH_ASKPASS helper just like OpenSSH does
+let askpassOut = "";
+if (process.env.SSH_ASKPASS && process.env.SSH_ASKPASS_REQUIRE === "force") {
+  const helperBody = fs.readFileSync(process.env.SSH_ASKPASS, "utf8");
+  if (helperBody.includes(${JSON.stringify(secretSshPass)})) {
+    console.error("SECRET_HARDCODED_IN_ASKPASS_FILE");
+    process.exit(98);
+  }
+  askpassOut = execFileSync(process.env.SSH_ASKPASS, ["Password:"], { env: process.env, encoding: "utf8" }).trim();
+}
+if (askpassOut !== ${JSON.stringify(secretSshPass)}) {
+  console.error("Permission denied (publickey,password).");
+  process.exit(255);
+}
+
+let stdinText = "";
+if (!process.stdin.isTTY) {
+  try { stdinText = fs.readFileSync(0, "utf8"); } catch {}
+}
+
+fs.appendFileSync(${JSON.stringify(auditFile)}, JSON.stringify({
+  askpassDir: process.env.SSH_ASKPASS ? require("node:path").dirname(process.env.SSH_ASKPASS) : null,
+  cmdHead: remoteCmd.slice(0, 48),
+  hadStdin: stdinText.length > 0,
+}) + "\\n");
+
+if (remoteCmd.includes("AA_OS=")) {
+  console.log([
+    "AA_OS=Linux",
+    "AA_ARCH=x86_64",
+    "AA_DISTRO=Ubuntu 24.04.1 LTS",
+    "AA_MEM_MB=2048",
+    "AA_DISK_MB=18400",
+    "AA_USER=ubuntu",
+    "AA_UID=1000",
+    "AA_HAS_SYSTEMD=1",
+    "AA_HAS_CURL=1",
+    "AA_HAS_TAR=1",
+    "AA_HAS_XZ=1",
+    "AA_HAS_SUDO=1",
+    "AA_SUDO_NOPASS=0",
+    "AA_INSTALLED=0",
+    "AA_HAS_SERVICE=0",
+    "AA_SERVICE_ACTIVE=inactive",
+    "AA_HAS_DATA=0",
+    "AA_HAS_CADDY=0",
+    "AA_HAS_CADDYFILE=0",
+    "AA_FW=ufw",
+    "AA_FW_ACTIVE=1",
+  ].join("\\n"));
+  process.exit(0);
+}
+
+if (remoteCmd.includes("sudo -S -k -p '' true")) {
+  if (stdinText.trim() !== ${JSON.stringify(secretSudoPass)}) {
+    console.error("sudo: 1 incorrect password attempt");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+if (remoteCmd.includes("SUDO_NP=")) {
+  console.log("UID=1000\\nSUDO_NP=0");
+  process.exit(0);
+}
+
+if (remoteCmd.includes("aa-install.sh")) {
+  if (stdinText.trim() !== ${JSON.stringify(secretSudoPass)}) {
+    console.error("sudo: a password is required");
+    process.exit(1);
+  }
+  console.log("[aa-progress:download] Downloading server installer...");
+  console.log("[aa-progress:install] Installing anywhereai-core systemd unit...");
+  console.error("debug trace accidentally echoing " + ${JSON.stringify(secretSshPass)} + " and " + ${JSON.stringify(secretSudoPass)});
+  console.log("[anywhereai] Caddy configured for https://hub.example.test");
+  console.log(JSON.stringify({
+    ok: true,
+    url: ${JSON.stringify(hub.url)},
+    deviceCode: ${JSON.stringify(hub.validDeviceCode)},
+    clientCode: ${JSON.stringify(hub.validClientCode)},
+    dataDir: "/var/lib/anywhereai/data",
+    installRoot: "/opt/anywhereai",
+  }));
+  process.exit(0);
+}
+
+process.exit(0);
+`,
+  );
+
+  const hooks = {
+    homeDir: tmpDir,
+    sshBin: fakeSsh,
+    keyscanBin: fakeKeyscan,
+    keygenBin: fakeKeygen,
+  };
+
+  // 1. Read-only preflight probe with IP + SSH password + sudo password
+  const probe = await probeServer(
+    {
+      authMode: "password",
+      host: "203.0.113.42",
+      user: "ubuntu",
+      port: 22,
+      password: secretSshPass,
+      sudoPassword: secretSudoPass,
+      domain: "hub.example.test",
+    },
+    hooks,
+  );
+  assert.equal(probe.ok, true);
+  assert.equal(probe.system.distro, "Ubuntu 24.04.1 LTS");
+  assert.equal(probe.system.archSupported, true);
+  assert.equal(probe.access.sudoMode, "password_verified");
+  assert.equal(probe.hostKey.status, "new");
+  assert.equal(probe.hostKey.fingerprint, "SHA256:TestFingerprintABC1234567890");
+  assert.deepEqual(probe.blockers, []);
+  assert.ok(probe.warnings.includes("W_FIREWALL_ACTIVE"));
+  assert.ok(probe.warnings.includes("W_HOST_KEY_NEW"));
+  assert.ok(probe.plannedActions.some((a) => a.id === "install_caddy" && a.severity === "destructive"));
+
+  // 2. Provisioning MUST be rejected without explicit confirmation
+  await assert.rejects(
+    () =>
+      provisionServer(
+        {
+          authMode: "password",
+          host: "203.0.113.42",
+          user: "ubuntu",
+          password: secretSshPass,
+          sudoPassword: secretSudoPass,
+          confirmed: false,
+        },
+        hooks,
+      ),
+    (err) => err.code === "E_CONFIRMATION_REQUIRED",
+  );
+
+  // 3. Provisioning WITH confirmation streams real progress, scrubs secrets, and verifies /healthz
+  const progressEvents = [];
+  const provisioned = await provisionServer(
+    {
+      authMode: "password",
+      host: "203.0.113.42",
+      user: "ubuntu",
+      password: secretSshPass,
+      sudoPassword: secretSudoPass,
+      domain: "hub.example.test",
+      confirmed: true,
+    },
+    {
+      ...hooks,
+      onProgress: (evt) => progressEvents.push(evt),
+    },
+  );
+
+  assert.equal(provisioned.ok, true);
+  assert.equal(provisioned.url, hub.url);
+  assert.equal(provisioned.deviceCode, hub.validDeviceCode);
+  assert.equal(provisioned.clientCode, hub.validClientCode);
+  assert.equal(provisioned.healthCheck.reachable, true);
+  assert.ok(provisioned.healthCheck.latencyMs >= 1);
+
+  // Verify real progress phases were emitted and NO secret leaked into any progress event
+  const phases = new Set(progressEvents.map((e) => e.phase));
+  assert.ok(phases.has("ssh"));
+  assert.ok(phases.has("download"));
+  assert.ok(phases.has("install"));
+  assert.ok(phases.has("verify"));
+  const serializedEvents = JSON.stringify(progressEvents);
+  assert.ok(!serializedEvents.includes(secretSshPass), "SSH password leaked into progress events");
+  assert.ok(!serializedEvents.includes(secretSudoPass), "sudo password leaked into progress events");
+  assert.ok(serializedEvents.includes("[REDACTED]"), "Expected redacted marker in scrubbed stderr log");
+
+  // Verify ephemeral askpass directories were completely cleaned up
+  const auditLines = fs
+    .readFileSync(auditFile, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.ok(auditLines.length >= 3);
+  for (const row of auditLines) {
+    if (row.askpassDir) {
+      assert.equal(fs.existsSync(row.askpassDir), false, `Temp dir not cleaned: ${row.askpassDir}`);
+    }
+  }
+
+  // 4. Complete the path by joining Desktop to the newly provisioned Hub using the returned install card
+  const manager = makeFakeManager();
+  const webDir = path.join(tmpDir, "web");
+  fs.mkdirSync(webDir, { recursive: true });
+  const webIndex = path.join(webDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+  const rt = createSetupRuntime({
+    app: makeFakeApp(path.join(tmpDir, "shell"), tmpDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    getManager: () => manager,
+  });
+  t.after(async () => rt.shutdown());
+
+  const joined = await rt.joinRemote({ url: provisioned.url, code: provisioned.deviceCode });
+  assert.equal(joined.deviceId, "dev-installed-01");
+  assert.ok(manager.calls.some((c) => c.op === "adoptDevice"));
+  assert.ok(manager.calls.some((c) => c.op === "start"));
+});
+
+test("Private key validation, pasted-key ephemeral 0600 cleanup, and changed host-key protection", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-key-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // Reject .pub public key, .ppk PuTTY key, and garbage
+  assert.equal(inspectKeyContent("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA user@host").code, "E_SSH_KEY_PUBLIC");
+  assert.equal(inspectKeyContent("PuTTY-User-Key-File-2: ssh-rsa\n").code, "E_SSH_KEY_PPK");
+  assert.equal(inspectKeyContent("not a key").code, "E_SSH_KEY_FORMAT");
+
+  // Reject overly permissive key file (0644)
+  const openKeyPath = path.join(tmpDir, "id_open");
+  const samplePrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n";
+  fs.writeFileSync(openKeyPath, samplePrivateKey, { mode: 0o644 });
+  fs.chmodSync(openKeyPath, 0o644);
+  const inspectedOpen = inspectLocalKeyFile(openKeyPath, tmpDir);
+  assert.equal(inspectedOpen.ok, true);
+  assert.equal(inspectedOpen.permissionsTooOpen, true);
+
+  await assert.rejects(
+    () => probeServer({ authMode: "keyFile", host: "203.0.113.10", user: "root", keyPath: openKeyPath }, { homeDir: tmpDir }),
+    (err) => err.code === "E_SSH_KEY_PERMS",
+  );
+
+  // Pasted private key creates a 0600 temp file during SSH and wipes/deletes it immediately after
+  const fakeSsh = path.join(tmpDir, "fake-ssh-keypaste.cjs");
+  const recordedPathFile = path.join(tmpDir, "key-path.txt");
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const iIdx = args.indexOf("-i");
+const keyFile = iIdx >= 0 ? args[iIdx + 1] : "";
+const stat = fs.statSync(keyFile);
+fs.writeFileSync(${JSON.stringify(recordedPathFile)}, JSON.stringify({ keyFile, mode: stat.mode & 0o777 }));
+console.log("AA_OS=Linux\\nAA_ARCH=arm64\\nAA_DISTRO=Debian 12\\nAA_MEM_MB=1024\\nAA_DISK_MB=8000\\nAA_USER=root\\nAA_UID=0\\nAA_HAS_SYSTEMD=1\\nAA_HAS_CURL=1\\nAA_HAS_TAR=1\\nAA_HAS_XZ=1\\nAA_HAS_SUDO=1\\nAA_SUDO_NOPASS=1\\nAA_INSTALLED=1\\nAA_HAS_SERVICE=1\\nAA_SERVICE_ACTIVE=active\\nAA_HAS_DATA=1\\nAA_HAS_CADDY=0\\nAA_HAS_CADDYFILE=0\\nAA_FW=none\\nAA_FW_ACTIVE=0");
+`,
+  );
+  const fakeKeyscan = path.join(tmpDir, "fake-ks.cjs");
+  writeExecutableScript(fakeKeyscan, `#!${process.execPath}\n`);
+  const fakeKeygen = path.join(tmpDir, "fake-kg.cjs");
+  writeExecutableScript(fakeKeygen, `#!${process.execPath}\nprocess.exit(1);\n`);
+
+  const probe = await probeServer(
+    {
+      authMode: "keyPaste",
+      host: "203.0.113.55",
+      user: "root",
+      keyContent: samplePrivateKey,
+    },
+    { homeDir: tmpDir, sshBin: fakeSsh, keyscanBin: fakeKeyscan, keygenBin: fakeKeygen },
+  );
+  assert.equal(probe.existingInstall.installed, true);
+  assert.ok(probe.warnings.includes("W_EXISTING_INSTALL"));
+  assert.ok(probe.plannedActions.some((a) => a.id === "install_runtime" && a.severity === "destructive"));
+
+  const rec = JSON.parse(fs.readFileSync(recordedPathFile, "utf8"));
+  assert.equal(rec.mode, 0o600);
+  assert.equal(fs.existsSync(rec.keyFile), false, "Pasted private key temp file must be wiped & deleted");
+
+  // Changed host key fingerprint blocks connection with E_SSH_HOST_KEY_CHANGED + ssh-keygen -R hint
+  const changedKeyscan = path.join(tmpDir, "fake-ks-changed.cjs");
+  const changedKeygen = path.join(tmpDir, "fake-kg-changed.cjs");
+  writeExecutableScript(changedKeyscan, `#!${process.execPath}\nconsole.log("203.0.113.55 ssh-ed25519 AAAAC3NewKey");\n`);
+  writeExecutableScript(
+    changedKeygen,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "-F") console.log("256 SHA256:OldFingerprint111 203.0.113.55 (ED25519)");
+else console.log("256 SHA256:NewFingerprint999 203.0.113.55 (ED25519)");
+`,
+  );
+  await assert.rejects(
+    () =>
+      probeServer(
+        { authMode: "keyPaste", host: "203.0.113.55", user: "root", keyContent: samplePrivateKey },
+        { homeDir: tmpDir, sshBin: fakeSsh, keyscanBin: changedKeyscan, keygenBin: changedKeygen },
+      ),
+    (err) => err.code === "E_SSH_HOST_KEY_CHANGED" && String(err.detail).includes("ssh-keygen -R"),
+  );
+
+  // Secret scrubbing always redacts raw secrets, PEM blocks, and Bearer tokens
+  const scrubbed = scrubSecrets(
+    `err ${samplePrivateKey} Bearer abcdef1234567890 AA_ADMIN_TOKEN=tok123 mypass`,
+    ["mypass"],
+  );
+  assert.ok(!scrubbed.includes("b3BlbnNzaC1rZXktdjE"));
+  assert.ok(!scrubbed.includes("abcdef1234567890"));
+  assert.ok(!scrubbed.includes("tok123"));
+  assert.ok(!scrubbed.includes("mypass"));
+});
+
+test("Path 2 (already installed -> direct connect via code, manual URL+token, and HTTPS guard)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-direct-e2e-"));
+  const hub = await startMockHub();
+  t.after(async () => {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const webDir = path.join(tmpDir, "web");
+  fs.mkdirSync(webDir, { recursive: true });
+  const webIndex = path.join(webDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+
+  const manager = makeFakeManager();
+  const rt = createSetupRuntime({
+    app: makeFakeApp(path.join(tmpDir, "shell"), tmpDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    getManager: () => manager,
+  });
+  t.after(async () => rt.shutdown());
+
+  // 2a. Direct connect via connection code
+  const viaCode = await rt.joinRemote({ url: hub.url, code: hub.validDeviceCode });
+  assert.equal(viaCode.deviceId, "dev-installed-01");
+
+  // 2b. Invalid connection code returns E_PAIRING_INVALID
+  await assert.rejects(
+    () => rt.joinRemote({ url: hub.url, code: "WRONG-CODE" }),
+    (err) => err.message === "E_PAIRING_INVALID",
+  );
+
+  // 2c. Direct connect via manual URL + client token
+  const viaManual = await rt.connectRemote({
+    url: hub.url,
+    clientToken: hub.issuedClientToken,
+  });
+  assert.equal(viaManual.deviceId, "dev-installed-01");
+
+  // 2d. Non-loopback HTTP is rejected by default (E_HTTPS_REQUIRED)
+  await assert.rejects(
+    () => rt.connectRemote({ url: "http://192.0.2.10:8787", clientToken: hub.issuedClientToken }),
+    (err) => err.message === "E_HTTPS_REQUIRED",
+  );
+  await assert.rejects(
+    () => rt.joinRemote({ url: "http://192.0.2.10:8787", code: hub.validDeviceCode }),
+    (err) => err.message === "E_HTTPS_REQUIRED",
+  );
+});

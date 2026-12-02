@@ -303,7 +303,35 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     async listModels(){return (await readCatalog()).models},
     async catalog(){return readCatalog()},
     defaultModel(){return applied.model||model},
-    capabilities(){return{steer:false,queue:{supported:true,durable:false},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['digest'],resume:true,commands:true,skills:true,planMode:true,compact:true,imagePrompts:true}},
+    capabilities(){return{steer:false,queue:{supported:true,durable:false,...(role==='chief'?{unifiedWakes:true}:{})},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['snapshot','digest'],resume:true,commands:true,skills:true,planMode:true,compact:true,imagePrompts:true}},
+    async askSide(opts){
+      if(opts?.mode!=='snapshot'){
+        throw Object.assign(new Error(`DSH side-ask uses native snapshot mode, not '${String(opts?.mode??'')}'`),{code:'E_FORK_UNSUPPORTED'})
+      }
+      await channel.ready
+      try{
+        const r=await channel.request('ask.side',{
+          ...(typeof opts.sessionId==='string'&&opts.sessionId!==''?{platformSessionId:opts.sessionId}:{}),
+          ...(typeof opts.engineRef==='string'&&opts.engineRef!==''?{engineRef:opts.engineRef}:{}),
+          question:opts.question,
+          timeoutMs:opts.timeoutMs,
+          maxReplyChars:opts.maxReplyChars,
+          ...botParam,
+        })
+        if(!r||typeof r.text!=='string'||r.text.trim()===''){
+          throw Object.assign(new Error('DSH side question returned no answer'),{code:'E_AGENT_UNAVAILABLE'})
+        }
+        return {
+          text:r.text.slice(0,opts.maxReplyChars??8_000),
+          ...(typeof r.includesInflight==='boolean'?{includesInflight:r.includesInflight}:{}),
+        }
+      }catch(error){
+        if(error?.code==='E_CHIEF_TIMEOUT'||error?.code==='E_ASK_TIMEOUT'||error?.code==='TIMEOUT'){
+          throw Object.assign(new Error('DSH side question timed out'),{code:'TIMEOUT'})
+        }
+        throw error
+      }
+    },
     async listCommands(opts={}){
       await channel.ready
       const r=await channel.request('commands.list',{
@@ -328,7 +356,18 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       if (inflight) return await inflight
       if (sessions.has(opts.sessionId)) return sessions.get(opts.sessionId)
       const emitter=new DraftEmitter(opts.sessionId)
-      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,lastProjectedModeId:undefined,lastNonPlanModeId:undefined,executingCommandCount:0}
+      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,lastProjectedModeId:undefined,lastNonPlanModeId:undefined,executingCommandCount:0,promptPending:false,promptPendingTimer:null}
+      const clearPromptPending=()=>{
+        s.promptPending=false
+        if(s.promptPendingTimer){clearTimeout(s.promptPendingTimer);s.promptPendingTimer=null}
+      }
+      const markPromptPending=()=>{
+        clearPromptPending()
+        s.promptPending=true
+        s.promptPendingTimer=setTimeout(()=>{s.promptPending=false;s.promptPendingTimer=null},15_000)
+        s.promptPendingTimer.unref?.()
+      }
+      s.clearPromptPending=clearPromptPending
       const emitModeChange=(planMode,rawModeId,reason)=>{
         const nextModeId=cleanModeId(rawModeId)??(typeof planMode==='boolean'?(planMode?'plan':(s.lastNonPlanModeId??'default')):undefined)
         const planChanged=typeof planMode==='boolean'&&planMode!==s.lastProjectedPlanMode
@@ -351,6 +390,9 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       s.emitModeChange=emitModeChange
       const emitFromProjector=e=>{
+        if(e?.kind==='turn_started'||e?.kind==='turn_ended'){
+          clearPromptPending()
+        }
         if(e?.kind==='mode_changed'&&typeof e.planMode==='boolean'){
           if(e.planMode===s.lastProjectedPlanMode)return
           s.lastProjectedPlanMode=e.planMode
@@ -395,7 +437,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
         Object.assign(s,{
         engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,
-        state:()=>s.closed?'closed':[...s.projectors.values()].some(p=>p.running)?'running':'idle',
+        state:()=>s.closed?'closed':(s.promptPending||s.pending.size>0||[...s.projectors.values()].some(p=>p.running))?'running':'idle',
         canSteer:()=>false,activeTasks:()=>s.children.size,pendingRequests:()=>s.pending.size,
         onEvent:cb=>emitter.onEvent(cb),
         async listCommands(){
@@ -452,25 +494,31 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
             ...(res.stateDelta&&typeof res.stateDelta==='object'&&!Array.isArray(res.stateDelta)?{stateDelta:res.stateDelta}:{}),
           }
         },
-        async prompt(inputId,text,origin,attachments){
+        async prompt(inputId,text,origin,attachments,promptOpts){
           s.vaultFeedbackCount=0
+          const isHidden=promptOpts?.hidden===true
           const wireAtts=stripAttachments(attachments)
-          s.projector.expectInput(inputId,text,origin,wireAtts)
+          if(!isHidden)s.projector.expectInput(inputId,text,origin,wireAtts)
           const ipcAtts=serializeIpcAttachments(attachments)
+          markPromptPending()
           let res
           try{
             res=await channel.request('send',{
               platformSessionId:s.sessionId,
               inputId,
               text,
+              ...(origin?{origin}:{}),
+              ...(isHidden?{hidden:true}:{}),
               ...(ipcAtts?{attachments:ipcAtts}:{}),
             })
           }catch(err){
-            s.projector.clearExpectedInput?.(inputId)
+            clearPromptPending()
+            if(!isHidden)s.projector.clearExpectedInput?.(inputId)
             throw err
           }
           if(res&&typeof res==='object'&&res.handledAsCommand===true){
-            s.projector.clearExpectedInput?.(inputId)
+            if(!res.routedAsPrompt)clearPromptPending()
+            if(!isHidden)s.projector.clearExpectedInput?.(inputId)
             const modeId=cleanModeId(res.modeId)
             if(typeof res.planMode==='boolean'||modeId!==undefined){
               emitModeChange(typeof res.planMode==='boolean'?res.planMode:undefined,modeId,res.reason)
@@ -500,13 +548,13 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})
         },
         ...(forkSupported ? { fork: async (boundary) => { const r = await channel.request('fork', { platformSessionId: s.sessionId, boundary }); if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' }); return { forkRef: r.forkRef } } } : {}),
-        cancel:()=>channel.request('stop',{platformSessionId:s.sessionId}),
+        cancel:()=>{clearPromptPending();return channel.request('stop',{platformSessionId:s.sessionId})},
         async answer(requestId,input){if(!s.pending.has(requestId)||s.answering.has(requestId))return false;s.answering.add(requestId);try{const result=await channel.request('answer',{platformSessionId:s.sessionId,requestId,input});if(result!==false)s.pending.delete(requestId);return result!==false}finally{s.answering.delete(requestId)}},
         // Subagent catalog / continuation: the HOST owns the DSH service; this adapter only forwards the two channel ops
         // (the node treats a missing method as an unsupported engine, so both are optional there).
         async listSubagents(){const r=await channel.request('subagents.list',{platformSessionId:s.sessionId});return{supported:r?.supported!==false,subagents:Array.isArray(r?.subagents)?r.subagents:[]}},
         async promptSubagent(input){const r=await channel.request('subagents.prompt',{platformSessionId:s.sessionId,childSessionId:input.childId,text:input.text,delivery:input.delivery,...(typeof input.requestId==='string'?{requestId:input.requestId}:{})});return r&&typeof r==='object'?r:{}},
-        async close(){s.closed=true;try{await channel.request('stop',{platformSessionId:s.sessionId})}finally{sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)}},
+        async close(){s.closed=true;clearPromptPending();try{await channel.request('stop',{platformSessionId:s.sessionId})}finally{sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)}},
       })
       // Opens that predated binding are replayed after listener registration by
       // one explicit native snapshot, without inventing a pending request.
@@ -575,7 +623,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       return r??{}
     },
-    async dispose(){off();for(const s of sessions.values())s.closed=true;await channel.dispose()},
+    async dispose(){off();for(const s of sessions.values()){s.closed=true;s.clearPromptPending?.()}await channel.dispose()},
     routeMessage,
     setVaultObserver(callback){observeVault=callback},
   }

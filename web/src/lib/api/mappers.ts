@@ -29,7 +29,7 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean }; delivery?: AgentDeliveryCapabilities }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; loginHint?: string; defaultPermission?: 'read' | 'write' | 'full'; preferences?: AgentPreferences; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; ask?: AskMode[]; compact?: boolean; steer?: boolean; queue?: { supported?: boolean; durable?: boolean }; commands?: boolean; skills?: boolean; planMode?: boolean }; delivery?: AgentDeliveryCapabilities }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
@@ -97,7 +97,10 @@ function parseAgentPreferences(raw: unknown): AgentPreferences | undefined {
 }
 
 export function deriveAgentDelivery(a: Pick<HubAgent, 'capabilities' | 'delivery'>): AgentDeliveryCapabilities {
-  if (a.delivery && Array.isArray(a.delivery.modes)) return a.delivery
+  if (a.delivery && Array.isArray(a.delivery.modes)) {
+    const askLive = a.delivery.askLive ?? (a.delivery.askModes ?? []).some((m) => m !== 'digest')
+    return { ...a.delivery, askLive }
+  }
   const interrupt = a.capabilities?.steer === true
   const queue = a.capabilities?.queue?.supported !== false
   const askModes: AskMode[] = []
@@ -105,12 +108,13 @@ export function deriveAgentDelivery(a: Pick<HubAgent, 'capabilities' | 'delivery
     if (!askModes.includes(m)) askModes.push(m)
   }
   if (!askModes.includes('digest')) askModes.push('digest')
+  const askLive = askModes.some((m) => m !== 'digest')
   const modes: DeliveryMode[] = [
     ...(interrupt ? (['interrupt'] as const) : []),
     ...(queue ? (['queue'] as const) : []),
     'ask',
   ]
-  return { modes, interrupt, queue, ask: true, askModes, stopAndSend: !interrupt }
+  return { modes, interrupt, queue, ask: true, askModes, askLive, stopAndSend: !interrupt }
 }
 
 export function mapAgent(a: HubAgent): Agent {
@@ -125,6 +129,8 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.projectId ? { projectId: a.projectId } : {}),
     // Older/partial `/agents` payloads omit deviceOnline; only an explicit false means offline.
     state: a.deviceOnline === false ? 'offline' : (READINESS[a.state] ?? 'idle'),
+    ...(a.deviceOnline !== false && a.state === 'needs_login' ? { needsLogin: true } : {}),
+    ...(str(a.loginHint) ? { loginHint: str(a.loginHint)! } : {}),
     ...(defaultPermission ? { defaultPermission } : {}),
     ...(preferences ? { preferences } : {}),
     // Engine id (`claude`, `codex`, `dsh`, `antigravity`, …): the key into the native permission-mode table.

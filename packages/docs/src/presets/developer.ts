@@ -49,11 +49,11 @@ const knowledgeGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', 
   '- Commands in `knowledge/runbook` must have actually been run; keep the `## Commands` heading (home embed depends on it) and ask before changing one.',
   '- Never put secrets, tokens or internal addresses in any document.')
 const runbookZh = md('---', 'type: note', 'created: 2026-11-18', 'summary: 验证过的构建、测试与部署常用命令，首页直接嵌入「常用命令」。', '---', '# 运行手册', '',
-  '## 常用命令', '- 构建、测试、部署的命令写在这里，一行一条，附一句用途。', '',
-  '## 环境与注意事项', '- 只记录脱敏后的操作前提与排障要点，不存密钥或 token。')
+  '## 常用命令', '> 构建、测试、部署的命令写在这里，一行一条，附一句用途。', '',
+  '## 环境与注意事项', '> 只记录脱敏后的操作前提与排障要点，不存密钥或 token。')
 const runbookEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Verified build, test, and deploy commands; the Commands section is embedded on Home.', '---', '# Runbook', '',
-  '## Commands', '- Build, test and deploy commands go here, one per line with a one-line purpose.', '',
-  '## Environment & caveats', '- Note prerequisites and troubleshooting tips here; never store secrets or tokens.')
+  '## Commands', '> Build, test and deploy commands go here, one per line with a one-line purpose.', '',
+  '## Environment & caveats', '> Note prerequisites and troubleshooting tips here; never store secrets or tokens.')
 
 export const developer: PackDef = {
   id: 'developer',

@@ -99,13 +99,111 @@ export interface ScanAgent {
 export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[] }
 export interface GatewayModelEntry { id: string; name?: string }
 export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
+export interface ServerSshAuthInput {
+  authMode?: 'alias' | 'keyFile' | 'keyPaste' | 'password'
+  host?: string
+  sshAlias?: string
+  user?: string
+  port?: number
+  keyPath?: string
+  keyContent?: string
+  passphrase?: string
+  password?: string
+  sudoPassword?: string
+  domain?: string
+  installerUrl?: string
+  bundleUrl?: string
+  confirmed?: boolean
+}
+export interface ServerPlannedAction {
+  id: 'install_runtime' | 'systemd_service' | 'data_dir' | 'install_caddy' | 'edit_caddyfile'
+  severity: 'install' | 'modify' | 'destructive'
+  target: string
+  params?: Record<string, unknown>
+}
+export interface ServerProbeResult {
+  ok: true
+  target: string
+  authMode: 'alias' | 'keyFile' | 'keyPaste' | 'password'
+  domain?: string
+  hostKey: {
+    status: 'known' | 'new' | 'changed' | 'unknown'
+    host: string
+    port: number
+    fingerprint?: string
+    knownFingerprint?: string
+    keyType?: string
+    viaProxy?: boolean
+    resetCommand?: string
+  }
+  system: {
+    os: string
+    distro: string
+    arch: string
+    archSupported: boolean
+    memMb: number
+    diskFreeMb: number
+    hasSystemd: boolean
+    hasCurl: boolean
+    hasTar: boolean
+    hasXz: boolean
+  }
+  access: {
+    user: string
+    isRoot: boolean
+    sudoMode: 'root' | 'nopasswd' | 'password_verified' | 'password_needed' | 'password_invalid' | 'none'
+  }
+  existingInstall: {
+    installed: boolean
+    hasService: boolean
+    serviceActive: boolean
+    hasDataDir: boolean
+    hasCaddy: boolean
+    hasCaddyfile: boolean
+  }
+  firewall: {
+    tool: string
+    active: boolean
+    portsNeeded: number[]
+  }
+  blockers: string[]
+  warnings: string[]
+  plannedActions: ServerPlannedAction[]
+}
+export interface ServerProvisionProgress {
+  phase: 'ssh' | 'download' | 'install' | 'tls' | 'verify'
+  step: number
+  totalSteps: number
+  percent: number
+  messageKey: string
+  logLine?: string
+}
+export interface ServerProvisionResult {
+  ok: true
+  url: string
+  deviceCode: string
+  clientCode: string
+  dataDir?: string
+  installRoot?: string
+  healthCheck?: {
+    reachable: boolean
+    remoteHealthy: boolean
+    checkedUrl: string
+    latencyMs?: number
+    status?: number
+    reason?: string
+    tunnelCommand?: string
+    tunnelUrl?: string
+  }
+}
 export interface SetupStatus { mode?: 'local' | 'remote'; hub?: HubConfig; deviceId?: string; /** Public hub URL (remote mode target); absent in browser/local mode. */
   serverUrl?: string; agents?: ScanAgent[]; sshKeys?: string[]; sshHosts?: SshHostEntry[]; model?: { protocol: string; url: string; model: string; models?: string[]; configured: boolean } }
-export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: { message: string; code?: string } }
+export interface SetupErrorDetail { message: string; code?: string; phase?: string; detail?: string }
+export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: SetupErrorDetail }
 export interface SetupBridge {
   status(): Promise<SetupResult<SetupStatus>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
-  connectRemote(input: { url: string; clientToken: string; pairingCode?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
+  connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
   configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[] }>>
@@ -120,9 +218,15 @@ export interface SetupBridge {
   getInteropPrefs?(): Promise<SetupResult<InteropPrefs>>
   setInteropPrefs?(input: { autoSync?: boolean; mirrorCodexToDesktop?: boolean }): Promise<SetupResult<InteropPrefs>>
   /** 连接码加入服务器：换 device/client token 并启动设备节点（桌面）。 */
-  joinRemote(input: { url: string; code: string; deviceName?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
-  /** 让 Agent 经 SSH 安装服务器并返回安装卡（URL + 两个连接码）。 */
-  provisionServer(input: { host?: string; sshAlias?: string; user?: string; port?: number; keyPath?: string; domain?: string; installerUrl?: string; bundleUrl?: string }): Promise<SetupResult<{ ok: true; url: string; deviceCode: string; clientCode: string }>>
+  joinRemote(input: { url: string; code: string; deviceName?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
+  /** 只读探测远端服务器环境与将进行的变更（不修改服务器）。 */
+  probeServer?(input: ServerSshAuthInput): Promise<SetupResult<ServerProbeResult>>
+  /** 让 Agent/引导经 SSH 安装服务器并返回安装卡（URL + 两个连接码 + 验通结果）。需 confirmed: true。 */
+  provisionServer(input: ServerSshAuthInput): Promise<SetupResult<ServerProvisionResult>>
+  /** 打开系统文件选择器选择 SSH 私钥文件。 */
+  pickSshKeyFile?(): Promise<SetupResult<{ canceled: boolean; path?: string }>>
+  /** 订阅服务器安装实时进度事件。 */
+  onProvisionProgress?(cb: (event: ServerProvisionProgress) => void): () => void
 }
 export interface RemoteBridge {
   list(): Promise<SetupResult<SshRelayStatus[]>>
@@ -136,10 +240,26 @@ export interface RemoteBridge {
   removeByDeviceId?(input: { deviceId: string }): Promise<SetupResult<{ removed: boolean; id?: string }>>
 }
 declare global { interface Window { aaSetup?: SetupBridge; aaRemote?: RemoteBridge } }
-export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> { const r = await p; if (!r.ok) throw new Error(r.error.code ?? 'E_SETUP_FAILED'); return r.value }
+export class SetupActionError extends Error {
+  code: string
+  phase?: string
+  detail?: string
+  constructor(err: SetupErrorDetail) {
+    super(err.code ?? err.message ?? 'E_SETUP_FAILED')
+    this.code = err.code ?? 'E_SETUP_FAILED'
+    this.phase = err.phase
+    this.detail = err.detail
+  }
+}
+export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> {
+  const r = await p
+  if (!r.ok) throw new SetupActionError(r.error)
+  return r.value
+}
 
 /** Health alone does not validate credentials. This also checks client role and write permission. */
-export async function checkServer(input: HubConfig): Promise<{ hub: HubConfig; devices: number; documents: number }> {
+export async function checkServer(input: HubConfig): Promise<{ hub: HubConfig; devices: number; documents: number; latencyMs: number }> {
+  const started = Date.now()
   const url = normalizeHubUrl(input.url || '/')
   if (url === null || !input.token.trim()) throw new ApiError('E_VALIDATION', 'invalid connection')
   const hub = { url, token: input.token.trim() }
@@ -148,7 +268,7 @@ export async function checkServer(input: HubConfig): Promise<{ hub: HubConfig; d
   const [devices, docs] = await Promise.all([client.get<{ devices: unknown[] }>('/api/v1/devices'), createHttpBackend(client).list()])
   // Minting an approval checks write scope without editing a document. Its unused token expires.
   await createHttpBackend(client).approve([{ path: 'system/home', body: null }])
-  return { hub, devices: devices.devices.length, documents: docs.length }
+  return { hub, devices: devices.devices.length, documents: docs.length, latencyMs: Math.max(1, Date.now() - started) }
 }
 
 export function starterDocuments(pack: PackId, lang: Lang, selectedTypes: readonly string[]) {

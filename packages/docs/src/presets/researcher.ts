@@ -51,13 +51,13 @@ const knowledgeGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', 
   '- Never invent citations, page numbers or numbers; if unsure write “to verify” and ask the user.',
   '- In `knowledge/reading-list` only add or remove entries; keep the `## Reading` / `## Queue` headings (home embed depends on them).')
 const readingZh = md('---', 'type: note', 'created: 2026-11-18', 'summary: 当前在读与待读论文清单，首页直接嵌入「在读」小节。', '---', '# 阅读清单', '',
-  '## 在读', '- 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。', '',
-  '## 待读', '- 之后要读的放这里。', '',
-  '## 已读归档', '- 读完并整理成 `knowledge/papers/` 笔记后移到这里并留双链。')
+  '## 在读', '> 在这里列出正在读的论文，一行一篇，可附与哪个课题相关（如 `[[projects/first-paper]]`）。', '',
+  '## 待读', '> 之后要读的论文放这里。', '',
+  '## 已读归档', '> 读完并整理成 `knowledge/papers/` 笔记后移到这里并留双链。')
 const readingEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Active and queued reading list; the Reading section is embedded on Home.', '---', '# Reading list', '',
-  '## Reading', '- List the papers you are reading now, one per line, optionally linked to a project (e.g. `[[projects/first-paper]]`).', '',
-  '## Queue', '- Papers for later go here.', '',
-  '## Done', '- Move finished papers here with a wikilink to their `knowledge/papers/` note.')
+  '## Reading', '> List the papers you are reading now, one per line, optionally linked to a project (e.g. `[[projects/first-paper]]`).', '',
+  '## Queue', '> Papers for later go here.', '',
+  '## Done', '> Move finished papers here with a wikilink to their `knowledge/papers/` note.')
 
 export const researcher: PackDef = {
   id: 'researcher',

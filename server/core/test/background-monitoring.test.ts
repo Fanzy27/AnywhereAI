@@ -67,6 +67,20 @@ describe('server/core background monitoring & turn_yielded', () => {
     assert.equal(ds.workingMode, 'monitoring')
     applyEvent(ds, { kind: 'state_changed', agentPath: [], receivedAt: 1400, state: 'running' })
     assert.equal(ds.workingMode, null)
+
+    // Failed/aborted turn leaving behind a FINITE (non-persistent) background task must NOT set workingMode='monitoring'
+    applyEvent(ds, {
+      kind: 'task_started', agentPath: [], receivedAt: 1450,
+      taskId: 'fin_leftover_1', taskType: 'shell', nativeType: 'local_bash', background: true, description: 'Leftover shell',
+    })
+    applyEvent(ds, { kind: 'turn_ended', agentPath: [], receivedAt: 1500, outcome: { kind: 'failed', failure: 'provider', reason: '404' } })
+    assert.equal(ds.turnActive, false)
+    assert.equal(ds.workingMode, null, 'finite leftover after failed turn must not disguise closed session as monitoring')
+    assert.equal(ds.backgroundTasks?.length, 1)
+    applyEvent(ds, { kind: 'state_changed', agentPath: [], receivedAt: 1510, state: 'idle' })
+    assert.equal(ds.workingMode, null)
+    applyEvent(ds, { kind: 'task_ended', agentPath: [], receivedAt: 1520, taskId: 'fin_leftover_1', status: 'stopped' })
+    assert.equal(ds.backgroundTasks?.length, 0)
   })
 
   it('TurnFold accumulates across turn_yielded and attributes task_notification triggers', () => {

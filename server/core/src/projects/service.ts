@@ -22,6 +22,7 @@ import {
   parseProjectConfigDoc,
   projectConfigDocPath,
   renderProjectConfigDoc,
+  renderProjectTemplateDoc,
 } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -82,42 +83,7 @@ function normalizeDocPathInput(raw: string): string {
 
 function renderProjectTemplateBody(title: string, now: number): string {
   const date = new Date(now).toISOString().slice(0, 10)
-  const safeTitle = title.replace(/\s+/g, ' ').trim().slice(0, 120) || '未命名项目'
-  return [
-    '---',
-    'type: project',
-    `created: ${date}`,
-    'status: 进行中',
-    'summary: ',
-    '---',
-    `# ${safeTitle}`,
-    '',
-    '## 目标',
-    '',
-    '（1–3 句话说明场景、核心问题与成功标准。）',
-    '',
-    '## 关键思路与难点',
-    '',
-    '- 核心难点：',
-    '- 关键方案 / 相对优势：',
-    '',
-    '## 下一步',
-    '',
-    '1. 当下最具体的第一步（≤ 3 条）',
-    '',
-    '## 待办',
-    '',
-    '- [ ] 第一项具体任务 @prio(high)',
-    '',
-    '```query',
-    'tasks project=self',
-    '```',
-    '',
-    '## 近期日志',
-    '',
-    `- ${date}：立项。`,
-    '',
-  ].join('\n')
+  return renderProjectTemplateDoc(title, date, 'zh')
 }
 
 const TIER_RANK: Record<PermissionTier, number> = { none: 0, read: 1, act: 2 }

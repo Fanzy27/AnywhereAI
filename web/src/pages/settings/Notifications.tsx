@@ -1,7 +1,7 @@
 /** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, notification center, and folded wake logs. */
 import { useEffect, useState } from 'react'
-import { BellRing, Cloud } from 'lucide-react'
-import { Check, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
+import { BellRing, Cloud, Play } from 'lucide-react'
+import { Check, Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField, cx } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
@@ -22,7 +22,9 @@ import {
   type PushSubscriptionView,
 } from '../../lib/webPush'
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
-import { setNotificationUnread } from '../../lib/notificationsPush'
+import { markNotificationReadLocal, setNotificationState, setNotificationUnread } from '../../lib/notificationsPush'
+import { pushLocalReminder } from '../../features/notifications/localReminderBus'
+import { resolveNotificationTarget } from '../../features/notifications/reminderCenterModel'
 import { relTime } from '../../lib/format'
 import { Advanced } from './shared'
 import {
@@ -40,17 +42,76 @@ type WakeStatus = 'pending' | 'delivered' | 'acked' | 'failed' | 'dropped'
 interface WakeCounts { pending: number; delivered: number; acked: number; failed: number; dropped: number; total: number }
 interface WakeObsRow { id: number; kind: string; status: WakeStatus; attempts: number; lastError: string | null; availableAt?: number; expiresAt?: number | null; createdAt: number }
 interface WakeObs { total: number; byStatus: WakeCounts; byKind: Record<string, WakeCounts>; recent: WakeObsRow[] }
-interface ProactiveRule {
+export interface ProactiveRule {
   id: string
   name: string
   enabled: boolean
   triggerKind: string
   condition: Record<string, unknown>
   action?: { kind?: string; text?: string }
+  lastFiredAt?: number | null
+}
+
+export interface WatcherView {
+  id: string
+  name: string
+  enabled: boolean
+  targetAgentId: string | null
+  everyMinutes: number
+  cooldownMinutes: number
+  maxWakesPerDay: number
+  priority: number
+  quietBypass: boolean
+  evaluatorKind: 'script' | 'json_threshold' | 'regex_match' | 'trigger_only'
+  lastCheckedAt: number | null
+  nextCheckAt: number | null
+  lastWokeAt: number | null
+  lastStatus: 'idle' | 'ok_silent' | 'woke' | 'suppressed' | 'error' | 'policy_blocked' | 'paused_auto'
+  lastSummary: string | null
+  lastError: string | null
+  consecutiveFailures: number
+}
+
+export interface WatcherRunView {
+  id: number
+  watcherId: string
+  triggerSource: string
+  outcome: 'ok_silent' | 'woke' | 'suppressed' | 'error' | 'policy_blocked'
+  woke: boolean
+  wakeId: number | null
+  summary: string | null
+  errorCode: string | null
+  errorMessage: string | null
+  httpRequests: number
+  durationMs: number
+  createdAt: number
+}
+
+export function watcherStatusTone(status: WatcherView['lastStatus'] | WatcherRunView['outcome']): 'ok' | 'warn' | 'danger' | undefined {
+  if (status === 'error' || status === 'policy_blocked' || status === 'paused_auto') return 'danger'
+  if (status === 'woke' || status === 'ok_silent') return 'ok'
+  if (status === 'suppressed') return 'warn'
+  return undefined
+}
+
+export function formatScheduleConditionSummary(
+  condition: Record<string, unknown> | undefined,
+  t: (k: string, vars?: Record<string, string | number>) => string,
+): string {
+  const everyMin = typeof condition?.everyMinutes === 'number' ? condition.everyMinutes : undefined
+  if (everyMin !== undefined && Number.isFinite(everyMin) && everyMin > 0) {
+    if (everyMin >= 60 && everyMin % 60 === 0) return t('settings.notif.rules.sum.everyHour', { n: everyMin / 60 })
+    return t('settings.notif.rules.sum.everyMin', { n: everyMin })
+  }
+  const time = typeof condition?.time === 'string' ? condition.time : ''
+  if (time) return t('settings.notif.rules.sum.daily', { time })
+  const cron = typeof condition?.cron === 'string' ? condition.cron : ''
+  if (cron) return t('settings.notif.rules.sum.cron', { cron })
+  return t('settings.notif.rules.kind.schedule')
 }
 
 const EVENT_KINDS = ['task_candidate', 'task_review', 'task_failed', 'approval_waiting', 'agent_stuck', 'doc_written'] as const
-const PUSH_EVENT_KINDS: readonly PushEventKind[] = ['waiting_user', 'task_review', 'proposal', 'reminder_due']
+const PUSH_EVENT_KINDS: readonly PushEventKind[] = ['waiting_user', 'task_review', 'proposal', 'reminder_due', 'notice']
 
 const wakeTone = (s: WakeStatus): 'ok' | 'warn' | 'danger' | undefined => (s === 'failed' ? 'danger' : s === 'acked' ? 'ok' : s === 'pending' ? 'warn' : undefined)
 
@@ -59,17 +120,37 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const { toast } = useStore()
   const live = useLiveMode()
 
-  const [notices, setNotices] = useState<{ id: number; kind: string; title: string; body: string; readAt: number | null; createdAt?: number }[]>([])
+  const [notices, setNotices] = useState<{ id: number; kind: string; title: string; body: string; ref?: string | null; priority?: number; readAt: number | null; createdAt?: number }[]>([])
   const [unread, setUnread] = useState(0)
   const [showAllNotices, setShowAllNotices] = useState(false)
   const [markingAll, setMarkingAll] = useState(false)
   const [rules, setRules] = useState<ProactiveRule[]>([])
   const [ruleName, setRuleName] = useState('')
+  const [ruleSchedMode, setRuleSchedMode] = useState<'daily' | 'interval'>('daily')
   const [ruleTime, setRuleTime] = useState('09:00')
+  const [ruleIntervalVal, setRuleIntervalVal] = useState('30')
+  const [ruleIntervalUnit, setRuleIntervalUnit] = useState<'min' | 'hour'>('min')
   const [ruleKind, setRuleKind] = useState<'schedule' | 'event'>('schedule')
   const [ruleEvent, setRuleEvent] = useState<string>('approval_waiting')
   const [ruleText, setRuleText] = useState('')
   const [ruleAction, setRuleAction] = useState<'wake' | 'ignore'>('wake')
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
+  const [editRuleName, setEditRuleName] = useState('')
+  const [editRuleSchedMode, setEditRuleSchedMode] = useState<'daily' | 'interval'>('daily')
+  const [editRuleTime, setEditRuleTime] = useState('09:00')
+  const [editRuleIntervalVal, setEditRuleIntervalVal] = useState('30')
+  const [editRuleIntervalUnit, setEditRuleIntervalUnit] = useState<'min' | 'hour'>('min')
+  const [editRuleText, setEditRuleText] = useState('')
+
+  const [watchers, setWatchers] = useState<WatcherView[]>([])
+  const [watcherRunningId, setWatcherRunningId] = useState<string | null>(null)
+  const [expandedWatcherId, setExpandedWatcherId] = useState<string | null>(null)
+  const [watcherRuns, setWatcherRuns] = useState<Record<string, WatcherRunView[]>>({})
+  const [editingWatcherId, setEditingWatcherId] = useState<string | null>(null)
+  const [editWatcherName, setEditWatcherName] = useState('')
+  const [editWatcherEvery, setEditWatcherEvery] = useState('30')
+  const [editWatcherCooldown, setEditWatcherCooldown] = useState('60')
+  const [editWatcherCap, setEditWatcherCap] = useState('5')
   const [pro, setPro] = useState<ProactivitySettingsView | null>(null)
   const [proError, setProError] = useState(false)
   const [maxDraft, setMaxDraft] = useState('')
@@ -99,8 +180,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const formatRuleSummary = (r: ProactiveRule) => {
     const parts: string[] = []
     if (r.triggerKind === 'schedule') {
-      const time = typeof r.condition?.time === 'string' ? r.condition.time : ''
-      parts.push(time ? t('settings.notif.rules.sum.daily', { time }) : t('settings.notif.rules.kind.schedule'))
+      parts.push(formatScheduleConditionSummary(r.condition, t))
     } else if (r.triggerKind === 'doc_change') {
       const glob = typeof r.condition?.pathGlob === 'string' ? r.condition.pathGlob : ''
       parts.push(glob ? `${t('settings.notif.rules.kind.doc')} · ${glob}` : t('settings.notif.rules.kind.doc'))
@@ -123,10 +203,20 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     if (!live || !getHub()) return
     void new HubClient({ hub: () => getHub() ?? null }).request<{ rules: ProactiveRule[] }>('GET', '/api/v1/proactive/rules').then((r) => setRules(r.rules)).catch(() => undefined)
   }
+  const loadWatchers = () => {
+    if (!live || !getHub()) return
+    void new HubClient({ hub: () => getHub() ?? null }).request<{ watchers: WatcherView[] }>('GET', '/api/v1/watchers').then((r) => setWatchers(r.watchers)).catch(() => undefined)
+  }
+  const loadWatcherRuns = (id: string) => {
+    if (!live || !getHub()) return
+    void new HubClient({ hub: () => getHub() ?? null }).request<{ runs: WatcherRunView[] }>('GET', `/api/v1/watchers/${encodeURIComponent(id)}/runs`, { query: { limit: 10 } })
+      .then((r) => setWatcherRuns((cur) => ({ ...cur, [id]: r.runs })))
+      .catch(() => undefined)
+  }
   const loadNotices = () => {
     if (!live || !getHub()) return
     void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: typeof notices; unread: number }>('GET', '/api/v1/notifications', { query: { status: 'all', limit: 50 } })
-      .then((r) => { setNotices(r.notifications); setUnread(r.unread); setNotificationUnread(r.unread) }).catch(() => undefined)
+      .then((r) => { setNotices(r.notifications); setUnread(r.unread); setNotificationState(r.notifications, r.unread, true) }).catch(() => undefined)
   }
   const loadWakes = () => {
     if (!live || !getHub()) return
@@ -144,6 +234,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
   useEffect(loadPro, [live])
   useEffect(loadRules, [live])
+  useEffect(loadWatchers, [live])
   useEffect(loadNotices, [live])
   useEffect(loadWakes, [live])
   useEffect(loadPushSubs, [live])
@@ -195,15 +286,64 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     if (n !== cur) void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: n } } })
   }
 
+  const toEveryMinutes = (val: string, unit: 'min' | 'hour') => {
+    const raw = Math.round(Number(val.trim()))
+    const n = Number.isFinite(raw) && raw > 0 ? raw : 15
+    return Math.min(10_080, Math.max(1, unit === 'hour' ? n * 60 : n))
+  }
+
   const addRule = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!ruleName.trim()) return
     try {
-      const condition = ruleKind === 'schedule' ? { time: ruleTime || '09:00', repeat: 'daily' } : { kinds: [ruleEvent] }
+      const condition = ruleKind === 'schedule'
+        ? (ruleSchedMode === 'interval'
+            ? { everyMinutes: toEveryMinutes(ruleIntervalVal, ruleIntervalUnit), repeat: 'interval' }
+            : { time: ruleTime || '09:00', repeat: 'daily' })
+        : { kinds: [ruleEvent] }
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', '/api/v1/proactive/rules', {
         body: { name: ruleName.trim(), triggerKind: ruleKind, condition, action: { kind: ruleAction, ...(ruleText.trim() ? { text: ruleText.trim() } : {}) } },
       })
       setRuleName(''); setRuleText(''); loadRules(); toast(t('settings.notif.rules.added'), { tone: 'ok' })
+    } catch { toast(t('settings.notif.rules.failed'), { tone: 'danger' }) }
+  }
+
+  const startEditRule = (r: ProactiveRule) => {
+    setEditingRuleId(r.id)
+    setEditRuleName(r.name)
+    setEditRuleText(r.action?.text ?? '')
+    const everyMin = typeof r.condition?.everyMinutes === 'number' ? r.condition.everyMinutes : undefined
+    if (everyMin && everyMin > 0) {
+      setEditRuleSchedMode('interval')
+      if (everyMin >= 60 && everyMin % 60 === 0) {
+        setEditRuleIntervalVal(String(everyMin / 60))
+        setEditRuleIntervalUnit('hour')
+      } else {
+        setEditRuleIntervalVal(String(everyMin))
+        setEditRuleIntervalUnit('min')
+      }
+    } else {
+      setEditRuleSchedMode('daily')
+      setEditRuleTime(typeof r.condition?.time === 'string' ? r.condition.time : '09:00')
+    }
+  }
+
+  const saveEditRule = async (r: ProactiveRule) => {
+    if (!editRuleName.trim()) return
+    try {
+      const condition = r.triggerKind === 'schedule'
+        ? (editRuleSchedMode === 'interval'
+            ? { everyMinutes: toEveryMinutes(editRuleIntervalVal, editRuleIntervalUnit), repeat: 'interval' }
+            : { time: editRuleTime || '09:00', repeat: 'daily' })
+        : r.condition
+      await new HubClient({ hub: () => getHub() ?? null }).request('PATCH', `/api/v1/proactive/rules/${r.id}`, {
+        body: {
+          name: editRuleName.trim(),
+          condition,
+          action: { kind: r.action?.kind ?? 'wake', ...(editRuleText.trim() ? { text: editRuleText.trim() } : {}) },
+        },
+      })
+      setEditingRuleId(null); loadRules(); toast(t('settings.notif.rules.updated'), { tone: 'ok' })
     } catch { toast(t('settings.notif.rules.failed'), { tone: 'danger' }) }
   }
 
@@ -217,9 +357,55 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     catch { toast(t('settings.notif.rules.failed'), { tone: 'danger' }) }
   }
 
+  const toggleWatcher = async (w: WatcherView) => {
+    try { await new HubClient({ hub: () => getHub() ?? null }).request('PATCH', `/api/v1/watchers/${encodeURIComponent(w.id)}`, { body: { enabled: !w.enabled } }); loadWatchers() }
+    catch { toast(t('settings.notif.watchers.failed'), { tone: 'danger' }) }
+  }
+
+  const removeWatcher = async (w: WatcherView) => {
+    try { await new HubClient({ hub: () => getHub() ?? null }).request('DELETE', `/api/v1/watchers/${encodeURIComponent(w.id)}`); loadWatchers() }
+    catch { toast(t('settings.notif.watchers.failed'), { tone: 'danger' }) }
+  }
+
+  const testRunWatcher = async (w: WatcherView) => {
+    setWatcherRunningId(w.id)
+    try {
+      const res = await new HubClient({ hub: () => getHub() ?? null }).request<{ run: WatcherRunView }>('POST', `/api/v1/watchers/${encodeURIComponent(w.id)}/run`, { body: { dryRun: true } })
+      toast(t('settings.notif.watchers.runDone', { outcome: t(`settings.notif.watchers.status.${res.run.outcome}`) }), { tone: res.run.outcome === 'error' || res.run.outcome === 'policy_blocked' ? 'danger' : 'ok' })
+      loadWatchers()
+      setExpandedWatcherId(w.id)
+      loadWatcherRuns(w.id)
+    } catch { toast(t('settings.notif.watchers.failed'), { tone: 'danger' }) }
+    finally { setWatcherRunningId(null) }
+  }
+
+  const startEditWatcher = (w: WatcherView) => {
+    setEditingWatcherId(w.id)
+    setEditWatcherName(w.name)
+    setEditWatcherEvery(String(w.everyMinutes))
+    setEditWatcherCooldown(String(w.cooldownMinutes))
+    setEditWatcherCap(String(w.maxWakesPerDay))
+  }
+
+  const saveEditWatcher = async (w: WatcherView) => {
+    if (!editWatcherName.trim()) return
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('PATCH', `/api/v1/watchers/${encodeURIComponent(w.id)}`, {
+        body: {
+          name: editWatcherName.trim(),
+          everyMinutes: Math.min(10_080, Math.max(1, Math.round(Number(editWatcherEvery) || w.everyMinutes))),
+          cooldownMinutes: Math.min(10_080, Math.max(1, Math.round(Number(editWatcherCooldown) || w.cooldownMinutes))),
+          maxWakesPerDay: Math.min(24, Math.max(1, Math.round(Number(editWatcherCap) || w.maxWakesPerDay))),
+        },
+      })
+      setEditingWatcherId(null); loadWatchers(); toast(t('settings.notif.watchers.updated'), { tone: 'ok' })
+    } catch { toast(t('settings.notif.watchers.failed'), { tone: 'danger' }) }
+  }
+
   const markRead = async (id: number) => {
     try {
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/notifications/${id}/read`)
+      markNotificationReadLocal(id)
       loadNotices()
     } catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
   }
@@ -685,18 +871,64 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
       )}
 
       {live && subTab === 'rules' && (
+        <>
         <Card className="settings-card">
           <SectionHeader title={t('settings.notif.rules.title')} sub={t('settings.notif.rules.sub')} />
           {rules.length === 0 ? <p className="settings-hint">{t('settings.notif.rules.empty')}</p> : (
             <ul className="settings-rule-list">
               {rules.map((r) => (
-                <li key={r.id} className="settings-rule-row">
-                  <div className="grow stack gap-1">
-                    <strong>{r.name}</strong>
-                    <span className="settings-hint">{formatRuleSummary(r)}</span>
+                <li key={r.id} className="settings-rule-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                  <div className="row gap-2" style={{ alignItems: 'center' }}>
+                    <div className="grow stack gap-1">
+                      <strong>{r.name}</strong>
+                      <span className="settings-hint">{formatRuleSummary(r)}</span>
+                      {r.action?.text && <span className="settings-hint">{r.action.text}</span>}
+                    </div>
+                    {r.triggerKind === 'schedule' && (
+                      <Button size="sm" variant="ghost" icon={Pencil} aria-label={t('settings.notif.rules.edit')} onClick={() => editingRuleId === r.id ? setEditingRuleId(null) : startEditRule(r)} />
+                    )}
+                    <Switch checked={r.enabled} onChange={() => void toggleRule(r)} label={r.name} />
+                    <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => void removeRule(r)} />
                   </div>
-                  <Switch checked={r.enabled} onChange={() => void toggleRule(r)} label={r.name} />
-                  <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => void removeRule(r)} />
+                  {editingRuleId === r.id && (
+                    <div className="settings-panel stack gap-2" style={{ marginTop: 8 }}>
+                      <input className="input" value={editRuleName} onChange={(e) => setEditRuleName(e.target.value)} placeholder={t('settings.notif.rules.name')} />
+                      <div className="settings-rule-controls">
+                        <SelectField
+                          value={editRuleSchedMode}
+                          ariaLabel={t('settings.notif.rules.schedMode')}
+                          sheetTitle={t('settings.notif.rules.schedMode')}
+                          options={[
+                            { value: 'daily', label: t('settings.notif.rules.schedMode.daily') },
+                            { value: 'interval', label: t('settings.notif.rules.schedMode.interval') },
+                          ]}
+                          onChange={(v) => setEditRuleSchedMode(v as 'daily' | 'interval')}
+                        />
+                        {editRuleSchedMode === 'daily' ? (
+                          <TimeField value={editRuleTime} ariaLabel={t('settings.daily.time')} sheetTitle={t('settings.daily.time')} onChange={(v) => v && setEditRuleTime(v)} />
+                        ) : (
+                          <>
+                            <input className="input" type="number" min={1} max={10080} style={{ width: 84 }} aria-label={t('settings.notif.rules.intervalValue')} value={editRuleIntervalVal} onChange={(e) => setEditRuleIntervalVal(e.target.value)} />
+                            <SelectField
+                              value={editRuleIntervalUnit}
+                              ariaLabel={t('settings.notif.rules.schedMode.interval')}
+                              sheetTitle={t('settings.notif.rules.schedMode.interval')}
+                              options={[
+                                { value: 'min', label: t('settings.notif.rules.unit.min') },
+                                { value: 'hour', label: t('settings.notif.rules.unit.hour') },
+                              ]}
+                              onChange={(v) => setEditRuleIntervalUnit(v as 'min' | 'hour')}
+                            />
+                          </>
+                        )}
+                      </div>
+                      <div className="row gap-2 wrap">
+                        <input className="input grow" value={editRuleText} onChange={(e) => setEditRuleText(e.target.value)} placeholder={t('settings.notif.rules.text')} />
+                        <Button size="sm" variant="primary" onClick={() => void saveEditRule(r)}>{t('common.save')}</Button>
+                        <Button size="sm" variant="ghost" onClick={() => setEditingRuleId(null)}>{t('common.cancel')}</Button>
+                      </div>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>
@@ -715,12 +947,49 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 onChange={(v) => setRuleKind(v as typeof ruleKind)}
               />
               {ruleKind === 'schedule' && (
-                <TimeField
-                  value={ruleTime}
-                  ariaLabel={t('settings.daily.time')}
-                  sheetTitle={t('settings.daily.time')}
-                  onChange={(v) => v && setRuleTime(v)}
-                />
+                <>
+                  <SelectField
+                    value={ruleSchedMode}
+                    ariaLabel={t('settings.notif.rules.schedMode')}
+                    sheetTitle={t('settings.notif.rules.schedMode')}
+                    options={[
+                      { value: 'daily', label: t('settings.notif.rules.schedMode.daily') },
+                      { value: 'interval', label: t('settings.notif.rules.schedMode.interval') },
+                    ]}
+                    onChange={(v) => setRuleSchedMode(v as 'daily' | 'interval')}
+                  />
+                  {ruleSchedMode === 'daily' ? (
+                    <TimeField
+                      value={ruleTime}
+                      ariaLabel={t('settings.daily.time')}
+                      sheetTitle={t('settings.daily.time')}
+                      onChange={(v) => v && setRuleTime(v)}
+                    />
+                  ) : (
+                    <>
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={10080}
+                        style={{ width: 84 }}
+                        aria-label={t('settings.notif.rules.intervalValue')}
+                        value={ruleIntervalVal}
+                        onChange={(e) => setRuleIntervalVal(e.target.value)}
+                      />
+                      <SelectField
+                        value={ruleIntervalUnit}
+                        ariaLabel={t('settings.notif.rules.schedMode.interval')}
+                        sheetTitle={t('settings.notif.rules.schedMode.interval')}
+                        options={[
+                          { value: 'min', label: t('settings.notif.rules.unit.min') },
+                          { value: 'hour', label: t('settings.notif.rules.unit.hour') },
+                        ]}
+                        onChange={(v) => setRuleIntervalUnit(v as 'min' | 'hour')}
+                      />
+                    </>
+                  )}
+                </>
               )}
               {ruleKind === 'event' && (
                 <SelectField
@@ -748,6 +1017,88 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
           </form>
         </Card>
+
+        <Card className="settings-card">
+          <SectionHeader title={t('settings.notif.watchers.title')} sub={t('settings.notif.watchers.sub')} />
+          {watchers.length === 0 ? <p className="settings-hint">{t('settings.notif.watchers.empty')}</p> : (
+            <ul className="settings-rule-list">
+              {watchers.map((w) => {
+                const runs = watcherRuns[w.id] ?? []
+                const expanded = expandedWatcherId === w.id
+                return (
+                  <li key={w.id} className="settings-rule-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                    <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                      <div className="grow stack gap-1">
+                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <strong>{w.name}</strong>
+                          <Pill tone={watcherStatusTone(w.lastStatus)}>{t(`settings.notif.watchers.status.${w.lastStatus}`)}</Pill>
+                          {w.consecutiveFailures > 0 && (
+                            <Pill tone="danger">{t('settings.notif.watchers.failures', { n: w.consecutiveFailures })}</Pill>
+                          )}
+                        </div>
+                        <span className="settings-hint">
+                          {t('settings.notif.watchers.meta', { min: w.everyMinutes, cool: w.cooldownMinutes, cap: w.maxWakesPerDay })}
+                          {w.lastCheckedAt ? ` · ${relTime(new Date(w.lastCheckedAt).toISOString(), lang)}` : ''}
+                        </span>
+                        {w.lastError ? <span className="settings-hint" style={{ color: 'var(--danger)' }}>{w.lastError}</span>
+                          : w.lastSummary ? <span className="settings-hint">{w.lastSummary}</span> : null}
+                      </div>
+                      {w.evaluatorKind !== 'trigger_only' && (
+                        <Button size="sm" variant="ghost" icon={Play} disabled={watcherRunningId === w.id} onClick={() => void testRunWatcher(w)}>
+                          {t('settings.notif.watchers.testRun')}
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={() => {
+                        if (expanded) setExpandedWatcherId(null)
+                        else { setExpandedWatcherId(w.id); loadWatcherRuns(w.id) }
+                      }}>
+                        {t('settings.notif.watchers.runs')}
+                      </Button>
+                      <Button size="sm" variant="ghost" icon={Pencil} aria-label={t('settings.notif.rules.edit')} onClick={() => editingWatcherId === w.id ? setEditingWatcherId(null) : startEditWatcher(w)} />
+                      <Switch checked={w.enabled} onChange={() => void toggleWatcher(w)} label={w.name} />
+                      <Button size="sm" variant="ghost" icon={Trash2} aria-label={t('common.delete')} onClick={() => void removeWatcher(w)} />
+                    </div>
+                    {editingWatcherId === w.id && (
+                      <div className="settings-panel stack gap-2" style={{ marginTop: 8 }}>
+                        <input className="input" value={editWatcherName} onChange={(e) => setEditWatcherName(e.target.value)} placeholder={t('settings.notif.rules.name')} />
+                        <div className="row gap-2 wrap">
+                          <label className="stack gap-1">
+                            <span className="settings-hint">{t('settings.notif.rules.intervalValue')} ({t('settings.notif.rules.unit.min')})</span>
+                            <input className="input" type="number" min={1} max={10080} style={{ width: 92 }} value={editWatcherEvery} onChange={(e) => setEditWatcherEvery(e.target.value)} />
+                          </label>
+                          <label className="stack gap-1">
+                            <span className="settings-hint">{t('settings.notif.watchers.cooldown')}</span>
+                            <input className="input" type="number" min={1} max={10080} style={{ width: 92 }} value={editWatcherCooldown} onChange={(e) => setEditWatcherCooldown(e.target.value)} />
+                          </label>
+                          <label className="stack gap-1">
+                            <span className="settings-hint">{t('settings.notif.watchers.dailyCap')}</span>
+                            <input className="input" type="number" min={1} max={24} style={{ width: 92 }} value={editWatcherCap} onChange={(e) => setEditWatcherCap(e.target.value)} />
+                          </label>
+                        </div>
+                        <div className="row gap-2">
+                          <Button size="sm" variant="primary" onClick={() => void saveEditWatcher(w)}>{t('common.save')}</Button>
+                          <Button size="sm" variant="ghost" onClick={() => setEditingWatcherId(null)}>{t('common.cancel')}</Button>
+                        </div>
+                      </div>
+                    )}
+                    {expanded && (
+                      <div className="settings-panel stack gap-1" style={{ marginTop: 8 }}>
+                        {runs.length === 0 ? <span className="settings-hint">{t('settings.notif.watchers.runsEmpty')}</span> : runs.map((run) => (
+                          <div key={run.id} className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <Pill tone={watcherStatusTone(run.outcome)}>{t(`settings.notif.watchers.status.${run.outcome}`)}</Pill>
+                            <span className="settings-hint">{relTime(new Date(run.createdAt).toISOString(), lang)}</span>
+                            <span className="grow settings-hint">{run.errorMessage || run.summary || run.triggerSource}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </Card>
+        </>
       )}
 
       {live && subTab === 'history' && (
@@ -764,16 +1115,28 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           {notices.length === 0 ? <p className="settings-hint">{t('settings.notif.server.empty')}</p> : (
             <>
               <ul className="settings-rule-list">
-                {visibleNotices.map((n) => (
+                {visibleNotices.map((n) => {
+                  const target = resolveNotificationTarget(n)
+                  const canOpen = Boolean(go) && !(target.page === 'settings' && target.param === 'notifications')
+                  const openNotice = () => {
+                    if (!go) return
+                    if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
+                    go(target.page, target.param)
+                  }
+                  return (
                   <li key={n.id} className={cx('settings-rule-row', n.readAt !== null && 'is-read')}>
                     <span className={cx('settings-notice-dot', n.readAt === null && 'is-unread')} aria-hidden />
                     <div className="grow stack gap-1">
                       <strong>{n.title}</strong>
                       <span className="settings-hint clamp-2">{n.body}</span>
                     </div>
-                    {n.readAt === null && <Button size="sm" variant="ghost" onClick={() => void markRead(n.id)}>{t('settings.notif.server.read')}</Button>}
+                    <div className="row gap-1">
+                      {canOpen && <Button size="sm" variant="ghost" onClick={openNotice}>{t('notifCenter.view')}</Button>}
+                      {n.readAt === null && <Button size="sm" variant="ghost" onClick={() => void markRead(n.id)}>{t('settings.notif.server.read')}</Button>}
+                    </div>
                   </li>
-                ))}
+                  )
+                })}
               </ul>
               {notices.length > 8 && (
                 <div>
@@ -967,7 +1330,16 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             <span className="settings-row-label">{t('settings.notif.test')}</span>
             <span className="settings-hint">{t('settings.notif.test.hint')}</span>
           </div>
-          <Button icon={BellRing} onClick={async () => { const ok = await notifyNow('AnywhereAI', t('settings.notif.test.body')); toast(t(ok ? 'settings.notif.test.toast' : 'settings.notif.test.denied'), ok ? { tone: 'ok' } : {}) }}>{t('settings.notif.test')}</Button>
+          <Button icon={BellRing} onClick={async () => {
+            pushLocalReminder({
+              category: 'reminder',
+              title: t('settings.notif.test'),
+              body: t('settings.notif.test.body'),
+              target: { page: 'settings', param: 'notifications' },
+            })
+            const ok = await notifyNow('AnywhereAI', t('settings.notif.test.body'))
+            toast(t(ok ? 'settings.notif.test.toast' : 'settings.notif.test.denied'), ok ? { tone: 'ok' } : {})
+          }}>{t('settings.notif.test')}</Button>
         </div>
         {!live && showIosGuide && (
           <div className="settings-panel stack gap-2">

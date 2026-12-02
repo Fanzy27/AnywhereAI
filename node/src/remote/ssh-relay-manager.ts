@@ -465,7 +465,8 @@ export class SshRelayManager {
           defaultCwd: probed.home!,
           ...(aid === 'antigravity' && probed.hasAntigravityDesktop ? { env: { AGY_APP_DATA_DIR: 'antigravity' } } : {}),
         })
-        return [{ id: aid, name: defaultAgentName(aid, customSpecs), adapter }]
+        const loginHint = getAcpAgentSpec(aid, customSpecs)?.loginHint
+        return [{ id: aid, name: defaultAgentName(aid, customSpecs), adapter, ...(loginHint ? { loginHint } : {}) }]
       } catch {
         return []
       }

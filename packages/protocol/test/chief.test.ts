@@ -35,12 +35,15 @@ describe('chief surface types', () => {
   })
   test('tool names are unique and cover the refined design surface', () => {
     assert.equal(new Set(AGENT_TOOL_NAMES).size, AGENT_TOOL_NAMES.length)
-    assert.equal(AGENT_TOOL_NAMES.length, 31)
-    assert.equal(CHIEF_TOOL_NAMES.length, 24)
+    assert.equal(AGENT_TOOL_NAMES.length, 34)
+    assert.equal(CHIEF_TOOL_NAMES.length, 27)
     assert.equal(CUSTOM_BOT_DEFAULT_TOOL_NAMES.length, 11)
-    for (const n of ['chief_board', 'project_board', 'project_dispatch', 'device_list', 'device_call', 'agent_list', 'session_list', 'session_outline', 'session_read', 'session_grep', 'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'proposal_create', 'review_request', 'inbox_request', 'project_status_update', 'project_escalate', 'candidate_resolve', 'reminder', 'pack', 'source_query']) {
+    for (const n of ['chief_board', 'project_board', 'project_dispatch', 'device_list', 'device_call', 'agent_list', 'session_list', 'session_outline', 'session_read', 'session_grep', 'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'proposal_create', 'review_request', 'inbox_request', 'todo_add', 'project_status_update', 'project_escalate', 'candidate_resolve', 'reminder', 'schedule', 'watcher', 'pack', 'source_query']) {
       assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), n)
     }
+    assert.ok(!(CUSTOM_BOT_DEFAULT_TOOL_NAMES as readonly string[]).includes('todo_add'), 'custom subordinate bots must not receive todo_add')
+    assert.ok(!(CUSTOM_BOT_DEFAULT_TOOL_NAMES as readonly string[]).includes('schedule'), 'custom subordinate bots must not receive schedule')
+    assert.ok(!(CUSTOM_BOT_DEFAULT_TOOL_NAMES as readonly string[]).includes('watcher'), 'custom subordinate bots must not receive watcher')
     for (const n of CHIEF_TOOL_NAMES) {
       assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), `chief tool in AGENT_TOOL_NAMES: ${n}`)
     }

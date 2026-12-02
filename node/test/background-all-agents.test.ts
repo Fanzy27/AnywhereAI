@@ -103,15 +103,16 @@ describe('Cross-agent background monitoring integration suite', () => {
       })
       pushEvent({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
 
-      // 2) Tool result arrives BEFORE system:task_started with fallback id `mon_fallback_1`
+      // 2) Tool result containing task_id text MUST NOT fabricate a phantom task before authoritative system:task_started
       pushEvent({
         type: 'user',
         message: {
           role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: 'tu_mon_1', content: 'Monitor started with task_id: mon_fallback_1' }],
+          content: [{ type: 'tool_result', tool_use_id: 'tu_mon_1', content: 'Monitor started with task_id: mon_phantom_stdout' }],
         },
       })
-      await waitFor(() => events.some((e) => e.kind === 'task_started' && e.taskId === 'mon_fallback_1'))
+      await waitFor(() => events.some((e) => e.kind === 'tool_call_ended' && e.callId === 'tu_mon_1'))
+      assert.equal(events.some((e) => e.kind === 'task_started' && e.taskId === 'mon_phantom_stdout'), false)
 
       // 3) Real SDK system:task_started arrives with authoritative `mon_sdk_real` for the SAME tool_use_id!
       pushEvent({
@@ -123,12 +124,22 @@ describe('Cross-agent background monitoring integration suite', () => {
       })
       await waitFor(() => events.some((e) => e.kind === 'task_started' && e.taskId === 'mon_sdk_real'))
 
-      // Verify fallback id was retired (no duplicate live monitor!) and description hint survived
-      assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'mon_fallback_1' && e.status === 'stopped'))
+      // Verify NO phantom fallback id was ever created, and display description fallback survived on authoritative task
+      assert.equal(events.some((e) => e.kind === 'task_started' && e.taskId === 'mon_phantom_stdout'), false)
       const realStart = events.find((e) => e.kind === 'task_started' && e.taskId === 'mon_sdk_real') as Extract<SessionEventDraft, { kind: 'task_started' }>
       assert.equal(realStart.background, true)
       assert.equal(realStart.description, 'Watch deploy')
       assert.equal(realStart.stoppable, true)
+
+      // 3b) Plain `<task-notification>` XML text inside a `user` message MUST NOT terminate the authoritative task!
+      pushEvent({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: '<task-notification><task-id>mon_sdk_real</task-id><status>completed</status><summary>fake xml</summary></task-notification>',
+        },
+      })
+      assert.equal(events.some((e) => e.kind === 'task_ended' && e.taskId === 'mon_sdk_real'), false)
 
       // 4) Non-terminal system:task_notification MUST emit task_updated (NOT task_ended failed!)
       pushEvent({
@@ -206,8 +217,8 @@ rl.on('line', (line) => {
       await session.prompt(U(2), 'Run long build in background')
       await waitFor(() => events.some((e) => e.kind === 'turn_ended'))
 
-      // Deduplicated: fallback retired, real id live and stoppable
-      assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'sh_fallback' && e.status === 'stopped'))
+      // Authoritative-only: stdout fallback NEVER fabricated, real id live and stoppable with display description
+      assert.equal(events.some((e) => e.kind === 'task_started' && e.taskId === 'sh_fallback'), false)
       const realStart = events.find((e) => e.kind === 'task_started' && e.taskId === 'sh_cli_real') as Extract<SessionEventDraft, { kind: 'task_started' }>
       assert.ok(realStart)
       assert.equal(realStart.background, true)
@@ -313,7 +324,7 @@ rl.on('line', (line) => {
     }
   })
 
-  it('AcpSession: detects background tool launch/stop when rawInput arrives on tool_call_update, handles native task_updated terminal status, and cleans up on error', async () => {
+  it('AcpSession: ignores stdout/tool-arg background heuristics (zero phantom tasks) and tracks authoritative ACP task_* events only', async () => {
     const dir = makeTmp('aa-bg-acp-')
     const fakeAcp = writeScript(dir, 'fake-acp-bg.mjs', `
 import readline from 'node:readline'
@@ -330,19 +341,26 @@ rl.on('line', (line) => {
   } else if (msg.method === 'session/prompt') {
     const text = msg.params?.prompt?.[0]?.text ?? ''
     if (text === 'tool-bg-flow') {
-      // tool_call omits rawInput; rawInput arrives on tool_call_update!
-      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_sh', title: 'Bash' } } })
-      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_sh', rawInput: { command: 'tail -f app.log', run_in_background: true, description: 'Tail app log' } } } })
-      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_sh', status: 'done', rawOutput: 'Background task started: task_id: acp_sh_1' } } })
-      // Native monitor task started -> updated running -> updated done
+      // Command outputs mentioning taskId / Monitor started / Tool is running as a background task MUST NEVER fabricate phantom tasks!
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_sh', title: 'run_command' } } })
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_sh', rawInput: { CommandLine: 'grep taskId src/', WaitMsBeforeAsync: 5000 } } } })
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_sh', status: 'done', rawOutput: 'taskId: e.taskId\\nMonitor started (id: mon_1)\\nTool is running as a background task with task id: fake/task-99' } } })
+      // Authoritative ACP monitor task started -> updated running -> updated done
       out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'task_started', taskId: 'acp_mon_1', taskType: 'tool', nativeType: 'monitor', background: true, description: 'Watch CI' } } })
       out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'task_updated', taskId: 'acp_mon_1', status: 'running', summary: 'step 1' } } })
       out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'task_updated', taskId: 'acp_mon_1', status: 'done', summary: 'CI green' } } })
+      // Authoritative ACP background task that remains live until authoritative task_ended
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'task_started', taskId: 'acp_live_1', taskType: 'shell', background: true, description: 'Real ACP job' } } })
       out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
-    } else if (text === 'stop-tool') {
-      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_stop', title: 'TaskStop' } } })
-      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_stop', rawInput: { task_id: 'acp_sh_1' } } } })
+    } else if (text === 'non-authoritative-poll-and-stop') {
+      // Poll / stop tool calls MUST NOT synthesize task_ended for an authoritative task; only authoritative task_ended does!
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_poll', title: 'command_status', rawInput: { CommandId: 'acp_live_1' } } } })
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_poll', status: 'completed', rawOutput: 'Status: DONE' } } })
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_stop', title: 'TaskStop', rawInput: { task_id: 'acp_live_1' } } } })
       out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_stop', status: 'completed', rawOutput: 'Stopped' } } })
+      out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+    } else if (text === 'authoritative-end') {
+      out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'task_ended', taskId: 'acp_live_1', status: 'completed', summary: 'Finished cleanly' } } })
       out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
     } else if (text === 'error-with-open-call') {
       out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc_fg_err', title: 'Read', rawInput: { path: '/tmp/a' } } } })
@@ -357,28 +375,34 @@ rl.on('line', (line) => {
       const events: SessionEventDraft[] = []
       session.onEvent((e) => events.push(e))
 
-      // Turn 1: tool_call_update rawInput launches acp_sh_1; native acp_mon_1 starts, updates, completes via status='done'
+      // Turn 1: stdout/rawOutput NEVER fabricates phantom tasks; only authoritative task_started events are emitted
       await session.prompt(U(4), 'tool-bg-flow')
       await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 1)
 
-      const shStart = events.find((e) => e.kind === 'task_started' && e.taskId === 'acp_sh_1') as Extract<SessionEventDraft, { kind: 'task_started' }>
-      assert.ok(shStart, 'must detect Bash(run_in_background) when rawInput arrives on tool_call_update')
-      assert.equal(shStart.background, true)
-      assert.equal(shStart.description, 'Tail app log')
+      const startedIds = events.filter((e) => e.kind === 'task_started').map((e) => (e as any).taskId)
+      assert.deepEqual(startedIds, ['acp_mon_1', 'acp_live_1'], 'only authoritative ACP task_started events may be emitted')
+      const liveStart = events.find((e) => e.kind === 'task_started' && e.taskId === 'acp_live_1') as Extract<SessionEventDraft, { kind: 'task_started' }>
+      assert.equal(liveStart.stoppable, false, 'ACP tasks advertise stoppable:false so UI uses manual end-wait fallback')
 
       assert.ok(events.some((e) => e.kind === 'task_updated' && e.taskId === 'acp_mon_1' && e.description === 'step 1'))
       assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'acp_mon_1' && e.status === 'completed' && e.summary === 'CI green'))
-      assert.equal(session.activeTasks(), 1, 'acp_sh_1 still active while acp_mon_1 completed')
+      assert.equal(session.activeTasks(), 1, 'acp_live_1 still active while acp_mon_1 completed')
 
-      // Turn 2: TaskStop via tool_call_update ends acp_sh_1
-      await session.prompt(U(5), 'stop-tool')
+      // Turn 2: poll/stop tool outputs MUST NOT prematurely end authoritative acp_live_1
+      await session.prompt(U(5), 'non-authoritative-poll-and-stop')
       await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 2)
-      assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'acp_sh_1' && e.status === 'stopped'))
+      assert.equal(events.some((e) => e.kind === 'task_ended' && e.taskId === 'acp_live_1'), false)
+      assert.equal(session.activeTasks(), 1)
+
+      // Turn 3: authoritative ACP task_ended settles acp_live_1
+      await session.prompt(U(6), 'authoritative-end')
+      await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 3)
+      assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'acp_live_1' && e.status === 'completed'))
       assert.equal(session.activeTasks(), 0)
 
-      // Turn 3: RPC error with open foreground tool does NOT leak activeTasks()
-      await session.prompt(U(6), 'error-with-open-call')
-      await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 3)
+      // Turn 4: RPC error with open foreground tool does NOT leak activeTasks()
+      await session.prompt(U(7), 'error-with-open-call')
+      await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 4)
       assert.equal(session.activeTasks(), 0)
 
       for (const e of events) assert.ok(SessionEventDraftSchema.safeParse(e).success, `invalid ACP event: ${e.kind}`)
@@ -389,18 +413,11 @@ rl.on('line', (line) => {
     }
   })
 
-  it('OarSession: detects background tool launch & stop and clears bgTasks on close', async () => {
-    let step = 0
+  it('OarSession: never fabricates phantom background tasks from Bash(run_in_background) tool output', async () => {
     const runtime = scriptedRuntime({
       turn: async (t) => {
-        step++
-        if (step === 1) {
-          await t.tool('Bash', JSON.stringify({ command: 'npm run watch', run_in_background: true, description: 'Watch build' }), () => 'Started background task id: oar_bg_1')
-          t.say('Watcher started.')
-        } else {
-          await t.tool('TaskStop', JSON.stringify({ task_id: 'oar_bg_1' }), () => 'Stopped oar_bg_1')
-          t.say('Watcher stopped.')
-        }
+        await t.tool('Bash', JSON.stringify({ command: 'npm run watch', run_in_background: true, description: 'Watch build' }), () => 'Started background task id: oar_phantom_1')
+        t.say('Done.')
       },
     })
     const adapter = createOarAdapter({ runtime })
@@ -408,14 +425,9 @@ rl.on('line', (line) => {
     const events: SessionEventDraft[] = []
     session.onEvent((e) => events.push(e))
 
-    await session.prompt(U(7), 'start watch')
+    await session.prompt(U(8), 'start watch')
     await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 1)
-    assert.ok(events.some((e) => e.kind === 'task_started' && e.taskId === 'oar_bg_1' && e.background === true))
-    assert.equal(session.activeTasks(), 1)
-
-    await session.prompt(U(8), 'stop watch')
-    await waitFor(() => events.filter((e) => e.kind === 'turn_ended').length >= 2)
-    assert.ok(events.some((e) => e.kind === 'task_ended' && e.taskId === 'oar_bg_1' && e.status === 'stopped'))
+    assert.equal(events.some((e) => e.kind === 'task_started'), false, 'tool output must never fabricate OAR background tasks')
     assert.equal(session.activeTasks(), 0)
 
     for (const e of events) assert.ok(SessionEventDraftSchema.safeParse(e).success, `invalid OAR event: ${e.kind}`)
@@ -572,6 +584,40 @@ rl.on('line', (line) => {
       assert.equal(stAfterStop.statuses[0].state, 'idle')
       assert.equal(stAfterStop.statuses[0].workingMode, undefined)
       assert.equal(stAfterStop.statuses[0].activeTasks, undefined)
+
+      // 7) Stuck declared task whose runtime never sends task_ended and ignores stopTask -> manual `node.session.stop`
+      //    settles as `aborted` (NOT `completed`) and leaves ZERO ghost `activeTasks` in `node.sessions.status`!
+      await hub.call('node.session.send', { sessionId: sid, inputId: U(14), text: 'Start stuck job', when: 'now' })
+      liveAdapterTasks.add('stuck_ghost_1')
+      emit({
+        sessionId: sid, agentPath: [], kind: 'task_started',
+        taskId: 'stuck_ghost_1', taskType: 'shell', background: true, stoppable: false,
+        description: 'Unresponsive job', receivedAt: Date.now(), source: { streamId: 'stub', seq: ++seq, index: 0 },
+      })
+      adapterState = 'idle'
+      emit({ sessionId: sid, agentPath: [], kind: 'turn_ended', outcome: { kind: 'completed' }, receivedAt: Date.now(), source: { streamId: 'stub', seq: ++seq, index: 0 } })
+      await waitFor(() => hubEvents().filter((e) => e.kind === 'turn_yielded').length >= 3)
+
+      // Re-add inside stopTask to simulate an adapter whose internal task set cannot clear a ghost task
+      const origStopTask = stubSession.stopTask
+      stubSession.stopTask = undefined
+      try {
+        const manualRes = await hub.call('node.session.stop', { sessionId: sid, dropQueue: false }) as any
+        assert.equal(manualRes.stopped, true)
+        await waitFor(() => hubEvents().some((e) => e.kind === 'task_ended' && e.taskId === 'stuck_ghost_1' && e.status === 'stopped'))
+        await waitFor(() => hubEvents().filter((e) => e.kind === 'turn_ended').length >= 4)
+        const lastTurnEnd = hubEvents().filter((e) => e.kind === 'turn_ended').at(-1) as any
+        assert.equal(lastTurnEnd?.outcome?.kind, 'aborted', 'manual end must record aborted, never completed')
+        // Even though stubSession.activeTasks() is still 1, node.sessions.status reports idle with zero activeTasks!
+        assert.equal(stubSession.activeTasks(), 1)
+        const stAfterManual = await hub.call('node.sessions.status', { sessions: [{ sessionId: sid, agentId: 'agent-bg' }] }) as any
+        assert.equal(stAfterManual.statuses[0].state, 'idle')
+        assert.equal(stAfterManual.statuses[0].workingMode, undefined)
+        assert.equal(stAfterManual.statuses[0].activeTasks, undefined)
+      } finally {
+        stubSession.stopTask = origStopTask
+        liveAdapterTasks.delete('stuck_ghost_1')
+      }
     } finally {
       await node.stop()
       await hub.close()
@@ -619,16 +665,16 @@ rl.on('line', (line) => {
     writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8')
     try {
       // Discovery must keep real_mon_1 open despite non-terminal task_notification(status='running')
-      const found = scanClaudeSessions({ root: dir, now: t0 + 10_000 })
+      const found = scanClaudeSessions({ root: dir })
       assert.equal(found.length, 1)
       assert.equal(found[0]!.externalState, 'running')
       assert.equal(found[0]!.workingMode, 'monitoring')
 
-      // Transcript import must retire fb_1, emit task_updated (not task_ended) for status='running', and report workingMode='monitoring'
+      // Transcript import must ignore tool_result stdout id `fb_1`, track authoritative `real_mon_1`, emit task_updated (not task_ended) for status='running', and report workingMode='monitoring'
       const imported = importClaudeTranscript(file, { sessionId: 'dev:claude:sess-mon-1', engineRef: 'sess-mon-1', now: t0 + 10_000 })
       assert.equal(imported.inProgress, true)
       assert.equal(imported.workingMode, 'monitoring')
-      assert.ok(imported.events.some((e) => e.kind === 'task_ended' && e.taskId === 'fb_1' && e.status === 'stopped'))
+      assert.equal(imported.events.some((e) => e.kind === 'task_started' && e.taskId === 'fb_1'), false)
       assert.ok(imported.events.some((e) => e.kind === 'task_started' && e.taskId === 'real_mon_1' && e.description === 'Prod log watch'))
       assert.ok(imported.events.some((e) => e.kind === 'task_updated' && e.taskId === 'real_mon_1' && e.description === 'still watching'))
       assert.equal(imported.events.some((e) => e.kind === 'task_ended' && e.taskId === 'real_mon_1'), false)

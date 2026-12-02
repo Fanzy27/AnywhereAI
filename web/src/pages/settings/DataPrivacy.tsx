@@ -1,10 +1,20 @@
-/** Settings > Data & privacy: real storage locations (desktop bridge), honest document zones, and Obsidian import. */
-import { useEffect, useState } from 'react'
+/** Settings > Data & privacy: Hub attachment auto-cleanup, real storage locations (desktop bridge), honest document zones, and Obsidian import. */
+import { useCallback, useEffect, useState } from 'react'
+import { RefreshCw } from '../../ui/icons'
 import { BrandIcon, Button, Card, Pill, SectionHeader } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { useHub } from '../../lib/api'
+import { useHub, useLiveMode } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import {
+  fetchAttachmentSettings,
+  updateAttachmentSettings,
+  type AttachmentRetentionSettings,
+} from '../../lib/api/attachments'
+import { errText, formatBytes } from '../../features/live/errors'
 import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
+
+const RETENTION_PRESETS: readonly (number | null)[] = [1, 3, 7, 30, null]
 
 type StorageKey = 'home' | 'vault' | 'workspace' | 'shellData'
 type Location = { path: string } | string
@@ -20,6 +30,7 @@ export function DataPrivacy() {
   const t = useT()
   const lang = useLang()
   const hub = useHub()
+  const live = useLiveMode()
   const { toast } = useStore()
   const bridge = storageBridge()
 
@@ -28,6 +39,73 @@ export function DataPrivacy() {
   const [busyKey, setBusyKey] = useState<StorageKey | null>(null)
   const [serverUrl, setServerUrl] = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(false)
+
+  const [attSettings, setAttSettings] = useState<AttachmentRetentionSettings | null>(null)
+  const [attLoading, setAttLoading] = useState(false)
+  const [attError, setAttError] = useState(false)
+  const [attSaving, setAttSaving] = useState(false)
+  const [customDays, setCustomDays] = useState('3')
+
+  const loadAttSettings = useCallback(() => {
+    if (!live || !hub) {
+      setAttSettings(null)
+      setAttError(false)
+      setAttLoading(false)
+      return
+    }
+    setAttLoading(true)
+    setAttError(false)
+    void fetchAttachmentSettings()
+      .then((s) => {
+        setAttSettings(s)
+        setCustomDays(s.retentionDays === null ? '' : String(s.retentionDays))
+        setAttError(false)
+      })
+      .catch(() => {
+        setAttError(true)
+      })
+      .finally(() => {
+        setAttLoading(false)
+      })
+  }, [live, hub])
+
+  useEffect(() => {
+    loadAttSettings()
+  }, [loadAttSettings])
+
+  const saveRetention = async (nextDays: number | null) => {
+    if (!live || !hub || attSaving) return
+    setAttSaving(true)
+    try {
+      const { settings, purged } = await updateAttachmentSettings(nextDays)
+      setAttSettings(settings)
+      setCustomDays(settings.retentionDays === null ? '' : String(settings.retentionDays))
+      if (settings.retentionDays === null) {
+        toast(t('settings.data.attachments.savedForever'), { tone: 'ok' })
+      } else if (purged > 0) {
+        toast(t('settings.data.attachments.savedDaysPurged', { n: settings.retentionDays, purged }), { tone: 'ok' })
+      } else {
+        toast(t('settings.data.attachments.savedDays', { n: settings.retentionDays }), { tone: 'ok' })
+      }
+    } catch (e) {
+      const msg = isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK')
+      toast(t('settings.data.attachments.saveFailed', { error: msg }), { tone: 'danger' })
+    } finally {
+      setAttSaving(false)
+    }
+  }
+
+  const submitCustomDays = () => {
+    const trimmed = customDays.trim()
+    const parsed = Number(trimmed)
+    const min = attSettings?.minDays ?? 1
+    const max = attSettings?.maxDays ?? 3650
+    if (!trimmed || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+      toast(t('settings.data.attachments.customInvalid'), { tone: 'danger' })
+      return
+    }
+    void saveRetention(parsed)
+  }
 
   useEffect(() => {
     if (!window.aaSetup) return
@@ -72,6 +150,96 @@ export function DataPrivacy() {
 
   return (
     <div className="settings-stack">
+      <Card className="settings-card" data-testid="attachment-retention-card">
+        <SectionHeader title={t('settings.data.attachments.title')} sub={t('settings.data.attachments.sub')} />
+        {!live || !hub ? (
+          <p className="settings-hint">{t('settings.data.attachments.offline')}</p>
+        ) : attError ? (
+          <div className="settings-banner">
+            <p className="settings-hint grow">{t('settings.data.attachments.loadFailed')}</p>
+            <Button size="sm" icon={RefreshCw} onClick={loadAttSettings}>{t('live.server.browser.refresh')}</Button>
+          </div>
+        ) : attLoading && !attSettings ? (
+          <p className="settings-hint">{t('common.loading')}</p>
+        ) : attSettings ? (
+          <>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-row-label">{t('settings.data.attachments.policy')}</span>
+                <span className="settings-hint">{t('settings.data.attachments.policyHint')}</span>
+              </div>
+              <div className="settings-row-ctl">
+                <div className="settings-rg settings-retention-rg" role="radiogroup" aria-label={t('settings.data.attachments.policy')}>
+                  {RETENTION_PRESETS.map((preset) => {
+                    const key = preset === null ? 'forever' : String(preset)
+                    const checked = attSettings.retentionDays === preset
+                    return (
+                      <label key={key} data-testid={`attachment-retention-preset-${key}`}>
+                        <input
+                          type="radio"
+                          name="attachment-retention-preset"
+                          value={key}
+                          checked={checked}
+                          disabled={attSaving}
+                          onChange={() => void saveRetention(preset)}
+                        />
+                        <span>{preset === null ? t('settings.data.attachments.forever') : t('settings.data.attachments.presetDays', { n: preset })}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <span className="settings-row-label">{t('settings.data.attachments.custom')}</span>
+                <span className="settings-hint">{t('settings.data.attachments.customHint')}</span>
+              </div>
+              <div className="settings-row-ctl settings-retention-custom">
+                <input
+                  type="number"
+                  className="input settings-num-input"
+                  min={attSettings.minDays}
+                  max={attSettings.maxDays}
+                  step={1}
+                  inputMode="numeric"
+                  aria-label={t('settings.data.attachments.custom')}
+                  data-testid="attachment-retention-custom-input"
+                  value={customDays}
+                  disabled={attSaving}
+                  onChange={(e) => setCustomDays(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') submitCustomDays() }}
+                />
+                <span className="settings-hint">{t('settings.data.attachments.customUnit')}</span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="attachment-retention-custom-save"
+                  disabled={attSaving}
+                  onClick={submitCustomDays}
+                >
+                  {t('settings.data.attachments.customSave')}
+                </Button>
+              </div>
+            </div>
+            <div className="settings-retention-meta" data-testid="attachment-retention-status">
+              <Pill tone={attSettings.retentionDays === null ? 'warn' : undefined}>
+                {attSettings.retentionDays === null
+                  ? t('settings.data.attachments.statusForever')
+                  : t('settings.data.attachments.statusDays', { n: attSettings.retentionDays })}
+              </Pill>
+              {attSettings.stats && (
+                <span className="settings-hint" data-testid="attachment-retention-stats">
+                  {attSettings.stats.count > 0
+                    ? t('settings.data.attachments.stats', { n: attSettings.stats.count, size: formatBytes(attSettings.stats.diskBytes) })
+                    : t('settings.data.attachments.statsEmpty')}
+                </span>
+              )}
+            </div>
+          </>
+        ) : null}
+      </Card>
+
       <Card className="settings-card">
         <SectionHeader title={t('settings.data.storage.title')} sub={t('settings.data.storage.sub')} />
         {bridge ? (

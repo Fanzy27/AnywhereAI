@@ -51,7 +51,30 @@ export function GenericPendingDock({ id, ui }: { id: string; ui?: DockUi }) {
   return <DecisionPanel item={{ kind: 'unknown', id }} surface="dock" handlers={{ ui: () => ui }} />
 }
 
-/** Queued messages card (Cursor-style): stacked above the composer; defaults to sending after the active turn, with explicit interrupt-and-send (`→`), edit (`✎`), and remove (`🗑`). */
+/** True iff the human user sent this queued item and may cancel, edit, or promote it. */
+export function isQueuedItemCancellable(item: Pick<QueuedMsg, 'cancellable' | 'origin'>): boolean {
+  if (item.cancellable !== undefined) return item.cancellable
+  return item.origin === undefined || item.origin.kind === 'user'
+}
+
+/** Optional short source-badge i18n key for non-user automatic queued items. */
+export function queuedItemBadgeKey(origin?: QueuedMsg['origin']): string | undefined {
+  if (!origin || origin.kind === 'user') return undefined
+  const src = origin.source ?? ''
+  if (src === 'daily_digest' || src === 'report_handoff:daily_digest') return 'cx.queue.src.daily'
+  if (src === 'report_handoff:morning_brief' || src === 'wake:morning_brief') return 'cx.queue.src.morning'
+  if (src === 'report_handoff:evening_brief' || src === 'wake:evening_brief') return 'cx.queue.src.evening'
+  if (src === 'report_handoff:weekly_review' || src === 'wake:weekly_review') return 'cx.queue.src.weekly'
+  if (src === 'report_handoff:monthly_review' || src === 'wake:monthly_review') return 'cx.queue.src.monthly'
+  if (src.startsWith('report_handoff')) return 'cx.queue.src.report'
+  if (src === 'wake:reminder_due' || src === 'wake:todo_due' || src === 'wake:calendar_soon' || src === 'wake:custom_rule') return 'cx.queue.src.reminder'
+  if (src === 'wake:watcher_triggered' || src === 'wake:watcher_failed') return 'cx.queue.src.watcher'
+  if (src === 'wake:turn_done' || src === 'wake:user_turn_report') return 'cx.queue.src.receipt'
+  if (src === 'wake:project_escalation' || src === 'wake:bot_notice' || src === 'chief' || src === 'project_bot' || src === 'bot') return 'cx.queue.src.bot'
+  return 'cx.queue.src.auto'
+}
+
+/** Queued messages card (Cursor-style): stacked above the composer; defaults to sending after the active turn. User-sent items offer interrupt-and-send (`→`), edit (`✎`), and remove (`🗑`); automatic/system items are read-only and non-cancellable. */
 export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit, onRemove, onSteer }: {
   items: QueuedMsg[]
   canSteer: boolean
@@ -85,60 +108,77 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
         </button>
         {!collapsed && (
           <ul className="cx-queue-list">
-            {items.map((q) => (
-              <li key={q.id} className="cx-queue-row" data-queue-item={q.id}>
-                {editing === q.id
-                  ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            {items.map((q) => {
+              const canCancel = isQueuedItemCancellable(q)
+              const badgeKey = queuedItemBadgeKey(q.origin)
+              return (
+                <li
+                  key={q.id}
+                  className={cx('cx-queue-row', !canCancel && 'is-auto')}
+                  data-queue-item={q.id}
+                  data-queue-origin={q.origin?.kind ?? 'user'}
+                  data-queue-cancellable={canCancel ? 'true' : 'false'}
+                >
+                  {badgeKey && (
+                    <span className="cx-queue-badge" data-queue-badge={q.origin?.source ?? q.origin?.kind}>
+                      {t(badgeKey)}
+                    </span>
+                  )}
+                  {editing === q.id && canCancel
+                    ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            const next = val.trim()
+                            if (next && next !== q.text) onEdit(q.id, next)
+                            setEditing(null)
+                          }
+                          if (e.key === 'Escape') setEditing(null)
+                        }}
+                        onBlur={() => {
                           const next = val.trim()
                           if (next && next !== q.text) onEdit(q.id, next)
                           setEditing(null)
-                        }
-                        if (e.key === 'Escape') setEditing(null)
-                      }}
-                      onBlur={() => {
-                        const next = val.trim()
-                        if (next && next !== q.text) onEdit(q.id, next)
-                        setEditing(null)
-                      }} />
-                  : <span className="cx-queue-text clamp-1 grow" title={q.text}>{q.text}</span>}
-                <div className="cx-queue-actions">
-                  {canSteer && (
-                    <button
-                      type="button"
-                      className="cx-queue-act is-interrupt"
-                      data-queue-action="interrupt"
-                      aria-label={interruptLabel}
-                      title={interruptHint}
-                      onClick={() => onSteer(q.id)}
-                    >
-                      <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
-                    </button>
+                        }} />
+                    : <span className="cx-queue-text clamp-1 grow" title={q.text}>{q.text}</span>}
+                  {canCancel && (
+                    <div className="cx-queue-actions">
+                      {canSteer && (
+                        <button
+                          type="button"
+                          className="cx-queue-act is-interrupt"
+                          data-queue-action="interrupt"
+                          aria-label={interruptLabel}
+                          title={interruptHint}
+                          onClick={() => onSteer(q.id)}
+                        >
+                          <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="cx-queue-act"
+                        data-queue-action="edit"
+                        aria-label={t('cx.queue.edit')}
+                        title={t('cx.queue.edit')}
+                        onClick={() => { setEditing(q.id); setVal(q.text) }}
+                      >
+                        <Pencil size={14} strokeWidth={1.7} aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        className="cx-queue-act is-remove"
+                        data-queue-action="remove"
+                        aria-label={t('cx.queue.remove')}
+                        title={t('cx.queue.remove')}
+                        onClick={() => onRemove(q.id)}
+                      >
+                        <Trash2 size={14} strokeWidth={1.7} aria-hidden />
+                      </button>
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="cx-queue-act"
-                    data-queue-action="edit"
-                    aria-label={t('cx.queue.edit')}
-                    title={t('cx.queue.edit')}
-                    onClick={() => { setEditing(q.id); setVal(q.text) }}
-                  >
-                    <Pencil size={14} strokeWidth={1.7} aria-hidden />
-                  </button>
-                  <button
-                    type="button"
-                    className="cx-queue-act is-remove"
-                    data-queue-action="remove"
-                    aria-label={t('cx.queue.remove')}
-                    title={t('cx.queue.remove')}
-                    onClick={() => onRemove(q.id)}
-                  >
-                    <Trash2 size={14} strokeWidth={1.7} aria-hidden />
-                  </button>
-                </div>
-              </li>
-            ))}
+                </li>
+              )
+            })}
           </ul>
         )}
       </section>

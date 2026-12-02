@@ -22,11 +22,15 @@ export type TriggerKind = (typeof TRIGGER_KINDS)[number]
 export const ACTION_KINDS = ['wake', 'notify', 'ignore', 'task_create'] as const
 export type ActionKind = (typeof ACTION_KINDS)[number]
 
-/** schedule: exactly one of `cron` / `time`; `time` rules are daily by default. */
+/** schedule: exactly one of `cron` / `time` / `everyMinutes`; `time` rules are daily by default. */
 export interface ScheduleCondition {
   cron?: string
   time?: string
-  repeat?: 'daily' | 'weekly' | 'once'
+  /** Interval repeat in minutes (1..10080 = 1 min to 7 days; e.g. 30 = every 30 min, 120 = every 2 hours). */
+  everyMinutes?: number
+  /** Anchor epoch ms for interval alignment (defaults to rule creation/update time). */
+  anchorAt?: number
+  repeat?: 'daily' | 'weekly' | 'once' | 'interval'
   /** 0 = Sunday … 6 = Saturday (cron also accepts 7 for Sunday on input). */
   weekdays?: number[]
   /** `YYYY-MM-DD`, only with repeat='once'. */
@@ -149,6 +153,11 @@ export interface RulePreview {
 export const DEFAULT_PRIORITY = 60
 /** A 30s scheduler tick uses this window so a restart or a slow tick still catches the minute it was due in. */
 export const DEFAULT_LOOKBACK_MS = 120_000
+/** Maximum number of simultaneously enabled scheduled rules to prevent scheduler flooding. */
+export const MAX_ACTIVE_SCHEDULE_RULES = 30
+/** Interval bounds: 1 minute to 7 days (10080 minutes). */
+export const MIN_INTERVAL_MINUTES = 1
+export const MAX_INTERVAL_MINUTES = 10_080
 
 const TimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)
 const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -161,7 +170,9 @@ const ActionSchema = z.object({
 const ScheduleSchema = z.object({
   cron: z.string().trim().min(1).max(120).optional(),
   time: TimeSchema.optional(),
-  repeat: z.enum(['daily', 'weekly', 'once']).optional(),
+  everyMinutes: z.number().int().min(MIN_INTERVAL_MINUTES).max(MAX_INTERVAL_MINUTES).optional(),
+  anchorAt: z.number().int().nonnegative().optional(),
+  repeat: z.enum(['daily', 'weekly', 'once', 'interval']).optional(),
   weekdays: z.array(z.number().int().min(0).max(7)).min(1).max(7).optional(),
   date: DateSchema.optional(),
 })
@@ -272,10 +283,27 @@ function parseZod<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   return r.data
 }
 
-function normalizeSchedule(raw: unknown): ScheduleCondition {
+function normalizeSchedule(raw: unknown, defaultAnchorAt?: number): ScheduleCondition {
   const c = parseZod(ScheduleSchema, raw ?? {}, 'condition')
-  if (c.cron !== undefined && c.time !== undefined) validation('schedule condition accepts cron OR time, not both')
-  if (c.cron === undefined && c.time === undefined) validation('schedule condition requires cron or time')
+  const modeCount = [c.cron !== undefined, c.time !== undefined, c.everyMinutes !== undefined].filter(Boolean).length
+  if (modeCount > 1) validation('schedule condition accepts exactly one of cron, time, or everyMinutes')
+  if (modeCount === 0) validation('schedule condition requires cron, time, or everyMinutes')
+  if (c.everyMinutes !== undefined) {
+    if (c.repeat !== undefined && c.repeat !== 'interval') {
+      validation('interval schedule repeat must be "interval" (or omitted)')
+    }
+    if (c.weekdays !== undefined || c.date !== undefined) {
+      validation('weekdays and date are not valid for interval schedules')
+    }
+    const anchor = c.anchorAt ?? defaultAnchorAt
+    return {
+      everyMinutes: c.everyMinutes,
+      repeat: 'interval',
+      ...(anchor !== undefined ? { anchorAt: Math.trunc(anchor) } : {}),
+    }
+  }
+  if (c.repeat === 'interval') validation('repeat="interval" requires everyMinutes')
+  if (c.anchorAt !== undefined) validation('anchorAt is only valid for interval schedules')
   if (c.cron !== undefined) parseCron(c.cron)
   const weekdays = c.weekdays === undefined ? undefined : [...new Set(c.weekdays.map((d) => (d === 7 ? 0 : d)))].sort((a, b) => a - b)
   const repeat = c.repeat ?? (weekdays !== undefined ? 'weekly' : 'daily')
@@ -310,9 +338,9 @@ function normalizeEvent(raw: unknown): EventCondition {
   }
 }
 
-function normalizeCondition(triggerKind: TriggerKind, raw: unknown): RuleCondition {
+function normalizeCondition(triggerKind: TriggerKind, raw: unknown, defaultAnchorAt?: number): RuleCondition {
   switch (triggerKind) {
-    case 'schedule': return normalizeSchedule(raw)
+    case 'schedule': return normalizeSchedule(raw, defaultAnchorAt)
     case 'doc_change': return normalizeDocChange(raw)
     case 'event': return normalizeEvent(raw)
   }
@@ -328,12 +356,12 @@ interface NormalizedInput {
   priority: number
 }
 
-function normalizeInput(input: RuleInput): NormalizedInput {
+function normalizeInput(input: RuleInput, defaultAnchorAt?: number): NormalizedInput {
   const r = parseZod(BaseInput, input, 'input')
   return {
     name: r.name,
     triggerKind: r.triggerKind,
-    condition: normalizeCondition(r.triggerKind, r.condition),
+    condition: normalizeCondition(r.triggerKind, r.condition, defaultAnchorAt),
     action: r.action ?? { kind: 'wake' },
     enabled: r.enabled ?? true,
     quiet: r.quiet ?? false,
@@ -389,15 +417,33 @@ const rowTo = (r: Record<string, unknown>): Rule => {
   }
 }
 
-interface ScheduleSpec { cron?: CronSpec; time?: string; repeat: 'daily' | 'weekly' | 'once'; weekdays?: number[]; date?: string }
+interface ScheduleSpec {
+  cron?: CronSpec
+  time?: string
+  everyMinutes?: number
+  anchorAt?: number
+  repeat: 'daily' | 'weekly' | 'once' | 'interval'
+  weekdays?: number[]
+  date?: string
+}
 
 /** Re-parse a stored schedule condition defensively (a legacy/corrupt row is skipped, not thrown, by the scheduler). */
-function scheduleSpec(condition: RuleCondition): ScheduleSpec | undefined {
+function scheduleSpec(condition: RuleCondition, fallbackAnchorAt?: number): ScheduleSpec | undefined {
   try {
     const c = condition as ScheduleCondition
     const cron = c.cron === undefined ? undefined : parseCron(c.cron)
-    if (cron === undefined && c.time === undefined) return undefined
-    if (cron !== undefined && c.time !== undefined) return undefined
+    const everyMinutes = typeof c.everyMinutes === 'number' && Number.isInteger(c.everyMinutes)
+      && c.everyMinutes >= MIN_INTERVAL_MINUTES && c.everyMinutes <= MAX_INTERVAL_MINUTES
+      ? c.everyMinutes
+      : undefined
+    const modeCount = [cron !== undefined, c.time !== undefined, everyMinutes !== undefined].filter(Boolean).length
+    if (modeCount !== 1) return undefined
+    if (everyMinutes !== undefined) {
+      const anchor = typeof c.anchorAt === 'number' && Number.isFinite(c.anchorAt)
+        ? Math.trunc(c.anchorAt)
+        : (fallbackAnchorAt !== undefined ? Math.trunc(fallbackAnchorAt) : 0)
+      return { everyMinutes, anchorAt: anchor, repeat: 'interval' }
+    }
     const weekdays = c.weekdays === undefined ? undefined : [...new Set(c.weekdays.map((d) => (d === 7 ? 0 : d)))].sort((a, b) => a - b)
     const repeat = c.repeat ?? (weekdays === undefined ? 'daily' : 'weekly')
     return { ...(cron === undefined ? {} : { cron }), ...(c.time === undefined ? {} : { time: c.time }), repeat, ...(weekdays === undefined ? {} : { weekdays }), ...(c.date === undefined ? {} : { date: c.date }) }
@@ -417,8 +463,18 @@ function scheduleMinuteMatches(spec: ScheduleSpec, epoch: number, tz: string): b
   return true
 }
 
-/** Most recent matching minute in `[now-lookback, now]`, if any. */
+/** Most recent matching instant in `[now-lookback, now]`, if any. */
 function mostRecentMatch(spec: ScheduleSpec, now: number, tz: string, lookbackMs: number): number | undefined {
+  if (spec.everyMinutes !== undefined) {
+    const periodMs = spec.everyMinutes * 60_000
+    const anchor = spec.anchorAt ?? 0
+    if (now < anchor + periodMs) return undefined
+    const k = Math.floor((now - anchor) / periodMs)
+    if (k < 1) return undefined
+    const slot = anchor + k * periodMs
+    const effectiveLookback = Math.max(lookbackMs, Math.min(periodMs, DEFAULT_LOOKBACK_MS))
+    return now - slot <= effectiveLookback ? slot : undefined
+  }
   const floor = now - Math.max(0, lookbackMs)
   for (let m = Math.floor(now / 60_000) * 60_000; m >= floor; m -= 60_000) {
     if (scheduleMinuteMatches(spec, m, tz)) return m
@@ -426,8 +482,15 @@ function mostRecentMatch(spec: ScheduleSpec, now: number, tz: string, lookbackMs
   return undefined
 }
 
-/** Next strictly-future matching instant. Time-based rules use day arithmetic; cron scans days then hour/minute sets. */
+/** Next strictly-future matching instant. Interval uses anchor arithmetic; time uses day arithmetic; cron scans days then hour/minute sets. */
 function nextFire(spec: ScheduleSpec, now: number, tz: string): { at: number; local: string } | undefined {
+  if (spec.everyMinutes !== undefined) {
+    const periodMs = spec.everyMinutes * 60_000
+    const anchor = spec.anchorAt ?? now
+    const k = now < anchor ? 1 : Math.floor((now - anchor) / periodMs) + 1
+    const at = anchor + Math.max(1, k) * periodMs
+    return { at, local: localStamp(at, tz) }
+  }
   if (spec.cron !== undefined) return nextCronFire(spec.cron, now, tz)
   const [hour, minute] = (spec.time ?? '00:00').split(':').map(Number)
   const offsetMs = (hour ?? 0) * 3_600_000 + (minute ?? 0) * 60_000
@@ -481,10 +544,25 @@ export class Rules {
     return r.rows[0] === undefined ? undefined : rowTo(r.rows[0] as Record<string, unknown>)
   }
 
+  private async assertScheduleQuota(excludeId?: string): Promise<void> {
+    const r = excludeId
+      ? await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM proactive_rules WHERE enabled=true AND trigger_kind='schedule' AND id <> $1`, [excludeId])
+      : await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM proactive_rules WHERE enabled=true AND trigger_kind='schedule'`)
+    if (Number(r.rows[0]?.n ?? 0) >= MAX_ACTIVE_SCHEDULE_RULES) {
+      throw new ProtocolError('E_RATE_LIMITED', `active schedule rule quota exceeded (max ${MAX_ACTIVE_SCHEDULE_RULES})`, {
+        code: 'schedule_quota_exceeded',
+        limit: MAX_ACTIVE_SCHEDULE_RULES,
+      })
+    }
+  }
+
   async create(input: RuleInput): Promise<Rule> {
-    const v = normalizeInput(input)
-    const id = newId('rule')
     const now = this.now()
+    const v = normalizeInput(input, now)
+    if (v.triggerKind === 'schedule' && v.enabled) {
+      await this.assertScheduleQuota()
+    }
+    const id = newId('rule')
     const r = await this.db.query(
       `INSERT INTO proactive_rules(id,enabled,name,trigger_kind,condition,action,quiet,priority,last_fired_at,created_at,updated_at)
        VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,NULL,$9,$9) RETURNING *`,
@@ -496,6 +574,7 @@ export class Rules {
   async update(id: string, patch: RulePatch): Promise<Rule> {
     const cur = await this.get(id)
     if (cur === undefined) throw new ProtocolError('E_NOT_FOUND', 'rule not found')
+    const now = this.now()
     const v = normalizeInput({
       name: patch.name ?? cur.name,
       triggerKind: patch.triggerKind ?? cur.triggerKind,
@@ -504,8 +583,10 @@ export class Rules {
       enabled: patch.enabled ?? cur.enabled,
       quiet: patch.quiet ?? cur.quiet,
       priority: patch.priority ?? cur.priority,
-    } as RuleInput)
-    const now = this.now()
+    } as RuleInput, now)
+    if (v.triggerKind === 'schedule' && v.enabled && (!cur.enabled || cur.triggerKind !== 'schedule')) {
+      await this.assertScheduleQuota(id)
+    }
     const r = await this.db.query(
       `UPDATE proactive_rules SET enabled=$1,name=$2,trigger_kind=$3,condition=$4::jsonb,action=$5::jsonb,quiet=$6,priority=$7,updated_at=$8
        WHERE id=$9 RETURNING *`,
@@ -534,7 +615,7 @@ export class Rules {
     const out: DueSchedule[] = []
     for (const row of r.rows) {
       const rule = rowTo(row as Record<string, unknown>)
-      const spec = scheduleSpec(rule.condition)
+      const spec = scheduleSpec(rule.condition, rule.createdAt)
       if (spec === undefined) { this.log.warn({ ruleId: rule.id }, 'proactive rule has an invalid schedule condition; skipped'); continue }
       const scheduledAt = mostRecentMatch(spec, now, timezone, lookback)
       if (scheduledAt === undefined) continue
@@ -655,7 +736,7 @@ export class Rules {
     if (rule.triggerKind !== 'schedule') {
       return { ...base, wouldTrigger: wouldTriggerOf(rule), explanation: base.explanation || wouldTriggerOf(rule).description }
     }
-    const spec = scheduleSpec(rule.condition)
+    const spec = scheduleSpec(rule.condition, rule.createdAt)
     if (spec === undefined) return { ...base, explanation: '规则的时间条件无效，调度器会跳过该规则。' }
     const lookback = Math.max(0, lookbackMs ?? DEFAULT_LOOKBACK_MS)
     const future = nextFire(spec, now, timezone)
@@ -693,6 +774,12 @@ export function triggerLabel(kind: TriggerKind): string {
 export function describeCondition(rule: Rule): string {
   if (rule.triggerKind === 'schedule') {
     const c = rule.condition as ScheduleCondition
+    if (typeof c.everyMinutes === 'number' && Number.isFinite(c.everyMinutes) && c.everyMinutes > 0) {
+      if (c.everyMinutes >= 60 && c.everyMinutes % 60 === 0) {
+        return `每隔 ${c.everyMinutes / 60} 小时`
+      }
+      return `每隔 ${c.everyMinutes} 分钟`
+    }
     if (c.cron !== undefined) return `cron「${c.cron}」`
     const repeat = c.repeat ?? 'daily'
     if (repeat === 'once') return `仅 ${c.date ?? ''} ${c.time ?? ''}`

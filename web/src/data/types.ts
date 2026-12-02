@@ -56,6 +56,10 @@ export interface Agent {
   commands?: boolean
   skills?: boolean
   planMode?: boolean
+  /** True when the device declared `state === 'needs_login'` (and the device is online). */
+  needsLogin?: boolean
+  /** Non-secret sign-in instruction reported by the device CLI (e.g. `Run cursor-agent login in terminal`). */
+  loginHint?: string
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'

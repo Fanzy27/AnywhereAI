@@ -243,3 +243,146 @@ test('QueueDock SSR renders Cursor-style Queued Messages card with header, count
   assert.match(html, /data-queue-action="edit"/)
   assert.match(html, /data-queue-action="remove"/)
 })
+
+test('mapAgent exposes askLive accurately across live (Claude/Codex/DSH) vs digest-only (Antigravity/Cursor) executors', async () => {
+  const mappers = await loadTs<{
+    mapAgent: (a: Record<string, unknown>) => {
+      delivery?: { askLive?: boolean; askModes: string[]; interrupt: boolean }
+    }
+  }>('../src/lib/api/mappers.ts')
+
+  const agy = mappers.mapAgent({
+    id: 'antigravity', name: 'Antigravity', deviceId: 'dev_1', kind: 'cli', state: 'ready',
+    engine: { runtime: 'antigravity' },
+    capabilities: { steer: false, fork: 'none', ask: [], queue: { supported: true, durable: false } },
+  })
+  assert.equal(agy.delivery?.askLive, false)
+
+  const cursor = mappers.mapAgent({
+    id: 'cursor', name: 'Cursor', deviceId: 'dev_1', kind: 'cli', state: 'ready',
+    engine: { runtime: 'cursor' },
+    capabilities: { steer: false, fork: 'none', ask: [], queue: { supported: true, durable: false } },
+  })
+  assert.equal(cursor.delivery?.askLive, false)
+
+  const claude = mappers.mapAgent({
+    id: 'claude', name: 'Claude Code', deviceId: 'dev_1', kind: 'cli', state: 'ready',
+    engine: { runtime: 'claude' },
+    capabilities: { steer: true, fork: 'native', ask: ['snapshot'], queue: { supported: true, durable: false } },
+  })
+  assert.equal(claude.delivery?.askLive, true)
+
+  const dsh = mappers.mapAgent({
+    id: 'dsh', name: 'DSH', deviceId: 'dev_1', kind: 'device-bot', state: 'ready',
+    engine: { runtime: 'dsh' },
+    capabilities: { steer: false, fork: 'native', ask: ['snapshot', 'digest'], queue: { supported: true, durable: false } },
+  })
+  assert.equal(dsh.delivery?.askLive, true)
+})
+
+test('agent_ask receipt renders unmistakable degradation warning for Antigravity/Cursor digest-only responses and clean live badge for Claude/Codex', async () => {
+  const mod = await loadInlineTsx<{
+    renderAskReceipt: (node: Record<string, unknown>, lang?: 'zh' | 'en') => { parsed: unknown; html: string }
+    settingsStrings: { zh: Record<string, string>; en: Record<string, string> }
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { I18nProvider } from './src/lib/i18n'
+    import { parseProjectToolReceipt } from './src/features/orca-chat/projectReceiptParser'
+    import { ProjectReceiptRow, ProjectTranscriptContext } from './src/features/orca-chat/projectReceipts'
+    import zhSettings from './src/i18n/zh/settings'
+    import enSettings from './src/i18n/en/settings'
+
+    export const settingsStrings = { zh: zhSettings, en: enSettings }
+
+    export function renderAskReceipt(node: any, lang: 'zh' | 'en' = 'zh') {
+      const parsed = parseProjectToolReceipt(node, { isProjectBotSession: false, isAnywhereSession: true })
+      const env = {
+        projects: [],
+        sessions: [
+          { id: 'ses_agy', title: '反重力调研', agentId: 'dev1:antigravity', state: 'running', lastAt: '2026-12-02T00:00:00Z' },
+          { id: 'ses_cl', title: 'Claude 重构', agentId: 'dev1:claude', state: 'running', lastAt: '2026-12-02T00:00:00Z' },
+        ],
+        agents: [
+          { id: 'dev1:antigravity', name: 'Antigravity', deviceId: 'dev1', deviceName: 'MacBook', kind: 'cli', state: 'idle' },
+          { id: 'dev1:claude', name: 'Claude Code', deviceId: 'dev1', deviceName: 'MacBook', kind: 'cli', state: 'idle' },
+        ],
+        devices: [{ id: 'dev1', name: 'MacBook', state: 'online' }],
+        isAnywhereSession: true,
+      }
+      const html = parsed
+        ? renderToStaticMarkup(
+            <I18nProvider lang={lang}>
+              <ProjectTranscriptContext.Provider value={env as any}>
+                <ProjectReceiptRow n={node} parsed={parsed} />
+              </ProjectTranscriptContext.Provider>
+            </I18nProvider>,
+          )
+        : ''
+      return { parsed, html }
+    }
+  `)
+
+  const degradedAgy = mod.renderAskReceipt({
+    id: 't_ask_agy',
+    k: 'tool',
+    name: 'mcp__anywhere__agent_ask',
+    status: 'done',
+    input: JSON.stringify({ session: 'ses_agy', question: '进度如何？' }),
+    output: JSON.stringify({
+      ok: true,
+      session_id: 'ses_agy',
+      agent_id: 'antigravity',
+      mode_used: 'digest',
+      requested_mode: 'auto',
+      available_modes: ['digest'],
+      model_asked: false,
+      degraded: true,
+      degradation_reason: 'agent_unsupported',
+      degradation_notice: '该执行器不支持真旁路问答（仅支持只读摘要），未向任何模型提问，以下仅展示历史已完成轮次摘要（不含进行中工作）。',
+      answer: null,
+    }),
+  }, 'zh')
+
+  assert.ok(degradedAgy.parsed, 'agent_ask must parse into a dedicated uncollapsed receipt')
+  assert.match(degradedAgy.html, /data-receipt-kind="agent_ask"/)
+  assert.match(degradedAgy.html, /data-model-asked="false"/)
+  assert.match(degradedAgy.html, /data-degraded="true"/)
+  assert.match(degradedAgy.html, /旁路提问已降级（仅查摘要，未问模型）/)
+  assert.match(degradedAgy.html, /该执行器不支持真旁路问答/)
+  assert.match(degradedAgy.html, /data-testid="agent-ask-degradation-notice"/)
+
+  const liveClaude = mod.renderAskReceipt({
+    id: 't_ask_cl',
+    k: 'tool',
+    name: 'mcp__anywhere__agent_ask',
+    status: 'done',
+    input: JSON.stringify({ session: 'ses_cl', question: '你在改哪个文件？' }),
+    output: JSON.stringify({
+      ok: true,
+      session_id: 'ses_cl',
+      agent_id: 'claude',
+      mode_used: 'snapshot',
+      requested_mode: 'auto',
+      available_modes: ['snapshot', 'digest'],
+      model_asked: true,
+      degraded: false,
+      degradation_reason: null,
+      degradation_notice: null,
+      answer: '我正在改 claude.ts',
+    }),
+  }, 'zh')
+
+  assert.match(liveClaude.html, /data-model-asked="true"/)
+  assert.match(liveClaude.html, /data-degraded="false"/)
+  assert.match(liveClaude.html, /原生快照已作答/)
+  assert.doesNotMatch(liveClaude.html, /未问模型/)
+
+  // Settings copy discloses live side-ask cloud call billing & digest-only limitation in both zh and en
+  assert.match(mod.settingsStrings.zh['settings.agents.delivery.fullLive']!, /会多产生一次模型调用/)
+  assert.match(mod.settingsStrings.zh['settings.agents.delivery.noInterruptDigestOnly']!, /不支持.*真旁路问答/)
+  assert.match(mod.settingsStrings.zh['settings.agents.delivery.costNote']!, /云端模型调用/)
+  assert.match(mod.settingsStrings.en['settings.agents.delivery.fullLive']!, /extra model call/i)
+  assert.match(mod.settingsStrings.en['settings.agents.delivery.noInterruptDigestOnly']!, /live side-ask/i)
+  assert.match(mod.settingsStrings.en['settings.agents.delivery.costNote']!, /additional cloud LLM call/i)
+})

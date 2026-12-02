@@ -32,13 +32,42 @@ export async function completeDispatches(hub: Hub, event: EntryEvent, feed: Chie
       const claim = await q.query(`UPDATE agent_dispatch_receipts SET completed_turn=$3,completed_at=$4,completion=$5::jsonb WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL RETURNING request_id`,[row.actor,row.request_id,event.turn,event.endedAt,JSON.stringify(event)])
       if (!claim.rowCount) return
       if (row.intent_id > 0) {
-        await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,reply(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
+        await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,receiptTextFor(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
       }
     })
   }
   return deliverReceipts(hub, feed)
 }
-const reply = (e: EntryEvent) => e.privacy==='normal' ? e.replySummary??'(no text reply)' : '(private result; inspect on the owning device)'
+export const receiptTextFor = (e: EntryEvent) => {
+  if (e.privacy !== 'normal') return '(private result; inspect on the owning device)'
+  const base = e.replySummary ?? '(no text reply)'
+  const f = describeFailure(e)
+  if (!f) return base
+  const files = e.filesTouched && e.filesTouched > 0
+    ? ` 本轮已改动 ${String(e.filesTouched)} 个文件但未交付总结：成果可能已在工作区，请让执行者「基于工作区现状核对并交卷」，不要整轮重做。`
+    : ''
+  // The engine's error banner is usually the whole "reply"; do not print the same reason twice.
+  const extra = f.reason && base.includes(f.reason) ? '' : base === '(no text reply)' ? '' : ` 最后输出：${base}`
+  return `⚠ 执行未完成（${f.label}）${f.reason ? `：${f.reason}` : ''}。${files}${extra}`.slice(0, 2_000)
+}
+
+/** Who made a failed/interrupted turn fail. Engine/model-side failures arrive as `failed{failure,reason}` from the
+ * adapter (Antigravity's in-band `⚠ NOT_FOUND (code 404)` banner -> `provider`); a dead runtime or device restart is
+ * `runtime`. A platform delivery failure never reaches here: it surfaces as an undelivered receipt instead. */
+export type FailureSource = 'model' | 'runtime' | 'unknown'
+export function describeFailure(e: Pick<EntryEvent, 'outcome' | 'outcomeDetail'>): { source: FailureSource; failureClass?: string; reason?: string; label: string } | undefined {
+  if (e.outcome !== 'failed' && e.outcome !== 'interrupted') return undefined
+  const detail = (e.outcomeDetail ?? '').trim()
+  const m = /^([a-z_]+)(?::\s*([\s\S]*))?$/.exec(detail)
+  const cls = m?.[1]
+  const reason = (m ? m[2] : detail)?.trim() || undefined
+  const MODEL = new Set(['auth', 'quota', 'rate_limited', 'billing', 'model_unavailable', 'input_too_large', 'invalid_request', 'overloaded', 'provider', 'output_schema', 'limit_reached'])
+  const source: FailureSource = e.outcome === 'interrupted' || cls === 'runtime_exited' || cls === 'exit_code'
+    ? 'runtime'
+    : cls && MODEL.has(cls) ? 'model' : 'unknown'
+  const label = source === 'model' ? '上游模型/CLI 返回错误，非平台投递问题' : source === 'runtime' ? '执行端进程中断或设备重启' : '原因未分类'
+  return { source, ...(cls ? { failureClass: cls } : {}), ...(reason ? { reason: reason.slice(0, 300) } : {}), label }
+}
 
 export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<number> {
   let queue=deliveries.get(hub); if (!queue) { queue=new KeyedQueue(); deliveries.set(hub,queue) }
@@ -47,8 +76,10 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
   let n=0
   for (const row of rows) {
     const event=row.completion; if (!event) continue
-    const text=reply(event)
-    if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${event.outcome}`}}:{})}])
+    const text=receiptTextFor(event)
+    const fail=describeFailure(event)
+    const outcomeLabel=fail ? `${event.outcome} (${fail.source}${fail.failureClass ? `:${fail.failureClass}` : ''})` : event.outcome
+    if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${outcomeLabel}`}}:{})}])
     let targetAgentId: string | undefined
     if (row.reply_to === 'bot') {
       let originAgentId: string | undefined
@@ -92,6 +123,8 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         ...(targetAgentId?{targetAgentId}:{}),
         turn:event.turn,
         outcome:event.outcome,
+        ...(fail?{failureSource:fail.source,...(fail.failureClass?{failure:fail.failureClass}:{})}:{}),
+        ...(event.filesTouched?{filesTouched:event.filesTouched}:{}),
         receipt:true,
       },
     })
@@ -104,7 +137,7 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
 /** Recovery never re-sends work. It matches each accepted input to its durable
  * digest turn window, then resumes only the completion notification. */
 export async function recoverDispatches(hub: Hub, feed: ChiefEvents, ledger: MessageLedger): Promise<void> {
-  const entries=(await hub.db.query<{event:EntryEvent}>(`SELECT DISTINCT jsonb_build_object('sessionId',e.session_id,'turn',e.turn,'outcome',e.outcome,'querySummary',e.query_summary,'replySummary',e.reply_summary,'endedAt',e.ended_at,'fromSeq',e.turn_ref->'fromSeq','toSeq',e.turn_ref->'toSeq','agentId',s.agent_id,'deviceId',s.device_id,'startedBy',s.started_by,'taskId',s.task_id,'privacy',s.privacy) AS event FROM agent_dispatch_receipts r JOIN session_digest_entry e ON e.session_id=r.session_id JOIN sessions s ON s.id=e.session_id WHERE r.completed_at IS NULL AND e.turn_ref->>'fromSeq' IS NOT NULL ORDER BY event`)).rows
+  const entries=(await hub.db.query<{event:EntryEvent}>(`SELECT DISTINCT jsonb_build_object('sessionId',e.session_id,'turn',e.turn,'outcome',e.outcome,'querySummary',e.query_summary,'replySummary',e.reply_summary,'endedAt',e.ended_at,'fromSeq',e.turn_ref->'fromSeq','toSeq',e.turn_ref->'toSeq','agentId',s.agent_id,'deviceId',s.device_id,'startedBy',s.started_by,'taskId',s.task_id,'privacy',s.privacy,'filesTouched',(e.files_touched->>'total')::int) AS event FROM agent_dispatch_receipts r JOIN session_digest_entry e ON e.session_id=r.session_id JOIN sessions s ON s.id=e.session_id WHERE r.completed_at IS NULL AND e.turn_ref->>'fromSeq' IS NOT NULL ORDER BY event`)).rows
   for(const {event} of entries) await completeDispatches(hub,event,feed,ledger)
   await deliverReceipts(hub,feed)
 }

@@ -176,6 +176,7 @@ export type ReportHandoffStatus =
 
 export interface ReportHandoffMeta {
   wake_id?: number | null
+  notification_id?: number | null
   status?: 'queued' | 'skipped' | 'failed'
   skipped_reason?: string | null
   error?: string | null
@@ -332,7 +333,10 @@ function deriveHandoffSummary(
 
 export interface ReportRunnerDeps {
   db: Db
-  hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'> & { botOrg?: Hub['botOrg'] }
+  hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'> & {
+    botOrg?: Hub['botOrg']
+    notifications?: Hub['notifications']
+  }
   cfg: Pick<Config, 'AA_REPORT_WORKER_SESSIONS' | 'AA_REPORTER_AGENT_ID' | 'AA_REPORT_WORKER_ARCHIVE_MIN' | 'AA_REPORT_TIMEOUT_MIN'>
   wakes: ChiefWakes
   log: Log
@@ -606,7 +610,24 @@ export class PeriodicReportRunner {
       [row.id, headline, handoffMarkdown, JSON.stringify(docsUpdated), JSON.stringify(meta), now],
     )
 
-    const primaryDoc = docsUpdated[0]?.path ?? null
+    let primaryDoc = docsUpdated[0]?.path ?? null
+    if (primaryDoc === null && row.report_kind !== 'morning_brief') {
+      const candidateDoc =
+        row.report_kind === 'weekly_review' && /^\d{4}-W\d{2}$/.test(row.period_key)
+          ? journalWeekPath(row.period_key)
+          : row.report_kind === 'monthly_review' && /^\d{4}-\d{2}$/.test(row.period_key)
+            ? journalMonthPath(row.period_key)
+            : /^\d{4}-\d{2}-\d{2}$/.test(row.period_key)
+              ? journalDayPath(row.period_key)
+              : null
+      if (candidateDoc !== null) {
+        const docRow = (await this.d.db.query<{ path: string }>(
+          `SELECT path FROM documents WHERE path=$1 LIMIT 1`,
+          [candidateDoc],
+        )).rows[0]
+        if (docRow) primaryDoc = docRow.path
+      }
+    }
     await this.d.db.query(
       `UPDATE report_worker_sessions
           SET reports_included = (
@@ -633,9 +654,11 @@ export class PeriodicReportRunner {
     })
 
     let wakeId: number | null = null
+    let notificationId: number | null = null
     let handoffStatus: 'queued' | 'skipped' | 'failed' = 'queued'
     let handoffError: string | null = null
     let skippedReason: string | null = null
+    let quietDeferred = false
     const reporterSupervisor = await this.resolveReporterSupervisorTarget()
     try {
       const enq = await this.d.wakes.enqueueWithResult({
@@ -655,11 +678,13 @@ export class PeriodicReportRunner {
           workerSessionId: row.worker_session_id,
           headline,
           docsUpdated,
+          ...(primaryDoc !== null ? { primaryDocPath: primaryDoc } : {}),
         },
       })
       if (enq.id !== undefined) {
         wakeId = enq.id
         handoffStatus = 'queued'
+        quietDeferred = enq.quietDeferred === true
       } else {
         handoffStatus = 'skipped'
         skippedReason = enq.skippedReason ?? 'unknown'
@@ -670,8 +695,47 @@ export class PeriodicReportRunner {
       handoffError = `handoff_failed:${(err instanceof Error ? err.message : String(err)).slice(0, 400)}`
     }
 
+    // Decouple user-visible report arrival from Chief bridge/outbox latency:
+    // When a doc-backed report (daily_digest / evening_brief / weekly / monthly) finishes outside quiet hours,
+    // persist the user notification immediately (emitting SSE + Web Push) and stamp `notificationId` onto the wake
+    // so `/chief/wakes/:id/ack` will not duplicate it. Quiet-deferred reports and chat-only `morning_brief` still
+    // notify on wake ack once quiet hours end / Chief posts the reply.
+    if (
+      reporterSupervisor === null
+      && this.d.hub.notifications
+      && primaryDoc !== null
+      && !quietDeferred
+      && handoffStatus !== 'skipped'
+    ) {
+      try {
+        const rLabel = REPORT_KIND_LABEL[row.report_kind]
+        const title = row.period_key ? `${rLabel} · ${row.period_key}` : rLabel
+        const body = (headline || `${rLabel}已整理交付，点击查看完整内容。`).slice(0, 240)
+        notificationId = await this.d.hub.notifications.create({
+          kind: 'report_handoff',
+          title,
+          body,
+          ref: `doc:${primaryDoc}`,
+          dedupeKey: `push:report:${row.id}`,
+          priority: 68,
+          agentId: 'chief',
+        })
+        if (wakeId !== null) {
+          await this.d.db.query(
+            `UPDATE chief_wakes
+                SET payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('notificationId', $2::bigint)
+              WHERE id = $1`,
+            [wakeId, notificationId],
+          )
+        }
+      } catch (err) {
+        this.d.log.warn({ runId: row.id, err: err instanceof Error ? err.message : String(err) }, 'direct report notification failed; wake ack will still notify')
+      }
+    }
+
     const handoffMeta: ReportHandoffMeta = {
       wake_id: wakeId,
+      ...(notificationId !== null ? { notification_id: notificationId } : {}),
       status: handoffStatus,
       ...(skippedReason ? { skipped_reason: skippedReason } : {}),
       ...(handoffError ? { error: handoffError } : {}),

@@ -227,14 +227,22 @@ export type AcceptanceDocLink = z.infer<typeof AcceptanceDocLinkSchema>
 /** Device-hosted read-only deliverable file attached to an acceptance card (path not limited to the Vault). */
 export const AcceptanceFileLinkSchema = z
   .object({
-    deviceId: Id,
+    deviceId: Id.optional(),
     deviceName: z.string().max(200).optional(),
-    path: z.string().min(1).max(4000),
+    path: z.string().min(1).max(4000).optional(),
+    /** Optional Hub-hosted attachment id (`att_*`) so downloads work even when the source device goes offline. */
+    attachmentId: Id.optional(),
+    name: z.string().max(500).optional(),
+    size: z.number().int().nonnegative().optional(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
     title: z.string().max(200).optional(),
     description: z.string().max(500).optional(),
     mimeType: z.string().max(120).optional(),
   })
   .strict()
+  .refine((v) => Boolean((v.deviceId && v.path) || v.attachmentId), {
+    message: 'file requires (deviceId + path) or attachmentId',
+  })
 export type AcceptanceFileLink = z.infer<typeof AcceptanceFileLinkSchema>
 
 /** Clickable http(s) URL attached to an acceptance card (including local deployed sites such as http://localhost:3000). */

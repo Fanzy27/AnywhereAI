@@ -11,18 +11,28 @@ const load = async (rel) => {
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
 const TPL = await load('../src/pages/docs/templates.ts')
+const DAILY = await load('../src/lib/dailyDoc.ts')
+const SETUP = await load('../src/lib/setupDocs.ts')
+const PRESETS = await load('../src/lib/presets.ts')
 const UD = await load('../src/pages/docs/userDocs.ts')
 const BM = await load('../src/pages/docs/boardModel.ts')
 const V = await load('../../packages/docs/src/validate.ts')
+const MT = await load('../../packages/docs/src/mdTodos.ts')
+const ME = await load('../../packages/docs/src/mdEvents.ts')
+const MI = await load('../../packages/docs/src/mdIndex.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓ ' + name) }
 
-await ok('templates: every template writes valid frontmatter + a type, and the fixed-section types pass validate()', () => {
+await ok('templates: every template writes valid frontmatter + a type, passes validate(), and instantiates 0 placeholder todos/events', () => {
   const ids = new Set()
   for (const tpl of TPL.DOC_TEMPLATES) {
     assert.ok(!ids.has(tpl.id), 'duplicate template id ' + tpl.id); ids.add(tpl.id)
     const body = tpl.body('测试文档', '2026-11-23')
+    if (tpl.type === 'html') {
+      assert.ok(body.includes('<!DOCTYPE html>') && body.includes('测试文档'), 'html template renders document')
+      continue
+    }
     const fm = V.parseFrontmatter(body)
     assert.ok(fm && !('unclosed' in fm), tpl.id + ' has frontmatter')
     assert.equal(fm.fields.type, tpl.type, tpl.id + ' frontmatter type')
@@ -32,10 +42,43 @@ await ok('templates: every template writes valid frontmatter + a type, and the f
     const issues = V.validate(body).filter((i) => i.code !== 'E_FM_GUIDE_UNREAD')
     if (issues.length) console.log('TPL ISSUES', tpl.id, JSON.stringify(issues))
     assert.deepEqual(issues, [], tpl.id + ' template should be structurally valid: ' + JSON.stringify(issues))
+    assert.deepEqual(MT.parseTodos(`test/${tpl.id}`, body), [], tpl.id + ' template must not create placeholder todos')
+    assert.deepEqual(ME.parseEvents(`test/${tpl.id}`, body), [], tpl.id + ' template must not create placeholder events')
+    assert.equal(BM.openTodoCount(body), 0, tpl.id + ' template openTodoCount must be 0')
+    assert.ok(!body.includes('第一项具体任务'), tpl.id + ' must not include 第一项具体任务')
+    assert.ok(!body.includes('下次沟通要跟进的事'), tpl.id + ' must not include 下次沟通要跟进的事')
+    assert.ok(!body.includes('[[]]'), tpl.id + ' must not include empty wikilink [[]]')
+    assert.ok(!body.includes('[[projects/]]'), tpl.id + ' must not include broken link [[projects/]]')
   }
   assert.equal(TPL.templateById('project').type, 'project')
   assert.ok(TPL.templateById('project').body('A', '2026-11-23').includes('## 目标'))
   assert.ok(TPL.templateById('paper').body('P', '2026-11-23').includes('## 一句话摘要'))
+})
+
+await ok('daily & setup simulation: 7 consecutive days + all starter packs produce 0 placeholder todos/events', () => {
+  const bodies = {}
+  const docInfos = []
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(2026, 11, 2 + i)
+    const path = DAILY.dailyDocPath(d)
+    const body = DAILY.dailyDocBody(d, i % 2 === 0 ? 'zh' : 'en')
+    assert.deepEqual(V.validate(body), [], path + ' validates')
+    assert.deepEqual(MT.parseTodos(path, body), [], path + ' has 0 todos')
+    assert.ok(!body.includes('今天最重要的一件事') && !body.includes('今天最核心的一件事') && !body.includes('Highest-leverage outcome today'))
+    bodies[path] = body
+    docInfos.push({ path, type: 'daily', title: path })
+  }
+  for (const pack of PRESETS.PACKS) {
+    for (const lang of ['zh', 'en']) {
+      for (const doc of SETUP.setupDocuments(pack.id, lang, new Date('2026-12-02T08:00:00Z'), ['project', 'daily', 'note', 'tasks', 'paper', 'person'])) {
+        assert.deepEqual(MT.parseTodos(doc.path, doc.body), [], `${pack.id}/${lang} ${doc.path} must have 0 todos`)
+        assert.deepEqual(ME.parseEvents(doc.path, doc.body), [], `${pack.id}/${lang} ${doc.path} must have 0 events`)
+      }
+    }
+  }
+  const idx = MI.buildIndex(docInfos, (p) => bodies[p])
+  assert.deepEqual(idx.todos, [])
+  assert.deepEqual(idx.events, [])
 })
 
 await ok('local docs: path segments are ASCII, collisions get a suffix, tree merge nests folders', () => {

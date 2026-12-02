@@ -143,3 +143,100 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
   const command = cwd ? `cd ${shellQuotePath(cwd)} && ${cliCmd}` : cliCmd
   return { label, command, agent }
 }
+
+export interface TerminalLoginSpec {
+  /** Shell command to initiate CLI sign-in inside the device PTY (null when custom CLI has no known safe command). */
+  command: string | null
+  /** Short follow-up mode so UI can tailor instructions (`slash_login` = type `/login` after launch, `browser_oauth` = open printed auth URL). */
+  mode: 'browser_oauth' | 'slash_login' | 'cli_prompt'
+  /** Normalized agent id (e.g. `cursor`, `codebuddy`, `antigravity`, `claude`, `codex`). */
+  agent: string
+  /** Optional extra step text (e.g. `/login` for interactive CLIs). */
+  followUp?: string
+}
+
+/** Build the CLI sign-in command for any built-in or custom agent to run inside the device's interactive PTY. */
+export function buildLoginTerminalCommand(
+  agentId: string,
+  runtime?: string | null,
+  loginHint?: string | null,
+): TerminalLoginSpec {
+  const fromId = normalizeAgentId(agentId)
+  const fromRt = runtime ? normalizeAgentId(runtime.startsWith('acp:') ? runtime.slice(4) : runtime) : ''
+  const key = fromId || fromRt
+
+  const resolve = (id: string): TerminalLoginSpec | null => {
+    switch (id) {
+      case 'claude':
+      case 'claude-acp':
+      case 'claude-code':
+        return { agent: id, command: 'claude login', mode: 'browser_oauth' }
+      case 'codex':
+      case 'codex-acp':
+        return { agent: id, command: 'codex login', mode: 'browser_oauth' }
+      case 'antigravity':
+        return { agent: id, command: 'agy acp --login', mode: 'browser_oauth' }
+      case 'cursor':
+        return { agent: id, command: 'cursor-agent login', mode: 'browser_oauth' }
+      case 'codebuddy':
+        return { agent: id, command: 'codebuddy', mode: 'slash_login', followUp: '/login' }
+      case 'gemini':
+        return { agent: id, command: 'gemini', mode: 'browser_oauth' }
+      case 'opencode':
+        return { agent: id, command: 'opencode auth login', mode: 'cli_prompt' }
+      case 'opencode2':
+        return { agent: id, command: 'opencode2 auth login', mode: 'cli_prompt' }
+      case 'kimi':
+        return { agent: id, command: 'kimi login', mode: 'browser_oauth' }
+      case 'qwen-code':
+        return { agent: id, command: 'qwen', mode: 'cli_prompt' }
+      case 'goose':
+        return { agent: id, command: 'goose configure', mode: 'cli_prompt' }
+      case 'copilot':
+        return { agent: id, command: 'copilot login', mode: 'browser_oauth' }
+      case 'grok':
+        return { agent: id, command: 'grok login', mode: 'cli_prompt' }
+      case 'cline':
+        return { agent: id, command: 'cline auth', mode: 'cli_prompt' }
+      case 'kiro':
+        return { agent: id, command: 'kiro-cli login', mode: 'browser_oauth' }
+      case 'kilo':
+        return { agent: id, command: 'kilo auth', mode: 'cli_prompt' }
+      case 'mimo':
+        return { agent: id, command: 'mimo auth login', mode: 'cli_prompt' }
+      case 'devin':
+        return { agent: id, command: 'devin login', mode: 'browser_oauth' }
+      case 'droid':
+        return { agent: id, command: 'droid login', mode: 'browser_oauth' }
+      case 'omp':
+        return { agent: id, command: 'omp login', mode: 'browser_oauth' }
+      case 'auggie':
+        return { agent: id, command: 'auggie login', mode: 'browser_oauth' }
+      case 'qoder':
+        return { agent: id, command: 'qodercli', mode: 'cli_prompt' }
+      case 'minimax-code':
+        return { agent: id, command: 'mcode', mode: 'cli_prompt' }
+      case 'glm-cli':
+        return { agent: id, command: 'glm-acp-agent --setup', mode: 'cli_prompt' }
+      case 'mistral-vibe':
+        return { agent: id, command: 'vibe', mode: 'cli_prompt' }
+      case 'junie':
+        return { agent: id, command: 'junie', mode: 'cli_prompt' }
+      case 'iflow':
+        return { agent: id, command: 'iflow', mode: 'cli_prompt' }
+      default:
+        return null
+    }
+  }
+
+  const direct = resolve(fromId) ?? (fromRt ? resolve(fromRt) : null)
+  if (direct) return direct
+
+  // Custom ACP agents: extract a single backtick-quoted command from `loginHint` if present (never execute arbitrary prose).
+  const backtick = loginHint ? /`([^`\r\n]{1,120})`/.exec(loginHint)?.[1]?.trim() : undefined
+  return {
+    agent: key || 'agent',
+    command: backtick || null,
+    mode: 'cli_prompt',
+  }
+}

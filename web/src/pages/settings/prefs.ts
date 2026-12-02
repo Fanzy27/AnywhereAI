@@ -8,10 +8,50 @@ export type Autonomy = 'ask' | 'auto' | 'notify'
 export type TierPick = 'read' | 'act' | 'control'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type SidebarStyle = 'cards' | 'rail'
+export type MobileInboxStyle = 'cards' | 'compact' | 'project' | 'focus'
 export type DocType = 'project' | 'daily' | 'person' | 'paper' | 'note' | 'skip'
+export type VoiceDownloadSource = 'auto' | 'huggingface' | 'hf-mirror'
+export type VoiceLanguage = 'auto' | 'zh' | 'en' | 'yue' | 'ja' | 'ko'
+export type VoiceServiceId = 'sensevoice-int8' | 'device-native'
+export type DesktopPetScale = 'sm' | 'md' | 'lg'
+
+export interface DesktopPetPrefs {
+  /** Whether the always-on-top Quiet Cat desktop companion is enabled (desktop Electron shell only). */
+  enabled: boolean
+  /** Visual scale of the edge-peeking Q-cat. */
+  scale: DesktopPetScale
+  /** Automatically curl into quiet sleep during quiet hours. */
+  autoSleep: boolean
+  /** Show 1-line proactive reminder / approval pill beside the cat when something needs attention. */
+  showProactivePill: boolean
+}
+
+export interface VoiceInputPrefs {
+  /** Opt-in master switch: OFF by default so zero models are downloaded or loaded until enabled. */
+  enabled: boolean
+  /** Recognition service: local/Hub SenseVoiceSmall INT8 or mobile strictly-on-device OS engine. */
+  service: VoiceServiceId
+  /** Recognition language hint. */
+  language: VoiceLanguage
+  /** Client microphone deviceId (empty string = system default). */
+  inputDeviceId: string
+  /** Last known human label for the chosen microphone (kept when disconnected). */
+  inputDeviceLabel: string
+  /** Preferred model download source: auto race, Hugging Face, or HF-Mirror. */
+  downloadSource: VoiceDownloadSource
+  /** Custom model install directory (empty string = app/hub default directory). */
+  modelDir: string
+  /** Whether to offer first-use model download guidance when clicking mic before model is ready. */
+  autoPromptDownload: boolean
+}
 
 export const ACCENT_IDS: readonly AccentId[] = ['ink', 'terracotta', 'sage', 'cobalt', 'iris']
 export const SIDEBAR_STYLES: readonly SidebarStyle[] = ['cards', 'rail']
+export const MOBILE_INBOX_STYLES: readonly MobileInboxStyle[] = ['cards', 'compact', 'project', 'focus']
+export const VOICE_DOWNLOAD_SOURCES: readonly VoiceDownloadSource[] = ['auto', 'huggingface', 'hf-mirror']
+export const VOICE_LANGUAGES: readonly VoiceLanguage[] = ['auto', 'zh', 'en', 'yue', 'ja', 'ko']
+export const VOICE_SERVICES: readonly VoiceServiceId[] = ['sensevoice-int8', 'device-native']
+export const DESKTOP_PET_SCALES: readonly DesktopPetScale[] = ['sm', 'md', 'lg']
 
 export interface Prefs {
   digests: 1 | 2 | 3
@@ -27,6 +67,8 @@ export interface Prefs {
   fontSize: FontSize
   /** Desktop chat sidebar visual presentation: soft project cards (default) or 1px threaded guide rail. */
   sidebarStyle: SidebarStyle
+  /** Mobile inbox first-screen layout & detail presentation: light cards + sheet (default), compact stream, project-grouped, or focus rail. */
+  mobileInboxStyle: MobileInboxStyle
   /** Persisted interface look (also mirrors to localStorage so Electron random loopback origins keep preferences). */
   accent: AccentId
   theme?: ThemePref
@@ -53,6 +95,28 @@ export interface Prefs {
   pack: PackId
   /** the pack's documents were written once (first run / skip). Switching later goes through Settings → Home. */
   packApplied: boolean
+  /** Optional local voice input preferences (default disabled). */
+  voiceInput: VoiceInputPrefs
+  /** Always-on-top Quiet Cat desktop companion preferences (desktop Electron shell). */
+  desktopPet: DesktopPetPrefs
+}
+
+export const DEFAULT_DESKTOP_PET_PREFS: DesktopPetPrefs = {
+  enabled: true,
+  scale: 'md',
+  autoSleep: true,
+  showProactivePill: true,
+}
+
+export const DEFAULT_VOICE_INPUT_PREFS: VoiceInputPrefs = {
+  enabled: false,
+  service: 'sensevoice-int8',
+  language: 'auto',
+  inputDeviceId: '',
+  inputDeviceLabel: '',
+  downloadSource: 'auto',
+  modelDir: '',
+  autoPromptDownload: true,
 }
 
 export const defaults: Prefs = {
@@ -73,6 +137,7 @@ export const defaults: Prefs = {
   retention: 30,
   fontSize: 'md',
   sidebarStyle: 'cards',
+  mobileInboxStyle: 'cards',
   accent: 'ink',
   docLang: 'ui',
   agentLang: 'ui',
@@ -93,6 +158,8 @@ export const defaults: Prefs = {
   },
   pack: DEFAULT_PACK,
   packApplied: false,
+  voiceInput: DEFAULT_VOICE_INPUT_PREFS,
+  desktopPet: DEFAULT_DESKTOP_PET_PREFS,
 }
 
 const KEY = 'aa.settings.v1'
@@ -106,7 +173,38 @@ const load = (): Prefs => {
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
     if (!(ACCENT_IDS as readonly string[]).includes(p.accent)) p.accent = 'ink'
     if (!(SIDEBAR_STYLES as readonly string[]).includes(p.sidebarStyle)) p.sidebarStyle = 'cards'
+    if (!(MOBILE_INBOX_STYLES as readonly string[]).includes(p.mobileInboxStyle)) p.mobileInboxStyle = 'cards'
     if (typeof p.setup.dailyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(p.setup.dailyTime)) p.setup.dailyTime = '22:30'
+    const rawVoice = (p.voiceInput && typeof p.voiceInput === 'object') ? p.voiceInput : {} as Partial<VoiceInputPrefs>
+    p.voiceInput = {
+      enabled: typeof rawVoice.enabled === 'boolean' ? rawVoice.enabled : DEFAULT_VOICE_INPUT_PREFS.enabled,
+      service: (VOICE_SERVICES as readonly string[]).includes(String(rawVoice.service))
+        ? (rawVoice.service as VoiceServiceId)
+        : DEFAULT_VOICE_INPUT_PREFS.service,
+      language: (VOICE_LANGUAGES as readonly string[]).includes(String(rawVoice.language))
+        ? (rawVoice.language as VoiceLanguage)
+        : DEFAULT_VOICE_INPUT_PREFS.language,
+      inputDeviceId: typeof rawVoice.inputDeviceId === 'string' ? rawVoice.inputDeviceId.slice(0, 256) : '',
+      inputDeviceLabel: typeof rawVoice.inputDeviceLabel === 'string' ? rawVoice.inputDeviceLabel.slice(0, 256) : '',
+      downloadSource: (VOICE_DOWNLOAD_SOURCES as readonly string[]).includes(String(rawVoice.downloadSource))
+        ? (rawVoice.downloadSource as VoiceDownloadSource)
+        : DEFAULT_VOICE_INPUT_PREFS.downloadSource,
+      modelDir: typeof rawVoice.modelDir === 'string' ? rawVoice.modelDir.slice(0, 4096) : '',
+      autoPromptDownload: typeof rawVoice.autoPromptDownload === 'boolean'
+        ? rawVoice.autoPromptDownload
+        : DEFAULT_VOICE_INPUT_PREFS.autoPromptDownload,
+    }
+    const rawPet = (p.desktopPet && typeof p.desktopPet === 'object') ? p.desktopPet : {} as Partial<DesktopPetPrefs>
+    p.desktopPet = {
+      enabled: typeof rawPet.enabled === 'boolean' ? rawPet.enabled : DEFAULT_DESKTOP_PET_PREFS.enabled,
+      scale: (DESKTOP_PET_SCALES as readonly string[]).includes(String(rawPet.scale))
+        ? (rawPet.scale as DesktopPetScale)
+        : DEFAULT_DESKTOP_PET_PREFS.scale,
+      autoSleep: typeof rawPet.autoSleep === 'boolean' ? rawPet.autoSleep : DEFAULT_DESKTOP_PET_PREFS.autoSleep,
+      showProactivePill: typeof rawPet.showProactivePill === 'boolean'
+        ? rawPet.showProactivePill
+        : DEFAULT_DESKTOP_PET_PREFS.showProactivePill,
+    }
     return p
   } catch { return defaults }
 }
@@ -129,6 +227,10 @@ export const applySidebarStyle = (style: SidebarStyle) => {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.sidebarStyle = style
 }
+export const applyMobileInboxStyle = (style: MobileInboxStyle) => {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.mobileInboxStyle = style
+}
 
 /* ---- "saved" tick ---- */
 let savedId: string | null = null
@@ -141,7 +243,7 @@ const flash = (id: string) => {
   savedTimer = window.setTimeout(() => { savedId = null; savedSubs.forEach((f) => f()) }, 1600)
 }
 export const useSaved = (id: string) =>
-  useSyncExternalStore((f) => { savedSubs.add(f); return () => { savedSubs.delete(f) } }, () => savedId === id)
+  useSyncExternalStore((f) => { savedSubs.add(f); return () => { savedSubs.delete(f) } }, () => savedId === id, () => savedId === id)
 
 export function setPrefs(patch: Partial<Prefs>, flashId?: string) {
   state = { ...state, ...patch }
@@ -149,7 +251,7 @@ export function setPrefs(patch: Partial<Prefs>, flashId?: string) {
   emit()
   if (flashId) flash(flashId)
 }
-export const usePrefs = () => useSyncExternalStore(subscribe, () => state)
+export const usePrefs = () => useSyncExternalStore(subscribe, () => state, () => state)
 export const getPrefs = () => state
 
 /* ---- demo maths ---- */

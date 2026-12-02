@@ -10,7 +10,15 @@ import { startMockRun, type MockRun } from '../../lib/mockAgentRun'
 import type { Effort, PermissionMode } from '../../lib/agentAdapter'
 
 export interface SessionPrefs { model?: string; effort: Effort; permission: PermissionMode; plan: boolean }
-export interface QueuedMsg { id: string; text: string; attachments?: UserAttachment[] }
+export interface QueuedMsg {
+  id: string
+  text: string
+  at?: number
+  attachments?: UserAttachment[]
+  origin?: { kind: 'user' | 'notification' | 'automation'; source?: string }
+  /** True iff the human user sent this queued input and may cancel/edit/promote it. */
+  cancellable?: boolean
+}
 export interface Draft { text: string; attachments: UserAttachment[] }
 interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; agentPrefs: Record<string, SessionPrefs>; unread: Record<string, true> }
 

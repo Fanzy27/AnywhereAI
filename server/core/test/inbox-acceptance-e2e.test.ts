@@ -1062,9 +1062,12 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
       assert.equal(card.images[1].attachmentId, attId)
       assert.equal(card.images[2].url, 'http://127.0.0.1:3000/preview.png')
 
-      // Verify Hub attachment was pinned (`expires_at IS NULL`) so it never expires while card lives
-      const attRow = (await env.hub.db.query<{ expires_at: number | null }>(`SELECT expires_at FROM attachments WHERE id = $1`, [attId])).rows[0]
-      assert.equal(attRow?.expires_at, null)
+      // Hub attachment follows the unified 3-day retention policy (no hidden permanent exemption)
+      const attRow = (await env.hub.db.query<{ created_at: string | number; expires_at: string | number | null }>(
+        `SELECT created_at, expires_at FROM attachments WHERE id = $1`,
+        [attId],
+      )).rows[0]
+      assert.equal(Number(attRow?.expires_at), Number(attRow?.created_at) + 3 * 86_400_000)
 
       // 2) Attaching a source code file triggers a non-blocking warning
       const codeWarn = await mcpCall(env, chiefToken, 'review_request', {
@@ -1151,6 +1154,466 @@ describe('Inbox Acceptance Cards & Standalone Proposals E2E', () => {
 
       dev1.close()
       dev2.close()
+    } finally {
+      await env.close()
+    }
+  })
+
+  test('E2E todo_add -> review_request -> accept -> Markdown - [x]: Project Bot (bound/unbound), Chief (personal/plain), strict scope & role guards, and 4-todo in-place backfill', async () => {
+    const env = await makeEnv()
+    try {
+      let botSeq = 0
+      const p1 = await env.pairDevice('mac-todo-add-e2e')
+      const dev1 = new TestDevice(env, p1.token, 'mac-todo-add-e2e')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere')]
+      wireDeviceHandlers(dev1, { nextBotId: () => `bot_tdadd_${++botSeq}` })
+      await dev1.connect()
+
+      // Provision: 2 bound Managed Projects (Alpha, Beta), 1 unbound Managed Project (Gamma), 1 Plain Project (Plain)
+      const cAlpha = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/alpha-ta', name: 'AlphaTA', slug: 'alpha-ta', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cAlpha.status, 201, JSON.stringify(cAlpha.body))
+      const alpha = cAlpha.body.project
+
+      const cBeta = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/beta-ta', name: 'BetaTA', slug: 'beta-ta', enableBot: true, docMode: 'create_template', defaultAgentId: 'claude' },
+      })
+      assert.equal(cBeta.status, 201, JSON.stringify(cBeta.body))
+      const beta = cBeta.body.project
+
+      const cGamma = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/gamma-ta', name: 'GammaTA', slug: 'gamma-ta', enableBot: true, docMode: 'none', defaultAgentId: 'claude' },
+      })
+      assert.equal(cGamma.status, 201, JSON.stringify(cGamma.body))
+      const gamma = cGamma.body.project
+
+      const seedPlainDoc = await env.http('POST', '/api/v1/docs/commit', {
+        body: {
+          session: 'ui',
+          lang: 'zh',
+          description: 'seed plain project doc',
+          writes: [{
+            path: 'projects/plain-ta',
+            body: '---\ntype: project\ncreated: 2026-12-02\n---\n# PlainTA\n\n## 目标\n测试纯目录项目\n\n## 下一步\n待定\n\n## 待办\n\n## 近期日志\n- 2026-12-02：立项。\n',
+            base_revision: 0,
+          }],
+        },
+      })
+      assert.equal(seedPlainDoc.status, 200, JSON.stringify(seedPlainDoc.body))
+      const cPlain = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: p1.deviceId, rootPath: '/work/plain-ta', name: 'PlainTA', slug: 'plain-ta', enableBot: false, docMode: 'existing', docPath: 'projects/plain-ta', defaultAgentId: 'claude' },
+      })
+      assert.equal(cPlain.status, 201, JSON.stringify(cPlain.body))
+      const plain = cPlain.body.project
+      assert.equal(plain.docPath, 'projects/plain-ta')
+
+      const chiefToken = await pairChiefToken(env)
+      const provAlpha = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: alpha.botAgentId, projectId: alpha.id },
+      })
+      assert.equal(provAlpha.status, 200)
+      const alphaTok = provAlpha.body.token as string
+
+      const provGamma = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: gamma.botAgentId, projectId: gamma.id },
+      })
+      assert.equal(provGamma.status, 200)
+      const gammaTok = provGamma.body.token as string
+
+      // Verify Alpha Project Bot sees `todo_add` in tools/list with project default locked
+      const alphaToolsRes = await env.http('POST', '/api/v1/mcp', {
+        token: alphaTok,
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+      })
+      assert.equal(alphaToolsRes.status, 200)
+      const alphaTools = alphaToolsRes.body.result.tools as Array<{ name: string; inputSchema: any }>
+      assert.equal(alphaTools.length, PROJECT_BOT_TOOLS.length)
+      const todoAddSchema = alphaTools.find((t) => t.name === 'todo_add')
+      assert.ok(todoAddSchema, 'Project Bot must see todo_add in tools/list')
+      assert.equal(todoAddSchema.inputSchema.properties.project.default, alpha.id)
+
+      // ── 1) Bound Project Bot: todo_add -> review_request -> user accept -> `- [x]` in project doc ──
+      const alphaAdd = await mcpCall(env, alphaTok, 'todo_add', {
+        text: '补齐待办工具并跑通验收',
+        prio: 'high',
+        notes: '通过 todo_add 拿到系统编号后关联 review_request',
+        acceptance: ['返回 td_* 编号', '验收通过后自动变为已完成'],
+        request_id: 'ta-alpha-1',
+      })
+      assert.equal(alphaAdd.ok, true, JSON.stringify(alphaAdd))
+      assert.match(String(alphaAdd.todo_id), /^td_/)
+      assert.equal(alphaAdd.doc_path, alpha.docPath)
+      assert.equal(alphaAdd.project_id, alpha.id)
+      assert.ok(typeof alphaAdd.detail_doc === 'string' && alphaAdd.detail_doc.startsWith(`${alpha.docPath}/`))
+      const alphaTodoId = alphaAdd.todo_id as string
+
+      const alphaDocCreated = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
+      assert.equal(alphaDocCreated.status, 200)
+      const alphaCreatedLine = String(alphaDocCreated.body.doc.body).split('\n').find((l) => l.includes(`todo:${alphaTodoId}`))
+      assert.ok(alphaCreatedLine, 'created todo line must exist in Alpha doc')
+      assert.match(alphaCreatedLine, /^- \[ \] 补齐待办工具并跑通验收 /)
+
+      const alphaRev = await mcpCall(env, alphaTok, 'review_request', {
+        title: 'Alpha 新建待办验收',
+        context: '通过 todo_add 创建并关联该待办。',
+        criteria: ['文档中该待办自动勾选为 - [x]'],
+        result: '已实现并自测通过。',
+        todo: alphaTodoId,
+      })
+      assert.equal(alphaRev.ok, true, JSON.stringify(alphaRev))
+      assert.equal(alphaRev.acceptance.todos[0].todoId, alphaTodoId)
+
+      const alphaAcc = await env.http('POST', `/api/v1/acceptances/${alphaRev.acceptance_id}/decide`, {
+        body: { action: 'accept', note: '验收通过' },
+      })
+      assert.equal(alphaAcc.status, 200, JSON.stringify(alphaAcc.body))
+      assert.equal(alphaAcc.body.completedTodos.length, 1)
+      assert.equal(alphaAcc.body.completedTodos[0].todoId, alphaTodoId)
+
+      const alphaDocDone = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
+      const alphaDoneLine = String(alphaDocDone.body.doc.body).split('\n').find((l) => l.includes(`todo:${alphaTodoId}`))
+      assert.ok(alphaDoneLine)
+      assert.match(alphaDoneLine, /^- \[x\] 补齐待办工具并跑通验收 /, `expected - [x], got: ${alphaDoneLine}`)
+
+      // ── 2) Unbound Project Bot: todo_add (inbox/tasks + @project) -> review_request -> accept -> `- [x]` ──
+      const gammaAdd = await mcpCall(env, gammaTok, 'todo_add', {
+        text: '未绑定项目待办自动勾选',
+        prio: 'medium',
+        request_id: 'ta-gamma-1',
+      })
+      assert.equal(gammaAdd.ok, true, JSON.stringify(gammaAdd))
+      assert.match(String(gammaAdd.todo_id), /^td_/)
+      assert.equal(gammaAdd.doc_path, 'inbox/tasks')
+      const gammaTodoId = gammaAdd.todo_id as string
+
+      const inboxAfterGamma = await env.http('GET', '/api/v1/docs/inbox/tasks')
+      const gammaLineBefore = String(inboxAfterGamma.body.doc.body).split('\n').find((l) => l.includes(`todo:${gammaTodoId}`))
+      assert.ok(gammaLineBefore)
+      assert.ok(gammaLineBefore.includes(`@project(${gamma.slug})`))
+      assert.ok(gammaLineBefore.includes(`<!-- from:project-bot:${gamma.id} -->`))
+
+      const gammaRev = await mcpCall(env, gammaTok, 'review_request', {
+        title: 'Gamma 未绑定待办验收',
+        result: '已完成',
+        todo: gammaTodoId,
+      })
+      assert.equal(gammaRev.ok, true, JSON.stringify(gammaRev))
+      const gammaAcc = await env.http('POST', `/api/v1/acceptances/${gammaRev.acceptance_id}/decide`, {
+        body: { action: 'accept' },
+      })
+      assert.equal(gammaAcc.status, 200, JSON.stringify(gammaAcc.body))
+      assert.equal(gammaAcc.body.completedTodos[0].todoId, gammaTodoId)
+
+      const inboxAfterGammaAcc = await env.http('GET', '/api/v1/docs/inbox/tasks')
+      const gammaLineDone = String(inboxAfterGammaAcc.body.doc.body).split('\n').find((l) => l.includes(`todo:${gammaTodoId}`))
+      assert.ok(gammaLineDone)
+      assert.match(gammaLineDone, /^- \[x\] 未绑定项目待办自动勾选 /)
+
+      // ── 3) Project Bot scope & cross-project guards ──
+      const betaDetailPath = `${beta.docPath}/secret-detail`
+      const commitBetaDetail = await env.http('POST', '/api/v1/docs/commit', {
+        body: {
+          session: 'ui',
+          lang: 'zh',
+          description: 'seed beta detail',
+          writes: [{ path: betaDetailPath, body: '---\ntype: note\ncreated: 2026-12-02\n---\n# Beta Detail\n', base_revision: 0 }],
+        },
+      })
+      assert.equal(commitBetaDetail.status, 200)
+
+      for (const [label, tok, args] of [
+        ['cross-project id', alphaTok, { text: '越权跨项目', project: beta.id }],
+        ['cross-project doc_path', alphaTok, { text: '越权写别家文档', doc_path: beta.docPath }],
+        ['bound bot writing inbox/tasks', alphaTok, { text: '绑定项目写收件箱', doc_path: 'inbox/tasks' }],
+        ['cross-project detail_doc', alphaTok, { text: '越权引用别家详情', detail_doc: betaDetailPath }],
+        ['unbound bot writing other doc', gammaTok, { text: '未绑定写别家文档', doc_path: alpha.docPath }],
+      ] as Array<[string, string, Record<string, unknown>]>) {
+        const res = await mcpCall(env, tok, 'todo_add', args)
+        assert.equal(res.ok, false, `${label} must fail`)
+        assert.equal(res.code, 'E_FORBIDDEN', `${label} must return E_FORBIDDEN, got ${JSON.stringify(res)}`)
+      }
+
+      // ── 4) Chief: personal inbox/tasks + Plain Project full E2E; Managed Project blocked ──
+      const chiefPersonal = await mcpCall(env, chiefToken, 'todo_add', {
+        title: '总管个人待办验收测试',
+        priority: 'low',
+        request_id: 'ta-chief-personal-1',
+      })
+      assert.equal(chiefPersonal.ok, true, JSON.stringify(chiefPersonal))
+      assert.match(String(chiefPersonal.todo_id), /^td_/)
+      assert.equal(chiefPersonal.doc_path, 'inbox/tasks')
+      const chiefPersonalId = chiefPersonal.todo_id as string
+
+      const chiefPersonalRev = await mcpCall(env, chiefToken, 'review_request', {
+        title: '总管个人待办验收卡',
+        result: '已完成',
+        todo: chiefPersonalId,
+      })
+      assert.equal(chiefPersonalRev.ok, true, JSON.stringify(chiefPersonalRev))
+      const chiefPersonalAcc = await env.http('POST', `/api/v1/acceptances/${chiefPersonalRev.acceptance_id}/decide`, {
+        body: { action: 'accept' },
+      })
+      assert.equal(chiefPersonalAcc.status, 200)
+      assert.equal(chiefPersonalAcc.body.completedTodos[0].todoId, chiefPersonalId)
+      const inboxAfterChief = await env.http('GET', '/api/v1/docs/inbox/tasks')
+      const chiefLineDone = String(inboxAfterChief.body.doc.body).split('\n').find((l) => l.includes(`todo:${chiefPersonalId}`))
+      assert.ok(chiefLineDone)
+      assert.match(chiefLineDone, /^- \[x\] 总管个人待办验收测试 /)
+
+      const chiefPlain = await mcpCall(env, chiefToken, 'todo_add', {
+        project: plain.id,
+        text: '纯目录项目待办闭环',
+        prio: 'medium',
+        request_id: 'ta-chief-plain-1',
+      })
+      assert.equal(chiefPlain.ok, true, JSON.stringify(chiefPlain))
+      assert.equal(chiefPlain.doc_path, plain.docPath)
+      const plainTodoId = chiefPlain.todo_id as string
+      const plainRev = await mcpCall(env, chiefToken, 'review_request', {
+        title: '纯目录项目验收卡',
+        result: '已完成',
+        todo: plainTodoId,
+      })
+      assert.equal(plainRev.ok, true, JSON.stringify(plainRev))
+      const plainAcc = await env.http('POST', `/api/v1/acceptances/${plainRev.acceptance_id}/decide`, {
+        body: { action: 'accept' },
+      })
+      assert.equal(plainAcc.status, 200)
+      const plainDocDone = await env.http('GET', `/api/v1/docs/${plain.docPath}`)
+      const plainLineDone = String(plainDocDone.body.doc.body).split('\n').find((l) => l.includes(`todo:${plainTodoId}`))
+      assert.ok(plainLineDone)
+      assert.match(plainLineDone, /^- \[x\] 纯目录项目待办闭环 /)
+
+      // Chief MUST still be blocked from directly writing Managed Project todos (both via project & via doc_path)
+      const chiefManagedById = await mcpCall(env, chiefToken, 'todo_add', { project: alpha.id, text: '总管直写托管项目' })
+      assert.equal(chiefManagedById.ok, false)
+      assert.equal(chiefManagedById.code, 'E_FORBIDDEN')
+      assert.equal(chiefManagedById.details?.reason, 'managed_project_requires_project_dispatch')
+
+      const chiefManagedByPath = await mcpCall(env, chiefToken, 'todo_add', { doc_path: alpha.docPath, text: '总管按路径直写托管项目' })
+      assert.equal(chiefManagedByPath.ok, false)
+      assert.equal(chiefManagedByPath.code, 'E_FORBIDDEN')
+      assert.equal(chiefManagedByPath.details?.reason, 'managed_project_requires_project_dispatch')
+
+      // ── 5) Role whitelist strictness: Custom Subordinate Bot, Monitor, Reporter are DENIED ──
+      const subDenied = await mcpCall(env, chiefToken, 'todo_add', { text: '下级 Bot 越权' }, { 'x-anywhere-bot-id': 'bot_sub_nope' })
+      assert.equal(subDenied.ok, false)
+      assert.equal(subDenied.code, 'E_FORBIDDEN')
+
+      const monProv = await env.http('POST', '/api/v1/chief/monitor-bot', { body: { agentId: 'bot_mon_ta_e2e' } })
+      assert.equal(monProv.status, 200)
+      const monDenied = await mcpCall(env, monProv.body.token as string, 'todo_add', { text: '监控员越权' })
+      assert.equal(monDenied.ok, false)
+      assert.equal(monDenied.code, 'E_TOOL_NOT_DECLARED')
+
+      const repProv = await env.http('POST', '/api/v1/chief/reporter-bot', { body: { agentId: 'bot_rep_ta_e2e' } })
+      assert.equal(repProv.status, 200)
+      const repDenied = await mcpCall(env, repProv.body.token as string, 'todo_add', { text: '报告员越权' })
+      assert.equal(repDenied.ok, false)
+      assert.equal(repDenied.code, 'E_TOOL_NOT_DECLARED')
+
+      // ── 6) Exact 4 unnumbered todos in-place backfill + acceptance auto-complete (titles, details & sibling todos untouched) ──
+      const fourItems = [
+        { text: '验收卡 markdown 与文档链接不渲染', slug: 'card-markdown-render', prio: 'high' },
+        { text: '文件预览标签与返回会话状态', slug: 'inspector-preview-label', prio: 'medium' },
+        { text: '返回会话保持上次界面', slug: 'session-return-state', prio: 'medium' },
+        { text: '审批有更新要回复到原审批', slug: 'prompt-approval-update', prio: 'high' },
+      ] as const
+      const siblingOpenLine = `- [ ] 手机端收件箱首屏改为审批缩略卡片 [[${alpha.docPath}/mobile-inbox-redesign|详情]] @prio(medium)`
+      const siblingDoneLine = `- [x] 已有完成待办 [[${alpha.docPath}/done-one|详情]] @prio(high) <!-- todo:td_existing_done by=agent -->`
+
+      const alphaCur = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
+      const seededBlock = [
+        siblingDoneLine,
+        ...fourItems.map((it) => `- [ ] ${it.text} [[${alpha.docPath}/${it.slug}|详情]] @prio(${it.prio})`),
+        siblingOpenLine,
+      ].join('\n')
+      const seededBody = String(alphaCur.body.doc.body).replace(/(## 待办\s*\n)/, `$1${seededBlock}\n`)
+      const seedWrites = [
+        ...fourItems.map((it) => ({
+          path: `${alpha.docPath}/${it.slug}`,
+          body: `---\ntype: note\ncreated: 2026-12-02\n---\n# ${it.text}\n\n原始详情正文保持不变（${it.slug}）。\n`,
+          base_revision: 0,
+        })),
+        { path: alpha.docPath, body: seededBody, base_revision: alphaCur.body.doc.revision },
+      ]
+      const seedCommit = await env.http('POST', '/api/v1/docs/commit', {
+        body: { session: 'ui', lang: 'zh', description: 'seed 4 unnumbered todos', writes: seedWrites },
+      })
+      assert.equal(seedCommit.status, 200, JSON.stringify(seedCommit.body))
+
+      const backfilledIds: string[] = []
+      for (const it of fourItems) {
+        const bf = await mcpCall(env, alphaTok, 'todo_add', { text: it.text })
+        assert.equal(bf.ok, true, JSON.stringify(bf))
+        assert.equal(bf.backfilled, true, `expected in-place backfill for ${it.text}`)
+        assert.match(String(bf.todo_id), /^td_/)
+        assert.equal(bf.detail_doc, `${alpha.docPath}/${it.slug}`)
+        backfilledIds.push(bf.todo_id as string)
+      }
+      assert.equal(new Set(backfilledIds).size, 4, 'all 4 backfilled todos must have unique td_* IDs')
+
+      // Verify zero duplicates, untouched sibling lines, untouched titles/links/prio, and untouched detail doc bodies
+      const afterBackfillDoc = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
+      const afterBackfillBody = String(afterBackfillDoc.body.doc.body)
+      const afterLines = afterBackfillBody.split('\n')
+      assert.ok(afterLines.includes(siblingOpenLine), 'untouched sibling open todo must remain byte-for-byte identical')
+      assert.ok(afterLines.includes(siblingDoneLine), 'untouched sibling done todo must remain byte-for-byte identical')
+      for (let i = 0; i < fourItems.length; i++) {
+        const it = fourItems[i]!
+        const id = backfilledIds[i]!
+        const matches = afterLines.filter((l) => l.includes(it.text))
+        assert.equal(matches.length, 1, `must not duplicate line for "${it.text}"`)
+        assert.equal(
+          matches[0],
+          `- [ ] ${it.text} [[${alpha.docPath}/${it.slug}|详情]] @prio(${it.prio}) <!-- todo:${id} by=agent -->`,
+        )
+        const det = await env.http('GET', `/api/v1/docs/${alpha.docPath}/${it.slug}`)
+        assert.equal(det.body.doc.body, `---\ntype: note\ncreated: 2026-12-02\n---\n# ${it.text}\n\n原始详情正文保持不变（${it.slug}）。\n`)
+      }
+
+      // Link first backfilled todo in review_request -> Accept -> verify `- [x]` and other 3 remain `- [ ]`
+      const bfRev = await mcpCall(env, alphaTok, 'review_request', {
+        title: '验收卡 markdown 与文档链接渲染',
+        result: '已按补回编号关联并验收通过',
+        todo: backfilledIds[0],
+      })
+      assert.equal(bfRev.ok, true, JSON.stringify(bfRev))
+      assert.ok(bfRev.acceptance.docs.some((d: any) => d.path === `${alpha.docPath}/${fourItems[0].slug}`), 'detail doc should auto-attach')
+      const bfAcc = await env.http('POST', `/api/v1/acceptances/${bfRev.acceptance_id}/decide`, {
+        body: { action: 'accept' },
+      })
+      assert.equal(bfAcc.status, 200, JSON.stringify(bfAcc.body))
+      assert.equal(bfAcc.body.completedTodos[0].todoId, backfilledIds[0])
+
+      const finalDoc = await env.http('GET', `/api/v1/docs/${alpha.docPath}`)
+      const finalLines = String(finalDoc.body.doc.body).split('\n')
+      const firstFinal = finalLines.find((l) => l.includes(`todo:${backfilledIds[0]}`))!
+      assert.match(firstFinal, /^- \[x\] 验收卡 markdown 与文档链接不渲染 /)
+      for (let i = 1; i < fourItems.length; i++) {
+        const otherLine = finalLines.find((l) => l.includes(`todo:${backfilledIds[i]}`))!
+        assert.match(otherLine, /^- \[ \] /, `other backfilled todo ${i} must stay open`)
+      }
+      assert.ok(finalLines.includes(siblingOpenLine), 'sibling open todo must remain untouched after accept')
+
+      dev1.close()
+    } finally {
+      await env.close()
+    }
+  })
+
+  test('review_request files support stage_to_hub (offline-resilient & pinned), attachment_id, and >100 MiB warning', async () => {
+    const env = await makeEnv()
+    try {
+      const p1 = await env.pairDevice('acc-stage-mac')
+      const dev1 = new TestDevice(env, p1.token, 'acc-stage-mac')
+      dev1.agents = [cliDecl('claude'), superDecl('chief', 'Anywhere')]
+      wireDeviceHandlers(dev1, { nextBotId: () => 'bot_stage_1' })
+
+      const installerBuf = Buffer.alloc(600_000)
+      for (let i = 0; i < installerBuf.length; i++) installerBuf[i] = (i * 73 + 11) & 0xff
+      dev1.handlers.set('node.file.stat', (params: any) => {
+        if (params.path === '/dist/AnywhereAI-Stage.dmg') {
+          return { path: params.path, kind: 'file', size: installerBuf.length, mtimeMs: 1_700_000_000_000, mimeType: 'application/x-apple-diskimage' }
+        }
+        if (params.path === '/dist/Oversized-120MB.dmg') {
+          return { path: params.path, kind: 'file', size: 120 * 1024 * 1024, mtimeMs: 1_700_000_000_000, mimeType: 'application/x-apple-diskimage' }
+        }
+        throw Object.assign(new Error('not found'), { code: 'E_NOT_FOUND' })
+      })
+      dev1.handlers.set('node.file.read_chunk', (params: any) => {
+        if (params.path !== '/dist/AnywhereAI-Stage.dmg') throw Object.assign(new Error('not found'), { code: 'E_NOT_FOUND' })
+        const slice = installerBuf.subarray(params.offset, Math.min(installerBuf.length, params.offset + params.length))
+        return {
+          path: params.path,
+          offset: params.offset,
+          bytesRead: slice.length,
+          size: installerBuf.length,
+          mtimeMs: 1_700_000_000_000,
+          eof: params.offset + slice.length >= installerBuf.length,
+          contentBase64: slice.toString('base64'),
+        }
+      })
+      await dev1.connect()
+
+      const chiefToken = await pairChiefToken(env)
+      const writeToken = (await env.pairDevice('acc-stage-writer', 'client', 'write')).token
+
+      // Pre-upload a direct Hub attachment to attach via `attachment_id`
+      const directPkg = Buffer.from('DIRECT-HUB-PKG-BYTES-1234567890', 'utf8')
+      const upDirect = await fetch(`${env.base}/api/v1/attachments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${writeToken}`,
+          'content-type': 'application/x-newton-compatible-pkg',
+          'x-attachment-name': 'Helper.pkg',
+        },
+        body: directPkg,
+      })
+      assert.equal(upDirect.status, 201)
+      const directAtt = ((await upDirect.json()) as { attachment: any }).attachment
+
+      // Call review_request with: (1) stage_to_hub device installer, (2) direct attachment_id, (3) >100 MiB device file
+      const res = await mcpCall(env, chiefToken, 'review_request', {
+        title: 'macOS 安装包验收（含离线可用副本与超限提示）',
+        result: '已打包桌面端安装包并缓存一份到 Hub',
+        files: [
+          { device_id: p1.deviceId, path: '/dist/AnywhereAI-Stage.dmg', title: 'macOS 安装包（Hub 副本）', stage_to_hub: true },
+          { attachment_id: directAtt.id, title: '辅助安装器' },
+          { device_id: p1.deviceId, path: '/dist/Oversized-120MB.dmg', title: '超大未压缩包' },
+        ],
+      })
+      assert.equal(res.ok, true, JSON.stringify(res))
+      assert.ok(Array.isArray(res.warnings) && res.warnings.some((w: string) => w.includes('100 MiB')), `expected >100 MiB warning, got ${JSON.stringify(res.warnings)}`)
+
+      const inbox = await env.http('GET', '/api/v1/extraction/inbox')
+      assert.equal(inbox.status, 200)
+      const card = (inbox.body.acceptances as any[]).find((x) => x.id === res.acceptance_id)
+      assert.ok(card)
+      assert.equal(card.files.length, 3)
+
+      const stagedFile = card.files[0]
+      assert.ok(stagedFile.attachmentId, 'stage_to_hub must attach Hub attachmentId')
+      assert.equal(stagedFile.size, installerBuf.length)
+      assert.match(String(stagedFile.sha256), /^[0-9a-f]{64}$/)
+
+      const directFile = card.files[1]
+      assert.equal(directFile.attachmentId, directAtt.id)
+      assert.equal(directFile.size, directPkg.length)
+
+      const oversizedFile = card.files[2]
+      assert.equal(oversizedFile.size, 120 * 1024 * 1024)
+      assert.equal(oversizedFile.attachmentId, undefined)
+
+      // Both staged & direct Hub attachments follow the unified 3-day retention policy (no hidden permanent exemption)
+      for (const attId of [stagedFile.attachmentId, directAtt.id]) {
+        const row = (await env.db.query<{ created_at: string | number; expires_at: string | number | null }>(
+          `SELECT created_at, expires_at FROM attachments WHERE id=$1`,
+          [attId],
+        )).rows[0]
+        assert.equal(Number(row?.expires_at), Number(row?.created_at) + 3 * 86_400_000, `attachment ${attId} must follow 3-day default retention`)
+      }
+
+      // Disconnect the source device -> staged Hub copy MUST still download intact via ticket!
+      dev1.close()
+      await waitFor(async () => {
+        const dRes = await env.http('GET', '/api/v1/devices')
+        const d = (dRes.body?.devices ?? []).find((x: any) => x.id === p1.deviceId)
+        return Boolean(d && !d.online)
+      }, 3000)
+
+      const tick = await env.http('POST', '/api/v1/files/download-ticket', {
+        body: { kind: 'attachment', attachmentId: stagedFile.attachmentId },
+      })
+      assert.equal(tick.status, 200, JSON.stringify(tick.body))
+      const dl = await fetch(`${env.base}${tick.body.url}`)
+      assert.equal(dl.status, 200)
+      const gotBytes = Buffer.from(await dl.arrayBuffer())
+      assert.equal(gotBytes.length, installerBuf.length)
+      assert.equal(Buffer.compare(gotBytes, installerBuf), 0)
     } finally {
       await env.close()
     }

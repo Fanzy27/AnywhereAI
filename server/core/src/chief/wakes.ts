@@ -1,7 +1,7 @@
 /** Durable Chief wake queue (P0): events/schedulers enqueue here; the bridge claims, delivers and acks. */
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
-import type { ChiefEvent } from '@anywhereai/protocol'
+import { QUEUE_LIMIT, type ChiefEvent } from '@anywhereai/protocol'
 import type { ProactivityData, ProactivitySettings, QuietCategory } from './proactivity.ts'
 import { localParts } from '../digest/daily.ts'
 
@@ -55,6 +55,7 @@ export interface EnqueueInput {
 
 const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   turn_done: { priority: 80, wake: true },
+  user_turn_report: { priority: 76, wake: true },
   // Below quiet/busy threshold (80) so background source handoffs respect quiet hours and wait for an active Chief turn
   // (preventing duplicate wakes when the active turn's `candidates_pending` already resolves a newly-arrived candidate).
   task_candidate: { priority: 70, wake: true },
@@ -70,6 +71,8 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   report_handoff: { priority: 68, wake: true },
   quiet_digest: { priority: 68, wake: true },
   custom_rule: { priority: 60, wake: true },
+  watcher_triggered: { priority: 82, wake: true },
+  watcher_failed: { priority: 70, wake: true },
   task_done: { priority: 50, wake: false },
   acceptance_decided: { priority: 90, wake: true },
   project_escalation: { priority: 70, wake: true },
@@ -147,7 +150,7 @@ export interface QuietFlushResult {
   digestWakeId?: number | undefined
 }
 
-const QUIET_KIND_LABELS: Record<string, string> = {
+export const QUIET_KIND_LABELS: Record<string, string> = {
   report_handoff: '定期报告转告',
   daily_digest: '每日日报',
   morning_brief: '早间简报',
@@ -164,8 +167,160 @@ const QUIET_KIND_LABELS: Record<string, string> = {
   project_escalation: '项目管家上抛',
   reminder_due: '定时提醒',
   calendar_soon: '日程提醒',
-  custom_rule: '自定义规则',
+  custom_rule: '定时任务',
+  watcher_triggered: '条件监控',
+  watcher_failed: '监控异常',
   turn_done: '任务回执',
+  user_turn_report: '用户会话汇报',
+  acceptance_decided: '验收结果',
+  bot_notice: '管家通知',
+  quiet_digest: '静默期汇总',
+}
+
+export function wakeOriginSource(wake: Pick<WakeRow, 'kind' | 'payload'>): string {
+  const p = wake.payload ?? {}
+  if (wake.kind === 'report_handoff') {
+    const rk = typeof p['reportKind'] === 'string' && p['reportKind'].trim() !== '' ? p['reportKind'].trim() : ''
+    return rk ? `report_handoff:${rk}` : 'report_handoff'
+  }
+  if (wake.kind === 'daily_digest') return 'daily_digest'
+  return `wake:${wake.kind}`
+}
+
+function cleanWakeFallbackLine(text: string): string {
+  const stripped = text
+    .replace(/^\[Anywhere daily digest\]\s*/i, '')
+    .replace(/（内部编号[^）]*）/g, '')
+    .replace(/（reminder\s+[^）]*）/g, '')
+    .replace(/请用原生[\s\S]*$/g, '')
+    .replace(/请核对结果后[\s\S]*$/g, '')
+    .replace(/请用自然[\s\S]*$/g, '')
+    .split('\n')
+    .map((line) => line.replace(/^#+\s*/, '').trim())
+    .find((line) => line.length > 0)
+  return (stripped ?? '').replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+
+/** Concise, human-readable queue preview for an automatic wake (never leaks raw internal prompt templates). */
+export function formatWakeQueuePreview(wake: Pick<WakeRow, 'kind' | 'text' | 'payload'>): string {
+  const p = wake.payload ?? {}
+  const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
+  const num = (k: string): number | undefined => (typeof p[k] === 'number' ? (p[k] as number) : undefined)
+  const label = QUIET_KIND_LABELS[wake.kind] ?? wake.kind
+  switch (wake.kind) {
+    case 'report_handoff': {
+      const rLabel = str('reportLabel') ?? '定期报告'
+      const period = str('periodKey')
+      const headline = str('headline')
+      const head = period ? `${rLabel} · ${period}` : rLabel
+      return (headline ? `${head}：${headline}` : head).slice(0, 180)
+    }
+    case 'daily_digest': {
+      const date = str('date')
+      return date ? `每日日报 · ${date}` : '每日日报'
+    }
+    case 'morning_brief': {
+      const date = str('date')
+      return date ? `早间简报 · ${date}` : '早间简报'
+    }
+    case 'evening_brief': {
+      const date = str('date')
+      return date ? `晚间收尾 · ${date}` : '晚间收尾'
+    }
+    case 'weekly_review': {
+      const period = str('periodKey') ?? str('date')
+      return period ? `周复盘 · ${period}` : '周复盘'
+    }
+    case 'monthly_review': {
+      const period = str('periodKey') ?? str('date')
+      return period ? `月复盘 · ${period}` : '月复盘'
+    }
+    case 'quiet_digest': {
+      const count = num('mergedCount') ?? (Array.isArray(p['items']) ? p['items'].length : 0)
+      return count > 0 ? `静默期汇总（${count} 条）` : '静默期汇总'
+    }
+    case 'reminder_due': {
+      const joined = [str('title'), str('body')].filter(Boolean).join(' · ')
+      return (joined || cleanWakeFallbackLine(wake.text) || label).slice(0, 180)
+    }
+    case 'custom_rule': {
+      const name = str('ruleName')
+      const cleaned = cleanWakeFallbackLine(wake.text)
+      return ([name, cleaned && cleaned !== name ? cleaned : ''].filter(Boolean).join(' · ') || label).slice(0, 180)
+    }
+    case 'watcher_triggered': {
+      const title = str('title') ?? str('watcherName')
+      const summary = str('summary')
+      return ([title, summary && summary !== title ? summary : ''].filter(Boolean).join('：') || cleanWakeFallbackLine(wake.text) || label).slice(0, 180)
+    }
+    case 'watcher_failed': {
+      const name = str('watcherName')
+      const err = str('errorMessage')
+      return ([name ? `监控异常「${name}」` : '监控异常', err].filter(Boolean).join('：') || label).slice(0, 180)
+    }
+    case 'calendar_soon': {
+      const evTitle = str('title') ?? '日程提醒'
+      const start = str('start')?.slice(11, 16)
+      return (start ? `${evTitle}（${start}）` : evTitle).slice(0, 180)
+    }
+    case 'todo_due': {
+      const overdue = num('overdueCount') ?? 0
+      const todayN = num('dueTodayCount') ?? 0
+      const upcoming = num('upcomingCount') ?? 0
+      const parts = [overdue > 0 ? `${overdue} 项逾期` : '', todayN > 0 ? `${todayN} 项今天到期` : '', upcoming > 0 ? `${upcoming} 项即将到期` : ''].filter(Boolean)
+      return (parts.length > 0 ? `待办提醒：${parts.join('、')}` : (cleanWakeFallbackLine(wake.text) || label)).slice(0, 180)
+    }
+    case 'project_escalation': {
+      const proj = str('projectName')
+      const subj = str('subject')
+      return ([proj ? `[${proj}]` : '', subj ?? cleanWakeFallbackLine(wake.text)].filter(Boolean).join(' ') || label).slice(0, 180)
+    }
+    case 'approval_waiting': {
+      const title = str('title')
+      return (title ? `会话「${title}」等待确认` : '会话等待确认').slice(0, 180)
+    }
+    case 'task_stall': {
+      const title = str('title')
+      return (title ? `任务「${title}」长时间无进展` : (cleanWakeFallbackLine(wake.text) || label)).slice(0, 180)
+    }
+    case 'turn_done': {
+      const outcome = str('outcome')
+      const outcomeTag = outcome === 'done' ? '完成'
+        : outcome === 'failed' ? '失败'
+          : outcome === 'interrupted' ? '中断'
+            : outcome === 'stopped' ? '已停止'
+              : undefined
+      const head = outcomeTag ? `任务回执（${outcomeTag}）` : '任务回执'
+      const sepIdx = wake.text.indexOf('｜')
+      const detail = sepIdx >= 0
+        ? cleanWakeFallbackLine(wake.text.slice(sepIdx + 1))
+        : cleanWakeFallbackLine(wake.text.replace(/^Delivery\s+\S+\s+completed\s*\([^)]*\)\s*/i, ''))
+      return (detail ? `${head}：${detail}` : head).slice(0, 180)
+    }
+    case 'user_turn_report': {
+      const proj = str('projectName')
+      const title = str('sessionTitle') ?? str('title')
+      return ([proj ? `[${proj}]` : '', title ?? cleanWakeFallbackLine(wake.text)].filter(Boolean).join(' ') || label).slice(0, 180)
+    }
+    default: {
+      const title = str('title') ?? str('subject')
+      return (title || cleanWakeFallbackLine(wake.text) || label).slice(0, 180)
+    }
+  }
+}
+
+export interface WakeClaimOptions {
+  targetAgentId?: string | null | undefined
+  includeAnyTarget?: boolean | undefined
+  /** When routing into a live DeviceNode SessionQueue, allow claiming while the target session is busy (up to QUEUE_LIMIT). */
+  allowSessionBusy?: boolean | undefined
+  /** Candidate ordering: `'priority'` (default legacy poll) or `'fifo'` (strict chronological arrival order). */
+  orderBy?: 'priority' | 'fifo' | undefined
+  /** Exclude targets already owned by the Hub's direct WakeDispatcher so legacy `/wakes/next` polls never steal or race them. */
+  excludeTargets?: {
+    excludeGlobal?: boolean | undefined
+    excludeAgentIds?: readonly string[] | undefined
+  } | undefined
 }
 
 function quietItemLabel(kind: string, payload: Record<string, unknown>): string {
@@ -225,7 +380,16 @@ export class ChiefWakes {
   private readonly log: Log
   private readonly now: () => number
   private readonly settings: ProactivitySettings | undefined
+  private onEnqueuedCb: (() => void) | undefined
   constructor(db: Db, log: Log, now: () => number = Date.now, settings?: ProactivitySettings) { this.db = db; this.log = log; this.now = now; this.settings = settings }
+
+  setOnEnqueued(cb: (() => void) | undefined): void {
+    this.onEnqueuedCb = cb
+  }
+
+  private notifyEnqueued(): void {
+    try { this.onEnqueuedCb?.() } catch { /* ignore listener errors */ }
+  }
 
   async enqueue(input: EnqueueInput): Promise<number | undefined> {
     return (await this.enqueueWithResult(input)).id
@@ -241,7 +405,7 @@ export class ChiefWakes {
     const isQuietDigest = input.kind === 'quiet_digest'
     const forceRetry = input.payload?.['forceRetry'] === true
     const isUserInboxAction = input.kind === 'acceptance_decided'
-    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || isUserInboxAction
+    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done' || input.kind === 'user_turn_report' || isUserInboxAction
     let payload: Record<string, unknown> = { ...(input.payload ?? {}) }
     let quietDeferred = false
     let quietReleaseAt: number | undefined
@@ -278,6 +442,7 @@ export class ChiefWakes {
       }
       const bypassQuiet = (input.kind === 'custom_rule' && payload['quiet'] === true)
         || (input.kind === 'turn_done' && isTargeted)
+        || input.kind === 'user_turn_report'
         || isQuietDigest
         || payload['bypassQuiet'] === true
       const urgency = typeof payload['urgency'] === 'string' ? payload['urgency'] : undefined
@@ -305,6 +470,7 @@ export class ChiefWakes {
       [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(payload), input.targetAgentId ?? null, now, expiresAt])
     const id = r.rows[0]?.id
     if (id === undefined) return { skippedReason: 'duplicate' }
+    if (!quietDeferred && availableAt <= now) this.notifyEnqueued()
     return {
       id,
       ...(quietDeferred ? { quietDeferred: true, quietReleaseAt, quietCategory } : {}),
@@ -369,6 +535,7 @@ export class ChiefWakes {
         updated++
       }
     }
+    if (updated > 0) this.notifyEnqueued()
     return updated
   }
 
@@ -455,10 +622,15 @@ export class ChiefWakes {
       const mergedIds = ready.map((r) => r.id)
       const items = ready.map((r) => {
         let docRef: string | undefined
-        if (r.kind === 'report_handoff' && Array.isArray(r.payload['docsUpdated'])) {
-          const firstDoc = (r.payload['docsUpdated'] as Array<Record<string, unknown>>)[0]
-          if (typeof firstDoc?.['path'] === 'string' && firstDoc['path'].trim() !== '') {
-            docRef = `doc:${firstDoc['path'].trim()}`
+        if (r.kind === 'report_handoff') {
+          if (Array.isArray(r.payload['docsUpdated'])) {
+            const firstDoc = (r.payload['docsUpdated'] as Array<Record<string, unknown>>)[0]
+            if (typeof firstDoc?.['path'] === 'string' && firstDoc['path'].trim() !== '') {
+              docRef = `doc:${firstDoc['path'].trim()}`
+            }
+          }
+          if (!docRef && typeof r.payload['primaryDocPath'] === 'string' && r.payload['primaryDocPath'].trim() !== '') {
+            docRef = `doc:${r.payload['primaryDocPath'].trim()}`
           }
         }
         return {
@@ -509,10 +681,11 @@ export class ChiefWakes {
   }
 
   /** Atomically claim the next due pending wake, flushing post-quiet queued items, skipping stale items, and respecting quiet hours or active user chat. */
-  async claim(opts: { targetAgentId?: string | null | undefined; includeAnyTarget?: boolean | undefined } = {}): Promise<WakeRow | undefined> {
+  async claim(opts: WakeClaimOptions = {}): Promise<WakeRow | undefined> {
     const settings = this.settings ? await this.settings.get() : undefined
     const chiefDisabled = settings !== undefined && !settings.enabled
     const targetingBotOnly = typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0
+    const allowSessionBusy = opts.allowSessionBusy === true
     if (!targetingBotOnly && settings !== undefined && this.settings !== undefined) {
       await this.flushQuietQueue(this.now())
     }
@@ -522,9 +695,11 @@ export class ChiefWakes {
     return this.db.tx(async (c) => {
       const now = this.now()
       // Detect if the user is actively conversing with the Super Agent (Chief) right now:
-      // 1) Whenever Super Agent is mid-session (`running`, `waiting_user`, or has user messages queued), EVERY incoming
-      //    system wake (regardless of priority or kind) must stay queued and never interrupt or splice into the active turn.
-      // 2) When idle shortly after a human user message (90s window), defer low-priority background nudges.
+      // 1) In legacy poll mode (`allowSessionBusy=false`), whenever Super Agent is mid-session (`running`, `waiting_user`,
+      //    or has user messages queued), EVERY incoming system wake stays deferred in Postgres.
+      // 2) In unified session-queue mode (`allowSessionBusy=true`), wakes are claimed immediately and routed into
+      //    DeviceNode's SessionQueue (up to QUEUE_LIMIT) so user + automatic messages share one FIFO queue & UI.
+      // 3) When idle shortly after a human user message (90s window), defer low-priority background nudges.
       const chiefActiveRow = (await c.query<{ id: string; state: string; queued_count: number; last_at: number }>(
         `SELECT s.id, s.state, COALESCE(s.queued_count, 0) AS queued_count, s.last_at
            FROM sessions s
@@ -542,8 +717,9 @@ export class ChiefWakes {
           ORDER BY CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END, s.last_at DESC
           LIMIT 1`,
       )).rows[0]
+      const chiefQueuedCount = Number(chiefActiveRow?.queued_count ?? 0)
       const chiefInSession = chiefActiveRow !== undefined
-        && (chiefActiveRow.state === 'running' || chiefActiveRow.state === 'waiting_user' || Number(chiefActiveRow.queued_count ?? 0) > 0)
+        && (chiefActiveRow.state === 'running' || chiefActiveRow.state === 'waiting_user' || chiefQueuedCount > 0)
       let chiefBusy = chiefInSession
       if (!chiefBusy && chiefActiveRow !== undefined) {
         // Only treat an idle Chief session as "actively chatting" when a human user message (not a background receipt/notice)
@@ -563,20 +739,31 @@ export class ChiefWakes {
       }
 
       const args: unknown[] = [now]
-      let targetFilter = 'AND target_agent_id IS NULL'
+      const extraFilters: string[] = []
       if (opts.includeAnyTarget === true) {
-        targetFilter = ''
+        // no target filter
       } else if (typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0) {
         args.push(opts.targetAgentId)
-        targetFilter = `AND target_agent_id = $${String(args.length)}`
+        extraFilters.push(`AND target_agent_id = $${String(args.length)}`)
+      } else {
+        extraFilters.push('AND target_agent_id IS NULL')
       }
+      if (opts.excludeTargets?.excludeGlobal === true) {
+        extraFilters.push('AND target_agent_id IS NOT NULL')
+      }
+      const excludedAgents = (opts.excludeTargets?.excludeAgentIds ?? []).filter((id) => typeof id === 'string' && id.length > 0)
+      if (excludedAgents.length > 0) {
+        args.push(excludedAgents)
+        extraFilters.push(`AND (target_agent_id IS NULL OR NOT (target_agent_id = ANY($${String(args.length)}::text[])))`)
+      }
+      const orderClause = opts.orderBy === 'fifo' ? 'created_at ASC, id ASC' : 'priority DESC, id ASC'
 
       const candidates = (await c.query<Record<string, unknown>>(
         `SELECT id,kind,text,priority,hidden,payload,target_agent_id,attempts,created_at FROM chief_wakes
           WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
             AND (expires_at IS NULL OR expires_at > $1)
-            ${targetFilter}
-          ORDER BY priority DESC, id ASC LIMIT 24 FOR UPDATE SKIP LOCKED`, args)).rows
+            ${extraFilters.join(' ')}
+          ORDER BY ${orderClause} LIMIT 24 FOR UPDATE SKIP LOCKED`, args)).rows
 
       let loggedCapSkip = false
       for (const row of candidates) {
@@ -592,7 +779,7 @@ export class ChiefWakes {
           if (chiefDisabled && !forceRetry && !isUserInboxAction) continue
           // Daily model-turn cap throttles routine proactive nudges only; never starve urgent wakes,
           // scheduled report handoffs, quiet digests, explicit Project Bot escalations, user inbox actions, dispatch receipts, or manual retries.
-          if (chiefTurnsOverCap && !forceRetry && !isUserInboxAction && priority < 80 && kind !== 'project_escalation' && kind !== 'turn_done' && kind !== 'report_handoff' && kind !== 'quiet_digest') {
+          if (chiefTurnsOverCap && !forceRetry && !isUserInboxAction && priority < 80 && kind !== 'project_escalation' && kind !== 'turn_done' && kind !== 'user_turn_report' && kind !== 'report_handoff' && kind !== 'quiet_digest') {
             if (!loggedCapSkip) {
               this.log.warn({ kind, priority, maxModelTurnsPerDay: settings?.maxModelTurnsPerDay }, 'chief wake skipped: daily model turn cap reached')
               loggedCapSkip = true
@@ -603,6 +790,7 @@ export class ChiefWakes {
         // Re-check quiet hours at delivery time (handles quiet-window changes or retries crossing into quiet hours).
         const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true)
           || (kind === 'turn_done' && rowTarget !== null)
+          || kind === 'user_turn_report'
           || kind === 'quiet_digest'
           || isUserInboxAction
           || payload['bypassQuiet'] === true
@@ -666,11 +854,13 @@ export class ChiefWakes {
         }
 
         // Queue ALL system messages while the Super Agent (or targeted Bot) is in an active session (`running`,
-        // `waiting_user`, or draining queued user inputs) — regardless of priority, kind, or retry flag — so incoming
-        // system wakes never interrupt or splice into an active turn. Once the turn finishes, `releaseBusyDeferred()`
-        // immediately releases these queued wakes.
+        // `waiting_user`, or draining queued user inputs):
+        // - In legacy poll mode (`allowSessionBusy=false`), hold wakes in Postgres until idle (`releaseBusyDeferred()`).
+        // - In unified session-queue mode (`allowSessionBusy=true`), claim immediately so WakeDispatcher pushes them
+        //   into DeviceNode's SessionQueue in FIFO order (only deferring here if the session queue is already at capacity).
         if (rowTarget === null) {
-          if (chiefInSession) {
+          const mustDeferChief = chiefInSession && (!allowSessionBusy || chiefQueuedCount >= QUEUE_LIMIT)
+          if (mustDeferChief) {
             await c.query(
               `UPDATE chief_wakes
                   SET status='pending',
@@ -682,23 +872,40 @@ export class ChiefWakes {
             )
             continue
           }
-          if (priority < 80 && !forceRetry && kind !== 'turn_done' && kind !== 'project_escalation' && kind !== 'report_handoff' && kind !== 'quiet_digest' && chiefBusy) {
+          const exemptFromIdleGrace = priority >= 80
+            || forceRetry
+            || kind === 'turn_done'
+            || kind === 'user_turn_report'
+            || kind === 'project_escalation'
+            || kind === 'report_handoff'
+            || kind === 'quiet_digest'
+            || kind === 'daily_digest'
+            || kind === 'morning_brief'
+            || kind === 'evening_brief'
+            || kind === 'weekly_review'
+            || kind === 'monthly_review'
+          if (!chiefInSession && !exemptFromIdleGrace && chiefBusy) {
             await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 90_000, id])
             continue
           }
         }
         if (rowTarget !== null) {
           const botRow = (await c.query<{ id: string; state: string; queued_count: number }>(
-            `SELECT id, state, COALESCE(queued_count, 0) AS queued_count
-               FROM sessions
-              WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived'
-              ORDER BY CASE WHEN state IN ('running', 'waiting_user') OR COALESCE(queued_count, 0) > 0 THEN 0 ELSE 1 END, last_at DESC
+            `SELECT s.id, s.state, COALESCE(s.queued_count, 0) AS queued_count
+               FROM sessions s
+              WHERE s.agent_id=$1 AND s.kind='normal' AND s.worker=false AND s.state<>'archived'
+              ORDER BY
+                CASE WHEN EXISTS (SELECT 1 FROM projects p WHERE p.bot_session_id = s.id AND p.status <> 'archived') THEN 0 ELSE 1 END,
+                CASE WHEN s.state IN ('running', 'waiting_user') OR COALESCE(s.queued_count, 0) > 0 THEN 0 ELSE 1 END,
+                s.last_at DESC
               LIMIT 1`,
             [rowTarget],
           )).rows[0]
+          const botQueuedCount = Number(botRow?.queued_count ?? 0)
           const botInSession = botRow !== undefined
-            && (botRow.state === 'running' || botRow.state === 'waiting_user' || Number(botRow.queued_count ?? 0) > 0)
-          if (botInSession) {
+            && (botRow.state === 'running' || botRow.state === 'waiting_user' || botQueuedCount > 0)
+          const mustDeferBot = botInSession && (!allowSessionBusy || botQueuedCount >= QUEUE_LIMIT)
+          if (mustDeferBot) {
             await c.query(
               `UPDATE chief_wakes
                   SET status='pending',
@@ -710,9 +917,8 @@ export class ChiefWakes {
             )
             continue
           }
-          // Short grace window after a human user message to a Project Bot so a concurrent `turn_done` wake does not
-          // coalesce into the same DSH `next-turn` batch as the user's in-flight prompt.
-          if (botRow !== undefined && kind === 'turn_done') {
+          // Legacy poll mode grace window after a human user message to a Project Bot; not needed when routing through DeviceNode SessionQueue.
+          if (!allowSessionBusy && botRow !== undefined && (kind === 'turn_done' || kind === 'user_turn_report')) {
             const recentHuman = (await c.query<{ received_at: number }>(
               `SELECT received_at FROM session_events
                 WHERE session_id=$1 AND kind='user_message' AND COALESCE(payload->'origin'->>'kind', 'user') <> 'automation'
@@ -927,6 +1133,7 @@ export class ChiefWakes {
       params,
     )
     const row = r.rows[0]
+    if (row !== undefined) this.notifyEnqueued()
     return row === undefined ? undefined : this.toDetailed(row)
   }
 

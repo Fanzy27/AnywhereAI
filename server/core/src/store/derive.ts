@@ -1,7 +1,7 @@
 /** Hub-side session state derivation from the event log (running / waiting_user / idle / queued / archived + monitoring sub-mode). Own work. */
 import {
   BackgroundTaskTracker,
-  foldChildWorkLiveness,
+  foldPersistentChildWorkLiveness,
   type BackgroundTaskSummary,
   type SessionState,
   type WorkingMode,
@@ -72,7 +72,7 @@ export function applyEvent(s: DerivedState, e: DraftLike): void {
         const r = extractTurnReason(e)
         if (r !== undefined) s.lastTurnReason = r
         const live = s.backgroundTasks ?? []
-        s.workingMode = foldChildWorkLiveness(live) === 'monitoring' ? 'monitoring' : null
+        s.workingMode = foldPersistentChildWorkLiveness(live) === 'monitoring' ? 'monitoring' : null
       }
       break
     case 'task_started':
@@ -82,9 +82,9 @@ export function applyEvent(s: DerivedState, e: DraftLike): void {
       const changed = tracker.apply(e)
       if (changed) {
         s.backgroundTasks = tracker.liveBackgroundTasks()
-        // If we are idle (persistent monitor only) and the last monitoring task ended, clear monitoring mode.
+        // If we are idle (persistent monitor only) and the last persistent monitoring task ended, clear monitoring mode.
         if (!s.turnActive) {
-          s.workingMode = foldChildWorkLiveness(s.backgroundTasks) === 'monitoring' ? 'monitoring' : null
+          s.workingMode = foldPersistentChildWorkLiveness(s.backgroundTasks) === 'monitoring' ? 'monitoring' : null
         }
       }
       break
@@ -96,7 +96,7 @@ export function applyEvent(s: DerivedState, e: DraftLike): void {
           s.workingMode = null
         } else if (e.state === 'idle') {
           const live = s.backgroundTasks ?? []
-          s.workingMode = foldChildWorkLiveness(live) === 'monitoring' ? 'monitoring' : null
+          s.workingMode = foldPersistentChildWorkLiveness(live) === 'monitoring' ? 'monitoring' : null
         }
       }
       break

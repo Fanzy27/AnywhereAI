@@ -5,7 +5,7 @@
  * todos — bounded and deterministic so prompt prefix caches stay intact when nothing changed.
  */
 import { createHash } from 'node:crypto'
-import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
+import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, isTemplatePlaceholderText, stripHtmlToText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
@@ -172,7 +172,7 @@ const extractSummary = (head: string): string | undefined => {
     const v = fmValue(head, key)
     if (v) {
       const c = cleanInline(v, 96)
-      if (c !== '') return c
+      if (c !== '' && !isTemplatePlaceholderText(c)) return c
     }
   }
   const content = stripFrontmatter(head)
@@ -180,24 +180,14 @@ const extractSummary = (head: string): string | undefined => {
   for (const line of content.split(/\r?\n/)) {
     const t = line.trim()
     if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
-    if (inFence || t === '' || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--')) continue
+    if (inFence || t === '' || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--') || t.startsWith('>')) continue
     if (/^[-*]\s+\[[ xX]\]\s+/.test(t)) continue
-    const stripped = t.replace(/^>\s*/, '').replace(/^[-*]\s+/, '')
+    const stripped = t.replace(/^[-*+]\s+/, '').replace(/^\d+[.)、]\s*/, '')
     const c = cleanInline(stripped, 96)
-    if (c.length >= 4) return c
+    if (c.length >= 4 && !isTemplatePlaceholderText(c)) return c
   }
   return undefined
 }
-
-const NEXT_STEP_PLACEHOLDERS = new Set([
-  '今天最重要的一件事',
-  'the single most important thing today',
-  '写下第一个具体的下一步。',
-  '写下第一个具体的下一步',
-  '写下最具体的第一步（≤ 3 条）。',
-  'write down the first concrete next step (<= 3 items).',
-  '最具体、可立即动手的下一步',
-])
 
 const extractNextStep = (head: string, type: string): string | undefined => {
   const targets = type === 'project'
@@ -218,10 +208,10 @@ const extractNextStep = (head: string, type: string): string | undefined => {
       inTarget = targets.includes(cleanInline(hm[1] ?? '', 40).toLowerCase())
       continue
     }
-    if (!inTarget || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---')) continue
-    const stripped = t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, '').replace(/^>\s*/, '')
+    if (!inTarget || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---') || t.startsWith('>')) continue
+    const stripped = t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, '')
     const c = cleanInline(stripped, 72)
-    if (c.length >= 2 && !NEXT_STEP_PLACEHOLDERS.has(c.toLowerCase())) return c
+    if (c.length >= 2 && !isTemplatePlaceholderText(c)) return c
   }
   return undefined
 }

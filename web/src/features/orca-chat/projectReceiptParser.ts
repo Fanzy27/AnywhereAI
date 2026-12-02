@@ -1,5 +1,7 @@
 import { toolArgsOf, toolSemantic, type ToolNode } from '../../lib/agentEvents'
 
+export type AgentAskDegradationReason = 'agent_unsupported' | 'device_offline' | 'fork_failed' | 'timeout'
+
 export type ParsedProjectToolReceipt =
   | {
       kind: 'anywhere_dispatch'
@@ -27,6 +29,21 @@ export type ParsedProjectToolReceipt =
       projectRef?: string
       cwd?: string
     }
+  | {
+      kind: 'agent_ask'
+      sessionId?: string
+      agentRef?: string
+      deviceId?: string
+      question?: string
+      requestedMode?: string
+      modeUsed?: 'fork' | 'snapshot' | 'digest'
+      modelAsked: boolean
+      degraded: boolean
+      degradationReason?: AgentAskDegradationReason
+      degradationNotice?: string
+      answer?: string
+      disclaimer?: string
+    }
 
 function tryJson(raw: string | undefined): Record<string, unknown> | undefined {
   if (!raw) return undefined
@@ -52,7 +69,7 @@ export function canonicalAnywhereToolName(
   for (const cand of [n.rawTool, n.name]) {
     if (!cand) continue
     if (cand.startsWith('mcp__anywhere__')) return cand.slice('mcp__anywhere__'.length)
-    if (cand === 'project_dispatch' || cand === 'agent_send' || cand === 'session_open') return cand
+    if (cand === 'project_dispatch' || cand === 'agent_send' || cand === 'session_open' || cand === 'agent_ask') return cand
   }
   return undefined
 }
@@ -112,6 +129,44 @@ export function parseProjectToolReceipt(
       projectId: str(outObj?.project_id) ?? str(outObj?.projectId) ?? str(inArgs?.project_id),
       projectRef: str(outObj?.project_name) ?? str(inArgs?.project),
       cwd: str(outObj?.cwd) ?? str(inArgs?.cwd),
+    }
+  }
+
+  if (tool === 'agent_ask') {
+    const rawMode = str(outObj?.mode_used) ?? str(outObj?.modeUsed)
+    const modeUsed = rawMode === 'fork' || rawMode === 'snapshot' || rawMode === 'digest' ? rawMode : undefined
+    const requestedMode = str(outObj?.requested_mode) ?? str(outObj?.requestedMode) ?? str(inArgs?.mode)
+    const modelAsked = typeof outObj?.model_asked === 'boolean'
+      ? outObj.model_asked
+      : typeof outObj?.modelAsked === 'boolean'
+        ? outObj.modelAsked
+        : (modeUsed === 'fork' || modeUsed === 'snapshot')
+    const degraded = typeof outObj?.degraded === 'boolean'
+      ? outObj.degraded
+      : (modeUsed === 'digest' && requestedMode !== 'digest')
+    const rawReason = str(outObj?.degradation_reason) ?? str(outObj?.degradationReason)
+    const validReason = rawReason === 'agent_unsupported' || rawReason === 'device_offline' || rawReason === 'fork_failed' || rawReason === 'timeout'
+      ? rawReason
+      : (degraded && Array.isArray(outObj?.available_modes) && outObj.available_modes.every((m) => m === 'digest')
+          ? 'agent_unsupported'
+          : undefined)
+    const deviceObj = outObj?.device && typeof outObj.device === 'object' && !Array.isArray(outObj.device)
+      ? (outObj.device as Record<string, unknown>)
+      : undefined
+    return {
+      kind: 'agent_ask',
+      sessionId: str(outObj?.session_id) ?? str(outObj?.sessionId) ?? str(inArgs?.session),
+      agentRef: str(outObj?.agent_id) ?? str(outObj?.agentId) ?? str(inArgs?.agent),
+      deviceId: str(deviceObj?.id) ?? str(outObj?.device_id) ?? str(outObj?.deviceId) ?? str(inArgs?.device),
+      question: str(inArgs?.question) ?? str(outObj?.question),
+      requestedMode,
+      modeUsed,
+      modelAsked,
+      degraded,
+      degradationReason: validReason,
+      degradationNotice: str(outObj?.degradation_notice) ?? str(outObj?.degradationNotice),
+      answer: str(outObj?.answer),
+      disclaimer: str(outObj?.disclaimer),
     }
   }
 

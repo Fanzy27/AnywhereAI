@@ -3,12 +3,15 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage, clipboard } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
 const { createSetupRuntime } = require('./setup.cjs')
 const { applyPackagedUiCsp, resolveDevOrigin } = require('./csp.cjs')
+const { installMicrophonePermissions } = require('./microphone-permissions.cjs')
+const { registerLocalSpeechIpc } = require('./local-speech.cjs')
+const { createDesktopPetManager } = require('./desktop-pet.cjs')
 
 // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
 // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -31,6 +34,7 @@ const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons d
 
 let win = null
 let tray = null
+let desktopPet = null
 let quitting = false
 let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
 
@@ -122,6 +126,24 @@ function loadBuildImage(file, file2x) {
 }
 
 // ---------- tray ----------
+function refreshTrayMenu() {
+  if (!tray) return
+  const petEnabled = Boolean(desktopPet?.getConfig?.().enabled)
+  const menu = Menu.buildFromTemplate([
+    { label: 'Open AnywhereAI · 打开', click: () => showWindow() },
+    { label: 'Quick capture · 快速记录', accelerator: SHORTCUT, click: capture },
+    { type: 'separator' },
+    { label: 'Desktop Pet · 灵猫桌宠', type: 'checkbox', checked: petEnabled, click: () => desktopPet?.toggle?.() },
+    { type: 'separator' },
+    { label: 'Today · 今天', click: () => showWindow('#/today') },
+    { label: 'Inbox · 收件箱', click: () => showWindow('#/inbox') },
+    { label: 'Console · 控制台', click: () => showWindow('#/console') },
+    { type: 'separator' },
+    { label: 'Quit · 退出', click: () => { quitting = true; app.quit() } },
+  ])
+  tray.setContextMenu(menu)
+}
+
 function createTray() {
   let img = process.platform === 'darwin'
     ? loadBuildImage('trayTemplate.png', 'trayTemplate@2x.png')
@@ -130,17 +152,7 @@ function createTray() {
   if (process.platform === 'darwin') img.setTemplateImage(true)
   tray = new Tray(img)
   tray.setToolTip('AnywhereAI')
-  const menu = () => Menu.buildFromTemplate([
-    { label: 'Open AnywhereAI · 打开', click: () => showWindow() },
-    { label: 'Quick capture · 快速记录', accelerator: SHORTCUT, click: capture },
-    { type: 'separator' },
-    { label: 'Today · 今天', click: () => showWindow('#/today') },
-    { label: 'Inbox · 收件箱', click: () => showWindow('#/inbox') },
-    { label: 'Console · 控制台', click: () => showWindow('#/console') },
-    { type: 'separator' },
-    { label: 'Quit · 退出', click: () => { quitting = true; app.quit() } },
-  ])
-  tray.setContextMenu(menu())
+  refreshTrayMenu()
   tray.on('click', () => showWindow())
 }
 
@@ -160,21 +172,36 @@ ipcMain.on('aa:titlebar-overlay', (_e, opts) => {
     try { win.setTitleBarOverlay({ color, symbolColor, height }) } catch { /* older Electron */ }
   }
 })
-ipcMain.handle('aa:notify', (_e, title, body) => {
+ipcMain.handle('aa:notify', (_e, title, body, hash) => {
   if (!Notification.isSupported()) return false
-  const n = new Notification({ title, body, silent: false }); n.on('click', () => showWindow('#/inbox')); n.show(); return true
+  const safeHash = typeof hash === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(hash) ? hash : '#/inbox'
+  const n = new Notification({ title, body, silent: false }); n.on('click', () => showWindow(safeHash)); n.show(); return true
 })
 ipcMain.on('aa:badge', (_e, n) => {
   const count = Math.max(0, Math.min(99, n | 0))
   if (process.platform === 'darwin' || process.platform === 'linux') app.setBadgeCount(count)
   tray?.setToolTip(count ? `AnywhereAI · ${count}` : 'AnywhereAI')
+  if (MAC && tray) {
+    try { tray.setTitle(count ? ` ${count}` : '') } catch { /* best effort */ }
+  }
 })
 ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
 // Copy buttons fall back to this when the renderer's async clipboard API is unavailable.
 ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 20000) clipboard.writeText(text) } catch { /* ignore */ } })
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
 const devOrigin = DEV ? resolveDevOrigin({ dev: DEV, devUrl: DEV_URL }) : undefined
-const setup = createSetupRuntime({ app, safeStorage, webIndex: WEB_INDEX, getManager: () => deviceIpc.manager(), dev: DEV, devUrl: DEV_URL, devOrigin })
+const setup = createSetupRuntime({
+  app,
+  safeStorage,
+  webIndex: WEB_INDEX,
+  getManager: () => deviceIpc.manager(),
+  dev: DEV,
+  devUrl: DEV_URL,
+  devOrigin,
+  onProvisionProgress: (evt) => {
+    try { win?.webContents?.send('aa:setup:provision-progress', evt) } catch { /* window closed */ }
+  },
+})
 const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
 const trusted = e => { if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || !isAppUrl(e.senderFrame.url)) throw new Error('forbidden') }
 // Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
@@ -182,9 +209,69 @@ require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: 
 require('./local-terminal.cjs').registerLocalTerminal({ ipcMain, trusted, app, getWindow: () => win })
 // Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
 require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
-for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
-  ipcMain.handle('aa:setup:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:(typeof err?.code==='string'&&/^E_[A-Z_]+$/.test(err.code)?err.code:'E_SETUP_FAILED'),message:String(err?.message||'Setup failed').slice(0,240)}} } })
+// Device-local SenseVoice speech-to-text (audio never leaves this computer).
+const localSpeech = registerLocalSpeechIpc({ app, ipcMain, dialog, shell, trusted, getWindow: () => win, systemPreferences })
+// Always-on-top transparent Quiet Cat desktop pet (1+2 hybrid edge docking + Scheme B Spotlight & persistent alert card).
+desktopPet = createDesktopPetManager({
+  app,
+  BrowserWindow,
+  screen,
+  ipcMain,
+  dialog,
+  desktopCapturer,
+  trusted,
+  getMainWindow: () => win,
+  showWindow,
+  capture,
+  onConfigChange: refreshTrayMenu,
+})
+// Streaming file downloads into ~/Downloads with integrity check + reveal/open (strictly scoped to Hub/gateway URLs).
+require('./downloads.cjs').registerDownloadIpc({
+  app, ipcMain, shell, trusted, getWindow: () => win,
+  getAllowedOrigins: () => {
+    const out = []
+    for (const raw of [uiOrigin, DEV ? DEV_URL : undefined, setup.gatewayTarget?.()]) {
+      if (!raw) continue
+      try { out.push(new URL(raw).origin) } catch { /* ignore */ }
+    }
+    return out
+  },
+})
+for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+  ipcMain.handle('aa:setup:' + method, async (e, input) => {
+    trusted(e)
+    try {
+      return { ok: true, value: await setup[method](input) }
+    } catch (err) {
+      const code = /^E_[A-Z_]+$/.test(err?.message) ? err.message : (typeof err?.code === 'string' && /^E_[A-Z_]+$/.test(err.code) ? err.code : 'E_SETUP_FAILED')
+      return {
+        ok: false,
+        error: {
+          code,
+          message: String(err?.message || 'Setup failed').slice(0, 240),
+          ...(typeof err?.phase === 'string' ? { phase: err.phase.slice(0, 40) } : {}),
+          ...(typeof err?.detail === 'string' && err.detail ? { detail: err.detail.slice(0, 600) } : {}),
+        },
+      }
+    }
+  })
 }
+ipcMain.handle('aa:setup:pickSshKeyFile', async (e) => {
+  trusted(e)
+  try {
+    const homeDir = app.getPath('home') || require('node:os').homedir()
+    const sshDir = path.join(homeDir, '.ssh')
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Select SSH private key',
+      defaultPath: fs.existsSync(sshDir) ? sshDir : homeDir,
+      properties: ['openFile', 'showHiddenFiles'],
+    })
+    if (res.canceled || !res.filePaths?.[0]) return { ok: true, value: { canceled: true } }
+    return { ok: true, value: { canceled: false, path: res.filePaths[0] } }
+  } catch (err) {
+    return { ok: false, error: { code: 'E_PICKER_FAILED', message: String(err?.message || 'Picker failed').slice(0, 240) } }
+  }
+})
 for (const method of ['list', 'probe', 'add', 'update', 'connect', 'disconnect', 'disconnectAgent', 'remove', 'removeByDeviceId']) {
   ipcMain.handle('aa:remote:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup.remote[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:(typeof err?.code==='string'&&/^E_[A-Z_]+$/.test(err.code)?err.code:'E_REMOTE_FAILED'),message:String(err?.message||'Remote relay failed').slice(0,240)}} } })
 }
@@ -228,17 +315,16 @@ app.whenReady().then(async () => {
   await setup.restoreAdapters()
   uiOrigin = await setup.startGateway()
   await setup.status().catch(() => undefined)
-  // Deny every permission request except notifications; the UI never needs camera/mic/geo from the shell.
-  // Notifications are the only requested permission the UI needs; clipboard writes are granted separately so
-  // copy buttons work inside the shell (Electron asks for clipboard-sanitized-write, not notifications).
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'notifications' || permission === 'clipboard-sanitized-write'))
+  // Scoped permissions: notifications, clipboard-sanitized-write, and audio-only microphone access
+  // for the owned main window (triggering macOS systemPreferences.askForMediaAccess when needed).
+  installMicrophonePermissions({ session: session.defaultSession, getWindow: () => win, isAppUrl, systemPreferences })
   // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
   if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
-  buildMenu(); createWindow(); createTray()
+  buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled()
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())
 })
 let stopped = false
-app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
+app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
 app.on('will-quit', () => globalShortcut.unregisterAll())
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !tray) app.quit() })

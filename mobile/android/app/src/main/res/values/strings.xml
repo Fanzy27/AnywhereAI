@@ -4,4 +4,14 @@
     <string name="title_activity_main">AnywhereAI</string>
     <string name="package_name">app.anywhereai.mobile</string>
     <string name="custom_url_scheme">app.anywhereai.mobile</string>
+    <string name="widget_todo_label">AnywhereAI · 待办列表</string>
+    <string name="widget_todo_desc">不打开 App 在桌面直接查看未完成待办与逾期提醒</string>
+    <string name="widget_inbox_label">AnywhereAI · 收件箱</string>
+    <string name="widget_inbox_desc">在桌面查看 Agent 审批、提问、验收与信息源候选</string>
+    <string name="widget_schedule_label">AnywhereAI · 日程</string>
+    <string name="widget_schedule_desc">在桌面查看今天与未来几天的日程安排</string>
+    <string name="widget_refresh_cd">刷新小组件</string>
+    <string name="widget_cfg_project">项目筛选 / Project filter</string>
+    <string name="widget_cfg_days">日程范围 / Schedule range</string>
+    <string name="widget_cfg_count">显示条数 / Max items</string>
 </resources>

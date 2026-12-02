@@ -58,6 +58,9 @@ const loadTs = async <T = Record<string, unknown>>(rel: string): Promise<T> => {
     plugins: [makeViteShimPlugin()],
   })
   const code = out.outputFiles[0]!.text
+  if (!('self' in globalThis)) {
+    Object.defineProperty(globalThis, 'self', { value: globalThis, configurable: true, writable: true })
+  }
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`) as Promise<T>
 }
 

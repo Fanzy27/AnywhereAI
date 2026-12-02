@@ -10,7 +10,7 @@ import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, Ar
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
-import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Overlay, Pill, Segmented, StatusLabel, brandOfAgent, cx } from '../../ui'
+import { AgentTile, AutoGrowTextarea, BrandIcon, Button, Card, ConfirmDialog, Dot, Overlay, Pill, Segmented, StatusLabel, brandOfAgent, cx } from '../../ui'
 import { Advanced } from './shared'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -27,9 +27,10 @@ import { mcpWireAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
 import { isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
+import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
-import { useLiveAgents, useLiveDevices, useLiveSessions } from '../../features/live/useLive'
+import { recheckAgentAuth, useLiveAgents, useLiveDevices, useLiveSessions } from '../../features/live/useLive'
 import { ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
@@ -106,6 +107,8 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const eligibleIdSet = useMemo(() => new Set(eligibleMcpAgents.map((x) => x.id)), [eligibleMcpAgents])
 
   const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
+  const [loginTargetId, setLoginTargetId] = useState<string | null>(null)
+  const [recheckBusyId, setRecheckBusyId] = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importLaunch, setImportLaunch] = useState<ImportSessionLaunchOpts>({})
   const [remoteOpen, setRemoteOpen] = useState(false)
@@ -331,6 +334,34 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     }
   }
 
+  const loginTargetAgent = useMemo(
+    () => (loginTargetId ? liveAgents.data.find((x) => x.id === loginTargetId) ?? null : null),
+    [liveAgents.data, loginTargetId],
+  )
+  const loginTargetDeviceOnline = useMemo(() => {
+    if (!loginTargetAgent) return false
+    const dev = loginTargetAgent.deviceId ? liveDevices.data.find((d) => d.id === loginTargetAgent.deviceId) : undefined
+    return dev ? dev.state !== 'offline' : loginTargetAgent.state !== 'offline'
+  }, [liveDevices.data, loginTargetAgent])
+
+  const handleRecheckConnectedAgent = useCallback(async (a: Agent) => {
+    if (!a.deviceId || recheckBusyId) return
+    setRecheckBusyId(a.id)
+    try {
+      const res = await recheckAgentAuth(a.id, a.deviceId)
+      await liveAgents.refresh().catch(() => undefined)
+      if (res.agent?.state === 'ready') {
+        toast(t('cx.login.ready', { name: a.name }), { tone: 'ok' })
+      } else {
+        toast(t('cx.login.stillNeeded', { name: a.name }))
+      }
+    } catch (err) {
+      toast(isApiError(err) ? errText(t, err.code, undefined, err.message) : errText(t, 'E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setRecheckBusyId(null)
+    }
+  }, [liveAgents, recheckBusyId, t, toast])
+
   const rawDeviceById = useMemo(() => new Map(liveDevices.raw.map((d) => [d.id, d])), [liveDevices.raw])
 
   const manageRow = (a: (typeof liveAgents.data)[number]) =>
@@ -392,6 +423,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             </div>
           </div>
           <p className="settings-hint">{t('settings.agents.manage.hint')}</p>
+          <p className="settings-hint" data-testid="settings-agents-side-ask-note">{t('settings.agents.delivery.costNote')}</p>
           {!liveAgents.loading && liveAgents.data.length === 0 && <p className="settings-hint">{t('settings.agents.manage.empty')}</p>}
           {liveAgents.data.map((a) => {
             const row = manageRow(a)
@@ -400,28 +432,58 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             const boundCount = botBindingsByAgent[rawId]?.filter((b) => b.enabled).length ?? 0
             const dev = a.deviceId ? liveDevices.data.find((d) => d.id === a.deviceId) : undefined
             const deviceState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
+            const supportsInterrupt = Boolean(a.delivery?.interrupt ?? a.steer)
+            const askLive = a.delivery?.askLive ?? (a.delivery?.askModes ?? a.askModes ?? []).some((m) => m !== 'digest')
+            const deliveryKey = supportsInterrupt
+              ? (askLive ? 'settings.agents.delivery.fullLive' : 'settings.agents.delivery.fullDigestOnly')
+              : (askLive ? 'settings.agents.delivery.noInterruptLive' : 'settings.agents.delivery.noInterruptDigestOnly')
             return (
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
                 <span className="grow stack">
                   <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{t(row.kindKey)}</span></span>
                   <span className="row gap-2 wrap settings-hint">
-                    {isBot(a) || a.state === 'blocked'
+                    {a.needsLogin ? (
+                      <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}>
+                        <Dot state="blocked" />
+                        {t('status.agent.needsLogin')}
+                      </span>
+                    ) : isBot(a) || a.state === 'blocked'
                       ? <StatusLabel state={a.state} kind="agent" />
                       : <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />}
                     {(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}
-                    {(a.delivery !== undefined || a.steer !== undefined) && (
+                    {(a.delivery !== undefined || a.steer !== undefined || a.askModes !== undefined) && (
                       <>
                         <span>·</span>
-                        <span data-agent-delivery={(a.delivery?.interrupt ?? a.steer) ? 'interrupt,queue,ask' : 'queue,ask'}>
-                          {(a.delivery?.interrupt ?? a.steer)
-                            ? t('settings.agents.delivery.full')
-                            : t('settings.agents.delivery.noInterrupt')}
+                        <span
+                          data-agent-delivery={supportsInterrupt ? 'interrupt,queue,ask' : 'queue,ask'}
+                          data-agent-ask-live={askLive ? 'true' : 'false'}
+                        >
+                          {t(deliveryKey)}
                         </span>
                       </>
                     )}
                   </span>
+                  {a.needsLogin && a.loginHint && (
+                    <span className="settings-hint" style={{ fontSize: 12 }}>{a.loginHint}</span>
+                  )}
                 </span>
+                {a.needsLogin && a.deviceId && deviceState !== 'offline' && (
+                  <>
+                    <Button variant="primary" size="sm" icon={Terminal} onClick={() => setLoginTargetId(a.id)}>
+                      {t('cx.login.openTerminal')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={RefreshCw}
+                      disabled={recheckBusyId === a.id}
+                      onClick={() => void handleRecheckConnectedAgent(a)}
+                    >
+                      {recheckBusyId === a.id ? t('cx.login.rechecking') : t('cx.login.recheck')}
+                    </Button>
+                  </>
+                )}
                 {mcpEligible && (
                   <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
                     {boundCount > 0 ? t('settings.agents.mcpCount', { n: boundCount }) : t('settings.agents.mcp')}
@@ -733,6 +795,15 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           }}
         />
       )}
+      <AgentLoginModal
+        open={Boolean(loginTargetAgent)}
+        agent={loginTargetAgent}
+        deviceOnline={loginTargetDeviceOnline}
+        onClose={() => setLoginTargetId(null)}
+        onAuthenticated={async () => {
+          await liveAgents.refresh().catch(() => undefined)
+        }}
+      />
     </div>
   )
 }

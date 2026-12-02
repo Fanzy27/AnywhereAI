@@ -83,6 +83,7 @@ export const CHIEF_TOOL_NAMES = [
   'project_dispatch',
   'review_request',
   'inbox_request',
+  'todo_add',
   'proposal_create',
   'device_list',
   'device_call',
@@ -92,6 +93,8 @@ export const CHIEF_TOOL_NAMES = [
   'candidates_pending',
   'candidate_resolve',
   'reminder',
+  'schedule',
+  'watcher',
   'pack',
 ] as const
 export type ChiefToolName = (typeof CHIEF_TOOL_NAMES)[number]

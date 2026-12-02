@@ -34,7 +34,7 @@ test('isReporterToolAllowed allows native read/write tools and exact 13 authoriz
   for (const blocked of [
     'bash', 'shell', 'web_fetch', 'subagent', 'message_bot', 'create_bot', 'browser_task',
     'mcp__anywhere__agent_send', 'mcp__anywhere__agent_digest', 'mcp__anywhere__task_list',
-    'mcp__anywhere__task_create', 'mcp__anywhere__device_call',
+    'mcp__anywhere__task_create', 'mcp__anywhere__todo_add', 'mcp__anywhere__device_call',
     'mcp__anywhere__browser_open', 'mcp__other__tool', '',
   ]) {
     assert.equal(isReporterToolAllowed(blocked), false, `${blocked} must be blocked`)

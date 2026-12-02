@@ -181,6 +181,8 @@ export interface FetchSseHandle {
   /** false = the request itself failed (status 0 = transport error); `source` then already fired `onerror`. */
   ok: boolean
   status: number
+  /** Optional server-provided replay cursor header (`x-sse-cursor`) from the initial handshake. */
+  cursor?: string
   source: SseSource
   close(): void
 }
@@ -202,7 +204,7 @@ function makeSource(signal?: AbortSignal): SourceBase {
   return { source, listeners, ctl, release }
 }
 
-async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number }> {
+async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number; cursor?: string }> {
   let res: Response
   let connectTimer: ReturnType<typeof setTimeout> | undefined
   if (o.connectTimeoutMs && o.connectTimeoutMs > 0) {
@@ -213,6 +215,7 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
   } catch { if (connectTimer) clearTimeout(connectTimer); base.source.onerror?.({}); return { ok: false, status: 0 } }   // transport failure: no status; source reports the error
   if (connectTimer) clearTimeout(connectTimer)
   if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
+  const cursorHeader = res.headers?.get?.('x-sse-cursor')?.trim() || undefined
   o.onActivity?.()
   void (async () => {
     // Yield to the next macrotask so all async callers awaiting `openFetchSse` finish attaching `onerror` and event listeners before reading begins.
@@ -266,15 +269,15 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
       base.release()
     }
   })()
-  return { ok: true, status: res.status }
+  return { ok: true, status: res.status, ...(cursorHeader ? { cursor: cursorHeader } : {}) }
 }
 
 /** One fetch-based SSE exchange for callers that need the HTTP status (auth detection) before reading frames. */
 export async function openFetchSse(url: string, o: FetchSseOptions = {}): Promise<FetchSseHandle> {
   const base = makeSource(o.signal)
-  const { ok, status } = await pump(base, url, o.fetchFn ?? fetch, o.headers, o)
+  const { ok, status, cursor } = await pump(base, url, o.fetchFn ?? fetch, o.headers, o)
   if (!ok) base.source.close()
-  return { ok, status, source: base.source, close: () => base.source.close() }
+  return { ok, status, ...(cursor ? { cursor } : {}), source: base.source, close: () => base.source.close() }
 }
 
 /** Minimal fetch-based SSE source (EventSource replacement). Listeners may be attached synchronously. */

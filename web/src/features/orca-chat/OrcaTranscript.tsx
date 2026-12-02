@@ -20,6 +20,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
@@ -42,7 +43,8 @@ import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
-import { friendlyNoticeKey } from '../chat/wikilinks'
+import { docPathFromHref, friendlyNoticeKey, workerSessionFromHref } from '../chat/wikilinks'
+import { openWorkerDrawer } from '../../lib/api/reports'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
 import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
 import {
@@ -1376,6 +1378,24 @@ export function OrcaTranscript({
     return items
   }
 
+  const onTranscriptClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented) return
+    const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+    const href = target?.getAttribute('href') ?? null
+    if (!href) return
+    const workerId = workerSessionFromHref(href)
+    if (workerId !== undefined) {
+      e.preventDefault()
+      openWorkerDrawer(workerId, { title: target?.textContent?.trim() || undefined })
+      return
+    }
+    const docPath = docPathFromHref(href)
+    if (docPath !== undefined) {
+      e.preventDefault()
+      go('docs', docPath)
+    }
+  }, [go])
+
   return (
     <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>
       <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
@@ -1392,6 +1412,7 @@ export function OrcaTranscript({
             <div
               className="chat-scroll"
               ref={scroller}
+              onClick={onTranscriptClick}
               onScroll={onScroll}
               onWheel={onWheel}
               onTouchStart={onTouchStart}

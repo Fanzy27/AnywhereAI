@@ -53,6 +53,11 @@ export interface FileOpenRequest {
   /** Optional explicit device ID for direct device-level read-only file preview (e.g. acceptance cards). */
   deviceId?: string
   deviceName?: string
+  /** Optional Hub-hosted attachment ID (`att_*`) so downloads work even if the source device goes offline. */
+  attachmentId?: string
+  byteSize?: number
+  mimeType?: string
+  sha256?: string
   title?: string
   description?: string
 }
@@ -200,10 +205,14 @@ const PRESENT_LIKE = /^(?:present|present_files?|present_file|presentFile|delive
 export interface PresentedFile {
   path: string
   description?: string
-  /** Optional human-friendly title and device attribution (used by acceptance card deliverables). */
+  /** Optional human-friendly title and device/hub attribution (used by acceptance card deliverables). */
   title?: string
   deviceId?: string
   deviceName?: string
+  attachmentId?: string
+  byteSize?: number
+  mimeType?: string
+  sha256?: string
   /** The presenting tool call (or synthetic card source); one panel entry per call+path. */
   toolId: string
   at: number

@@ -1252,7 +1252,7 @@ test('DeviceNode.syncDiscovered tracks live running external sessions and pushes
   }
 })
 
-test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_call_progress -> SYSTEM_MESSAGE tool_call_ended preserves (seq, index) invariance', async () => {
+test('Antigravity background-task wait: authoritative DB not_fully_idle=1 keeps running without scraping task_started/task_ended from step text', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const dir = mkdtempSync(join(tmpdir(), 'aa-agy-bgtask-'))
   const agyStore = join(dir, '.gemini', 'antigravity')
@@ -1289,27 +1289,25 @@ test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_cal
     db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(convId, 'Session Loading Scroll Jump Fix', JSON.stringify(['file:///tmp/proj']), 4, 'CASCADE_RUN_STATUS_IDLE', 1, 0, new Date(now - 10_000).toISOString())
 
-    // Scanner MUST see `running` (NOT `idle`!) when `status = CASCADE_RUN_STATUS_IDLE` + `not_fully_idle = 1`
+    // Scanner MUST see `running` (NOT `idle`!) from Antigravity's authoritative DB `not_fully_idle = 1`
     const scanned1 = scanNativeAcpStores(dir)
     assert.equal(scanned1[0]?.externalState, 'running')
 
-    // Importer MUST keep turn open, emit `tool_call_progress` (NOT `tool_call_ended`), and emit ZERO premature `turn_ended`!
+    // Importer keeps turn open via authoritative DB `not_fully_idle = 1`, WITHOUT scraping phantom task_started from step text!
     const b1 = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, now })
     assert.equal(b1.inProgress, true)
     assert.equal(b1.externalState, 'running')
-    assert.equal(b1.events.some((e) => e.kind === 'turn_ended'), false, 'must NOT emit premature turn_ended while waiting for background task')
-    assert.equal(b1.events.some((e) => e.kind === 'tool_call_ended'), false, 'background task tool must stay open while running')
-    assert.equal(b1.events.some((e) => e.kind === 'tool_call_progress'), true, 'background task must emit tool_call_progress')
-    const waitLastSeq = b1.nextSourceSeq // seq of the "Waiting for..." text_delta
+    assert.equal(b1.events.some((e) => e.kind === 'turn_ended'), false, 'must NOT emit premature turn_ended while authoritative DB has not_fully_idle=1')
+    assert.equal(b1.events.some((e) => e.kind === 'task_started'), false, 'must NOT scrape task_started from step text')
+    const waitLastSeq = b1.nextSourceSeq
 
-    // Phase 2: Even if DB temporarily shows `not_fully_idle = 0` while `task-2` is still uncompleted in transcript,
-    // importer STILL keeps `inProgress: true`!
+    // Phase 2: Once authoritative DB transitions to `IDLE` + `not_fully_idle = 0`, step text MUST NOT override DB and wedge the session running!
     db.prepare(`UPDATE conversation_summaries SET not_fully_idle=0 WHERE conversation_id=?`).run(convId)
-    const b1Lag = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, now })
-    assert.equal(b1Lag.inProgress, true)
-    assert.equal(b1Lag.externalState, 'running')
+    const b1Settled = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, now })
+    assert.equal(b1Settled.inProgress, false)
+    assert.equal(b1Settled.externalState, 'idle')
 
-    // Phase 3: `SYSTEM_MESSAGE` arrives completing `task-2`, followed by agent's final reply and DB `IDLE`/`not_fully_idle=0`!
+    // Phase 3: Final reply arrives with DB `IDLE`/`not_fully_idle=0`: incremental fetch delivers final text + turn_ended cleanly (no fabricated task_ended).
     const linesDone = [
       ...linesWait,
       JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: new Date(now - 5_000).toISOString(), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T15:00:00Z sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\nAll green\n</SYSTEM_MESSAGE>` }),
@@ -1319,25 +1317,16 @@ test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_cal
     db.prepare(`UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0, step_count=6, last_modified_time=? WHERE conversation_id=?`)
       .run(new Date(now - 2_000).toISOString(), convId)
 
-    // Incremental fetch from `afterSourceSeq = waitLastSeq`:
-    // - `(waitLastSeq, index: 1)` delivers `tool_call_ended` for the background task (ZERO seq shift!)
-    // - `(waitLastSeq + 1, index: 0)` delivers final `text_delta`
-    // - `(waitLastSeq + 1, index: 1)` delivers `turn_ended`!
     const b2 = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, afterSourceSeq: waitLastSeq, now })
     assert.equal(b2.inProgress, false)
     assert.equal(b2.externalState, 'idle')
     assert.deepEqual(
       b2.events.map((e) => [e.kind, e.source?.seq, e.source?.index]),
       [
-        ['tool_call_ended', waitLastSeq, 1],
-        ['task_ended', waitLastSeq, 2],
         ['text_delta', waitLastSeq + 1, 0],
         ['turn_ended', waitLastSeq + 1, 1],
       ],
     )
-    const endedTool = b2.events[0] as unknown as { result?: string; callId?: string }
-    assert.equal(endedTool.result, 'ok')
-    assert.equal(endedTool.callId, (b1.events.find((e) => e.kind === 'tool_call_started') as unknown as { callId: string }).callId)
   } finally {
     db.close()
     rmSync(dir, { recursive: true, force: true })

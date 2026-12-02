@@ -17,16 +17,23 @@ function parse<T extends z.ZodType>(schema: T, value: unknown): z.infer<T> {
   return result.data
 }
 
+const DEVICE_TERMINAL_SESSION_ID = '__device__'
+
 export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: FastifyRequest, need: 'write') => Promise<Principal>): void {
   const owner = async (req: FastifyRequest) => { const principal = await auth(req, 'write'); return principal.kind === 'admin' ? 'admin' : principal.tokenId }
+  const requireDeviceTerminal = async (deviceId: string) => {
+    if (!hub.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is offline')
+    const device = (await hub.db.query<{ node_hello: unknown; revoked_at: string | null }>('SELECT node_hello, revoked_at FROM devices WHERE id=$1', [deviceId])).rows[0]
+    if (!device || device.revoked_at) throw new ProtocolError('E_NOT_FOUND', 'unknown device')
+    const hello = NodeHelloSchema.safeParse(device.node_hello)
+    if (!hello.success || !(hello.data.meta?.capabilities as string[] | undefined)?.includes('terminal')) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'device does not advertise terminals')
+    return deviceId
+  }
   const target = async (id: string) => {
     const session = await hub.store.require(id)
     if (session.state === 'archived') throw new ProtocolError('E_FORBIDDEN', 'the session is archived')
     if (!session.device_id || !hub.isOnline(session.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'session device is offline')
-    const device = (await hub.db.query<{ node_hello: unknown }>('SELECT node_hello FROM devices WHERE id=$1', [session.device_id])).rows[0]
-    const hello = NodeHelloSchema.safeParse(device?.node_hello)
-    if (!hello.success || !(hello.data.meta?.capabilities as string[] | undefined)?.includes('terminal')) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'device does not advertise terminals')
-    return session.device_id
+    return requireDeviceTerminal(session.device_id)
   }
   app.post('/api/v1/sessions/:id/terminals', async req => {
     const ownerId = await owner(req), { id } = parse(Session, req.params)
@@ -51,5 +58,31 @@ export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: Fasti
   app.delete('/api/v1/sessions/:id/terminals/:terminalId', async req => {
     const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
     return hub.callDevice(await target(id), 'node.terminal.close', { sessionId: id, terminalId, ownerId })
+  })
+
+  // Device-scoped terminals (e.g. interactive CLI login on local or remote SSH devices before any session exists).
+  app.post('/api/v1/devices/:id/terminals', async req => {
+    const ownerId = await owner(req), { id } = parse(Session, req.params)
+    const size = parse(Size, req.body ?? {})
+    const device = await requireDeviceTerminal(id)
+    return TerminalInfoSchema.parse(await hub.callDevice(device, 'node.terminal.open', { sessionId: DEVICE_TERMINAL_SESSION_ID, ownerId, terminalId: `term_${randomUUID()}`, ...size }))
+  })
+  app.get('/api/v1/devices/:id/terminals/:terminalId', async req => {
+    const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    const { after } = parse(z.object({ after: z.coerce.number().int().nonnegative().default(0) }), req.query)
+    return TerminalReadResultSchema.parse(await hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.read', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, after }))
+  })
+  app.post('/api/v1/devices/:id/terminals/:terminalId/input', async req => {
+    const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    const input = parse(Input, req.body)
+    return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.input', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...input })
+  })
+  app.post('/api/v1/devices/:id/terminals/:terminalId/resize', async req => {
+    const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.resize', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId, ...parse(Size, req.body) })
+  })
+  app.delete('/api/v1/devices/:id/terminals/:terminalId', async req => {
+    const ownerId = await owner(req), { id, terminalId } = parse(Target, req.params)
+    return hub.callDevice(await requireDeviceTerminal(id), 'node.terminal.close', { sessionId: DEVICE_TERMINAL_SESSION_ID, terminalId, ownerId })
   })
 }

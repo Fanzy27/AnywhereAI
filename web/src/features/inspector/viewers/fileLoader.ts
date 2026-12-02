@@ -6,6 +6,8 @@
  */
 import { hubClient } from '../../../lib/api'
 import { ApiError, isApiError } from '../../../lib/api/client'
+import { isUnsupportedRouteError } from '../../live/errors'
+import { hasNativeDownload, kind as nativeKind, onNativeDownloadProgress } from '../../../lib/native'
 import { baseName } from '../model'
 
 export interface SessionFileStat {
@@ -29,12 +31,35 @@ export function fileApiBase(target: FileApiTarget): string {
   return `/api/v1/sessions/${encodeURIComponent(target.sessionId)}/files`
 }
 
-/** 50 MiB whole-file preview ceiling (matches server `FILE_RAW_MAX_BYTES` and Orca's paged preview cap). */
+/** 50 MiB whole-file inline preview ceiling (matches server `FILE_RAW_MAX_BYTES` and Orca's paged preview cap). */
 export const MAX_PREVIEW_BINARY_BYTES = 52_428_800
+/** 100 MiB explicit file download ceiling (matches server `FILE_DOWNLOAD_MAX_BYTES` and `ATTACHMENT_LIMITS.maxBytes`). */
+export const MAX_DOWNLOAD_BYTES = 104_857_600
 /** 10 MiB text/notebook/CSV preview ceiling. */
 export const MAX_PREVIEW_TEXT_BYTES = 10_485_760
 /** PDFs above 2 MiB use incremental HTTP Range loading so page 1 renders immediately. */
 export const PDF_RANGE_THRESHOLD_BYTES = 2 * 1024 * 1024
+
+export interface DownloadTicketResponse {
+  ticket: string
+  expiresInMs: number
+  url: string
+  name: string
+  size: number
+  mimeType: string
+  sha256?: string
+}
+
+export interface DownloadProgress {
+  id: string
+  received: number
+  total?: number
+  percent?: number
+}
+
+export type DownloadResult =
+  | { ok: true; name: string; savedPath?: string; size?: number; sha256?: string; method: 'electron' | 'ticket' | 'blob' }
+  | { ok: false; code: string; message?: string; details?: Record<string, unknown> }
 
 export async function statSessionFile(
   target: FileApiTarget,
@@ -73,12 +98,27 @@ function rawFileUrl(target: FileApiTarget, path: string, download = false): { ur
   return { url, token }
 }
 
-async function parseErrorCode(res: Response): Promise<string> {
+async function parseErrorPayload(res: Response): Promise<{ code: string; message?: string; details?: Record<string, unknown> }> {
   try {
-    const data = await res.json() as { error?: { code?: string } }
-    if (typeof data?.error?.code === 'string') return data.error.code
+    const data = await res.json() as { error?: { code?: string; message?: string; details?: Record<string, unknown> } }
+    if (typeof data?.error?.code === 'string') {
+      return {
+        code: data.error.code,
+        ...(typeof data.error.message === 'string' ? { message: data.error.message } : {}),
+        ...(data.error.details && typeof data.error.details === 'object' ? { details: data.error.details } : {}),
+      }
+    }
   } catch { /* ignore */ }
-  return res.status === 404 ? 'E_NOT_FOUND' : res.status === 403 ? 'E_FORBIDDEN' : res.status === 413 ? 'E_PAYLOAD_TOO_LARGE' : 'E_INTERNAL'
+  const code = res.status === 404 ? 'E_NOT_FOUND'
+    : res.status === 403 ? 'E_FORBIDDEN'
+      : res.status === 413 ? 'E_PAYLOAD_TOO_LARGE'
+        : res.status === 503 ? 'E_DEVICE_OFFLINE'
+          : 'E_INTERNAL'
+  return { code, message: `HTTP ${res.status}` }
+}
+
+async function parseErrorCode(res: Response): Promise<string> {
+  return (await parseErrorPayload(res)).code
 }
 
 /** Fetch full raw file bytes over authenticated HTTP (`/files/raw`). */
@@ -184,52 +224,192 @@ export async function fetchDeviceImageBlobUrl(
   return req
 }
 
-/** Trigger a local browser/Electron download for a session or device file (binary or text fallback). */
+function triggerAnchorDownload(href: string, filename: string, openExternalOnCapacitor = false): void {
+  if (openExternalOnCapacitor && nativeKind() === 'capacitor') {
+    const opened = window.open(href, '_blank', 'noopener')
+    if (opened) return
+  }
+  const link = document.createElement('a')
+  link.href = href
+  link.download = filename
+  link.rel = 'noopener noreferrer'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
+
+type DownloadTicketRequest =
+  | { kind: 'device'; deviceId: string; path: string }
+  | { kind: 'session'; sessionId: string; path: string }
+  | { kind: 'attachment'; attachmentId: string }
+
+/** Request a short-lived, resource-bound download ticket (pre-flights online status, permissions, and 100 MiB cap). */
+export async function requestDownloadTicket(req: DownloadTicketRequest): Promise<DownloadTicketResponse> {
+  return hubClient.post<DownloadTicketResponse>('/api/v1/files/download-ticket', req)
+}
+
+async function executeTicketDownload(
+  ticket: DownloadTicketResponse,
+  fallbackName: string,
+  opts?: { onProgress?: (p: DownloadProgress) => void },
+): Promise<DownloadResult> {
+  const filename = ticket.name || fallbackName || 'download'
+  const absUrl = hubClient.urlOf(ticket.url)
+  if (hasNativeDownload() && window.aaNative?.downloadFile) {
+    const id = `dl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    const off = onNativeDownloadProgress((ev) => {
+      if (ev.id === id) opts?.onProgress?.(ev)
+    })
+    try {
+      const res = await window.aaNative.downloadFile({
+        id,
+        url: absUrl,
+        filename,
+        expectedSize: ticket.size,
+        ...(ticket.sha256 ? { expectedSha256: ticket.sha256 } : {}),
+      })
+      if (res.ok) {
+        return {
+          ok: true,
+          name: res.value.name,
+          savedPath: res.value.path,
+          size: res.value.size,
+          sha256: res.value.sha256,
+          method: 'electron',
+        }
+      }
+      return {
+        ok: false,
+        code: res.error?.code || 'E_INTERNAL',
+        ...(res.error?.message ? { message: res.error.message } : {}),
+        ...(res.error?.details ? { details: res.error.details } : {}),
+      }
+    } finally {
+      off()
+    }
+  }
+  // Browser / Mobile Capacitor: hand the short-lived streaming HTTP URL directly to the browser/OS download manager
+  // (avoids buffering 100 MiB in JS heap and avoids Android WebView blob: download failures).
+  triggerAnchorDownload(absUrl, filename, true)
+  return {
+    ok: true,
+    name: filename,
+    size: ticket.size,
+    ...(ticket.sha256 ? { sha256: ticket.sha256 } : {}),
+    method: 'ticket',
+  }
+}
+
+/**
+ * Download a Hub-hosted attachment (`att_*`) via streaming download ticket (up to 100 MiB) with structured errors.
+ */
+export async function downloadAttachmentFile(
+  attachmentId: string,
+  fallbackName = 'attachment',
+  opts?: { onProgress?: (p: DownloadProgress) => void },
+): Promise<DownloadResult> {
+  try {
+    const ticket = await requestDownloadTicket({ kind: 'attachment', attachmentId })
+    return await executeTicketDownload(ticket, fallbackName, opts)
+  } catch (e) {
+    if (isApiError(e) && !isUnsupportedRouteError(e)) {
+      return {
+        ok: false,
+        code: e.code,
+        message: e.message,
+        ...(e.details && typeof e.details === 'object' ? { details: e.details as Record<string, unknown> } : {}),
+      }
+    }
+    // Older Hub fallback without `/api/v1/files/download-ticket`: authenticated fetch with explicit error propagation.
+    try {
+      const { token } = hubClient.connection()
+      const url = hubClient.urlOf(`/api/v1/attachments/${encodeURIComponent(attachmentId)}`, { download: '1' })
+      const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+      if (!res.ok) {
+        const err = await parseErrorPayload(res)
+        return { ok: false, ...err }
+      }
+      const blob = await res.blob()
+      const objUrl = URL.createObjectURL(blob)
+      triggerAnchorDownload(objUrl, fallbackName, false)
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
+      return { ok: true, name: fallbackName, size: blob.size, method: 'blob' }
+    } catch (err) {
+      return { ok: false, code: 'E_NETWORK', message: err instanceof Error ? err.message : 'download failed' }
+    }
+  }
+}
+
+/**
+ * Trigger a local desktop/browser/mobile download for a session or device file (streaming up to 100 MiB).
+ * Always returns a structured `DownloadResult` so UI surfaces clear reasons instead of silent failures.
+ */
 export async function downloadSessionFile(
   target: FileApiTarget | undefined,
   path: string,
   fallbackText?: string,
   fallbackMime = 'application/octet-stream',
-): Promise<boolean> {
-  const name = baseName(path) || 'download'
+  opts?: { onProgress?: (p: DownloadProgress) => void; filename?: string },
+): Promise<DownloadResult> {
+  const name = opts?.filename || baseName(path) || 'download'
+  if (!target) {
+    if (fallbackText !== undefined) {
+      const blob = new Blob([fallbackText], { type: fallbackMime })
+      const objUrl = URL.createObjectURL(blob)
+      triggerAnchorDownload(objUrl, name, false)
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
+      return { ok: true, name, size: blob.size, method: 'blob' }
+    }
+    return { ok: false, code: 'E_DEVICE_OFFLINE', message: 'device is not connected' }
+  }
+
+  const ticketReq: DownloadTicketRequest = typeof target === 'string'
+    ? { kind: 'session', sessionId: target, path }
+    : target.kind === 'device'
+      ? { kind: 'device', deviceId: target.deviceId, path }
+      : { kind: 'session', sessionId: target.sessionId, path }
+
   try {
-    let blob: Blob
-    if (target) {
+    const ticket = await requestDownloadTicket(ticketReq)
+    return await executeTicketDownload(ticket, name, opts)
+  } catch (e) {
+    if (isApiError(e) && !isUnsupportedRouteError(e)) {
+      return {
+        ok: false,
+        code: e.code,
+        message: e.message,
+        ...(e.details && typeof e.details === 'object' ? { details: e.details as Record<string, unknown> } : {}),
+      }
+    }
+    if (!isApiError(e)) {
+      return { ok: false, code: 'E_NETWORK', message: e instanceof Error ? e.message : 'download failed' }
+    }
+    // Older Hub fallback without `/api/v1/files/download-ticket`
+    try {
       const { url, token } = rawFileUrl(target, path, true)
       const res = await fetch(url, {
         method: 'GET',
         headers: { authorization: `Bearer ${token}` },
         cache: 'no-store',
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      blob = await res.blob()
-    } else if (fallbackText !== undefined) {
-      blob = new Blob([fallbackText], { type: fallbackMime })
-    } else {
-      return false
-    }
-    const objUrl = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = objUrl
-    link.download = name
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
-    return true
-  } catch {
-    if (fallbackText !== undefined) {
-      const blob = new Blob([fallbackText], { type: fallbackMime })
+      if (!res.ok) {
+        const err = await parseErrorPayload(res)
+        return { ok: false, ...err }
+      }
+      const blob = await res.blob()
       const objUrl = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = objUrl
-      link.download = name
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
+      triggerAnchorDownload(objUrl, name, false)
       window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
-      return true
+      return { ok: true, name, size: blob.size, method: 'blob' }
+    } catch (err) {
+      if (fallbackText !== undefined) {
+        const blob = new Blob([fallbackText], { type: fallbackMime })
+        const objUrl = URL.createObjectURL(blob)
+        triggerAnchorDownload(objUrl, name, false)
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000)
+        return { ok: true, name, size: blob.size, method: 'blob' }
+      }
+      return { ok: false, code: 'E_NETWORK', message: err instanceof Error ? err.message : 'download failed' }
     }
-    return false
   }
 }

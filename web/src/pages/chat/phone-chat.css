@@ -308,11 +308,38 @@
 /* typing: the keyboard covers the home indicator, so the safe-area padding under the field would be an empty band.
    :focus-within also covers WKWebView builds where the visual-viewport check (kb-open) never fires. */
 .app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 8px !important; }
-/* settings button inside the field, left of mic/send (replaces the separate summary row) */
-.ph-opts-btn { position: relative; flex: none; width: 34px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--ph-gray); background: none; }
-.ph-opts-btn::before { content: ""; position: absolute; inset: 0 -5px; }   /* 44pt hit area without widening the icon slot */
+/* settings & voice buttons inside the field, left of send (replaces the separate summary row) */
+.ph-opts-btn { position: relative; flex: none; width: 36px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--ph-gray); background: none; }
+.ph-opts-btn::before { content: ""; position: absolute; inset: 0 0 0 -6px; }   /* 44pt hit area without overlapping voice button */
 .ph-opts-btn:active { opacity: .45; }
 .ph-opts-btn:disabled { opacity: .4; }
+.ph-voice-btn { position: relative; flex: none; width: 38px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--ph-gray); background: none; border: 0; padding: 0; }
+.ph-voice-btn::before { content: ""; position: absolute; inset: 0 -2px 0 0; }  /* comfortable tap area without overlapping opts/send */
+.ph-voice-btn:active { opacity: .45; }
+.ph-voice-btn:disabled { opacity: .4; }
+.ph-voice-btn.is-requesting { color: var(--accent); }
+.ph-voice-btn.is-recording { color: var(--danger); }
+.app-phone .ph-composer .cx-voice-bar {
+  margin: 8px 8px 0;
+  padding: 6px 8px;
+  border-radius: 14px;
+  min-height: 44px;
+  gap: 6px;
+}
+.app-phone .ph-composer .cx-voice-bar[data-voice-phase="feedback"] {
+  flex-wrap: wrap;
+}
+.app-phone .ph-composer .cx-voice-bar[data-voice-phase="feedback"] .cx-voice-body {
+  min-width: 140px;
+}
+.app-phone .ph-composer .cx-voice-prepare {
+  margin-left: auto;
+}
+.app-phone .ph-composer .cx-voice-ctl { width: 34px; height: 34px; }
+.app-phone .ph-composer .cx-voice-ctl::before { content: ""; position: absolute; inset: -5px; }
+.app-phone .ph-composer .cx-voice-insert { min-height: 34px; padding: 0 11px; font-size: 13px; }
+.app-phone .ph-composer .cx-voice-wave { flex: 0 1 72px; min-width: 44px; }
+.app-phone .ph-composer .cx-voice-msg { font-size: 13px; }
 .app-phone .ph-composer .ph-field-row .chat-input { padding-right: 0 !important; }
 .app-phone .ph-push .ph-composer.chat-composer { padding-top: 6px !important; }
 .app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 4px !important; }

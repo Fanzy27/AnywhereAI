@@ -23,7 +23,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
   const extraBodies: Record<string, { path: string; body: string }> = {
     project: {
       path: 'projects/start',
-      body: ['---', 'type: project', `created: ${day}`, 'status: active', `summary: ${zh ? '一句话描述项目目标与交付物。' : 'One-line project goal and deliverable.'}`, '---', `# ${zh ? '第一个项目' : 'First project'}`, '',
+      body: ['---', 'type: project', `created: ${day}`, 'status: active', 'summary: ', '---', `# ${zh ? '第一个项目' : 'First project'}`, '',
         `## ${zh ? '目标' : 'Goal'}`, '',
         `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, '',
         `## ${zh ? '下一步' : 'Next steps'}`, '',
@@ -33,26 +33,26 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
     daily: {
       path: `journal/${day.slice(0, 4)}/${day.slice(5, 7)}/${day}`,
       body: ['---', 'type: daily', `created: ${day}`, '---', `# ${day}`, '',
-        `## ${zh ? '今日重点' : 'Focus'}`, '- ', '',
+        `## ${zh ? '今日重点' : 'Focus'}`, '',
         `## ${zh ? '记录' : 'Notes'}`, '',
-        `## ${zh ? '收尾与明日' : 'Wrap-up & tomorrow'}`, '- ', ''].join('\n'),
+        `## ${zh ? '收尾与明日' : 'Wrap-up & tomorrow'}`, ''].join('\n'),
     },
     note: {
       path: 'knowledge/start',
-      body: ['---', 'type: note', `created: ${day}`, `summary: ${zh ? '一句摘要。' : 'One-line summary.'}`, '---', `# ${zh ? '第一篇笔记' : 'First note'}`, '',
+      body: ['---', 'type: note', `created: ${day}`, 'summary: ', '---', `# ${zh ? '第一篇笔记' : 'First note'}`, '',
         `## ${zh ? '核心结论' : 'Key takeaway'}`, '',
         `## ${zh ? '展开' : 'Details'}`, '',
         `## ${zh ? '关联' : 'Links'}`, ''].join('\n'),
     },
     tasks: {
       path: 'inbox/tasks',
-      body: ['---', 'type: tasks', `created: ${day}`, `summary: ${zh ? '通用待办清单。' : 'General task list.'}`, '---', `# ${zh ? '待办' : 'Tasks'}`, '',
+      body: ['---', 'type: tasks', `created: ${day}`, 'summary: ', '---', `# ${zh ? '待办' : 'Tasks'}`, '',
         `## ${zh ? '待办' : 'Tasks'}`, '',
         `## ${zh ? '等待与搁置' : 'Waiting / someday'}`, ''].join('\n'),
     },
     person: {
       path: 'people/start',
-      body: ['---', 'type: person', `created: ${day}`, `summary: ${zh ? '角色与合作关系一句话。' : 'Role and relationship in one line.'}`, '---', `# ${zh ? '人物记录' : 'People'}`, '',
+      body: ['---', 'type: person', `created: ${day}`, 'summary: ', '---', `# ${zh ? '人物记录' : 'People'}`, '',
         `## ${zh ? '基本信息' : 'Basics'}`, '',
         `## ${zh ? '最近互动' : 'Recent contact'}`, '',
         `## ${zh ? '关注与协作' : 'Interests & collaboration'}`, '',
@@ -60,7 +60,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
     },
     paper: {
       path: 'knowledge/papers/start',
-      body: ['---', 'type: paper', `created: ${day}`, `summary: ${zh ? '一句话核心贡献。' : 'One-line core contribution.'}`, '---', `# ${zh ? '论文笔记' : 'Paper notes'}`, '',
+      body: ['---', 'type: paper', `created: ${day}`, 'summary: ', '---', `# ${zh ? '论文笔记' : 'Paper notes'}`, '',
         `## ${zh ? '一句话摘要' : 'One-line summary'}`, '',
         `## ${zh ? '元数据' : 'Metadata'}`, '',
         `## ${zh ? '笔记' : 'Notes'}`, '',

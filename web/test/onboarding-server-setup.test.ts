@@ -1,0 +1,314 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { fileURLToPath } from 'node:url'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { build, type Plugin } from 'esbuild'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webRoot = resolve(here, '..')
+
+const makeViteShimPlugin = (): Plugin => ({
+  name: 'vite-shim',
+  setup(b) {
+    b.onResolve({ filter: /\.(css|png|jpg|jpeg|webp|woff2?)$/ }, (args) => ({ path: args.path, namespace: 'empty-asset' }))
+    b.onLoad({ filter: /.*/, namespace: 'empty-asset' }, () => ({ contents: 'export default ""', loader: 'js' }))
+    b.onResolve({ filter: /\?raw$/ }, (args) => ({
+      path: resolve(args.resolveDir, args.path.replace(/\?raw$/, '')),
+      namespace: 'raw-text',
+    }))
+    b.onLoad({ filter: /.*/, namespace: 'raw-text' }, (args) => ({
+      contents: readFileSync(args.path, 'utf8'),
+      loader: 'text',
+    }))
+    b.onLoad({ filter: /src\/lib\/i18n\.tsx$/ }, (args) => {
+      const zhNames = readdirSync(resolve(webRoot, 'src/i18n/zh')).filter((f) => f.endsWith('.ts'))
+      const enNames = readdirSync(resolve(webRoot, 'src/i18n/en')).filter((f) => f.endsWith('.ts'))
+      const imports = [
+        ...zhNames.map((f, i) => `import zh_${i} from '../i18n/zh/${f}'`),
+        ...enNames.map((f, i) => `import en_${i} from '../i18n/en/${f}'`),
+      ].join('\n')
+      const zhObj = `{ ${zhNames.map((f, i) => `'${f}': zh_${i}`).join(', ')} }`
+      const enObj = `{ ${enNames.map((f, i) => `'${f}': en_${i}`).join(', ')} }`
+      const src = readFileSync(args.path, 'utf8')
+        .replace(/import\.meta\.glob\(['"]\.\.\/i18n\/zh\/\*\.ts['"][^)]*\)/, zhObj)
+        .replace(/import\.meta\.glob\(['"]\.\.\/i18n\/en\/\*\.ts['"][^)]*\)/, enObj)
+      return { contents: `${imports}\n${src}`, loader: 'tsx' }
+    })
+    b.onLoad({ filter: /src\/lib\/pagePreload\.ts$/ }, (args) => ({
+      contents: readFileSync(args.path, 'utf8').replace(/import\.meta\.glob\([^)]*\)/g, '{}'),
+      loader: 'ts',
+    }))
+    b.onLoad({ filter: /src\/lib\/store\.tsx$/ }, () => ({
+      contents: `
+        let currentLang = 'zh'
+        export const __setTestLang = (l) => { currentLang = l }
+        export const useStore = () => ({
+          lang: currentLang,
+          setLang: (l) => { currentLang = l },
+          theme: 'light',
+          setTheme: () => {},
+          accent: 'blue',
+          setAccent: () => {},
+          toast: () => {},
+        })
+      `,
+      loader: 'js',
+    }))
+  },
+})
+
+const cjsBanner = `import { createRequire as __aaCreateRequire } from 'node:module'; const require = __aaCreateRequire(${JSON.stringify('file://' + resolve(webRoot, 'package.json'))});`
+
+function ensureDomStubs(desktop: boolean) {
+  const g = globalThis as unknown as Record<string, unknown>
+  const fakeWindow = {
+    location: { protocol: 'https:', origin: 'https://app.example.test', href: 'https://app.example.test/', hash: '' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {} }),
+    ...(desktop
+      ? {
+          aaSetup: {
+            status: async () => ({ ok: true, value: { sshKeys: ['~/.ssh/id_ed25519'], sshHosts: [] } }),
+            startLocal: async () => ({ ok: true, value: { hub: { url: 'http://127.0.0.1:8787', token: 't' } } }),
+            connectRemote: async () => ({ ok: true, value: { hub: { url: 'https://hub.example.test', token: 't' } } }),
+            scanAgents: async () => ({ ok: true, value: [] }),
+            configureModel: async () => ({ ok: true, value: { latencyMs: 10 } }),
+            openAssistant: async () => ({ ok: true, value: { hub: { url: 'http://127.0.0.1:8787', token: 't' }, sessionId: 's1' } }),
+            enableAgents: async () => ({ ok: true, value: {} }),
+            disconnectAgent: async () => ({ ok: true, value: {} }),
+            joinRemote: async () => ({ ok: true, value: { hub: { url: 'https://hub.example.test', token: 't' }, deviceId: 'd1' } }),
+            probeServer: async () => ({ ok: true, value: {} }),
+            provisionServer: async () => ({ ok: true, value: { ok: true, url: 'https://hub.example.test', deviceCode: 'A', clientCode: 'B' } }),
+            pickSshKeyFile: async () => ({ ok: true, value: { canceled: true } }),
+            onProvisionProgress: () => () => {},
+          },
+        }
+      : {}),
+  }
+  g.window = fakeWindow
+  g.document = { documentElement: { dataset: {}, style: { setProperty: () => {} } } }
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { userAgent: 'Mozilla/5.0 (Macintosh)', language: 'zh-CN', languages: ['zh-CN'], clipboard: undefined },
+    configurable: true,
+  })
+  const storage = new Map<string, string>()
+  g.localStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+    removeItem: (k: string) => { storage.delete(k) },
+    clear: () => { storage.clear() },
+  }
+}
+
+let cachedBundle: Promise<any> | null = null
+function loadBundle() {
+  if (!cachedBundle) cachedBundle = _loadBundle()
+  return cachedBundle
+}
+async function _loadBundle() {
+  ensureDomStubs(true)
+  const out = await build({
+    stdin: {
+      contents: `
+        import React from 'react'
+        import { renderToStaticMarkup } from 'react-dom/server'
+        import { __setTestLang } from './src/lib/store'
+        import { I18nProvider } from './src/lib/i18n'
+        import { setPrefs } from './src/pages/settings/prefs'
+        import { ServerSetupGuide } from './src/pages/settings/ServerSetupGuide'
+        import { AgentSetupChat, buildBundledDshPrompt, buildExternalAgentPrompt, getInstallFailureSuggestions } from './src/pages/settings/AgentSetupChat'
+        import Onboarding from './src/pages/settings/Onboarding'
+        import { MobileOnboarding } from './src/pages/settings/MobileOnboarding'
+        import { checkServer } from './src/lib/setup'
+        import { parseConnectionCode, exchangeConnectionCode } from './src/lib/api/join'
+        import zhFirst from './src/i18n/zh/firstRun'
+        import enFirst from './src/i18n/en/firstRun'
+        import zhSettings from './src/i18n/zh/settings'
+        import enSettings from './src/i18n/en/settings'
+        import zhLive from './src/i18n/zh/live'
+        import enLive from './src/i18n/en/live'
+        export {
+          React,
+          renderToStaticMarkup,
+          __setTestLang,
+          I18nProvider,
+          setPrefs,
+          ServerSetupGuide,
+          AgentSetupChat,
+          buildBundledDshPrompt,
+          buildExternalAgentPrompt,
+          getInstallFailureSuggestions,
+          Onboarding,
+          MobileOnboarding,
+          checkServer,
+          parseConnectionCode,
+          exchangeConnectionCode,
+        }
+        export const zh = { ...zhFirst, ...zhSettings, ...zhLive }
+        export const en = { ...enFirst, ...enSettings, ...enLive }
+      `,
+      resolveDir: webRoot,
+      loader: 'tsx',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+    jsx: 'automatic',
+    logLevel: 'silent',
+    define: { 'import.meta.env': '{}' },
+    banner: { js: cjsBanner },
+    plugins: [makeViteShimPlugin()],
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0]!.text).toString('base64'))
+}
+
+test('Agent prompts never leak passwords/keys and all failure suggestion keys exist in zh and en', async () => {
+  const mod = await loadBundle()
+
+  for (const lang of ['zh', 'en'] as const) {
+    const p1 = mod.buildBundledDshPrompt(lang, {
+      host: '203.0.113.10',
+      user: 'ubuntu',
+      port: '2222',
+      keyPath: '',
+      domain: 'hub.example.test',
+      authMode: 'password',
+      error: 'E_SSH_AUTH',
+    })
+    assert.ok(p1.includes('203.0.113.10'))
+    assert.ok(p1.includes('ubuntu'))
+    assert.ok(p1.includes('2222'))
+    assert.ok(p1.includes('hub.example.test'))
+    assert.ok(!p1.includes('PRIVATE KEY'))
+
+    const p2 = mod.buildExternalAgentPrompt(lang, {
+      host: '203.0.113.10',
+      user: 'root',
+      port: '22',
+      keyPath: '~/.ssh/id_ed25519',
+      domain: '',
+      authMode: 'keyPaste',
+    })
+    assert.ok(p2.includes('203.0.113.10'))
+    assert.ok(!p2.includes('id_ed25519'))
+    assert.ok(!p2.includes('BEGIN OPENSSH PRIVATE KEY'))
+  }
+
+  const codes = [
+    'E_SSH_AUTH', 'E_SSH_KEY_PUBLIC', 'E_SSH_KEY_PPK', 'E_SSH_KEY_PERMS',
+    'E_SSH_KEY_FORMAT', 'E_SSH_KEY_MISSING', 'E_SSH_HOST_KEY_CHANGED',
+    'E_SSH_SUDO', 'E_SSH_UNREACHABLE', 'E_SSH_TIMEOUT',
+    'E_INSTALL_DOWNLOAD', 'E_INSTALL_HEALTH', 'E_INSTALL_NO_CARD', 'E_UNKNOWN',
+  ]
+  for (const code of codes) {
+    const keys: string[] = mod.getInstallFailureSuggestions(code)
+    assert.ok(keys.length >= 1, `Expected suggestions for ${code}`)
+    for (const k of keys) {
+      assert.ok(mod.zh[k] && mod.zh[k].trim().length > 0, `Missing zh key: ${k}`)
+      assert.ok(mod.en[k] && mod.en[k].trim().length > 0, `Missing en key: ${k}`)
+    }
+  }
+})
+
+test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly in zh and en with zero raw keys', async () => {
+  const mod = await loadBundle()
+  const rawKeyPattern = /\b(first\.scenario\.|serverGuide\.|serverSetup\.|live\.err\.|setup\.agentSetup\.)/
+  const renderWithProviders = (lang: 'zh' | 'en', node: unknown) => {
+    mod.__setTestLang(lang)
+    return mod.renderToStaticMarkup(
+      mod.React.createElement(mod.I18nProvider, { lang }, node),
+    )
+  }
+
+  for (const lang of ['zh', 'en'] as const) {
+    // Desktop ServerSetupGuide & AgentSetupChat
+    ensureDomStubs(true)
+    const guideHtml = renderWithProviders(lang, mod.React.createElement(mod.ServerSetupGuide, { defaultOpen: true }))
+    assert.ok(!rawKeyPattern.test(guideHtml), `Untranslated key in ServerSetupGuide (${lang})`)
+    assert.ok(guideHtml.includes('.pem'))
+
+    const agentHtml = renderWithProviders(lang, mod.React.createElement(mod.AgentSetupChat, {}))
+    assert.ok(!rawKeyPattern.test(agentHtml), `Untranslated key in AgentSetupChat (${lang})`)
+    assert.ok(agentHtml.includes(lang === 'zh' ? 'SSH 密码' : 'SSH password'))
+    assert.ok(agentHtml.includes(lang === 'zh' ? '私钥文件' : 'Private key file'))
+    assert.ok(agentHtml.includes(lang === 'zh' ? '粘贴私钥' : 'Paste private key'))
+    assert.ok(agentHtml.includes(lang === 'zh' ? '探测服务器' : 'Probe server'))
+
+    // Desktop Onboarding directly on step 2 (connect) shows all 3 scenario cards
+    mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 2, mode: 'remote', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
+    const onbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
+    assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Onboarding (${lang})`)
+    assert.ok(onbHtml.includes(lang === 'zh' ? '我有服务器，还没装服务端' : 'I have a server, not installed yet'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '我有服务器，已经装好了' : 'Server is already installed'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '我想先在本机试试' : 'Try locally on this computer'))
+
+    // Mobile Onboarding view
+    ensureDomStubs(false)
+    const mobileHtml = renderWithProviders(lang, mod.React.createElement(mod.MobileOnboarding, { go: () => {} }))
+    assert.ok(!rawKeyPattern.test(mobileHtml), `Untranslated key in MobileOnboarding (${lang})`)
+    assert.ok(mobileHtml.includes(lang === 'zh' ? '去哪找连接码' : 'Where to find the code'))
+  }
+})
+
+test('Path 2 (web/mobile already-installed server): connection code exchange + checkServer verifies latency, devices, docs', async (t) => {
+  const mod = await loadBundle()
+  ensureDomStubs(false)
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => { body += String(c) })
+    req.on('end', () => {
+      const send = (status: number, obj: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      }
+      if (req.url === '/healthz') return send(200, { ok: true })
+      if (req.url === '/api/v1/join' && req.method === 'POST') {
+        const parsed = JSON.parse(body || '{}')
+        if (parsed.code === 'MOB1-9999') {
+          return send(200, {
+            role: 'client',
+            deviceId: 'phone-01',
+            deviceToken: 'client-token-verified-abc123456',
+            scope: 'full',
+          })
+        }
+        return send(401, { error: { code: 'E_PAIRING_INVALID' } })
+      }
+      if (req.headers.authorization !== 'Bearer client-token-verified-abc123456') {
+        return send(401, { error: { code: 'E_UNAUTHORIZED' } })
+      }
+      if (req.url === '/api/v1/devices') return send(200, { devices: [{ id: 'mac-01' }, { id: 'phone-01' }] })
+      if (req.url === '/api/v1/docs' || req.url?.startsWith('/api/v1/docs?')) {
+        return send(200, {
+          docs: [
+            { path: 'system/home', revision: 1, lang: 'zh', updated_at: Date.now() },
+            { path: 'daily/2026-12-02', revision: 1, lang: 'zh', updated_at: Date.now() },
+          ],
+          nextCursor: null,
+        })
+      }
+      if (req.url === '/api/v1/docs/approvals') return send(200, { token: 'ok', expiresAt: Date.now() + 60000 })
+      send(404, { error: { code: 'E_NOT_FOUND' } })
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
+
+  const parsed = mod.parseConnectionCode(`${baseUrl}|MOB1-9999`)
+  assert.ok(parsed)
+  const joined = await mod.exchangeConnectionCode(parsed, { deviceName: 'Test Phone', appVersion: '1.1' })
+  assert.equal(joined.role, 'client')
+
+  const checked = await mod.checkServer({ url: parsed.url, token: joined.clientToken ?? joined.deviceToken })
+  assert.equal(checked.devices, 2)
+  assert.equal(checked.documents, 2)
+  assert.ok(checked.latencyMs >= 1)
+})

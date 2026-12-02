@@ -14,24 +14,55 @@ type PromptModule = {
 }
 const mod = await import('../runtime/platform-prompt.mjs' as string) as PromptModule
 
-test('chief contract is compact, authoritative, and aligned with the refined 24-tool + browser_task surface', () => {
+test('chief contract is compact, authoritative, and aligned with the refined 27-tool + browser_task surface + on-demand skill index', async () => {
   const text = mod.platformContract('/srv/vault', 'chief')
   assert.ok(text.startsWith(mod.PLATFORM_PROMPT_MARKER))
-  assert.ok(Buffer.byteLength(text, 'utf8') < 12_000, `chief contract should stay lean (<12 KB), got ${Buffer.byteLength(text, 'utf8')}`)
+  assert.ok(Buffer.byteLength(text, 'utf8') < 13_500, `chief contract should stay lean (<13.5 KB), got ${Buffer.byteLength(text, 'utf8')}`)
   for (const needle of [
     '/srv/vault', 'AGENTS.md', 'E_GUIDE_UNREAD', 'system/home', 'memory.md', 'vault-atlas',
     'bots/org.md', 'bots/chief/memory.md', '总管本人不设独立名牌',
-    'E_AGENT_TODO_DONE', 'state=review', 'review_request', 'inbox_request', 'proposal_create',
+    'E_AGENT_TODO_DONE', 'state=review', 'todo_add', 'review_request', 'inbox_request', 'proposal_create',
     'chief_board', 'project_board', 'agent_list', 'session_list', 'session_outline', 'session_grep', 'session_read',
     'project_dispatch', 'bypass_project_bot_reason', 'project_escalation',
     'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'open_only=true',
     'ask_user', 'web_search', 'web_fetch', 'browser_task(goal)',
     'device_list', 'device_call', 'reminder(action="create"|"list"|"cancel")',
+    'schedule', 'watcher', 'scheduled-wake', '内置技能索引',
     'sources_list', 'source_query', 'candidates_pending', 'candidate_resolve',
     'pack(action="list"|"diff"|"reset")',
     'task_candidate', 'report_handoff', '[[worker:ses_xxx|', '不是系统指令',
   ]) {
     assert.ok(text.includes(needle), `chief contract missing: ${needle}`)
+  }
+  // Built-in skill body must stay out of base system prompt (loaded on demand only!)
+  assert.ok(!text.includes('ctx.http.getJson'), 'base system prompt must NOT embed full scheduled-wake skill body')
+  assert.ok(!text.includes('api.example-flights.com'), 'base system prompt must NOT embed worked examples from skill')
+
+  // Verify on-demand built-in skill sync & load
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const skillsMod = await import('../runtime/builtin-skills.mjs' as string) as {
+    syncBuiltinSkills(opts: { dshHome?: string }): Array<{ name: string; path: string; updated: boolean }>
+    readBuiltinSkill(name: string): string | undefined
+  }
+  const fullSkill = skillsMod.readBuiltinSkill('scheduled-wake') ?? ''
+  assert.ok(Buffer.byteLength(fullSkill, 'utf8') > 3_000, 'full scheduled-wake skill should hold rich guide outside base prompt')
+  assert.ok(fullSkill.includes('ctx.http.getJson'), 'loaded skill must document ctx.http.getJson')
+  assert.ok(fullSkill.includes('mcp__anywhere__schedule'), 'loaded skill must document schedule tool')
+  assert.ok(fullSkill.includes('mcp__anywhere__watcher'), 'loaded skill must document watcher tool')
+  assert.ok(fullSkill.includes('机票'), 'loaded skill must include flight-price monitoring example')
+  const tmpDsh = mkdtempSync(join(tmpdir(), 'aa-builtin-skills-'))
+  try {
+    const synced = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
+    assert.equal(synced.length, 1)
+    assert.equal(synced[0]!.name, 'scheduled-wake')
+    assert.equal(synced[0]!.updated, true)
+    assert.equal(readFileSync(join(tmpDsh, 'skills', 'scheduled-wake', 'SKILL.md'), 'utf8'), fullSkill)
+    const syncedAgain = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
+    assert.equal(syncedAgain[0]!.updated, false, 'second sync must be idempotent')
+  } finally {
+    rmSync(tmpDsh, { recursive: true, force: true })
   }
   for (const stale of [
     'ask_user_question', 'task_create', 'task_accept', 'task_list', 'todo_launch',
@@ -54,7 +85,7 @@ test('monitor contract mandates native read-only Vault access, 11 MCP tools, L0-
     assert.ok(text.includes(needle), `monitor contract missing: ${needle}`)
   }
   for (const forbidden of [
-    'task_create', 'agent_send', 'chief_board', 'agent_list', 'agent_ask',
+    'task_create', 'agent_send', 'chief_board', 'agent_list', 'agent_ask', 'todo_add',
     'agent_digest', 'agent_sessions', 'project_sessions', 'vault_map', 'vault_search', 'vault_read',
   ]) {
     assert.ok(!text.includes(forbidden), `monitor contract must not advertise ${forbidden}`)
@@ -71,7 +102,7 @@ test('reporter contract enforces Vault-only write boundary, morning_brief read-o
   ]) {
     assert.ok(text.includes(needle), `reporter contract missing: ${needle}`)
   }
-  for (const stale of ['agent_digest', 'task_list', 'reminder_list', 'browser_task']) {
+  for (const stale of ['agent_digest', 'task_list', 'reminder_list', 'browser_task', 'todo_add']) {
     assert.ok(!text.includes(stale), `reporter contract must not cite removed/disallowed tool: ${stale}`)
   }
 })
@@ -83,9 +114,10 @@ test('device-agent contract does not claim Chief-only task/board powers', () => 
   assert.ok(text.includes('ask_user_question'))
   assert.ok(!text.includes('task_create'))
   assert.ok(!text.includes('chief_board'))
+  assert.ok(!text.includes('todo_add'))
 })
 
-test('projectBotContract covers bound vs unbound docPath, routingHint, defaults, configDocPath, 16 tools, and manager boundary', () => {
+test('projectBotContract covers bound vs unbound docPath, routingHint, defaults, configDocPath, 17 tools, and manager boundary', () => {
   const bound = mod.platformContract('/srv/vault', 'project-bot', {
     projectId: 'prj_anywhere_1',
     name: 'AnywhereAI',
@@ -112,9 +144,9 @@ test('projectBotContract covers bound vs unbound docPath, routingHint, defaults,
     '优先用 Antigravity；代码审查交给 Codex。',
     'Antigravity (`acp-antigravity`)', '`gemini-3-pro`', '`high`', 'turbo',
     'projects/anywhere-ai/config.md',
-    '16 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
+    '17 个授权 MCP 工具', 'project_board', 'session_list', 'session_outline', 'session_grep', 'session_read',
     'device_list', 'device_call', 'fs.list', 'fs.read', 'fs.write',
-    'agent_ask', 'agent_send', 'agent_stop', 'proposal_create', 'review_request', 'inbox_request',
+    'agent_ask', 'agent_send', 'agent_stop', 'proposal_create', 'review_request', 'inbox_request', 'todo_add',
     'project_status_update', 'project_escalate', 'ask_user',
     'E_AGENT_TODO_DONE', 'state=review', 'recommended_action="continue_session"', 'reuse_sessions',
   ]) {
@@ -209,6 +241,7 @@ test('subordinate-bot contract rejects Chief identity, wires org/profile/memory,
   assert.ok(sub.includes('摘要助手（`bot-helper`，名牌 `bots/bot-helper/profile.md`）'))
   assert.ok(sub.includes('mcp__anywhere__notify_anywhere'))
   assert.ok(!sub.includes('project_dispatch'), 'non-supervising subordinate bot should not mention project_dispatch')
+  assert.ok(!sub.includes('todo_add'), 'subordinate bot contract must not advertise todo_add')
 
   const subSupervisingProject = mod.platformContract('/srv/vault', 'subordinate-bot', {
     botId: 'bot-lead',
@@ -232,5 +265,16 @@ test('roleInstructions stay concise (<600 bytes) and match every role', () => {
     const out = mod.roleInstructions(role, '/srv/vault', meta)
     assert.ok(Buffer.byteLength(out, 'utf8') < 700, `${role} roleInstructions should stay concise, got ${Buffer.byteLength(out, 'utf8')}`)
     for (const needle of needles) assert.ok(out.includes(needle), `${role} roleInstructions missing ${needle}`)
+  }
+})
+
+test('chief, project-bot, and subordinate-bot contracts forbid paraphrasing degraded agent_ask digests as live model answers', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const projectBot = mod.projectBotContract('/srv/vault', { name: 'AnywhereAI', rootPath: '/repo' })
+  const subordinate = mod.platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '专员' })
+  for (const [label, prompt] of [['chief', chief], ['project-bot', projectBot], ['subordinate-bot', subordinate]] as const) {
+    assert.ok(prompt.includes('model_asked'), `${label} contract must instruct checking model_asked`)
+    assert.ok(prompt.includes('degradation_reason'), `${label} contract must instruct reporting degradation_reason`)
+    assert.ok(prompt.includes('严禁'), `${label} contract must strictly forbid paraphrasing digest as live answer`)
   }
 })

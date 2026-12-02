@@ -14,12 +14,34 @@
  *  - Backlog overflow closes the connection (`closing: slow_consumer`); we just reconnect.
  *  - One bad consumer cannot block the hub: this client keeps a bounded parse cost.
  */
-import { getHub, onHubChange, type HubConfig } from './hub'
+import { getHub, hubKey, onHubChange, type HubConfig } from './hub'
 import { hubClient } from './index'
 import { ApiError, AUTH_CODES, backoffMs, isApiError } from './client'
 import { openFetchSse, type SseSource } from './stream'
 import { loadProtocol, type Protocol, type StreamMsg } from './protocol'
 import { onNativeAppState } from '../native'
+
+const CURSOR_STORAGE_PREFIX = 'aa.sse-cursor.v1:'
+const VALID_CURSOR_RE = /^(0|[1-9][0-9]{0,15})$/
+/** Keep the SSE mux alive briefly after backgrounding so quick app switches (<15s) don't drop live updates, then release the socket to save battery. */
+const BACKGROUND_PAUSE_GRACE_MS = 15_000
+
+function readPersistedCursor(hub: HubConfig | null): string | null {
+  if (!hub || typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(CURSOR_STORAGE_PREFIX + hubKey(hub))?.trim() ?? ''
+    return VALID_CURSOR_RE.test(raw) ? raw : null
+  } catch { return null }
+}
+
+function writePersistedCursor(hub: HubConfig | null, cursor: string | null): void {
+  if (!hub || typeof localStorage === 'undefined') return
+  try {
+    const key = CURSOR_STORAGE_PREFIX + hubKey(hub)
+    if (cursor && VALID_CURSOR_RE.test(cursor)) localStorage.setItem(key, cursor)
+    else localStorage.removeItem(key)
+  } catch { /* quota / private mode */ }
+}
 
 export type ClientStreamState = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'auth'
 
@@ -132,6 +154,8 @@ export class ClientEventStream {
   private hub: HubConfig | null = null
   private lastEventId: string | null = null
   private connectStartedAt = 0
+  private connectUsedCursor = false
+  private resetInCurrentSession = false
 
   constructor(opts?: { openSse?: typeof openFetchSse; connectTimeoutMs?: number; staleTimeoutMs?: number }) {
     this.openSse = opts?.openSse ?? openFetchSse
@@ -141,6 +165,16 @@ export class ClientEventStream {
 
   /** Current replay cursor (`Last-Event-ID`). */
   get cursor(): string | null { return this.lastEventId }
+
+  /** True when the current/latest connection replayed from a valid `?after=<cursor>` without hitting a `reset` gap. */
+  get lastConnectUsedCursor(): boolean { return this.connectUsedCursor && !this.resetInCurrentSession }
+
+  private setCursor(next: string | null): void {
+    const clean = next && VALID_CURSOR_RE.test(next) ? next : null
+    if (this.lastEventId === clean) return
+    this.lastEventId = clean
+    writePersistedCursor(this.hub, clean)
+  }
 
   /* ---------------- lifecycle ---------------- */
 
@@ -301,10 +335,15 @@ export class ClientEventStream {
     this.setState(this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting')
     let url = ''
     let token = ''
-    const cursor = this.lastEventId && /^(0|[1-9][0-9]{0,15})$/.test(this.lastEventId) ? this.lastEventId : undefined
     try {
       this.hub = getHub()
       if (!this.hub) { this.stopped = true; this.setState('idle'); return }
+      if (this.lastEventId === null) {
+        this.lastEventId = readPersistedCursor(this.hub)
+      }
+      const cursor = this.lastEventId && VALID_CURSOR_RE.test(this.lastEventId) ? this.lastEventId : undefined
+      this.connectUsedCursor = cursor !== undefined
+      this.resetInCurrentSession = false
       token = hubClient.connection().token
       // Pass replay cursor via `?after=` instead of `Last-Event-ID` header: cross-origin WebViews (Capacitor/Electron)
       // would otherwise fail CORS preflight against servers whose Access-Control-Allow-Headers lacks `last-event-id`.
@@ -325,10 +364,13 @@ export class ClientEventStream {
     })
     if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
     if (!h.ok) {
-      if (h.status === 400 && cursor) this.lastEventId = null
+      if (h.status === 400 && this.connectUsedCursor) this.setCursor(null)
       const auth = h.status === 401 || h.status === 403
       this.fail(auth ? new ApiError('E_UNAUTHENTICATED', 'the hub rejected the client token', h.status) : undefined, h.status)
       return
+    }
+    if (!this.connectUsedCursor && h.cursor && VALID_CURSOR_RE.test(h.cursor)) {
+      this.setCursor(h.cursor)
     }
     const source = h.source
     this.source = source
@@ -352,7 +394,7 @@ export class ClientEventStream {
   private async handle(type: string, data: string | undefined, lastEventId?: string): Promise<void> {
     this.touch(this.epoch)
     const cleanId = lastEventId?.trim()
-    if (cleanId) this.lastEventId = cleanId
+    if (cleanId) this.setCursor(cleanId)
     let raw: unknown
     try { raw = JSON.parse(data ?? '') } catch { this.invalid++; return }
     const proto = await this.protocol()
@@ -411,13 +453,15 @@ export class ClientEventStream {
     }
     if (msg.type === 'subscribed') return
     if (msg.type === 'snapshot_required') {
+      this.resetInCurrentSession = true
       this.emitReset(msg.asOfSeq)
       return
     }
     const sessionId = sessionIdOf(msg)
     if (!sessionId) {
       if (msg.type === 'reset') {
-        this.lastEventId = msg.resetSeq > 0 ? String(msg.resetSeq) : null
+        this.resetInCurrentSession = true
+        this.setCursor(msg.resetSeq > 0 ? String(msg.resetSeq) : null)
         this.emitReset(msg.resetSeq)
       }
       void type
@@ -448,13 +492,40 @@ let visibilityBound = false
 function bindVisibility(): void {
   if (visibilityBound || typeof document === 'undefined') return
   visibilityBound = true
-  const on = (): void => { if (document.visibilityState === 'hidden') singleton?.pause(); else singleton?.resume() }
+  let bgTimer: ReturnType<typeof setTimeout> | null = null
+  const schedulePause = (): void => {
+    if (bgTimer !== null) return
+    bgTimer = setTimeout(() => {
+      bgTimer = null
+      singleton?.pause()
+    }, BACKGROUND_PAUSE_GRACE_MS)
+  }
+  const resumeNow = (): void => {
+    if (bgTimer !== null) {
+      clearTimeout(bgTimer)
+      bgTimer = null
+    }
+    singleton?.resume()
+  }
+  const on = (): void => { if (document.visibilityState === 'hidden') schedulePause(); else resumeNow() }
   document.addEventListener('visibilitychange', on)
   if (typeof window !== 'undefined') {
-    window.addEventListener('online', () => singleton?.kick())
-    window.addEventListener('focus', () => singleton?.resume())
+    window.addEventListener('online', () => {
+      if (bgTimer !== null) { clearTimeout(bgTimer); bgTimer = null }
+      singleton?.kick()
+    })
+    window.addEventListener('focus', resumeNow)
+    window.addEventListener('pageshow', resumeNow)
   }
-  onNativeAppState((active) => { if (active) singleton?.resume(); else singleton?.pause() })
+  onNativeAppState((active) => { if (active) resumeNow(); else schedulePause() })
+  // PWA Service Worker push notification wakeup: immediately sync deltas when a push arrives for an open window.
+  const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
+  if (sw && typeof sw.addEventListener === 'function') {
+    sw.addEventListener('message', (ev: MessageEvent) => {
+      const data = ev.data as { type?: string } | null
+      if (data?.type === 'aa:sync') resumeNow()
+    })
+  }
   // Android Chromium WebView: `navigator.connection` fires `change` on Wi-Fi <-> 5G and VPN toggles even when `online` does not.
   const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined
   if (conn && typeof conn.addEventListener === 'function') {

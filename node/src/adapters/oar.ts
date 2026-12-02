@@ -15,12 +15,6 @@ import { fromOarRecord, type OarRecord } from '@anywhereai/protocol/oar'
 import * as oar from '@botiverse/oar'
 import { scriptedRuntime } from '@botiverse/oar/testing'
 import { DraftEmitter } from './emitter.ts'
-import {
-  detectBackgroundTaskStopCall,
-  detectBackgroundToolLaunch,
-  extractBackgroundTaskIdFromResult,
-  type BackgroundToolHint,
-} from './background-helpers.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, LocalAttachment } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
@@ -51,11 +45,8 @@ class OarSession implements AdapterSession {
   private readonly install: oar.AvailableInstallation | undefined
   private readonly opts: OpenOptions
   readonly pending = new Map<string, PendingReq>()
+  /** Live background tasks declared authoritatively by OAR's record stream (`task_started` / `task_updated` / `task_ended`). */
   private readonly bgTasks = new Set<string>()
-  private readonly toolNamesByCallId = new Map<string, string>()
-  private readonly pendingBgTools = new Map<string, BackgroundToolHint>()
-  private readonly pendingStopTools = new Map<string, string>()
-  private readonly toolCallToTaskId = new Map<string, string>()
   /** requestId → native request body / automatic answer / original action, fed into the record mapper. */
   private readonly appRequests = new Map<string, { type: string; native: unknown }>()
   private readonly appAnswers = new Map<string, unknown>()
@@ -93,42 +84,8 @@ class OarSession implements AdapterSession {
     for (const draft of drafts) {
       if (draft.kind === 'app_request') this.pending.set(draft.requestId, { type: draft.type, native: this.appRequests.get(draft.requestId)?.native })
       else if (draft.kind === 'app_answered' || draft.kind === 'app_request_cancelled') this.pending.delete(draft.requestId)
-      else if (draft.kind === 'tool_call_started') {
-        const toolName = String(draft.toolName ?? draft.tool ?? '')
-        if (toolName) {
-          if (this.toolNamesByCallId.size >= 512) this.toolNamesByCallId.delete(this.toolNamesByCallId.keys().next().value!)
-          this.toolNamesByCallId.set(draft.callId, toolName)
-        }
-        const hint = detectBackgroundToolLaunch(draft.callId, toolName, draft.input)
-        if (hint) {
-          if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
-          this.pendingBgTools.set(draft.callId, hint)
-        }
-        const stopTarget = detectBackgroundTaskStopCall(toolName, draft.input)
-        if (stopTarget) this.pendingStopTools.set(draft.callId, stopTarget)
-      } else if (draft.kind === 'tool_call_input') {
-        const prev = this.pendingBgTools.get(draft.callId)
-        const toolName = prev?.tool ?? this.toolNamesByCallId.get(draft.callId) ?? ''
-        if (toolName) {
-          const refined = detectBackgroundToolLaunch(draft.callId, toolName, draft.input)
-          if (refined) {
-            if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
-            this.pendingBgTools.set(draft.callId, refined)
-          }
-          const stopTarget = detectBackgroundTaskStopCall(toolName, draft.input)
-          if (stopTarget) this.pendingStopTools.set(draft.callId, stopTarget)
-        }
-      } else if (draft.kind === 'task_started') {
-        const tcId = (draft as { toolCallId?: string }).toolCallId
-        const priorTaskId = tcId ? this.toolCallToTaskId.get(tcId) : undefined
-        const pendingHint = tcId ? this.pendingBgTools.get(tcId) : undefined
-        if (tcId) this.pendingBgTools.delete(tcId)
-        if (priorTaskId && priorTaskId !== draft.taskId) {
-          this.bgTasks.delete(priorTaskId)
-          this.emitter.emit({ kind: 'task_ended', taskId: priorTaskId, status: 'stopped', summary: `superseded by ${draft.taskId}` })
-        }
-        if (tcId) this.toolCallToTaskId.set(tcId, draft.taskId)
-        if (isBackgroundTaskSignal(draft) || pendingHint) this.bgTasks.add(draft.taskId)
+      else if (draft.kind === 'task_started') {
+        if (isBackgroundTaskSignal(draft)) this.bgTasks.add(draft.taskId)
       } else if (draft.kind === 'task_updated') {
         if (isTerminalTaskStatus(draft.status)) this.bgTasks.delete(draft.taskId)
         else if (isBackgroundTaskSignal(draft)) this.bgTasks.add(draft.taskId)
@@ -137,46 +94,9 @@ class OarSession implements AdapterSession {
       } else if (draft.kind === 'exited') {
         this.pending.clear()
         this.bgTasks.clear()
-        this.toolNamesByCallId.clear()
-        this.pendingBgTools.clear()
-        this.pendingStopTools.clear()
-        this.toolCallToTaskId.clear()
       } else if (draft.kind === 'model') this.model = draft.model
       else if (draft.kind === 'effort') this.effort = draft.effort
       this.emitter.emit(draft)
-      if (draft.kind === 'tool_call_ended') {
-        const callId = draft.callId
-        this.toolNamesByCallId.delete(callId)
-        const failed = draft.result === 'failed'
-        const bgHint = this.pendingBgTools.get(callId)
-        if (failed) {
-          this.pendingBgTools.delete(callId)
-        } else if (bgHint && !this.toolCallToTaskId.has(callId)) {
-          const outText = (draft.content ?? []).map((p) => (p.type === 'text' ? p.text : '')).filter(Boolean).join('\n')
-          const resolvedId = extractBackgroundTaskIdFromResult(undefined, outText) ?? callId
-          if (!this.bgTasks.has(resolvedId)) {
-            this.bgTasks.add(resolvedId)
-            this.toolCallToTaskId.set(callId, resolvedId)
-            this.emitter.emit({
-              kind: 'task_started',
-              taskId: resolvedId,
-              taskType: bgHint.taskType,
-              ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
-              ...(bgHint.description ? { description: bgHint.description } : {}),
-              toolCallId: callId,
-              background: true,
-              ...(bgHint.persistent ? { persistent: true } : {}),
-              stoppable: false,
-            })
-          }
-        }
-        const stopTarget = this.pendingStopTools.get(callId)
-        this.pendingStopTools.delete(callId)
-        if (stopTarget && !failed && this.bgTasks.has(stopTarget)) {
-          this.bgTasks.delete(stopTarget)
-          this.emitter.emit({ kind: 'task_ended', taskId: stopTarget, status: 'stopped' })
-        }
-      }
     }
   }
 
@@ -240,10 +160,6 @@ class OarSession implements AdapterSession {
     this.dead = true
     this.pending.clear()
     this.bgTasks.clear()
-    this.toolNamesByCallId.clear()
-    this.pendingBgTools.clear()
-    this.pendingStopTools.clear()
-    this.toolCallToTaskId.clear()
     this.off?.()
     this.off = undefined
     await this.session?.dispose()

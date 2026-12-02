@@ -305,9 +305,10 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .docs-toolbar .icon-btn { width: var(--tap); height: var(--tap); color: var(--accent); }
 .app-phone .docs-toolbar .icon-btn:first-child svg { width: 24px; height: 24px; }
 
-/* ---------- Home (today) without the empty top bar; one vertical scale (2026-11-26) ----------
-   The status-bar inset is a sticky cover inside the scrolling slot, so content never runs under the clock. */
-.app-phone .page-slot[data-page="today"]::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--ph-canvas); }
+/* ---------- Home (today) & Inbox without empty top bar; sticky safe-top cover ---------- */
+.app-phone .page-slot[data-page="today"]::before,
+.app-phone .page-slot[data-page="inbox"]::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--ph-canvas); }
+.app-phone .page-slot[data-page="inbox"] .page { padding-top: 6px; }
 .app-phone .page-slot[data-page="today"] .page { gap: 12px; }
 .app-phone .page-slot[data-page="today"] .wb-head { margin: 8px 2px 0; gap: 8px; }
 .app-phone .wb-grid, .app-phone .wb-col, .app-phone .wb-main-col, .app-phone .wb-side-col { gap: 12px; }

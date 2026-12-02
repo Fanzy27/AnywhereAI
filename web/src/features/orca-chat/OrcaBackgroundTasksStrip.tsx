@@ -41,21 +41,27 @@ const TaskElapsed = memo(function TaskElapsed({ startedAt }: { startedAt?: numbe
 export const OrcaBackgroundTasksStrip = memo(function OrcaBackgroundTasksStrip({
   tasks,
   monitoring = false,
+  waiting = false,
   defaultOpen = false,
   onStopTask,
   onStopAll,
+  onEndWait,
 }: {
   tasks: readonly BackgroundTaskSummary[]
   monitoring?: boolean
+  /** True while the logical turn is held open waiting on authoritative finite background task(s). */
+  waiting?: boolean
   defaultOpen?: boolean
   onStopTask?: (taskId: string) => Promise<void>
   onStopAll?: () => void
+  /** Explicit user action to manually settle a held turn wait (even if the runtime never emits `task_ended` or lacks `stopTask`). */
+  onEndWait?: () => void
 }) {
   const t = useT()
   const [open, setOpen] = useState(defaultOpen)
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set())
 
-  if (tasks.length === 0 && !monitoring) return null
+  if (tasks.length === 0 && !monitoring && !waiting) return null
 
   const labelFor = (task: BackgroundTaskSummary): string => {
     const desc = task.description?.trim()
@@ -64,11 +70,17 @@ export const OrcaBackgroundTasksStrip = memo(function OrcaBackgroundTasksStrip({
   }
 
   const single = tasks.length === 1 ? tasks[0] : undefined
-  const summary = single
-    ? t('cx.bg.single', { name: labelFor(single) })
-    : tasks.length > 1
-      ? t('cx.bg.count', { n: tasks.length })
-      : t('cx.bg.monitoring')
+  const summary = waiting
+    ? (single
+      ? t('cx.bg.waitingSingle', { name: labelFor(single) })
+      : tasks.length > 1
+        ? t('cx.bg.waitingCount', { n: tasks.length })
+        : t('cx.bg.waiting'))
+    : (single
+      ? t('cx.bg.single', { name: labelFor(single) })
+      : tasks.length > 1
+        ? t('cx.bg.count', { n: tasks.length })
+        : t('cx.bg.monitoring'))
 
   const handleStopOne = async (taskId: string) => {
     if (!onStopTask || stoppingIds.has(taskId)) return
@@ -86,9 +98,10 @@ export const OrcaBackgroundTasksStrip = memo(function OrcaBackgroundTasksStrip({
   }
 
   const canExpand = tasks.length > 0
+  const manualEndHandler = onEndWait ?? onStopAll
 
   return (
-    <div className="orca-bg-strip" data-testid="orca-bg-tasks-strip" role="status">
+    <div className="orca-bg-strip" data-testid="orca-bg-tasks-strip" data-bg-waiting={waiting ? 'true' : undefined} role="status">
       <div className="orca-bg-strip-head">
         <button
           type="button"
@@ -108,7 +121,18 @@ export const OrcaBackgroundTasksStrip = memo(function OrcaBackgroundTasksStrip({
           )}
         </button>
 
-        {single && single.stoppable !== false && onStopTask ? (
+        {waiting && manualEndHandler ? (
+          <button
+            type="button"
+            className="orca-bg-stop-btn"
+            data-testid="orca-bg-end-wait-btn"
+            onClick={manualEndHandler}
+            title={t('cx.bg.endWaitTitle')}
+          >
+            <Square size={10} fill="currentColor" aria-hidden />
+            <span>{t('cx.bg.endWait')}</span>
+          </button>
+        ) : single && single.stoppable === true && onStopTask ? (
           <button
             type="button"
             className="orca-bg-stop-btn"
@@ -153,7 +177,7 @@ export const OrcaBackgroundTasksStrip = memo(function OrcaBackgroundTasksStrip({
                   </span>
                 </span>
                 <TaskElapsed startedAt={task.startedAt} />
-                {onStopTask && task.stoppable !== false && (
+                {onStopTask && task.stoppable === true && (
                   <button
                     type="button"
                     className="orca-bg-stop-btn is-row"

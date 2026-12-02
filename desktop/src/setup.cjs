@@ -11,10 +11,14 @@ const { spawn } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
 const { UI_CSP, resolveDevOrigin } = require('./csp.cjs');
+const {
+  probeServer: probeServerImpl,
+  provisionServer: provisionServerImpl,
+} = require('./server-provisioner.cjs');
 // Product-published release artifacts (the Agent installs from these; users never fill URLs).
 const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh";
 const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/aa-core.tgz";
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -107,7 +111,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       save();
     },
   };
-  const validateUrl = (s) => {
+  const validateUrl = (s, { allowInsecureHttp = false } = {}) => {
     const u = new URL(s);
     if (
       !["http:", "https:"].includes(u.protocol) ||
@@ -119,6 +123,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       throw new Error("E_VALIDATION");
     if (
       u.protocol === "http:" &&
+      !allowInsecureHttp &&
       !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
     )
       throw new Error("E_HTTPS_REQUIRED");
@@ -200,22 +205,26 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           String(req.headers.accept ?? "").includes("text/event-stream") ||
           u.pathname.endsWith("/stream") ||
           u.pathname === "/api/v1/client/events";
+        const isLargeTransfer =
+          u.pathname.startsWith("/api/v1/attachments") ||
+          u.pathname.endsWith("/files/raw") ||
+          u.pathname.endsWith("/files/chunk");
         const headers = { ...req.headers, host: dst.host };
         delete headers.origin;
         delete headers.cookie;
         delete headers.referer;
-        if (isSse) {
-          delete headers["accept-encoding"];
+        if (isSse || isLargeTransfer) {
+          if (isSse) delete headers["accept-encoding"];
           req.socket?.setTimeout?.(0);
           res.socket?.setTimeout?.(0);
-          res.socket?.setNoDelay?.(true);
+          if (isSse) res.socket?.setNoDelay?.(true);
         }
         const proxy = mod.request(dst, { method: req.method, headers }, (r) => {
           res.writeHead(r.statusCode, r.headers);
           if (isSse) res.flushHeaders?.();
           r.pipe(res);
         });
-        if (isSse) proxy.setTimeout(0);
+        if (isSse || isLargeTransfer) proxy.setTimeout(0);
         proxy.on("error", () => {
           if (!res.headersSent) res.writeHead(502);
           res.end();
@@ -353,36 +362,49 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         "",
         "## Supported Installer Flags (`install-server.sh`)",
         "- Required: `--bundle '<BUNDLE_URL>' --print-json`",
-        "- HTTPS with custom domain (recommended): `--domain <domain> [--email <email>]` (sets up Caddy automatic Let's Encrypt)",
+        "- HTTPS with custom domain (recommended): `--domain <domain> [--email <email>]` (sets up Caddy automatic Let's Encrypt on ports 80/443)",
         "- No domain options:",
         "  - Tailscale Funnel: `--tunnel tailscale --public-url https://<host>.ts.net`",
         "  - Cloudflare Tunnel: `--tunnel cloudflare --public-url https://<host>`",
-        "  - Plain IP / LAN HTTP (quick start): omit `--domain` or pass `--no-tls`",
-        "- Idempotent: re-running upgrades an existing installation safely.",
+        "  - IP-only / LAN quick start: omit `--domain`. Note: `anywhereai-core` binds `127.0.0.1:8787` by default for safety; recommend connecting via SSH tunnel (`ssh -N -L 8787:127.0.0.1:8787 <user>@<ip>` -> `http://127.0.0.1:8787`) or private VPN/LAN.",
+        "- Idempotent: re-running upgrades an existing installation under `/opt/anywhereai` while preserving `/var/lib/anywhereai/data`.",
+        "",
+        "## Helping Users Who Only Have a Server IP",
+        "- If the user doesn't know where to find SSH credentials, explain clearly:",
+        "  - Cloud console (Alibaba/Tencent/AWS/DigitalOcean/Hetzner/etc.): look for **SSH Keys / Key Pair** (download `.pem` private key, NOT `.pub`), or **Reset Instance Password**.",
+        "  - Private key file permissions on macOS/Linux must be `chmod 600 <key-file>`; `.ppk` (PuTTY) keys must be converted to OpenSSH PEM first.",
+        "  - Default SSH port is `22`; common usernames are `root`, `ubuntu`, `debian`, `ec2-user`, `admin`.",
+        "- If the user only has an SSH **password** (no key yet):",
+        "  - **NEVER ask them to type or paste their password into this chat.**",
+        "  - Instead, tell them to either: (a) use the **Direct SSH Install** panel right next to this chat (which passes the password ephemerally in memory via `SSH_ASKPASS` without logging or saving it), OR (b) run `ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<ip>` in their own local terminal so key login works.",
         "",
         "## Step-by-Step Workflow",
-        "1. **Collect minimal info** (ask one clear question at a time if missing):",
-        "   - Server public IP or hostname, SSH username (usually `root` or `ubuntu`), SSH private key path (offer the detected keys above), and whether they have a domain for HTTPS.",
-        "   - If the user does not have a Linux server yet, briefly recommend renting a 1–2 GB Ubuntu 22/24 VPS with SSH key login enabled.",
-        "2. **Probe before installing**:",
-        "   - Test SSH & passwordless sudo with: `ssh -i '<absKeyPath>' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 <user>@<host> 'uname -a && free -h && df -h / && sudo -n true'`.",
-        "   - If SSH key permissions (`chmod 600`), wrong user, firewall port 22, or sudo issues occur, diagnose clearly and help the user fix them.",
-        "3. **Confirm plan briefly**:",
-        "   - Tell the user in 2–3 lines what will be installed (`/opt/anywhereai`, Node 24 + core + embedded PostgreSQL, systemd service, HTTPS/domain choice) and get a quick confirmation before running the installer.",
+        "1. **Collect minimal non-secret info** (ask one clear question at a time if missing):",
+        "   - Server IP/hostname (or `~/.ssh/config` alias), SSH port (default 22), SSH username (`root`/`ubuntu`/etc.), private key file path (offer the detected keys above), and whether they have a domain for HTTPS.",
+        "   - Also ask whether the server already has AnywhereAI installed (if already installed, guide them to connect directly via connection code or URL + client token instead of reinstalling).",
+        "2. **Read-only probe BEFORE making any server changes**:",
+        "   - Verify host key fingerprint on first connect (if `REMOTE HOST IDENTIFICATION HAS CHANGED`, stop and ask the user to verify before running `ssh-keygen -R <host>`).",
+        "   - Run read-only checks: `ssh -i '<absKeyPath>' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 <user>@<host> 'uname -a && free -h && df -h / && command -v systemctl curl tar && test -e /opt/anywhereai/current && echo EXISTING_INSTALL || echo FRESH_INSTALL && sudo -n true'`.",
+        "   - Diagnose clearly if key perms (`chmod 600`), wrong user, firewall port 22, missing systemd/curl/tar, or sudo issues occur.",
+        "3. **List all server changes and get explicit user confirmation BEFORE running installer**:",
+        "   - Explicitly list every modification that will happen: installing/upgrading `/opt/anywhereai`, creating/reloading `anywhereai-core.service` (systemd), creating/preserving `/var/lib/anywhereai/data`, installing Caddy / appending `/etc/caddy/Caddyfile` (if `--domain` is set), and required firewall ports (`22`, plus `80/443` for HTTPS or `8787` for LAN/tunnel).",
+        "   - Highlight destructive/overwriting actions (upgrading an existing install, modifying system packages/Caddyfile, firewall changes) and wait for the user's explicit confirmation.",
         "4. **Run the installer remotely**:",
         "   - Execute over SSH:",
         `     \`set -euo pipefail && curl -fsSL '${DEFAULT_SERVER_INSTALLER_URL}' -o /tmp/aa-install.sh && sudo -n bash /tmp/aa-install.sh --bundle '${DEFAULT_SERVER_BUNDLE_URL}' [optional flags] --print-json\``,
         "   - Parse the final JSON line containing `{\"ok\":true,\"url\":...,\"deviceCode\":...,\"clientCode\":...}`.",
-        "5. **Verify & hand off connection codes**:",
-        "   - Verify `<url>/health` responds OK.",
+        "5. **Verify connectivity & hand off connection codes**:",
+        "   - Verify `<url>/healthz` responds `200 OK` (and if IP-only mode bound `127.0.0.1:8787`, verify locally on the server and provide the exact `ssh -N -L 8787:127.0.0.1:8787` command).",
         "   - Present two ready-to-paste lines clearly to the user:",
         "     - **Computer connection code**: `<url>|<deviceCode>`",
         "     - **Mobile connection code**: `<url>|<clientCode>`",
-        "   - Tell the user they can paste the computer code directly into Settings › Server (or the onboarding connection-code box) to finish connecting this computer.",
+        "   - Tell the user they can paste the computer code directly into Onboarding or Settings › Server to finish connecting this computer.",
         "",
-        "## Security Rules",
-        "- NEVER print private key file contents or ask the user to paste private key contents into chat.",
-        "- NEVER persist plaintext SSH passwords to disk or logs.",
+        "## Security Rules (Strict)",
+        "- NEVER ask the user to paste SSH passwords, passphrases, or private key file contents into chat.",
+        "- NEVER print private key file contents, `AA_ADMIN_TOKEN`, or credentials into chat, files, or logs.",
+        "- NEVER route credentials or traffic through any third-party proxy/service.",
+        "- NEVER run destructive or server-modifying steps without listing them first and getting explicit confirmation.",
         "- Keep replies concise, user-friendly, and in the same language the user writes in.",
         "",
       ].join("\n");
@@ -515,7 +537,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   const managerEnv = { ...process.env };
   async function remote(input) {
     load();
-    const url = validateUrl(input?.url);
+    const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
     if (typeof input.clientToken !== "string" || input.clientToken.length < 16)
       throw new Error("E_VALIDATION");
     await request(url, "/api/v1/devices", null, input.clientToken);
@@ -560,7 +582,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
    */
   async function joinRemote(input) {
     load();
-    const url = validateUrl(input?.url);
+    const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
     const code = String(input?.code ?? "").trim();
     if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) throw new Error("E_VALIDATION");
     const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
@@ -597,70 +619,40 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     return { hub: hub(), deviceId: body.deviceId };
   }
   /**
-   * Agent 配置助手（个人版）：通过 SSH 在一台 Linux 服务器上执行安装脚本（脚本由用户/产品提供 URL 或本机路径），
-   * 返回安装卡 {url, deviceCode, clientCode}。只接受密钥登录；不落盘密码、不记录命令输出中的密钥。
+   * 首次配置引导：只读探测服务器环境（系统/架构/内存/磁盘/sudo/已有安装/防火墙/主机指纹），不改动任何远程文件。
+   */
+  async function probeServer(input) {
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    return probeServerImpl(
+      {
+        ...input,
+        installerUrl: input?.installerUrl || DEFAULT_SERVER_INSTALLER_URL,
+        bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL,
+      },
+      { homeDir },
+    );
+  }
+  /**
+   * Agent / 桌面引导安装服务器（个人版）：支持 SSH 别名、私钥文件、临时粘贴私钥、SSH 密码及 sudo -S；
+   * 必须经用户显式确认（confirmed: true）后才执行远端安装，通过事件流汇报真实进度，凭证绝不落盘或入日志。
    */
   async function provisionServer(input) {
-    const sshAlias = typeof input?.sshAlias === "string" ? input.sshAlias.trim() : "";
-    const host = String(input?.host ?? "").trim();
-    const rawUser = typeof input?.user === "string" ? input.user.trim() : "";
-    const user = rawUser || (sshAlias ? "" : "root");
-    const hasPort = input?.port !== undefined && input?.port !== null && String(input.port).trim() !== "";
-    const port = hasPort ? Number(input.port) : (sshAlias ? undefined : 22);
-    const keyPath = typeof input?.keyPath === "string" ? input.keyPath.trim() : "";
-    const installerUrl = String(input?.installerUrl ?? DEFAULT_SERVER_INSTALLER_URL).trim();
-    const bundleUrl = String(input?.bundleUrl ?? DEFAULT_SERVER_BUNDLE_URL).trim();
-    const domain = String(input?.domain ?? "").trim();
-    if (sshAlias) {
-      if (!/^[A-Za-z0-9._-]{1,128}$/.test(sshAlias) || sshAlias.startsWith("-")) throw new Error("E_SERVER_ADDRESS");
-    } else {
-      if (!/^[A-Za-z0-9.:-]{1,253}$/.test(host) || host.startsWith("-")) throw new Error("E_SERVER_ADDRESS");
-    }
-    if (user && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user)) throw new Error("E_SSH_USER");
-    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("E_VALIDATION");
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    const resolvedKey = keyPath ? keyPath.replace(/^~(?=\/)/, homeDir) : "";
-    if (resolvedKey && !fs.existsSync(resolvedKey)) throw new Error("E_SSH_KEY_MISSING");
-    if (!sshAlias && !resolvedKey) throw new Error("E_SSH_KEY_MISSING");
-    const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
-    if (!urlish(installerUrl)) throw new Error("E_VALIDATION");
-    if (!urlish(bundleUrl)) throw new Error("E_VALIDATION");
-    if (domain && !/^[A-Za-z0-9.-]{1,253}$/.test(domain)) throw new Error("E_VALIDATION");
-    const sshConfigPath = path.join(homeDir, ".ssh", "config");
-    const common = [
-      ...(sshAlias && fs.existsSync(sshConfigPath) ? ["-F", sshConfigPath] : []),
-      ...(resolvedKey ? ["-i", resolvedKey] : []),
-      ...(port !== undefined ? ["-p", String(port)] : []),
-      ...(sshAlias && user ? ["-l", user] : []),
-      "-o", "BatchMode=yes",
-      "-o", "StrictHostKeyChecking=accept-new",
-      "-o", "ConnectTimeout=15",
-    ];
-    const exec = (args, timeoutMs = 30 * 60_000) => new Promise((resolve, reject) => {
-      const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
-      let out = "", err = "";
-      const timer = setTimeout(() => { child.kill("SIGTERM"); reject(new Error("E_SSH_TIMEOUT")); }, timeoutMs);
-      child.stdout.on("data", (d) => { out += String(d) });
-      child.stderr.on("data", (d) => { err += String(d) });
-      child.on("error", (e) => { clearTimeout(timer); reject(e); });
-      child.on("close", (code) => { clearTimeout(timer); code === 0 ? resolve({ out, err }) : reject(Object.assign(new Error("E_SSH_FAILED"), { output: err.slice(-2000), code })) });
-    });
-    const sshTarget = sshAlias || `${user}@${host}`;
-    await exec([...common, sshTarget, "sudo -n true"], 60_000).catch((e) => { throw Object.assign(new Error("E_SSH_SUDO"), { output: e.output }) });
-    const cmd = [
-      "set -euo pipefail",
-      `curl -fsSL '${installerUrl}' -o /tmp/aa-install.sh`,
-      `sudo -n bash /tmp/aa-install.sh --bundle '${bundleUrl}'` + (domain ? ` --domain '${domain}'` : "") + " --print-json",
-    ].join(" && ");
-    const result = await exec([...common, sshTarget, cmd]);
-    const lines = result.out.trim().split(/\r?\n/).reverse();
-    for (const line of lines) {
-      try {
-        const card = JSON.parse(line.trim());
-        if (card && card.ok === true && typeof card.url === "string" && typeof card.deviceCode === "string" && typeof card.clientCode === "string") return card;
-      } catch { /* keep looking for the final JSON card */ }
-    }
-    throw Object.assign(new Error("E_INSTALL_NO_CARD"), { output: result.out.slice(-2000) });
+    return provisionServerImpl(
+      {
+        ...input,
+        installerUrl: input?.installerUrl || DEFAULT_SERVER_INSTALLER_URL,
+        bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL,
+      },
+      {
+        homeDir,
+        onProgress: (evt) => {
+          try {
+            onProvisionProgress?.(evt);
+          } catch { /* ignore */ }
+        },
+      },
+    );
   }
   function listSshHosts() {
     try {
@@ -1389,7 +1381,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function openAssistant(input) {
     load();
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
-    if (!data.mode) await local();
+    const serverSetup = input?.purpose === 'server-setup';
+    if (!data.mode || (serverSetup && !data.device)) await local();
     if (!data.device) throw new Error('E_PAIRING_REQUIRED');
     const manager = await getManager();
     const locations = manager.storage.resolve();
@@ -1397,7 +1390,6 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (!(data.agentIds ?? []).includes('dsh')) await enableAgents({ ids: ['dsh', ...(data.agentIds ?? [])] });
     await waitOnline(manager);
     const list = await request(target, '/api/v1/sessions', null, data.clientToken);
-    const serverSetup = input?.purpose === 'server-setup';
     const wantTitle = serverSetup ? 'Server setup assistant (DSH)' : 'DSH configuration assistant';
     let session = list.sessions?.find(s => s.deviceId === data.device.deviceId && s.agentId === 'dsh' && s.state !== 'archived' && (!serverSetup || s.title === wantTitle));
     if (!session) {
@@ -1423,6 +1415,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     openAssistant,
     dshWeb: () => ({ url: dshWebUrl }),
     joinRemote,
+    probeServer,
     provisionServer,
     disconnectAgent,
     listCustomAcp,
@@ -1433,6 +1426,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     discoveryConfig,
     remote: remoteBridge,
     startGateway,
+    gatewayTarget: () => target,
     secretStore,
     credentials,
     managerEnv,

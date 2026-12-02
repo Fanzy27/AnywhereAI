@@ -4,7 +4,7 @@
  */
 import { getHub, hubClient } from './api'
 
-export type PushEventKind = 'waiting_user' | 'task_review' | 'proposal' | 'reminder_due'
+export type PushEventKind = 'waiting_user' | 'task_review' | 'proposal' | 'reminder_due' | 'notice'
 
 export interface PushSubscriptionView {
   id: string

@@ -17,6 +17,7 @@ import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
 import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
+import { askDshSideQuestion } from './host-side-ask.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
   applyDshMode,
@@ -260,6 +261,17 @@ try {
         value={forkRef:r.sessionId}
       }
       else if(message.method==='stop')value=await controller.cancel({sessionId:nativeFor(p.platformSessionId)})
+      else if(message.method==='ask.side'){
+        const boundSid=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId):undefined
+        const targetSid=boundSid||(typeof p.engineRef==='string'&&p.engineRef!==''?p.engineRef:undefined)
+        value=await askDshSideQuestion({
+          ctx,
+          sessionId:targetSid,
+          question:p.question,
+          timeoutMs:p.timeoutMs,
+          maxReplyChars:p.maxReplyChars,
+        })
+      }
       else if(message.method==='state')value={nativeRequests:pending.snapshot(),runtime:'native-dsh',sessions:[...bindings.values()]}
       else throw new Error('E_DSH_UNKNOWN_COMMAND')
       emit({type:'response',id:message.id,value})

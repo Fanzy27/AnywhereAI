@@ -22,7 +22,8 @@ import {
 } from 'lucide-react'
 import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
-import { useBreakpoint } from '../../lib/router'
+import { nativePlatform } from '../../lib/native'
+import { useBreakpoint, useMedia } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
@@ -49,20 +50,33 @@ import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
 import { ModePicker } from './ModePicker'
 import { resolveComposerModeState, resolveModeLabel } from './modeControl'
+import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
+import { usePrefs } from '../../pages/settings/prefs'
+import { VoiceBar } from './VoiceBar'
+import {
+  insertVoiceTranscript,
+  prepareVoiceModel,
+  startVoiceSession,
+  voiceFailureKey,
+  type VoiceFailure,
+  type VoiceInsertionSpan,
+  type VoicePhase,
+  type VoicePrepareController,
+  type VoicePrepareProgress,
+  type VoiceSessionController,
+} from './voiceInput'
 import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
-const MAX_LIVE_IMAGE = 10 * 1024 * 1024
-const MAX_LIVE_FILE = 20 * 1024 * 1024
-const MAX_ATTACHMENTS = 20
+const MAX_LIVE_IMAGE = ATTACHMENT_LIMITS.maxImageBytes
+const MAX_LIVE_FILE = ATTACHMENT_LIMITS.maxBytes
+const MAX_ATTACHMENTS = ATTACHMENT_LIMITS.maxCount
 const PASTE_AS_ATTACHMENT = 2000
 let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
 
 export interface SlashCmd { id: 'plan' | 'compact' | 'stop' | 'new'; labelKey: string }
 interface Entry extends SlashEntryDesc { run: () => void }
-type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: (() => void) | null; start(): void; stop(): void }
-const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
 function slashEntryIcon(c: SlashEntryDesc) {
   const k = c.key.toLowerCase()
@@ -204,8 +218,24 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
-  const [recording, setRecording] = useState(false)
-  const rec = useRef<SR | null>(null)
+  const { voiceInput } = usePrefs()
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>('idle')
+  const [voiceInterim, setVoiceInterim] = useState('')
+  const [voiceMessage, setVoiceMessage] = useState('')
+  const [voiceTone, setVoiceTone] = useState<'error' | 'warn' | 'info'>('info')
+  const [voicePending, setVoicePending] = useState('')
+  const [voiceRetryable, setVoiceRetryable] = useState(false)
+  const [voiceStartedAt, setVoiceStartedAt] = useState<number | null>(null)
+  const [voiceCtrl, setVoiceCtrl] = useState<VoiceSessionController | undefined>(undefined)
+  const [voicePrepareProgress, setVoicePrepareProgress] = useState<VoicePrepareProgress | null>(null)
+  const [voicePrepareAction, setVoicePrepareAction] = useState<{ readonly target: 'electron' | 'hub'; readonly modelSizeMb?: number } | null>(null)
+  const [voiceOpenSettings, setVoiceOpenSettings] = useState(false)
+  const voiceCtrlRef = useRef<VoiceSessionController | null>(null)
+  const voicePrepareCtrlRef = useRef<VoicePrepareController | null>(null)
+  const voiceGenRef = useRef(0)
+  const voiceSpanRef = useRef<VoiceInsertionSpan>({ baseText: '', start: 0, end: 0 })
+  const voicePhaseRef = useRef<VoicePhase>('idle')
+  voicePhaseRef.current = voicePhase
   const [mentionIdx, setMentionIdx] = useState(0)
   const ta = useRef<HTMLTextAreaElement>(null)
   const file = useRef<HTMLInputElement>(null)
@@ -215,6 +245,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const [slashIdx, setSlashIdx] = useState(0)
   const [confirmFull, setConfirmFull] = useState(false)
   const phone = useBreakpoint() === 'phone'
+  const coarseTouchOnly = useMedia('(hover: none) and (pointer: coarse)')
+  const nativeMobile = nativePlatform() === 'ios' || nativePlatform() === 'android'
+  const newlineOnEnter = shouldEnterInsertNewline({ phoneBreakpoint: phone, nativeMobile, coarseTouchOnly })
   const [optsOpen, setOptsOpen] = useState(false)
   const { text, attachments } = draft
   const draftRef = useRef(draft)
@@ -332,19 +365,281 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   useEffect(() => setMentionIdx(0), [mention?.items.length])
   const pickMention = (label: string) => { if (!mention) return; set({ text: `${text.slice(0, mention.start)}@${label} ` }); ta.current?.focus() }
 
-  const SR = speechCtor()
-  const toggleVoice = () => {
-    if (recording) { rec.current?.stop(); return }
-    if (!SR) return
-    const r = new SR(); r.lang = lang === 'zh' ? 'zh-CN' : 'en-US'; r.interimResults = false; r.continuous = true
-    const base = text
-    r.onresult = (e: any) => { const said = Array.from(e.results as ArrayLike<any>).map((x) => x[0].transcript).join(''); onDraft({ text: base + (base && !/\s$/.test(base) ? ' ' : '') + said, attachments }) }
-    r.onend = () => { setRecording(false); rec.current = null }
-    r.onerror = () => { toast(t('cx.voice.fail')) }
-    rec.current = r; setRecording(true)
-    try { r.start() } catch { setRecording(false) }
+  const captureVoiceSpan = (): VoiceInsertionSpan => {
+    const curText = draftRef.current.text
+    const el = ta.current
+    if (el && typeof document !== 'undefined' && document.activeElement === el) {
+      const start = typeof el.selectionStart === 'number' ? el.selectionStart : curText.length
+      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start
+      return { baseText: curText, start, end }
+    }
+    return { baseText: curText, start: curText.length, end: curText.length }
   }
-  useEffect(() => () => rec.current?.stop(), [])
+
+  const resetVoiceUi = () => {
+    voicePhaseRef.current = 'idle'
+    setVoicePhase('idle')
+    setVoiceInterim('')
+    setVoiceMessage('')
+    setVoicePending('')
+    setVoiceRetryable(false)
+    setVoiceStartedAt(null)
+    setVoiceCtrl(undefined)
+    setVoicePrepareProgress(null)
+    setVoicePrepareAction(null)
+    setVoiceOpenSettings(false)
+  }
+
+  const cancelVoice = () => {
+    voiceGenRef.current += 1
+    const prep = voicePrepareCtrlRef.current
+    voicePrepareCtrlRef.current = null
+    prep?.cancel()
+    const ctrl = voiceCtrlRef.current
+    voiceCtrlRef.current = null
+    ctrl?.cancel()
+    resetVoiceUi()
+  }
+
+  const stopVoice = () => {
+    const ctrl = voiceCtrlRef.current
+    if (!ctrl) { resetVoiceUi(); return }
+    ctrl.stop()
+  }
+
+  const applyVoiceText = (transcript: string, span: VoiceInsertionSpan, forceInsert = false) => {
+    const res = insertVoiceTranscript(draftRef.current.text, span, transcript, forceInsert)
+    if (res.ok) {
+      set({ text: res.text })
+      resetVoiceUi()
+      requestAnimationFrame(() => {
+        const el = ta.current
+        if (!el) return
+        el.focus()
+        try { el.setSelectionRange(res.caret, res.caret) } catch { /* ignore */ }
+        fit()
+      })
+      return
+    }
+    if (res.pending) {
+      voicePhaseRef.current = 'feedback'
+      setVoicePending(res.pending)
+      setVoiceMessage(t('cx.voice.conflict'))
+      setVoiceTone('info')
+      setVoiceRetryable(false)
+      setVoicePrepareProgress(null)
+      setVoicePrepareAction(null)
+      setVoicePhase('feedback')
+      setVoiceStartedAt(null)
+      setVoiceCtrl(undefined)
+      return
+    }
+    voicePhaseRef.current = 'feedback'
+    setVoicePending('')
+    setVoiceMessage(t('cx.voice.err.silent'))
+    setVoiceTone('warn')
+    setVoiceRetryable(true)
+    setVoicePrepareProgress(null)
+    setVoicePrepareAction(null)
+    setVoicePhase('feedback')
+    setVoiceStartedAt(null)
+    setVoiceCtrl(undefined)
+  }
+
+  const openVoiceSettings = () => {
+    cancelVoice()
+    if (typeof window !== 'undefined') {
+      window.location.hash = '#/settings/voice'
+    }
+  }
+
+  const showVoiceFailure = (failure: VoiceFailure) => {
+    voiceCtrlRef.current = null
+    voicePrepareCtrlRef.current = null
+    voicePhaseRef.current = 'feedback'
+    setVoiceCtrl(undefined)
+    setVoiceStartedAt(null)
+    setVoiceInterim('')
+    setVoicePending('')
+    setVoicePrepareProgress(null)
+    if (failure.kind === 'disabled') {
+      setVoiceRetryable(false)
+      setVoiceTone('info')
+      setVoicePrepareAction(null)
+      setVoiceOpenSettings(true)
+      setVoiceMessage(t('cx.voice.err.disabled'))
+      setVoicePhase('feedback')
+      return
+    }
+    if (failure.kind === 'model_unprepared' && failure.prepareTarget) {
+      setVoiceRetryable(false)
+      setVoiceTone('info')
+      setVoiceOpenSettings(true)
+      const allowQuickPrepare = failure.autoPromptDownload !== false && voiceInput.autoPromptDownload
+      setVoicePrepareAction(allowQuickPrepare ? { target: failure.prepareTarget, modelSizeMb: failure.modelSizeMb } : null)
+      setVoiceMessage(
+        t(
+          failure.prepareTarget === 'hub' ? 'cx.voice.err.hubModelUnprepared' : 'cx.voice.err.modelUnprepared',
+          { mb: failure.modelSizeMb ?? 241 },
+        ),
+      )
+      setVoicePhase('feedback')
+      return
+    }
+    setVoicePrepareAction(null)
+    setVoiceOpenSettings(failure.kind === 'on_device_unavailable' || failure.kind === 'device_missing')
+    setVoiceRetryable(failure.retryable)
+    setVoiceTone(failure.kind === 'silent' ? 'warn' : 'error')
+    setVoiceMessage(t(voiceFailureKey(failure.kind)))
+    setVoicePhase('feedback')
+  }
+
+  const startVoice = () => {
+    if (disabled) return
+    const run = ++voiceGenRef.current
+    voicePrepareCtrlRef.current?.cancel()
+    voicePrepareCtrlRef.current = null
+    voiceCtrlRef.current?.cancel()
+    voiceCtrlRef.current = null
+    voiceSpanRef.current = captureVoiceSpan()
+    setVoiceInterim('')
+    setVoiceMessage('')
+    setVoicePending('')
+    setVoiceRetryable(false)
+    setVoiceStartedAt(null)
+    setVoicePrepareProgress(null)
+    setVoicePrepareAction(null)
+    setVoiceOpenSettings(false)
+    let syncSettled = false
+    const ctrl = startVoiceSession({
+      lang: lang === 'en' ? 'en' : 'zh',
+      mobile: phone,
+      enabled: voiceInput.enabled,
+      service: voiceInput.service,
+      speechLanguage: voiceInput.language,
+      inputDeviceId: voiceInput.inputDeviceId,
+      strictLocalOnly: true,
+      callbacks: {
+        onPhase: (next) => {
+          if (run !== voiceGenRef.current) return
+          voicePhaseRef.current = next
+          setVoicePhase(next)
+          if (next === 'recording') setVoiceStartedAt((prev) => prev ?? Date.now())
+          else if (next !== 'transcribing') setVoiceStartedAt(null)
+          if (next !== 'preparing') setVoicePrepareProgress(null)
+        },
+        onPrepareProgress: (prog) => {
+          if (run !== voiceGenRef.current) return
+          setVoicePrepareProgress(prog)
+        },
+        onInterim: (interim) => {
+          if (run !== voiceGenRef.current) return
+          setVoiceInterim(interim)
+        },
+        onComplete: (transcript) => {
+          if (run !== voiceGenRef.current) return
+          syncSettled = true
+          voiceCtrlRef.current = null
+          setVoiceCtrl(undefined)
+          applyVoiceText(transcript, voiceSpanRef.current, false)
+        },
+        onFailure: (failure) => {
+          if (run !== voiceGenRef.current) return
+          syncSettled = true
+          showVoiceFailure(failure)
+        },
+      },
+    })
+    if (run === voiceGenRef.current && !syncSettled) {
+      voiceCtrlRef.current = ctrl
+      setVoiceCtrl(ctrl)
+    }
+  }
+
+  const startPrepareVoice = () => {
+    const action = voicePrepareAction
+    if (!action || disabled) return
+    const run = ++voiceGenRef.current
+    voicePrepareCtrlRef.current?.cancel()
+    voicePrepareCtrlRef.current = null
+    voiceCtrlRef.current?.cancel()
+    voiceCtrlRef.current = null
+    setVoiceCtrl(undefined)
+    setVoicePrepareAction(null)
+    setVoiceMessage('')
+    setVoicePending('')
+    setVoiceRetryable(false)
+    setVoicePrepareProgress({ target: action.target, phase: 'checking' })
+    voicePhaseRef.current = 'preparing'
+    setVoicePhase('preparing')
+    const prep = prepareVoiceModel({
+      target: action.target,
+      onProgress: (prog) => {
+        if (run !== voiceGenRef.current) return
+        setVoicePrepareProgress(prog)
+      },
+      onReady: () => {
+        if (run !== voiceGenRef.current) return
+        voicePrepareCtrlRef.current = null
+        setVoicePrepareProgress(null)
+        startVoice()
+      },
+      onFailure: (failure) => {
+        if (run !== voiceGenRef.current) return
+        voicePrepareCtrlRef.current = null
+        showVoiceFailure(failure)
+      },
+    })
+    if (run === voiceGenRef.current) {
+      voicePrepareCtrlRef.current = prep
+    }
+  }
+
+  const toggleVoice = () => {
+    if (disabled) return
+    if (voicePhase === 'recording') { stopVoice(); return }
+    if (voicePhase === 'preparing' || voicePhase === 'requesting' || voicePhase === 'transcribing') { cancelVoice(); return }
+    startVoice()
+  }
+
+  const insertPendingVoice = () => {
+    if (!voicePending) { resetVoiceUi(); return }
+    applyVoiceText(voicePending, captureVoiceSpan(), true)
+  }
+
+  // Cancel any active voice session on session switch or unmount so transcripts never leak across sessions.
+  useEffect(() => () => {
+    voiceGenRef.current += 1
+    voicePrepareCtrlRef.current?.cancel()
+    voicePrepareCtrlRef.current = null
+    voiceCtrlRef.current?.cancel()
+    voiceCtrlRef.current = null
+  }, [sessionKey])
+  useEffect(() => {
+    resetVoiceUi()
+  }, [sessionKey])
+  // Release microphone immediately if the tab/app goes into the background while requesting/recording,
+  // or when the user presses Escape.
+  useEffect(() => {
+    if (voicePhase === 'idle') return
+    const onVisibility = () => {
+      if (document.hidden && (voicePhaseRef.current === 'recording' || voicePhaseRef.current === 'requesting')) {
+        cancelVoice()
+      }
+    }
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && voicePhaseRef.current !== 'idle') {
+        e.preventDefault()
+        cancelVoice()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    document.addEventListener('keydown', onEscape)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      document.removeEventListener('keydown', onEscape)
+    }
+  }, [voicePhase]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const activeSessionId = sessionId
     const activeKey = activeSessionId ?? '__draft__'
@@ -928,7 +1223,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   </>)
 
   const input = (
-<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
+<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
             const files = extractFilesFromDataTransfer(e.clipboardData)
@@ -946,7 +1241,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }
           }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
               if (e.key === 'Tab') {
@@ -963,12 +1258,23 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             }
             if (mention && !slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : mention.items.length - 1)) % mention.items.length); return }
-              if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
+              if ((!newlineOnEnter && e.key === 'Enter') || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
               if (e.key === 'Escape') { e.preventDefault(); set({ text: text.slice(0, mention.start) }); return }
             }
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
+            if (shouldSubmitOnEnterKey({
+              key: e.key,
+              shiftKey: e.shiftKey,
+              ctrlKey: e.ctrlKey,
+              metaKey: e.metaKey,
+              altKey: e.altKey,
+              isComposing: e.nativeEvent.isComposing,
+              keyCode: e.keyCode,
+            }, newlineOnEnter)) {
+              e.preventDefault()
+              submit()
+            }
           }} />
   )
   const confirm = (
@@ -980,7 +1286,30 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       </Overlay>
   )
 
-  /* Phone (iOS): a pill input with +, a settings button (opens the settings sheet) and send/voice. */
+  const voiceBar = voicePhase !== 'idle' ? (
+    <VoiceBar
+      phase={voicePhase}
+      controller={voiceCtrl}
+      interimText={voiceInterim}
+      feedbackMessage={voiceMessage}
+      feedbackTone={voiceTone}
+      pendingText={voicePending}
+      retryable={voiceRetryable}
+      startedAt={voiceStartedAt}
+      compact={phone}
+      prepareProgress={voicePrepareProgress}
+      prepareAction={voicePrepareAction}
+      showOpenSettings={voiceOpenSettings}
+      onStop={stopVoice}
+      onCancel={cancelVoice}
+      onRetry={startVoice}
+      onInsertPending={insertPendingVoice}
+      onPrepare={startPrepareVoice}
+      onOpenSettings={openVoiceSettings}
+    />
+  ) : null
+
+  /* Phone (iOS): a pill input with +, a settings button (opens the settings sheet), voice input, and explicit send/stop. */
   if (phone) {
     const modelName = runtime
       ? (catalog?.models.find((m) => m.id === liveModel)?.name ?? liveModel ?? '')
@@ -1066,19 +1395,33 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           >
             <Plus size={22} strokeWidth={2} aria-hidden />
           </button>
-          <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop')}>
+          <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice')}>
             {planActive && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
             {quoteAndFiles}
+            {voiceBar}
             <div className="ph-field-row">
               {input}
-              {/* session settings (model · effort · mode) live in the field, next to the mic: no extra 44pt row */}
+              {/* session settings (model · effort · mode) live in the field, next to voice and send: no extra 44pt row */}
               <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
                 <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
               </button>
-              {(busy || monitoring) && !canSend && !hasUploading && !hasUploadError && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
-                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
-                : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
-                : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
+              <button
+                type="button"
+                className={cx('ph-voice-btn', voicePhase === 'recording' && 'is-recording', (voicePhase === 'requesting' || voicePhase === 'preparing') && 'is-requesting')}
+                aria-label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+                title={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+                aria-pressed={voicePhase === 'recording' || voicePhase === 'requesting' || voicePhase === 'preparing'}
+                data-voice-trigger="phone"
+                data-voice-enabled={voiceInput.enabled ? 'true' : 'false'}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={toggleVoice}
+                disabled={disabled}
+              >
+                <Mic size={19} strokeWidth={2} aria-hidden />
+              </button>
+              {(busy || monitoring) && !canSend && !hasUploading && !hasUploadError && !slash.length
+                ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
+                : <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
             </div>
           </div>
         </div>
@@ -1124,9 +1467,10 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       onDrop={handleDrop}
     >
       {lists}
-      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
+      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice')}>
         {quoteAndFiles}
         {input}
+        {voiceBar}
         <div className="chat-box-row cx-box-row">
           <input
             ref={file}
@@ -1165,7 +1509,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             </>
           ) : null}
           <span className="grow" />
-          {!runtime && SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
+          <IconButton
+            icon={Mic}
+            label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+            title={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+            className={cx('cx-voice-trigger', voicePhase === 'recording' && 'is-recording', (voicePhase === 'requesting' || voicePhase === 'preparing') && 'is-requesting')}
+            aria-pressed={voicePhase === 'recording' || voicePhase === 'requesting' || voicePhase === 'preparing'}
+            data-voice-trigger="desktop"
+            data-voice-enabled={voiceInput.enabled ? 'true' : 'false'}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={toggleVoice}
+            disabled={disabled}
+          />
           {desktopPopover}
           {(busy || monitoring) && <IconButton className="chat-submit is-stop" icon={Square} label={t('chat.stop')} onClick={onStop} />}
           {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? t('cx.queue.addHint') : t('chat.enterHint')} />}

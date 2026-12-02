@@ -485,16 +485,19 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       const bot1Id = enable1.body.project.botAgentId as string
       const bot1SessionId = enable1.body.project.botSessionId as string
 
-      // Verify template doc written to DB & AA_VAULT disk
+      // Verify template doc written to DB & AA_VAULT disk (and instantiates zero placeholder todos)
       const docGet = await env.http('GET', '/api/v1/docs/projects/proj-one')
       assert.equal(docGet.status, 200)
       assert.ok(docGet.body.doc.body.includes('type: project'))
+      assert.ok(!docGet.body.doc.body.includes('第一项具体任务'), 'project template must not create placeholder todo')
+      assert.ok(!/^\s*[-*+]\s+\[[ xX]\]\s+/m.test(docGet.body.doc.body), 'project template must not contain real checkbox lines')
       let diskDoc = ''
       await waitFor(async () => {
         diskDoc = await readFile(join(vaultDir, 'projects/proj-one.md'), 'utf8').catch(() => '')
         return diskDoc.includes('# Proj One')
       })
       assert.ok(diskDoc.includes('# Proj One'))
+      assert.ok(!diskDoc.includes('第一项具体任务'))
 
       // Verify Project Bot permanent session is NOT attributed to prj1
       const botMeta = await env.store.getMeta(bot1SessionId)
@@ -572,7 +575,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
         ['claude', 'codex'],
       )
       assert.equal(board1.body.docOverview.exists, true)
-      assert.equal(board1.body.docOverview.openTodos, 1)
+      assert.equal(board1.body.docOverview.openTodos, 0)
 
       const board2Forbidden = await env.http('GET', `/api/v1/projects/${prj2.id}/board`, { token: botToken })
       assert.equal(board2Forbidden.status, 403)

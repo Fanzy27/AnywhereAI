@@ -17,12 +17,14 @@ import { MessageLedger } from './ledger.ts'
 import { TaskService } from './tasks.ts'
 import { ChiefEvents } from './events.ts'
 import { ChiefWakes, wakeForEvent } from './wakes.ts'
+import { WakeDispatcher } from './wake-dispatcher.ts'
 import { ProactivitySettings } from './proactivity.ts'
 import { Rules } from './rules.ts'
 import { ToolRouter } from './tools.ts'
 import { BrowserService } from '../browser/service.ts'
 import { McpServer } from './mcp.ts'
 import { completeDispatches, recoverDispatches } from './receipts.ts'
+import { hasMatchingDispatchReceipt, reportUserTurnToSupervisor } from './user-turn-report.ts'
 
 export class ChiefService {
   readonly digest: DigestService
@@ -30,6 +32,7 @@ export class ChiefService {
   readonly tasks: TaskService
   readonly events: ChiefEvents
   readonly wakes: ChiefWakes
+  readonly wakeDispatcher: WakeDispatcher
   readonly proactivity: ProactivitySettings
   readonly rules: Rules
   readonly router: ToolRouter
@@ -55,6 +58,8 @@ export class ChiefService {
     this.proactivity = new ProactivitySettings(o.hub.db, o.log, this.now)
     this.rules = new Rules(o.hub.db, o.log, this.now)
     this.wakes = new ChiefWakes(o.hub.db, o.log, this.now, this.proactivity)
+    this.wakeDispatcher = new WakeDispatcher({ hub: o.hub, wakes: this.wakes, log: o.log })
+    this.wakes.setOnEnqueued(() => this.wakeDispatcher.kick())
     this.proactivity.onChange(async (next) => {
       await this.wakes.reconcileQuietQueue(next)
     })
@@ -102,12 +107,15 @@ export class ChiefService {
     }))
     this.timer = setInterval(() => { void this.scanStuck() }, Math.max(1_000, Math.min(60_000, this.cfg.AA_CHIEF_STUCK_MIN * 60_000 / 3)))
     this.timer.unref()
+    this.wakeDispatcher.start()
   }
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     for (const off of this.offs) off()
     this.offs = []
+    this.wakes.setOnEnqueued(undefined)
+    await this.wakeDispatcher.stop()
     await Promise.allSettled([...this.deviceJobs])
     await this.digest.flushAi()
     await Promise.allSettled([...this.receiptJobs])
@@ -121,6 +129,7 @@ export class ChiefService {
     await this.digest.idle()
     await Promise.allSettled([...this.receiptJobs])
     await Promise.allSettled([...this.wakeJobs])
+    await this.wakeDispatcher.idle()
   }
 
   private async buildProactiveEvent(ev: import('@anywhereai/protocol').ChiefEvent): Promise<import('./rules.ts').ProactiveEvent> {
@@ -173,14 +182,21 @@ export class ChiefService {
     const job = (async () => {
       try {
         const priv = e.privacy !== 'normal'
-        const receipts = await completeDispatches(this.hub,e,this.events,this.ledger)
+        await completeDispatches(this.hub, e, this.events, this.ledger)
+        const matchedReceipt = await hasMatchingDispatchReceipt(this.hub.db, e)
         // only wake the Chief for work it did not do itself in a way that loops: everything is reported, the Chief filters by kind/task
-        if (!receipts) this.events.emit({ kind: 'turn_done', sessionId: e.sessionId, ...(e.deviceId ? { deviceId: e.deviceId } : {}), ...(e.taskId ? { taskId: e.taskId } : {}),
+        if (!matchedReceipt) this.events.emit({ kind: 'turn_done', sessionId: e.sessionId, ...(e.deviceId ? { deviceId: e.deviceId } : {}), ...(e.taskId ? { taskId: e.taskId } : {}),
           summary: `${e.agentId} finished a turn (${e.outcome})${priv ? '' : e.querySummary ? `: ${e.querySummary}` : ''}`.slice(0, 1_000),
           ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { turn: e.turn, outcome: e.outcome, startedBy: e.startedBy, privacy: e.privacy } })
         this.stuck.delete(e.sessionId)
         const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
         if (ch) this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
+        if (!matchedReceipt) {
+          await reportUserTurnToSupervisor(this.hub, e, this.wakes, {
+            matchedDispatchReceipt: matchedReceipt,
+            chiefTaskNotified: Boolean(ch && ch.task.origin === 'chief'),
+          })
+        }
       } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onEntry failed') }
     })()
     this.receiptJobs.add(job)
@@ -204,9 +220,13 @@ export class ChiefService {
     }
     if (state !== 'running') this.stuck.delete(id)
     if (state === 'idle' && (wasBusy || prev === 'running' || prev === 'waiting_user') && !nowBusy && agentId) {
-      const release = this.wakes.releaseBusyDeferred(agentId).then(() => undefined, () => undefined)
+      const release = this.wakes.releaseBusyDeferred(agentId).then((n) => {
+        if (n > 0) this.wakeDispatcher.kick()
+      }, () => undefined)
       this.wakeJobs.add(release)
       void release.finally(() => this.wakeJobs.delete(release))
+    } else if (agentId && (prev === undefined || ((queued ?? 0) === 0 && wasBusy))) {
+      this.wakeDispatcher.kick()
     }
   }
 
@@ -214,6 +234,7 @@ export class ChiefService {
     try {
       // Presence is persisted by the Hub (`device_presence`) and read on demand; it is deliberately not a Chief wake event.
       if (online) {
+        this.wakeDispatcher.kick()
         const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY id", [deviceId])).rows
         for (const session of sessions) {
           if (!this.hub.isOnline(deviceId)) break

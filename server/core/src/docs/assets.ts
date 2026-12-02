@@ -7,13 +7,14 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream, existsSync, type ReadStream } from 'node:fs'
 import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ATTACHMENT_LIMITS, ProtocolError } from '@anywhereai/protocol'
+import { ProtocolError } from '@anywhereai/protocol'
 import { IMAGE_ASSET_EXT_BY_MIME, imageMimeFromPath, isImageAssetPath, MAX_SEGMENTS } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { isSafeDocPath } from './types.ts'
 
-export const DOC_ASSET_MAX_BYTES = ATTACHMENT_LIMITS.maxBytes
+/** Embedded Vault document images stay capped at 25 MiB (installers use Attachments / Device Downloads up to 100 MiB). */
+export const DOC_ASSET_MAX_BYTES = 25 * 1024 * 1024
 
 const DOC_ASSET_LOCK_NS = 727_012
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)

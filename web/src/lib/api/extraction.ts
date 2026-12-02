@@ -124,9 +124,13 @@ export interface AcceptanceDocLink {
 }
 
 export interface AcceptanceFileLink {
-  deviceId: string
+  deviceId?: string
   deviceName?: string
-  path: string
+  path?: string
+  attachmentId?: string
+  name?: string
+  size?: number
+  sha256?: string
   title?: string
   description?: string
   mimeType?: string
@@ -603,20 +607,28 @@ function parseAcceptanceFiles(raw: unknown): AcceptanceFileLink[] {
   const seen = new Set<string>()
   for (const item of arr(raw)) {
     if (!isObj(item)) continue
-    const deviceId = str(item.deviceId)
-    const path = str(item.path)
-    if (!deviceId || !path || !isSafeDevicePath(path)) continue
-    const key = `${deviceId}\u0000${path}`
+    const rawDev = str(item.deviceId)
+    const rawPath = str(item.path)
+    const hasDevice = Boolean(rawDev && rawPath && isSafeDevicePath(rawPath))
+    const attachmentId = str(item.attachmentId)
+    if (!hasDevice && !attachmentId) continue
+    const key = hasDevice ? `dev:${rawDev!}\u0000${rawPath!}` : `att:${attachmentId!}`
     if (seen.has(key)) continue
     seen.add(key)
-    const deviceName = str(item.deviceName)
+    const deviceName = hasDevice ? str(item.deviceName) : undefined
+    const name = str(item.name)
+    const size = typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0 ? Math.floor(item.size) : undefined
+    const sha256 = str(item.sha256)
     const title = str(item.title)
     const description = str(item.description)
     const mimeType = str(item.mimeType)
     out.push({
-      deviceId,
-      path,
+      ...(hasDevice ? { deviceId: rawDev!, path: rawPath! } : {}),
       ...(deviceName ? { deviceName } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(name ? { name } : {}),
+      ...(size !== undefined ? { size } : {}),
+      ...(sha256 && /^[0-9a-f]{64}$/i.test(sha256) ? { sha256: sha256.toLowerCase() } : {}),
       ...(title ? { title } : {}),
       ...(description ? { description } : {}),
       ...(mimeType ? { mimeType } : {}),

@@ -52,20 +52,30 @@ const snapshot = async (sid: string) => {
   return { ...r, leases: l, deliveries: dl }
 }
 
-test('agent_ask ladder with a capable fake device: fork -> node.session.fork + ask (never deliver/lease/append); snapshot; auto picks fork first', async () => {
+test('agent_ask ladder with a capable fake device: fork -> single node.session.ask (no double node.session.fork; never deliver/lease/append); snapshot; auto picks fork first', async () => {
   const sid = await sess('forky', { cwd: '/w/f', writes: false }); await turn(sid, 'inside answer')
-  handlers['node.session.fork'] = () => ({ forkRef: 'fork-1' })
-  handlers['node.session.ask'] = (p) => ({ answer: `A(${p.mode}) ${p.question}`, modeUsed: p.mode, basedOn: { turn: 0, asOf: 123, includesInflight: false }, forkRef: p.forkRef })
+  handlers['node.session.fork'] = () => ({ forkRef: 'should-not-be-called' })
+  handlers['node.session.ask'] = (p) => ({
+    answer: `A(${p.mode}) ${p.question}`,
+    modeUsed: p.mode,
+    basedOn: { turn: 0, asOf: 123, includesInflight: false },
+    ...(p.mode === 'fork' ? { forkRef: 'fork-1' } : {}),
+  })
   const before = await snapshot(sid); const tl = await timeline(sid)
   calls.length = 0
   const f = await call('agent_ask', { session: sid, question: 'why?', mode: 'fork', request_id: 'ask-fork-1' })
   assert.equal(f.ok, true); assert.equal(f.mode_used, 'fork'); assert.equal(f.fork_id, 'fork-1'); assert.match(f.answer, /A\(fork\)/); assert.equal(f.based_on.includes_inflight, false); assert.ok(f.disclaimer)
-  assert.deepEqual(calls, ['node.session.fork', 'node.session.ask'])
-  assert.ok(!calls.includes('node.session.send') && !calls.includes('node.lease.acquire') && !calls.includes('node.session.open'))
+  assert.equal(f.model_asked, true); assert.equal(f.degraded, false); assert.equal(f.degradation_reason, null); assert.equal(f.degradation_notice, null)
+  assert.deepEqual(calls, ['node.session.ask'], 'Hub must NOT pre-call node.session.fork before node.session.ask')
+  assert.ok(!calls.includes('node.session.fork') && !calls.includes('node.session.send') && !calls.includes('node.lease.acquire') && !calls.includes('node.session.open'))
   const s = await call('agent_ask', { session: sid, question: 'status?', mode: 'snapshot', request_id: 'ask-snap-1' })
-  assert.equal(s.ok, true); assert.equal(s.mode_used, 'snapshot'); assert.equal(s.fork_id, null)
+  assert.equal(s.ok, true); assert.equal(s.mode_used, 'snapshot'); assert.equal(s.fork_id, null); assert.equal(s.model_asked, true); assert.equal(s.degraded, false)
   const a = await call('agent_ask', { session: sid, question: 'auto?', mode: 'auto', request_id: 'ask-auto-1' })
-  assert.equal(a.ok, true); assert.equal(a.mode_used, 'fork'); assert.equal(a.requested_mode, 'auto'); assert.deepEqual(a.available_modes.sort(), ['digest', 'fork', 'snapshot'])
+  assert.equal(a.ok, true); assert.equal(a.mode_used, 'fork'); assert.equal(a.requested_mode, 'auto'); assert.equal(a.model_asked, true); assert.equal(a.degraded, false); assert.deepEqual(a.available_modes.sort(), ['digest', 'fork', 'snapshot'])
+  // digest-only agent in auto mode degrades explicitly with model_asked=false and agent_unsupported
+  const plainSid = await sess('plain', { cwd: '/w/p', writes: false }); await turn(plainSid, 'plain reply')
+  const dg = await call('agent_ask', { session: plainSid, question: 'live?', mode: 'auto', request_id: 'ask-plain-1' })
+  assert.equal(dg.ok, true); assert.equal(dg.mode_used, 'digest'); assert.equal(dg.model_asked, false); assert.equal(dg.degraded, true); assert.equal(dg.degradation_reason, 'agent_unsupported'); assert.ok(typeof dg.degradation_notice === 'string' && dg.degradation_notice.length > 0)
   // target untouched: timeline, lease, deliveries, state, queue
   assert.deepEqual(await snapshot(sid), before); assert.deepEqual(await timeline(sid), tl)
   assert.equal((await env.db.query(`SELECT count(*)::int AS n FROM sessions WHERE kind='ask-fork'`)).rows[0]!.n, 0, 'no ask-fork session is created in the hub')
@@ -76,17 +86,19 @@ test('ladder fallback is reported honestly: auto skips an unsupported rung; a de
   handlers['node.session.ask'] = (p) => ({ answer: 'snap answer', modeUsed: 'snapshot', basedOn: { turn: 0, asOf: 1, includesInflight: false } })
   const a = await call('agent_ask', { session: sid, question: 'q?', mode: 'auto', request_id: 'lad-1' })
   assert.equal(a.mode_used, 'snapshot', 'fork unsupported -> snapshot, no downgrade noise needed')
-  // snapshot fails on the device -> auto continues to digest and says so
+  assert.equal(a.model_asked, true); assert.equal(a.degraded, false); assert.equal(a.degradation_reason, null)
+  // snapshot fails on the device -> auto continues to digest and says so explicitly
   handlers['node.session.ask'] = () => { throw Object.assign(new Error('side chat refused'), { code: 'E_FORK_UNSUPPORTED' }) }
   const d = await call('agent_ask', { session: sid, question: 'q2?', mode: 'auto', request_id: 'lad-2' })
   assert.equal(d.ok, true); assert.equal(d.mode_used, 'digest'); assert.equal(d.downgraded_from, 'snapshot'); assert.equal(d.tried[0].code, 'E_FORK_UNSUPPORTED')
+  assert.equal(d.model_asked, false); assert.equal(d.degraded, true); assert.equal(d.degradation_reason, 'fork_failed'); assert.ok(typeof d.degradation_notice === 'string' && d.degradation_notice.length > 0)
   // explicit fork on a snapshot-only agent: refused, never silently downgraded, hint lists the modes
   const f = await call('agent_ask', { session: sid, question: 'q3?', mode: 'fork', request_id: 'lad-3' })
   assert.equal(f.ok, false); assert.equal(f.code, 'E_FORK_UNSUPPORTED'); assert.equal(f.retryable, false); assert.ok(f.hint.includes('snapshot')); assert.deepEqual(f.details.available.sort(), ['digest', 'snapshot'])
   // explicit snapshot, device offline -> E_DEVICE_OFFLINE (no silent digest)
   const forky = await sess('forky'); await turn(forky, 'y')
   // fork on forky where the device ask times out -> E_ASK_TIMEOUT (explicit fork never degrades)
-  handlers['node.session.fork'] = () => ({ forkRef: 'fk' }); handlers['node.session.ask'] = () => { throw Object.assign(new Error('late'), { code: 'E_TIMEOUT' }) }
+  handlers['node.session.ask'] = () => { throw Object.assign(new Error('late'), { code: 'E_TIMEOUT' }) }
   const t = await call('agent_ask', { session: forky, question: 'slow?', mode: 'fork', request_id: 'lad-4' })
   assert.equal(t.ok, false); assert.equal(t.code, 'E_ASK_TIMEOUT'); assert.equal(t.retryable, true)
   // readonly_resume is disabled until verified

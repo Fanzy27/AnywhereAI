@@ -284,7 +284,7 @@ export class DshProjector {
         })
         return
       }
-      const pendingExpected = source === undefined || source === 'user' ? this.expectedInput : undefined
+      const pendingExpected = source === undefined || source === 'user' || anywhereKind === 'anywhere-event' ? this.expectedInput : undefined
       const cleaned = extractCleanedUserTextAndRefs(message.content, pendingExpected?.attachments?.length || 50)
       if (rawInput !== '' || nativeAtts.length > 0 || cleaned.recovered.length > 0 || (pendingExpected?.attachments?.length ?? 0) > 0) {
         const expected = pendingExpected
@@ -318,11 +318,21 @@ export class DshProjector {
         const attachments = matched && expected?.attachments?.length ? expected.attachments : fallbackAtts
         // Delivery provenance wins (a Chief-sent message carries {kind:'automation',source:'chief'}); otherwise derive it
         // from the engine's own source so hub wake batches and agent-to-agent messages keep their identity.
+        const rawAnywhereOrigin = message.source?.anywhereOrigin
+        const anywhereOrigin = rawAnywhereOrigin && typeof rawAnywhereOrigin === 'object' && typeof rawAnywhereOrigin.kind === 'string'
+          ? {
+              kind: rawAnywhereOrigin.kind,
+              ...(typeof rawAnywhereOrigin.source === 'string' && rawAnywhereOrigin.source !== '' ? { source: rawAnywhereOrigin.source.slice(0, 200) } : {}),
+            }
+          : undefined
         const origin = matched && expected?.origin !== undefined ? expected.origin
+          : anywhereOrigin !== undefined ? anywhereOrigin
           : (anywhereKind === 'anywhere-event' || source === 'anywhere-event') ? { kind: 'automation', source: 'chief-events' }
           : ['bot', 'agent-message', 'subagent-settled'].includes(source) ? { kind: 'automation', source: 'agent:' + String(message.source?.senderName ?? message.source?.senderSessionId ?? source).slice(0, 150) }
           : { kind: 'user' }
-        const safeInputId = matched && typeof expected.inputId === 'string' && expected.inputId !== '' ? expected.inputId.slice(0, 200) : undefined
+        const safeInputId = matched && typeof expected.inputId === 'string' && expected.inputId !== ''
+          ? expected.inputId.slice(0, 200)
+          : (typeof message.source?.anywhereInputId === 'string' && message.source.anywhereInputId !== '' ? message.source.anywhereInputId.slice(0, 200) : undefined)
         this.emit({
           kind: 'user_message',
           input: boundText(resolvedInput, 1_000_000, { mode: 'head-tail' }).text,

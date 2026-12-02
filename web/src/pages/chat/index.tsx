@@ -59,7 +59,7 @@ import { projectsApi } from '../../lib/api/projects'
 import { mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { ChatMcpAppsTrigger } from '../../components/mcp/ChatMcpAppsTrigger'
-import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { isQueuedItemCancellable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
 import { orderPending } from '../../features/chat/decisionRules'
 import { dockUi } from '../../features/chat/answerUi'
@@ -74,7 +74,7 @@ import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiv
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
+import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
@@ -335,17 +335,23 @@ export default function Page({ param, go }: PageProps) {
       }
     } catch { /* storage blocked: the feature still works for this session, the dots may start noisy next launch */ }
   }, [liveOn, sessions])
-  // Warm the sessions the user is most likely to open next: always prioritize Anywhere (pinned first on the mobile
-  // rail & desktop sidebar), then the top recent non-archived sessions. Never prefetch an optimistic draft session.
+  // Warm the sessions the user is most likely to open next:
+  //  1. Pre-hydrate local IndexedDB cache for the top 15 recent sessions (0 bytes network -> instant 0ms paint on tap).
+  //  2. Bounded-concurrency (`concurrency: 2`), TTL/in-flight deduplicated snapshot prefetch for Anywhere + top recent sessions.
+  const hydrateIds = useMemo(
+    () => selectWarmSessionIds({ sessions, chiefSessionId: chiefSession?.id, excludeId: createdPending?.id, limit: 15 }).join(','),
+    [sessions, chiefSession?.id, createdPending?.id],
+  )
   const warmIds = useMemo(
-    () => selectWarmSessionIds({ sessions, chiefSessionId: chiefSession?.id, excludeId: createdPending?.id, limit: 5 }).join(','),
+    () => selectWarmSessionIds({ sessions, chiefSessionId: chiefSession?.id, excludeId: createdPending?.id, limit: 6 }).join(','),
     [sessions, chiefSession?.id, createdPending?.id],
   )
   useEffect(() => {
     if (!liveOn || !hub) return
     const hk = hubKey(hub)
-    for (const sid of warmIds ? warmIds.split(',') : []) prefetchSession(hk, sid)
-  }, [liveOn, hub, warmIds])
+    if (hydrateIds) prehydrateCachedSessions(hk, hydrateIds.split(','))
+    if (warmIds) prefetchSessions(hk, warmIds.split(','), { concurrency: 2 })
+  }, [liveOn, hub, hydrateIds, warmIds])
 
   // Keep bound todos in step with what the session does (only for sessions this page drives).
   const lastState = useRef<Record<string, string>>({})
@@ -364,6 +370,25 @@ export default function Page({ param, go }: PageProps) {
     () => (deepLinkProjId ? projects.find((p) => p.id === deepLinkProjId && p.status !== 'archived') : undefined),
     [deepLinkProjId, projects],
   )
+  // On mobile, opening a Level-2 Project Detail pre-hydrates all child sessions from IndexedDB (0 network)
+  // and bounded-prefetches the project keeper + top 2 recent child sessions before the user taps into one.
+  const projectWarmIds = useMemo(() => {
+    if (!phone || !deepLinkProject) return ''
+    const ids: string[] = []
+    if (deepLinkProject.botSessionId) ids.push(deepLinkProject.botSessionId)
+    const children = sessions
+      .filter((s) => s.projectId === deepLinkProject.id && s.state !== 'archived' && s.id !== deepLinkProject.botSessionId)
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+    for (const c of children.slice(0, 8)) ids.push(c.id)
+    return ids.join(',')
+  }, [phone, deepLinkProject, sessions])
+  useEffect(() => {
+    if (!liveOn || !hub || !projectWarmIds) return
+    const hk = hubKey(hub)
+    const list = projectWarmIds.split(',')
+    prehydrateCachedSessions(hk, list)
+    prefetchSessions(hk, list.slice(0, 3), { concurrency: 2 })
+  }, [liveOn, hub, projectWarmIds])
   const byProjectLink = useMemo(() => {
     if (phone || !deepLinkProject) return undefined
     if (deepLinkProject.hasBot && deepLinkProject.botSessionId) {
@@ -874,7 +899,8 @@ export default function Page({ param, go }: PageProps) {
           initialEffort={retryForDraft?.effort}
           initialPlanMode={retryForDraft?.planMode}
           initialModeId={retryForDraft?.modeId}
-          onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)} />
+          onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)}
+          onAgentsChanged={() => { void liveAgents.refresh() }} />
   ) : null
   const convEl = selected && selAgent ? (
         <PaneErrorBoundary
@@ -1079,6 +1105,14 @@ export default function Page({ param, go }: PageProps) {
             returnProjectIdRef.current = null
             go('chat', id)
           }}
+          onPrefetchSession={(sid) => {
+            if (liveOn && hub) prefetchSession(hubKey(hub), sid)
+          }}
+          onPrefetchAgent={(agent) => {
+            if (!liveOn || !hub) return
+            const latest = findLatestAgentSession(agent, sessions)
+            if (latest) prefetchSession(hubKey(hub), latest.id)
+          }}
           onPickAgent={(agent) => {
             setUnattachedAgent(null)
             returnProjectIdRef.current = null
@@ -1102,6 +1136,9 @@ export default function Page({ param, go }: PageProps) {
               onPickSession={(sid) => {
                 returnProjectIdRef.current = pushedProject.id
                 go('chat', sid)
+              }}
+              onPrefetchSession={(sid) => {
+                if (liveOn && hub) prefetchSession(hubKey(hub), sid)
               }}
               onOpenBot={() => {
                 returnProjectIdRef.current = pushedProject.id
@@ -1658,10 +1695,12 @@ export function SessionList({
       const deviceOffline = effectiveDeviceState === 'offline'
       const offline = deviceOffline || agent.state === 'offline'
       const issueState = resolveDeviceAgentRowIssue(agent, effectiveDeviceState)
-      const issueLabel = issueState ? t(`status.agent.${issueState}`) : ''
+      const issueLabel = issueState
+        ? (issueState === 'blocked' && agent.needsLogin ? t('status.agent.needsLogin') : t(`status.agent.${issueState}`))
+        : ''
       const deviceStateLabel = t(`status.device.${effectiveDeviceState}`)
       const ariaLabel = [agent.name, issueLabel || (deviceOffline ? deviceStateLabel : '')].filter(Boolean).join(' · ')
-      const titleText = [agent.role, issueLabel || deviceStateLabel].filter(Boolean).join(' · ')
+      const titleText = [agent.role, issueLabel || deviceStateLabel, agent.needsLogin ? agent.loginHint : undefined].filter(Boolean).join(' · ')
       return (
         <button
           key={agent.id}
@@ -2533,6 +2572,15 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       : (tr.backgroundTasks ?? [])),
     [liveOn, ls.meta, tr.backgroundTasks, session.backgroundTasks],
   )
+  const activeTurnYielded = useMemo(() => {
+    const entries = Object.values(tr.turns)
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const tm = entries[i]
+      if (tm && tm.endedAt === undefined) return tm.monitoring === true
+    }
+    return false
+  }, [tr.turns])
+  const isWaitingBgTasks = running && (isMonitoring || activeTurnYielded)
   // One timer from the send press: the turn this send created starts its header at `sendMark.at` instead of the later
   // `turn_started` timestamp (engine boot time is part of what the user is waiting for). The provisional header below stays
   // on screen in the exact same slot until the turn ends and the completed header takes over.
@@ -2589,11 +2637,19 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     : agent.kind === 'cli' || agent.kind === 'device-bot'
   const canLiveCompact = (agent.compact === true || liveCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact')) && !isBusy
   const queue = liveOn
-    ? (ls.queue?.items ?? []).map((item) => ({
-        id: item.inputId,
-        text: item.preview?.trim() || '…',
-        at: item.enqueuedAt ?? Date.now(),
-      }))
+    ? (ls.queue?.items ?? []).map((item) => {
+        const origin = item.origin
+        const cancellable = item.cancellable !== undefined
+          ? item.cancellable
+          : (origin === undefined || origin.kind === 'user')
+        return {
+          id: item.inputId,
+          text: item.preview?.trim() || '…',
+          at: item.enqueuedAt ?? Date.now(),
+          ...(origin ? { origin } : {}),
+          cancellable,
+        }
+      })
     : runs.data.queue[sid] ?? []
   const prefs = runs.data.prefs[sid] ?? runs.data.agentPrefs[agent.id] ?? defaultPrefs(!!session.writes)
   const runtimeInfo = useMemo(() => {
@@ -2836,6 +2892,16 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     } else if (running) runs.stop(sid)
     else if (extBusy) onStopExternal()
   }
+  const endBgWait = () => {
+    if (liveOn) {
+      // Omitting `stopBackgroundTasks` stops finite waiting tasks and settles the held turn as aborted
+      // while leaving unrelated persistent monitors intact; if only persistent tasks exist, stop all.
+      const hasFinite = liveBackgroundTasks.some((task) => task.persistent !== true)
+      void ls.stop(false, hasFinite ? undefined : true).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    } else {
+      stop()
+    }
+  }
   const stopBgTask = useCallback(async (taskId: string) => {
     if (!liveOn) return
     try {
@@ -2847,28 +2913,34 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     }
   }, [liveOn, ls, onSessionsChanged, t, toast])
   const editQueuedItem = (id: string, text: string) => {
+    const target = queue.find((x) => x.id === id)
+    if (target && !isQueuedItemCancellable(target)) return
     const trimmed = text.trim()
     if (!trimmed) return
     if (liveOn) {
-      void ls.editQueued(id, trimmed).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      void ls.editQueued(id, trimmed).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
     } else {
       runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text: trimmed } : x)))
     }
   }
   const removeQueuedItem = (id: string) => {
+    const target = queue.find((x) => x.id === id)
+    if (target && !isQueuedItemCancellable(target)) return
     if (liveOn) {
-      void ls.withdrawQueued(id).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      void ls.withdrawQueued(id).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
     } else {
       runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))
     }
   }
   const steerQueuedItem = (id: string) => {
+    const target = queue.find((x) => x.id === id)
+    if (target && !isQueuedItemCancellable(target)) return
     if (liveOn) {
       void ls.steerQueued(id)
         .then((r) => {
           if (r?.stopAndSent) toast(t('cx.delivery.stopAndSentToast'))
         })
-        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' }))
     } else if (!runs.steer(sid, id)) {
       toast(t('cx.queue.noSteer'))
     }
@@ -2986,13 +3058,27 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
-        loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
+        loading={(liveOn ? ls.loading : loading) ? (
+          <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
+            <div className="cx-skel-row is-you"><Skeleton w="54%" h={34} /></div>
+            <div className="cx-skel-row is-agent">
+              <Skeleton w="78%" h={15} />
+              <Skeleton w="92%" h={15} />
+              <Skeleton w="62%" h={15} />
+            </div>
+            <div className="cx-skel-row is-you"><Skeleton w="40%" h={30} /></div>
+            <div className="cx-skel-row is-agent">
+              <Skeleton w="84%" h={15} />
+              <Skeleton w="50%" h={15} />
+            </div>
+          </div>
+        ) : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
       {pending.length > 0 ? (
         <div className="chat-bottom-dock">
           {folded ? (
             <>
-              <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
+              <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} waiting={isWaitingBgTasks} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} onEndWait={isWaitingBgTasks ? endBgWait : undefined} />
               <OrcaDockedTaskList nodes={viewNodes} running={running} />
             </>
           ) : null}
@@ -3009,7 +3095,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (
         <div className="chat-bottom-dock">
-          <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} />
+          <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} waiting={isWaitingBgTasks} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} onEndWait={isWaitingBgTasks ? endBgWait : undefined} />
           <OrcaDockedTaskList nodes={viewNodes} running={running} />
           <QueueDock items={queue} canSteer={foregroundBusy} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}
             onEdit={editQueuedItem}

@@ -7,7 +7,7 @@
  */
 import './inbox.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ExternalLink, Keyboard, Loader2, PanelRight } from 'lucide-react'
+import { ExternalLink, Keyboard, Loader2, Maximize2, Minimize2, PanelRight } from 'lucide-react'
 import { ChevronDown, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -23,15 +23,20 @@ import { WindowBarContent } from '../../shell/WindowBar'
 import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
-  batchDecideCandidates, candidateCardsOf, decideCandidate, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
+  batchDecideCandidates, candidateCardsOf, decideCandidate, docPatchPayloadOf, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, todoPayloadOf, useExtractionInbox,
   type Acceptance, type AcceptanceDocLink, type AcceptanceFileLink, type AcceptanceImage, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
+import { normalizeProjectDocPath } from '../../lib/api/projects'
+import { isHtmlDocPath } from '../docs/docMedia'
+import { usePrefs } from '../settings/prefs'
+import { MobileInboxView } from './MobileInboxView'
+import { formatCompactSource, type MobileCardIcon, type MobileCardTone, type MobileInboxCardItem, type MobileInboxFilterId } from './mobileInboxModel'
 import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { Inspector } from '../../features/inspector/Inspector'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { baseName, type PresentedFile } from '../../features/inspector/model'
 import { openFileKey, useInspector, type InspectorTab } from '../../features/inspector/useInspector'
-import { downloadSessionFile, fetchDeviceImageBlobUrl } from '../../features/inspector/viewers/fileLoader'
+import { downloadAttachmentFile, downloadSessionFile, fetchDeviceImageBlobUrl } from '../../features/inspector/viewers/fileLoader'
 import { HtmlViewer } from '../../features/inspector/viewers/HtmlViewer'
 import { ImageViewer } from '../../features/inspector/viewers/ImageViewer'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
@@ -174,7 +179,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const t = useT(), lang = useLang()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
+  const phone = bp === 'phone'
   const kbd = bp !== 'phone'
+  const { mobileInboxStyle } = usePrefs()
   const { toast, documentBodies } = useStore()
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
@@ -189,6 +196,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const [filter, setFilter] = useState<LiveFilter>('all')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [mobileOpenKey, setMobileOpenKey] = useState<string | null>(null)
   const [selectedBatchKeys, setSelectedBatchKeys] = useState<Set<string>>(() => new Set())
   const [batchBusy, setBatchBusy] = useState<'approve' | 'reject' | null>(null)
   const [showKeys, setShowKeys] = useState(false)
@@ -413,16 +421,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     [allEntries, filter],
   )
   const activeEntry = useMemo(
-    () => filteredEntries.find((e) => e.key === selectedKey) ?? filteredEntries[0] ?? null,
-    [filteredEntries, selectedKey],
+    () => (phone
+      ? (mobileOpenKey ? allEntries.find((e) => e.key === mobileOpenKey) ?? null : null)
+      : (filteredEntries.find((e) => e.key === selectedKey) ?? filteredEntries[0] ?? null)),
+    [phone, mobileOpenKey, allEntries, filteredEntries, selectedKey],
   )
 
   // Pin whatever the detail pane is showing. Without this the pane follows "the first entry", so a request that arrives while you
   // are reading (now within a fraction of a second, because the hub pushes it) would swap the card under you and drop what you typed.
   // Once the pinned entry is decided it disappears from the list and the pane falls back to the first remaining one, which is pinned in turn.
   useEffect(() => {
-    if (activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
-  }, [activeEntry, selectedKey])
+    if (!phone && activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
+  }, [phone, activeEntry, selectedKey])
 
   // Right-hand Inspector sidebar for acceptance cards (reuses Orca FilesTab + RichFilePreview + BrowserWorkspace).
   const activeAcceptance: Acceptance | null = activeEntry && 'acceptance' in activeEntry ? activeEntry.acceptance : null
@@ -470,13 +480,17 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     const seen = new Set<string>()
     const at = activeAcceptance.updatedAt ?? activeAcceptance.createdAt
     for (const f of activeAcceptance.files ?? []) {
-      const key = openFileKey({ path: f.path, deviceId: f.deviceId })
+      const displayPath = f.path || f.name || f.attachmentId || 'file'
+      const key = openFileKey({ path: displayPath, deviceId: f.deviceId, attachmentId: f.attachmentId })
       if (seen.has(key)) continue
       seen.add(key)
       out.push({
-        path: f.path,
-        deviceId: f.deviceId,
-        deviceName: f.deviceName ?? deviceNameById.get(f.deviceId),
+        path: displayPath,
+        ...(f.deviceId ? { deviceId: f.deviceId, deviceName: f.deviceName ?? deviceNameById.get(f.deviceId) } : {}),
+        ...(f.attachmentId ? { attachmentId: f.attachmentId } : {}),
+        ...(f.size !== undefined ? { byteSize: f.size } : {}),
+        ...(f.mimeType ? { mimeType: f.mimeType } : {}),
+        ...(f.sha256 ? { sha256: f.sha256 } : {}),
         ...(f.title ? { title: f.title } : {}),
         ...(f.description ? { description: f.description } : {}),
         toolId: `acc:${activeAcceptance.id}`,
@@ -524,11 +538,15 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   useEffect(() => { setModalFileOpen(false) }, [inspectorSessionId, desktop])
 
   const handleOpenAcceptanceFile = useCallback((file: AcceptanceFileLink) => {
+    const displayPath = file.path || file.name || file.attachmentId || 'file'
     inspector.openFile({
-      path: file.path,
-      deviceId: file.deviceId,
-      deviceName: file.deviceName ?? deviceNameById.get(file.deviceId),
-      title: file.title,
+      path: displayPath,
+      ...(file.deviceId ? { deviceId: file.deviceId, deviceName: file.deviceName ?? deviceNameById.get(file.deviceId) } : {}),
+      ...(file.attachmentId ? { attachmentId: file.attachmentId } : {}),
+      ...(file.size !== undefined ? { byteSize: file.size } : {}),
+      ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+      ...(file.sha256 ? { sha256: file.sha256 } : {}),
+      title: file.title ?? file.name,
       description: file.description,
     })
     if (!desktop) setModalFileOpen(true)
@@ -577,6 +595,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     [previewDoc?.path],
   )
 
+  const [modalFileFullscreen, setModalFileFullscreen] = useState(false)
   const modalActiveFile = !desktop && modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
@@ -585,12 +604,23 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     <>
       <Overlay
         open={modalActiveFile !== undefined}
-        onClose={() => setModalFileOpen(false)}
+        onClose={() => { setModalFileOpen(false); setModalFileFullscreen(false) }}
         title={modalActiveFile ? (modalActiveFile.title?.trim() || baseName(modalActiveFile.path)) : ''}
+        headerActions={
+          <IconButton
+            icon={modalFileFullscreen ? Minimize2 : Maximize2}
+            size={16}
+            label={t(modalFileFullscreen ? 'wb.panel.exitFullscreen' : 'wb.panel.fullscreen')}
+            aria-pressed={modalFileFullscreen}
+            data-testid="mobile-preview-fullscreen"
+            onClick={() => setModalFileFullscreen((v) => !v)}
+          />
+        }
+        className={cx('orca-preview-overlay', modalFileFullscreen && 'is-fullscreen')}
         wide
       >
         {modalActiveFile && (
-          <div className="orca-modal-preview" data-testid="inbox-mobile-file-preview">
+          <div className="orca-modal-preview" data-testid="inbox-mobile-file-preview" data-fullscreen={modalFileFullscreen ? 'true' : 'false'}>
             <OrcaFilePreviewPane store={inspector} file={modalActiveFile} hideBack />
           </div>
         )}
@@ -645,8 +675,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           <LightboxImageContent
             image={lightbox.image}
             initialSrc={lightbox.src}
-            onDownload={lightbox.image.deviceId && lightbox.image.path
-              ? () => { void downloadSessionFile({ kind: 'device', deviceId: lightbox.image.deviceId! }, lightbox.image.path!) }
+            onDownload={(lightbox.image.deviceId && lightbox.image.path) || lightbox.image.attachmentId
+              ? () => {
+                  const req = lightbox.image.deviceId && lightbox.image.path
+                    ? downloadSessionFile({ kind: 'device', deviceId: lightbox.image.deviceId }, lightbox.image.path)
+                    : downloadAttachmentFile(lightbox.image.attachmentId!, lightbox.image.title || 'image')
+                  void req.then((res) => {
+                    if (!res.ok) toast(t('wb.preview.downloadFailed', { reason: errText(t, res.code, res.details, res.message) }), { tone: 'danger' })
+                    else if (res.savedPath) toast(t('wb.preview.downloadSaved', { name: res.name }), { tone: 'ok' })
+                  })
+                }
               : undefined}
           />
         )}
@@ -786,12 +824,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     appliedParamRef.current = param
     setFilter((f) => (f === 'all' || f === match.group ? f : 'all'))
     setSelectedKey(match.key)
+    if (phone) {
+      setMobileOpenKey(match.key)
+      return
+    }
     requestAnimationFrame(() => {
       const el = document.getElementById(`live-inbox-${match.key}`)
       el?.scrollIntoView({ block: 'center' })
       el?.focus({ preventScroll: true })
     })
-  }, [onActive, param, allEntries])
+  }, [onActive, param, allEntries, phone])
 
   // Unified rapid keyboard navigation on desktop & tablet live triage
   useEffect(() => {
@@ -869,6 +911,360 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const loadingNow = (inbox.loading || ext.loading || calSync.loading) && items.length === 0 && extCount === 0 && calendarConflicts.length === 0
   const emptyNow = allEntries.length === 0 && taskCandidates.length === 0
   const loadFailed = (inbox.error !== null || ext.error !== null || calSync.error !== null) && emptyNow
+
+  /** Map real `allEntries` to compact mobile card models (zero invented backend fields; NO body summary line on Scheme B). */
+  const mobileCards = useMemo<MobileInboxCardItem[]>(() => {
+    if (!phone) return []
+    const out: MobileInboxCardItem[] = []
+    for (const entry of allEntries) {
+      if ('item' in entry) {
+        const it = entry.item
+        const proj = projectForSession(it.sessionId)
+        const owner = agentLabel(it)
+        const icon: MobileCardIcon = it.kind === 'approval' ? 'terminal' : it.kind === 'question' ? 'help' : 'alert'
+        const q0 = it.questions?.[0]
+        const microSignal = it.kind === 'approval'
+          ? (it.action?.trim() || undefined)
+          : it.kind === 'question'
+            ? (q0?.options.length ? t('inbox.mobile.optionsCount', { n: q0.options.length }) : undefined)
+            : undefined
+        const focusCue = it.kind === 'approval' ? (it.action?.trim() || it.detail?.trim()) : q0?.text?.trim()
+        out.push({
+          key: entry.key,
+          group: entry.group,
+          blocking: entry.blocking,
+          batchEligible: false,
+          kindLabel: entry.kindLabel,
+          shortTag: entry.kindLabel,
+          tone: 'terra',
+          icon,
+          title: entry.title,
+          projectId: proj?.id,
+          projectName: proj?.name,
+          ownerName: owner,
+          sourceDisplay: formatCompactSource(proj?.name, owner),
+          time: entry.time,
+          sortTs: it.askedAt || 0,
+          microSignal,
+          microMono: it.kind === 'approval',
+          focusCue,
+          focusCueMono: it.kind === 'approval',
+        })
+      } else if ('acceptance' in entry) {
+        const a = entry.acceptance
+        const isBlocker = a.cardKind === 'blocker'
+        const proj = a.projectId ? liveProjects.data.find((p) => p.id === a.projectId) : undefined
+        const projName = a.projectName ?? proj?.name
+        const owner = a.ownerName ?? 'Anywhere'
+        const lastRep = a.replies && a.replies.length > 0 ? a.replies[a.replies.length - 1] : undefined
+        const hasNewAgentReply = lastRep?.by === 'agent'
+        const sortTs = a.updatedAt ?? a.createdAt ?? 0
+        if (isBlocker) {
+          const bk = a.blockerKind ?? 'input'
+          const icon: MobileCardIcon = bk === 'decision' ? 'scale' : bk === 'input' ? 'input' : 'lock'
+          const microSignal = a.sensitiveInput
+            ? t('inbox.mobile.sensitiveHint')
+            : (a.options && a.options.length > 0 ? t('inbox.mobile.optionsCount', { n: a.options.length }) : undefined)
+          out.push({
+            key: entry.key,
+            group: 'decisions',
+            blocking: true,
+            batchEligible: false,
+            kindLabel: t(`inbox.mobile.blockerKind.${bk}`),
+            shortTag: t(`inbox.mobile.shortTag.blocker.${bk}`),
+            tone: 'terra',
+            icon,
+            title: entry.title,
+            projectId: a.projectId ?? proj?.id,
+            projectName: projName,
+            ownerName: owner,
+            sourceDisplay: formatCompactSource(projName, owner),
+            time: entry.time,
+            sortTs,
+            microSignal,
+            focusCue: a.actionNeeded?.trim() || a.context?.trim(),
+            hasNewAgentReply,
+          })
+        } else {
+          const htmlDocsCount = (a.docs ?? []).filter((d) => isHtmlDocPath(d.path)).length
+          const filesCount = (a.files?.length ?? 0) + htmlDocsCount + (a.images?.length ?? 0)
+          const todosCount = a.todos?.length ?? 0
+          const microParts = [
+            filesCount > 0 ? t('inbox.mobile.filesShort', { n: filesCount }) : '',
+            todosCount > 0 ? t('inbox.mobile.todosShort', { n: todosCount }) : '',
+          ].filter(Boolean)
+          out.push({
+            key: entry.key,
+            group: 'acceptances',
+            blocking: false,
+            batchEligible: false,
+            kindLabel: t('inbox.extract.group.acceptances'),
+            shortTag: t('inbox.mobile.shortTag.acceptance'),
+            tone: 'ok',
+            icon: 'checkCircle',
+            title: entry.title,
+            projectId: a.projectId ?? proj?.id,
+            projectName: projName,
+            ownerName: owner,
+            sourceDisplay: formatCompactSource(projName, owner),
+            time: entry.time,
+            sortTs,
+            microSignal: microParts.join(' · ') || undefined,
+            filesCount: filesCount || undefined,
+            todosCount: todosCount || undefined,
+            hasNewAgentReply,
+          })
+        }
+      } else if ('confirmation' in entry) {
+        const c = entry.confirmation
+        const ui = c.deviceId ? `${c.deviceId}:${c.agentId}` : c.agentId
+        const agName = agents.data.find((a) => a.id === ui || a.id === c.agentId)?.name ?? (c.agentId || '—')
+        const proj = projectForSession(c.sessionId)
+        out.push({
+          key: entry.key,
+          group: 'decisions',
+          blocking: true,
+          batchEligible: false,
+          kindLabel: entry.kindLabel,
+          shortTag: t('inbox.mobile.shortTag.confirm'),
+          tone: 'terra',
+          icon: 'terminal',
+          title: entry.title,
+          projectId: proj?.id,
+          projectName: proj?.name,
+          ownerName: agName,
+          sourceDisplay: formatCompactSource(proj?.name, agName),
+          time: entry.time,
+          sortTs: c.createdAt || 0,
+          microSignal: c.dropQueue ? t('inbox.extract.confirm.dropQueue') : c.deviceName,
+          focusCue: c.reason?.trim() || undefined,
+        })
+      } else if ('calConflict' in entry) {
+        const cc = entry.calConflict
+        const src = cc.connectionName || syncProviderName(cc.provider, t)
+        out.push({
+          key: entry.key,
+          group: 'decisions',
+          blocking: true,
+          batchEligible: false,
+          kindLabel: entry.kindLabel,
+          shortTag: t('inbox.mobile.shortTag.conflict'),
+          tone: 'terra',
+          icon: 'calendar',
+          title: entry.title,
+          ownerName: src,
+          sourceDisplay: src,
+          time: entry.time,
+          sortTs: cc.createdAt || 0,
+          microSignal: cc.docPath || undefined,
+          focusCue: src,
+        })
+      } else if ('review' in entry) {
+        out.push({
+          key: entry.key,
+          group: 'acceptances',
+          blocking: false,
+          batchEligible: false,
+          kindLabel: entry.kindLabel,
+          shortTag: t('inbox.mobile.shortTag.acceptance'),
+          tone: 'ok',
+          icon: 'checkCircle',
+          title: entry.title,
+          sourceDisplay: '',
+          sortTs: 0,
+        })
+      } else if ('proposal' in entry) {
+        const p = entry.proposal
+        const proj = p.target.projectId ? liveProjects.data.find((x) => x.id === p.target.projectId) : undefined
+        const bot = proj?.botAgentId ? agents.data.find((a) => a.projectId === proj.id || a.id === proj.botAgentId) : undefined
+        const owner = bot?.name ?? (proj ? `${proj.name}` : undefined)
+        const se0 = p.sideEffects[0]
+        const seText = se0
+          ? `${t(`inbox.extract.proposal.sideEffect.${se0.kind}`)}${se0.detail ? ` · ${se0.detail}` : ''}`
+          : t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${p.risk}`) })
+        out.push({
+          key: entry.key,
+          group: 'proposals',
+          blocking: p.risk === 'high',
+          batchEligible: false,
+          kindLabel: t('inbox.extract.group.proposals'),
+          shortTag: t('inbox.mobile.shortTag.proposal'),
+          tone: 'agent',
+          icon: 'zap',
+          title: entry.title,
+          projectId: proj?.id,
+          projectName: proj?.name,
+          ownerName: owner,
+          sourceDisplay: formatCompactSource(proj?.name, owner),
+          time: entry.time,
+          sortTs: p.updatedAt || p.createdAt || 0,
+          microSignal: seText,
+          focusCue: p.goal?.trim() || seText,
+          highRisk: p.risk === 'high',
+        })
+      } else if ('dispatchNotice' in entry) {
+        out.push({
+          key: entry.key,
+          group: 'proposals',
+          blocking: false,
+          batchEligible: false,
+          kindLabel: t('inbox.extract.group.proposals'),
+          shortTag: t('inbox.mobile.shortTag.proposal'),
+          tone: 'muted',
+          icon: 'alert',
+          title: entry.title,
+          sourceDisplay: entry.dispatchNotice.code,
+          microSignal: entry.dispatchNotice.code,
+          sortTs: 0,
+        })
+      } else if ('candidate' in entry) {
+        const c = entry.candidate
+        const doc = docPatchPayloadOf(c.payload)
+        const todo = todoPayloadOf(c.payload)
+        const target = doc?.target ?? todo?.target
+        const normTarget = target?.path ? normalizeProjectDocPath(target.path) : ''
+        const tag = todo?.line.project?.trim()
+        const proj = liveProjects.data.find((p) => {
+          if (p.status === 'archived') return false
+          if (normTarget && p.docPath) {
+            const np = normalizeProjectDocPath(p.docPath)
+            if (np && (normTarget === np || normTarget.startsWith(np + '/'))) return true
+          }
+          if (tag && (p.slug === tag || p.id === tag || p.name.toLowerCase() === tag.toLowerCase())) return true
+          return false
+        })
+        const srcOwner = t('inbox.extract.candidate.source', { source: shortId(c.sourceId) })
+        const icon: MobileCardIcon = c.kind === 'todo' ? 'checkSq' : c.kind === 'doc_patch' ? 'fileText' : 'alert'
+        const tone: MobileCardTone = c.status === 'needs_review' ? 'terra' : 'muted'
+        const todoMeta = todo
+          ? [
+              todo.line.due ? t('inbox.extract.candidate.due', { date: todo.line.due }) : '',
+              todo.line.prio ? t('inbox.extract.candidate.prio', { level: t(`inbox.extract.prio.${todo.line.prio}`) }) : '',
+            ].filter(Boolean).join(' · ') || todo.target.path
+          : undefined
+        const docMeta = doc
+          ? (doc.target.section ? `${doc.target.path} · ${doc.target.section}` : doc.target.path)
+          : undefined
+        const microSignal = c.kind === 'task'
+          ? (c.decisionReason || t('inbox.extract.candidate.needsReview'))
+          : (todoMeta ?? docMeta)
+        out.push({
+          key: entry.key,
+          group: 'candidates',
+          blocking: entry.blocking,
+          batchEligible: isBatchEligibleCandidate(c),
+          kindLabel: entry.kindLabel,
+          shortTag: t(`inbox.mobile.shortTag.${c.kind}`),
+          tone,
+          icon,
+          title: entry.title,
+          projectId: proj?.id,
+          projectName: proj?.name,
+          ownerName: srcOwner,
+          sourceDisplay: formatCompactSource(proj?.name, srcOwner),
+          time: entry.time,
+          sortTs: c.createdAt || 0,
+          microSignal,
+          dueText: todo?.line.due,
+          focusCue: c.decisionReason || undefined,
+        })
+      }
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, allEntries, agents.data, liveSessions.data, liveProjects.data, t])
+
+  const renderLiveEntryDetail = (entry: LiveEntry) => {
+    if ('item' in entry) return card(entry.item)
+    if ('confirmation' in entry) {
+      return <SessionConfirmCard key={entry.confirmation.id} confirmation={entry.confirmation} onChanged={refreshExtAndSessions} onOpenSession={(sid) => go('chat', sid)} emphasized />
+    }
+    if ('calConflict' in entry) {
+      return <CalendarConflictCard key={entry.calConflict.id} conflict={entry.calConflict} onResolved={calSync.refresh} emphasized />
+    }
+    if ('review' in entry) {
+      return (
+        <Card>
+          <div className="stack gap-3">
+            <div className="ext-meta"><span className="ext-kind">{t('inbox.review.section')}</span></div>
+            <h3 className="ext-title">{entry.review.title}</h3>
+            <AcceptanceMarkdown
+              text={entry.review.body}
+              muted
+              onOpenDoc={(path) => go('docs', path)}
+              onPreviewDoc={handlePreviewAcceptanceDoc}
+              onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+            />
+            <div className="row gap-2">
+              <Button variant="primary" size="sm" onClick={() => void decideReview(entry.review, 'accept')}>{t('inbox.review.accept')}</Button>
+              <Button variant="ghost" size="sm" onClick={() => void decideReview(entry.review, 'reject')}>{t('inbox.review.reject')}</Button>
+            </div>
+          </div>
+        </Card>
+      )
+    }
+    if ('candidate' in entry) {
+      return entry.candidate.kind === 'task'
+        ? <FailedTaskCandidateCard key={entry.candidate.id} candidate={entry.candidate} onChanged={ext.refresh} emphasized />
+        : (
+          <CandidateCard
+            key={entry.candidate.id}
+            candidate={entry.candidate}
+            onChanged={ext.refresh}
+            emphasized
+            selection={isBatchEligibleLive(entry) ? {
+              eligible: true,
+              checked: selectedBatchKeys.has(entry.key),
+              onToggle: () => toggleBatchSelect(entry.key),
+            } : undefined}
+          />
+        )
+    }
+    if ('proposal' in entry) {
+      return <TaskProposalCard key={entry.proposal.id} proposal={entry.proposal} onChanged={ext.refresh} onDispatchFailed={noteDispatchFailure} emphasized />
+    }
+    if ('dispatchNotice' in entry) {
+      return (
+        <Card as="article" className="ext-card" aria-label={entry.dispatchNotice.title}>
+          <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
+          <h3 className="ext-title">{entry.dispatchNotice.title}</h3>
+          <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: entry.dispatchNotice.code })}</p>
+          <div className="ext-actions">
+            <Button size="sm" variant="ghost" onClick={() => ackNotice(entry.dispatchNotice.id)}>{t('inbox.extract.proposal.dispatchAck')}</Button>
+          </div>
+        </Card>
+      )
+    }
+    return (
+      <AcceptanceCard
+        key={entry.acceptance.id}
+        acceptance={entry.acceptance}
+        onChanged={ext.refresh}
+        onOpenProject={(pid) => go('chat', `project:${pid}`)}
+        onOpenSession={(sid) => go('chat', sid)}
+        onOpenDoc={(path) => go('docs', path)}
+        onPreviewDoc={handlePreviewAcceptanceDoc}
+        onOpenFile={handleOpenAcceptanceFile}
+        onOpenLink={hasBrowserSidebar ? inspector.openUrl : undefined}
+        onPreviewImage={handlePreviewAcceptanceImage}
+        activeFileKey={desktop ? (inspector.visible ? inspector.activePath : null) : (modalActiveFile ? openFileKey(modalActiveFile) : null)}
+        emphasized
+        stickyDock
+      />
+    )
+  }
+
+  const handleMobileOpenKeyChange = useCallback((nextKey: string | null) => {
+    setMobileOpenKey(nextKey)
+    if (nextKey === null && param) go('inbox', undefined, { replace: true })
+  }, [param, go])
+
+  const handleMobileQuickApprove = useCallback(async (key: string) => {
+    const entry = allEntries.find((e) => e.key === key)
+    if (entry && 'candidate' in entry && isBatchEligibleLive(entry)) {
+      await approveSingleSafeCandidate(entry.candidate)
+    }
+  }, [allEntries])
 
   /* Desktop 2-column Rapid Triage Split-Pane */
   if (desktop && !loadingNow && !emptyNow) {
@@ -982,8 +1378,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         </aside>
 
         <section
-          className={cx('inbox-stage', inspector.expanded && 'is-hidden-by-inspector')}
-          hidden={inspector.expanded}
+          className="inbox-stage"
           aria-hidden={inspector.expanded || undefined}
           inert={inspector.expanded}
           aria-label={activeEntry?.title ?? t('inbox.live.title')}
@@ -1102,6 +1497,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             cwd={defaultCwd}
             events={[]}
             tabs={inboxInspectorTabs}
+            fullscreenOverlay
             go={go}
           />
         )}
@@ -1110,7 +1506,72 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     )
   }
 
-  /* Mobile / Tablet / Loading / Empty stacked view */
+  /* Phone (< 720px): 4 switchable message-list layouts + detail sheet / push view */
+  if (phone) {
+    const errorBanner = (inbox.error || ext.error) ? (
+      <>
+        {inbox.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.live.loadError', { error: errText(t, inbox.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void inbox.refresh()}>{t('inbox.live.retry')}</button>
+          </p>
+        )}
+        {ext.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.extract.loadError', { error: errText(t, ext.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
+          </p>
+        )}
+      </>
+    ) : null
+
+    return (
+      <div className="page page-narrow">
+        <MobileInboxView
+          style={mobileInboxStyle}
+          items={mobileCards}
+          filter={filter}
+          onFilterChange={(f: MobileInboxFilterId) => setFilter(f)}
+          totalCount={total}
+          loading={loadingNow}
+          loadFailed={loadFailed}
+          errorBanner={errorBanner}
+          emptyState={
+            <EmptyState
+              icon={InboxIcon}
+              title={t('inbox.live.empty.title')}
+              body={t('inbox.live.empty.body')}
+              action={<Button onClick={() => go('today')}>{t('inbox.done.cta')}</Button>}
+            />
+          }
+          pendingTasksNote={taskCandidates.length > 0 ? { count: taskCandidates.length, firstTitle: taskCandidates[0]?.title } : undefined}
+          onRefresh={() => void refreshAll()}
+          refreshing={inbox.loading || ext.loading || calSync.loading}
+          batch={{
+            eligibleCount: eligibleLiveKeys.length,
+            selectedKeys: selectedBatchKeys,
+            busy: batchBusy,
+            onToggleKey: toggleBatchSelect,
+            onSelectAll: selectAllLowRisk,
+            onApprove: () => void runLiveBatch('approve'),
+            onDismiss: () => void runLiveBatch('reject'),
+            onClear: () => setSelectedBatchKeys(new Set()),
+          }}
+          onQuickApprove={handleMobileQuickApprove}
+          renderDetail={(key) => {
+            const entry = allEntries.find((e) => e.key === key)
+            return entry ? renderLiveEntryDetail(entry) : null
+          }}
+          openKey={mobileOpenKey}
+          onOpenKeyChange={handleMobileOpenKeyChange}
+          onActive={onActive}
+        />
+        {previewOverlays}
+      </div>
+    )
+  }
+
+  /* Tablet / Loading / Empty stacked view */
   return (
     <div className="page page-narrow">
       <div className="inbox-head">
@@ -1271,8 +1732,12 @@ function DemoPage({ param, go }: PageProps) {
   const t = useT(), lang = useLang()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
+  const phone = bp === 'phone'
   const kbd = bp !== 'phone'
+  const { mobileInboxStyle } = usePrefs()
   const [filter, setFilter] = useState<Filter>('all')
+  const [mobileFilter, setMobileFilter] = useState<MobileInboxFilterId>('all')
+  const [mobileOpenKey, setMobileOpenKey] = useState<string | null>(null)
   const [focusIdx, setFocusIdx] = useState(0)
   const [editId, setEditId] = useState<string | null>(null)
   const [showKeys, setShowKeys] = useState(false)
@@ -1316,13 +1781,17 @@ function DemoPage({ param, go }: PageProps) {
     const i = flat.findIndex((x) => x.id === param)
     if (i < 0) return
     setFocusIdx(i)
+    if (phone) {
+      setMobileOpenKey(param)
+      return
+    }
     requestAnimationFrame(() => {
       const el = document.getElementById(`inbox-item-${param}`)
       el?.scrollIntoView({ block: 'center' })
       el?.focus({ preventScroll: true })
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [param])
+  }, [param, phone])
 
   useEffect(() => {
     if (!kbd || !focusedId) return
@@ -1373,11 +1842,127 @@ function DemoPage({ param, go }: PageProps) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kbd, onActive, desktop, editId, flat, fi, selectedDemoIds.size, approve, reject])
 
+  const demoMobileCards = useMemo<MobileInboxCardItem[]>(() => {
+    if (!phone) return []
+    return inbox.map((it) => {
+      const ag = agents.find((a) => a.id === it.agentId)
+      const owner = ag?.name ?? t('common.agent')
+      const blocking = it.urgency === 'blocking'
+      const group: Exclude<MobileInboxFilterId, 'all'> =
+        it.kind === 'question' || it.kind === 'conflict'
+          ? 'decisions'
+          : it.kind === 'confirm'
+            ? 'acceptances'
+            : it.kind === 'proposal'
+              ? 'proposals'
+              : 'candidates'
+      const icon: MobileCardIcon =
+        it.kind === 'question' ? 'help'
+        : it.kind === 'conflict' ? 'calendar'
+        : it.kind === 'confirm' ? 'checkCircle'
+        : it.kind === 'proposal' ? 'zap'
+        : it.diff ? 'fileText' : 'checkSq'
+      const tone: MobileCardTone =
+        blocking ? 'terra'
+        : it.kind === 'confirm' ? 'ok'
+        : it.kind === 'proposal' ? 'agent'
+        : 'muted'
+      const shortTag =
+        it.kind === 'question' ? t('inbox.live.kind.question')
+        : it.kind === 'conflict' ? t('inbox.mobile.shortTag.conflict')
+        : it.kind === 'confirm' ? t('inbox.mobile.shortTag.confirm')
+        : it.kind === 'proposal' ? t('inbox.mobile.shortTag.proposal')
+        : t('inbox.mobile.shortTag.suggestion')
+      const microSignal = it.external
+        ? t('inbox.external')
+        : it.diff?.doc
+          ? it.diff.doc
+          : it.options && it.options.length > 0
+            ? t('inbox.mobile.optionsCount', { n: it.options.length })
+            : (it.source.source || undefined)
+      return {
+        key: it.id,
+        group,
+        blocking,
+        batchEligible: isBatchEligibleDemo(it),
+        kindLabel: t(`inbox.kind.${it.kind}`),
+        shortTag,
+        tone,
+        icon,
+        title: it.title,
+        projectName: it.source.source || undefined,
+        ownerName: owner,
+        sourceDisplay: formatCompactSource(it.source.source, owner),
+        time: relTime(it.createdAt, lang),
+        sortTs: Date.parse(it.createdAt) || 0,
+        microSignal,
+        focusCue: it.why,
+        highRisk: it.external,
+      }
+    })
+  }, [phone, inbox, agents, t, lang])
+
   if (inbox.length === 0) return <Done count={handledIds.length} go={go} />
 
   const done = handledIds.length
   const totalCount = Math.max(inboxTotal, done + inbox.length)
   const title = editItem?.kind === 'conflict' ? t('inbox.conflict.title') : t('inbox.edit.title')
+
+  /* Phone (< 720px): 4 switchable message-list layouts + detail sheet / push view */
+  if (phone) {
+    return (
+      <div className="page page-narrow">
+        <MobileInboxView
+          style={mobileInboxStyle}
+          items={demoMobileCards}
+          filter={mobileFilter}
+          onFilterChange={setMobileFilter}
+          totalCount={inbox.length}
+          subtitle={t('inbox.progress', { done, total: totalCount })}
+          progressValue={done / Math.max(1, totalCount)}
+          emptyState={<Done count={handledIds.length} go={go} />}
+          batch={{
+            eligibleCount: eligibleDemoIds.length,
+            selectedKeys: selectedDemoIds,
+            busy: null,
+            onToggleKey: toggleDemoSelect,
+            onSelectAll: selectAllDemoLowRisk,
+            onApprove: () => runDemoBatch('approve'),
+            onDismiss: () => runDemoBatch('reject'),
+            onClear: () => setSelectedDemoIds(new Set()),
+          }}
+          onQuickApprove={(key) => {
+            const target = inbox.find((x) => x.id === key)
+            if (target && isBatchEligibleDemo(target)) approve(target.id)
+          }}
+          renderDetail={(key) => {
+            const it = inbox.find((x) => x.id === key)
+            if (!it) return null
+            return (
+              <ProposalCard
+                key={it.id}
+                item={it}
+                focused
+                emphasis
+                onOpen={() => setEditId(it.id)}
+              />
+            )
+          }}
+          openKey={mobileOpenKey}
+          onOpenKeyChange={(nextKey) => {
+            setMobileOpenKey(nextKey)
+            if (nextKey === null && param) go('inbox', undefined, { replace: true })
+          }}
+          onActive={onActive}
+        />
+        {editItem && (
+          <Overlay open onClose={() => setEditId(null)} title={title}>
+            <EditForm key={editItem.id} item={editItem} onClose={() => setEditId(null)} />
+          </Overlay>
+        )}
+      </div>
+    )
+  }
 
   /* Desktop Rapid Triage Split-Pane */
   if (desktop) {

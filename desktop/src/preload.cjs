@@ -29,12 +29,28 @@ contextBridge.exposeInMainWorld('aaNative', {
     symbolColor: String(opts?.symbolColor || '').slice(0, 32),
     height: Number(opts?.height) || STRIP_H,
   }),
-  notify: (title, body) => ipcRenderer.invoke('aa:notify', String(title).slice(0, 200), String(body).slice(0, 500)),
+  notify: (title, body, opts) => ipcRenderer.invoke(
+    'aa:notify',
+    String(title).slice(0, 200),
+    String(body).slice(0, 500),
+    typeof opts?.hash === 'string' ? opts.hash.slice(0, 500) : undefined,
+  ),
   setBadge: (n) => ipcRenderer.send('aa:badge', Number(n) | 0),
   onCapture: (cb) => sub('aa:capture', cb),
   onNavigate: (cb) => sub('aa:navigate', cb),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
   writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 20000)),
+  downloadFile: (input) => ipcRenderer.invoke('aa:download:start', {
+    id: String(input?.id || '').slice(0, 80),
+    url: String(input?.url || '').slice(0, 8192),
+    filename: String(input?.filename || 'download').slice(0, 300),
+    ...(typeof input?.expectedSize === 'number' ? { expectedSize: input.expectedSize } : {}),
+    ...(typeof input?.expectedSha256 === 'string' ? { expectedSha256: input.expectedSha256.slice(0, 80) } : {}),
+  }),
+  cancelDownload: (id) => ipcRenderer.invoke('aa:download:cancel', String(id || '').slice(0, 80)),
+  onDownloadProgress: (cb) => sub('aa:download-progress', cb),
+  revealDownloadedFile: (savedPath) => ipcRenderer.invoke('aa:download:reveal', String(savedPath || '').slice(0, 4096)),
+  openDownloadedFile: (savedPath) => ipcRenderer.invoke('aa:download:open', String(savedPath || '').slice(0, 4096)),
 })
 
 // Device node + storage (additive; separate globals so the aaNative allow-list is unchanged). Each call maps to ONE fixed channel;
@@ -65,7 +81,10 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   setMeta: (space, id, meta) => call('aa:sessionlog:setmeta', { space: String(space), id: String(id), meta: meta && typeof meta === 'object' ? meta : {} }),
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
-contextBridge.exposeInMainWorld('aaSetup', Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','provisionServer','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])))
+contextBridge.exposeInMainWorld('aaSetup', {
+  ...Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
+})
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
 const secretCall = (method, ...args) => { const r = ipcRenderer.sendSync('aa:secrets:' + method, ...args); if (!r?.ok) throw new Error('E_SECURE_STORAGE_UNAVAILABLE'); return r.value }
 contextBridge.exposeInMainWorld('aaSecrets', {get:key=>secretCall('get',key),set:(key,value)=>secretCall('set',key,value),remove:key=>secretCall('remove',key)})
@@ -97,4 +116,50 @@ contextBridge.exposeInMainWorld('aaBrowser', {
   state: input => call('aa:browser:state', input),
   close: input => call('aa:browser:close', input),
   onEvent: cb => sub('aa:browser:event', cb),
+})
+
+// Local on-device speech-to-text (SenseVoice ONNX in desktop/runtime; audio never leaves this machine).
+contextBridge.exposeInMainWorld('aaSpeech', {
+  status: () => call('aa:speech:status'),
+  configure: (patch) => call('aa:speech:configure', patch && typeof patch === 'object' ? {
+    ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+    ...(typeof patch.modelDir === 'string' ? { modelDir: patch.modelDir.slice(0, 4096) } : {}),
+    ...(typeof patch.downloadSource === 'string' ? { downloadSource: patch.downloadSource.slice(0, 32) } : {}),
+    ...(typeof patch.language === 'string' ? { language: patch.language.slice(0, 32) } : {}),
+    ...(typeof patch.inputDeviceId === 'string' ? { inputDeviceId: patch.inputDeviceId.slice(0, 256) } : {}),
+    ...(typeof patch.autoPromptDownload === 'boolean' ? { autoPromptDownload: patch.autoPromptDownload } : {}),
+  } : {}),
+  validateDir: (dirPath) => call('aa:speech:validate-dir', { path: typeof dirPath === 'string' ? dirPath.slice(0, 4096) : '' }),
+  pickDir: () => call('aa:speech:pick-dir'),
+  revealDir: () => call('aa:speech:reveal-dir'),
+  deleteModels: () => call('aa:speech:delete-models'),
+  unload: () => call('aa:speech:unload'),
+  requestMicPermission: () => call('aa:speech:request-mic'),
+  prepare: (opts) => call('aa:speech:prepare', opts && typeof opts === 'object' ? {
+    ...(typeof opts.downloadSource === 'string' ? { downloadSource: opts.downloadSource.slice(0, 32) } : {}),
+    ...(typeof opts.modelDir === 'string' ? { modelDir: opts.modelDir.slice(0, 4096) } : {}),
+  } : {}),
+  cancelPrepare: () => call('aa:speech:cancel-prepare'),
+  transcribe: (input) => call('aa:speech:transcribe', {
+    audioBase64: typeof input?.audioBase64 === 'string' ? input.audioBase64 : '',
+    language: typeof input?.language === 'string' ? input.language : 'auto',
+  }),
+  cancelTranscribe: () => call('aa:speech:cancel-transcribe'),
+  onStatus: (cb) => sub('aa:speech:status', cb),
+})
+
+// Desktop Pet (always-on-top Quiet Cat window): strict allow-list, main-window origin only.
+contextBridge.exposeInMainWorld('aaPet', {
+  status: () => call('aa:pet:status'),
+  configure: (patch) => call('aa:pet:configure', patch && typeof patch === 'object' ? {
+    ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+    ...(typeof patch.scale === 'string' ? { scale: patch.scale.slice(0, 8) } : {}),
+    ...(typeof patch.autoSleep === 'boolean' ? { autoSleep: patch.autoSleep } : {}),
+    ...(typeof patch.showProactivePill === 'boolean' ? { showProactivePill: patch.showProactivePill } : {}),
+  } : {}),
+  resetPosition: () => call('aa:pet:reset-position'),
+  syncSnapshot: (snapshot) => ipcRenderer.send('aa:pet:sync', snapshot && typeof snapshot === 'object' ? snapshot : {}),
+  notifyResult: (result) => ipcRenderer.send('aa:pet:result', result && typeof result === 'object' ? result : {}),
+  onAction: (cb) => sub('aa:pet:action', cb),
+  onConfig: (cb) => sub('aa:pet:config', cb),
 })

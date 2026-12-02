@@ -13,8 +13,10 @@ import { looseObject } from './common.ts'
 export const FILE_CHUNK_DEFAULT_BYTES = 393_216
 /** Maximum bytes per `node.file.read_chunk` RPC (~699 KiB base64, safely under 1 MiB WS frame limit). */
 export const FILE_CHUNK_MAX_BYTES = 524_288
-/** Maximum file size streamed whole for previews (50 MiB, matching Orca's paged preview cap). */
+/** Maximum file size streamed whole for inline previews (50 MiB, matching Orca's paged preview cap). */
 export const FILE_RAW_MAX_BYTES = 52_428_800
+/** Maximum file size streamed for explicit file downloads (100 MiB, covers desktop/mobile installers). */
+export const FILE_DOWNLOAD_MAX_BYTES = 104_857_600
 
 export const FILE_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = Object.freeze({
   '.png': 'image/png',
@@ -75,7 +77,22 @@ const EXTRA_MIME_TYPES: Readonly<Record<string, string>> = Object.freeze({
   '.mermaid': 'text/plain; charset=utf-8',
   '.zip': 'application/zip',
   '.gz': 'application/gzip',
+  '.tgz': 'application/gzip',
   '.tar': 'application/x-tar',
+  '.7z': 'application/x-7z-compressed',
+  '.bz2': 'application/x-bzip2',
+  '.xz': 'application/x-xz',
+  '.rar': 'application/vnd.rar',
+  '.dmg': 'application/x-apple-diskimage',
+  '.pkg': 'application/x-newton-compatible-pkg',
+  '.mpkg': 'application/x-newton-compatible-pkg',
+  '.apk': 'application/vnd.android.package-archive',
+  '.ipa': 'application/octet-stream',
+  '.exe': 'application/vnd.microsoft.portable-executable',
+  '.msi': 'application/x-msi',
+  '.deb': 'application/vnd.debian.binary-package',
+  '.rpm': 'application/x-rpm',
+  '.appimage': 'application/octet-stream',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',

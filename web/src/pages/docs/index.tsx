@@ -377,6 +377,19 @@ export default function Page({ param, go }: PageProps) {
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
 
+  // On-demand reload when deep-linking directly to a newly created doc (e.g. from a daily report notification) before SSE docSync catches up.
+  const fetchedMissingRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!live || !resolvedParam) return
+    if (cur) {
+      if (fetchedMissingRef.current === resolvedParam) fetchedMissingRef.current = null
+      return
+    }
+    if (fetchedMissingRef.current === resolvedParam) return
+    fetchedMissingRef.current = resolvedParam
+    void docSync.reload(resolvedParam)
+  }, [live, resolvedParam, cur])
+
   const projectBotIds = useMemo(() => collectProjectBotIds(liveProjects.data), [liveProjects.data])
   const matchedProject = useMemo(() => {
     if (!live || !curPath || curIsFolder) return undefined

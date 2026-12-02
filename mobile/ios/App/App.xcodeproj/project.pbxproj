@@ -11,17 +11,66 @@
 		4D22ABE92AF431CB00220026 /* CapApp-SPM in Frameworks */ = {isa = PBXBuildFile; productRef = 4D22ABE82AF431CB00220026 /* CapApp-SPM */; };
 		50379B232058CBB4000EE86E /* capacitor.config.json in Resources */ = {isa = PBXBuildFile; fileRef = 50379B222058CBB4000EE86E /* capacitor.config.json */; };
 		504EC3081FED79650016851F /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC3071FED79650016851F /* AppDelegate.swift */; };
+		AA51E3012F0000010016851F /* AnywhereSpeechPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51E3002F0000010016851F /* AnywhereSpeechPlugin.swift */; };
+		AA51E3032F0000010016851F /* MainViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA51E3022F0000010016851F /* MainViewController.swift */; };
+		AA7701012F0000010016851F /* AnywhereWidgetPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700012F0000010016851F /* AnywhereWidgetPlugin.swift */; };
+		AA7701022F0000010016851F /* WidgetSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700022F0000010016851F /* WidgetSharedModels.swift */; };
+		AA7701032F0000010016851F /* WidgetMarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700032F0000010016851F /* WidgetMarkdownParser.swift */; };
+		AA7701042F0000010016851F /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700042F0000010016851F /* WidgetSharedStore.swift */; };
+		AA7701052F0000010016851F /* WidgetHubFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700052F0000010016851F /* WidgetHubFetcher.swift */; };
+		AA7701112F0000010016851F /* AnywhereAIWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700062F0000010016851F /* AnywhereAIWidgets.swift */; };
+		AA7701122F0000010016851F /* WidgetSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700022F0000010016851F /* WidgetSharedModels.swift */; };
+		AA7701132F0000010016851F /* WidgetMarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700032F0000010016851F /* WidgetMarkdownParser.swift */; };
+		AA7701142F0000010016851F /* WidgetSharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700042F0000010016851F /* WidgetSharedStore.swift */; };
+		AA7701152F0000010016851F /* WidgetHubFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA7700052F0000010016851F /* WidgetHubFetcher.swift */; };
+		AA7701202F0000010016851F /* AnywhereAIWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA7700102F0000010016851F /* AnywhereAIWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		504EC30D1FED79650016851F /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30B1FED79650016851F /* Main.storyboard */; };
 		504EC30F1FED79650016851F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30E1FED79650016851F /* Assets.xcassets */; };
 		504EC3121FED79650016851F /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC3101FED79650016851F /* LaunchScreen.storyboard */; };
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		AA7702012F0000010016851F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 504EC2FC1FED79650016851F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA7703002F0000010016851F;
+			remoteInfo = AnywhereAIWidgetExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA7702102F0000010016851F /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA7701202F0000010016851F /* AnywhereAIWidgetExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		2FAD9762203C412B000D30F8 /* config.xml */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = config.xml; sourceTree = "<group>"; };
 		50379B222058CBB4000EE86E /* capacitor.config.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = capacitor.config.json; sourceTree = "<group>"; };
 		504EC3041FED79650016851F /* App.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		504EC3071FED79650016851F /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		AA51E3002F0000010016851F /* AnywhereSpeechPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnywhereSpeechPlugin.swift; sourceTree = "<group>"; };
+		AA51E3022F0000010016851F /* MainViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainViewController.swift; sourceTree = "<group>"; };
+		AA7700012F0000010016851F /* AnywhereWidgetPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnywhereWidgetPlugin.swift; sourceTree = "<group>"; };
+		AA7700022F0000010016851F /* WidgetSharedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSharedModels.swift; sourceTree = "<group>"; };
+		AA7700032F0000010016851F /* WidgetMarkdownParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetMarkdownParser.swift; sourceTree = "<group>"; };
+		AA7700042F0000010016851F /* WidgetSharedStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSharedStore.swift; sourceTree = "<group>"; };
+		AA7700052F0000010016851F /* WidgetHubFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetHubFetcher.swift; sourceTree = "<group>"; };
+		AA7700062F0000010016851F /* AnywhereAIWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnywhereAIWidgets.swift; sourceTree = "<group>"; };
+		AA7700072F0000010016851F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA7700082F0000010016851F /* App.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
+		AA7700092F0000010016851F /* AnywhereAIWidgetExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AnywhereAIWidgetExtension.entitlements; sourceTree = "<group>"; };
+		AA7700102F0000010016851F /* AnywhereAIWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AnywhereAIWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		504EC30C1FED79650016851F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		504EC30E1FED79650016851F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		504EC3111FED79650016851F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -39,6 +88,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA7703022F0000010016851F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -47,6 +103,8 @@
 			children = (
 				958DCC722DB07C7200EA8C5F /* debug.xcconfig */,
 				504EC3061FED79650016851F /* App */,
+				AA7700202F0000010016851F /* WidgetShared */,
+				AA7700212F0000010016851F /* AnywhereAIWidgetExtension */,
 				504EC3051FED79650016851F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -55,6 +113,7 @@
 			isa = PBXGroup;
 			children = (
 				504EC3041FED79650016851F /* App.app */,
+				AA7700102F0000010016851F /* AnywhereAIWidgetExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -64,6 +123,10 @@
 			children = (
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
+				AA51E3002F0000010016851F /* AnywhereSpeechPlugin.swift */,
+				AA51E3022F0000010016851F /* MainViewController.swift */,
+				AA7700012F0000010016851F /* AnywhereWidgetPlugin.swift */,
+				AA7700082F0000010016851F /* App.entitlements */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -72,6 +135,27 @@
 				50B271D01FEDC1A000F3C39B /* public */,
 			);
 			path = App;
+			sourceTree = "<group>";
+		};
+		AA7700202F0000010016851F /* WidgetShared */ = {
+			isa = PBXGroup;
+			children = (
+				AA7700022F0000010016851F /* WidgetSharedModels.swift */,
+				AA7700032F0000010016851F /* WidgetMarkdownParser.swift */,
+				AA7700042F0000010016851F /* WidgetSharedStore.swift */,
+				AA7700052F0000010016851F /* WidgetHubFetcher.swift */,
+			);
+			path = WidgetShared;
+			sourceTree = "<group>";
+		};
+		AA7700212F0000010016851F /* AnywhereAIWidgetExtension */ = {
+			isa = PBXGroup;
+			children = (
+				AA7700062F0000010016851F /* AnywhereAIWidgets.swift */,
+				AA7700072F0000010016851F /* Info.plist */,
+				AA7700092F0000010016851F /* AnywhereAIWidgetExtension.entitlements */,
+			);
+			path = AnywhereAIWidgetExtension;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -84,10 +168,12 @@
 				504EC3001FED79650016851F /* Sources */,
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
+				AA7702102F0000010016851F /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				AA7702022F0000010016851F /* PBXTargetDependency */,
 			);
 			name = App;
 			packageProductDependencies = (
@@ -96,6 +182,23 @@
 			productName = App;
 			productReference = 504EC3041FED79650016851F /* App.app */;
 			productType = "com.apple.product-type.application";
+		};
+		AA7703002F0000010016851F /* AnywhereAIWidgetExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA7704002F0000010016851F /* Build configuration list for PBXNativeTarget "AnywhereAIWidgetExtension" */;
+			buildPhases = (
+				AA7703012F0000010016851F /* Sources */,
+				AA7703022F0000010016851F /* Frameworks */,
+				AA7703032F0000010016851F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AnywhereAIWidgetExtension;
+			productName = AnywhereAIWidgetExtension;
+			productReference = AA7700102F0000010016851F /* AnywhereAIWidgetExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -109,6 +212,10 @@
 					504EC3031FED79650016851F = {
 						CreatedOnToolsVersion = 9.2;
 						LastSwiftMigration = 1100;
+						ProvisioningStyle = Automatic;
+					};
+					AA7703002F0000010016851F = {
+						CreatedOnToolsVersion = 15.0;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -130,6 +237,7 @@
 			projectRoot = "";
 			targets = (
 				504EC3031FED79650016851F /* App */,
+				AA7703002F0000010016851F /* AnywhereAIWidgetExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -148,6 +256,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA7703032F0000010016851F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -156,10 +271,37 @@
 			buildActionMask = 2147483647;
 			files = (
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
+				AA51E3012F0000010016851F /* AnywhereSpeechPlugin.swift in Sources */,
+				AA51E3032F0000010016851F /* MainViewController.swift in Sources */,
+				AA7701012F0000010016851F /* AnywhereWidgetPlugin.swift in Sources */,
+				AA7701022F0000010016851F /* WidgetSharedModels.swift in Sources */,
+				AA7701032F0000010016851F /* WidgetMarkdownParser.swift in Sources */,
+				AA7701042F0000010016851F /* WidgetSharedStore.swift in Sources */,
+				AA7701052F0000010016851F /* WidgetHubFetcher.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA7703012F0000010016851F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA7701112F0000010016851F /* AnywhereAIWidgets.swift in Sources */,
+				AA7701122F0000010016851F /* WidgetSharedModels.swift in Sources */,
+				AA7701132F0000010016851F /* WidgetMarkdownParser.swift in Sources */,
+				AA7701142F0000010016851F /* WidgetSharedStore.swift in Sources */,
+				AA7701152F0000010016851F /* WidgetHubFetcher.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA7702022F0000010016851F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA7703002F0000010016851F /* AnywhereAIWidgetExtension */;
+			targetProxy = AA7702012F0000010016851F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
 		504EC30B1FED79650016851F /* Main.storyboard */ = {
@@ -295,6 +437,7 @@
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = App/Info.plist;
@@ -317,6 +460,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = App/Info.plist;
@@ -328,6 +472,54 @@
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.anywhereai.mobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AA7704012F0000010016851F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = AnywhereAIWidgetExtension/AnywhereAIWidgetExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AnywhereAIWidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.anywhereai.mobile.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA7704022F0000010016851F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = AnywhereAIWidgetExtension/AnywhereAIWidgetExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AnywhereAIWidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.anywhereai.mobile.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -351,6 +543,15 @@
 			buildConfigurations = (
 				504EC3171FED79650016851F /* Debug */,
 				504EC3181FED79650016851F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA7704002F0000010016851F /* Build configuration list for PBXNativeTarget "AnywhereAIWidgetExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA7704012F0000010016851F /* Debug */,
+				AA7704022F0000010016851F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

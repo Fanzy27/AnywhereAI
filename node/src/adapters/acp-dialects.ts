@@ -491,7 +491,7 @@ export async function probeAcpAuthStatus(
   opts: { env?: Record<string, string>; remote?: RemoteSpawnTransport; timeoutMs?: number } = {},
 ): Promise<'yes' | 'no' | 'unknown'> {
   if (!spec?.authCheckArgs || spec.authCheckArgs.length === 0 || !spec.parseAuthStatus) return 'unknown'
-  const timeoutMs = opts.timeoutMs ?? 5_000
+  const timeoutMs = opts.timeoutMs ?? (opts.remote ? 8_000 : 5_000)
   if (opts.remote) {
     try {
       const res = await opts.remote.exec({

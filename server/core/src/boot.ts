@@ -23,6 +23,7 @@ import { timelineSink } from './docs/timeline.ts'
 import { Reminders } from './reminders/service.ts'
 import { DailyDigest } from './digest/daily.ts'
 import { ProactiveScheduler } from './chief/proactive.ts'
+import { WatchersService, type SafeFetchImpl } from './chief/watchers.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
 import { SecretVault } from './sources/secrets.ts'
@@ -38,8 +39,9 @@ import { McpRelayService } from './mcp/relay.ts'
 import { McpSyncService } from './mcp/sync.ts'
 import { ProjectsService } from './projects/service.ts'
 import { BotOrgService } from './bots/org.ts'
+import { HubSpeechService } from './speech/service.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -49,7 +51,7 @@ export function printSetupToken(log: Log, raw: string): void {
 }
 
 /** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch } = {}): Promise<Core> {
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch; watcherFetch?: SafeFetchImpl; allowLoopbackWatchers?: boolean } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -74,7 +76,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await hub.reconcileStaleSessions({ startupOnlyOffline: true }).catch((err: unknown) => {
     log.warn({ err: err instanceof Error ? err.message : String(err) }, 'startup stale session reconciliation failed')
   })
-  const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets, reconcileSessions: () => hub.reconcileStaleSessions() }, {
+  const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets, downloadTickets: hub.downloadTickets, reconcileSessions: () => hub.reconcileStaleSessions() }, {
     sources: true, dataDir: cfg.AA_DATA_DIR, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
     idempotencyTtlHours: cfg.AA_IDEMPOTENCY_TTL_HOURS, pairingRetentionHours: cfg.AA_PAIRING_RETENTION_HOURS, ledgerTtlDays: cfg.AA_LEDGER_TTL_DAYS,
     sseReplay: { retentionHours: cfg.AA_SSE_REPLAY_RETENTION_HOURS, maxRows: cfg.AA_SSE_REPLAY_MAX_ROWS },
@@ -106,7 +108,18 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.notifications=new Notifications(db,log,opts.chiefNow,push)
   const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.reports = reports
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), reports, push, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const watchers = new WatchersService({
+    db,
+    wakes: hub.wakes!,
+    log,
+    push,
+    platformSecrets: [cfg.AA_ADMIN_TOKEN, cfg.AA_SOURCE_SECRET_KEY].filter((s): s is string => typeof s === 'string' && s.trim().length >= 8),
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+    ...(opts.watcherFetch ? { fetchImpl: opts.watcherFetch } : {}),
+    ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
+  })
+  hub.watchers = watchers
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, push, enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -188,7 +201,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
       await botOrg.syncFromObservedDocs(paths)
     }
   }
-  app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder, projects })
+  const speech = new HubSpeechService({ dataDir: cfg.AA_DATA_DIR })
+  app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder, projects, speech })
   proactive.start()
   monitor.start()
   await sources.start()
@@ -197,7 +211,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
-    async stop() { if (stopped) return; stopped = true; offMcpOnline(); botOrg.stop(); projects.stop(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
+    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    async stop() { if (stopped) return; stopped = true; speech.stop(); offMcpOnline(); botOrg.stop(); projects.stop(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
   }
 }

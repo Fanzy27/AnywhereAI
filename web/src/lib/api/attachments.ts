@@ -11,6 +11,7 @@ const MAX_COMPRESS_BYTES = 1_048_576
 const MAX_IMAGE_DIM = 2048
 const BLOB_LRU_MAX = 100
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000
+const MAX_UPLOAD_TIMEOUT_MS = 600_000
 
 const IMAGE_EXT_TO_MIME: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -284,8 +285,12 @@ export async function uploadAttachment(file: File | Blob, opts: UploadAttachment
       }
       opts.signal?.addEventListener('abort', onAbort, { once: true })
 
+      const computedTimeout = Math.min(
+        MAX_UPLOAD_TIMEOUT_MS,
+        Math.max(DEFAULT_UPLOAD_TIMEOUT_MS, Math.ceil((file.size / (1024 * 1024)) * 5_000)),
+      )
       xhr.open('POST', uploadUrl, true)
-      xhr.timeout = opts.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS
+      xhr.timeout = opts.timeoutMs ?? computedTimeout
       xhr.setRequestHeader('authorization', `Bearer ${token}`)
       xhr.setRequestHeader('content-type', mediaType)
       xhr.setRequestHeader('x-attachment-name', encodeURIComponent(opts.name))
@@ -401,4 +406,41 @@ export function toWireAttachments(list: readonly UserAttachment[]): InputAttachm
     })
   }
   return out
+}
+
+export interface AttachmentRetentionStats {
+  count: number
+  totalBytes: number
+  uniqueBlobs: number
+  diskBytes: number
+}
+
+export interface AttachmentRetentionSettings {
+  /** Days to keep Hub attachments before automatic cleanup; `null` means keep forever. */
+  retentionDays: number | null
+  updatedAt: number
+  defaultDays: number
+  minDays: number
+  maxDays: number
+  stats?: AttachmentRetentionStats
+}
+
+export async function fetchAttachmentSettings(
+  client: { get<T>(path: string, opts?: { signal?: AbortSignal }): Promise<T> } = hubClient,
+  opts?: { signal?: AbortSignal },
+): Promise<AttachmentRetentionSettings> {
+  const res = await client.get<{ settings: AttachmentRetentionSettings }>('/api/v1/attachments/settings', opts)
+  return res.settings
+}
+
+export async function updateAttachmentSettings(
+  retentionDays: number | null,
+  client: { request<T>(method: string, path: string, opts?: { body?: unknown; signal?: AbortSignal }): Promise<T> } = hubClient,
+  opts?: { signal?: AbortSignal },
+): Promise<{ settings: AttachmentRetentionSettings; purged: number }> {
+  return client.request<{ settings: AttachmentRetentionSettings; purged: number }>(
+    'PATCH',
+    '/api/v1/attachments/settings',
+    { body: { retentionDays }, signal: opts?.signal },
+  )
 }

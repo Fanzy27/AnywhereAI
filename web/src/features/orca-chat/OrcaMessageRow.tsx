@@ -2,11 +2,13 @@
  * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { Activity, Pencil, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { fetchAttachmentBlobUrl, invalidateAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
+import { downloadAttachmentFile } from '../inspector/viewers/fileLoader'
+import { errText } from '../live/errors'
 import { getHub } from '../../lib/api/hub'
 import { loadDraftBlob } from '../chat/draftBlobStore'
 import { StateDot, UserMessageBubble, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -224,23 +226,24 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
       }
       return
     }
+    if (!isImg) {
+      const attId = a.ref?.startsWith('/api/v1/attachments/') ? a.ref.slice('/api/v1/attachments/'.length) : a.id
+      const res = await downloadAttachmentFile(attId, a.name || 'attachment')
+      if (res.ok) {
+        toast(res.savedPath ? t('wb.preview.downloadSaved', { name: res.name }) : t('wb.preview.downloadStarted', { name: res.name }), res.savedPath ? { tone: 'ok' } : undefined)
+      } else {
+        toast(t('wb.preview.downloadFailed', { reason: errText(t, res.code, res.details, res.message) }), { tone: 'danger' })
+      }
+      return
+    }
     try {
       if (isImg && failed) invalidateAttachmentBlobUrl(a.id)
       const url = await fetchAttachmentBlobUrl(a.id, a.ref)
-      if (isImg) {
-        setFailed(false)
-        setBlobUrl(url)
-        onPreview(url, a.name)
-        return
-      }
-      const link = document.createElement('a')
-      link.href = url
-      link.download = a.name || 'attachment'
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
+      setFailed(false)
+      setBlobUrl(url)
+      onPreview(url, a.name)
     } catch {
-      toast(t(isImg ? 'cx.att.imgLoadFailed' : 'cx.att.downloadFailed'), { tone: 'danger' })
+      toast(t('cx.att.imgLoadFailed'), { tone: 'danger' })
     }
   }
 
@@ -284,6 +287,154 @@ function PlainTextWithLinks({ text, onOpenUrl }: { text: string; onOpenUrl?: (ur
   )
 }
 
+const DISPATCH_OPEN_STORAGE_KEY = 'aa.dispatch-open.v1'
+const DISPATCH_OPEN_MAX = 200
+
+function readDispatchOpenSet(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DISPATCH_OPEN_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((v): v is string => typeof v === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+function writeDispatchOpenKey(key: string, open: boolean): void {
+  try {
+    const set = readDispatchOpenSet()
+    set.delete(key)
+    if (open) set.add(key)
+    const list = [...set].slice(-DISPATCH_OPEN_MAX)
+    localStorage.setItem(DISPATCH_OPEN_STORAGE_KEY, JSON.stringify(list))
+  } catch {
+    // Storage unavailable (private mode / quota): toggle still works in memory.
+  }
+}
+
+function dispatchPromptSummary(text: string): string {
+  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  let inFence = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line) continue
+    if (line.startsWith('```')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const clean = line
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^>\s?/, '')
+      .replace(/^[-*+]\s+(?:\[[ xX]\]\s+)?/, '')
+      .replace(/^\d+[.)]\s+/, '')
+      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+      .replace(/\[\[([^\]]+)\]\]/g, (_m, target: string) => target.split('/').pop() || target)
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/[*_`~]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (clean) return clean.length > 140 ? `${clean.slice(0, 139)}…` : clean
+  }
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > 140 ? `${flat.slice(0, 139)}…` : flat
+}
+
+function DispatchPromptMsg({
+  n,
+  isAgent,
+  icon,
+  senderLabel,
+  groupIndex,
+  anchorKey,
+}: {
+  n: Extract<TNode, { k: 'user' }>
+  isAgent: boolean
+  icon: ReactNode
+  senderLabel: string
+  groupIndex?: number
+  anchorKey?: string
+}) {
+  const t = useT()
+  const storageKey = n.id || `${n.from}:${n.at}:${n.text.length}`
+  const [open, setOpen] = useState<boolean>(() => readDispatchOpenSet().has(storageKey))
+  const rootRef = useRef<HTMLDivElement>(null)
+  const pendingScrollAnchorRef = useRef<{ scroller: HTMLElement; beforeTop: number } | null>(null)
+
+  useEffect(() => {
+    setOpen(readDispatchOpenSet().has(storageKey))
+  }, [storageKey])
+
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current
+    if (!anchor) return
+    pendingScrollAnchorRef.current = null
+    const el = rootRef.current
+    if (!el || !anchor.scroller.isConnected) return
+    const afterTop = el.getBoundingClientRect().top
+    const delta = afterTop - anchor.beforeTop
+    if (Math.abs(delta) > 1) {
+      anchor.scroller.scrollTop += delta
+    }
+  }, [open])
+
+  const summary = useMemo(() => dispatchPromptSummary(n.text), [n.text])
+
+  const toggle = useCallback(() => {
+    const el = rootRef.current
+    const scroller = el?.closest('.chat-scroll') as HTMLElement | null
+    if (el && scroller) {
+      pendingScrollAnchorRef.current = { scroller, beforeTop: el.getBoundingClientRect().top }
+    }
+    setOpen((prev) => {
+      const next = !prev
+      writeDispatchOpenKey(storageKey, next)
+      return next
+    })
+  }, [storageKey])
+
+  return (
+    <div
+      ref={rootRef}
+      className={cx('chat-msg chat-msg-chief cx-dispatch', isAgent && 'is-agent', open && 'is-open')}
+      data-orca-gidx={groupIndex}
+      data-orca-key={anchorKey}
+      data-testid="dispatch-prompt-msg"
+      data-expanded={open ? 'true' : 'false'}
+    >
+      <button
+        type="button"
+        className="cx-dispatch-head"
+        aria-expanded={open}
+        data-testid="dispatch-prompt-toggle"
+        onClick={toggle}
+      >
+        <span className="cx-dispatch-who">
+          {icon}
+          <b>{senderLabel}</b>
+        </span>
+        {!open && summary && (
+          <span className="cx-dispatch-preview clamp-1" data-testid="dispatch-prompt-summary">
+            {summary}
+          </span>
+        )}
+        <span className="cx-dispatch-cta">
+          <span>{t(open ? 'cx.dispatch.collapse' : 'cx.dispatch.expand')}</span>
+          <ChevronDown size={13} className={cx('cx-dispatch-chev', open && 'is-open')} aria-hidden />
+        </span>
+      </button>
+      {open && (
+        <div className="chat-text cx-assistant-body cx-dispatch-body" data-testid="dispatch-prompt-body">
+          <Rich text={n.text} />
+        </div>
+      )}
+    </div>
+  )
+}
+
 export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenUrl }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string; onOpenUrl?: (url: string) => void }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
@@ -291,13 +442,14 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
   if (n.from === 'chief') {
     const isBotProject = Boolean(projectEnv?.botProject)
     return (
-      <div className={cx('chat-msg chat-msg-chief', isBotProject && 'is-agent')} data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
-        <div className="chat-who">
-          <BrandIcon brand="anywhere" size={14} />
-          <b>{isBotProject ? t('projects.receipt.anywhereDispatch') : t('chat.from.chief')}</b>
-        </div>
-        <div className="chat-text"><PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /></div>
-      </div>
+      <DispatchPromptMsg
+        n={n}
+        isAgent={isBotProject}
+        icon={<BrandIcon brand="anywhere" size={14} />}
+        senderLabel={isBotProject ? t('projects.receipt.anywhereDispatch') : t('chat.from.chief')}
+        groupIndex={groupIndex}
+        anchorKey={anchorKey}
+      />
     )
   }
   if (n.from === 'project_bot') {
@@ -307,13 +459,14 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
       : undefined
     const botName = botAgent?.name ?? (owner ? `${owner.name} ${t('projects.modal.keeperSuffix')}` : t('projects.sidebar.keeper'))
     return (
-      <div className="chat-msg chat-msg-chief is-agent" data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
-        <div className="chat-who">
-          <BotAvatar agent={botAgent} size={14} />
-          <b>{t('projects.receipt.botDispatch', { name: botName })}</b>
-        </div>
-        <div className="chat-text"><PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /></div>
-      </div>
+      <DispatchPromptMsg
+        n={n}
+        isAgent
+        icon={<BotAvatar agent={botAgent} size={14} />}
+        senderLabel={t('projects.receipt.botDispatch', { name: botName })}
+        groupIndex={groupIndex}
+        anchorKey={anchorKey}
+      />
     )
   }
   return (

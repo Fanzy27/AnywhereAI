@@ -114,6 +114,9 @@ export interface DigestResult { items: DigestItem[]; asOf: number; stale: string
 export interface EntryEvent {
   sessionId: string; turn: number; outcome: string; querySummary: string | null; replySummary: string | null; endedAt: number
   agentId: string; deviceId: string | null; startedBy: string; taskId: string | null; privacy: string; fromSeq?: number; toSeq?: number
+  queryOrigin?: string | null; hasUserQuery?: boolean; outcomeDetail?: string | null
+  /** Number of files the turn touched (0/absent = none). Lets a failed-turn receipt say "work may be on disk". */
+  filesTouched?: number
 }
 
 export interface DigestDeps {
@@ -575,7 +578,10 @@ export class DigestService {
     })
     if (inserted) {
       this.stats.captured++
-      this.emitEntry(s, entry)
+      this.emitEntry(s, entry, {
+        hasUserQuery: f.hasUserQuery,
+        ...(s.privacy === 'normal' && exitCode !== 0 && exitCode !== undefined ? { outcomeDetail: `exit_code=${String(exitCode)}` } : {}),
+      })
     }
   }
 
@@ -617,7 +623,10 @@ export class DigestService {
     })
     if (!inserted) { this.stats.duplicates++; return }
     this.stats.captured++
-    this.emitEntry(s, entry)
+    this.emitEntry(s, entry, {
+      hasUserQuery: f.hasUserQuery,
+      ...(s.privacy === 'normal' && f.outcomeDetail ? { outcomeDetail: scrubText(sanitizePgText(f.outcomeDetail)).text.slice(0, 240) } : {}),
+    })
     if (s.privacy === 'normal' && s.state !== 'archived') this.scheduleAiRefresh(sessionId)
   }
 
@@ -1042,9 +1051,22 @@ export class DigestService {
     }
   }
 
-  private emitEntry(s: SessionRow, e: BuiltEntry): void {
+  private emitEntry(
+    s: SessionRow,
+    e: BuiltEntry,
+    meta?: { hasUserQuery?: boolean | undefined; outcomeDetail?: string | undefined },
+  ): void {
     try {
-      this.d.onEntry?.({ sessionId: s.id, turn: e.turn, outcome: e.outcome, querySummary: e.querySummary, replySummary: e.replySummary, endedAt: e.endedAt ?? this.now(), agentId: s.agent_id, deviceId: s.device_id, startedBy: s.started_by, taskId: s.task_id, privacy: s.privacy, ...(e.turnRef && typeof e.turnRef === 'object' ? { fromSeq: (e.turnRef as {fromSeq?:number}).fromSeq, toSeq: (e.turnRef as {toSeq?:number}).toSeq } : {}) })
+      this.d.onEntry?.({
+        sessionId: s.id, turn: e.turn, outcome: e.outcome, querySummary: e.querySummary, replySummary: e.replySummary,
+        endedAt: e.endedAt ?? this.now(), agentId: s.agent_id, deviceId: s.device_id, startedBy: s.started_by,
+        taskId: s.task_id, privacy: s.privacy,
+        queryOrigin: e.queryOrigin,
+        ...(meta?.hasUserQuery !== undefined ? { hasUserQuery: meta.hasUserQuery } : {}),
+        ...(meta?.outcomeDetail ? { outcomeDetail: meta.outcomeDetail } : {}),
+        ...(e.filesTouched && e.filesTouched.total > 0 ? { filesTouched: e.filesTouched.total } : {}),
+        ...(e.turnRef && typeof e.turnRef === 'object' ? { fromSeq: (e.turnRef as {fromSeq?:number}).fromSeq, toSeq: (e.turnRef as {toSeq?:number}).toSeq } : {}),
+      })
     } catch (err) { this.d.log.error({ err: (err as Error).message }, 'digest onEntry listener failed') }
   }
 

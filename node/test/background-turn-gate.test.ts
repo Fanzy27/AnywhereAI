@@ -7,14 +7,7 @@ import type { SessionEventDraft } from '@anywhereai/protocol'
 import { BackgroundTurnGate } from '../src/background-turn-gate.ts'
 import { SessionQueue } from '../src/queue.ts'
 import type { AdapterSession } from '../src/adapters/types.ts'
-import {
-  detectBackgroundToolLaunch,
-  detectBackgroundTaskStopCall,
-  detectBackgroundTaskPollCall,
-  extractBackgroundTaskIdFromResult,
-  extractTerminalStatusFromPollResult,
-  parseTaskNotificationXml,
-} from '../src/adapters/background-helpers.ts'
+import { extractToolCallDescription } from '../src/adapters/background-helpers.ts'
 import { importClaudeTranscript } from '../src/discovery/transcript-import.ts'
 import { parseClaudeTranscript } from '../src/discovery/claude.ts'
 
@@ -178,6 +171,104 @@ describe('universal BackgroundTurnGate (all agents)', () => {
     assert.equal(failed[0]?.kind, 'turn_ended')
     gate.dispose()
   })
+
+  it('does not report monitoring after a failed turn that left a finite background task behind (provider 404 wedge)', () => {
+    // Reproduces ses_DoKpMRIZmK4AZ8Eq turn 9 (2026-12-02 11:21–11:26): two finite shell tasks registered, then the
+    // engine failed with a provider 404. The failed turn_ended passes through, but the session must read as idle,
+    // not `idle + monitoring` (the UI shows that as still working and nothing ever settles it).
+    const gate = new BackgroundTurnGate({ sessionId: 'ses_test', onDeferredEvent: () => undefined })
+    const feed = (d: Record<string, unknown>, at = 1000) =>
+      gate.process({ ...env, receivedAt: at, ...d } as unknown as SessionEventDraft)
+    feed({ kind: 'turn_started' }, 100)
+    feed({ kind: 'task_started', taskId: 'e.taskId', taskType: 'shell', nativeType: 'local_bash', background: true }, 110)
+    feed({ kind: 'task_started', taskId: 's.task_id', taskType: 'shell', nativeType: 'local_bash', background: true }, 120)
+    const out = feed({ kind: 'turn_ended', outcome: { kind: 'failed', failure: 'provider', reason: 'NOT_FOUND (code 404): Requested entity was not found.' } }, 200)
+    assert.equal(out[0]?.kind, 'turn_ended')
+    assert.equal(gate.isTurnOpen(), false)
+    assert.equal(gate.workingMode(), undefined, 'finite leftovers after a closed turn are not "monitoring"')
+    assert.equal(gate.backgroundTasks().length, 2, 'tasks stay visible / stoppable')
+
+    // A persistent monitor still reports monitoring after the turn closes (it can wake the session later).
+    feed({ kind: 'task_started', taskId: 'mon_p', taskType: 'tool', nativeType: 'monitor', background: true, persistent: true }, 300)
+    assert.equal(gate.workingMode(), 'monitoring')
+    gate.dispose()
+  })
+
+  it('never prematurely marks a >10-minute authoritative background task completed; waits until authoritative task_ended or explicit manual stop', async () => {
+    // Hard invariant: NO idle timer may ever settle an open finite background task as `completed`,
+    // even across long silent runs (> 10 min, > 2 h). If the runtime never sends `task_ended`, the turn
+    // stays explicitly held waiting and only settles on manual user stop (`settleAborted` -> `aborted`).
+    let clock = 1_000_000
+    const deferred: SessionEventDraft[] = []
+    const gate = new BackgroundTurnGate({
+      sessionId: 'ses_long_task',
+      settleGraceMs: 20,
+      now: () => clock,
+      onDeferredEvent: (d) => deferred.push(d),
+    })
+    const feed = (d: Record<string, unknown>, at = clock) =>
+      gate.process({ ...env, receivedAt: at, ...d } as unknown as SessionEventDraft)
+
+    feed({ kind: 'turn_started', trigger: 'user' }, clock)
+    feed({ kind: 'task_started', taskId: 'train_gpu_1', taskType: 'shell', nativeType: 'local_bash', background: true, description: 'Train model (45m)' }, clock + 10)
+    const y = feed({ kind: 'turn_ended', outcome: { kind: 'completed' } }, clock + 20)
+    assert.equal(y[0]?.kind, 'turn_yielded')
+    assert.equal((y[0] as any).mode, 'monitoring')
+    assert.equal(gate.isHeld(), true)
+    assert.equal(gate.workingMode(), 'monitoring')
+
+    // Simulate > 30 minutes of silent execution + real timer ticks: MUST NEVER auto-complete!
+    clock += 35 * 60_000
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(gate.isHeld(), true, 'real >10m background task must remain held waiting')
+    assert.equal(gate.isTurnOpen(), true)
+    assert.equal(gate.workingMode(), 'monitoring')
+    assert.equal(gate.backgroundTasks().length, 1)
+    assert.equal(deferred.length, 0, 'no synthetic turn_ended while finite background task is still running')
+
+    // Another 2 hours pass -> still waiting, NEVER completed!
+    clock += 120 * 60_000
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(gate.isHeld(), true)
+    assert.equal(deferred.some((e) => e.kind === 'turn_ended'), false)
+
+    // Case A: Authoritative task_ended finally arrives after 2.5 hours -> now settles cleanly as completed
+    feed({ kind: 'task_ended', taskId: 'train_gpu_1', status: 'completed' }, clock)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(gate.isHeld(), false)
+    assert.equal(deferred.filter((e) => e.kind === 'turn_ended').length, 1)
+    assert.equal((deferred.find((e) => e.kind === 'turn_ended') as any)?.outcome?.kind, 'completed')
+    gate.dispose()
+
+    // Case B: Runtime declares a finite task (`background_agent`) and NEVER emits `task_ended` ->
+    // stays waiting (NEVER completed) until user manually stops via `settleAborted` -> settles as `aborted`.
+    const deferredStuck: SessionEventDraft[] = []
+    const gateStuck = new BackgroundTurnGate({
+      sessionId: 'ses_stuck_task',
+      settleGraceMs: 20,
+      onDeferredEvent: (d) => deferredStuck.push(d),
+    })
+    const feedStuck = (d: Record<string, unknown>, at = 1000) =>
+      gateStuck.process({ ...env, receivedAt: at, ...d } as unknown as SessionEventDraft)
+    feedStuck({ kind: 'turn_started', trigger: 'user' }, 100)
+    feedStuck({ kind: 'task_started', taskId: 'sub_silent', taskType: 'agent', background: true, stoppable: false, description: 'Silent subagent' }, 110)
+    const ys = feedStuck({ kind: 'turn_ended', outcome: { kind: 'completed' } }, 120)
+    assert.equal(ys[0]?.kind, 'turn_yielded')
+    assert.equal((ys[0] as any).mode, 'background_agent')
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(gateStuck.isHeld(), true)
+    assert.equal(deferredStuck.length, 0)
+
+    // Explicit manual end -> task_ended(stopped) + turn_ended(aborted), NEVER completed
+    assert.equal(gateStuck.settleAborted(true, false), true)
+    assert.equal(gateStuck.isHeld(), false)
+    assert.equal(gateStuck.backgroundTasks().length, 0)
+    assert.ok(deferredStuck.some((e) => e.kind === 'task_ended' && (e as any).taskId === 'sub_silent' && (e as any).status === 'stopped'))
+    const manualEnd = deferredStuck.find((e) => e.kind === 'turn_ended') as any
+    assert.ok(manualEnd)
+    assert.equal(manualEnd.outcome?.kind, 'aborted', 'manual end must record aborted, never fabricated completed')
+    gateStuck.dispose()
+  })
 })
 
 describe('SessionQueue with held monitoring turns', () => {
@@ -220,38 +311,20 @@ describe('SessionQueue with held monitoring turns', () => {
   })
 })
 
-describe('cross-agent background-helpers & Claude JSONL monitoring importer', () => {
-  it('detects launches, stops, polls, task IDs, and <task-notification> status before summary', () => {
-    const mon = detectBackgroundToolLaunch('c1', 'Monitor', { description: 'Watch build', persistent: true })
-    assert.equal(mon?.nativeType, 'monitor')
-    assert.equal(mon?.persistent, true)
-
-    const bgBash = detectBackgroundToolLaunch('c2', 'Bash', { command: 'npm run dev', run_in_background: true })
-    assert.equal(bgBash?.taskType, 'shell')
-
-    const agyAsync = detectBackgroundToolLaunch('c3', 'run_command', { CommandLine: 'pytest', WaitMsBeforeAsync: 5000 })
-    assert.equal(agyAsync?.taskType, 'shell')
-
-    assert.equal(detectBackgroundTaskStopCall('TaskStop', { task_id: 'mon_9' }), 'mon_9')
-    assert.equal(detectBackgroundTaskStopCall('send_command_input', { CommandId: 'cmd_4', Terminate: true }), 'cmd_4')
-    assert.equal(detectBackgroundTaskPollCall('command_status', { CommandId: 'cmd_4' }), 'cmd_4')
-
-    assert.equal(extractBackgroundTaskIdFromResult(undefined, 'Monitor started (id: mon_abc123)'), 'mon_abc123')
-    assert.equal(extractBackgroundTaskIdFromResult({ commandId: 'cmd_77' }), 'cmd_77')
-    assert.equal(extractTerminalStatusFromPollResult(undefined, 'Status: DONE\nExit code: 0'), 'completed')
-
-    // <status> MUST be read strictly before <summary> even if summary says "failed"!
-    const parsed = parseTaskNotificationXml(
-      '<task-notification><task-id>m_42</task-id><status>running</status><summary>0 tests failed so far</summary></task-notification>',
-    )
-    assert.equal(parsed?.taskId, 'm_42')
-    assert.equal(parsed?.status, 'running')
-    assert.equal(parsed?.summary, '0 tests failed so far')
+describe('authoritative-only background tracking & Claude JSONL monitoring importer', () => {
+  it('extractToolCallDescription extracts display label only without inferring background task lifecycle', () => {
+    assert.equal(extractToolCallDescription({ description: 'Watch build', persistent: true }), 'Watch build')
+    assert.equal(extractToolCallDescription({ command: 'npm run dev', run_in_background: true }), 'npm run dev')
+    assert.equal(extractToolCallDescription({ CommandLine: 'pytest', WaitMsBeforeAsync: 5000 }), 'pytest')
+    assert.equal(extractToolCallDescription(JSON.stringify({ prompt: 'Audit security' })), 'Audit security')
+    assert.equal(extractToolCallDescription('not json'), undefined)
+    assert.equal(extractToolCallDescription({}), undefined)
   })
 
-  it('importClaudeTranscript & parseClaudeTranscript keep multi-wakeup Monitor session in ONE turn with workingMode=monitoring', () => {
+  it('importClaudeTranscript & parseClaudeTranscript track authoritative system task events and NEVER infer tasks from tool_result or XML text', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aa-claude-mon-'))
     try {
+      // 1) Authoritative system:task_started keeps multi-wakeup Monitor session in ONE turn with workingMode=monitoring
       const file = join(dir, 'mon-session.jsonl')
       const now = Date.now()
       const lines = [
@@ -268,7 +341,11 @@ describe('cross-agent background-helpers & Claude JSONL monitoring importer', ()
         },
         {
           type: 'user', timestamp: new Date(now - 58_000).toISOString(),
-          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_mon_1', content: 'Monitor started (id: mon_ci_1)' }] },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_mon_1', content: 'Monitor started (id: phantom_from_stdout)' }] },
+        },
+        {
+          type: 'system', subtype: 'task_started', timestamp: new Date(now - 57_500).toISOString(),
+          task_id: 'mon_ci_1', tool_use_id: 'tu_mon_1', task_type: 'monitor', background: true,
         },
         {
           type: 'assistant', timestamp: new Date(now - 57_000).toISOString(),
@@ -276,7 +353,7 @@ describe('cross-agent background-helpers & Claude JSONL monitoring importer', ()
         },
         {
           type: 'user', timestamp: new Date(now - 30_000).toISOString(),
-          message: { role: 'user', content: '<task-notification><task-id>mon_ci_1</task-id><status>running</status><summary>Build step 1 done</summary></task-notification>' },
+          message: { role: 'user', content: '<task-notification><task-id>mon_ci_1</task-id><status>completed</status><summary>Text XML must NOT end authoritative task</summary></task-notification>' },
         },
         {
           type: 'assistant', timestamp: new Date(now - 29_000).toISOString(),
@@ -295,10 +372,45 @@ describe('cross-agent background-helpers & Claude JSONL monitoring importer', ()
       assert.equal(batch.events.filter((e) => e.kind === 'turn_ended').length, 0)
       assert.equal(batch.events.filter((e) => e.kind === 'turn_yielded').length, 2)
       assert.equal(batch.events.filter((e) => e.kind === 'task_started' && (e as any).taskId === 'mon_ci_1').length, 1)
+      // Fallback display description attached to authoritative task_started, while stdout phantom ID was NEVER created!
+      assert.equal((batch.events.find((e) => e.kind === 'task_started' && (e as any).taskId === 'mon_ci_1') as any)?.description, 'Watch CI build')
+      assert.equal(batch.events.some((e) => e.kind === 'task_started' && (e as any).taskId === 'phantom_from_stdout'), false)
+      // Text XML `<task-notification>` did NOT terminate authoritative task `mon_ci_1`
+      assert.equal(batch.events.some((e) => e.kind === 'task_ended' && (e as any).taskId === 'mon_ci_1'), false)
 
       const parsed = parseClaudeTranscript(file)
       assert.equal(parsed.hasOpenBgMonitor, true)
       assert.equal(parsed.firstUser, 'Monitor build job')
+
+      // 2) Counterexample: tool_result with taskId/Monitor text and NO system:task_started produces ZERO tasks and settles idle!
+      const noSysFile = join(dir, 'no-sys-session.jsonl')
+      const noSysLines = [
+        { type: 'user', timestamp: new Date(now - 20_000).toISOString(), cwd: '/tmp/proj', message: { role: 'user', content: 'Grep codebase' } },
+        {
+          type: 'assistant', timestamp: new Date(now - 19_000).toISOString(),
+          message: {
+            role: 'assistant', stop_reason: 'tool_use',
+            content: [{ type: 'tool_use', id: 'tu_bash_1', name: 'Bash', input: { command: 'grep taskId src/', run_in_background: true } }],
+          },
+        },
+        {
+          type: 'user', timestamp: new Date(now - 18_000).toISOString(),
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_bash_1', content: 'src/events.ts:54: { taskId: e.taskId }\ntest.ts: Monitor started (id: mon_1)\nTool is running as a background task with task id: fake/task-9' }] },
+        },
+        {
+          type: 'assistant', timestamp: new Date(now - 17_000).toISOString(),
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Found 3 matches.' }] },
+        },
+      ]
+      writeFileSync(noSysFile, noSysLines.map((l) => JSON.stringify(l)).join('\n') + '\n')
+
+      const noSysBatch = importClaudeTranscript(noSysFile, { sessionId: 'ses_imp_2', engineRef: 'no-sys-session', now, fileMtimeMs: now - 17_000 })
+      assert.equal(noSysBatch.inProgress, false)
+      assert.equal(noSysBatch.externalState, 'idle')
+      assert.equal(noSysBatch.workingMode, undefined)
+      assert.equal(noSysBatch.events.filter((e) => e.kind === 'task_started').length, 0)
+      assert.equal(noSysBatch.events.filter((e) => e.kind === 'turn_ended').length, 1)
+      assert.equal(parseClaudeTranscript(noSysFile).hasOpenBgMonitor, false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

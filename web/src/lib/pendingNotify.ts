@@ -51,7 +51,8 @@ function saveSeen(seen: SeenMap): void {
  * Mount once in the shell. Returns the current live pending count (0 in demo mode) so the nav badge and the dock badge
  * can share one source of truth with the notifications.
  */
-export function usePendingNotifications(): number {
+export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): number {
+  const { manageBadge = true } = opts
   const live = useLiveMode()
   const inbox = useLiveInbox()
   // Proposals / acceptances / candidates share one store with the inbox page: one push-driven fetch feeds the badge, the toast and the list.
@@ -133,6 +134,6 @@ export function usePendingNotifications(): number {
   }, [live, calSync.loading, calSync.error, calSync.conflicts, t])
 
   const count = live ? inbox.count + ext.count + calSync.count : 0
-  useEffect(() => { if (live) setBadge(count) }, [live, count])
+  useEffect(() => { if (live && manageBadge) setBadge(count) }, [live, manageBadge, count])
   return count
 }

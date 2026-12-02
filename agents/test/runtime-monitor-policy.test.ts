@@ -41,7 +41,7 @@ test('isMonitorToolAllowed permits native read-only file tools and exact 11 read
     'mcp__anywhere__chief_board', 'mcp__anywhere__agent_list', 'mcp__anywhere__agent_ask',
     'mcp__anywhere__agent_send', 'mcp__anywhere__agent_stop', 'mcp__anywhere__session_open',
     'mcp__anywhere__project_sessions', 'mcp__anywhere__agent_sessions', 'mcp__anywhere__agent_digest',
-    'mcp__anywhere__project_dispatch', 'mcp__anywhere__project_todo_add', 'mcp__anywhere__project_status_update',
+    'mcp__anywhere__project_dispatch', 'mcp__anywhere__project_todo_add', 'mcp__anywhere__todo_add', 'mcp__anywhere__project_status_update',
     'mcp__anywhere__project_escalate', 'mcp__anywhere__task_create', 'mcp__anywhere__proposal_create',
     'mcp__anywhere__device_call', 'mcp__other__tool', '',
   ]) {

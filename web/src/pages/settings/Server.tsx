@@ -13,8 +13,9 @@ import { docSync } from '../../features/live/docSync'
 import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
 import { checkServer, setupValue } from '../../lib/setup'
 import { AgentSetupChat } from './AgentSetupChat'
+import { ServerSetupGuide } from './ServerSetupGuide'
 
-type CheckState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'ok'; devices: number } | { kind: 'fail'; code: string; step: 'health' | 'auth' }
+type CheckState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'ok'; devices: number; latencyMs?: number } | { kind: 'fail'; code: string; step: 'health' | 'auth' }
 
 export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const t = useT()
@@ -92,6 +93,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     const ctl = new AbortController()
     abort.current = ctl
     setCheck({ kind: 'busy' })
+    const started = Date.now()
     const probe = new HubClient({ hub: () => cfg })
     try {
       if (!(await probe.health(ctl.signal))) throw new Error('health')
@@ -101,7 +103,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     }
     try {
       const r = await probe.get<{ devices: unknown[] }>('/api/v1/devices', { signal: ctl.signal, retries: 0 })
-      if (!ctl.signal.aborted) setCheck({ kind: 'ok', devices: r.devices.length })
+      if (!ctl.signal.aborted) setCheck({ kind: 'ok', devices: r.devices.length, latencyMs: Math.max(1, Date.now() - started) })
     } catch (e) {
       if (!ctl.signal.aborted) setCheck({ kind: 'fail', code: isApiError(e) ? e.code : 'E_NETWORK', step: 'auth' })
     }
@@ -116,7 +118,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       docSync.reset()
       setHub(checked.hub)
       setToken('')
-      setCheck({ kind: 'ok', devices: checked.devices })
+      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
       toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
       const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
@@ -169,7 +171,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       setUrl(checked.hub.url === '' ? '/' : checked.hub.url)
       setJoinCode('')
       setJoinError('')
-      setCheck({ kind: 'ok', devices: checked.devices })
+      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
       toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
       const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
@@ -223,7 +225,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         {check.kind !== 'idle' && (
           <div role="status" aria-live="polite" className={cx('settings-conn-check', check.kind === 'ok' && 'is-ok', check.kind === 'fail' && 'is-bad')}>
             {check.kind === 'busy' && t('live.server.testing')}
-            {check.kind === 'ok' && <><Check size={14} aria-hidden /><span>{t('live.server.test.ok', { n: check.devices })}</span></>}
+            {check.kind === 'ok' && <><Check size={14} aria-hidden /><span>{check.latencyMs ? t('live.server.test.okLatency', { n: check.devices, ms: check.latencyMs }) : t('live.server.test.ok', { n: check.devices })}</span></>}
             {check.kind === 'fail' && <span>{t(check.step === 'health' ? 'live.server.test.health' : 'live.server.test.auth')} — {errText(t, check.code)}</span>}
           </div>
         )}
@@ -249,9 +251,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           <div className="settings-collapse-body">
             <AgentSetupChat
               go={go}
-              onConnected={(nextHub) => {
+              onConnected={(nextHub, verified) => {
                 setUrl(nextHub.url)
-                setCheck({ kind: 'idle' })
+                setCheck(verified ? { kind: 'ok', devices: verified.devices, latencyMs: verified.latencyMs } : { kind: 'idle' })
                 toast(t('live.server.join.ok'), { tone: 'ok' })
               }}
             />
@@ -307,6 +309,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               {joinBusy ? t('first.busy') : t('live.server.join.button')}
             </Button>
           </div>
+          <ServerSetupGuide defaultTab="installed" tabs={['installed', 'credentials', 'ssh', 'prereqs']} />
         </div>
       </Card>
 

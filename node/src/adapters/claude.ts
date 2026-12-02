@@ -25,15 +25,9 @@ import { buildClaudeUserContent, ClaudeSdkSession, classifyClaudeTaskFrame, clon
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, PermissionTier } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
-import {
-  detectBackgroundToolLaunch,
-  detectBackgroundTaskStopCall,
-  extractBackgroundTaskIdFromResult,
-  parseTaskNotificationXml,
-  type BackgroundToolHint,
-} from './background-helpers.ts'
+import { extractToolCallDescription } from './background-helpers.ts'
 
 /** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
 function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
@@ -239,12 +233,11 @@ class ClaudeSession implements AdapterSession {
   private readonly activeCalls = new Set<string>()
   private readonly tasks = new Set<string>()
   private readonly fgTasks = new Set<string>()
-  private readonly toolNamesByCallId = new Map<string, string>()
+  /** Display-only fallback descriptions keyed by tool_use_id (attached only when an authoritative `system:task_started` omits description). */
+  private readonly toolCallDescriptions = new Map<string, string>()
   private readonly streamedToolInput = new Map<string, string>()
-  private readonly pendingBgTools = new Map<string, BackgroundToolHint>()
-  private readonly pendingStopTools = new Map<string, string>()
-  private readonly toolUseToTaskId = new Map<string, string>()
   private readonly pendingStopRequests = new Map<string, (ok: boolean) => void>()
+  private readonly pendingSideQuestions = new Map<string, { resolve: (text: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
   private pending = new Map<string, AnswerFn>()
   private idleTimer: NodeJS.Timeout | undefined
   private started: Promise<void> | undefined
@@ -463,6 +456,11 @@ class ClaudeSession implements AdapterSession {
         fn(false, false)
       }
       this.pending.clear()
+      for (const side of this.pendingSideQuestions.values()) {
+        clearTimeout(side.timer)
+        side.reject(Object.assign(new Error('Claude session exited before side question completed'), { code: 'E_AGENT_UNAVAILABLE' }))
+      }
+      this.pendingSideQuestions.clear()
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
@@ -514,6 +512,28 @@ class ClaudeSession implements AdapterSession {
       if (stopResolver !== undefined) {
         this.pendingStopRequests.delete(rid)
         stopResolver(r?.subtype !== 'error')
+        return
+      }
+      const sidePending = this.pendingSideQuestions.get(rid)
+      if (sidePending !== undefined) {
+        this.pendingSideQuestions.delete(rid)
+        clearTimeout(sidePending.timer)
+        if (r?.subtype === 'error') {
+          sidePending.reject(Object.assign(new Error(String(r.error ?? r.error_code ?? 'Claude side question failed').slice(0, 500)), { code: 'E_AGENT_UNAVAILABLE' }))
+        } else {
+          const rawResp = r?.response?.['response']
+          const synthetic = r?.response?.['synthetic'] === true
+          if (typeof rawResp !== 'string') {
+            sidePending.reject(Object.assign(new Error('Claude side question returned no answer'), { code: 'E_FORK_UNSUPPORTED' }))
+          } else {
+            const text = rawResp.trim()
+            if (text === '' || (synthetic && text.startsWith('(API error:'))) {
+              sidePending.reject(Object.assign(new Error(text || 'Claude side question returned an empty answer'), { code: 'E_AGENT_UNAVAILABLE' }))
+            } else {
+              sidePending.resolve(text)
+            }
+          }
+        }
         return
       }
       if (this.pendingContextRequests.delete(rid)) {
@@ -601,19 +621,9 @@ class ClaudeSession implements AdapterSession {
           const classified = classifyClaudeTaskFrame(ev)
           if (classified.suppressed) { this.excludedTaskIds.add(taskId); break }
           const toolUseId = typeof ev.tool_use_id === 'string' && ev.tool_use_id !== '' ? ev.tool_use_id : undefined
-          const toolHint = toolUseId ? this.pendingBgTools.get(toolUseId) : undefined
-          if (toolUseId) {
-            const prevFallbackId = this.toolUseToTaskId.get(toolUseId)
-            if (prevFallbackId && prevFallbackId !== taskId) {
-              if (this.tasks.delete(prevFallbackId) || this.fgTasks.delete(prevFallbackId)) {
-                this.emitter.emit({ kind: 'task_ended', taskId: prevFallbackId, status: 'stopped' }, path)
-              }
-            }
-            this.toolUseToTaskId.set(toolUseId, taskId)
-            this.pendingBgTools.delete(toolUseId)
-          }
+          const fallbackDesc = toolUseId ? this.toolCallDescriptions.get(toolUseId) : undefined
           const rawDescription = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
-          const description = (rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined) ?? toolHint?.description
+          const description = (rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined) ?? fallbackDesc
           const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
           if (classified.isSubagent && childId !== undefined) {
             const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
@@ -632,14 +642,13 @@ class ClaudeSession implements AdapterSession {
             || ev.is_backgrounded === true
             || classified.nativeType === 'monitor'
             || classified.taskType === 'workflow'
-            || toolHint !== undefined
           if (isBg) {
             this.fgTasks.delete(taskId)
             this.tasks.add(taskId)
           } else {
             this.fgTasks.add(taskId)
           }
-          const persistent = ev.persistent === true || toolHint?.persistent === true
+          const persistent = ev.persistent === true
           this.emitter.emit({
             kind: 'task_started',
             taskId,
@@ -796,18 +805,11 @@ class ClaudeSession implements AdapterSession {
           if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
             this.activeCalls.add(body.callId)
             this.toolParents.set(body.callId, path)
-            const toolName = String(body.toolName ?? body.tool ?? '')
-            if (toolName) {
-              if (this.toolNamesByCallId.size >= 512) this.toolNamesByCallId.delete(this.toolNamesByCallId.keys().next().value!)
-              this.toolNamesByCallId.set(body.callId, toolName)
+            const desc = extractToolCallDescription(body.input)
+            if (desc) {
+              if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
+              this.toolCallDescriptions.set(body.callId, desc)
             }
-            const hint = detectBackgroundToolLaunch(body.callId, toolName, body.input)
-            if (hint) {
-              if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
-              this.pendingBgTools.set(body.callId, hint)
-            }
-            const stopTarget = detectBackgroundTaskStopCall(toolName, body.input)
-            if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
           } else if (body.kind === 'tool_call_input_delta' && typeof body.callId === 'string' && typeof body.delta === 'string') {
             const prevBuf = this.streamedToolInput.get(body.callId) ?? ''
             if (prevBuf.length < 65_536) {
@@ -815,31 +817,19 @@ class ClaudeSession implements AdapterSession {
               this.streamedToolInput.set(body.callId, nextBuf)
               const trimmed = nextBuf.trim()
               if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-                const prevHint = this.pendingBgTools.get(body.callId)
-                const toolName = prevHint?.tool ?? this.toolNamesByCallId.get(body.callId) ?? ''
-                if (toolName) {
-                  const refined = detectBackgroundToolLaunch(body.callId, toolName, trimmed)
-                  if (refined) {
-                    if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
-                    this.pendingBgTools.set(body.callId, refined)
-                  }
-                  const stopTarget = detectBackgroundTaskStopCall(toolName, trimmed)
-                  if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
+                const desc = extractToolCallDescription(trimmed)
+                if (desc) {
+                  if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
+                  this.toolCallDescriptions.set(body.callId, desc)
                 }
               }
             }
           } else if (body.kind === 'tool_call_input' && typeof body.callId === 'string') {
             this.streamedToolInput.delete(body.callId)
-            const prevHint = this.pendingBgTools.get(body.callId)
-            const toolName = prevHint?.tool ?? this.toolNamesByCallId.get(body.callId) ?? ''
-            if (toolName) {
-              const refined = detectBackgroundToolLaunch(body.callId, toolName, body.input)
-              if (refined) {
-                if (this.pendingBgTools.size >= 256) this.pendingBgTools.delete(this.pendingBgTools.keys().next().value!)
-                this.pendingBgTools.set(body.callId, refined)
-              }
-              const stopTarget = detectBackgroundTaskStopCall(toolName, body.input)
-              if (stopTarget) this.pendingStopTools.set(body.callId, stopTarget)
+            const desc = extractToolCallDescription(body.input)
+            if (desc) {
+              if (this.toolCallDescriptions.size >= 256) this.toolCallDescriptions.delete(this.toolCallDescriptions.keys().next().value!)
+              this.toolCallDescriptions.set(body.callId, desc)
             }
           }
           this.emitter.emit(body, path)
@@ -849,72 +839,17 @@ class ClaudeSession implements AdapterSession {
       case 'user': {
         const rawContent = (ev.message as { content?: unknown } | undefined)?.content
         const content = Array.isArray(rawContent) ? rawContent : []
-        const textParts: string[] = []
-        if (typeof rawContent === 'string' && rawContent) textParts.push(rawContent)
         for (const raw of content) {
           if (!raw || typeof raw !== 'object') continue
           const b = raw as Record<string, unknown>
-          if (b.type === 'text' && typeof b.text === 'string') {
-            textParts.push(b.text)
-            continue
-          }
           if (b.type !== 'tool_result') continue
           const callId = String(b.tool_use_id ?? '')
           this.activeCalls.delete(callId)
-          this.toolNamesByCallId.delete(callId)
           this.streamedToolInput.delete(callId)
           const c = b.content
           const rawText = typeof c === 'string' ? c : JSON.stringify(c ?? '')
           const bounded = boundText(rawText, DEFAULT_TOOL_OUTPUT_MAX_BYTES)
           this.emitter.emit({ kind: 'tool_call_ended', callId, content: [{ type: 'text', text: bounded.text }], result: b.is_error === true ? 'failed' : 'ok' }, path)
-          const bgHint = this.pendingBgTools.get(callId)
-          if (b.is_error === true) {
-            this.pendingBgTools.delete(callId)
-          } else if (bgHint && !this.toolUseToTaskId.has(callId)) {
-            const parsedTaskId = extractBackgroundTaskIdFromResult(c, rawText)
-            if (parsedTaskId && !this.tasks.has(parsedTaskId)) {
-              this.tasks.add(parsedTaskId)
-              this.toolUseToTaskId.set(callId, parsedTaskId)
-              this.emitter.emit({
-                kind: 'task_started',
-                taskId: parsedTaskId,
-                taskType: bgHint.taskType,
-                ...(bgHint.nativeType ? { nativeType: bgHint.nativeType } : {}),
-                ...(bgHint.description ? { description: bgHint.description } : {}),
-                toolCallId: callId,
-                background: true,
-                ...(bgHint.persistent ? { persistent: true } : {}),
-                stoppable: true,
-              }, path)
-            }
-          }
-          const stopTarget = this.pendingStopTools.get(callId)
-          this.pendingStopTools.delete(callId)
-          if (stopTarget && b.is_error !== true && (this.tasks.delete(stopTarget) || this.fgTasks.delete(stopTarget))) {
-            this.emitter.emit({ kind: 'task_ended', taskId: stopTarget, status: 'stopped' }, path)
-          }
-        }
-        if (textParts.length > 0) {
-          const xmlNotif = parseTaskNotificationXml(textParts.join('\n'))
-          if (xmlNotif && !this.excludedTaskIds.has(xmlNotif.taskId)) {
-            if (xmlNotif.status === 'completed' || xmlNotif.status === 'failed' || xmlNotif.status === 'stopped') {
-              if (this.tasks.delete(xmlNotif.taskId) || this.fgTasks.delete(xmlNotif.taskId)) {
-                this.emitter.emit({
-                  kind: 'task_ended',
-                  taskId: xmlNotif.taskId,
-                  status: xmlNotif.status,
-                  ...(xmlNotif.summary ? { summary: xmlNotif.summary } : {}),
-                }, path)
-              }
-            } else {
-              this.emitter.emit({
-                kind: 'task_updated',
-                taskId: xmlNotif.taskId,
-                status: 'running',
-                ...(xmlNotif.summary ? { description: xmlNotif.summary } : {}),
-              }, path)
-            }
-          }
         }
         break
       }
@@ -976,7 +911,7 @@ class ClaudeSession implements AdapterSession {
         this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()
-        this.toolNamesByCallId.clear()
+        this.toolCallDescriptions.clear()
         this.streamedToolInput.clear()
         this.fgTasks.clear()
         break
@@ -1219,6 +1154,28 @@ class ClaudeSession implements AdapterSession {
     return ok
   }
 
+  /**
+   * Native Claude Code stream-json `side_question` control_request (same channel as CLI `/btw`).
+   * Runs concurrently without interrupting the active turn, without tools, and without transcript writes.
+   */
+  async askSideQuestion(question: string, timeoutMs: number): Promise<string> {
+    if (this.dead || !this.child?.stdin?.writable) {
+      throw Object.assign(new Error('Claude session is not active'), { code: 'E_FORK_UNSUPPORTED' })
+    }
+    const reqId = `side-${randomUUID()}`
+    const budget = Math.max(1_000, timeoutMs)
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSideQuestions.delete(reqId)) {
+          reject(Object.assign(new Error('Claude side question timed out'), { code: 'TIMEOUT' }))
+        }
+      }, budget)
+      timer.unref()
+      this.pendingSideQuestions.set(reqId, { resolve, reject, timer })
+      this.send({ type: 'control_request', request_id: reqId, request: { subtype: 'side_question', question } })
+    })
+  }
+
   async answer(requestId: string, input: AnswerInput): Promise<boolean> {
     const fn = this.pending.get(requestId)
     if (fn === undefined) return Promise.resolve(false)
@@ -1268,14 +1225,16 @@ class ClaudeSession implements AdapterSession {
     }
     for (const resolveStop of this.pendingStopRequests.values()) resolveStop(false)
     this.pendingStopRequests.clear()
+    for (const side of this.pendingSideQuestions.values()) {
+      clearTimeout(side.timer)
+      side.reject(Object.assign(new Error('Claude session closed'), { code: 'E_AGENT_UNAVAILABLE' }))
+    }
+    this.pendingSideQuestions.clear()
     this.pending.clear()
     this.tasks.clear()
     this.fgTasks.clear()
-    this.toolNamesByCallId.clear()
+    this.toolCallDescriptions.clear()
     this.streamedToolInput.clear()
-    this.pendingBgTools.clear()
-    this.pendingStopTools.clear()
-    this.toolUseToTaskId.clear()
     if (wasRunning) {
       this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
     }
@@ -1298,6 +1257,135 @@ export interface ClaudeAdapterOptions {
   remote?: RemoteSpawnTransport
   /** Explicit Claude config dir for native `custom-title` writeback (defaults to `spec.env.CLAUDE_CONFIG_DIR` or `~/.claude`). */
   claudeRoot?: string
+}
+
+async function runColdClaudeSideQuestion(opts: {
+  spec: LaunchSpec
+  remote?: RemoteSpawnTransport
+  cwd: string
+  engineRef: string
+  question: string
+  timeoutMs: number
+}): Promise<string> {
+  const args = [
+    ...(opts.spec.args ?? []),
+    '--print',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--no-session-persistence',
+    '--resume', opts.engineRef,
+    '--permission-mode', 'plan',
+    '--permission-prompt-tool', 'stdio',
+  ]
+  let proc: SupervisedProcess
+  if (opts.remote) {
+    const bin = await opts.remote.which(opts.spec.command)
+    if (!bin) throw Object.assign(new Error(`${opts.spec.command}: not found on ${opts.remote.label}`), { code: 'E_AGENT_UNAVAILABLE' })
+    proc = opts.remote.spawn({ command: bin, args, cwd: opts.cwd, env: { ...(opts.spec.env ?? {}) } })
+  } else {
+    const bin = findExecutable(opts.spec.command)
+    if (bin === undefined) throw Object.assign(new Error(`${opts.spec.command}: not found`), { code: 'E_AGENT_UNAVAILABLE' })
+    proc = spawnSupervisedProcess({
+      command: bin,
+      args,
+      cwd: opts.cwd,
+      env: cleanEnv(process.env, opts.spec.env ?? {}),
+      lifetime: 'session',
+      closeRequest: 'stdin-end-and-sigterm',
+    })
+  }
+  const child = proc.child
+  const initId = `init-${randomUUID()}`
+  const sideId = `side-${randomUUID()}`
+  const budget = Math.max(1_000, opts.timeoutMs)
+  return new Promise<string>((resolve, reject) => {
+    let settled = false
+    let sideSent = false
+    let buf = ''
+    let stderr = ''
+    let fallbackTimer: NodeJS.Timeout | undefined
+    const finish = (err?: Error, text?: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
+      void proc.stop().catch(() => undefined)
+      if (err) reject(err)
+      else resolve(text ?? '')
+    }
+    const sendSide = (): void => {
+      if (settled || sideSent) return
+      sideSent = true
+      if (fallbackTimer !== undefined) { clearTimeout(fallbackTimer); fallbackTimer = undefined }
+      try {
+        child.stdin?.write(`${JSON.stringify({ type: 'control_request', request_id: sideId, request: { subtype: 'side_question', question: opts.question } })}\n`)
+      } catch (e) {
+        finish(Object.assign(e instanceof Error ? e : new Error(String(e)), { code: 'E_AGENT_UNAVAILABLE' }))
+      }
+    }
+    const timer = setTimeout(() => {
+      finish(Object.assign(new Error('Claude side question timed out'), { code: 'TIMEOUT' }))
+    }, budget)
+    timer.unref()
+
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (c: string) => { stderr = `${stderr}${c}`.slice(-2_000) })
+    child.stdin?.on('error', () => { /* handled via exit */ })
+    child.on('error', (e) => finish(Object.assign(new Error(`Claude side question failed to start: ${e.message}`), { code: 'E_AGENT_UNAVAILABLE' })))
+    child.on('exit', (code) => {
+      const tail = stderr.trim().split('\n').slice(-2).join(' ')
+      finish(Object.assign(new Error(tail || `Claude side question process exited (${String(code)})`), { code: 'E_AGENT_UNAVAILABLE' }))
+    })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      buf += chunk
+      for (;;) {
+        const at = buf.indexOf('\n')
+        if (at < 0) break
+        const line = buf.slice(0, at).trim()
+        buf = buf.slice(at + 1)
+        if (!line) continue
+        let msg: { type?: unknown; response?: { subtype?: unknown; request_id?: unknown; response?: Record<string, unknown>; error?: unknown; error_code?: unknown } }
+        try { msg = JSON.parse(line) } catch { continue }
+        if (msg.type !== 'control_response') continue
+        const r = msg.response
+        const rid = typeof r?.request_id === 'string' ? r.request_id : ''
+        if (rid === initId) {
+          sendSide()
+          continue
+        }
+        if (rid !== sideId) continue
+        if (r?.subtype === 'error') {
+          finish(Object.assign(new Error(String(r.error ?? r.error_code ?? 'Claude side question failed').slice(0, 500)), { code: 'E_AGENT_UNAVAILABLE' }))
+          return
+        }
+        const rawResp = r?.response?.['response']
+        const synthetic = r?.response?.['synthetic'] === true
+        if (typeof rawResp !== 'string') {
+          finish(Object.assign(new Error('Claude side question returned no answer'), { code: 'E_FORK_UNSUPPORTED' }))
+          return
+        }
+        const text = rawResp.trim()
+        if (text === '' || (synthetic && text.startsWith('(API error:'))) {
+          finish(Object.assign(new Error(text || 'Claude side question returned an empty answer'), { code: 'E_AGENT_UNAVAILABLE' }))
+          return
+        }
+        finish(undefined, text)
+        return
+      }
+    })
+    child.once('spawn', () => {
+      try {
+        child.stdin?.write(`${JSON.stringify({ type: 'control_request', request_id: initId, request: { subtype: 'initialize' } })}\n`)
+      } catch (e) {
+        finish(Object.assign(e instanceof Error ? e : new Error(String(e)), { code: 'E_AGENT_UNAVAILABLE' }))
+        return
+      }
+      fallbackTimer = setTimeout(sendSide, 400)
+      fallbackTimer.unref()
+    })
+  })
 }
 
 export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
@@ -1344,13 +1432,37 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
     defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
       return {
-        fork: options.remote ? 'none' : 'native', ask: [], forkProbe: options.remote ? 'not_advertised' : 'verified', steer: true,
+        fork: options.remote ? 'none' : 'native', ask: ['snapshot'], forkProbe: options.remote ? 'not_advertised' : 'verified', steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
         transport: useSdk ? 'sdk' : 'cli',
         compact: true, contextUsage: true, mcpServers: true, subagents: true,
         terminalHandoff: true, approvalEnforcement: true,
         commands: true, skills: true, planMode: true,
       }
+    },
+    async askSide(opts: SideAskOptions): Promise<SideAskResult> {
+      if (opts.mode !== 'snapshot') {
+        throw Object.assign(new Error(`Claude Code side-ask uses native snapshot channel, not '${opts.mode}'`), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      const live = (opts.sessionId ? sessions.get(opts.sessionId) : undefined)
+        ?? [...sessions.values()].find((s) => s.state() !== 'closed' && opts.engineRef !== undefined && s.engineRef() === opts.engineRef)
+      if (live && live.state() !== 'closed') {
+        const wasRunning = live.state() === 'running'
+        const text = await live.askSideQuestion(opts.question, opts.timeoutMs)
+        return { text: text.slice(0, opts.maxReplyChars), includesInflight: wasRunning }
+      }
+      if (!opts.engineRef) {
+        throw Object.assign(new Error('Claude session is not active and has no engine ref to resume'), { code: 'E_NO_ENGINE_REF' })
+      }
+      const text = await runColdClaudeSideQuestion({
+        spec,
+        ...(options.remote ? { remote: options.remote } : {}),
+        cwd: opts.cwd,
+        engineRef: opts.engineRef,
+        question: opts.question,
+        timeoutMs: opts.timeoutMs,
+      })
+      return { text: text.slice(0, opts.maxReplyChars), includesInflight: false }
     },
     async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
       if (opts?.sessionId) {

@@ -9,14 +9,16 @@ import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
 import { put, snapshot, useCached } from '../../lib/cache'
 import { getHub, hubClient, hubKey, useHub } from '../../lib/api'
+import { invalidateAgentCatalog } from '../../lib/api/catalog'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
-import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
+import type { DeliverResult, SessionEvent, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
+import { onNativeAppState } from '../../lib/native'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_DEGRADED_MS = 15_000
@@ -37,9 +39,15 @@ function useInterval(fn: () => void, ms: number, on: boolean) {
 export interface LiveList<T> { data: T[]; loading: boolean; refreshing: boolean; error: ApiError | null; refresh: (opts?: { coalesceMs?: number }) => Promise<void> }
 const asErr = (e: unknown): ApiError | null => (e == null ? null : isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
 
-function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): LiveList<T> {
+function useLiveList<R, T>(
+  name: string,
+  path: string,
+  pick: (r: R) => T[],
+  opts: { persist?: boolean; skipRefreshOnCursorReplay?: boolean } = {},
+): LiveList<T> {
+  const { persist = false, skipRefreshOnCursorReplay = false } = opts
   const hub = useHub(); const on = hub !== null
-  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, enabled: on })
+  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist, enabled: on })
   useInterval(() => {
     const live = clientStream().state === 'live'
     void c.refresh({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
@@ -49,23 +57,36 @@ function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): Liv
     const stream = clientStream()
     let prev = stream.state
     const offState = stream.onState((st) => {
-      if (st === 'live' && prev !== 'live') void c.refresh({ coalesceMs: 2_500 })
+      if (st === 'live' && prev !== 'live') {
+        // When SSE reconnected with a valid replay cursor (`?after=`), the hub already streams all missed
+        // session meta/event deltas directly into the cache via `liveIngest`: avoid a redundant full-list poll.
+        if (!(skipRefreshOnCursorReplay && stream.lastConnectUsedCursor)) {
+          void c.refresh({ coalesceMs: 1_500 })
+        }
+      }
       prev = st
     })
-    const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
+    const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 0 }) })
+    const onForeground = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (skipRefreshOnCursorReplay && stream.cursor && stream.state !== 'offline') return
+      void c.refresh({ coalesceMs: 0 })
+    }
     const onVisible = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        void c.refresh({ coalesceMs: 2_500 })
-      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') onForeground()
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    if (typeof window !== 'undefined') window.addEventListener('pageshow', onForeground)
+    const offNative = onNativeAppState((active) => { if (active) onForeground() })
     return () => {
       offState()
       offReset()
+      offNative()
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      if (typeof window !== 'undefined') window.removeEventListener('pageshow', onForeground)
     }
-  }, [on, c.refresh])
-  const refresh = useCallback((opts?: { coalesceMs?: number }) => c.refresh(opts), [c.refresh])
+  }, [on, c.refresh, skipRefreshOnCursorReplay])
+  const refresh = useCallback((o?: { coalesceMs?: number }) => c.refresh(o), [c.refresh])
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
 }
 
@@ -91,6 +112,47 @@ export function useLiveAgents(): LiveList<Agent> {
     return () => { offPresence(); offPrefs() }
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
+}
+
+export interface RecheckAgentResult {
+  deviceId: string
+  agentId: string
+  changed: boolean
+  agent?: { id: string; state: string; loginHint?: string }
+}
+
+/** Trigger an immediate CLI sign-in / readiness re-probe on the agent's device and sync the agents cache. */
+export async function recheckAgentAuth(agentId: string, deviceId?: string | null): Promise<RecheckAgentResult> {
+  const wire = deviceId ? wireAgentId(deviceId, agentId) : (agentId.includes(':') ? agentId.slice(agentId.indexOf(':') + 1) : agentId)
+  const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''
+  const res = await hubClient.post<RecheckAgentResult>(
+    `/api/v1/agents/${encodeURIComponent(wire)}/recheck${qs}`,
+    {},
+    { timeoutMs: 25_000, retries: 0 },
+  )
+  if (res.changed || res.agent?.state === 'ready') {
+    invalidateAgentCatalog(wire, res.deviceId ?? deviceId)
+  }
+  const hub = getHub()
+  if (hub && res.agent) {
+    const key = `live:${hubKey(hub)}:agents`
+    const cur = snapshot<HubAgent[]>(key)
+    if (cur) {
+      const targetDevice = res.deviceId ?? deviceId ?? undefined
+      let touched = false
+      const next = cur.value.map((row) => {
+        if (row.id !== wire || (targetDevice && row.deviceId !== targetDevice)) return row
+        touched = true
+        return {
+          ...row,
+          state: res.agent!.state,
+          ...(res.agent!.loginHint ? { loginHint: res.agent!.loginHint } : {}),
+        }
+      })
+      if (touched) put(key, next)
+    }
+  }
+  return res
 }
 
 export interface AgentPreferencePatch {
@@ -173,12 +235,25 @@ export async function patchAgentPreferences(
   return null
 }
 export function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
-  if (!visibleSession(meta)) return false
   const key = `live:${hk}:sessions`
   const cur = snapshot<SessionMeta[]>(key)
   if (!cur) return false
   const idx = cur.value.findIndex((s) => s.id === meta.id)
-  if (idx < 0) return false
+  if (!visibleSession(meta)) {
+    if (idx < 0) return false
+    const next = cur.value.slice()
+    next.splice(idx, 1)
+    put(key, next, true)
+    return true
+  }
+  if (idx < 0) {
+    // Upsert newly-created visible session arriving via SSE delta replay so no full-list refetch is needed.
+    const next = [meta, ...cur.value]
+      .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
+      .slice(0, 100)
+    put(key, next, true)
+    return true
+  }
   const prev = cur.value[idx]!
   const merged: SessionMeta = {
     ...prev,
@@ -191,12 +266,45 @@ export function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
   if (merged.backgroundTasks === undefined) delete merged.backgroundTasks
   const next = cur.value.slice()
   next[idx] = merged
-  put(key, next)
+  put(key, next, true)
+  return true
+}
+
+/**
+ * Optimistically reflect committed turn/session lifecycle SSE events in `live:<hk>:sessions` immediately so
+ * foreground lists on any tab (Home / Inbox / Chat) never wait for a follow-up REST poll. Authoritative `meta`
+ * frames arriving immediately afterwards overwrite with full server truth.
+ */
+export function patchCachedSessionLifecycle(hk: string, event: SessionEvent): boolean {
+  let nextState: SessionMeta['state'] | null = null
+  if (event.kind === 'turn_started') nextState = 'running'
+  else if (event.kind === 'app_request') nextState = 'waiting_user'
+  else if (event.kind === 'turn_ended' || event.kind === 'exited') nextState = 'idle'
+  else return false
+  const key = `live:${hk}:sessions`
+  const cur = snapshot<SessionMeta[]>(key)
+  if (!cur) return false
+  const idx = cur.value.findIndex((s) => s.id === event.sessionId)
+  if (idx < 0) return false
+  const prev = cur.value[idx]!
+  if (event.kind === 'turn_ended' && prev.workingMode === 'monitoring') return true
+  const nextLastAt = Math.max(prev.lastAt ?? 0, event.receivedAt ?? 0)
+  if (prev.state === nextState && nextLastAt === prev.lastAt) return true
+  const next = cur.value.slice()
+  const updated: SessionMeta = { ...prev, state: nextState, lastAt: nextLastAt }
+  if (event.kind === 'exited') delete updated.workingMode
+  next[idx] = updated
+  put(key, next, true)
   return true
 }
 
 export function useLiveSessions(): LiveList<Session> {
-  const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>('sessions', '/api/v1/sessions?limit=100', (r) => r.sessions.filter(visibleSession))
+  const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>(
+    'sessions',
+    '/api/v1/sessions?limit=100',
+    (r) => r.sessions.filter(visibleSession),
+    { persist: true, skipRefreshOnCursorReplay: true },
+  )
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -213,8 +321,10 @@ export function useLiveSessions(): LiveList<Session> {
         if (!patched) schedule()
         return
       }
-      if (!(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
-      schedule()
+      if (m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved')) {
+        const patched = patchCachedSessionLifecycle(hubKey(hub), m.event)
+        if (!patched) schedule()
+      }
     })
     const offProjects = stream.subscribeProjects(schedule)
     return () => { offFrames(); offProjects(); if (due !== null) window.clearTimeout(due) }
@@ -351,6 +461,10 @@ export interface SessionAskResponse {
   requestedMode: string
   availableModes: string[]
   answerKind: 'model_answer' | 'retrieved_entries'
+  modelAsked?: boolean
+  degraded?: boolean
+  degradationReason?: 'agent_unsupported' | 'device_offline' | 'fork_failed' | 'timeout' | null
+  degradationNotice?: string | null
   answer: string | null
   forkId?: string | null
   entries?: Array<{

@@ -244,7 +244,7 @@ export interface AdapterSession {
   /** Start a turn. `inputId` identifies the logical input (events echo it as `user_message.inputId`).
    *  `origin` is the delivery provenance (a Chief-sent message is `{kind:'automation', source:'chief'}`), so the emitted
    *  `user_message` can be rendered as who actually sent it instead of the local owner. */
-  prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void>
+  prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[], opts?: { hidden?: boolean }): Promise<void>
   /** Insert text into the running turn; resolves false when the engine cannot take it now. */
   steer?(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean>
   /** Interrupt the running turn (the only call that ever stops a turn; the node's queue never calls it implicitly). */
@@ -271,8 +271,10 @@ export interface AdapterSession {
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */
 export interface SideAskOptions {
-  /** `fork`: ask on an ephemeral fork of `engineRef`. `snapshot`: ask on a fresh ephemeral thread primed with `snapshot`. */
+  /** `fork`: ask on an ephemeral fork of `engineRef`. `snapshot`: ask on a fresh ephemeral thread primed with `snapshot`, or an engine-native read-only side question. */
   mode: 'fork' | 'snapshot'
+  /** Platform session id when available (lets adapters locate an active in-memory live session directly). */
+  sessionId?: string | undefined
   cwd: string
   engineRef?: string | undefined
   /** Fork boundary: last completed turn of the target (never an in-flight one). */
@@ -282,7 +284,7 @@ export interface SideAskOptions {
   timeoutMs: number
   maxReplyChars: number
 }
-export interface SideAskResult { text: string; forkRef?: string }
+export interface SideAskResult { text: string; forkRef?: string; includesInflight?: boolean }
 
 export interface AgentAdapter {
   /** `claude` | `codex` | `acp` | `oar:<runtime>`. */

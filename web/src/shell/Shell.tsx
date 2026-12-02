@@ -8,13 +8,17 @@ import { useLiveMode } from '../lib/api'
 import { usePendingNotifications } from '../lib/pendingNotify'
 import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
+import { useWidgetSync } from '../lib/useWidgetSync'
+import { useDesktopPetSync } from '../lib/useDesktopPetSync'
 import { useT } from '../lib/i18n'
 import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
-import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
+import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setBadge } from '../lib/native'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
 import { isImeComposing } from '../features/command/commandModel'
+import { TopBarNotifications } from '../features/notifications/TopBarNotifications'
+import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
 
@@ -35,24 +39,29 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const navGo = onSelectPage ?? go
   const bp = useBreakpoint(); const t = useT()
   const windowBar = useWindowBarHost()
-  const { inbox, commandOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
+  const { inbox, commandOpen, captureOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
   const commandOpenRef = useRef(commandOpen)
   commandOpenRef.current = commandOpen
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
   const live = useLiveMode()
-  const livePending = usePendingNotifications()
+  const livePending = usePendingNotifications({ manageBadge: false })
   const serverReminders = useServerReminders()
   useReminderAlerts()
+  useWidgetSync()
+  useDesktopPetSync()
   const pending = live ? livePending : inbox.length
   const { events, todos } = useStore()
-  // Live mode: one 30 s poll of unread user notifications feeds both the OS toasts (P2-5) and the settings badge.
+  // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, phone arrival alerts, and settings badge.
   const noticeUnread = useNotificationPush()
+  const reminderCenter = useReminderCenter({ enabled: true })
 
-  // Native shells: app-icon badge = blocking items (red-dot rule, DESIGN.md §6); global shortcut opens capture; tray/menu navigates.
-  useEffect(() => { if (!live) setBadge(blocking) }, [blocking, live])
+  // Native shells: app-icon badge mirrors pending items + unread server notifications/reminders; global shortcut opens capture; tray/menu/local-notification navigates.
+  const appBadge = live ? livePending + reminderCenter.extraUnreadCount : blocking + reminderCenter.extraUnreadCount
+  useEffect(() => { setBadge(appBadge) }, [appBadge])
   useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
+  useEffect(() => onNativeNotificationClick((h) => { window.location.hash = h }), [])
   // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js and silently sync granted subscriptions.
   useEffect(() => {
     const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
@@ -114,7 +123,19 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
   const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'
-  const strip = <TopStrip page={page} phone={bp === 'phone'} refs={windowBar.refs} panelWidth={windowBar.panelWidth} shortcutHint={shortcutHint} onOpenCommand={() => setCommandOpen(true)} />
+  const strip = (
+    <TopStrip
+      page={page}
+      phone={bp === 'phone'}
+      refs={windowBar.refs}
+      panelWidth={windowBar.panelWidth}
+      shortcutHint={shortcutHint}
+      onOpenCommand={() => setCommandOpen(true)}
+      go={go}
+      reminderCenter={reminderCenter}
+      externalOverlayOpen={commandOpen || captureOpen}
+    />
+  )
 
   const keyboard = usePhoneKeyboard(bp === 'phone')
   if (bp === 'phone') {
@@ -123,7 +144,24 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     const tab = phoneTabOf(page)
     return (
       <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', keyboard && 'kb-open')} data-page={page}>
-        {!immersive && !ownBar && <PhoneTopBar page={page} param={param} go={go} refs={windowBar.refs} />}
+        {!immersive && !ownBar ? (
+          <PhoneTopBar
+            page={page}
+            param={param}
+            go={go}
+            refs={windowBar.refs}
+            reminderCenter={reminderCenter}
+            externalOverlayOpen={commandOpen || captureOpen}
+          />
+        ) : (
+          <TopBarNotifications
+            center={reminderCenter}
+            go={go}
+            panelWidth={0}
+            externalOverlayOpen={commandOpen || captureOpen}
+            floatingOnly
+          />
+        )}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
           {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
@@ -169,7 +207,17 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand }: { page: PageId; phone: boolean; refs: ReturnType<typeof useWindowBarHost>['refs']; panelWidth: number; shortcutHint: string; onOpenCommand: () => void }) {
+function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
+  page: PageId
+  phone: boolean
+  refs: ReturnType<typeof useWindowBarHost>['refs']
+  panelWidth: number
+  shortcutHint: string
+  onOpenCommand: () => void
+  go: (p: PageId, param?: string) => void
+  reminderCenter: ReminderCenterController
+  externalOverlayOpen: boolean
+}) {
   const t = useT()
   const onDblClick = (e: React.MouseEvent) => {
     // Only the empty strip background (not a button/input) maximises. macOS + Windows already do this natively for a
@@ -197,6 +245,14 @@ function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand }
           >
             <Search size={14} strokeWidth={1.75} aria-hidden />
           </button>
+        )}
+        {!phone && (
+          <TopBarNotifications
+            center={reminderCenter}
+            go={go}
+            panelWidth={panelWidth}
+            externalOverlayOpen={externalOverlayOpen}
+          />
         )}
         <div className="strip-panel">
           <div className="strip-panel-tabs" ref={refs.panelTabs} />
@@ -288,7 +344,14 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
 const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false }
-function PhoneTopBar({ page, param, go, refs }: { page: PageId; param?: string; go: (p: PageId, param?: string) => void; refs: ReturnType<typeof useWindowBarHost>['refs'] }) {
+function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen }: {
+  page: PageId
+  param?: string
+  go: (p: PageId, param?: string) => void
+  refs: ReturnType<typeof useWindowBarHost>['refs']
+  reminderCenter: ReminderCenterController
+  externalOverlayOpen: boolean
+}) {
   const t = useT()
   const large = phoneHasLargeTitle(page, param)
   const back = phoneBackOf(page, param)
@@ -316,6 +379,12 @@ function PhoneTopBar({ page, param, go, refs }: { page: PageId; param?: string; 
       <div className="phone-bar-side is-end" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        <TopBarNotifications
+          center={reminderCenter}
+          go={go}
+          panelWidth={0}
+          externalOverlayOpen={externalOverlayOpen}
+        />
         <div className="strip-slot strip-panel-tabs" ref={refs.panelTabs} hidden />
         <div className="strip-slot strip-panel-tools" ref={refs.panelTools} hidden />
         <div className="strip-slot strip-panel-toggle" ref={refs.panel} hidden />

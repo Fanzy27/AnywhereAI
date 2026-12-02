@@ -7,12 +7,15 @@
  *   1. Foreground yield (`turn_yielded`) instead of premature `turn_ended` when finite background tasks/monitors remain live.
  *   2. Seamless wakeup pulses (`turn_active`) inside the SAME logical turn (no `● 已完成，用时 1 秒` turn splitting).
  *   3. Standalone `turn_started { trigger: 'task_notification' }` when a persistent monitor fires after the turn settled.
- *   4. Owed-settle grace timer when the last finite background task finishes while foreground is yielded (so silent task exit
- *      closes cleanly without wedging the session, while a final summary wakeup cancels the timer and closes naturally).
- *   5. Clean prior-turn closure when a human sends a new `user_message` mid-monitoring (while keeping live background tasks visible).
+ *   4. Owed-settle grace timer ONLY AFTER the last finite background task has already authoritatively ended
+ *      while foreground is yielded (never fires while any finite background task is still running; there is
+ *      deliberately NO idle timeout fallback that marks an open task as completed).
+ *   5. Clean prior-turn closure when a human sends a new `user_message` mid-monitoring (while keeping live background tasks visible),
+ *      and explicit manual settlement (`settleAborted`) when the user manually ends a stuck wait.
  */
 import {
   BackgroundTaskTracker,
+  foldPersistentChildWorkLiveness,
   isTerminalTaskStatus,
   nativeQuestionReply,
   type BackgroundTaskSummary,
@@ -277,7 +280,10 @@ export class BackgroundTurnGate {
   /** Effective monitoring sub-mode for SessionMeta / status reporting. */
   workingMode(): WorkingMode | undefined {
     if (this.heldMode === 'monitoring') return 'monitoring'
-    if (!this.turnOpen && this.tracker.liveness() === 'monitoring') return 'monitoring'
+    // A closed turn only keeps reporting `monitoring` for PERSISTENT monitors, which can still wake the session later.
+    // A finite task left over from a failed/aborted turn can no longer settle that turn;
+    // reporting it as `monitoring` would leave sessions looking "running" after a provider error.
+    if (!this.turnOpen && foldPersistentChildWorkLiveness(this.tracker.liveBackgroundTasks()) === 'monitoring') return 'monitoring'
     return undefined
   }
 

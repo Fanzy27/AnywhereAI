@@ -27,6 +27,8 @@ export const AgentDeliveryCapabilitiesSchema = looseObject({
   queue: z.boolean(),
   /** True when read-only side-channel `ask` is supported (Hub `digest` is always available). */
   ask: z.boolean(),
+  /** True when read-only side-channel `ask` can query a live model (`fork` / `snapshot` / `readonly_resume`), not digest-only. */
+  askLive: z.boolean().optional(),
   /** Ordered `ask` backends available for this agent (`fork`, `snapshot`, `digest`, ...). */
   askModes: z.array(AskModeSchema).max(8),
   /** True when `interrupt` is unsupported natively (`steer=false`) and callers may explicitly request stop-then-send. */
@@ -43,6 +45,7 @@ export function deliveryCapabilitiesOf(caps?: Partial<AgentCapabilities> | null)
     if (!askModes.includes(m)) askModes.push(m)
   }
   if (!askModes.includes('digest')) askModes.push('digest')
+  const askLive = askModes.some((m) => m !== 'digest')
   const modes: DeliveryMode[] = [
     ...(interrupt ? (['interrupt'] as const) : []),
     ...(queue ? (['queue'] as const) : []),
@@ -53,6 +56,7 @@ export function deliveryCapabilitiesOf(caps?: Partial<AgentCapabilities> | null)
     interrupt,
     queue,
     ask: true,
+    askLive,
     askModes,
     stopAndSend: !interrupt,
   }
@@ -86,10 +90,19 @@ export const DeliverParamsSchema = looseObject({
   stopAndSend: z.boolean().optional(),
   /** Recorded in the request only (not sent to the runtime); UI uses it to tell typed from injected input. */
   origin: InputOriginSchema.optional(),
+  /** Optional concise queue preview for automatic/system messages so UI shows a human summary instead of raw prompts. */
+  preview: z.string().max(400).optional(),
+  /** True when the prompt itself is an internal automation trigger (e.g. daily report/brief) hidden from user bubbles once sent. */
+  hidden: z.boolean().optional(),
   /** Idempotency of the outer call (same key + same params => one delivery). */
   clientMessageId: Id.optional(),
 })
 export type DeliverParams = z.infer<typeof DeliverParamsSchema>
+
+/** True iff a queued input was manually sent by the human user and may be cancelled/edited/steered by the user. */
+export function isUserQueueOrigin(origin?: { kind?: string } | null): boolean {
+  return origin === undefined || origin === null || origin.kind === 'user'
+}
 
 /** Where the input landed. `rejected` carries OAR/platform code/reason; the caller still owns the input. */
 export const DeliverResultSchema = looseObject({
@@ -123,6 +136,8 @@ export const QueueItemSchema = looseObject({
   position: z.number().int().min(0),
   when: DeliverWhenSchema.optional(),
   origin: InputOriginSchema.optional(),
+  /** True iff the human user sent this queued input and may cancel/edit/promote it. */
+  cancellable: z.boolean().optional(),
   interruptRequested: z.boolean().optional(),
   /** First chars only; full text lives in the event log. */
   preview: z.string().max(400).optional(),

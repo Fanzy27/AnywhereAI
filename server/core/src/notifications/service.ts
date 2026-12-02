@@ -2,23 +2,34 @@
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { PushService, WebPushKind } from '../push/service.ts'
+import { inboxBus } from '../extract/inbox-bus.ts'
 
 export interface NotificationView { id: number; kind: string; title: string; body: string; ref: string | null; priority: number; agentId: string | null; createdAt: number; readAt: number | null }
-export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number; dedupeKey?: string }
+export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number; dedupeKey?: string; bypassQuiet?: boolean }
 
 const PUSH_NOTIFICATION_KINDS = new Set([
   'task_review', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
   'approval_waiting', 'agent_stuck', 'task_stall',
-  'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'report_handoff', 'quiet_digest',
+  'morning_brief', 'evening_brief', 'daily_digest', 'weekly_review', 'monthly_review', 'report_handoff', 'quiet_digest',
 ])
 
-function mapPushNotification(n: CreateNotification): { kind: WebPushKind; url: string } {
-  const docUrl = n.ref?.startsWith('doc:') ? `#/docs/${encodeURIComponent(n.ref.slice(4))}` : undefined
+const REPORT_NOTIFICATION_KINDS = new Set([
+  'report_handoff', 'daily_digest', 'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'quiet_digest',
+])
+
+const encodeDocHash = (path: string): string => `#/docs/${encodeURIComponent(path).replace(/%2F/g, '/')}`
+
+export function mapPushNotification(n: Pick<CreateNotification, 'kind' | 'ref'>): { kind: WebPushKind; url: string } {
+  const ref = n.ref?.trim() ?? ''
+  if (ref.startsWith('#/')) return { kind: n.kind === 'task_review' ? 'task_review' : n.kind === 'reminder_due' ? 'reminder_due' : n.kind === 'approval_waiting' ? 'waiting_user' : 'notice', url: ref }
+  const docUrl = ref.startsWith('doc:') && ref.length > 4 ? encodeDocHash(ref.slice(4)) : undefined
+  const chatUrl = ref === 'se_chief' || ref.startsWith('ses_') ? `#/chat/${encodeURIComponent(ref)}` : undefined
   if (n.kind === 'task_review') return { kind: 'task_review', url: '#/inbox' }
-  if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? (n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/today') }
+  if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? chatUrl ?? '#/today' }
   if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: docUrl ?? '#/today' }
-  if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/inbox' }
-  return { kind: 'notice', url: docUrl ?? (n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/settings/notifications') }
+  if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: chatUrl ?? '#/inbox' }
+  if (REPORT_NOTIFICATION_KINDS.has(n.kind)) return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/chat/se_chief' }
+  return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/settings/notifications' }
 }
 
 export class Notifications {
@@ -37,6 +48,8 @@ export class Notifications {
        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
       [n.kind, n.title.slice(0, 500), n.body.slice(0, 4_000), n.ref ?? null, n.priority ?? 50, n.agentId ?? null, now, n.expiresAt ?? null])
     const id = Number(r.rows[0]?.id)
+    // Wake connected Web / Desktop / Mobile shells over global SSE immediately instead of waiting for the 30 s poll.
+    inboxBus.emit()
     if (this.push && PUSH_NOTIFICATION_KINDS.has(n.kind)) {
       const mapped = mapPushNotification(n)
       const priority = n.priority ?? 50
@@ -53,7 +66,7 @@ export class Notifications {
         sourceKind: n.kind,
         dedupeKey: n.dedupeKey ?? `push:notif:${String(id)}`,
         urgency: priority >= 80 ? 'high' : 'normal',
-        ...(n.kind === 'quiet_digest' ? { bypassQuiet: true } : {}),
+        ...(n.kind === 'quiet_digest' || n.bypassQuiet === true ? { bypassQuiet: true } : {}),
       })
     }
     // P2-5: optional external channel (generic webhook). Fire-and-forget; a broken hook must never fail the durable row.
@@ -84,14 +97,20 @@ export class Notifications {
 
   async read(id: number): Promise<boolean> {
     const r = await this.db.query(`UPDATE user_notifications SET read_at=COALESCE(read_at,$1) WHERE id=$2 AND dismissed_at IS NULL`, [this.now(), id])
-    return (r.rowCount ?? 0) > 0
+    const changed = (r.rowCount ?? 0) > 0
+    if (changed) inboxBus.emit()
+    return changed
   }
   async dismiss(id: number): Promise<boolean> {
     const r = await this.db.query(`UPDATE user_notifications SET dismissed_at=$1, read_at=COALESCE(read_at,$1) WHERE id=$2`, [this.now(), id])
-    return (r.rowCount ?? 0) > 0
+    const changed = (r.rowCount ?? 0) > 0
+    if (changed) inboxBus.emit()
+    return changed
   }
   async readAll(): Promise<number> {
     const r = await this.db.query(`UPDATE user_notifications SET read_at=$1 WHERE read_at IS NULL AND dismissed_at IS NULL`, [this.now()])
-    return r.rowCount ?? 0
+    const count = r.rowCount ?? 0
+    if (count > 0) inboxBus.emit()
+    return count
   }
 }

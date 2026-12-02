@@ -6,7 +6,7 @@
  * real server-backed Daily Digest setup showcasing AnywhereAI's proactive workflow, and zero secret persistence in web storage.
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, CalendarClock, Cloud, FolderOpen, Link2, SlidersHorizontal } from 'lucide-react'
+import { ArrowLeft, CalendarClock, Cloud, FolderOpen, Link2, ServerCog, SlidersHorizontal } from 'lucide-react'
 import { AiMark, Check, FileText, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
 import { AutoGrowTextarea, Button, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
@@ -20,8 +20,10 @@ import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode,
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { AgentSetupChat } from './AgentSetupChat'
+import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
+import { electronPet } from '../../lib/desktopPet'
 import './settings.css'
 
 const AssistantChat = lazy(() => import('../chat'))
@@ -34,6 +36,8 @@ interface StorageBridge {
 }
 const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge }).aaStorage
 
+export type OnboardingScenario = 'install' | 'connect' | 'local'
+type ConnectMethod = 'code' | 'manual'
 type StepId = 'welcome' | 'connect' | 'ai' | 'personalize'
 const DOC_TYPES = ['project', 'daily', 'note', 'tasks', 'paper', 'person'] as const
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
@@ -74,12 +78,19 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const stepId: StepId = steps[stepIdx] ?? 'welcome'
 
   const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'local') : 'remote')
+  const [scenario, setScenario] = useState<OnboardingScenario>(() => {
+    if (!desktop) return 'connect'
+    if (getHub()) return p.setup.mode === 'remote' ? 'connect' : 'local'
+    return 'install'
+  })
+  const [connectMethod, setConnectMethod] = useState<ConnectMethod>('code')
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
   const [serverUrl, setServerUrl] = useState(p.setup.serverUrl || getHub()?.url || (window.location.protocol.startsWith('http') ? '/' : ''))
   const [token, setToken] = useState('')
   const [code, setCode] = useState('')
   const [joinInput, setJoinInput] = useState('')
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName(lang))
-  const [connection, setConnection] = useState<{ hub: HubConfig; devices: number; documents: number } | null>(null)
+  const [connection, setConnection] = useState<{ hub: HubConfig; devices: number; documents: number; latencyMs?: number } | null>(null)
 
   const [modelSummary, setModelSummary] = useState('')
   const [modelSaved, setModelSaved] = useState(false)
@@ -95,6 +106,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
   const [dailyTz, setDailyTz] = useState(localTimeZone)
   const dailyTouchedRef = useRef(false)
+  const [petEnabled, setPetEnabled] = useState(p.desktopPet.enabled)
 
   const [locations, setLocations] = useState<Record<string, Location>>({})
   const [lockedLocations, setLockedLocations] = useState<StorageKey[]>([])
@@ -103,7 +115,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [done, setDone] = useState(false)
   const [doneMeta, setDoneMeta] = useState<{ created: number; totalDocs: number } | null>(null)
   const [paused, setPaused] = useState(false)
-  const [agentSetupOpen, setAgentSetupOpen] = useState(false)
   const [assistantSession, setAssistantSession] = useState<string | null>(null)
 
   const root = useRef<HTMLDivElement>(null)
@@ -131,7 +142,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       setPaused(false)
       setDone(false)
       setMode('remote')
-      setAgentSetupOpen(false)
+      setScenario('connect')
+      setConnectMethod('code')
       setJoinInput(nextCode)
       setConnection(null)
       setError('')
@@ -167,7 +179,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (bridge) {
         const status = await setupValue(bridge.status())
         if (!live) return
-        if (status.mode && !deepLinkConnectRef.current) { setMode(status.mode); patch({ mode: status.mode }) }
+        if (status.mode && !deepLinkConnectRef.current) {
+          setMode(status.mode)
+          setScenario(status.mode === 'remote' ? 'connect' : 'local')
+          patch({ mode: status.mode })
+        }
         if (status.hub) {
           const checked = await checkServer(status.hub)
           if (live) {
@@ -246,12 +262,21 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (stepId === 'ai' && desktop) void scan()
   }, [stepId, desktop])
 
+  const selectScenario = (nextScenario: OnboardingScenario) => {
+    const nextMode: 'local' | 'remote' = nextScenario === 'local' ? 'local' : 'remote'
+    setScenario(nextScenario)
+    setMode(nextMode)
+    setError('')
+    if (nextMode !== mode) setConnection(null)
+    patch({ mode: nextMode })
+  }
+
   const connect = () => act(async () => {
     let hub: HubConfig
-    if (mode === 'local') {
+    if (scenario === 'local') {
       if (!bridge) throw new Error('E_DESKTOP_REQUIRED')
       hub = (await setupValue(bridge.startLocal())).hub
-    } else if (joinInput.trim() !== '') {
+    } else if (connectMethod === 'code' && joinInput.trim() !== '') {
       const fallbackUrl = resolveConnectFallbackUrl(
         serverUrl,
         typeof window !== 'undefined' ? window.location.origin : undefined,
@@ -261,7 +286,12 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (parsed === null) throw new Error('E_CONNECTION_CODE')
       if (bridge) {
         if (!bridge.joinRemote) throw new Error('E_DESKTOP_REQUIRED')
-        hub = (await setupValue(bridge.joinRemote({ url: parsed.url, code: parsed.code, deviceName: deviceName.trim() || undefined }))).hub
+        hub = (await setupValue(bridge.joinRemote({
+          url: parsed.url,
+          code: parsed.code,
+          deviceName: deviceName.trim() || undefined,
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+        }))).hub
       } else {
         const joined = await exchangeConnectionCode(parsed, { deviceName: deviceName.trim() || undefined, appVersion: '0.1.0' })
         hub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
@@ -269,15 +299,23 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     } else {
       const candidate = { url: serverUrl, token: token || getHub()?.token || '' }
       if (!candidate.url.trim() || !candidate.token.trim()) throw new Error('E_VALIDATION')
-      if (bridge) hub = (await setupValue(bridge.connectRemote({ url: candidate.url, clientToken: candidate.token, ...(code.trim() ? { pairingCode: code.trim() } : {}) }))).hub
-      else hub = candidate
+      if (bridge) {
+        hub = (await setupValue(bridge.connectRemote({
+          url: candidate.url,
+          clientToken: candidate.token,
+          ...(code.trim() ? { pairingCode: code.trim() } : {}),
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+        }))).hub
+      } else {
+        hub = candidate
+      }
     }
     const checked = await checkServer(hub)
     docSync.reset()
     setHub(checked.hub)
     setConnection(checked)
     setToken(''); setCode(''); setJoinInput('')
-    patch({ mode, serverUrl: checked.hub.url || '/' })
+    patch({ mode: scenario === 'local' ? 'local' : 'remote', serverUrl: checked.hub.url || '/' })
   })
 
   const handleModelConfigured = async (info: { latencyMs: number; model: string; models: string[] }) => {
@@ -320,6 +358,16 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!connection) throw new Error('E_CONNECTION_REQUIRED')
     const checked = await checkServer(connection.hub)
     patch({ dailyEnabled, dailyTime })
+    if (desktop) {
+      const curPet = getPrefs().desktopPet
+      setPrefs({ desktopPet: { ...curPet, enabled: petEnabled } })
+      void electronPet()?.configure({
+        enabled: petEnabled,
+        scale: curPet.scale,
+        autoSleep: curPet.autoSleep,
+        showProactivePill: curPet.showProactivePill,
+      })
+    }
     if (checked.documents === 0 || dailyTouchedRef.current) await saveDailySchedule(checked.hub)
     if (checked.documents > 0) {
       setConnection(checked)
@@ -337,7 +385,20 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   })
 
   const enter = () => {
-    setPrefs({ onboardingDone: true, setup: { ...getPrefs().setup, version: 4, step: 1, dailyEnabled, dailyTime } })
+    const cur = getPrefs()
+    setPrefs({
+      onboardingDone: true,
+      desktopPet: { ...cur.desktopPet, enabled: petEnabled },
+      setup: { ...cur.setup, version: 4, step: 1, dailyEnabled, dailyTime },
+    })
+    if (desktop) {
+      void electronPet()?.configure({
+        enabled: petEnabled,
+        scale: cur.desktopPet.scale,
+        autoSleep: cur.desktopPet.autoSleep,
+        showProactivePill: cur.desktopPet.showProactivePill,
+      })
+    }
     go('today')
   }
 
@@ -352,7 +413,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
     if (returnToServerSetup) {
       setReturnToServerSetup(false)
-      setAgentSetupOpen(true)
+      setScenario('install')
+      setMode('remote')
       move(steps.indexOf('connect'))
       return
     }
@@ -364,7 +426,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!agentsEnabled) patch({ agentsDeferred: true })
     if (returnToServerSetup) {
       setReturnToServerSetup(false)
-      setAgentSetupOpen(true)
+      setScenario('install')
+      setMode('remote')
       move(steps.indexOf('connect'))
       return
     }
@@ -383,7 +446,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     && (stepId !== 'personalize' || connection !== null)
 
   // Honor DESIGN.md Von Restorff rule: strictly one primary CTA visible per screen.
-  const connectActionIsPrimary = stepId === 'connect' && !connected && !agentSetupOpen
+  const connectActionIsPrimary = stepId === 'connect' && !connected && scenario !== 'install'
   const footerNextVariant: 'primary' | 'secondary' = connectActionIsPrimary ? 'secondary' : 'primary'
 
   const stepMeta: Record<StepId, { label: string; title: string; sub: string }> = {
@@ -432,6 +495,18 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     setDailyTime(v)
     if (!dailyEnabled) setDailyEnabled(true)
     patch({ dailyTime: v, dailyEnabled: true })
+  }
+
+  const updatePetEnabled = (v: boolean) => {
+    setPetEnabled(v)
+    const cur = getPrefs().desktopPet
+    setPrefs({ desktopPet: { ...cur, enabled: v } })
+    void electronPet()?.configure({
+      enabled: v,
+      scale: cur.scale,
+      autoSleep: cur.autoSleep,
+      showProactivePill: cur.showProactivePill,
+    })
   }
 
   const hasAdvancedOptions = !hasExistingDocs || (desktop && Object.keys(locations).length > 0)
@@ -574,67 +649,114 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                 </div>
               )}
 
-              {/* ================= Step 2: Connect Server ================= */}
+              {/* ================= Step 2: Connect Server (3 explicit scenarios) ================= */}
               {!done && !paused && stepId === 'connect' && (
                 <div className="stack gap-4">
-                  {desktop && (
-                    <div className="onb-mode-grid" role="radiogroup" aria-label={t('first.review.connection')}>
-                      {(['local', 'remote'] as const).map((m) => (
-                        <label key={m} className={cx('onb-pack', mode === m && 'is-on')}>
+                  <div
+                    className={cx('onb-mode-grid', desktop && 'is-three')}
+                    role="radiogroup"
+                    aria-label={t('first.review.connection')}
+                  >
+                    {(desktop
+                      ? (['install', 'connect', 'local'] as const)
+                      : (['connect', 'install'] as const)
+                    ).map((sc) => {
+                      const active = scenario === sc
+                      const Icon = sc === 'install' ? ServerCog : sc === 'connect' ? Cloud : Laptop
+                      return (
+                        <label key={sc} className={cx('onb-pack', active && 'is-on')}>
                           <input
                             type="radio"
-                            name="deployment"
-                            checked={mode === m}
+                            name="deployment-scenario"
+                            checked={active}
                             disabled={busy}
-                            onChange={() => { setMode(m); setConnection(null); setAgentSetupOpen(false); patch({ mode: m }) }}
+                            onChange={() => selectScenario(sc)}
                           />
                           <div className="row between gap-2" style={{ alignItems: 'center' }}>
                             <div className="row gap-2" style={{ alignItems: 'center' }}>
-                              {m === 'local' ? <Laptop size={16} aria-hidden /> : <Cloud size={16} aria-hidden />}
-                              <strong>{t('first.' + m)}</strong>
+                              <Icon size={16} aria-hidden />
+                              <strong>{t(`first.scenario.${sc}.title`)}</strong>
                             </div>
-                            <Pill tone={m === 'local' ? 'accent' : undefined}>{t(`first.${m}.badge`)}</Pill>
+                            <Pill tone={sc === 'install' ? 'accent' : undefined}>
+                              {t(`first.scenario.${sc}.badge`)}
+                            </Pill>
                           </div>
-                          <span className="muted">{t('first.' + m + '.sub')}</span>
+                          <span className="muted">{t(`first.scenario.${sc}.sub`)}</span>
                         </label>
-                      ))}
+                      )
+                    })}
+                  </div>
+
+                  {/* Per-scenario summary: prerequisites, what to fill, what happens if filled wrong */}
+                  <div className="onb-scenario-meta">
+                    <div>
+                      <strong>{t('first.scenario.metaPrereq')}</strong>
+                      <span>{t(`first.scenario.${scenario}.prereq`)}</span>
+                    </div>
+                    <div>
+                      <strong>{t('first.scenario.metaFields')}</strong>
+                      <span>{t(`first.scenario.${scenario}.fields`)}</span>
+                    </div>
+                    <div>
+                      <strong>{t('first.scenario.metaWrong')}</strong>
+                      <span>{t(`first.scenario.${scenario}.wrong`)}</span>
+                    </div>
+                  </div>
+
+                  {/* Scenario 1: Have a server, NOT installed yet -> Agent / Guided SSH install */}
+                  {scenario === 'install' && (
+                    <div className="stack gap-3 onb-server-card">
+                      <AgentSetupChat
+                        go={go}
+                        onOpenAssistant={(sid) => setAssistantSession(sid)}
+                        onConfigureModel={desktop ? () => {
+                          setReturnToServerSetup(true)
+                          setModelExpanded(true)
+                          move(steps.indexOf('ai'))
+                        } : undefined}
+                        onConnected={async (nextHub, verified) => {
+                          try {
+                            const checked = verified
+                              ? { hub: nextHub, ...verified }
+                              : await checkServer(nextHub)
+                            setHub(checked.hub)
+                            setConnection(checked)
+                            patch({ mode: 'remote', serverUrl: checked.hub.url || '/' })
+                          } catch (e) {
+                            setError(errorCode(e))
+                          }
+                        }}
+                      />
                     </div>
                   )}
 
-                  {mode === 'remote' && (
+                  {/* Scenario 2: Already installed server -> Connect directly (Code/QR OR Manual URL+Token) */}
+                  {scenario === 'connect' && (
                     <div className="stack gap-3 onb-server-card">
-                      {agentSetupOpen ? (
-                        <>
-                          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-                            <div className="row gap-2" style={{ alignItems: 'center' }}>
-                              <AiMark size={16} aria-hidden />
-                              <strong>{t('live.server.agent.title')}</strong>
-                            </div>
-                            <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => setAgentSetupOpen(false)}>
-                              {t('serverSetup.backToCode')}
-                            </Button>
-                          </div>
-                          <AgentSetupChat
-                            go={go}
-                            onOpenAssistant={(sid) => setAssistantSession(sid)}
-                            onConfigureModel={desktop ? () => {
-                              setReturnToServerSetup(true)
-                              setModelExpanded(true)
-                              move(steps.indexOf('ai'))
-                            } : undefined}
-                            onConnected={async (nextHub) => {
-                              try {
-                                const checked = await checkServer(nextHub)
-                                setHub(checked.hub)
-                                setConnection(checked)
-                                patch({ mode: 'remote', serverUrl: checked.hub.url || '/' })
-                              } catch (e) {
-                                setError(errorCode(e))
-                              }
-                            }}
-                          />
-                        </>
-                      ) : (
+                      <div className="ssh-auth-tabs" role="tablist" aria-label={t('first.connect.methodLabel')}>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={connectMethod === 'code'}
+                          className={cx('ssh-auth-tab', connectMethod === 'code' && 'is-on')}
+                          onClick={() => { setConnectMethod('code'); setError('') }}
+                        >
+                          <Link2 size={13} aria-hidden />
+                          <span>{t('first.connect.methodCode')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={connectMethod === 'manual'}
+                          className={cx('ssh-auth-tab', connectMethod === 'manual' && 'is-on')}
+                          onClick={() => { setConnectMethod('manual'); setError('') }}
+                        >
+                          <SlidersHorizontal size={13} aria-hidden />
+                          <span>{t('first.connect.methodManual')}</span>
+                        </button>
+                      </div>
+
+                      {connectMethod === 'code' ? (
                         <>
                           <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
                             <div className="row gap-2" style={{ alignItems: 'center' }}>
@@ -668,49 +790,81 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                               onChange={(e) => setDeviceName(e.target.value)}
                             />
                           </div>
-                          <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
-                            <Button variant="ghost" size="sm" icon={AiMark} onClick={() => setAgentSetupOpen(true)}>
-                              {t('first.join.agent')}
-                            </Button>
-                            <Button
-                              variant={connected ? 'ghost' : 'primary'}
-                              icon={Plug}
-                              disabled={busy}
-                              onClick={() => void connect()}
-                            >
-                              {t(busy ? 'first.busy' : 'first.server.connect')}
-                            </Button>
-                          </div>
-
-                          <details className="agent-setup-help">
-                            <summary className="settings-hint">{t('first.join.advanced')}</summary>
-                            <div className="stack gap-2" style={{ marginTop: 10 }}>
-                              <div>
-                                <label className="field-label" htmlFor="setup-url">{t('first.server.url')}</label>
-                                <input className="input" id="setup-url" value={serverUrl} onChange={(e) => { setServerUrl(e.target.value); setConnection(null) }} inputMode="url" placeholder="https://hub.example.com" />
-                              </div>
-                              <div>
-                                <label className="field-label" htmlFor="setup-token">{t('first.server.token')}</label>
-                                <input className="input" id="setup-token" type="password" autoComplete="off" value={token} onChange={(e) => { setToken(e.target.value); setConnection(null) }} />
-                                <p className="settings-hint">{t('first.server.token.hint')}</p>
-                              </div>
-                              {desktop && (
-                                <div>
-                                  <label className="field-label" htmlFor="setup-code">{t('first.server.code')}</label>
-                                  <input className="input" id="setup-code" type="password" autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} />
-                                </div>
-                              )}
-                              <div className="row" style={{ justifyContent: 'flex-end' }}>
-                                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void connect()}>{t(busy ? 'first.busy' : 'first.server.connect')}</Button>
-                              </div>
-                            </div>
-                          </details>
                         </>
+                      ) : (
+                        <div className="stack gap-2">
+                          <div>
+                            <label className="field-label" htmlFor="setup-url">{t('first.server.url')}</label>
+                            <input
+                              className="input"
+                              id="setup-url"
+                              value={serverUrl}
+                              onChange={(e) => { setServerUrl(e.target.value); setConnection(null) }}
+                              inputMode="url"
+                              placeholder="https://hub.example.com"
+                            />
+                            <p className="settings-hint">{t('first.server.urlHint')}</p>
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor="setup-token">{t('first.server.token')}</label>
+                            <input
+                              className="input"
+                              id="setup-token"
+                              type="password"
+                              autoComplete="off"
+                              value={token}
+                              onChange={(e) => { setToken(e.target.value); setConnection(null) }}
+                            />
+                            <p className="settings-hint">{t('first.server.token.hint')}</p>
+                          </div>
+                          {desktop && (
+                            <div>
+                              <label className="field-label" htmlFor="setup-code">{t('first.server.code')}</label>
+                              <input
+                                className="input"
+                                id="setup-code"
+                                type="password"
+                                autoComplete="off"
+                                value={code}
+                                onChange={(e) => setCode(e.target.value)}
+                              />
+                              <p className="settings-hint">{t('first.server.codeHint')}</p>
+                            </div>
+                          )}
+                        </div>
                       )}
+
+                      {desktop && (error === 'E_HTTPS_REQUIRED' || allowInsecureHttp) && (
+                        <label className="server-confirm-check">
+                          <input
+                            type="checkbox"
+                            checked={allowInsecureHttp}
+                            onChange={(e) => setAllowInsecureHttp(e.target.checked)}
+                          />
+                          <span>{t('first.server.allowHttpConfirm')}</span>
+                        </label>
+                      )}
+
+                      <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
+                        <Button variant="ghost" size="sm" icon={AiMark} onClick={() => selectScenario('install')}>
+                          {t('first.join.agent')}
+                        </Button>
+                        <Button
+                          variant={connected ? 'ghost' : 'primary'}
+                          icon={Plug}
+                          disabled={busy}
+                          onClick={() => void connect()}
+                        >
+                          {t(busy ? 'first.busy' : 'first.server.connect')}
+                        </Button>
+                      </div>
+
+                      <ServerSetupGuide defaultTab="installed" tabs={['installed', 'credentials', 'ssh', 'prereqs']} />
                     </div>
                   )}
 
-                  {mode === 'local' && (
+                  {/* Scenario 3 (Desktop): Local all-in-one mode */}
+                  {scenario === 'local' && desktop && (
                     <div className="onb-server-card row between gap-3 wrap" style={{ alignItems: 'center' }}>
                       <div className="stack gap-1 grow">
                         <strong>{t('first.local.readyCardTitle')}</strong>
@@ -722,10 +876,18 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     </div>
                   )}
 
+                  {/* Explicit verified connectivity bar */}
                   {connection && (
                     <div className="onb-connected-bar" role="status">
                       <Check size={16} aria-hidden />
-                      <span>{t('first.server.ok', { n: connection.devices, m: connection.documents })}</span>
+                      <span>
+                        {t('first.server.okVerified', {
+                          url: connection.hub.url || (typeof window !== 'undefined' ? window.location.origin : 'local'),
+                          ms: connection.latencyMs ?? 1,
+                          n: connection.devices,
+                          m: connection.documents,
+                        })}
+                      </span>
                     </div>
                   )}
 
@@ -743,7 +905,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                       {modelSaved && (
                         <Button size="sm" variant="secondary" onClick={() => {
                           setReturnToServerSetup(false)
-                          setAgentSetupOpen(true)
+                          setScenario('install')
+                          setMode('remote')
                           move(steps.indexOf('connect'))
                         }}>
                           {t('first.ai.returnNow')}
@@ -940,6 +1103,39 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     </p>
                   </div>
 
+                  {/* Desktop Pet first-run choice (Desktop Electron app only) */}
+                  {desktop && (
+                    <div className="onb-digest-card is-compact">
+                      <div className="onb-digest-head">
+                        <span className="onb-digest-icon" aria-hidden>
+                          <svg width="22" height="22" viewBox="0 0 28 24" fill="none">
+                            <path d="M5.5 19.5 C5.5 12 7 7.2 13 7.2 C19 7.2 20.5 12 20.5 19.5 Z" fill="currentColor" />
+                            <path d="M7 10 L6.2 4.2 L10.8 7.8 Z M19 10 L19.8 4.2 L15.2 7.8 Z" fill="currentColor" />
+                            <path d="M9.3 13.1 Q10.8 14.5 12.1 13.1 M13.9 13.1 Q15.2 14.5 16.7 13.1" stroke="var(--surface-2)" strokeWidth="1.45" strokeLinecap="round" />
+                            <ellipse cx="9" cy="19.5" rx="2.3" ry="1.3" fill="currentColor" />
+                            <ellipse cx="17" cy="19.5" rx="2.3" ry="1.3" fill="currentColor" />
+                            <circle cx="23.2" cy="14.2" r="2.3" fill="#d97757" />
+                          </svg>
+                        </span>
+                        <div className="grow stack gap-1">
+                          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <strong>{t('first.pet.title')}</strong>
+                            <Pill tone="accent">{t('first.pet.badge')}</Pill>
+                          </div>
+                          <p className="settings-hint">{t('first.pet.lead')}</p>
+                        </div>
+                        <Switch
+                          checked={petEnabled}
+                          onChange={updatePetEnabled}
+                          label={t('first.pet.title')}
+                        />
+                      </div>
+                      <p className="onb-digest-foot">
+                        {petEnabled ? t('first.pet.onFoot') : t('first.pet.offFoot')}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Workspace: preserve existing docs or pick starter layout */}
                   {hasExistingDocs ? (
                     <div className="onb-connected-bar" role="status">
@@ -1038,6 +1234,12 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                       <dt>{t('first.done.daily')}</dt>
                       <dd>{dailyEnabled ? t('first.done.dailyAt', { time: dailyTime }) : t('first.done.dailyOff')}</dd>
                     </div>
+                    {desktop && (
+                      <div>
+                        <dt>{t('first.done.pet')}</dt>
+                        <dd>{petEnabled ? t('first.done.petOn') : t('first.done.petOff')}</dd>
+                      </div>
+                    )}
                     <div>
                       <dt>{t('first.done.workspace')}</dt>
                       <dd>

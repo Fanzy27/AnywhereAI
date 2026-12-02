@@ -22,7 +22,9 @@
  */
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { hubClient, useLiveMode } from './api'
+import { clientStream } from './api/clientStream'
 import { notifyNow } from './native'
+import { notificationTargetHash } from '../features/notifications/reminderCenterModel'
 
 /** localStorage key for announced notification ids. */
 export const NOTIFIED_KEY = 'aa.notifications.notified'
@@ -148,19 +150,100 @@ export interface NotificationPushOptions {
   notifyWhenForeground?: boolean
 }
 
-/* Shared unread counter so Notifications settings & Shell nav stay immediately in sync without waiting 30 s. */
-let sharedUnread = 0
+/* Shared unread snapshot so TopBarNotifications, Settings > Notifications & Shell nav stay immediately in sync. */
+export interface NotificationStoreSnapshot {
+  items: UserNotification[]
+  unread: number
+  hydrated: boolean
+}
+const EMPTY_NOTIFICATION_SNAPSHOT: NotificationStoreSnapshot = { items: [], unread: 0, hydrated: false }
+let sharedSnapshot: NotificationStoreSnapshot = EMPTY_NOTIFICATION_SNAPSHOT
 const unreadSubs = new Set<() => void>()
 const subscribeUnread = (fn: () => void) => { unreadSubs.add(fn); return () => { unreadSubs.delete(fn) } }
+const emitUnread = () => { unreadSubs.forEach((fn) => fn()) }
+let activeRefresh: (() => Promise<void>) | null = null
+
+function sameNotifications(a: readonly UserNotification[], b: readonly UserNotification[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!
+    if (x.id !== y.id || x.readAt !== y.readAt || x.title !== y.title || x.body !== y.body || x.kind !== y.kind || x.ref !== y.ref) return false
+  }
+  return true
+}
+
 export function setNotificationUnread(n: number): void {
   const next = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
-  if (next === sharedUnread) return
-  sharedUnread = next
-  unreadSubs.forEach((fn) => fn())
+  if (next === sharedSnapshot.unread && (next > 0 || sharedSnapshot.items.length === 0)) return
+  sharedSnapshot = {
+    items: next === 0 ? [] : sharedSnapshot.items,
+    unread: next,
+    hydrated: sharedSnapshot.hydrated,
+  }
+  emitUnread()
 }
+
+export function setNotificationState(items: readonly UserNotification[], unread?: number, hydrated = true): void {
+  const unreadItems = items.filter((n) => n.readAt == null)
+  const nextUnread = unread !== undefined && Number.isFinite(unread) ? Math.max(0, Math.floor(unread)) : unreadItems.length
+  if (
+    sharedSnapshot.unread === nextUnread
+    && sharedSnapshot.hydrated === hydrated
+    && sameNotifications(sharedSnapshot.items, unreadItems)
+  ) return
+  sharedSnapshot = { items: unreadItems, unread: nextUnread, hydrated }
+  emitUnread()
+}
+
+export function markNotificationReadLocal(id: number): void {
+  const existed = sharedSnapshot.items.some((n) => n.id === id)
+  if (!existed && sharedSnapshot.unread <= 0) return
+  const nextItems = sharedSnapshot.items.filter((n) => n.id !== id)
+  const nextUnread = existed ? Math.max(0, sharedSnapshot.unread - 1) : sharedSnapshot.unread
+  sharedSnapshot = { items: nextItems, unread: nextUnread, hydrated: sharedSnapshot.hydrated }
+  emitUnread()
+}
+
+export async function markUserNotificationRead(id: number): Promise<boolean> {
+  const prev = sharedSnapshot
+  markNotificationReadLocal(id)
+  try {
+    await hubClient.post(`/api/v1/notifications/${id}/read`, {})
+    return true
+  } catch {
+    sharedSnapshot = prev
+    emitUnread()
+    return false
+  }
+}
+
+export async function markAllUserNotificationsRead(): Promise<boolean> {
+  const prev = sharedSnapshot
+  sharedSnapshot = { items: [], unread: 0, hydrated: prev.hydrated }
+  emitUnread()
+  try {
+    await hubClient.post('/api/v1/notifications/read-all', {})
+    return true
+  } catch {
+    sharedSnapshot = prev
+    emitUnread()
+    return false
+  }
+}
+
+export async function refreshUserNotifications(): Promise<void> {
+  if (activeRefresh) await activeRefresh()
+}
+
+export function useNotificationState(): NotificationStoreSnapshot {
+  const live = useLiveMode()
+  const snap = useSyncExternalStore(subscribeUnread, () => sharedSnapshot)
+  return live ? snap : EMPTY_NOTIFICATION_SNAPSHOT
+}
+
 export function useNotificationUnread(): number {
   const live = useLiveMode()
-  const n = useSyncExternalStore(subscribeUnread, () => sharedUnread)
+  const n = useSyncExternalStore(subscribeUnread, () => sharedSnapshot.unread)
   return live ? n : 0
 }
 
@@ -179,20 +262,29 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
   useEffect(() => { fgPolicy.current = notifyWhenForeground }, [notifyWhenForeground])
 
   useEffect(() => {
-    if (!live) { setNotificationUnread(0); return }
+    if (!live) {
+      sharedSnapshot = EMPTY_NOTIFICATION_SNAPSHOT
+      emitUnread()
+      return
+    }
     let stopped = false
     let inFlight = false
+    let pendingAgain = false
+    let pushTimer: ReturnType<typeof setTimeout> | null = null
     seen.current ??= loadNotified()
     const tick = async () => {
-      if (stopped || inFlight) return
+      if (stopped) return
+      if (inFlight) { pendingAgain = true; return }
       inFlight = true
       try {
         const r = await hubClient.get<{ notifications?: UserNotification[]; unread?: number }>('/api/v1/notifications', {
           query: { status: 'unread', limit },
         })
         if (stopped) return
-        setNotificationUnread(Number.isFinite(r?.unread) ? Number(r.unread) : 0)
-        const plan = planPushTick(seen.current ?? {}, Array.isArray(r?.notifications) ? r.notifications : [], {
+        const list = Array.isArray(r?.notifications) ? r.notifications : []
+        const count = Number.isFinite(r?.unread) ? Number(r.unread) : list.length
+        setNotificationState(list, count, true)
+        const plan = planPushTick(seen.current ?? {}, list, {
           now: Date.now(),
           foreground: appInForeground(),
           notifyWhenForeground: fgPolicy.current,
@@ -201,13 +293,34 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
         if (plan.handled.length > 0) saveNotified(plan.seen)
         for (const n of plan.notify) {
           const { title, body } = notificationText(n)
-          void notifyNow(title, body)
+          void notifyNow(title, body, { hash: notificationTargetHash(n) })
         }
-      } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally { inFlight = false }
+      } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally {
+        inFlight = false
+        if (!stopped && pendingAgain) {
+          pendingAgain = false
+          void tick()
+        }
+      }
     }
+    activeRefresh = tick
     void tick()
     const timer = setInterval(() => { void tick() }, Math.max(5_000, intervalMs))
-    return () => { stopped = true; clearInterval(timer) }
+    // Also react promptly when the hub emits `inbox_changed` (e.g. task_review / proactive alerts) instead of waiting 30 s.
+    const unsubInbox = clientStream().subscribeInbox(() => {
+      if (stopped || pushTimer !== null) return
+      pushTimer = setTimeout(() => {
+        pushTimer = null
+        void tick()
+      }, 300)
+    })
+    return () => {
+      stopped = true
+      if (activeRefresh === tick) activeRefresh = null
+      clearInterval(timer)
+      if (pushTimer !== null) clearTimeout(pushTimer)
+      unsubInbox()
+    }
   }, [live, intervalMs, limit])
 
   return live ? unread : 0
