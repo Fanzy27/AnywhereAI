@@ -103,14 +103,15 @@ test('resolveBrowserPluginConfig defaults to task/headless and respects AA_BROWS
   assert.equal(bogus.headless, true)
 })
 
-test('enforceChiefPolicy allows Chief native tools + browser_task + 27 Hub MCP + mounted user MCP and hides DS-Bot bloat + worker tools', async () => {
+test('enforceChiefPolicy allows Chief native tools + browser_task + 28 Hub MCP + mounted user MCP and hides DS-Bot bloat + worker tools', async () => {
   assert.ok(CHIEF_NATIVE_TOOLS.has('bash'))
   assert.ok(DS_BOT_COLLAB_TOOLS.has('ask_user'))
   assert.ok(DS_BOT_COLLAB_TOOLS.has('message_bot'))
-  assert.equal(CHIEF_MCP_TOOLS.size, 27)
+  assert.equal(CHIEF_MCP_TOOLS.size, 28)
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__todo_add'))
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__schedule'))
   assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__watcher'))
+  assert.ok(CHIEF_MCP_TOOLS.has('mcp__anywhere__custom_source'))
   assert.deepEqual(
     [...CHIEF_MCP_TOOLS].map((t: string) => t.replace('mcp__anywhere__', '')).sort(),
     [...protocolChief.CHIEF_TOOL_NAMES].sort(),
@@ -217,6 +218,7 @@ test('enforceSubordinateBotPolicy locks custom subordinate bots to 11 default Hu
   assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__todo_add', { allowProjectDispatch: true }), false)
   assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__pack'), false)
   assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__reminder'), false)
+  assert.equal(isSubordinateBotToolAllowed('mcp__anywhere__custom_source'), false)
   assert.equal(isSubordinateBotToolAllowed('create_bot'), false)
   assert.equal(isSubordinateBotToolAllowed('show_view'), false)
 

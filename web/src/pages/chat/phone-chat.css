@@ -102,7 +102,8 @@
 .ph-none { padding: 40px 20px; text-align: center; color: var(--ph-gray); font-size: 15px; background: var(--ph-canvas); }
 
 /* ---------- pushed conversation ---------- */
-.app-phone .ph-push { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; min-height: 0; background: var(--ph-canvas); box-shadow: -10px 0 30px rgba(20, 22, 26, .10); will-change: transform; }
+.app-phone .ph-push { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; min-height: 0; background: var(--ph-canvas); box-shadow: -10px 0 30px rgba(20, 22, 26, .10); }
+.app-phone .ph-push.is-entering, .app-phone .ph-push.is-dragging { will-change: transform; }
 .app-phone .ph-push.is-entering { animation: ph-push-in .38s var(--ph-ease) both; }
 @keyframes ph-push-in { from { transform: translate3d(100%, 0, 0); } to { transform: none; } }
 .app-phone .ph-push.is-dragging { user-select: none; -webkit-user-select: none; }
@@ -110,7 +111,7 @@
 
 /* navigation bar */
 .ph-conv-bar { position: relative; z-index: 4; flex: none; display: grid; grid-template-columns: minmax(84px, 1fr) minmax(0, auto) minmax(84px, 1fr); align-items: center; gap: 4px;
-  height: var(--ph-top); padding: var(--safe-top) 6px 0 8px; background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom: .5px solid var(--ph-hair); }
+  height: var(--ph-top); padding: var(--safe-top) 6px 0 8px; background: var(--ph-frost); -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom: .5px solid var(--ph-hair); }
 .ph-conv-title { min-width: 0; max-width: 58vw; display: flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; }
 .ph-conv-title b { max-width: 100%; font-size: 15.5px; font-weight: var(--fw-strong); letter-spacing: -.01em; color: var(--text); }
 .ph-conv-title > span { max-width: 100%; margin-top: 1px; font-size: 12px; color: var(--ph-gray); }
@@ -150,6 +151,8 @@
 /* message actions: quieter, still 44pt tall */
 .app-phone .page.chat .cx-actions { gap: 0; }
 .app-phone .page.chat .cx-actions button { min-width: 44px !important; min-height: 44px !important; }
+.app-phone .page.chat .cx-user-actions { height: 34px; margin-top: -2px; margin-right: -8px; margin-bottom: -6px; gap: 0; }
+.app-phone .page.chat .cx-user-actions button { min-width: 44px !important; min-height: 44px !important; }
 /* the todo strip under the bar: one calm line */
 .app-phone .ph-push .cx-todos { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 8px 14px; background: var(--ph-canvas); border-bottom: .5px solid var(--ph-sep); }
 .app-phone .ph-push .cx-todo { width: 100%; margin: 0; display: flex; align-items: center; gap: 6px; }

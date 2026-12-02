@@ -324,7 +324,13 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
         if (plan.handled.length > 0) saveNotified(plan.seen)
         for (const n of plan.notify) {
           const { title, body } = notificationText(n)
-          void notifyNow(title, body, { hash: notificationTargetHash(n) })
+          const hash = notificationTargetHash(n)
+          const key = `notif:${n.id}`
+          const tags = [key]
+          if (n.kind === 'acceptance_stale' && typeof n.ref === 'string' && n.ref.startsWith('#/inbox/')) {
+            tags.push(`acc:${n.ref.slice('#/inbox/'.length)}`)
+          }
+          void notifyNow(title, body, { hash, key, tags })
         }
       } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally {
         inFlight = false

@@ -1282,6 +1282,7 @@ export async function decideAcceptance(id: string, body: AcceptanceDecisionBody)
 
 /** Persist server-authoritative read state for a pending acceptance / blocker card across devices. */
 export async function markAcceptanceRead(id: string): Promise<boolean> {
+  extractionStore.markAcceptanceReadLocal(id, Date.now())
   try {
     const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/read`, {})
     return isObj(raw) && raw.ok === true
@@ -1390,6 +1391,21 @@ class ExtractionStore {
   getSnapshot = (): ExtSnapshot => this.snap
   subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
   private set(next: ExtSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  /** Optimistically mark a pending acceptance card read in memory so unread indicators clear with 0 ms latency. */
+  markAcceptanceReadLocal(id: string, at = Date.now()): void {
+    const cur = this.snap.data.acceptances
+    let changed = false
+    const nextAcc = cur.map((a) => {
+      if (a.id !== id) return a
+      const nextReadAt = Math.max(a.readAt ?? 0, at)
+      if (a.readAt === nextReadAt) return a
+      changed = true
+      return { ...a, readAt: nextReadAt }
+    })
+    if (!changed) return
+    this.set({ ...this.snap, data: { ...this.snap.data, acceptances: nextAcc } })
+  }
 
   /** Start (or re-key) the store for a hub. Returns the release function. */
   acquire(key: string): () => void {

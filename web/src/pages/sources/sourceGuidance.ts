@@ -13,17 +13,143 @@ export interface GuideStepSpec {
   link?: GuideStepLink
 }
 
+export const CUSTOM_SOURCES_DOCS_ZH =
+  'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md'
+export const CUSTOM_SOURCES_DOCS_EN =
+  'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.md'
+
+export function customSourcesDocUrl(lang: 'zh' | 'en', anchor?: 'weflow'): string {
+  const base = lang === 'zh' ? CUSTOM_SOURCES_DOCS_ZH : CUSTOM_SOURCES_DOCS_EN
+  return anchor ? `${base}#${anchor}` : base
+}
+
+export function buildSourceConfigJson(opts: {
+  hubUrl: string
+  sourceId: string
+  token: string
+  kind: SourceKind
+}): string {
+  return JSON.stringify(
+    {
+      protocolVersion: '1',
+      hubUrl: opts.hubUrl.replace(/\/+$/, ''),
+      sourceId: opts.sourceId,
+      token: opts.token,
+      format: opts.kind === 'wechat' ? 'chatlab' : 'normalized',
+    },
+    null,
+    2,
+  )
+}
+
+export function buildQuickPushCurl(opts: {
+  hubUrl: string
+  token: string
+  lang: 'zh' | 'en'
+  sampleSubjectId?: string
+}): string {
+  const base = opts.hubUrl.replace(/\/+$/, '')
+  const body =
+    opts.lang === 'zh'
+      ? {
+          text: '测试消息：周五 15:00 前确认本周发布清单。',
+          actor: '张三',
+          conversation: '核心项目群',
+          ...(opts.sampleSubjectId ? { targetId: opts.sampleSubjectId } : {}),
+        }
+      : {
+          text: 'Test message: confirm the release checklist before Friday 15:00.',
+          actor: 'Alex',
+          conversation: 'Core Team',
+          ...(opts.sampleSubjectId ? { targetId: opts.sampleSubjectId } : {}),
+        }
+  return [
+    `curl -X POST "${base}/api/v1/ingest/push" \\`,
+    `  -H "Authorization: Bearer ${opts.token}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '${JSON.stringify(body)}'`,
+  ].join('\n')
+}
+
+export function buildQuickPushPython(opts: {
+  hubUrl: string
+  token: string
+  lang: 'zh' | 'en'
+}): string {
+  const base = opts.hubUrl.replace(/\/+$/, '')
+  const sampleText =
+    opts.lang === 'zh'
+      ? '请在本周五前把 Q4 复盘材料发我邮箱。'
+      : 'Please send the Q4 review slides before Friday.'
+  const sampleActor = opts.lang === 'zh' ? '李四' : 'Sam'
+  const sampleConv = opts.lang === 'zh' ? '项目协作群' : 'Project Group'
+  return [
+    'import requests',
+    '',
+    'res = requests.post(',
+    `    "${base}/api/v1/ingest/push",`,
+    `    headers={"Authorization": "Bearer ${opts.token}"},`,
+    '    json={',
+    `        "text": "${sampleText}",`,
+    `        "actor": "${sampleActor}",`,
+    `        "conversation": "${sampleConv}",`,
+    '        # "externalId": "msg-001",  # optional: stable ID for deduplication',
+    '    },',
+    '    timeout=15,',
+    ')',
+    'print(res.status_code, res.json())',
+  ].join('\n')
+}
+
+export function buildQuickPushNode(opts: {
+  hubUrl: string
+  token: string
+  lang: 'zh' | 'en'
+}): string {
+  const base = opts.hubUrl.replace(/\/+$/, '')
+  const sampleText =
+    opts.lang === 'zh'
+      ? '请在本周五前把 Q4 复盘材料发我邮箱。'
+      : 'Please send the Q4 review slides before Friday.'
+  const sampleActor = opts.lang === 'zh' ? '李四' : 'Sam'
+  const sampleConv = opts.lang === 'zh' ? '项目协作群' : 'Project Group'
+  return [
+    `const res = await fetch("${base}/api/v1/ingest/push", {`,
+    '  method: "POST",',
+    '  headers: {',
+    `    Authorization: "Bearer ${opts.token}",`,
+    '    "Content-Type": "application/json",',
+    '  },',
+    '  body: JSON.stringify({',
+    `    text: "${sampleText}",`,
+    `    actor: "${sampleActor}",`,
+    `    conversation: "${sampleConv}",`,
+    '  }),',
+    '})',
+    'console.log(await res.json())',
+  ].join('\n')
+}
+
+export function buildWeflowCliCommand(configPath = './anywhereai-source.json'): string {
+  return `AA_SOURCE_CONFIG_FILE=${configPath} node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031`
+}
+
 const ALL_MODE_PROVIDERS = new Set<string>([
   'wechat_clawbot',
   'telegram_bot',
   'imap',
   'gmail_oauth',
   'outlook_oauth',
+  'external_bridge',
 ])
 
 export function supportsAllMode(kind: SourceKind, provider?: string): boolean {
   if (provider) return ALL_MODE_PROVIDERS.has(provider)
-  return kind === 'email' || kind === 'outlook' || kind === 'telegram'
+  return kind === 'email' || kind === 'outlook' || kind === 'telegram' || kind === 'webhook'
+}
+
+export function isBridgeSource(kind: SourceKind, provider?: string, placement?: string): boolean {
+  return provider === 'external_bridge' || placement === 'bridge' || kind === 'webhook'
 }
 
 export function isMailSource(kind: SourceKind, provider?: string): boolean {
@@ -143,7 +269,7 @@ export function imapPresetSteps(id: ImapPreset['id']): GuideStepSpec[] {
 
 export function providerGuideSteps(
   provider: SourceProvider,
-  opts?: { imapPresetId?: ImapPreset['id']; feishuRegion?: 'feishu' | 'lark' },
+  opts?: { imapPresetId?: ImapPreset['id']; feishuRegion?: 'feishu' | 'lark'; lang?: 'zh' | 'en' },
 ): GuideStepSpec[] {
   switch (provider) {
     case 'imap':
@@ -201,6 +327,13 @@ export function providerGuideSteps(
       return [
         { textKey: 'sources.simple.bridge.s1' },
         { textKey: 'sources.simple.bridge.s2' },
+        {
+          textKey: 'sources.simple.bridge.s3',
+          link: {
+            url: customSourcesDocUrl(opts?.lang ?? 'zh'),
+            labelKey: 'sources.custom.docsLinkShort',
+          },
+        },
       ]
     default:
       return []

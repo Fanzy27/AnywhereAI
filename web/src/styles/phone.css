@@ -76,7 +76,7 @@ html { touch-action: manipulation; }
   background: var(--ph-canvas); border-bottom: .5px solid transparent;
   transition: background-color .2s, border-color .2s;
 }
-.app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom-color: var(--ph-hair); }
+.app-phone > .phone-bar.is-scrolled { background: var(--ph-frost); -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom-color: var(--ph-hair); }
 .phone-bar-side { display: flex; align-items: center; gap: 0; min-width: 0; height: var(--ph-bar); }
 .phone-bar-side.is-end { justify-content: flex-end; }
 .phone-bar-title { min-width: 0; max-width: 62vw; display: flex; justify-content: center; }
@@ -99,7 +99,7 @@ html { touch-action: manipulation; }
   height: var(--ph-tab); padding: 4px 5px; align-items: stretch;
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface-card) 90%, transparent);
-  -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%);
   border: .5px solid var(--ph-hair);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .08), 0 1px 3px rgba(0, 0, 0, .03);
 }
@@ -301,7 +301,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .docs-pad { padding-top: 8px; }
 /* pages with their own navigation bar (an open document): no shared top bar, the page bar carries the safe area */
 .app-phone.has-own-bar .page-slot { padding-top: 0; }
-.app-phone .docs-toolbar { position: sticky; top: 0; z-index: 6; min-height: var(--ph-top); padding: var(--safe-top) 6px 0 4px !important; background: var(--ph-frost) !important; -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom: .5px solid var(--ph-hair) !important; }
+.app-phone .docs-toolbar { position: sticky; top: 0; z-index: 6; min-height: var(--ph-top); padding: var(--safe-top) 6px 0 4px !important; background: var(--ph-frost) !important; -webkit-backdrop-filter: blur(12px) saturate(140%); backdrop-filter: blur(12px) saturate(140%); border-bottom: .5px solid var(--ph-hair) !important; }
 .app-phone .docs-toolbar .icon-btn { width: var(--tap); height: var(--tap); color: var(--accent); }
 .app-phone .docs-toolbar .icon-btn:first-child svg { width: 24px; height: 24px; }
 

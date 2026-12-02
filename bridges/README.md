@@ -42,16 +42,18 @@ AA_SOURCE_CONFIG_FILE=<CONFIG_JSON> node bridges/source-feed.mjs <EXPORT_JSON> -
 }
 ```
 
-外部适配的完整契约与身份规则见 [接入协议 v1](../docs/backend/source-ingest-protocol.md)。云端 24h 内置连接器（飞书/Lark、微信 ClawBot、Gmail/IMAP、Telegram、Slack、Discord）与桌面设备内置 WeFlow 本地监控见 [信息源接入架构](../docs/backend/source-connectors.md)。
+外部适配的完整实战手册（含极简 `POST /api/v1/ingest/push`、`curl`/Python/Node/n8n 与 WeFlow 完整示例及总管 `/custom-source` 技能）见 [自定义信息源接入指南（中文）](../docs/guide/custom-sources.zh-CN.md) / [Custom Sources Guide (EN)](../docs/guide/custom-sources.md)。底层协议契约见 [接入协议 v1](../docs/backend/source-ingest-protocol.md)，双放置架构见 [信息源接入架构](../docs/backend/source-connectors.md)。
 
 ## WeFlow 独立 CLI 桥（无桌面客户端场景）
 
-如果运行 WeFlow 的电脑没有启动 AnywhereAI 桌面端，可使用零依赖 CLI 桥 `bridges/weflow-bridge.mjs` 将本机回环 `http://127.0.0.1:5031` 的 WeFlow HTTP/SSE 服务同步至中枢：
+如果运行 WeFlow 的电脑没有启动 AnywhereAI 桌面端，可使用零依赖 CLI 桥 `bridges/weflow-bridge.mjs` 将本机回环 `http://127.0.0.1:5031` 的 WeFlow HTTP 服务同步至中枢：
 
 ```sh
-# 独立 Node 24，仅允许连接回环地址（127.0.0.1 / localhost / [::1]）
-AA_SOURCE_CONFIG_FILE=<CONFIG_JSON> node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031
-# 如需单次同步后退出，追加 --once；如 WeFlow 开启了鉴权，设置环境变量 WEFLOW_API_TOKEN
+# 推荐：直接使用界面下载的 anywhereai-source.json（支持 --config 或 AA_SOURCE_CONFIG_FILE）
+AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+  node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --state ~/.anywhereai-weflow.json
+# 首次验证连通与目录发现可追加 --once；如 WeFlow 开启了鉴权，设置 WEFLOW_API_TOKEN（兼容 WEFLOW_TOKEN）
+# 也支持纯环境变量：AA_HUB_URL（兼容 AA_BASE_URL）+ AA_SOURCE_TOKEN
 ```
 
 WeFlow 由用户独立下载并核实许可（CC BY-NC-SA 4.0），见 [核查记录](../docs/backend/weflow-integration-audit.md)。

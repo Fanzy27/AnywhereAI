@@ -406,6 +406,51 @@ function DispatchPromptMsg({
   )
 }
 
+const CopyActionButton = memo(function CopyActionButton({
+  text,
+  size = 16,
+  testId,
+}: {
+  text: string
+  size?: number
+  testId?: string
+}) {
+  const { toast } = useStore()
+  const t = useT()
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+  }, [])
+
+  const onCopy = useCallback(() => {
+    void copyText(text).then((ok) => {
+      toast(t(ok ? 'cx.copied' : 'sources.copyFailed'))
+      if (!ok) return
+      setCopied(true)
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined
+        setCopied(false)
+      }, 1500)
+    })
+  }, [text, toast, t])
+
+  return (
+    <button
+      type="button"
+      className={cx('cx-act', copied && 'is-copied')}
+      data-testid={testId}
+      onClick={onCopy}
+      aria-label={t(copied ? 'cx.copied' : 'cx.copy')}
+      title={t(copied ? 'cx.copied' : 'cx.copy')}
+    >
+      {copied ? <Check size={size} aria-hidden /> : <Copy size={size} aria-hidden />}
+    </button>
+  )
+})
+
 export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenUrl }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string; onOpenUrl?: (url: string) => void }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
@@ -452,6 +497,11 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
         ) : null}
         {n.text ? <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /> : null}
       </UserMessageBubble>
+      {n.text ? (
+        <div className="cx-user-actions">
+          <CopyActionButton text={n.text} size={15} testId="user-copy-btn" />
+        </div>
+      ) : null}
       <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
         {preview && <img src={preview.url} alt={preview.name} className="cx-att-lightbox" />}
       </Overlay>
@@ -651,12 +701,14 @@ export const AssistantMsg = memo(function AssistantMsg({
   tail?: boolean
   turnMeta?: FoldedTranscript['turns'][number]
 }) {
-  const { devices, lang, toast } = useStore()
+  const { devices, lang } = useStore()
   const t = useT()
   const device = n.executedOn ? devices.find((d) => d.id === n.executedOn!.deviceId) : undefined
   const DevIcon = device ? platformIcon[device.platform] : null
   const display = useSmoothText(n.text, n.streaming)
   const onBodyClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return
     const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
     const href = target?.getAttribute('href') ?? null
     const workerId = workerSessionFromHref(href)
@@ -702,15 +754,7 @@ export const AssistantMsg = memo(function AssistantMsg({
               <Reply size={16} aria-hidden />
             </button>
           )}
-          <button
-            type="button"
-            className="cx-act"
-            onClick={() => { void copyText(n.text).then((ok) => toast(t(ok ? 'cx.copied' : 'sources.copyFailed'))) }}
-            aria-label={t('cx.copy')}
-            title={t('cx.copy')}
-          >
-            <Copy size={16} aria-hidden />
-          </button>
+          <CopyActionButton text={n.text} size={16} />
           {!chiefSession && onForkMessage && (
             <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
               <GitFork size={16} aria-hidden />

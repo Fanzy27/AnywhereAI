@@ -8,6 +8,7 @@ import type { Lang } from '../../data/types'
 import { appendEvent, foldEvents, sealInterrupted, type AgentEvent, type ApprovalDecision, type Transcript, type UserAttachment } from '../../lib/agentEvents'
 import { startMockRun, type MockRun } from '../../lib/mockAgentRun'
 import type { Effort, PermissionMode } from '../../lib/agentAdapter'
+import { onIdle } from '../../lib/cache'
 
 export interface SessionPrefs { model?: string; effort: Effort; permission: PermissionMode; plan: boolean }
 export interface QueuedMsg {
@@ -68,16 +69,37 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
   const turns = useRef(new Map<string, number>())
   const [live, setLive] = useState<string[]>([])           // session ids with a running mock run (state, for rendering)
 
+  const dirtyPersistRef = useRef(false)
+  const persistNow = useCallback(() => {
+    if (!dirtyPersistRef.current) return
+    dirtyPersistRef.current = false
+    const cur = dataRef.current
+    try {
+      const events = Object.fromEntries(Object.entries(cur.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
+      const drafts = Object.fromEntries(Object.entries(cur.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, serializeDraftForStorage(d)]))
+      localStorage.setItem(KEY, JSON.stringify({ ...cur, events, drafts }))
+    } catch { /* storage full/unavailable: keep working in memory */ }
+  }, [])
+
   useEffect(() => {
+    dirtyPersistRef.current = true
+    let cancelIdle: (() => void) | null = null
     const id = window.setTimeout(() => {
-      try {
-        const events = Object.fromEntries(Object.entries(data.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
-        const drafts = Object.fromEntries(Object.entries(data.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, serializeDraftForStorage(d)]))
-        localStorage.setItem(KEY, JSON.stringify({ ...data, events, drafts }))
-      } catch { /* storage full/unavailable: keep working in memory */ }
-    }, 250)
-    return () => window.clearTimeout(id)
-  }, [data])
+      cancelIdle = onIdle(persistNow, 1500)
+    }, 600)
+    return () => {
+      window.clearTimeout(id)
+      cancelIdle?.()
+    }
+  }, [data, persistNow])
+
+  useEffect(() => {
+    window.addEventListener('pagehide', persistNow)
+    return () => {
+      window.removeEventListener('pagehide', persistNow)
+      persistNow()
+    }
+  }, [persistNow])
 
   const emit = useCallback((sid: string, ev: AgentEvent) => {
     setData((d) => {
@@ -140,7 +162,11 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     return true
   }, [setQueue])
 
-  const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => ({ ...d, drafts: { ...d.drafts, [sid]: dr } })), [])
+  const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => {
+    const prev = d.drafts[sid]
+    if (prev && prev.text === dr.text && prev.attachments === dr.attachments) return d
+    return { ...d, drafts: { ...d.drafts, [sid]: dr } }
+  }), [])
   const setPrefs = useCallback((sid: string, writes: boolean, patch: Partial<SessionPrefs>, agentId?: string) => setData((d) => {
     const base = d.prefs[sid] ?? (agentId ? d.agentPrefs[agentId] : undefined) ?? defaultPrefs(writes)
     const next: SessionPrefs = { ...base, ...patch }

@@ -4,32 +4,94 @@
  * For users who run WeFlow on a machine without the AnywhereAI Desktop App.
  *
  * Licensing boundary: WeFlow (CC BY-NC-SA 4.0) is installed and run independently by the user.
- * This bridge only speaks HTTP/SSE to WeFlow's local API (loopback only, default http://127.0.0.1:5031)
+ * This bridge only speaks HTTP to WeFlow's local API (loopback only, default http://127.0.0.1:5031)
  * and forwards only the targets explicitly enabled in AnywhereAI's `/api/v1/ingest/config`.
  *
- * Usage:
- *   AA_BASE_URL=https://hub.example.com AA_SOURCE_TOKEN=aai_... WEFLOW_TOKEN=... \
+ * Usage (recommended — using the `anywhereai-source.json` downloaded from AnywhereAI):
+ *   AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
  *     node bridges/weflow-bridge.mjs [--once] [--weflow-url http://127.0.0.1:5031] [--interval 20] [--state ~/.anywhereai-weflow.json]
+ *
+ * Or via explicit environment variables:
+ *   AA_HUB_URL=https://hub.example.com AA_SOURCE_TOKEN=aai_... [WEFLOW_API_TOKEN=...] \
+ *     node bridges/weflow-bridge.mjs [--config ./anywhereai-source.json] [--once]
  */
 import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { readFileSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-function parseArgs(argv) {
+export function parseArgs(argv, env = process.env) {
   const out = {
     once: false,
-    weflowUrl: process.env.WEFLOW_URL || 'http://127.0.0.1:5031',
-    intervalSec: Number(process.env.WEFLOW_POLL_SEC || 20),
-    stateFile: process.env.WEFLOW_STATE_FILE || '',
+    configFile: env.AA_SOURCE_CONFIG_FILE || '',
+    weflowUrl: env.WEFLOW_URL || 'http://127.0.0.1:5031',
+    intervalSec: Number(env.WEFLOW_POLL_SEC || 20),
+    stateFile: env.WEFLOW_STATE_FILE || '',
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--once') out.once = true
+    else if (a === '--config' && argv[i + 1]) out.configFile = argv[++i]
     else if (a === '--weflow-url' && argv[i + 1]) out.weflowUrl = argv[++i]
     else if (a === '--interval' && argv[i + 1]) out.intervalSec = Number(argv[++i])
     else if (a === '--state' && argv[i + 1]) out.stateFile = argv[++i]
   }
   return out
+}
+
+export function assertValidHubUrl(raw) {
+  let u
+  try {
+    u = new URL(String(raw || ''))
+  } catch {
+    throw new Error('E_HUB_URL_INVALID')
+  }
+  const h = u.hostname.toLowerCase()
+  const isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+  if (
+    !['https:', 'http:'].includes(u.protocol) ||
+    u.username ||
+    u.password ||
+    u.search ||
+    u.hash ||
+    (u.protocol === 'http:' && !isLoopback)
+  ) {
+    throw new Error('E_HTTPS_REQUIRED')
+  }
+  return u.origin + u.pathname.replace(/\/+$/, '')
+}
+
+export function loadBridgeConfig(argv = process.argv.slice(2), env = process.env) {
+  const args = parseArgs(argv, env)
+  let fileCfg = {}
+  if (args.configFile) {
+    const p = resolve(args.configFile)
+    const info = statSync(p)
+    if (!info.isFile() || info.size > 16384) throw new Error('E_SOURCE_CONFIG_INVALID')
+    const parsed = JSON.parse(readFileSync(p, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('E_SOURCE_CONFIG_INVALID')
+    }
+    if (parsed.protocolVersion !== undefined && parsed.protocolVersion !== '1') {
+      throw new Error('E_PROTOCOL_UNSUPPORTED')
+    }
+    fileCfg = parsed
+  }
+  const rawBaseUrl = env.AA_HUB_URL || env.AA_BASE_URL || fileCfg.hubUrl || ''
+  const sourceToken = env.AA_SOURCE_TOKEN || fileCfg.token || ''
+  const weflowToken = env.WEFLOW_API_TOKEN || env.WEFLOW_TOKEN || fileCfg.weflowToken || ''
+  if (!rawBaseUrl) throw new Error('E_HUB_URL_INVALID')
+  if (typeof sourceToken !== 'string' || !sourceToken || sourceToken.length > 256 || /[\r\n]/.test(sourceToken)) {
+    throw new Error('E_SOURCE_TOKEN_REQUIRED')
+  }
+  return {
+    baseUrl: assertValidHubUrl(rawBaseUrl),
+    sourceToken,
+    weflowUrl: assertLoopback(args.weflowUrl),
+    weflowToken: typeof weflowToken === 'string' ? weflowToken : '',
+    once: args.once,
+    intervalSec: Number.isFinite(args.intervalSec) && args.intervalSec >= 3 ? args.intervalSec : 20,
+    stateFile: args.stateFile,
+  }
 }
 
 function assertLoopback(raw) {
@@ -155,15 +217,19 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const args = parseArgs(process.argv.slice(2))
-  const baseUrl = process.env.AA_BASE_URL || ''
-  const sourceToken = process.env.AA_SOURCE_TOKEN || ''
-  const weflowToken = process.env.WEFLOW_TOKEN || ''
-  if (!baseUrl || !sourceToken) {
-    console.error('AA_BASE_URL and AA_SOURCE_TOKEN are required')
+  let cfg
+  try {
+    cfg = loadBridgeConfig(process.argv.slice(2), process.env)
+  } catch (err) {
+    const code = err instanceof Error && /^E_[A-Z0-9_]+$/.test(err.message) ? err.message : 'E_SOURCE_CONFIG_INVALID'
+    console.error(JSON.stringify({
+      level: 'error',
+      code,
+      hint: 'Pass AA_SOURCE_CONFIG_FILE=./anywhereai-source.json (or --config <file>) or set AA_HUB_URL + AA_SOURCE_TOKEN.',
+    }))
     process.exit(2)
   }
-  const cursors = loadCursors(args.stateFile)
+  const cursors = loadCursors(cfg.stateFile)
   let stopping = false
   process.on('SIGINT', () => { stopping = true })
   process.on('SIGTERM', () => { stopping = true })
@@ -171,18 +237,25 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const loop = async () => {
     while (!stopping) {
       try {
-        const res = await runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl: args.weflowUrl, weflowToken, cursors })
-        saveCursors(args.stateFile, cursors)
+        const res = await runWeFlowSyncCycle({
+          baseUrl: cfg.baseUrl,
+          sourceToken: cfg.sourceToken,
+          weflowUrl: cfg.weflowUrl,
+          weflowToken: cfg.weflowToken,
+          cursors,
+        })
+        saveCursors(cfg.stateFile, cursors)
         console.log(JSON.stringify({ ok: true, ...res, at: new Date().toISOString() }))
       } catch (err) {
-        console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }))
-        await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/heartbeat', {
+        const code = err instanceof Error && /^E_[A-Z0-9_]+$/.test(err.message) ? err.message : 'E_CONNECTOR_UNAVAILABLE'
+        console.error(JSON.stringify({ ok: false, code, at: new Date().toISOString() }))
+        await aaFetch(cfg.baseUrl, cfg.sourceToken, '/api/v1/ingest/heartbeat', {
           method: 'POST',
-          body: { status: 'error', errorCode: 'E_CONNECTOR_UNAVAILABLE' },
+          body: { status: 'error', errorCode: code },
         }).catch(() => {})
       }
-      if (args.once || stopping) break
-      await new Promise((r) => setTimeout(r, Math.max(args.intervalSec, 3) * 1000))
+      if (cfg.once || stopping) break
+      await new Promise((r) => setTimeout(r, Math.max(cfg.intervalSec, 3) * 1000))
     }
   }
   await loop()

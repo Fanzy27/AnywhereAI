@@ -123,6 +123,21 @@ export interface ImportResult {
   filtered?: number
 }
 
+export interface TestPushResult {
+  ok: true
+  dryRun?: true
+  accepted?: number
+  duplicates?: number
+  filtered?: number
+  wouldAccept?: number
+  wouldFilter?: number
+  sourceId: string
+  receivedAt: number
+  eventIds: string[]
+  discoveredSubjects: number
+  hint?: string
+}
+
 export interface CreateSourceInput {
   kind: SourceKind
   name: string
@@ -370,6 +385,22 @@ export const sourcesApi = {
     hubClient.post<ImportResult>(
       '/api/v1/sources/' + encodeURIComponent(id) + '/import',
       input,
+    ),
+  testPush: (
+    id: string,
+    input?: {
+      text?: string
+      actor?: string
+      conversation?: string
+      title?: string
+      kind?: 'message' | 'email' | 'meeting' | 'note'
+      subjectId?: string
+      dryRun?: boolean
+    },
+  ) =>
+    hubClient.post<TestPushResult>(
+      '/api/v1/sources/' + encodeURIComponent(id) + '/test-push',
+      input ?? {},
     ),
   events: (id: string, before?: string) =>
     hubClient.get<{ events: SourceEvent[]; nextCursor: string | null }>(

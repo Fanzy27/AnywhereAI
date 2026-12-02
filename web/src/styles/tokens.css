@@ -58,6 +58,7 @@
   --agent: #6855a6;   --agent-soft: #f2effa;   /* AI mark: written/proposed by an agent */
   --info: #2d6699;    --info-soft: #eaf1f8;
   --unread: #3b82f6;  /* session-list unread dot: crisp light blue */
+  --selection-bg: rgba(0, 122, 255, 0.13); /* airy macOS ice-blue text selection (preserves dark ink) */
 
   /* functional paper diff tints */
   --diff-add-bg: #eaf6f0;
@@ -81,7 +82,7 @@
 
   /* motion */
   --ease: cubic-bezier(.2, .7, .2, 1);
-  --t-micro: 120ms; --t-panel: 200ms; --t-page: 260ms;
+  --t-micro: 55ms; --t-panel: 180ms; --t-page: 240ms;
 
   /* layout */
   --sidebar-w: 228px; --sidebar-w-compact: 50px; --tabbar-h: 50px; --topbar-h: 44px; --detail-w: 380px;
@@ -133,6 +134,7 @@
   --agent: #b8a9ea;   --agent-soft: rgba(184, 169, 234, 0.15);
   --info: #7db4e0;    --info-soft: rgba(125, 180, 224, 0.14);
   --unread: #66a3ff;
+  --selection-bg: rgba(64, 156, 255, 0.26);
 
   --diff-add-bg: rgba(120, 200, 150, 0.13);
   --diff-add-text: #8fd8ab;

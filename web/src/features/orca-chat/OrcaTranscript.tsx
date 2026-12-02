@@ -507,7 +507,7 @@ export interface OrcaTranscriptProps {
   projectEnv?: ProjectTranscriptEnv
 }
 
-export function OrcaTranscript({
+export const OrcaTranscript = memo(function OrcaTranscript({
   nodes,
   running,
   pendingSend,
@@ -560,6 +560,29 @@ export function OrcaTranscript({
   const snapBackFrame = useRef(0)
   const resultRef = useRef(onResult); resultRef.current = onResult
   const stableResult = useCallback((id: string, text: string, on: boolean) => resultRef.current(id, text, on), [])
+  const forkRef = useRef(onForkMessage); forkRef.current = onForkMessage
+  const hasFork = Boolean(onForkMessage)
+  const stableFork = useMemo(() => (hasFork ? (at: number) => forkRef.current?.(at) : undefined), [hasFork])
+  const replyRef = useRef(onReplyMessage); replyRef.current = onReplyMessage
+  const hasReply = Boolean(onReplyMessage)
+  const stableReply = useMemo(() => (hasReply ? (m: { id: string; text: string }) => replyRef.current?.(m) : undefined), [hasReply])
+  const openFileRef = useRef(onOpenFile); openFileRef.current = onOpenFile
+  const hasOpenFile = Boolean(onOpenFile)
+  const stableOpenFile = useMemo(() => (hasOpenFile ? (req: FileOpenRequest) => openFileRef.current?.(req) : undefined), [hasOpenFile])
+  const openSubagentRef = useRef(onOpenSubagent); openSubagentRef.current = onOpenSubagent
+  const hasOpenSubagent = Boolean(onOpenSubagent)
+  const stableOpenSubagent = useMemo(() => (hasOpenSubagent ? (id: string) => openSubagentRef.current?.(id) : undefined), [hasOpenSubagent])
+  const openDiffRef = useRef(onOpenDiff); openDiffRef.current = onOpenDiff
+  const hasOpenDiff = Boolean(onOpenDiff)
+  const stableOpenDiff = useMemo(() => (hasOpenDiff ? (path?: string) => openDiffRef.current?.(path) : undefined), [hasOpenDiff])
+  const openTerminalRef = useRef(onOpenTerminal); openTerminalRef.current = onOpenTerminal
+  const hasOpenTerminal = Boolean(onOpenTerminal)
+  const stableOpenTerminal = useMemo(() => (hasOpenTerminal ? () => openTerminalRef.current?.() : undefined), [hasOpenTerminal])
+  const openUrlRef = useRef(onOpenUrl); openUrlRef.current = onOpenUrl
+  const hasOpenUrl = Boolean(onOpenUrl)
+  const stableOpenUrl = useMemo(() => (hasOpenUrl ? (url: string) => openUrlRef.current?.(url) : undefined), [hasOpenUrl])
+  const goRef = useRef(go); goRef.current = go
+  const stableGo = useCallback<PageProps['go']>((...args) => goRef.current(...args), [])
 
   // Reference-stable Block assembly: untouched nodes/proc-groups reuse their exact previous Block object!
   const prevBlockCache = useRef<Map<string, Block>>(new Map())
@@ -1236,8 +1259,6 @@ export function OrcaTranscript({
     return out
   }, [nodes])
 
-  const openFileRef = useRef(onOpenFile); openFileRef.current = onOpenFile
-  const openUrlRef = useRef(onOpenUrl); openUrlRef.current = onOpenUrl
   const cwdRef = useRef(cwd); cwdRef.current = cwd
   const knownPathsRef = useRef(knownPaths); knownPathsRef.current = knownPaths
 
@@ -1289,19 +1310,19 @@ export function OrcaTranscript({
           running={running}
           canResult={canResult}
           onResult={stableResult}
-          onForkMessage={onForkMessage}
-          onReplyMessage={onReplyMessage}
+          onForkMessage={stableFork}
+          onReplyMessage={stableReply}
           onToggleTurn={toggleTurn}
-          onOpenFile={onOpenFile}
+          onOpenFile={stableOpenFile}
           cwd={cwd}
           knownPaths={knownPaths}
           fileMentions={fileMentions}
-          onOpenSubagent={onOpenSubagent}
-          onOpenDiff={onOpenDiff}
-          onOpenTerminal={onOpenTerminal}
-          onOpenUrl={onOpenUrl}
+          onOpenSubagent={stableOpenSubagent}
+          onOpenDiff={stableOpenDiff}
+          onOpenTerminal={stableOpenTerminal}
+          onOpenUrl={stableOpenUrl}
           sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
-          go={go}
+          go={stableGo}
         />
       )
     })
@@ -1380,6 +1401,8 @@ export function OrcaTranscript({
 
   const onTranscriptClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.defaultPrevented) return
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return
     const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
     const href = target?.getAttribute('href') ?? null
     if (!href) return
@@ -1440,4 +1463,4 @@ export function OrcaTranscript({
       </ProjectTranscriptContext.Provider>
     </MarkdownDelegateProvider>
   )
-}
+})

@@ -58,6 +58,7 @@ interface ElectronTrayBridge {
       items: SerializedTrayItem[]
     } | null
   }): void
+  dismissOsNotifications?(match: { keys: string[]; hashes: string[]; all: boolean }): void
   onState(cb: (state: DesktopTrayState) => void): () => void
   onCommand(cb: (cmd: TrayCommand) => void): () => void
 }

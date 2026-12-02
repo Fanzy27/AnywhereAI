@@ -1,6 +1,6 @@
 /** Own durable source ingestion & connector credential store. Transaction/source lock makes batch replays atomic. */
-import { randomBytes, createHash } from 'node:crypto'
-import { ProtocolError } from '@anywhereai/protocol'
+import { randomBytes, randomUUID, createHash } from 'node:crypto'
+import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { SecretVault } from './secrets.ts'
 import {
@@ -8,11 +8,13 @@ import {
   PatchSource,
   EventBatch,
   HeartbeatInput,
+  PushEventItem,
   sourceView,
   inferPlacement,
   inferProvider,
   type ConnectorState,
   type SourceRow,
+  type SourceSubject,
   type SourceView,
   type SourceViewContext,
   CatalogInput,
@@ -299,12 +301,29 @@ export class SourcesService {
     return {
       protocolVersion: '1',
       sourceId: id,
+      sourceName: source.name,
+      kind: source.kind,
       connectionMode: source.connectionMode,
       placement: source.placement,
       provider: source.provider,
+      cloudAnalysis: source.cloudAnalysis,
       monitoring: source.monitoring,
       paused: source.paused,
       updatedAt: source.updatedAt,
+      endpoints: {
+        config: '/api/v1/ingest/config',
+        catalog: '/api/v1/ingest/catalog',
+        push: '/api/v1/ingest/push',
+        events: '/api/v1/ingest/events',
+        import: '/api/v1/ingest/import',
+        heartbeat: '/api/v1/ingest/heartbeat',
+      },
+      limits: {
+        maxEventsPerBatch: 500,
+        maxTextChars: 100000,
+        maxBodyBytes: 2097152,
+        maxCatalogSubjects: 2000,
+      },
     }
   }
 
@@ -503,6 +522,250 @@ export class SourcesService {
       )
       return { accepted, duplicates, filtered, sourceId: id, receivedAt }
     })
+  }
+
+  /**
+   * Ergonomic custom ingest push: accepts a single event object or `{ events: [...] }` with sensible defaults
+   * (`kind: 'message'`, `occurredAt: now`, auto `externalId`, optional `subject` resolution, auto catalog discovery,
+   * and optional `dryRun` validation) while preserving strict server-side monitoring scope & pause enforcement.
+   */
+  async push(
+    id: string,
+    raw: unknown,
+    opts?: { idempotencyKey?: string; dryRun?: boolean; now?: number },
+  ): Promise<{
+    ok: true
+    dryRun?: true
+    accepted?: number
+    duplicates?: number
+    filtered?: number
+    wouldAccept?: number
+    wouldFilter?: number
+    monitoringMode?: 'all' | 'selected'
+    sourceId: string
+    receivedAt: number
+    eventIds: string[]
+    discoveredSubjects: number
+    resolvedSubjects?: SourceSubject[]
+    hint?: string
+  }> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ProtocolError('E_VALIDATION', 'push payload must be a JSON object', {
+        hint: 'Minimum payload: { "text": "message content" } or { "events": [{ "text": "..." }] }.',
+      })
+    }
+    const rawObj = raw as Record<string, unknown>
+    const dryRun = Boolean(opts?.dryRun || rawObj['dryRun'] === true)
+    const now = opts?.now ?? Date.now()
+
+    let rawItems: unknown[]
+    if ('events' in rawObj) {
+      const extraKeys = Object.keys(rawObj).filter((k) => k !== 'events' && k !== 'dryRun')
+      if (extraKeys.length > 0) {
+        throw new ProtocolError('E_VALIDATION', `unexpected top-level field(s): ${extraKeys.join(', ')}`)
+      }
+      if (!Array.isArray(rawObj['events']) || rawObj['events'].length < 1 || rawObj['events'].length > 500) {
+        throw new ProtocolError('E_VALIDATION', 'events must be an array of 1 to 500 items')
+      }
+      rawItems = rawObj['events']
+    } else {
+      const single = { ...rawObj }
+      delete single['dryRun']
+      rawItems = [single]
+    }
+
+    const row = await this.getRow(id)
+    if (row.paused) {
+      throw new ProtocolError('E_FORBIDDEN', 'source is paused')
+    }
+    const monitoring = Monitoring.parse(row.monitoring)
+    const enabledTargets = monitoring.targets.filter((t) => t.enabled)
+    const targetById = new Map(monitoring.targets.map((t) => [t.id, t]))
+    const activeMap = new Map(enabledTargets.map((t) => [t.id, t.kind]))
+
+    const parseOccurredAt = (v: string | number | undefined): string => {
+      if (v === undefined) return new Date(now).toISOString()
+      if (typeof v === 'number') {
+        const ms = v > 1e12 ? Math.floor(v) : Math.floor(v * 1000)
+        if (!Number.isFinite(ms) || ms < 0 || ms > 253402300799000) {
+          throw new ProtocolError('E_VALIDATION', 'occurredAt timestamp out of range')
+        }
+        return new Date(ms).toISOString()
+      }
+      if (/^\d{9,16}$/.test(v)) {
+        const num = Number(v)
+        const ms = num > 1e12 ? Math.floor(num) : Math.floor(num * 1000)
+        if (!Number.isFinite(ms) || ms < 0 || ms > 253402300799000) {
+          throw new ProtocolError('E_VALIDATION', 'occurredAt timestamp out of range')
+        }
+        return new Date(ms).toISOString()
+      }
+      const ms = Date.parse(v)
+      if (!Number.isFinite(ms)) {
+        throw new ProtocolError('E_VALIDATION', 'invalid occurredAt timestamp', {
+          issues: [
+            {
+              path: 'occurredAt',
+              code: 'custom',
+              message: 'Use ISO-8601 (e.g. 2026-12-03T10:00:00+08:00), Unix seconds/ms, or omit to use server time.',
+            },
+          ],
+        })
+      }
+      return new Date(ms).toISOString()
+    }
+
+    const normalizedEvents: Array<{
+      externalId: string
+      occurredAt: string
+      kind: 'message' | 'email' | 'meeting' | 'note'
+      actor: string
+      conversation: string
+      title: string
+      text: string
+      subject: SourceSubject
+    }> = []
+    const discoveredMap = new Map<string, SourceSubject>()
+    const singleIdemKey =
+      rawItems.length === 1 &&
+      typeof opts?.idempotencyKey === 'string' &&
+      opts.idempotencyKey.trim().length > 0 &&
+      opts.idempotencyKey.trim().length <= 300
+        ? opts.idempotencyKey.trim()
+        : undefined
+
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const entry = rawItems[idx]
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new ProtocolError('E_VALIDATION', `event at index ${idx} must be a JSON object`)
+      }
+      const obj: Record<string, unknown> = { ...(entry as Record<string, unknown>) }
+      const move = (target: string, ...aliases: string[]) => {
+        for (const a of aliases) {
+          if (obj[a] !== undefined) {
+            if (obj[target] === undefined) obj[target] = obj[a]
+            delete obj[a]
+          }
+        }
+      }
+      move('text', 'content', 'body')
+      move('actor', 'sender')
+      move('conversation', 'channel', 'chat')
+      move('externalId', 'id')
+
+      const parsed = PushEventItem.safeParse(obj)
+      if (!parsed.success) {
+        throw new ProtocolError('E_VALIDATION', 'invalid push payload', {
+          issues: issuesOf(parsed.error) as unknown as JsonValue,
+          hint: 'Minimum payload: { "text": "message content" }. Optional fields: actor, conversation, title, kind, occurredAt, externalId, subject.',
+        })
+      }
+      const item = parsed.data
+
+      let subject: SourceSubject
+      if (item.subject || item.targetId) {
+        const sid = item.subject?.id ?? item.targetId!
+        const known = targetById.get(sid)
+        const skind = item.subject?.kind ?? known?.kind ?? 'feed'
+        const slabel = (
+          item.subject?.label ??
+          known?.label ??
+          (item.conversation.trim() || item.title.trim() || sid)
+        ).slice(0, 200)
+        subject = { id: sid, kind: skind, label: slabel }
+      } else if (monitoring.mode === 'selected') {
+        if (enabledTargets.length === 1) {
+          const only = enabledTargets[0]!
+          subject = { id: only.id, kind: only.kind, label: only.label }
+        } else {
+          throw new ProtocolError(
+            'E_VALIDATION',
+            'subject required when multiple monitoring targets are active',
+            {
+              issues: [
+                {
+                  path: 'subject',
+                  code: 'E_SUBJECT_REQUIRED',
+                  message: 'Specify `subject: { id, kind, label }` or `targetId` matching an enabled target.',
+                },
+              ],
+              validTargets: enabledTargets
+                .slice(0, 20)
+                .map((t) => ({ id: t.id, kind: t.kind, label: t.label })) as unknown as JsonValue,
+            },
+          )
+        }
+      } else {
+        const conv = item.conversation.trim()
+        const sid = conv ? `feed:${conv.slice(0, 120)}` : 'feed:default'
+        const slabel = (conv || row.name || 'Default').slice(0, 200)
+        subject = { id: sid, kind: 'feed', label: slabel }
+      }
+
+      if (!discoveredMap.has(subject.id)) {
+        discoveredMap.set(subject.id, subject)
+      }
+
+      normalizedEvents.push({
+        externalId: item.externalId ?? singleIdemKey ?? `push_${randomUUID()}`,
+        occurredAt: parseOccurredAt(item.occurredAt),
+        kind: item.kind,
+        actor: item.actor,
+        conversation: item.conversation || subject.label,
+        title: item.title,
+        text: item.text,
+        subject,
+      })
+    }
+
+    const discovered = [...discoveredMap.values()]
+    const eventIds = normalizedEvents.map((e) => e.externalId)
+
+    if (dryRun) {
+      let wouldAccept = 0
+      let wouldFilter = 0
+      for (const e of normalizedEvents) {
+        if (monitoring.mode === 'all' || activeMap.get(e.subject.id) === e.subject.kind) {
+          wouldAccept++
+        } else {
+          wouldFilter++
+        }
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        sourceId: id,
+        receivedAt: now,
+        monitoringMode: monitoring.mode,
+        wouldAccept,
+        wouldFilter,
+        eventIds,
+        discoveredSubjects: discovered.length,
+        resolvedSubjects: discovered,
+        ...(wouldFilter > 0
+          ? {
+              hint: 'One or more events would be filtered because their subject.id/kind is not enabled in monitoring.targets (mode="selected").',
+            }
+          : {}),
+      }
+    }
+
+    if (discovered.length > 0) {
+      await this.publishCatalog(id, { subjects: discovered }).catch(() => undefined)
+    }
+
+    const res = await this.ingest(id, { events: normalizedEvents })
+    return {
+      ok: true,
+      ...res,
+      eventIds,
+      discoveredSubjects: discovered.length,
+      ...(res.filtered > 0
+        ? {
+            hint: 'Some events were filtered because their subject is not enabled in monitoring.targets (mode="selected"). Newly seen subjects were added to the source directory so you can enable them in Sources → Monitoring targets.',
+          }
+        : {}),
+    }
   }
 
   async heartbeat(

@@ -3,14 +3,17 @@
  * acknowledged the message, before the device has opened an engine and before any turn event exists. Real events replace
  * these as soon as they arrive (the caller drops the pending state once the echoed user message is in the fold).
  */
-import { memo, useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { FileText } from 'lucide-react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { fetchAttachmentBlobUrl, isImageAttachment } from '../../lib/api/attachments'
 import { getHub } from '../../lib/api/hub'
+import { copyText } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
 import { cx } from '../../ui'
+import { Check, Copy } from '../../ui/icons'
 import { loadDraftBlob } from './draftBlobStore'
 import { PlainTextWithLinks } from './PlainTextWithLinks'
 
@@ -105,6 +108,44 @@ function OptimisticAttachmentChip({ a }: { a: UserAttachment }) {
   )
 }
 
+function OptimisticCopyButton({ text }: { text: string }) {
+  const { toast } = useStore()
+  const t = useT()
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => {
+    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+  }, [])
+
+  const onCopy = useCallback(() => {
+    void copyText(text).then((ok) => {
+      toast(t(ok ? 'cx.copied' : 'sources.copyFailed'))
+      if (!ok) return
+      setCopied(true)
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined
+        setCopied(false)
+      }, 1500)
+    })
+  }, [text, toast, t])
+
+  return (
+    <div className="cx-user-actions">
+      <button
+        type="button"
+        className={cx('cx-act', copied && 'is-copied')}
+        onClick={onCopy}
+        aria-label={t(copied ? 'cx.copied' : 'cx.copy')}
+        title={t(copied ? 'cx.copied' : 'cx.copy')}
+      >
+        {copied ? <Check size={15} aria-hidden /> : <Copy size={15} aria-hidden />}
+      </button>
+    </div>
+  )
+}
+
 /** Optimistic user bubble matching `UserMsg`'s exact class/margin contract so replacing it on echo causes 0px shift. */
 export const OptimisticBubble = memo(function OptimisticBubble({ text, attachments }: { text: string; attachments?: UserAttachment[] }) {
   return (
@@ -117,6 +158,7 @@ export const OptimisticBubble = memo(function OptimisticBubble({ text, attachmen
         ) : null}
         {text ? <PlainTextWithLinks text={text} /> : null}
       </UserMessageBubble>
+      {text ? <OptimisticCopyButton text={text} /> : null}
     </div>
   )
 })
@@ -135,6 +177,7 @@ export function OptimisticSend({ text, attachments, at, showHeader = true, showB
             ) : null}
             {text ? <PlainTextWithLinks text={text} /> : null}
           </UserMessageBubble>
+          {text ? <OptimisticCopyButton text={text} /> : null}
         </div>
       )}
       {showHeader && <PendingWorkHeader at={at} />}

@@ -7,7 +7,7 @@
  */
 import { Files, GitBranch, Maximize2, Minimize2, TerminalSquare, type LucideIcon } from 'lucide-react'
 import { Bot, Globe } from '../../ui/icons'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'
 import { useT } from '../../lib/i18n'
@@ -40,7 +40,7 @@ const ACTIVITIES: readonly ActivitySpec[] = [
   { id: 'browser', icon: Globe, labelKey: 'wb.tabs.browser', shortcut: '⌘T' },
 ]
 
-export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, fullscreenOverlay = false, go }: {
+export const Inspector = memo(function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, fullscreenOverlay = false, go }: {
   store: InspectorStore
   sessionId: string
   /** Optional alternate session id for remote PTY HTTP transport (defaults to `sessionId`). */
@@ -338,4 +338,4 @@ export function Inspector({ store, sessionId, terminalSessionId, sessionEngineRe
       </div>
     </aside>
   )
-}
+})

@@ -96,48 +96,50 @@ public class AnywhereWidgetPlugin extends Plugin {
 
     @PluginMethod
     public void syncSnapshot(PluginCall call) {
-        Context ctx = getContext();
-        JSObject configObj = call.getObject("config");
-        JSObject snapshotObj = call.getObject("snapshot");
-        JSObject hubObj = call.getObject("hub");
+        final Context app = getContext().getApplicationContext();
+        final String configJson = call.getObject("config") != null ? call.getObject("config").toString() : null;
+        final String snapshotJson = call.getObject("snapshot") != null ? call.getObject("snapshot").toString() : null;
+        final JSObject hubObj = call.getObject("hub");
+        final String hubUrl = hubObj != null ? hubObj.getString("url", "") : "";
+        final String hubToken = hubObj != null ? hubObj.getString("token", "") : "";
 
-        if (configObj != null) {
-            WidgetConfig cfg = WidgetConfig.fromJsonString(configObj.toString());
-            WidgetStore.saveConfig(ctx, cfg);
-        }
-        if (hubObj != null) {
-            String url = hubObj.getString("url", "");
-            String token = hubObj.getString("token", "");
-            if (url != null && !url.isEmpty() && token != null && !token.isEmpty()) {
-                WidgetStore.saveCredentials(ctx, url, token);
+        EXECUTOR.execute(() -> {
+            if (configJson != null) {
+                WidgetConfig cfg = WidgetConfig.fromJsonString(configJson);
+                WidgetStore.saveConfig(app, cfg);
             }
-        }
-        long syncedAt = System.currentTimeMillis();
-        if (snapshotObj != null) {
-            WidgetSnapshot snap = WidgetSnapshot.fromJsonString(snapshotObj.toString());
-            if (snap.generatedAt <= 0) snap.generatedAt = syncedAt;
-            syncedAt = snap.generatedAt;
-            WidgetStore.saveSnapshot(ctx, snap, "live".equals(snap.mode));
-        }
+            if (hubUrl != null && !hubUrl.isEmpty() && hubToken != null && !hubToken.isEmpty()) {
+                WidgetStore.saveCredentials(app, hubUrl, hubToken);
+            }
+            long syncedAt = System.currentTimeMillis();
+            if (snapshotJson != null) {
+                WidgetSnapshot snap = WidgetSnapshot.fromJsonString(snapshotJson);
+                if (snap.generatedAt <= 0) snap.generatedAt = syncedAt;
+                syncedAt = snap.generatedAt;
+                WidgetStore.saveSnapshot(app, snap, "live".equals(snap.mode));
+            }
 
-        BaseAnywhereWidgetProvider.refreshAllWidgets(ctx, false);
-        WidgetRefreshJobService.syncSchedule(ctx);
+            BaseAnywhereWidgetProvider.refreshAllWidgets(app, false);
+            WidgetRefreshJobService.syncSchedule(app);
 
-        JSObject res = new JSObject();
-        res.put("ok", true);
-        res.put("syncedAt", syncedAt);
-        call.resolve(res);
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("syncedAt", syncedAt);
+            call.resolve(res);
+        });
     }
 
     @PluginMethod
     public void clearCredentials(PluginCall call) {
-        Context ctx = getContext();
-        WidgetStore.clearCredentials(ctx);
-        BaseAnywhereWidgetProvider.refreshAllWidgets(ctx, false);
-        WidgetRefreshJobService.syncSchedule(ctx);
-        JSObject res = new JSObject();
-        res.put("ok", true);
-        call.resolve(res);
+        final Context app = getContext().getApplicationContext();
+        EXECUTOR.execute(() -> {
+            WidgetStore.clearCredentials(app);
+            BaseAnywhereWidgetProvider.refreshAllWidgets(app, false);
+            WidgetRefreshJobService.syncSchedule(app);
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            call.resolve(res);
+        });
     }
 
     @PluginMethod

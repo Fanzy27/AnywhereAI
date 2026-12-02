@@ -69,6 +69,13 @@ button {
   cursor: pointer;
 }
 
+::selection {
+  background: rgba(0, 122, 255, 0.14);
+}
+body[data-theme="dark"] ::selection {
+  background: rgba(64, 156, 255, 0.26);
+}
+
 .is-hidden {
   display: none !important;
 }
@@ -224,6 +231,7 @@ button {
   color: var(--text);
   line-height: 1.38;
   word-break: break-word;
+  user-select: text;
 }
 
 .item-snippet {
@@ -231,6 +239,7 @@ button {
   color: var(--text-2);
   line-height: 1.42;
   word-break: break-word;
+  user-select: text;
 }
 
 .item-meta {

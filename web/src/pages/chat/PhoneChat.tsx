@@ -8,7 +8,7 @@
  *  - PhonePush / PhoneConvBar / PhoneActionSheet: full-screen slide-in + edge-swipe back.
  * Desktop/tablet never render these.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, Cpu, Files, Folder, FolderPlus, Loader2 } from 'lucide-react'
 import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView, Session } from '../../data/types'
@@ -53,7 +53,7 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
 }
 
 /* ---------- list ---------- */
-export function PhoneChatList({
+export const PhoneChatList = memo(function PhoneChatList({
   agents,
   sessions,
   allSessions,
@@ -540,7 +540,7 @@ export function PhoneChatList({
       </ul>
     </nav>
   )
-}
+})
 
 /* ---------- pushed Level 2 project detail (<720px) ---------- */
 export function PhoneProjectDetail({

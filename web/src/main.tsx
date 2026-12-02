@@ -10,6 +10,7 @@ import './features/proposal.css'
 import { StoreProvider } from './lib/store'
 import { App } from './App'
 import { installBackButton, installChrome } from './lib/native'
+import { installGlobalCopyShortcut } from './lib/clipboard'
 import { applyAccent, applyFontSize, applyMobileInboxStyle, applySidebarStyle, getPrefs } from './pages/settings/prefs'
 applyFontSize(getPrefs().fontSize)
 applyAccent(getPrefs().accent)
@@ -17,5 +18,6 @@ applySidebarStyle(getPrefs().sidebarStyle)
 applyMobileInboxStyle(getPrefs().mobileInboxStyle)
 installChrome()   // window chrome (drag strip insets) before the first paint, so nothing shifts under the mouse
 installBackButton()
+installGlobalCopyShortcut()
 
 createRoot(document.getElementById('root')!).render(<StrictMode><StoreProvider><App /></StoreProvider></StrictMode>)

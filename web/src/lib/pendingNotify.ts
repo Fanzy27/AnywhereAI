@@ -24,6 +24,7 @@ import { inboxItemKey, useLiveInbox } from './api/inbox'
 import { installLiveIngest } from '../features/live/liveIngest'
 import { useExtractionInbox } from './api/extraction'
 import { syncProviderName, useCalendarSync } from './api/calendarSync'
+import { isReminderKeyRead } from '../features/notifications/reminderReadStore'
 import { extNotification, newExtractionItems, newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
 
 export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
@@ -72,11 +73,19 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
     const now = Date.now()
     seen.current ??= loadSeen()
     const fresh = newPendingItems(seen.current, inbox.data)
-    if (fresh.length > 0) {
-      const { title, body } = notificationFor(t, fresh)
-      void notifyNow(title, body)
+    const unreadFresh = fresh.filter((i) => !isReminderKeyRead(`inbox:${inboxItemKey(i)}`))
+    if (unreadFresh.length > 0) {
+      const { title, body } = notificationFor(t, unreadFresh)
+      const first = unreadFresh[0]!
+      const firstKey = `inbox:${inboxItemKey(first)}`
+      const tags = unreadFresh.flatMap((i) => [`inbox:${inboxItemKey(i)}`, `req:${i.requestId}`])
+      void notifyNow(title, body, {
+        hash: `#/inbox/${encodeURIComponent(inboxItemKey(first))}`,
+        key: firstKey,
+        tags,
+      })
     }
-    // Record only the requests we just announced (and prune); an answered request simply stops arriving.
+    // Record all newly observed requests so already-read items are also marked seen locally.
     if (fresh.length > 0) {
       const next = { ...seen.current, ...Object.fromEntries(fresh.map((i) => [inboxItemKey(i), now])) }
       seen.current = pruneSeen(next, now)
@@ -92,23 +101,44 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
     const freshConfs = (ext.data.confirmations ?? [])
       .filter((c) => seen.current![`ext:conf:${c.id}`] === undefined)
       .map((c) => ({
+        id: c.id,
         key: `ext:conf:${c.id}`,
         title: c.privacy === 'normal' ? (c.sessionTitle.trim() || t('inbox.live.untitled')) : t('inbox.extract.confirm.privateTitle'),
         label: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
       }))
     if (fresh.length === 0 && freshConfs.length === 0) return
-    if (fresh.length > 0) {
-      const { title, body } = extNotification(t, fresh)
-      void notifyNow(title, body)
+    const unreadFresh = fresh.filter((n) => !isReminderKeyRead(n.key))
+    const unreadConfs = freshConfs.filter((c) => !isReminderKeyRead(c.key))
+    if (unreadFresh.length > 0) {
+      const { title, body } = extNotification(t, unreadFresh)
+      const first = unreadFresh[0]!
+      const tags = unreadFresh.flatMap((n) => {
+        const list = [n.key]
+        if (n.entityId) {
+          if (n.kind === 'proposal') list.push(`prop:${n.entityId}`)
+          else if (n.kind === 'candidate') list.push(`cand:${n.entityId}`)
+          else list.push(`acc:${n.entityId}`, `ext:acc:${n.entityId}`)
+        }
+        return list
+      })
+      void notifyNow(title, body, {
+        hash: first.entityId ? `#/inbox/${encodeURIComponent(first.entityId)}` : '#/inbox',
+        key: first.key,
+        tags,
+      })
     }
-    if (freshConfs.length > 0) {
-      const first = freshConfs[0]!
-      const total = freshConfs.length
+    if (unreadConfs.length > 0) {
+      const first = unreadConfs[0]!
+      const total = unreadConfs.length
       const title = t('inbox.notify.ext.title')
       const body = total > 1
         ? t('inbox.notify.ext.more', { n: total, first: first.title || first.label })
         : t('inbox.notify.ext.body', { kind: first.label, title: first.title })
-      void notifyNow(title, body)
+      void notifyNow(title, body, {
+        hash: `#/inbox/${encodeURIComponent(first.id)}`,
+        key: first.key,
+        tags: unreadConfs.flatMap((c) => [c.key, `conf:${c.id}`]),
+      })
     }
     const keys = [...fresh.map((n) => n.key), ...freshConfs.map((n) => n.key)]
     seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(keys.map((k) => [k, now])) }, now)
@@ -121,14 +151,21 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
     seen.current ??= loadSeen()
     const unseen = calSync.conflicts.filter((c) => seen.current![`calsync:${c.id}`] === undefined)
     if (unseen.length === 0) return
-    const first = unseen[0]!
-    const firstTitle = first.remote.title || first.local.title || t('inbox.sync.kind')
-    const provider = first.connectionName || syncProviderName(first.provider, t)
-    const title = t('inbox.notify.sync.title')
-    const body = unseen.length > 1
-      ? t('inbox.notify.sync.more', { n: unseen.length, first: firstTitle })
-      : t('inbox.notify.sync.body', { title: firstTitle, provider })
-    void notifyNow(title, body)
+    const unreadUnseen = unseen.filter((c) => !isReminderKeyRead(`calsync:${c.id}`))
+    if (unreadUnseen.length > 0) {
+      const first = unreadUnseen[0]!
+      const firstTitle = first.remote.title || first.local.title || t('inbox.sync.kind')
+      const provider = first.connectionName || syncProviderName(first.provider, t)
+      const title = t('inbox.notify.sync.title')
+      const body = unreadUnseen.length > 1
+        ? t('inbox.notify.sync.more', { n: unreadUnseen.length, first: firstTitle })
+        : t('inbox.notify.sync.body', { title: firstTitle, provider })
+      void notifyNow(title, body, {
+        hash: `#/inbox/${encodeURIComponent(first.id)}`,
+        key: `calsync:${first.id}`,
+        tags: unreadUnseen.map((c) => `calsync:${c.id}`),
+      })
+    }
     seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(unseen.map((c) => [`calsync:${c.id}`, now])) }, now)
     saveSeen(seen.current)
   }, [live, calSync.loading, calSync.error, calSync.conflicts, t])

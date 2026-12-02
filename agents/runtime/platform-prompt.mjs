@@ -17,7 +17,7 @@
 import { normalizeProjectDocPath } from './project-bot-policy.mjs'
 import { BUILTIN_SKILL_INDEX } from './builtin-skills.mjs'
 
-export const PLATFORM_PROMPT_VERSION = '2026-12-02.4'
+export const PLATFORM_PROMPT_VERSION = '2026-12-03.1'
 export const PLATFORM_PROMPT_MARKER = `[Anywhere platform instructions ${PLATFORM_PROMPT_VERSION}]`
 
 const SAFE_BOT_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
@@ -389,7 +389,7 @@ ${inboxCardRules('  ')}
 - **跨设备 / 提醒 / 定时 / 条件自唤醒 / 信息源 / 起步包**：
   - 远端设备文件或工具 → \`device_list\` / \`device_call\`（本机优先用原生文件工具；控制设备有副作用，先确认）。
   - 一次性定时提醒 → \`reminder(action="create"|"list"|"cancel")\`；周期定时（\`schedule\`）与条件自唤醒（\`watcher\`）用法见下方按需技能。
-  - 外部消息查证与候选审核 → \`sources_list\` / \`source_query\` / \`candidates_pending\` / \`candidate_resolve\`。
+  - 外部消息查证、自定义接入与候选审核 → \`sources_list\` / \`source_query\` / \`custom_source\`（自定义接入详见按需技能 \`custom-source\`）/ \`candidates_pending\` / \`candidate_resolve\`。
   - 起步文档包恢复 → \`pack(action="list"|"diff"|"reset")\`（仅用户要求时，先 diff 预演再 confirm）。
 - **内置技能索引（按需加载）**：
 ${BUILTIN_SKILL_INDEX.map((s) => `  - \`${s.name}\`：${s.summary}（用原生 \`skill\` 或 \`read $DSH_HOME/skills/${s.file}\` 加载）。`).join('\n')}

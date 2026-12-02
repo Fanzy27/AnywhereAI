@@ -56,13 +56,14 @@ test('Refined Hub MCP surface: exact per-role tool counts, zero removed tools, C
   try {
     const chiefTok = await pairAgentToken(env)
 
-    // 1. Chief sees exact 27 tools (< 40 KB schema) and ZERO worker-only or removed tools
+    // 1. Chief sees exact 28 tools (< 40 KB schema) and ZERO worker-only or removed tools
     const chiefTools = await mcpList(env, chiefTok)
     const chiefNames = chiefTools.map((t) => t.name)
-    assert.equal(chiefNames.length, 27)
+    assert.equal(chiefNames.length, 28)
     assert.ok(chiefNames.includes('todo_add'))
     assert.ok(chiefNames.includes('schedule'))
     assert.ok(chiefNames.includes('watcher'))
+    assert.ok(chiefNames.includes('custom_source'))
     assert.deepEqual([...chiefNames].sort(), [...CHIEF_TOOL_NAMES].sort())
     assert.ok(Buffer.byteLength(JSON.stringify(chiefTools), 'utf8') < 40_000, 'Chief MCP schema must stay under 40 KB')
 

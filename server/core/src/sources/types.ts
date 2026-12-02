@@ -127,6 +127,7 @@ const DYNAMIC_DISCOVERY_PROVIDERS = new Set<string>([
   'imap',
   'gmail_oauth',
   'outlook_oauth',
+  'external_bridge',
 ])
 
 export const CreateSource = z
@@ -199,6 +200,43 @@ export const EventInput = z
 export const EventBatch = z
   .object({ events: z.array(EventInput).min(1).max(500) })
   .strict()
+
+export const PushSubjectInput = z
+  .object({
+    id: z.string().trim().min(1).max(300),
+    kind: SubjectKind.optional(),
+    label: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict()
+
+export const PushEventItem = z
+  .object({
+    externalId: z.string().trim().min(1).max(300).optional(),
+    occurredAt: z
+      .union([z.string().trim().min(1).max(64), z.number().finite().positive()])
+      .optional(),
+    kind: z.enum(['message', 'email', 'meeting', 'note']).default('message'),
+    actor: z.string().max(300).default(''),
+    conversation: z.string().max(300).default(''),
+    title: z.string().max(500).default(''),
+    text: z.string().trim().min(1).max(100000),
+    subject: PushSubjectInput.optional(),
+    targetId: z.string().trim().min(1).max(300).optional(),
+  })
+  .strict()
+
+export const TestPushInput = z
+  .object({
+    text: z.string().trim().min(1).max(4000).optional(),
+    actor: z.string().max(200).optional(),
+    conversation: z.string().max(200).optional(),
+    title: z.string().max(200).optional(),
+    kind: z.enum(['message', 'email', 'meeting', 'note']).optional(),
+    subjectId: z.string().trim().min(1).max(300).optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .strict()
+  .default({})
 
 export const ImportInput = z.discriminatedUnion('format', [
   z

@@ -223,7 +223,7 @@
       const count = st.unreadCount || unreadItems.length
 
       if (prevMode !== 'popover') {
-        activeFilter = (unreadItems.length > 0 || allItems.length === 0) ? 'unread' : 'all'
+        activeFilter = 'unread'
       }
       prevMode = 'popover'
 

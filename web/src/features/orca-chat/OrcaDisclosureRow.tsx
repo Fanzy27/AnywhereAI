@@ -46,6 +46,12 @@ export const OrcaDisclosureRow = memo(function OrcaDisclosureRow({
     }
   }
 
+  const onHeaderClick = () => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return
+    onToggle()
+  }
+
   return (
     <div
       className={cx('orca-row', className)}
@@ -59,7 +65,7 @@ export const OrcaDisclosureRow = memo(function OrcaDisclosureRow({
         role={expandable ? 'button' : undefined}
         tabIndex={expandable ? 0 : undefined}
         aria-expanded={expandable ? open : undefined}
-        onClick={expandable ? onToggle : undefined}
+        onClick={expandable ? onHeaderClick : undefined}
         onKeyDown={onKeyDown}
       >
         <span className="orca-row-leading">{icon}</span>

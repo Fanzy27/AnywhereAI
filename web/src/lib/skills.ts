@@ -7,6 +7,7 @@ import customizeDocs from '../skills/customize-docs.md?raw'
 import docsStructure from '../skills/docs-structure.md?raw'
 import restorePack from '../skills/restore-pack.md?raw'
 import scheduledWake from '../skills/scheduled-wake.md?raw'
+import customSource from '../skills/custom-source.md?raw'
 
 export interface Skill {
   id: string
@@ -47,7 +48,7 @@ export function parseSkill(raw: string): Skill {
   }
 }
 
-export const SKILLS: Skill[] = [parseSkill(customizeDocs), parseSkill(docsStructure), parseSkill(restorePack), parseSkill(scheduledWake)]
+export const SKILLS: Skill[] = [parseSkill(customizeDocs), parseSkill(docsStructure), parseSkill(restorePack), parseSkill(scheduledWake), parseSkill(customSource)]
 export const skillById = (id: string) => SKILLS.find((s) => s.id === id)
 
 /** `/customize-docs 请把…` → { skill, rest } ; null when the text does not start with a known skill invocation. */

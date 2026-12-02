@@ -78,7 +78,7 @@ export const DS_BOT_ALL_BROWSER_TOOLS = new Set([
 ])
 
 /**
- * Canonical Hub MCP whitelist for Chief (built-in Super Agent, 27 tools).
+ * Canonical Hub MCP whitelist for Chief (built-in Super Agent, 28 tools).
  * Excludes worker-only tools (`project_escalate`, `candidate_write`, `window_skip`, `report_deliver`, `notify_anywhere`,
  * `source_window_get`, `source_windows_list`) and all deprecated/removed tools.
  */
@@ -104,6 +104,7 @@ export const CHIEF_MCP_TOOLS = new Set([
   'mcp__anywhere__project_status_update',
   'mcp__anywhere__sources_list',
   'mcp__anywhere__source_query',
+  'mcp__anywhere__custom_source',
   'mcp__anywhere__candidates_pending',
   'mcp__anywhere__candidate_resolve',
   'mcp__anywhere__reminder',

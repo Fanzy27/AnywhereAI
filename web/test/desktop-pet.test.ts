@@ -27,6 +27,12 @@ test('extractPetChatMessages filters transcript nodes down to user & assistant b
   assert.equal(msgs[0]?.attachments?.[0]?.name, 'err.png')
   assert.equal(msgs[1]?.role, 'agent')
   assert.equal(msgs[1]?.streaming, true)
+
+  const longMd = '# Summary\n\n' + '- item\n'.repeat(300)
+  const longMsgs = extractPetChatMessages([
+    { k: 'assistant', id: 'a_long', text: longMd, streaming: false, at: 30, turn: 2 },
+  ])
+  assert.equal(longMsgs[0]?.text.length, longMd.trim().length)
 })
 
 test('buildDesktopPetSnapshot prioritizes waiting approvals, chief messages, overdue todos, and quiet sleep (no agent-reply alerts)', () => {

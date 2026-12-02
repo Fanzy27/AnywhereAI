@@ -1,12 +1,15 @@
 /** Sources: configured connections on the left, monitoring & dual-placement connector settings on the right. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Cloud, Download, FileUp } from 'lucide-react'
-import { AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
+import { BookOpen, CheckCircle2, Cloud, Download, ExternalLink, FileUp, Send } from 'lucide-react'
+import { AiMark, AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useLiveMode } from '../../lib/api'
 import { getHub, useHub, hubKey } from '../../lib/api/hub'
 import { isApiError } from '../../lib/api/client'
+import { openLiveSession } from '../../features/live/useLive'
+import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import {
   sourcesApi,
   type DeviceSummary,
@@ -27,7 +30,18 @@ import { SourceSetup, KIND_ICONS } from './SourceSetup'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
 import { OAuthConnectCard } from './OAuthConnectCard'
-import { isInboxSubject, isMailSource, supportsAllMode } from './sourceGuidance'
+import {
+  buildQuickPushCurl,
+  buildQuickPushNode,
+  buildQuickPushPython,
+  buildSourceConfigJson,
+  buildWeflowCliCommand,
+  customSourcesDocUrl,
+  isBridgeSource,
+  isInboxSubject,
+  isMailSource,
+  supportsAllMode,
+} from './sourceGuidance'
 import './sources.css'
 
 function oauthProviderForSource(source: InfoSource): OAuthProviderId | null {
@@ -64,7 +78,9 @@ const imported = (t: TFn, r: ImportResult) =>
 export default function Sources({ param, go }: PageProps) {
   const t = useT()
   const hub = useHub()
-  const { toast } = useStore()
+  const live = useLiveMode()
+  const { toast, agents, sessions } = useStore()
+  const askingRef = useRef(false)
   const [sources, setSources] = useState<InfoSource[]>([])
   const [loading, setLoading] = useState(false)
   const [ready, setReady] = useState(false)
@@ -145,6 +161,40 @@ export default function Sources({ param, go }: PageProps) {
     setOpenId(param)
     setPanel('details')
   }, [param])
+
+  const askChief = useCallback(async (prompt: string) => {
+    if (!live) {
+      prefillDraft(CHIEF_SESSION, prompt)
+      go('chat', CHIEF_SESSION)
+      return
+    }
+    const superAgent = agents.find((a) => a.kind === 'super')
+    const chiefSession = superAgent
+      ? sessions
+          .filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
+          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      : undefined
+    if (chiefSession) {
+      prefillDraft(chiefSession.id, prompt)
+      go('chat', chiefSession.id)
+      return
+    }
+    if (superAgent?.deviceId && !askingRef.current) {
+      askingRef.current = true
+      try {
+        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id })
+        prefillDraft(opened.id, prompt)
+        go('chat', opened.id)
+        return
+      } catch {
+        // Fall through to agent/CHIEF_SESSION routing if opening fails
+      } finally {
+        askingRef.current = false
+      }
+    }
+    prefillDraft(CHIEF_SESSION, prompt)
+    go('chat', superAgent?.id ?? CHIEF_SESSION)
+  }, [live, agents, sessions, go])
 
   const selected = sources.find((s) => s.id === openId)
   const showCatalog = panel === 'catalog'
@@ -246,6 +296,7 @@ export default function Sources({ param, go }: PageProps) {
             key={hubKey(hub)}
             sources={sources}
             onCancel={openId ? () => setPanel('details') : undefined}
+            onAskChief={(prompt) => void askChief(prompt)}
             onCreated={async (source, token, results) => {
               if (getHub() !== hub) return
               await refresh(true)
@@ -253,7 +304,7 @@ export default function Sources({ param, go }: PageProps) {
               setOpenId(source.id)
               setPanel('details')
               go('sources', source.id)
-              if (source.connectionMode === 'bridge') {
+              if (source.connectionMode === 'bridge' || source.placement === 'bridge') {
                 setCredential({ source, token })
               }
               if (results) {
@@ -268,6 +319,7 @@ export default function Sources({ param, go }: PageProps) {
             key={hubKey(hub) + ':' + selected.id}
             source={selected}
             go={go}
+            onAskChief={(prompt) => void askChief(prompt)}
             onChanged={() => refresh(true)}
             onCredential={(token) => setCredential({ source: selected, token })}
             onDeleted={async () => {
@@ -295,12 +347,14 @@ export default function Sources({ param, go }: PageProps) {
 function SourceDetails({
   source,
   go,
+  onAskChief,
   onChanged,
   onCredential,
   onDeleted,
 }: {
   source: InfoSource
   go: PageProps['go']
+  onAskChief(prompt: string): void
   onChanged(): Promise<void>
   onCredential(token: string): void
   onDeleted(): Promise<void>
@@ -315,6 +369,8 @@ function SourceDetails({
   const [targets, setTargets] = useState(source.monitoring?.targets ?? [])
   const [busy, setBusy] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [testingPush, setTestingPush] = useState(false)
+  const [testPushResult, setTestPushResult] = useState<{ ok: boolean; text: string } | null>(null)
   const [error, setError] = useState('')
   const [catalog, setCatalog] = useState<SourceSubject[]>([])
   const [events, setEvents] = useState<SourceEvent[]>([])
@@ -421,6 +477,36 @@ function SourceDetails({
 
   const canAllowAll = supportsAllMode(source.kind, source.provider)
   const isMail = isMailSource(source.kind, source.provider)
+  const isBridge = isBridgeSource(source.kind, source.provider, source.placement)
+
+  const sendTestPush = async () => {
+    if (testingPush || busy || source.paused) return
+    setTestingPush(true)
+    setTestPushResult(null)
+    setError('')
+    try {
+      const res = await sourcesApi.testPush(source.id)
+      if (!valid()) return
+      const accepted = res.accepted ?? 0
+      const filtered = res.filtered ?? 0
+      const msg =
+        accepted > 0
+          ? t('sources.custom.testPushOk', { n: accepted })
+          : t('sources.custom.testPushFiltered', { f: filtered })
+      setTestPushResult({ ok: accepted > 0, text: msg })
+      toast(msg, { tone: accepted > 0 ? 'ok' : undefined })
+      await loadCatalog()
+      await loadEvents()
+      await onChanged()
+    } catch (e) {
+      if (valid()) {
+        const code = errorCode(e)
+        setTestPushResult({ ok: false, text: t('sources.error', { code }) })
+      }
+    } finally {
+      if (alive.current) setTestingPush(false)
+    }
+  }
 
   const saveTargets = async () =>
     run(async () => {
@@ -660,7 +746,9 @@ function SourceDetails({
           <p className="muted">
             {isMail && monitorMode === 'all'
               ? t('sources.simple.allowAllMailSub')
-              : t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
+              : isBridge && monitorMode === 'all'
+                ? t('sources.custom.allowAllSub')
+                : t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
           </p>
           {!canAllowAll && source.monitoring?.mode === 'all' && (
             <div className="sources-warning">{t('sources.legacyScope')}</div>
@@ -689,14 +777,25 @@ function SourceDetails({
                   }}
                 />
                 <span>
-                  <strong>{t(isMail ? 'sources.simple.allowAllMail' : 'sources.simple.allowAllDynamic')}</strong>
+                  <strong>
+                    {t(
+                      isMail
+                        ? 'sources.simple.allowAllMail'
+                        : isBridge
+                          ? 'sources.custom.allowAll'
+                          : 'sources.simple.allowAllDynamic',
+                    )}
+                  </strong>
                   {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
+                  {isBridge && <small>{t('sources.custom.allowAllSub')}</small>}
                 </span>
               </label>
             )}
 
             {isMail && monitorMode === 'all' ? (
               <div className="sources-hint-box">{t('sources.simple.allowAllMailActive')}</div>
+            ) : isBridge && monitorMode === 'all' ? (
+              <div className="sources-hint-box">{t('sources.custom.allowAllActive')}</div>
             ) : (
               <>
                 <TargetEditor
@@ -852,19 +951,126 @@ function SourceDetails({
           )}
 
           <div className="sources-protocol">
-            <h3>{t('sources.protocolTitle')}</h3>
-            <p>{t('sources.protocolHint')}</p>
-            <code>GET /api/v1/ingest/config</code>
-            <code>POST /api/v1/ingest/catalog</code>
-            <code>POST /api/v1/ingest/events</code>
-            <code>POST /api/v1/ingest/import</code>
-            <code>POST /api/v1/ingest/heartbeat</code>
-            <p>{t('sources.tokenScope')}</p>
-            <Button onClick={() => setRotate(true)} disabled={busy}>
-              {t('sources.configureBridge')}
-            </Button>
+            <div className="sources-protocol-head">
+              <div>
+                <h3>{t('sources.protocolTitle')}</h3>
+                <p>{t('sources.custom.quickPushSub')}</p>
+              </div>
+              <div className="sources-custom-callout-actions">
+                <a
+                  className="sources-guide-link"
+                  href={customSourcesDocUrl(lang)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <BookOpen size={13} aria-hidden />
+                  <span>{t('sources.custom.docsBtn')}</span>
+                  <ExternalLink size={12} aria-hidden />
+                </a>
+                <Button
+                  variant="ghost"
+                  icon={AiMark}
+                  onClick={() => onAskChief(t('sources.custom.askChiefSource', { name: source.name }))}
+                >
+                  {t('sources.custom.askChiefBridgeBtn')}
+                </Button>
+              </div>
+            </div>
+
+            <div className="sources-snippet-block">
+              <div className="sources-snippet-bar">
+                <strong>{t('sources.custom.quickPushTitle')}</strong>
+                <Button
+                  variant="ghost"
+                  icon={Copy}
+                  onClick={() => {
+                    const snippet = buildQuickPushCurl({
+                      hubUrl: hub?.url || location.origin,
+                      token: '<SOURCE_TOKEN>',
+                      lang,
+                      sampleSubjectId:
+                        source.monitoring?.mode === 'selected'
+                          ? source.monitoring.targets.find((x) => x.enabled)?.id
+                          : undefined,
+                    })
+                    void copyText(snippet).then((ok) =>
+                      toast(t(ok ? 'sources.copied' : 'sources.copyFailed')),
+                    )
+                  }}
+                >
+                  {t('sources.custom.copySnippet')}
+                </Button>
+              </div>
+              <pre className="sources-token">
+                {buildQuickPushCurl({
+                  hubUrl: hub?.url || location.origin,
+                  token: '<SOURCE_TOKEN>',
+                  lang,
+                  sampleSubjectId:
+                    source.monitoring?.mode === 'selected'
+                      ? source.monitoring.targets.find((x) => x.enabled)?.id
+                      : undefined,
+                })}
+              </pre>
+            </div>
+
+            <div className="sources-actions">
+              <Button
+                variant="secondary"
+                icon={Send}
+                disabled={busy || testingPush || source.paused}
+                onClick={() => void sendTestPush()}
+              >
+                {testingPush ? t('sources.custom.testPushing') : t('sources.custom.testPushBtn')}
+              </Button>
+              <Button variant="primary" onClick={() => setRotate(true)} disabled={busy}>
+                {t('sources.configureBridge')}
+              </Button>
+            </div>
+
+            {testPushResult && (
+              <div
+                className={cx('sources-test-banner', testPushResult.ok ? 'is-ok' : 'is-err')}
+                role="status"
+              >
+                {testPushResult.ok && <CheckCircle2 size={16} />}
+                <span>{testPushResult.text}</span>
+              </div>
+            )}
+
+            <p className="sources-calm-note">{t('sources.tokenScope')}</p>
+
+            <details className="sources-collapse" open={isBridge}>
+              <summary>{t('sources.custom.endpointsTitle')}</summary>
+              <dl className="sources-endpoint-list">
+                <div>
+                  <dt><code>POST /api/v1/ingest/push</code></dt>
+                  <dd>{t('sources.custom.ep.push')}</dd>
+                </div>
+                <div>
+                  <dt><code>POST /api/v1/ingest/events</code></dt>
+                  <dd>{t('sources.custom.ep.events')}</dd>
+                </div>
+                <div>
+                  <dt><code>POST /api/v1/ingest/catalog</code></dt>
+                  <dd>{t('sources.custom.ep.catalog')}</dd>
+                </div>
+                <div>
+                  <dt><code>GET /api/v1/ingest/config</code></dt>
+                  <dd>{t('sources.custom.ep.config')}</dd>
+                </div>
+                <div>
+                  <dt><code>POST /api/v1/ingest/import</code></dt>
+                  <dd>{t('sources.custom.ep.import')}</dd>
+                </div>
+                <div>
+                  <dt><code>POST /api/v1/ingest/heartbeat</code></dt>
+                  <dd>{t('sources.custom.ep.heartbeat')}</dd>
+                </div>
+              </dl>
+            </details>
           </div>
-          <p>{t('sources.fileBridge')}</p>
+          <p className="sources-calm-note">{t('sources.fileBridge')}</p>
         </div>
       ) : tab === 'events' ? (
         <>
@@ -1091,22 +1297,33 @@ function CredentialDialog({
   onClose(): void
 }) {
   const t = useT()
+  const lang = useLang()
   const hub = useHub()
   const { toast } = useStore()
+  const [snippetTab, setSnippetTab] = useState<'curl' | 'config' | 'python' | 'node'>('curl')
+
   if (!value || !hub) return null
-  const config = JSON.stringify(
-    {
-      protocolVersion: '1',
-      hubUrl: hub.url || location.origin,
-      sourceId: value.source.id,
-      token: value.token,
-      format: value.source.kind === 'wechat' ? 'chatlab' : 'normalized',
-    },
-    null,
-    2,
-  )
-  const copy = () =>
-    void copyText(config).then((ok) => toast(t(ok ? 'sources.copied' : 'sources.copyFailed')))
+  const baseUrl = (hub.url || location.origin).replace(/\/+$/, '')
+  const sampleSubjectId =
+    value.source.monitoring?.mode === 'selected'
+      ? value.source.monitoring.targets.find((x) => x.enabled)?.id
+      : undefined
+  const config = buildSourceConfigJson({
+    hubUrl: baseUrl,
+    sourceId: value.source.id,
+    token: value.token,
+    kind: value.source.kind,
+  })
+  const snippets: Record<'curl' | 'config' | 'python' | 'node', string> = {
+    curl: buildQuickPushCurl({ hubUrl: baseUrl, token: value.token, lang, sampleSubjectId }),
+    config,
+    python: buildQuickPushPython({ hubUrl: baseUrl, token: value.token, lang }),
+    node: buildQuickPushNode({ hubUrl: baseUrl, token: value.token, lang }),
+  }
+  const activeSnippet = snippets[snippetTab]
+
+  const copyActive = () =>
+    void copyText(activeSnippet).then((ok) => toast(t(ok ? 'sources.copied' : 'sources.copyFailed')))
   const download = () => {
     const url = URL.createObjectURL(
       new Blob([config], { type: 'application/json' }),
@@ -1122,16 +1339,46 @@ function CredentialDialog({
       <div className="sources-credential">
         <p>{t('sources.connectorReadyHint')}</p>
         <dl>
-          <dt>{t('sources.receiver')}</dt>
-          <dd>{hub.url || location.origin}/api/v1/ingest/import</dd>
+          <dt>{t('sources.custom.primaryEndpoint')}</dt>
+          <dd><code>POST {baseUrl}/api/v1/ingest/push</code></dd>
           <dt>{t('sources.protocolTitle')}</dt>
-          <dd>anywhere.sources/1</dd>
+          <dd>
+            anywhere.sources/1 ·{' '}
+            <a
+              className="sources-guide-link"
+              href={customSourcesDocUrl(lang)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {t('sources.custom.docsBtn')} <ExternalLink size={12} aria-hidden />
+            </a>
+          </dd>
         </dl>
-        <p>{t('sources.tokenOnce')}</p>
-        <pre className="sources-token">{config}</pre>
+        <p className="sources-warn-note">{t('sources.tokenOnce')}</p>
+        <div className="sources-preset-strip" role="tablist" aria-label={t('sources.protocolTitle')}>
+          {(['curl', 'config', 'python', 'node'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={snippetTab === k}
+              className={cx('sources-preset-btn', snippetTab === k && 'active')}
+              onClick={() => setSnippetTab(k)}
+            >
+              {t('sources.custom.tab.' + k)}
+            </button>
+          ))}
+        </div>
+        <pre className="sources-token">{activeSnippet}</pre>
+        {(snippetTab === 'config' || value.source.kind === 'wechat') && (
+          <div className="sources-weflow-cli-hint">
+            <p className="sources-calm-note">{t('sources.custom.weflowHint')}</p>
+            <code className="sources-cmd">{buildWeflowCliCommand()}</code>
+          </div>
+        )}
         <div className="sources-actions">
-          <Button icon={Copy} onClick={copy}>
-            {t('sources.copyConfig')}
+          <Button icon={Copy} onClick={copyActive}>
+            {snippetTab === 'config' ? t('sources.copyConfig') : t('sources.custom.copySnippet')}
           </Button>
           <Button icon={Download} onClick={download}>
             {t('sources.downloadConfig')}
@@ -1140,8 +1387,8 @@ function CredentialDialog({
             {t('common.done')}
           </Button>
         </div>
-        <p>{t('sources.configSecret')}</p>
-        <p>{t('sources.tokenScope')}</p>
+        <p className="sources-calm-note">{t('sources.configSecret')}</p>
+        <p className="sources-calm-note">{t('sources.tokenScope')}</p>
       </div>
     </Overlay>
   )

@@ -81,7 +81,8 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "AnywhereAI uses the microphone for local on-device voice input in chat."
+        "NSMicrophoneUsageDescription": "AnywhereAI uses the microphone for local on-device voice input in chat.",
+        "NSScreenCaptureUsageDescription": "AnywhereAI uses screen capture so you can snip regions directly from the desktop pet."
       }
     },
     "win": {

@@ -123,7 +123,7 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .list-row .sub { font-size: var(--fs-xs); color: var(--text-2); }
 
 /* ---------- Checkbox ---------- */
-.check { width: 16px; height: 16px; border-radius: 5px; border: 1.4px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; flex: none; color: transparent; transition: all var(--t-micro); background: var(--surface-input); position: relative; }
+.check { width: 16px; height: 16px; border-radius: 5px; border: 1.4px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; flex: none; color: transparent; transition: background-color var(--t-micro), border-color var(--t-micro), color var(--t-micro); background: var(--surface-input); position: relative; }
 .check::before { content: ""; position: absolute; inset: -12px; }
 .check:hover { border-color: var(--text-2); }
 .check[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }

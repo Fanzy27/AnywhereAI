@@ -17,6 +17,7 @@ import { isApiError } from '../../lib/api/client'
 import { getHub } from '../../lib/api/hub'
 import { loadProtocol, type SessionEvent, type SessionMeta } from '../../lib/api/protocol'
 import { projectAll } from '../../lib/api/timeline'
+import { loadOlderWorkerHistory, loadWorkerSessionTrace } from '../../lib/api/workerHistory'
 import { EMPTY_TRANSCRIPT, foldEvents, type Transcript } from '../../lib/agentEvents'
 import {
   closeWorkerDrawer,
@@ -113,18 +114,18 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
       return
     }
     try {
-      const [proto, raw] = await Promise.all([
-        loadProtocol(),
-        hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/snapshot`, { query: { limit: 200 } }),
-      ])
+      const proto = protoRef.current ?? (await loadProtocol())
       if (reqId !== reqIdRef.current) return
       protoRef.current = proto
-      const parsed = proto.SnapshotResponseSchema.parse(raw)
-      rawEventsRef.current = parsed.events
-      firstSeqRef.current = parsed.events.length > 0 ? parsed.events[0]!.seq : null
-      setMeta(parsed.session)
-      setHasMore(parsed.hasMore === true)
-      setTranscript(foldSessionEvents(proto, parsed.events))
+      const trace = await loadWorkerSessionTrace(hubClient, proto, sessionId, {
+        isStale: () => reqId !== reqIdRef.current,
+      })
+      if (reqId !== reqIdRef.current) return
+      rawEventsRef.current = trace.events
+      firstSeqRef.current = trace.oldestSeq
+      setMeta(trace.session)
+      setHasMore(trace.hasMore)
+      setTranscript(foldSessionEvents(proto, trace.events))
     } catch (e) {
       if (reqId !== reqIdRef.current) return
       setIssue(classifyDrawerError(e))
@@ -134,7 +135,10 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   }, [])
 
   useEffect(() => {
-    if (!target) return
+    if (!target) {
+      reqIdRef.current++
+      return
+    }
     void loadSnapshot(target.sessionId)
   }, [target, loadSnapshot])
 
@@ -153,25 +157,32 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
   const loadOlder = useCallback(async () => {
     if (!target || loadingOlder || !hasMore || firstSeqRef.current === null) return
     const beforeSeq = firstSeqRef.current
+    const reqId = reqIdRef.current
+    const activeSid = target.sessionId
     setLoadingOlder(true)
     try {
       const proto = protoRef.current ?? (await loadProtocol())
+      if (reqId !== reqIdRef.current) return
       protoRef.current = proto
-      const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/history`, {
-        query: { beforeOrderSeq: beforeSeq, limit: 200 },
-      })
-      const parsed = proto.HistoryResponseSchema.parse(raw)
-      if (parsed.events.length > 0) {
-        const merged = [...parsed.events, ...rawEventsRef.current]
-        rawEventsRef.current = merged
-        firstSeqRef.current = merged[0]!.seq
-        setTranscript(foldSessionEvents(proto, merged))
+      const older = await loadOlderWorkerHistory(
+        hubClient,
+        proto,
+        activeSid,
+        rawEventsRef.current,
+        beforeSeq,
+        { isStale: () => reqId !== reqIdRef.current },
+      )
+      if (reqId !== reqIdRef.current) return
+      if (older.events.length !== rawEventsRef.current.length) {
+        rawEventsRef.current = older.events
+        setTranscript(foldSessionEvents(proto, older.events))
       }
-      setHasMore(parsed.hasMore === true)
+      firstSeqRef.current = older.oldestSeq
+      setHasMore(older.hasMore)
     } catch {
       // Non-fatal; user can retry scrolling up
     } finally {
-      setLoadingOlder(false)
+      if (reqId === reqIdRef.current) setLoadingOlder(false)
     }
   }, [target, loadingOlder, hasMore])
 
@@ -304,6 +315,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
                 </div>
               )}
               <OrcaTranscript
+                key={target.sessionId}
                 nodes={transcript.nodes}
                 turns={transcript.turns}
                 running={meta?.state === 'running'}
@@ -315,7 +327,7 @@ export function ReportWorkerDrawer({ go }: { go: PageProps['go'] }) {
                 loadingHistory={loadingOlder}
                 onLoadOlder={() => void loadOlder()}
                 empty={<div className="rw-state">{t('reports.drawer.empty')}</div>}
-                loading={<div className="rw-state">{t('common.loading')}</div>}
+                loading={null}
               />
             </>
           )}

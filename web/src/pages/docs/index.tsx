@@ -48,6 +48,7 @@ import { isHtmlDocPath, replaceHtmlTitle, stripHtmlToText } from './docMedia'
 import { TodoDetailSheet } from '../../features/todo-launch/TodoDetailSheet'
 import { TodoLaunchPopover } from '../../features/todo-launch/TodoLaunchPopover'
 import { useActivePage } from '../../lib/active'
+import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { applyNav, CORE_DIRS, navView, NAV_PATH } from '../../lib/navDoc'
 import { allFileRows, withBodyNodes, withFolderNodes } from '../../lib/allFiles'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
@@ -391,6 +392,8 @@ export default function Page({ param, go }: PageProps) {
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
+  const activelyViewingDoc = useDocActiveViewing(onActive, phone)
+  useReportViewedTarget('docs', activelyViewingDoc && curPath && !curIsFolder ? { kind: 'doc', docPath: curPath } : null)
 
   // On-demand fetch when deep-linking directly to a cross-project or newly created doc not yet in local cache,
   // surfacing explicit loading / forbidden / offline / not-found states instead of silently failing.

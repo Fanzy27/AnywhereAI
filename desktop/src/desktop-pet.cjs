@@ -18,6 +18,7 @@
  */
 const path = require('node:path')
 const fs = require('node:fs')
+const { fileURLToPath } = require('node:url')
 
 const VALID_DOCKS = new Set(['bottom', 'left', 'right', 'free'])
 const VALID_SCALES = new Set(['sm', 'md', 'lg'])
@@ -25,7 +26,7 @@ const VALID_MODES = new Set(['idle', 'alert', 'panel'])
 const SCALE_FACTORS = { sm: 0.86, md: 1.0, lg: 1.18 }
 
 const MAX_ATTACHMENTS = 4
-const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const MAX_ATTACHMENT_B64_CHARS = Math.ceil((MAX_ATTACHMENT_BYTES * 4) / 3) + 64
 
 const DEFAULT_PET_CONFIG = Object.freeze({
@@ -62,19 +63,40 @@ const MIME_BY_EXT = Object.freeze({
   '.gif': 'image/gif',
   '.bmp': 'image/bmp',
   '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.avif': 'image/avif',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain',
   '.md': 'text/markdown',
   '.markdown': 'text/markdown',
   '.json': 'application/json',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.xml': 'application/xml',
   '.csv': 'text/csv',
   '.log': 'text/plain',
   '.html': 'text/html',
+  '.htm': 'text/html',
   '.css': 'text/css',
   '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.cjs': 'text/javascript',
   '.ts': 'text/typescript',
   '.tsx': 'text/typescript',
+  '.jsx': 'text/javascript',
   '.py': 'text/x-python',
+  '.go': 'text/plain',
+  '.rs': 'text/plain',
+  '.java': 'text/plain',
+  '.c': 'text/plain',
+  '.cpp': 'text/plain',
+  '.h': 'text/plain',
+  '.swift': 'text/plain',
+  '.sh': 'text/x-shellscript',
+  '.sql': 'text/plain',
+  '.svg': 'image/svg+xml',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
@@ -357,7 +379,7 @@ function sanitizePetSnapshot(raw) {
   const chiefMessages = Array.isArray(s.chiefMessages) ? s.chiefMessages.slice(-10).map((m) => ({
     id: cutStr(m?.id, 160),
     role: m?.role === 'user' ? 'user' : 'agent',
-    text: cutStr(m?.text, 900),
+    text: cutStr(m?.text, 4200),
     streaming: Boolean(m?.streaming),
     at: typeof m?.at === 'number' && Number.isFinite(m.at) ? Math.round(m.at) : 0,
     attachments: Array.isArray(m?.attachments)
@@ -408,13 +430,27 @@ function sanitizeIncomingAttachments(rawList) {
     if (!/^[A-Za-z0-9+/=\s]+$/.test(dataBase64)) continue
     const name = cutStr(item.name, 160).trim() || 'attachment'
     const mediaType = cutStr(item.mediaType, 100).trim() || inferMimeFromName(name)
-    const kind = item.kind === 'image' || mediaType.startsWith('image/') ? 'image' : 'file'
+    const kind = mediaType === 'image/svg+xml'
+      ? 'file'
+      : (item.kind === 'image' || mediaType.startsWith('image/') ? 'image' : 'file')
     const size = typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0
       ? Math.min(MAX_ATTACHMENT_BYTES, Math.round(item.size))
       : Math.round((dataBase64.length * 3) / 4)
     out.push({ name, kind, mediaType, size, dataBase64 })
   }
   return out
+}
+
+function sanitizeSafeExternalUrl(raw) {
+  const s = cutStr(raw, 2048).trim()
+  if (!s || /[\x00-\x1f\s]/.test(s)) return ''
+  try {
+    const u = new URL(s)
+    if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') {
+      return u.href
+    }
+  } catch { /* invalid URL */ }
+  return ''
 }
 
 function sanitizePetAction(raw) {
@@ -471,6 +507,10 @@ function sanitizePetAction(raw) {
       const hash = cutStr(raw.hash, 480)
       return /^#\/[^\s\x00-\x1f]{0,460}$/.test(hash) ? { type, reqId, hash } : null
     }
+    case 'openExternal': {
+      const url = sanitizeSafeExternalUrl(raw.url)
+      return url ? { type, reqId, url } : null
+    }
     case 'openCapture':
     case 'openMain':
     case 'hidePet':
@@ -481,34 +521,328 @@ function sanitizePetAction(raw) {
   }
 }
 
-function readLocalFilesSafe(filePaths) {
-  const files = []
-  let skippedTooLarge = 0
-  for (const rawFp of Array.isArray(filePaths) ? filePaths.slice(0, MAX_ATTACHMENTS) : []) {
-    if (typeof rawFp !== 'string' || !rawFp || !path.isAbsolute(rawFp)) continue
+function decodeXmlEntities(s) {
+  return String(s || '').replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);/gi, (_m, ent) => {
+    const low = ent.toLowerCase()
+    if (low === 'amp') return '&'
+    if (low === 'lt') return '<'
+    if (low === 'gt') return '>'
+    if (low === 'quot') return '"'
+    if (low === 'apos') return "'"
+    if (low.startsWith('#x')) {
+      const cp = parseInt(low.slice(2), 16)
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : ''
+    }
+    if (low.startsWith('#')) {
+      const cp = parseInt(low.slice(1), 10)
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : ''
+    }
+    return ''
+  })
+}
+
+function decodeFileUriToPath(raw) {
+  if (typeof raw !== 'string') return ''
+  const s = raw.replace(/\0+$/g, '').trim()
+  if (!s) return ''
+  if (path.isAbsolute(s)) return s
+  if (!/^file:\/\//i.test(s)) return ''
+  // Ignore macOS unresolvable file-reference bookmark URLs (e.g. file:///.file/id=...)
+  if (/^file:\/\/\/\.file\/id=/i.test(s)) return ''
+  try {
+    const fp = fileURLToPath(s)
+    return path.isAbsolute(fp) ? fp : ''
+  } catch {
+    return ''
+  }
+}
+
+function parseMacFilenamesPlist(xmlText) {
+  const s = String(xmlText || '')
+  if (!s || !s.includes('<string>')) return []
+  const out = []
+  const re = /<string>([\s\S]*?)<\/string>/gi
+  let m
+  while ((m = re.exec(s)) !== null && out.length < MAX_ATTACHMENTS * 2) {
+    const decoded = decodeXmlEntities(m[1]).trim()
+    if (decoded && path.isAbsolute(decoded)) out.push(decoded)
+  }
+  return out
+}
+
+function extractPathsFromUriList(text) {
+  const out = []
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const t = line.trim()
+    if (!t || t.startsWith('#')) continue
+    const fp = decodeFileUriToPath(t)
+    if (fp) out.push(fp)
+  }
+  return out
+}
+
+function buildPreviewForImage(buf, mediaType, dataBase64, nativeImage) {
+  let width
+  let height
+  let previewDataUrl = ''
+  const inlineSafe = mediaType === 'image/png' || mediaType === 'image/jpeg' || mediaType === 'image/webp' || mediaType === 'image/gif'
+  if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
     try {
-      const stat = fs.statSync(rawFp)
-      if (!stat.isFile()) continue
+      const img = nativeImage.createFromBuffer(buf)
+      if (img && !img.isEmpty()) {
+        const sz = img.getSize()
+        if (sz && sz.width > 0 && sz.height > 0) {
+          width = sz.width
+          height = sz.height
+        }
+        if (!inlineSafe || buf.length > 4 * 1024 * 1024) {
+          const thumb = sz && sz.width > 180 ? img.resize({ width: 180 }) : img
+          previewDataUrl = thumb.toDataURL()
+        }
+      }
+    } catch { /* fallback below */ }
+  }
+  if (!previewDataUrl && inlineSafe && buf.length <= 4 * 1024 * 1024) {
+    previewDataUrl = `data:${mediaType};base64,${dataBase64}`
+  }
+  return { width, height, previewDataUrl }
+}
+
+function readLocalFilesSafe(filePaths, opts = {}) {
+  const nativeImage = opts.nativeImage || null
+  const files = []
+  const seen = new Set()
+  let skippedTooLarge = 0
+  let skippedNonFiles = 0
+  for (const rawEntry of Array.isArray(filePaths) ? filePaths : []) {
+    if (files.length >= MAX_ATTACHMENTS) break
+    const resolved = decodeFileUriToPath(rawEntry)
+    if (!resolved || seen.has(resolved)) continue
+    seen.add(resolved)
+    try {
+      const stat = fs.statSync(resolved)
+      if (!stat.isFile()) {
+        skippedNonFiles++
+        continue
+      }
       if (stat.size > MAX_ATTACHMENT_BYTES) {
         skippedTooLarge++
         continue
       }
-      const buf = fs.readFileSync(rawFp)
-      const name = path.basename(rawFp).slice(0, 160)
+      const buf = fs.readFileSync(resolved)
+      const name = path.basename(resolved).slice(0, 160)
       const mediaType = inferMimeFromName(name)
-      const kind = mediaType.startsWith('image/') ? 'image' : 'file'
+      const kind = mediaType === 'image/svg+xml'
+        ? 'file'
+        : (mediaType.startsWith('image/') ? 'image' : 'file')
       const dataBase64 = buf.toString('base64')
+      const imgMeta = kind === 'image' ? buildPreviewForImage(buf, mediaType, dataBase64, nativeImage) : {}
       files.push({
         name,
         kind,
         mediaType,
         size: buf.length,
         dataBase64,
-        ...(kind === 'image' && buf.length <= 4 * 1024 * 1024 ? { previewDataUrl: `data:${mediaType};base64,${dataBase64}` } : {}),
+        ...(imgMeta.previewDataUrl ? { previewDataUrl: imgMeta.previewDataUrl } : {}),
+        ...(imgMeta.width ? { width: imgMeta.width } : {}),
+        ...(imgMeta.height ? { height: imgMeta.height } : {}),
       })
     } catch { /* skip unreadable file */ }
   }
-  return { files, skippedTooLarge }
+  return { files, skippedTooLarge, skippedNonFiles }
+}
+
+function clipboardExtForMime(mime) {
+  if (mime === 'image/jpeg') return 'jpg'
+  if (mime === 'image/webp') return 'webp'
+  if (mime === 'image/gif') return 'gif'
+  return 'png'
+}
+
+function buildImageAttachmentFromBuffer(rawBuf, rawMime, nativeImage) {
+  if (!rawBuf || rawBuf.length === 0) return { attachment: null, skippedTooLarge: 0 }
+  let buf = rawBuf
+  let mediaType = rawMime
+  let width
+  let height
+  let img = null
+  const inlineNative = mediaType === 'image/png' || mediaType === 'image/jpeg' || mediaType === 'image/webp' || mediaType === 'image/gif'
+
+  if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
+    try {
+      img = nativeImage.createFromBuffer(rawBuf)
+      if (img && !img.isEmpty()) {
+        const sz = img.getSize()
+        if (sz && sz.width > 0 && sz.height > 0) {
+          width = sz.width
+          height = sz.height
+        }
+        if (!inlineNative) {
+          const png = img.toPNG()
+          if (png && png.length > 0) {
+            buf = png
+            mediaType = 'image/png'
+          }
+        }
+      }
+    } catch { /* keep raw buffer if valid */ }
+  }
+
+  if (buf.length > MAX_ATTACHMENT_BYTES && img && !img.isEmpty() && typeof img.toJPEG === 'function') {
+    try {
+      const jpg = img.toJPEG(88)
+      if (jpg && jpg.length > 0 && jpg.length <= MAX_ATTACHMENT_BYTES) {
+        buf = jpg
+        mediaType = 'image/jpeg'
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (buf.length > MAX_ATTACHMENT_BYTES) {
+    return { attachment: null, skippedTooLarge: 1 }
+  }
+  if (!mediaType.startsWith('image/')) mediaType = 'image/png'
+
+  const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '')
+  const ext = clipboardExtForMime(mediaType)
+  const dataBase64 = buf.toString('base64')
+  const preview = buildPreviewForImage(buf, mediaType, dataBase64, nativeImage)
+  return {
+    attachment: {
+      name: `screenshot-${stamp}.${ext}`,
+      kind: 'image',
+      mediaType,
+      size: buf.length,
+      dataBase64,
+      ...(preview.previewDataUrl ? { previewDataUrl: preview.previewDataUrl } : {}),
+      ...(width || preview.width ? { width: width || preview.width } : {}),
+      ...(height || preview.height ? { height: height || preview.height } : {}),
+    },
+    skippedTooLarge: 0,
+  }
+}
+
+async function readClipboardAttachments({ clipboard, nativeImage } = {}) {
+  if (!clipboard) return { files: [], skippedTooLarge: 0, skippedNonFiles: 0 }
+
+  // Modern Electron 44+ async W3C ClipboardItem[] API (`clipboard.read()`)
+  if (typeof clipboard.read === 'function') {
+    try {
+      const items = await clipboard.read()
+      if (Array.isArray(items) && items.length > 0) {
+        // Pass 1: Copied OS files take priority over Finder file-icon images on macOS!
+        const filePaths = []
+        for (const item of items) {
+          const types = Array.isArray(item?.types) ? item.types : []
+          const readBlobBuf = async (t) => {
+            try {
+              const blob = await item.getType(t)
+              if (blob && typeof blob.arrayBuffer === 'function') {
+                return Buffer.from(await blob.arrayBuffer())
+              }
+            } catch { /* ignore unreadable type */ }
+            return null
+          }
+
+          const plistType = types.find((t) => t === 'electron application/osclipboard;format="NSFilenamesPboardType"')
+          if (plistType) {
+            const b = await readBlobBuf(plistType)
+            if (b) filePaths.push(...parseMacFilenamesPlist(b.toString('utf8')))
+          }
+
+          const fileUrlType = types.find((t) => t === 'electron application/osclipboard;format="public.file-url"')
+          if (fileUrlType && filePaths.length === 0) {
+            const b = await readBlobBuf(fileUrlType)
+            if (b) {
+              const fp = decodeFileUriToPath(b.toString('utf8'))
+              if (fp) filePaths.push(fp)
+            }
+          }
+
+          const uriListType = types.find((t) => t === 'text/uri-list')
+          if (uriListType && filePaths.length === 0) {
+            const b = await readBlobBuf(uriListType)
+            if (b) filePaths.push(...extractPathsFromUriList(b.toString('utf8')))
+          }
+
+          const winFileType = types.find((t) => t === 'electron application/osclipboard;format="FileNameW"')
+          if (winFileType && filePaths.length === 0) {
+            const b = await readBlobBuf(winFileType)
+            if (b) {
+              const fp = b.toString('utf16le').replace(/\0+$/g, '').trim()
+              if (fp && path.isAbsolute(fp)) filePaths.push(fp)
+            }
+          }
+        }
+        if (filePaths.length > 0) {
+          return readLocalFilesSafe(filePaths, { nativeImage })
+        }
+
+        // Pass 2: Clipboard images (screenshots from Cmd+Ctrl+Shift+4, Snipaste, WeChat, browser copy image, etc.)
+        const imageTypeOrder = [
+          ['image/png', 'image/png'],
+          ['image/jpeg', 'image/jpeg'],
+          ['image/webp', 'image/webp'],
+          ['image/gif', 'image/gif'],
+          ['image/bmp', 'image/bmp'],
+          ['image/tiff', 'image/tiff'],
+          ['electron application/osclipboard;format="public.png"', 'image/png'],
+          ['electron application/osclipboard;format="public.tiff"', 'image/tiff'],
+        ]
+        const imageFiles = []
+        let skippedTooLarge = 0
+        for (const item of items) {
+          if (imageFiles.length >= MAX_ATTACHMENTS) break
+          const types = Array.isArray(item?.types) ? item.types : []
+          for (const [clipType, mime] of imageTypeOrder) {
+            if (!types.includes(clipType)) continue
+            try {
+              const blob = await item.getType(clipType)
+              if (!blob || typeof blob.arrayBuffer !== 'function') continue
+              const rawBuf = Buffer.from(await blob.arrayBuffer())
+              const built = buildImageAttachmentFromBuffer(rawBuf, mime, nativeImage)
+              skippedTooLarge += built.skippedTooLarge
+              if (built.attachment) {
+                imageFiles.push(built.attachment)
+                break
+              }
+            } catch { /* try next format */ }
+          }
+        }
+        if (imageFiles.length > 0 || skippedTooLarge > 0) {
+          return { files: imageFiles, skippedTooLarge, skippedNonFiles: 0 }
+        }
+      }
+    } catch { /* fall through to legacy fallback */ }
+  }
+
+  // Legacy Electron clipboard fallback (readBuffer / readImage)
+  try {
+    if (typeof clipboard.readBuffer === 'function') {
+      const plistBuf = clipboard.readBuffer('NSFilenamesPboardType')
+      if (plistBuf && plistBuf.length > 0) {
+        const paths = parseMacFilenamesPlist(plistBuf.toString('utf8'))
+        if (paths.length > 0) return readLocalFilesSafe(paths, { nativeImage })
+      }
+      const urlBuf = clipboard.readBuffer('public.file-url')
+      if (urlBuf && urlBuf.length > 0) {
+        const fp = decodeFileUriToPath(urlBuf.toString('utf8'))
+        if (fp) return readLocalFilesSafe([fp], { nativeImage })
+      }
+    }
+    if (typeof clipboard.readImage === 'function') {
+      const img = clipboard.readImage()
+      if (img && !img.isEmpty()) {
+        const png = img.toPNG()
+        const built = buildImageAttachmentFromBuffer(png, 'image/png', nativeImage)
+        if (built.attachment || built.skippedTooLarge > 0) {
+          return { files: built.attachment ? [built.attachment] : [], skippedTooLarge: built.skippedTooLarge, skippedNonFiles: 0 }
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  return { files: [], skippedTooLarge: 0, skippedNonFiles: 0 }
 }
 
 function createDesktopPetManager({
@@ -518,6 +852,11 @@ function createDesktopPetManager({
   ipcMain,
   dialog,
   desktopCapturer,
+  clipboard,
+  nativeImage,
+  systemPreferences,
+  shell,
+  openExternal,
   trusted,
   getMainWindow,
   showWindow,
@@ -562,6 +901,8 @@ function createDesktopPetManager({
   let isInteractive = true
   let capturingScreen = false
   let pickingFile = false
+  let keepPanelOpen = false
+  let panelFocusGraceUntil = 0
   let destroyingPet = false
   let cursorPollTimer = null
 
@@ -611,13 +952,19 @@ function createDesktopPetManager({
     } catch { /* ignore */ }
   }
 
-  // Main-process 32ms cursor-proximity poller: works even during macOS Finder NSDraggingSession!
+  // Main-process 32ms cursor-proximity poller: only runs in `alert` mode (transparent click-through card),
+  // so idle/panel modes incur zero continuous main-process polling overhead.
   function startCursorPoller() {
+    if (viewMode !== 'alert') {
+      stopCursorPoller()
+      return
+    }
     if (cursorPollTimer) return
     cursorPollTimer = setInterval(() => {
       if (!petWin || petWin.isDestroyed() || capturingScreen || destroyingPet) return
-      if (viewMode === 'idle' || viewMode === 'panel' || dragOffset) {
+      if (viewMode !== 'alert' || dragOffset) {
         setIgnoreMouse(false)
+        if (viewMode !== 'alert') stopCursorPoller()
         return
       }
       // In `alert` mode, flip interactive ON whenever cursor (or dragged Finder file) enters cat or alert card!
@@ -694,7 +1041,10 @@ function createDesktopPetManager({
       petWin.setBounds(layout.bounds, false)
     } catch { /* ignore */ }
     pinPetOnTop({ showIfHidden: !capturingScreen })
-    if (viewMode === 'idle' || viewMode === 'panel') {
+    if (viewMode === 'alert') {
+      startCursorPoller()
+    } else {
+      stopCursorPoller()
       setIgnoreMouse(false)
     }
     if (focus) {
@@ -752,6 +1102,7 @@ function createDesktopPetManager({
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
+        navigateOnDragDrop: false,
       },
     })
 
@@ -766,10 +1117,41 @@ function createDesktopPetManager({
     petWin.webContents.on('will-navigate', (e) => e.preventDefault())
     petWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
+    // Non-activating macOS `type: 'panel'` windows do not route Cmd+V/C/X/A/Z through the app menu bar.
+    // Intercept standard edit shortcuts here so Cmd+V pastes screenshots/copied files cleanly AND plain text pastes work!
+    petWin.webContents.on('before-input-event', (event, input) => {
+      if (!input || input.type !== 'keyDown' || input.alt) return
+      const mod = MAC ? (input.meta && !input.control) : (input.control && !input.meta)
+      if (!mod) return
+      const key = String(input.key || '').toLowerCase()
+      const code = String(input.code || '')
+      if (key === 'v' && !input.shift) {
+        event.preventDefault()
+        void handlePetPasteShortcut()
+      } else if ((key === 'c' || code === 'KeyC') && !input.shift) {
+        event.preventDefault()
+        try { petWin.webContents.copy() } catch { /* ignore */ }
+        try { petWin.webContents.send('aa:pet-win:copy-selection') } catch { /* ignore */ }
+      } else if (MAC && key === 'x' && !input.shift) {
+        event.preventDefault()
+        try { petWin.webContents.cut() } catch { /* ignore */ }
+      } else if (MAC && key === 'a' && !input.shift) {
+        event.preventDefault()
+        try { petWin.webContents.selectAll() } catch { /* ignore */ }
+      } else if (MAC && key === 'z') {
+        event.preventDefault()
+        try {
+          if (input.shift) petWin.webContents.redo()
+          else petWin.webContents.undo()
+        } catch { /* ignore */ }
+      }
+    })
+
     petWin.once('ready-to-show', () => {
       if (!petWin || petWin.isDestroyed() || !config.enabled) return
       pinPetOnTop({ showIfHidden: true })
-      startCursorPoller()
+      if (viewMode === 'alert') startCursorPoller()
+      else setIgnoreMouse(false)
       pushStateToPet()
       pushSnapshotToPet()
     })
@@ -789,9 +1171,10 @@ function createDesktopPetManager({
     })
 
     // Clicking outside an open Scheme A panel collapses the panel (NEVER collapses persistent `alert` cards,
-    // nor during region screenshot / OS file picker!).
+    // pinned panels, panels with pending unsent attachments, nor during region screenshot / OS file picker / post-drop focus handoff!).
     petWin.on('blur', () => {
-      if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile) return
+      if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile || keepPanelOpen) return
+      if (Date.now() < panelFocusGraceUntil) return
       viewMode = 'idle'
       applyLayout()
     })
@@ -801,11 +1184,30 @@ function createDesktopPetManager({
       petWin = null
       viewMode = 'idle'
       dragOffset = null
+      keepPanelOpen = false
+      panelFocusGraceUntil = 0
       isInteractive = true
     })
 
     petWin.loadFile(path.join(__dirname, 'pet', 'pet.html'))
     return petWin
+  }
+
+  async function handlePetPasteShortcut() {
+    if (!petWin || petWin.isDestroyed()) return
+    const res = await readClipboardAttachments({ clipboard, nativeImage })
+    if (!petWin || petWin.isDestroyed()) return
+    if (res.files.length > 0 || res.skippedTooLarge > 0 || res.skippedNonFiles > 0) {
+      panelFocusGraceUntil = Date.now() + 700
+      if (viewMode !== 'panel') {
+        viewMode = 'panel'
+        applyLayout({ focus: true })
+        setIgnoreMouse(false)
+      }
+      petWin.webContents.send('aa:pet-win:clipboard-files', res)
+      return
+    }
+    try { petWin.webContents.paste() } catch { /* ignore */ }
   }
 
   function destroyPetWindow() {
@@ -883,10 +1285,18 @@ function createDesktopPetManager({
         await new Promise((r) => setTimeout(r, 95))
       }
 
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: thumbW, height: thumbH },
-      })
+      let sources
+      try {
+        sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: thumbW, height: thumbH },
+        })
+      } catch {
+        const perm = MAC && typeof systemPreferences?.getMediaAccessStatus === 'function'
+          ? systemPreferences.getMediaAccessStatus('screen')
+          : 'granted'
+        return { ok: false, code: perm !== 'granted' ? 'E_PERMISSION' : 'E_CAPTURE_FAILED' }
+      }
       const chosen = sources.find((s) => String(s.display_id) === String(display.id)) || sources[0]
       if (!chosen || !chosen.thumbnail || chosen.thumbnail.isEmpty()) {
         return { ok: false, code: 'E_PERMISSION' }
@@ -920,23 +1330,26 @@ function createDesktopPetManager({
         const onDone = (ev, payload) => {
           if (!trustedSnip(ev)) return
           const dataUrl = typeof payload?.dataUrl === 'string' ? payload.dataUrl : ''
-          const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
-          if (!m || m[1].length > MAX_ATTACHMENT_B64_CHARS) {
+          const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
+          if (!m || m[2].length > MAX_ATTACHMENT_B64_CHARS) {
             finish({ ok: false, code: 'E_INVALID_IMAGE' })
             return
           }
+          const mediaType = m[1]
+          const b64 = m[2]
+          const ext = clipboardExtForMime(mediaType)
           const w = Math.max(1, Math.round(Number(payload?.width) || 0))
           const h = Math.max(1, Math.round(Number(payload?.height) || 0))
           const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '')
-          const name = `screenshot-${stamp}.png`
+          const name = `screenshot-${stamp}.${ext}`
           finish({
             ok: true,
             attachment: {
               name,
               kind: 'image',
-              mediaType: 'image/png',
-              size: Math.round((m[1].length * 3) / 4),
-              dataBase64: m[1],
+              mediaType,
+              size: Math.round((b64.length * 3) / 4),
+              dataBase64: b64,
               previewDataUrl: dataUrl,
               width: w,
               height: h,
@@ -988,10 +1401,14 @@ function createDesktopPetManager({
         snipWin.loadFile(path.join(__dirname, 'pet', 'snip.html'))
       })
     } catch {
-      return { ok: false, code: 'E_CAPTURE_FAILED' }
+      const perm = MAC && typeof systemPreferences?.getMediaAccessStatus === 'function'
+        ? systemPreferences.getMediaAccessStatus('screen')
+        : 'granted'
+      return { ok: false, code: perm !== 'granted' ? 'E_PERMISSION' : 'E_CAPTURE_FAILED' }
     } finally {
       capturingScreen = false
       if (wasVisible && petWin && !petWin.isDestroyed() && config.enabled) {
+        panelFocusGraceUntil = Date.now() + 700
         viewMode = 'panel'
         applyLayout({ focus: true })
         setIgnoreMouse(false)
@@ -1015,12 +1432,13 @@ function createDesktopPetManager({
       if (res.canceled || !Array.isArray(res.filePaths) || res.filePaths.length === 0) {
         return { ok: true, canceled: true, files: [] }
       }
-      const { files, skippedTooLarge } = readLocalFilesSafe(res.filePaths)
-      return { ok: true, files, skippedTooLarge }
+      const { files, skippedTooLarge, skippedNonFiles } = readLocalFilesSafe(res.filePaths, { nativeImage })
+      return { ok: true, files, skippedTooLarge, skippedNonFiles }
     } catch {
       return { ok: false, code: 'E_PICK_FAILED', files: [] }
     } finally {
       pickingFile = false
+      panelFocusGraceUntil = Date.now() + 700
       if (petWin && !petWin.isDestroyed() && viewMode === 'panel') {
         try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
       }
@@ -1074,11 +1492,19 @@ function createDesktopPetManager({
     setIgnoreMouse(!on)
   })
 
+  ipcMain.on('aa:pet-win:keep-open', (e, keep) => {
+    try { trustedPet(e) } catch { return }
+    keepPanelOpen = Boolean(keep)
+  })
+
   ipcMain.on('aa:pet-win:mode', (e, opts) => {
     try { trustedPet(e) } catch { return }
     const raw = opts?.mode === 'spotlight' ? 'panel' : opts?.mode
     const nextMode = VALID_MODES.has(raw) ? raw : 'idle'
     const wantFocus = Boolean(opts?.focus) && nextMode === 'panel'
+    if (nextMode === 'panel') {
+      panelFocusGraceUntil = Date.now() + 600
+    }
     if (nextMode !== viewMode) {
       viewMode = nextMode
       applyLayout({ focus: wantFocus })
@@ -1102,15 +1528,40 @@ function createDesktopPetManager({
     return runScreenCapture()
   })
 
+  ipcMain.on('aa:pet-win:open-screen-permissions', (e) => {
+    try { trustedPet(e) } catch { return }
+    if (MAC && shell && typeof shell.openExternal === 'function') {
+      try { void shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture') } catch { /* ignore */ }
+    }
+  })
+
   ipcMain.handle('aa:pet-win:pick-files', async (e) => {
     trustedPet(e)
     return runPickFiles()
   })
 
+  ipcMain.handle('aa:pet-win:read-clipboard', async (e) => {
+    trustedPet(e)
+    panelFocusGraceUntil = Date.now() + 600
+    const res = await readClipboardAttachments({ clipboard, nativeImage })
+    return {
+      ok: res.files.length > 0 || res.skippedTooLarge > 0 || res.skippedNonFiles > 0,
+      ...res,
+    }
+  })
+
+  ipcMain.on('aa:pet-win:copy-text', (e, text) => {
+    try { trustedPet(e) } catch { return }
+    if (typeof text === 'string' && text.length > 0 && text.length <= 2000000 && clipboard?.writeText) {
+      try { void clipboard.writeText(text) } catch { /* ignore */ }
+    }
+  })
+
   ipcMain.handle('aa:pet-win:read-dropped-files', (e, payload) => {
     trustedPet(e)
-    const { files, skippedTooLarge } = readLocalFilesSafe(payload?.paths)
-    return { ok: files.length > 0 || skippedTooLarge > 0, files, skippedTooLarge }
+    panelFocusGraceUntil = Date.now() + 800
+    const { files, skippedTooLarge, skippedNonFiles } = readLocalFilesSafe(payload?.paths, { nativeImage })
+    return { ok: files.length > 0 || skippedTooLarge > 0 || skippedNonFiles > 0, files, skippedTooLarge, skippedNonFiles }
   })
 
   ipcMain.on('aa:pet-win:drag-start', (e, pt) => {
@@ -1174,11 +1625,18 @@ function createDesktopPetManager({
     const action = sanitizePetAction(rawAction)
     if (!action) return
     if (action.type === 'navigate') {
-      if (viewMode === 'panel') {
+      if (viewMode === 'panel' && !keepPanelOpen) {
         viewMode = 'idle'
         applyLayout()
       }
       showWindow?.(action.hash)
+      return
+    }
+    if (action.type === 'openExternal') {
+      if (typeof openExternal === 'function') openExternal(action.url)
+      else if (shell && typeof shell.openExternal === 'function') {
+        try { void shell.openExternal(action.url) } catch { /* ignore */ }
+      }
       return
     }
     if (action.type === 'openMain') {
@@ -1261,5 +1719,10 @@ module.exports = {
   isCursorInPetZone,
   sanitizePetSnapshot,
   sanitizePetAction,
+  decodeFileUriToPath,
+  parseMacFilenamesPlist,
+  extractPathsFromUriList,
+  readLocalFilesSafe,
+  readClipboardAttachments,
   createDesktopPetManager,
 }

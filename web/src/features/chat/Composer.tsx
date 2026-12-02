@@ -249,31 +249,121 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const nativeMobile = nativePlatform() === 'ios' || nativePlatform() === 'android'
   const newlineOnEnter = shouldEnterInsertNewline({ phoneBreakpoint: phone, nativeMobile, coarseTouchOnly })
   const [optsOpen, setOptsOpen] = useState(false)
-  const { text, attachments } = draft
-  const draftRef = useRef(draft)
-  draftRef.current = draft
+  const { attachments } = draft
+  const sessionKey = sessionId ?? '__draft__'
+  const [localText, setLocalText] = useState(draft.text)
+  const lastSyncedTextRef = useRef(draft.text)
+  const prevSessionKeyRef = useRef(sessionKey)
+  const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const dirtyTextRef = useRef(false)
+  const onDraftRef = useRef(onDraft)
+  onDraftRef.current = onDraft
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
-  const sessionKey = sessionId ?? '__draft__'
   const sessionDraftsRef = useRef(new Map<string, { draft: Draft; onDraft: (d: Draft) => void }>())
-  sessionDraftsRef.current.set(sessionKey, { draft, onDraft })
+
+  const cancelPendingDraftFlush = () => {
+    if (draftFlushTimerRef.current !== null) {
+      clearTimeout(draftFlushTimerRef.current)
+      draftFlushTimerRef.current = null
+    }
+  }
+
+  // Keep localText isolated during typing so every keystroke doesn't re-render the entire ChatPage / Transcript / Sidebar.
+  // Flush any dirty text for the previous session immediately on session switch, and accept external draft resets/prefills.
+  const effectiveText = prevSessionKeyRef.current !== sessionKey
+    ? draft.text
+    : (draft.text !== lastSyncedTextRef.current ? draft.text : localText)
+  if (prevSessionKeyRef.current !== sessionKey) {
+    if (dirtyTextRef.current) {
+      const prevSnap = sessionDraftsRef.current.get(prevSessionKeyRef.current)
+      if (prevSnap) prevSnap.onDraft(prevSnap.draft)
+      dirtyTextRef.current = false
+    }
+    cancelPendingDraftFlush()
+    prevSessionKeyRef.current = sessionKey
+    lastSyncedTextRef.current = draft.text
+    if (localText !== draft.text) setLocalText(draft.text)
+  } else if (draft.text !== lastSyncedTextRef.current) {
+    cancelPendingDraftFlush()
+    dirtyTextRef.current = false
+    lastSyncedTextRef.current = draft.text
+    if (localText !== draft.text) setLocalText(draft.text)
+  }
+
+  const text = effectiveText
+  const draftRef = useRef<Draft>({ text, attachments })
+  draftRef.current = { text, attachments }
+  sessionDraftsRef.current.set(sessionKey, { draft: draftRef.current, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
   const ownedBlobUrls = useRef(new Set<string>())
   const uploadControllers = useRef(new Map<string, AbortController>())
   const isLiveUpload = liveUpload ?? Boolean(runtime)
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
+  const flushDraftNow = () => {
+    cancelPendingDraftFlush()
+    if (!dirtyTextRef.current) return
+    dirtyTextRef.current = false
+    const snap = draftRef.current
+    lastSyncedTextRef.current = snap.text
+    sessionDraftsRef.current.set(sessionKey, { draft: snap, onDraft: onDraftRef.current })
+    onDraftRef.current(snap)
+  }
   const commitDraft = (nextDraft: Draft) => {
+    cancelPendingDraftFlush()
+    dirtyTextRef.current = false
     draftRef.current = nextDraft
-    sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft })
-    onDraft(nextDraft)
+    lastSyncedTextRef.current = nextDraft.text
+    setLocalText(nextDraft.text)
+    sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft: onDraftRef.current })
+    onDraftRef.current(nextDraft)
+  }
+  const setTextLocal = (nextText: string) => {
+    const nextDraft: Draft = { ...draftRef.current, text: nextText }
+    draftRef.current = nextDraft
+    dirtyTextRef.current = true
+    setLocalText(nextText)
+    sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft: onDraftRef.current })
+    cancelPendingDraftFlush()
+    draftFlushTimerRef.current = setTimeout(flushDraftNow, 300)
   }
   const set = (p: Partial<Draft>) => commitDraft({ ...draftRef.current, ...p })
+  useEffect(() => {
+    const onPageHide = () => flushDraftNow()
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      flushDraftNow()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey])
   const planActive = runtime ? (planMode !== undefined ? planMode : modeId === 'plan') : prefs.plan
   const showPlanControl = runtime ? Boolean(supportsPlan || planActive) : cli
   const attachUnavailable = disabled || !!attachDisabled
   const attachReason = attachDisabled || (disabled ? t('cx.att.unavailableOffline') : undefined)
 
-  const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 152)}px` }
+  const lastHeightRef = useRef<string>('')
+  const prevTextLenRef = useRef(text.length)
+  const fit = () => {
+    const el = ta.current
+    if (!el) return
+    if (!el.value) {
+      if (lastHeightRef.current !== '') {
+        el.style.height = ''
+        lastHeightRef.current = ''
+      }
+      prevTextLenRef.current = 0
+      return
+    }
+    const shrank = el.value.length < prevTextLenRef.current
+    prevTextLenRef.current = el.value.length
+    if (shrank) el.style.height = 'auto'
+    const nextH = `${Math.min(el.scrollHeight, 152)}px`
+    if (nextH !== lastHeightRef.current || shrank) {
+      el.style.height = nextH
+      lastHeightRef.current = nextH
+    }
+  }
   useEffect(fit, [text])
   // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -1224,7 +1314,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
 
   const input = (
 <textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
-          onChange={(e) => set({ text: e.target.value })}
+          onChange={(e) => setTextLocal(e.target.value)}
+          onBlur={flushDraftNow}
           onPaste={(e) => {
             const files = extractFilesFromDataTransfer(e.clipboardData)
             if (files.length) {

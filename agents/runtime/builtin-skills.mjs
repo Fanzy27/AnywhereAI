@@ -16,6 +16,12 @@ export const BUILTIN_SKILL_INDEX = Object.freeze([
     whenToUse: '需创建周期定时或条件监控时按需加载',
     file: 'scheduled-wake/SKILL.md',
   }),
+  Object.freeze({
+    name: 'custom-source',
+    summary: '自定义信息源接入（Webhook/HTTP 极简推送、外部桥接脚本、WeFlow 独立桥与受限平台合规配置）',
+    whenToUse: '需帮用户配置或排查自定义信息源（如 WeFlow、企微、钉钉、iMessage、n8n、自写脚本）时按需加载',
+    file: 'custom-source/SKILL.md',
+  }),
 ])
 
 /** Read the full Markdown body of one built-in skill by name (returns undefined if unknown). */

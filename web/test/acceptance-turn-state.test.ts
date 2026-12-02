@@ -197,12 +197,14 @@ test('assistant update re-activates card with fresh unread reminder once and res
   assert.equal(feedUnread[0]?.acceptanceId, 'acc_flow')
   assert.deepEqual(feedUnread[0]?.target, { page: 'inbox', param: 'acc_flow' })
 
-  // Cross-device server readAt sync: Device B with empty localStorage readMap sees item as read!
+  // Cross-device server readAt sync: Device B with empty localStorage readMap sees item as read & suppresses OS notification!
+  const readExt = emptyExt([{ ...updatedCard, readAt: 31_000 }])
+  assert.equal(notifyMod.newExtractionItems({}, readExt).length, 0)
   const feedReadSynced = buildLiveReminderFeed({
     notifications: [],
     triggeredReminders: [],
     liveInbox: [],
-    extraction: emptyExt([{ ...updatedCard, readAt: 31_000 }]),
+    extraction: readExt,
     calendarConflicts: [],
     localNotices: [],
     readMap: {},

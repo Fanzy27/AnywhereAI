@@ -1,11 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
 import zhSources from '../src/i18n/zh/sources.ts'
 import enSources from '../src/i18n/en/sources.ts'
 import type { SourceKind } from '../src/lib/api/sources.ts'
 import {
+  buildQuickPushCurl,
+  buildQuickPushNode,
+  buildQuickPushPython,
+  buildSourceConfigJson,
+  buildWeflowCliCommand,
+  customSourcesDocUrl,
   detectImapPresetFromEmail,
   diagnoseConnectorError,
+  isBridgeSource,
   isInboxSubject,
   isMailSource,
   providerGuideSteps,
@@ -19,9 +29,15 @@ test('sourceGuidance detects email presets and defaults mail/bot sources to all-
   assert.equal(supportsAllMode('outlook', 'outlook_oauth'), true)
   assert.equal(supportsAllMode('wechat', 'wechat_clawbot'), true)
   assert.equal(supportsAllMode('telegram', 'telegram_bot'), true)
+  assert.equal(supportsAllMode('webhook', 'external_bridge'), true)
+  assert.equal(supportsAllMode('webhook'), true)
   assert.equal(supportsAllMode('wechat', 'wechat_weflow'), false)
   assert.equal(supportsAllMode('feishu', 'feishu_app'), false)
   assert.equal(supportsAllMode('slack', 'slack_oauth'), false)
+
+  assert.equal(isBridgeSource('webhook', 'external_bridge'), true)
+  assert.equal(isBridgeSource('wechat', 'external_bridge', 'bridge'), true)
+  assert.equal(isBridgeSource('email', 'gmail_oauth', 'cloud'), false)
 
   assert.equal(isMailSource('email', 'imap'), true)
   assert.equal(isMailSource('outlook', 'outlook_oauth'), true)
@@ -97,4 +113,61 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
   for (const k of diagKeys) {
     assert.ok(k && zh[k] && en[k], `missing diag key ${k}`)
   }
+})
+
+test('custom source guidance builds copy-ready snippets, GitHub doc URLs, complete i18n keys, and registers /custom-source web skill', () => {
+  const zh = zhSources as Record<string, string>
+  const en = enSources as Record<string, string>
+
+  assert.equal(customSourcesDocUrl('zh'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md')
+  assert.equal(customSourcesDocUrl('en'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.md')
+  assert.equal(customSourcesDocUrl('zh', 'weflow'), 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md#weflow')
+
+  const curlZh = buildQuickPushCurl({ hubUrl: 'https://hub.example.invalid/', token: 'aai_demo', lang: 'zh', sampleSubjectId: 'feed:ops' })
+  assert.ok(curlZh.includes('https://hub.example.invalid/api/v1/ingest/push'))
+  assert.ok(curlZh.includes('Authorization: Bearer aai_demo'))
+  assert.ok(curlZh.includes('"targetId":"feed:ops"'))
+
+  const pyEn = buildQuickPushPython({ hubUrl: 'https://hub.example.invalid', token: 'aai_demo', lang: 'en' })
+  assert.ok(pyEn.includes('/api/v1/ingest/push'))
+  assert.ok(pyEn.includes('Bearer aai_demo'))
+
+  const nodeZh = buildQuickPushNode({ hubUrl: 'https://hub.example.invalid', token: 'aai_demo', lang: 'zh' })
+  assert.ok(nodeZh.includes('/api/v1/ingest/push'))
+
+  const cfg = JSON.parse(buildSourceConfigJson({ hubUrl: 'https://hub.example.invalid/', sourceId: 'src_1', token: 'aai_demo', kind: 'wechat' }))
+  assert.equal(cfg.protocolVersion, '1')
+  assert.equal(cfg.hubUrl, 'https://hub.example.invalid')
+  assert.equal(cfg.format, 'chatlab')
+
+  assert.ok(buildWeflowCliCommand().includes('AA_SOURCE_CONFIG_FILE=./anywhereai-source.json'))
+  assert.ok(buildWeflowCliCommand().includes('bridges/weflow-bridge.mjs'))
+
+  // Ensure every placementHint and custom guidance key exists in both zh and en
+  for (const key of [
+    'sources.placementHint.cloud',
+    'sources.placementHint.local_device',
+    'sources.placementHint.bridge',
+    'sources.placementHint.manual',
+    'sources.custom.calloutTitle',
+    'sources.custom.calloutBody',
+    'sources.custom.docsBtn',
+    'sources.custom.askChiefBtn',
+    'sources.custom.allowAll',
+    'sources.custom.testPushBtn',
+    'sources.custom.ep.push',
+    'sources.custom.weflowCompliance',
+  ]) {
+    assert.ok(zh[key], `missing zh key ${key}`)
+    assert.ok(en[key], `missing en key ${key}`)
+  }
+
+  // Verify web skill file & registration
+  const here = dirname(fileURLToPath(import.meta.url))
+  const skillMd = readFileSync(join(here, '../src/skills/custom-source.md'), 'utf8')
+  assert.ok(skillMd.includes('id: custom-source'))
+  assert.ok(skillMd.includes('custom_source'))
+  assert.ok(skillMd.includes('WeFlow'))
+  const skillsTs = readFileSync(join(here, '../src/lib/skills.ts'), 'utf8')
+  assert.ok(skillsTs.includes('custom-source.md?raw'))
 })

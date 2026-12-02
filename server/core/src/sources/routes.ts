@@ -18,6 +18,7 @@ import {
   PreviewInput,
   CatalogInput,
   ConnectorTestInput,
+  TestPushInput,
 } from './types.ts'
 import { parseImport, previewChatLab } from './import.ts'
 
@@ -315,6 +316,35 @@ export async function registerSourceRoutes(
     return out
   })
 
+  app.post('/api/v1/sources/:id/test-push', async (req) => {
+    const p = await client(req, true)
+    const id = idOf(req)
+    const input = parse(TestPushInput, req.body ?? {})
+    const source = await service.get(id)
+    const firstEnabled = source.monitoring.targets.find((t) => t.enabled)
+    const targetId =
+      input.subjectId ??
+      (source.monitoring.mode === 'selected' && firstEnabled ? firstEnabled.id : undefined)
+    const out = await service.push(
+      id,
+      {
+        text: input.text ?? 'AnywhereAI 测试消息：自定义信息源链路已接通，可以开始正式推送。',
+        actor: input.actor ?? 'AnywhereAI 测试',
+        conversation: input.conversation ?? firstEnabled?.label ?? source.name,
+        ...(input.title ? { title: input.title } : {}),
+        kind: input.kind ?? 'message',
+        ...(targetId ? { targetId } : {}),
+      },
+      { dryRun: input.dryRun },
+    )
+    await hub.auth.audit(p, 'source.test_push', 'source', id, {
+      dryRun: Boolean(out.dryRun),
+      accepted: out.accepted ?? 0,
+      filtered: out.filtered ?? 0,
+    })
+    return out
+  })
+
   app.get('/api/v1/sources/:id/events', async (req) => {
     await client(req)
     const q = parse(
@@ -332,6 +362,15 @@ export async function registerSourceRoutes(
       req.query,
     )
     return service.events(idOf(req), q.before, q.limit)
+  })
+
+  app.post('/api/v1/ingest/push', async (req) => {
+    const sourceId = await sourceAuth(req)
+    const q = (req.query ?? {}) as Record<string, unknown>
+    const dryRun = q['dryRun'] === 'true' || q['dryRun'] === '1'
+    const rawIdem = req.headers['idempotency-key']
+    const idempotencyKey = typeof rawIdem === 'string' ? rawIdem : undefined
+    return service.push(sourceId, req.body, { dryRun, idempotencyKey })
   })
 
   app.post('/api/v1/ingest/events', async (req) =>

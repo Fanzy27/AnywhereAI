@@ -1489,6 +1489,12 @@
   min-height: 0;
   overflow: hidden;
 }
+.orca-pdf-shell .textLayer ::selection {
+  background: rgba(0, 122, 255, 0.16);
+}
+.orca-pdf-shell .textLayer br::selection {
+  background: transparent;
+}
 .orca-pdf-stage {
   position: relative;
   flex: 1;

@@ -67,5 +67,20 @@ export default defineConfig({
   plugins: [react(), pdfjsAssetsPlugin()],
   css: { postcss: { plugins: [createScopePdfjsCssPlugin()] } },
   resolve: { alias: { zod: fileURLToPath(new URL('./node_modules/zod', import.meta.url)) } },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('/react-dom/') || id.includes('/react/') || id.includes('/scheduler/')) return 'vendor-react'
+          if (id.includes('/lucide-react/')) return 'vendor-icons'
+          if (id.includes('/zod/')) return 'vendor-zod'
+          if (id.includes('/pdfjs-dist/')) return 'vendor-pdfjs'
+          if (id.includes('/@xterm/') || id.includes('/xterm/')) return 'vendor-terminal'
+          return undefined
+        },
+      },
+    },
+  },
   server: { port: 5180, fs: { allow: ['..'] }, ...(hub ? { proxy: { '/api': { target: hub, changeOrigin: false }, '/healthz': { target: hub } } } : {}) },
 })

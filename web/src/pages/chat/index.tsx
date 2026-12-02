@@ -9,7 +9,7 @@
  * Visual rules (DESIGN.md §5.1 de-noise): no bubbles for agent text, no icon plates, no boxes for informational
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { copyText } from '../../lib/clipboard'
 import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
@@ -83,6 +83,7 @@ import { baseName, type FileOpenRequest } from '../../features/inspector/model'
 import { browserAvailable } from '../../lib/browserNative'
 import { PhoneChatList, PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
 import { openFileKey, useInspector } from '../../features/inspector/useInspector'
+import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
 const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
@@ -182,13 +183,7 @@ export default function Page({ param, go }: PageProps) {
   // Live unread: a session finished since we last looked at it (synced via hub `lastReadAt`, with localStorage fallback).
   const [seenAt, setSeenAt] = useState<Record<string, number>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.session-seen.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const syncedReadRef = useRef<Record<string, number>>({})
-  const [docVisible, setDocVisible] = useState(() => (typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'))
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    const onVis = () => setDocVisible(document.visibilityState !== 'hidden')
-    document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
-  }, [])
+  const activelyViewing = useDocActiveViewing(activePage, phone)
   const markSeen = useCallback((id: string, atMs?: number) => {
     const stamp = Math.max(Date.now(), typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : 0)
     setSeenAt((current) => {
@@ -421,7 +416,7 @@ export default function Page({ param, go }: PageProps) {
   const baseMsgs = useMemo(() => (selected ? base(selected) : []), [base, selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   const selectedAgentId = selected?.agentId ?? (agents.some((a) => a.id === param) ? param : undefined)
   useEffect(() => {
-    if (!selected || !activePage || !docVisible) return
+    if (!selected || !activelyViewing) return
     const lastAtMs = new Date(selected.lastAt).getTime()
     markSeen(selected.id, Number.isFinite(lastAtMs) ? lastAtMs : undefined)
     if (!liveOn || selected.id === createdPending?.id) return
@@ -431,7 +426,18 @@ export default function Page({ param, go }: PageProps) {
     void markLiveSessionRead(selected.id, wm).then((meta) => {
       if (!meta && syncedReadRef.current[selected.id] === wm) delete syncedReadRef.current[selected.id]
     })
-  }, [selected, activePage, docVisible, liveOn, createdPending?.id, markSeen])
+  }, [selected, activelyViewing, liveOn, createdPending?.id, markSeen])
+  useReportViewedTarget(
+    'chat',
+    activelyViewing && selected && selected.id !== createdPending?.id
+      ? {
+          kind: 'session',
+          sessionId: selected.id,
+          isChief: selected.agentId === 'chief' || selAgent?.kind === 'super',
+          isBotSession: (selAgent ? isBot(selAgent) : false) || selAgent?.kind === 'super',
+        }
+      : null,
+  )
   const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
   /** `#/chat/new~<agent>`: an unsaved composer page; the session exists only after its first message. */
   const draftAgent = useMemo(() => {
@@ -716,8 +722,8 @@ export default function Page({ param, go }: PageProps) {
 
   const unreadMap = useMemo(() => {
     if (!liveOn) return runs.data.unread
-    return computeLiveUnreadMap(sessions, selected?.id, seenAt, activePage && docVisible)
-  }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt, activePage, docVisible])
+    return computeLiveUnreadMap(sessions, selected?.id, seenAt, activelyViewing)
+  }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt, activelyViewing])
 
   /** Phone list: one line of the latest message per session (demo data carries it; live rows use SessionMeta.lastPreview with sessionStore fallback, never for non-normal privacy). */
   const previews = useMemo(() => {
@@ -1311,7 +1317,7 @@ export default function Page({ param, go }: PageProps) {
 }
 
 /* ---------------- Compact Agent picker + Projects / Sessions list ---------------- */
-export function SessionList({
+export const SessionList = memo(function SessionList({
   agents,
   allAgents,
   devices: devicesProp,
@@ -1390,13 +1396,26 @@ export function SessionList({
   const [projMenuFor, setProjMenuFor] = useState<string | null>(null)
   const [renamingProjId, setRenamingProjId] = useState<string | null>(null)
   const [projEditText, setProjEditText] = useState('')
-  // The sidebar scrollbar is deliberately quiet: shown on hover or scroll, then faded out shortly after the pointer leaves.
-  const [scrollbarVisible, setScrollbarVisible] = useState(false)
+  // The sidebar scrollbar is deliberately quiet: shown via pure CSS `:hover` (zero React re-renders)
+  // and flashed via direct classList toggle on scroll, fading out shortly after scrolling stops.
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const scrollbarTimer = useRef<number | undefined>(undefined)
-  const showScrollbar = () => { window.clearTimeout(scrollbarTimer.current); setScrollbarVisible(true) }
-  const hideScrollbar = () => { window.clearTimeout(scrollbarTimer.current); scrollbarTimer.current = window.setTimeout(() => setScrollbarVisible(false), 800) }
-  const flashScrollbar = () => { showScrollbar(); hideScrollbar() }
-  useEffect(() => () => window.clearTimeout(scrollbarTimer.current), [])
+  const flashScrollbar = () => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    el.classList.add('is-scrollbar-visible')
+    window.clearTimeout(scrollbarTimer.current)
+    scrollbarTimer.current = window.setTimeout(() => { el.classList.remove('is-scrollbar-visible') }, 800)
+  }
+  const marqueeTimerRef = useRef<number | undefined>(undefined)
+  const marqueeRafRef = useRef<number | undefined>(undefined)
+  const hoverPrefetchTimerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => {
+    window.clearTimeout(scrollbarTimer.current)
+    window.clearTimeout(marqueeTimerRef.current)
+    if (marqueeRafRef.current !== undefined) cancelAnimationFrame(marqueeRafRef.current)
+    window.clearTimeout(hoverPrefetchTimerRef.current)
+  }, [])
   // View options (persisted): grouping (project / all / by agent) and which state of sessions to list.
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>(() => viewPref().group)
   const [filterMode, setFilterMode] = useState<SidebarFilterMode>(() => viewPref().filter)
@@ -1552,23 +1571,48 @@ export function SessionList({
   }
   // Agent rows still show the latest conversation of each agent; archived ones do not count.
   const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-  // DSH-style title marquee: only when the title actually overflows, measured per hover (no re-render, CSS var driven).
+  // DSH-style title marquee: delayed hover-intent + rAF measurement so fast pointer sweeps across
+  // sidebar rows cause zero layout thrashing and zero redundant DOM style mutations.
   const startMarquee = (row: HTMLElement) => {
-    const outer = row.querySelector<HTMLElement>('.chat-session-title')
-    const inner = row.querySelector<HTMLElement>('.chat-session-title-inner')
-    if (!outer || !inner) return
-    const distance = inner.scrollWidth - outer.clientWidth
-    if (distance <= 2) return
-    inner.style.setProperty('--maq-dist', `-${distance}px`)
-    inner.style.setProperty('--maq-dur', `${Math.min(9, Math.max(1.4, distance / 45))}s`)
-    inner.classList.add('is-marquee')
+    window.clearTimeout(marqueeTimerRef.current)
+    if (marqueeRafRef.current !== undefined) {
+      cancelAnimationFrame(marqueeRafRef.current)
+      marqueeRafRef.current = undefined
+    }
+    marqueeTimerRef.current = window.setTimeout(() => {
+      marqueeRafRef.current = requestAnimationFrame(() => {
+        marqueeRafRef.current = undefined
+        if (!row.isConnected) return
+        const outer = row.querySelector<HTMLElement>('.chat-session-title')
+        const inner = row.querySelector<HTMLElement>('.chat-session-title-inner')
+        if (!outer || !inner) return
+        const distance = inner.scrollWidth - outer.clientWidth
+        if (distance <= 2) return
+        inner.style.setProperty('--maq-dist', `-${distance}px`)
+        inner.style.setProperty('--maq-dur', `${Math.min(9, Math.max(1.4, distance / 45))}s`)
+        inner.classList.add('is-marquee')
+      })
+    }, 220)
   }
   const stopMarquee = (row: HTMLElement) => {
+    window.clearTimeout(marqueeTimerRef.current)
+    if (marqueeRafRef.current !== undefined) {
+      cancelAnimationFrame(marqueeRafRef.current)
+      marqueeRafRef.current = undefined
+    }
     const inner = row.querySelector<HTMLElement>('.chat-session-title-inner')
-    if (!inner) return
+    if (!inner || !inner.classList.contains('is-marquee')) return
     inner.classList.remove('is-marquee')
     inner.style.removeProperty('--maq-dist')
     inner.style.removeProperty('--maq-dur')
+  }
+  const scheduleHoverPrefetch = (sid: string) => {
+    if (!onHoverSession) return
+    window.clearTimeout(hoverPrefetchTimerRef.current)
+    hoverPrefetchTimerRef.current = window.setTimeout(() => { onHoverSession(sid) }, 120)
+  }
+  const cancelHoverPrefetch = () => {
+    window.clearTimeout(hoverPrefetchTimerRef.current)
   }
   const copyId = (id: string) => {
     void copyText(id).then((ok) => toast(ok ? t('chat.copyId.done') : id))
@@ -1598,7 +1642,7 @@ export function SessionList({
             onBlur={() => setEditingId(null)} />
         </form>
       ) : (
-        <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
+        <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => scheduleHoverPrefetch(session.id)} onPointerLeave={cancelHoverPrefetch} onFocus={() => onHoverSession?.(session.id)}
           title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
           data-permission={permView?.tier} data-native-mode={permView?.nativeMode}>
           {/* Left: the state mark (grey dot idle · spinner running · calm dot monitoring · light-blue dot unread · red exclamation on failure). Right: the time (covered by hover actions). */}
@@ -1820,9 +1864,8 @@ export function SessionList({
   return (
     <nav className="chat-list" data-sidebar-style={sidebarStyle} aria-label={t('chat.list.label')}>
       <div
-        className={cx('chat-sessions-scroll', scrollbarVisible && 'is-scrollbar-visible')}
-        onMouseEnter={showScrollbar}
-        onMouseLeave={hideScrollbar}
+        ref={scrollContainerRef}
+        className="chat-sessions-scroll"
         onScroll={flashScrollbar}
       >
         <section className="chat-agent-section" aria-label={t('chat.agents')}>
@@ -2315,7 +2358,7 @@ export function SessionList({
       </div>
     </nav>
   )
-}
+})
 
 function AgentIcon({ agent }: { agent?: Agent }) {
   // Chief ("Anywhere") and platform Bots use the Quiet Cat Clan (body in ink + one subtle Morandi dot); vendor CLIs keep their marks.
@@ -2675,9 +2718,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const catalogWindow = liveOn ? modelOf(catalog.data, liveModelValue)?.contextWindow : undefined
   const window_ = catalogWindow ?? engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
   const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
-  const usage = hasRealUsage
-    ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
-    : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
+  const estimatedUsageTokens = useMemo(() => (hasRealUsage || !cli ? 0 : estimateTokens(tr.nodes)), [hasRealUsage, cli, tr.nodes])
+  const usage = useMemo(
+    () => (hasRealUsage
+      ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
+      : cli ? { used: estimatedUsageTokens, window: window_, real: false } : undefined),
+    [hasRealUsage, tr.usage, window_, cli, estimatedUsageTokens],
+  )
   const catalogNote = !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
   const configureSession = (patch: { model?: string; effort?: string; modeId?: string }) => {
     if ((patch.model !== undefined || patch.effort !== undefined) && catalog.data && !catalog.data.canSwitch) {

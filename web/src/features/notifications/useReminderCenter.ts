@@ -1,7 +1,8 @@
 /**
- * React hook powering the Top-Bar Reminder Center & Arrival Notification Box.
- * Aggregates existing live/demo stores (zero duplicate polling, zero backend changes)
- * and tracks read state, newly-arrived notification popups, and click-to-navigate actions.
+ * React hook powering the Top-Bar Reminder Center, Arrival Notification Box, and Desktop Menu Bar.
+ * Aggregates existing live/demo stores, syncs cross-device read receipts via the Hub,
+ * automatically marks notifications read the moment the user views the underlying session/inbox card/doc,
+ * and clears delivered OS notifications across devices.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PageId } from '../../lib/router'
@@ -11,6 +12,7 @@ import { useLiveMode } from '../../lib/api'
 import { useLiveInbox } from '../../lib/api/inbox'
 import { activeAcceptancesOf, markAcceptanceRead, useExtractionInbox } from '../../lib/api/extraction'
 import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
+import { dismissNativeNotifications } from '../../lib/native'
 import {
   markAllUserNotificationsRead,
   markUserNotificationRead,
@@ -23,18 +25,25 @@ import {
   buildDemoReminderFeed,
   buildLiveReminderFeed,
   computeArrivalBatch,
+  matchingUnreadForViewedTarget,
+  notificationDismissSpec,
   pruneTimestampMap,
   REMINDER_ANNOUNCED_KEY,
-  REMINDER_READ_KEY,
   type ReadTimestampMap,
   type ReminderFeedItem,
   type ReminderSource,
 } from './reminderCenterModel'
+import {
+  markReminderKeysRead,
+  refreshReminderReads,
+  useReminderReadMap,
+  useViewedTargets,
+} from './reminderReadStore'
 
-function loadMap(key: string): ReadTimestampMap {
+function loadAnnouncedMap(): ReadTimestampMap {
   try {
     if (typeof localStorage === 'undefined') return {}
-    const raw = localStorage.getItem(key)
+    const raw = localStorage.getItem(REMINDER_ANNOUNCED_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== 'object') return {}
@@ -46,10 +55,16 @@ function loadMap(key: string): ReadTimestampMap {
   } catch { return {} }
 }
 
-function saveMap(key: string, map: ReadTimestampMap): void {
+function saveAnnouncedMap(map: ReadTimestampMap): void {
   try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(key, JSON.stringify(map))
+    if (typeof localStorage !== 'undefined') localStorage.setItem(REMINDER_ANNOUNCED_KEY, JSON.stringify(map))
   } catch { /* best effort */ }
+}
+
+function needsServerReadKey(item: ReminderFeedItem): boolean {
+  if (item.source === 'inbox' || item.source === 'calsync' || item.source === 'reminder') return true
+  if (item.source === 'extraction' && !item.acceptanceId) return true
+  return false
 }
 
 export interface ArrivalBannerState {
@@ -62,7 +77,7 @@ export interface ReminderCenterController {
   items: ReminderFeedItem[]
   unreadItems: ReminderFeedItem[]
   unreadCount: number
-  /** Server-unread count for user_notifications + triggered reminders (helps Shell badge stay accurate). */
+  /** Server-unread count for user_notifications + triggered reminders (kept for backwards compatibility). */
   extraUnreadCount: number
   arrivalBanner: ArrivalBannerState | null
   pulseSeq: number
@@ -84,8 +99,9 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   const ext = useExtractionInbox()
   const calSync = useCalendarSync()
   const localNotices = useLocalReminders()
+  const readMap = useReminderReadMap()
+  const viewedTargets = useViewedTargets()
 
-  const [readMap, setReadMap] = useState<ReadTimestampMap>(() => loadMap(REMINDER_READ_KEY))
   const [arrivalBanner, setArrivalBanner] = useState<ArrivalBannerState | null>(null)
   const [pulseSeq, setPulseSeq] = useState(0)
 
@@ -96,6 +112,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   const seqRef = useRef(0)
   // Track per-source loading transitions so we only mark live async stores as seeded once their first load settles.
   const sawLoadingRef = useRef({ inbox: false, extraction: false, calsync: false })
+  const prevUnreadByIdRef = useRef<Map<string, ReminderFeedItem>>(new Map())
 
   // Reset hydration tracking when switching between Demo and Live mode.
   const prevLiveRef = useRef(live)
@@ -106,6 +123,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     knownIdsRef.current = new Set()
     seededSourcesRef.current = new Set()
     sawLoadingRef.current = { inbox: false, extraction: false, calsync: false }
+    prevUnreadByIdRef.current = new Map()
     setArrivalBanner(null)
   }, [live])
 
@@ -149,7 +167,6 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     return unreadItems.filter((x) => {
       if (x.source === 'reminder' || x.source === 'local') return true
       if (x.source !== 'notification') return false
-      // Stale acceptance notifications correspond to an active acceptance already counted in `livePending` (`ext.count`).
       if (x.notificationKind === 'acceptance_stale' && x.target.page === 'inbox' && x.target.param && activeAccIds.has(x.target.param)) {
         return false
       }
@@ -157,11 +174,11 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     }).length
   }, [unreadItems, ext.data])
 
-  // Detect brand-new unread arrivals and surface the anchored Top-Bar Notification Box.
+  // Detect brand-new unread arrivals and surface the anchored Top-Bar Notification Box / Menu Bar Alert.
   useEffect(() => {
     if (!enabled) return
     const now = Date.now()
-    announcedMapRef.current ??= loadMap(REMINDER_ANNOUNCED_KEY)
+    announcedMapRef.current ??= loadAnnouncedMap()
 
     const { arrivals, nextKnownIds, nextAnnouncedMap, announcedChanged } = computeArrivalBatch({
       items,
@@ -174,7 +191,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     knownIdsRef.current = nextKnownIds
     if (announcedChanged) {
       announcedMapRef.current = nextAnnouncedMap
-      saveMap(REMINDER_ANNOUNCED_KEY, nextAnnouncedMap)
+      saveAnnouncedMap(nextAnnouncedMap)
     }
 
     // Mark sources as seeded AFTER their first settled snapshot has been absorbed into `knownIdsRef`.
@@ -200,24 +217,33 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     }
 
     if (arrivals.length > 0) {
-      seqRef.current += 1
-      const seq = seqRef.current
-      setPulseSeq(seq)
-      setArrivalBanner((prev) => {
-        const merged = [...arrivals]
-        if (prev) {
-          const ids = new Set(merged.map((x) => x.id))
-          for (const old of prev.items) {
-            if (!ids.has(old.id)) merged.push(old)
+      // Do not pop arrival banners for items the user is already actively looking at right now.
+      const suppressedIds = new Set<string>()
+      for (const vt of viewedTargets) {
+        for (const m of matchingUnreadForViewedTarget(arrivals, vt)) suppressedIds.add(m.id)
+      }
+      const visibleArrivals = suppressedIds.size > 0 ? arrivals.filter((a) => !suppressedIds.has(a.id)) : arrivals
+      if (visibleArrivals.length > 0) {
+        seqRef.current += 1
+        const seq = seqRef.current
+        setPulseSeq(seq)
+        setArrivalBanner((prev) => {
+          const merged = [...visibleArrivals]
+          if (prev) {
+            const ids = new Set(merged.map((x) => x.id))
+            for (const old of prev.items) {
+              if (!ids.has(old.id)) merged.push(old)
+            }
           }
-        }
-        return { items: merged.slice(0, 5), arrivedAt: now, seq }
-      })
+          return { items: merged.slice(0, 5), arrivedAt: now, seq }
+        })
+      }
     }
   }, [
     enabled,
     live,
     items,
+    viewedTargets,
     notifState.hydrated,
     liveInbox.loading,
     liveInbox.data.length,
@@ -227,8 +253,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     calSync.count,
   ])
 
-  // Fallback: if live stores were already settled before mount (e.g., remount after onboarding with empty lists),
-  // ensure sources are marked seeded shortly after mount so subsequent live arrivals always surface.
+  // Fallback: if live stores were already settled before mount, ensure sources are marked seeded shortly after mount.
   useEffect(() => {
     if (!enabled || !live) return
     const timer = window.setTimeout(() => {
@@ -253,66 +278,131 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     })
   }, [unreadItems])
 
-  const recordReadIds = useCallback((ids: readonly string[]) => {
-    if (ids.length === 0) return
-    const now = Date.now()
-    setReadMap((prev) => {
-      const next = { ...prev }
-      for (const id of ids) next[id] = now
-      const pruned = pruneTimestampMap(next, now)
-      saveMap(REMINDER_READ_KEY, pruned)
-      return pruned
-    })
-  }, [])
-
-  const markRead = useCallback((item: ReminderFeedItem, callOpts?: { localOnly?: boolean }) => {
-    if (item.source === 'notification' && item.notificationId !== undefined && !callOpts?.localOnly) {
-      void markUserNotificationRead(item.notificationId)
+  // Cross-device OS notification cleanup: whenever an unread item transitions to read or disappears
+  // (e.g., read on Desktop while Phone is idle), remove its delivered notification from this device's OS tray too.
+  useEffect(() => {
+    const currentById = new Map(unreadItems.map((x) => [x.id, x]))
+    const prev = prevUnreadByIdRef.current
+    const cleared: ReminderFeedItem[] = []
+    for (const [id, oldItem] of prev.entries()) {
+      if (!currentById.has(id)) cleared.push(oldItem)
     }
-    if (live && item.source === 'extraction' && item.acceptanceId && !callOpts?.localOnly) {
-      void markAcceptanceRead(item.acceptanceId)
+    prevUnreadByIdRef.current = currentById
+    if (cleared.length > 0) {
+      const spec = notificationDismissSpec(cleared)
+      void dismissNativeNotifications(spec)
     }
-    recordReadIds([item.id])
-    setArrivalBanner((prev) => {
-      if (!prev) return null
-      const rest = prev.items.filter((x) => x.id !== item.id)
-      return rest.length > 0 ? { ...prev, items: rest } : null
-    })
-  }, [live, recordReadIds])
+  }, [unreadItems])
 
-  const markAllRead = useCallback(() => {
-    const unreadNotifs = unreadItems.filter((x) => x.source === 'notification' && x.notificationKind !== 'task_review')
-    if (live && unreadNotifs.length > 0) {
-      // If all unread server notifications are non-review, call read-all; otherwise mark each non-review read so pending review cards stay actionable in Inbox.
-      const hasReviewNotif = unreadItems.some((x) => x.source === 'notification' && x.notificationKind === 'task_review')
-      if (!hasReviewNotif) {
-        void markAllUserNotificationsRead()
-      } else {
-        for (const n of unreadNotifs) {
-          if (n.notificationId !== undefined) void markUserNotificationRead(n.notificationId)
+  const markItemsRead = useCallback((batch: readonly ReminderFeedItem[], callOpts?: { localOnly?: boolean }) => {
+    if (batch.length === 0) return
+    const localOnly = callOpts?.localOnly === true
+    const serverReadKeys: string[] = []
+    const localOnlyKeys: string[] = []
+    const notifIds = new Set<number>()
+    const accIds = new Set<string>()
+    const batchIdSet = new Set<string>()
+
+    for (const item of batch) {
+      batchIdSet.add(item.id)
+      if (!localOnly && live) {
+        if (item.source === 'notification' && item.notificationId !== undefined) {
+          notifIds.add(item.notificationId)
+          if (item.notificationKind === 'acceptance_stale' && item.target.page === 'inbox' && item.target.param) {
+            accIds.add(item.target.param)
+          }
+          localOnlyKeys.push(item.id)
+        } else if (item.source === 'extraction' && item.acceptanceId) {
+          accIds.add(item.acceptanceId)
+          localOnlyKeys.push(item.id)
+        } else if (needsServerReadKey(item)) {
+          serverReadKeys.push(item.id)
+        } else {
+          localOnlyKeys.push(item.id)
         }
+      } else {
+        localOnlyKeys.push(item.id)
       }
     }
-    if (live) {
-      const accIds = new Set(
-        unreadItems
-          .filter((x) => x.source === 'extraction' && x.acceptanceId)
-          .map((x) => x.acceptanceId!),
-      )
-      for (const accId of accIds) void markAcceptanceRead(accId)
+
+    for (const id of notifIds) void markUserNotificationRead(id)
+    for (const accId of accIds) void markAcceptanceRead(accId)
+    if (serverReadKeys.length > 0) markReminderKeysRead(serverReadKeys, { syncServer: true })
+    if (localOnlyKeys.length > 0) markReminderKeysRead(localOnlyKeys, { syncServer: false })
+
+    const spec = notificationDismissSpec(batch)
+    void dismissNativeNotifications(spec)
+
+    setArrivalBanner((prev) => {
+      if (!prev) return null
+      const rest = prev.items.filter((x) => !batchIdSet.has(x.id))
+      return rest.length > 0 ? { ...prev, items: rest } : null
+    })
+  }, [live])
+
+  // Auto-mark matching unread notifications read the instant the user views a Chat session, Inbox card, or Doc.
+  useEffect(() => {
+    if (!enabled || viewedTargets.length === 0 || unreadItems.length === 0) return
+    const matched: ReminderFeedItem[] = []
+    const seen = new Set<string>()
+    for (const vt of viewedTargets) {
+      for (const item of matchingUnreadForViewedTarget(unreadItems, vt)) {
+        if (seen.has(item.id)) continue
+        seen.add(item.id)
+        matched.push(item)
+      }
     }
-    recordReadIds(unreadItems.map((x) => x.id))
+    if (matched.length > 0) markItemsRead(matched)
+  }, [enabled, viewedTargets, unreadItems, markItemsRead])
+
+  const markRead = useCallback((item: ReminderFeedItem, callOpts?: { localOnly?: boolean }) => {
+    markItemsRead([item], callOpts)
+  }, [markItemsRead])
+
+  const markAllRead = useCallback(() => {
+    if (unreadItems.length === 0) {
+      setArrivalBanner(null)
+      void dismissNativeNotifications({ all: true })
+      return
+    }
+    if (live) {
+      if (unreadItems.some((x) => x.source === 'notification')) {
+        void markAllUserNotificationsRead()
+      }
+      const accIds = new Set<string>()
+      const serverReadKeys: string[] = []
+      const localOnlyKeys: string[] = []
+      for (const x of unreadItems) {
+        if (x.source === 'extraction' && x.acceptanceId) {
+          accIds.add(x.acceptanceId)
+          localOnlyKeys.push(x.id)
+        } else if (x.source === 'notification') {
+          if (x.notificationKind === 'acceptance_stale' && x.target.page === 'inbox' && x.target.param) {
+            accIds.add(x.target.param)
+          }
+          localOnlyKeys.push(x.id)
+        } else if (needsServerReadKey(x)) {
+          serverReadKeys.push(x.id)
+        } else {
+          localOnlyKeys.push(x.id)
+        }
+      }
+      for (const accId of accIds) void markAcceptanceRead(accId)
+      if (serverReadKeys.length > 0) markReminderKeysRead(serverReadKeys, { syncServer: true })
+      if (localOnlyKeys.length > 0) markReminderKeysRead(localOnlyKeys, { syncServer: false })
+    } else {
+      markReminderKeysRead(unreadItems.map((x) => x.id), { syncServer: false })
+    }
+    void dismissNativeNotifications({ all: true })
     setArrivalBanner(null)
-  }, [live, unreadItems, recordReadIds])
+  }, [live, unreadItems])
 
   const dismissArrival = useCallback(() => {
     setArrivalBanner(null)
   }, [])
 
   const openItem = useCallback((item: ReminderFeedItem, go: (page: PageId, param?: string) => void) => {
-    // Keep server `task_review` notifications unread until the user clicks Accept/Reject in Inbox (LiveInbox queries `status=unread`).
-    const keepServerUnread = item.source === 'notification' && item.notificationKind === 'task_review'
-    markRead(item, { localOnly: keepServerUnread })
+    markRead(item)
     setArrivalBanner(null)
     go(item.target.page, item.target.param)
   }, [markRead])
@@ -320,6 +410,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
   const refresh = useCallback(() => {
     if (!live) return
     void refreshUserNotifications()
+    void refreshReminderReads()
     void liveInbox.refresh()
     void ext.refresh()
     void calSync.refresh()

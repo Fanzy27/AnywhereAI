@@ -1,9 +1,9 @@
-/** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, notification center, and folded wake logs. */
+/** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, Web Push, and diagnostics. */
 import { useEffect, useState } from 'react'
 import { BellRing, Cloud, Play } from 'lucide-react'
-import { Check, Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
+import { Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField, cx } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Segmented, SelectField, Switch, TimeField } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isNativeApp, notifyNow } from '../../lib/native'
@@ -22,11 +22,7 @@ import {
   type PushSubscriptionView,
 } from '../../lib/webPush'
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
-import { markNotificationReadLocal, setNotificationState, setNotificationUnread } from '../../lib/notificationsPush'
 import { pushLocalReminder } from '../../features/notifications/localReminderBus'
-import { resolveNotificationTarget } from '../../features/notifications/reminderCenterModel'
-import { formatReminderRichText } from '../../features/notifications/reminderSummary'
-import { PlainTextWithLinks } from '../../features/chat/PlainTextWithLinks'
 import { relTime } from '../../lib/format'
 import { Advanced } from './shared'
 import {
@@ -126,10 +122,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const { toast } = useStore()
   const live = useLiveMode()
 
-  const [notices, setNotices] = useState<{ id: number; kind: string; title: string; body: string; ref?: string | null; priority?: number; readAt: number | null; createdAt?: number }[]>([])
-  const [unread, setUnread] = useState(0)
-  const [showAllNotices, setShowAllNotices] = useState(false)
-  const [markingAll, setMarkingAll] = useState(false)
   const [rules, setRules] = useState<ProactiveRule[]>([])
   const [ruleName, setRuleName] = useState('')
   const [ruleSchedMode, setRuleSchedMode] = useState<'daily' | 'interval'>('daily')
@@ -220,11 +212,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
       .then((r) => setWatcherRuns((cur) => ({ ...cur, [id]: r.runs })))
       .catch(() => undefined)
   }
-  const loadNotices = () => {
-    if (!live || !getHub()) return
-    void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: typeof notices; unread: number }>('GET', '/api/v1/notifications', { query: { status: 'all', limit: 50 } })
-      .then((r) => { setNotices(r.notifications); setUnread(r.unread); setNotificationState(r.notifications, r.unread, true) }).catch(() => undefined)
-  }
   const loadWakes = () => {
     if (!live || !getHub()) return
     void new HubClient({ hub: () => getHub() ?? null }).request<WakeObs>('GET', '/api/v1/chief/wakes/observability').then(setWakes).catch(() => undefined)
@@ -242,7 +229,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   useEffect(loadPro, [live])
   useEffect(loadRules, [live])
   useEffect(loadWatchers, [live])
-  useEffect(loadNotices, [live])
   useEffect(loadWakes, [live])
   useEffect(loadPushSubs, [live])
 
@@ -430,27 +416,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     } catch { toast(t('settings.notif.watchers.failed'), { tone: 'danger' }) }
   }
 
-  const markRead = async (id: number) => {
-    try {
-      await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/notifications/${id}/read`)
-      markNotificationReadLocal(id)
-      loadNotices()
-    } catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
-  }
-
-  const markAllRead = async () => {
-    if (markingAll || unread <= 0) return
-    setMarkingAll(true)
-    try {
-      await new HubClient({ hub: () => getHub() ?? null }).request('POST', '/api/v1/notifications/read-all')
-      setNotificationUnread(0)
-      setUnread(0)
-      setNotices((prev) => prev.map((n) => ({ ...n, readAt: n.readAt ?? Date.now() })))
-      toast(t('settings.notif.server.readAllDone'), { tone: 'ok' })
-    } catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
-    finally { setMarkingAll(false) }
-  }
-
   const retryWake = async (id: number, force = false) => {
     try {
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/chief/wakes/${id}/retry`, force ? { body: { force: true } } : undefined)
@@ -550,7 +515,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   }
 
   const kindStats = wakes === null ? '' : Object.entries(wakes.byKind).sort((a, b) => b[1].total - a[1].total).slice(0, 6).map(([k, c]) => `${wakeKindLabel(k)} ${c.total}`).join(' · ')
-  const visibleNotices = showAllNotices ? notices : notices.slice(0, 8)
 
   return (
     <div className="settings-stack">
@@ -1166,71 +1130,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           )}
         </Card>
         </>
-      )}
-
-      {live && subTab === 'history' && (
-        <Card className="settings-card">
-          <SectionHeader
-            title={t('settings.notif.server.title')}
-            sub={t('settings.notif.server.sub', { n: unread })}
-            action={unread > 0 ? (
-              <Button size="sm" variant="ghost" icon={Check} disabled={markingAll} onClick={() => void markAllRead()}>
-                {t('settings.notif.server.readAll')}
-              </Button>
-            ) : undefined}
-          />
-          {notices.length === 0 ? <p className="settings-hint">{t('settings.notif.server.empty')}</p> : (
-            <>
-              <ul className="settings-rule-list">
-                {visibleNotices.map((n) => {
-                  const target = resolveNotificationTarget(n)
-                  const canOpen = Boolean(go) && !(target.page === 'settings' && target.param === 'notifications')
-                  const openNotice = () => {
-                    if (!go) return
-                    if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
-                    go(target.page, target.param)
-                  }
-                  return (
-                  <li key={n.id} className={cx('settings-rule-row', n.readAt !== null && 'is-read')}>
-                    <span className={cx('settings-notice-dot', n.readAt === null && 'is-unread')} aria-hidden />
-                    <div className="grow stack gap-1 aa-notif-inline-links">
-                      <strong>
-                        <PlainTextWithLinks
-                          text={formatReminderRichText(n.title, 160)}
-                          onOpenDoc={(docPath) => {
-                            if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
-                            go?.('docs', docPath)
-                          }}
-                        />
-                      </strong>
-                      <span className="settings-hint clamp-2">
-                        <PlainTextWithLinks
-                          text={formatReminderRichText(n.body, 280)}
-                          onOpenDoc={(docPath) => {
-                            if (n.readAt === null && n.kind !== 'task_review') void markRead(n.id)
-                            go?.('docs', docPath)
-                          }}
-                        />
-                      </span>
-                    </div>
-                    <div className="row gap-1">
-                      {canOpen && <Button size="sm" variant="ghost" onClick={openNotice}>{t('notifCenter.view')}</Button>}
-                      {n.readAt === null && <Button size="sm" variant="ghost" onClick={() => void markRead(n.id)}>{t('settings.notif.server.read')}</Button>}
-                    </div>
-                  </li>
-                  )
-                })}
-              </ul>
-              {notices.length > 8 && (
-                <div>
-                  <Button size="sm" variant="ghost" onClick={() => setShowAllNotices((v) => !v)}>
-                    {showAllNotices ? t('settings.notif.server.collapse') : t('settings.notif.server.showAll', { n: notices.length })}
-                  </Button>
-                </div>
-              )}
-            </>
-          )}
-        </Card>
       )}
 
       {live && subTab === 'history' && wakes !== null && (

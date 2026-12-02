@@ -15,6 +15,7 @@ import { TerminalInfoSchema, TerminalReadResultSchema } from '../../../../packag
 import type { Agent } from '../../data/types'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { bindXtermCopyShortcut, copyText, XTERM_SELECTION_THEME } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { Button, Overlay, Pill } from '../../ui'
@@ -137,11 +138,12 @@ export function AgentLoginModal({
         fontSize: 13,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
         scrollback: 3000,
-        theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' },
+        theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME },
       })
       const fitting = new FitAddon()
       screen.loadAddon(fitting)
       screen.open(hostRef.current)
+      const unbindCopy = bindXtermCopyShortcut(screen, hostRef.current)
       termRef.current = screen
       fitRef.current = fitting
 
@@ -191,6 +193,7 @@ export function AgentLoginModal({
       window.addEventListener('pagehide', hide)
 
       cleanup = () => {
+        unbindCopy()
         offData()
         offExit()
         observer.disconnect()
@@ -235,11 +238,12 @@ export function AgentLoginModal({
         fontSize: 13,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
         scrollback: 3000,
-        theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' },
+        theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME },
       })
       const fitting = new FitAddon()
       screen.loadAddon(fitting)
       screen.open(hostRef.current)
+      const unbindCopy = bindXtermCopyShortcut(screen, hostRef.current)
       termRef.current = screen
       fitRef.current = fitting
 
@@ -337,6 +341,7 @@ export function AgentLoginModal({
       window.addEventListener('pagehide', hide)
 
       cleanup = () => {
+        unbindCopy()
         clearTimeout(polling)
         clearTimeout(inputTimer)
         observer.disconnect()
@@ -361,9 +366,9 @@ export function AgentLoginModal({
   const copyCommand = useCallback(() => {
     const text = loginSpec?.command ?? agent?.loginHint
     if (!text) return
-    void navigator.clipboard?.writeText(text).then(() => {
-      toast(t('cx.login.copied'), { tone: 'ok' })
-    }).catch(() => undefined)
+    void copyText(text).then((ok) => {
+      if (ok) toast(t('cx.login.copied'), { tone: 'ok' })
+    })
   }, [agent?.loginHint, loginSpec?.command, t, toast])
 
   const runCommandInTerminal = useCallback(() => {

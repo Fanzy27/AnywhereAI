@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 585" width="1240" height="585">
+<defs>
+  <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+    <feDropShadow dx="0" dy="2.5" stdDeviation="5" flood-color="#000000" flood-opacity="0.055" />
+  </filter>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9a948a" />
+  </marker>
+  <marker id="arrowTerra" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97757" />
+  </marker>
+  <marker id="arrowPlum" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6855a6" />
+  </marker>
+  <marker id="arrowGreen" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#266b44" />
+  </marker>
+</defs>
+<rect width="1240" height="585" rx="18" fill="#faf8f5" stroke="#e2ddd4" stroke-width="1" />
+
+<!-- Header -->
+<text x="36" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="20" font-weight="600" fill="#171717">分级会话路由与收件箱集中验收</text>
+<text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" fill="#73706a">只跟总管或项目管家交代目标，不用自己记会话；任务做完后带着验证材料送到收件箱统一验收</text>
+<circle cx="1188" cy="48" r="15" fill="#faede8" stroke="#d97757" stroke-opacity="0.35" />
+<circle cx="1188" cy="48" r="4.8" fill="#d97757" />
+<line x1="36" y1="84" x2="1204" y2="84" stroke="#e2ddd4" stroke-width="1" />
+
+<!-- Stage headers -->
+<rect x="34" y="102" width="252" height="24" rx="12" fill="#ebf2f6" />
+<text x="160" y="117.78" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#234c63">1 · 任务来源</text>
+<rect x="322" y="102" width="282" height="24" rx="12" fill="#f1eef9" />
+<text x="463" y="117.78" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#503f8a">2 · 分级路由与上下文搬运</text>
+<rect x="640" y="102" width="264" height="24" rx="12" fill="#eaf4ee" />
+<text x="772" y="117.78" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1d5736">3 · 各台电脑上的 Work Agents</text>
+<rect x="940" y="102" width="266" height="24" rx="12" fill="#faede8" />
+<text x="1073" y="117.78" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#a84c2e">4 · 集中验收与文档沉淀</text>
+
+<!-- COL 1: Inputs -->
+<rect x="34" y="140" width="252" height="148" rx="12" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<rect x="34" y="156" width="3.5" height="22" rx="1.75" fill="#2e5f7a" />
+<text x="50" y="172" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">外部信息源（7×24）</text>
+<circle cx="52" cy="198" r="2.6" fill="#2e5f7a" /><text x="63" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">邮件 · 飞书 · 微信 · Slack · 日历</text>
+<circle cx="52" cy="220" r="2.6" fill="#2e5f7a" /><text x="63" y="224" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">按完整对话切片，过滤群聊噪音</text>
+<circle cx="52" cy="242" r="2.6" fill="#2e5f7a" /><text x="63" y="246" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">日程/待办入库，需求自动路由</text>
+
+<rect x="34" y="308" width="252" height="148" rx="12" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<rect x="34" y="324" width="3.5" height="22" rx="1.75" fill="#d97757" />
+<text x="50" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">你的直接对话</text>
+<circle cx="52" cy="366" r="2.6" fill="#d97757" /><text x="63" y="370" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">日常琐事与跨项目 → 找总管</text>
+<circle cx="52" cy="388" r="2.6" fill="#d97757" /><text x="63" y="392" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">集中项目推进 → 只找项目管家</text>
+<circle cx="52" cy="410" r="2.6" fill="#d97757" /><text x="63" y="414" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">说清目标即可，不用翻找旧窗口</text>
+
+<!-- Arrows Col 1 -> Col 2 -->
+<path d="M 286 214 L 316 214" stroke="#9a948a" stroke-width="1.8" fill="none" marker-end="url(#arrow)" />
+<path d="M 286 382 L 316 382" stroke="#d97757" stroke-width="1.8" fill="none" marker-end="url(#arrowTerra)" />
+
+<!-- COL 2: Chief + Project Bot -->
+<rect x="322" y="140" width="282" height="316" rx="14" fill="#f3f0ea" stroke="#6855a6" stroke-opacity="0.45" stroke-width="1.2" />
+
+<rect x="336" y="154" width="254" height="104" rx="10" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<path d="M 346 154 L 580 154 Q 590 154 590 158 L 336 158 Q 336 154 346 154 Z" fill="#d97757" />
+<text x="352" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">总管 Anywhere（Chief）</text>
+<circle cx="354" cy="202" r="2.6" fill="#d97757" /><text x="365" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">统筹日常事务、日程与跨项目协作</text>
+<circle cx="354" cy="223" r="2.6" fill="#d97757" /><text x="365" y="227" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">属于托管项目的事自动转给项目管家</text>
+
+<!-- Internal downward routing arrow -->
+<line x1="463" y1="258" x2="463" y2="288" stroke="#6855a6" stroke-width="1.8" marker-end="url(#arrowPlum)" />
+<rect x="400" y="262" width="126" height="18" rx="9" fill="#f1eef9" />
+<text x="463" y="274.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#503f8a">按项目自动分流</text>
+
+<rect x="336" y="294" width="254" height="148" rx="10" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<path d="M 346 294 L 580 294 Q 590 294 590 298 L 336 298 Q 336 294 346 294 Z" fill="#6855a6" />
+<text x="352" y="319" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">项目管家（Project Bot）</text>
+<circle cx="354" cy="342" r="2.6" fill="#6855a6" /><text x="365" y="346" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">绑定项目文档、代码目录与默认 Agent</text>
+<circle cx="354" cy="363" r="2.6" fill="#6855a6" /><text x="365" y="367" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">派单前先检索历史会话，优先续聊</text>
+<circle cx="354" cy="384" r="2.6" fill="#6855a6" /><text x="365" y="388" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">新开会话自动搬运已改文件与结论</text>
+<circle cx="354" cy="405" r="2.6" fill="#6855a6" /><text x="365" y="409" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">旁路只读询进度，不打断正在干的活</text>
+
+<!-- Arrow Col 2 -> Col 3 -->
+<path d="M 604 298 L 634 298" stroke="#6855a6" stroke-width="1.8" fill="none" marker-end="url(#arrowPlum)" />
+
+<!-- COL 3: Work Agents on Desktop Clients -->
+<rect x="640" y="140" width="264" height="316" rx="14" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<path d="M 654 140 L 890 140 Q 904 140 904 144 L 640 144 Q 640 140 654 140 Z" fill="#266b44" />
+<text x="656" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">已实测接入的 Work Agents</text>
+<text x="656" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" fill="#73706a">经各电脑客户端与 SSH 中继执行</text>
+
+<rect x="656" y="200" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="669" cy="215" r="3.2" fill="#d97757" />
+<text x="678" y="219" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">Claude Code</text>
+<rect x="776" y="200" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="789" cy="215" r="3.2" fill="#266b44" />
+<text x="798" y="219" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">OpenAI Codex</text>
+<rect x="656" y="239" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="669" cy="254" r="3.2" fill="#2e5f7a" />
+<text x="678" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">Cursor</text>
+<rect x="776" y="239" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="789" cy="254" r="3.2" fill="#6855a6" />
+<text x="798" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">Antigravity</text>
+<rect x="656" y="278" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="669" cy="293" r="3.2" fill="#2e5f7a" />
+<text x="678" y="297" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">DSH</text>
+<rect x="776" y="278" width="112" height="30" rx="8" fill="#f6f3ee" stroke="#e2ddd4" />
+<circle cx="789" cy="293" r="3.2" fill="#266b44" />
+<text x="798" y="297" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="500" fill="#171717">CodeBuddy</text>
+
+<rect x="656" y="322" width="232" height="32" rx="8" fill="#f3f0ea" stroke="#e2ddd4" stroke-dasharray="3 3" />
+<text x="772" y="342" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="10.6" fill="#73706a">+ 其他 ACP Agent（理论兼容，未逐一实测）</text>
+
+<circle cx="658" cy="379" r="2.6" fill="#266b44" /><text x="669" y="383" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.4" fill="#4a4845">保留原生斜杠命令、模型与思考档位</text>
+<circle cx="658" cy="400" r="2.6" fill="#266b44" /><text x="669" y="404" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.4" fill="#4a4845">会话内附文件树、Diff、终端与浏览器</text>
+<circle cx="658" cy="421" r="2.6" fill="#266b44" /><text x="669" y="425" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.4" fill="#4a4845">每步操作留下设备回执与审计记录</text>
+
+<!-- Arrow Col 3 -> Col 4 -->
+<path d="M 904 232 L 934 232" stroke="#d97757" stroke-width="1.8" fill="none" marker-end="url(#arrowTerra)" />
+
+<!-- COL 4: Inbox Acceptance + Synced Markdown Vault -->
+<rect x="940" y="140" width="266" height="190" rx="12" fill="#ffffff" stroke="#d97757" stroke-width="1.4" filter="url(#cardShadow)" />
+<path d="M 952 140 L 1194 140 Q 1206 140 1206 144 L 940 144 Q 940 140 952 140 Z" fill="#d97757" />
+<text x="956" y="167" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#171717">收件箱集中验收</text>
+<circle cx="958" cy="192" r="2.6" fill="#d97757" /><text x="969" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">禁止 Agent 私自勾掉你的待办</text>
+<circle cx="958" cy="214" r="2.6" fill="#d97757" /><text x="969" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">打包 HTML 报告、截图、文件送审</text>
+<circle cx="958" cy="236" r="2.6" fill="#d97757" /><text x="969" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">电脑与手机原地预览、原卡提修改</text>
+<circle cx="958" cy="258" r="2.6" fill="#d97757" /><text x="969" y="262" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.6" fill="#4a4845">点击「通过」后待办自动勾选完成</text>
+<rect x="954" y="284" width="238" height="32" rx="8" fill="#faede8" />
+<text x="1073" y="304" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" font-weight="600" fill="#a84c2e">✓ 通过后自动同步文档与待办</text>
+
+<!-- Down arrow Acceptance -> Vault -->
+<line x1="1073" y1="330" x2="1073" y2="354" stroke="#266b44" stroke-width="1.8" marker-end="url(#arrowGreen)" />
+
+<rect x="940" y="360" width="266" height="96" rx="12" fill="#ffffff" stroke="#dfd9ce" filter="url(#cardShadow)" />
+<rect x="940" y="376" width="3.5" height="20" rx="1.75" fill="#266b44" />
+<text x="956" y="391" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#171717">多端同步 Markdown 文档库</text>
+<circle cx="958" cy="415" r="2.6" fill="#266b44" /><text x="969" y="419" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#4a4845">纯文本 Markdown + 图片 + HTML</text>
+<circle cx="958" cy="435" r="2.6" fill="#266b44" /><text x="969" y="439" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#4a4845">五层校验、AGENTS.md 护栏、一键撤销</text>
+
+<!-- Bottom feedback loop: Vault -> Chief / Project Bot -->
+<path d="M 1073 456 L 1073 522 Q 1073 536 1059 536 L 477 536 Q 463 536 463 522 L 463 462" stroke="#9a948a" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#arrow)" />
+<rect x="590" y="523" width="356" height="26" rx="13" fill="#ffffff" stroke="#cbc4b8" />
+<text x="768" y="540" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.2" fill="#4a4845">沉淀的项目文档与结论，自动成为下一轮对话的上下文</text>
+</svg>

@@ -23,6 +23,8 @@ import { onNativeAppState } from '../native'
 
 const CURSOR_STORAGE_PREFIX = 'aa.sse-cursor.v1:'
 const VALID_CURSOR_RE = /^(0|[1-9][0-9]{0,15})$/
+/** Coalesce high-frequency SSE frame cursor writes to localStorage (flushed immediately on pause/stop/pagehide). */
+const CURSOR_PERSIST_MS = 1_500
 /** Keep the SSE mux alive briefly after backgrounding so quick app switches (<15s) don't drop live updates, then release the socket to save battery. */
 const BACKGROUND_PAUSE_GRACE_MS = 15_000
 
@@ -153,6 +155,8 @@ export class ClientEventStream {
   private epoch = 0
   private hub: HubConfig | null = null
   private lastEventId: string | null = null
+  private persistedEventId: string | null = null
+  private cursorPersistTimer: ReturnType<typeof setTimeout> | null = null
   private connectStartedAt = 0
   private connectUsedCursor = false
   private resetInCurrentSession = false
@@ -169,11 +173,31 @@ export class ClientEventStream {
   /** True when the current/latest connection replayed from a valid `?after=<cursor>` without hitting a `reset` gap. */
   get lastConnectUsedCursor(): boolean { return this.connectUsedCursor && !this.resetInCurrentSession }
 
-  private setCursor(next: string | null): void {
+  /** Flush any pending throttled cursor write to localStorage immediately (used on pause/stop/close/pagehide). */
+  flushPersistedCursor(): void {
+    if (this.cursorPersistTimer !== null) {
+      clearTimeout(this.cursorPersistTimer)
+      this.cursorPersistTimer = null
+    }
+    if (!this.hub || this.lastEventId === this.persistedEventId) return
+    this.persistedEventId = this.lastEventId
+    writePersistedCursor(this.hub, this.lastEventId)
+  }
+
+  private setCursor(next: string | null, immediate = false): void {
     const clean = next && VALID_CURSOR_RE.test(next) ? next : null
     if (this.lastEventId === clean) return
     this.lastEventId = clean
-    writePersistedCursor(this.hub, clean)
+    if (immediate || clean === null) {
+      this.flushPersistedCursor()
+      return
+    }
+    if (this.cursorPersistTimer !== null) return
+    this.cursorPersistTimer = setTimeout(() => {
+      this.cursorPersistTimer = null
+      this.flushPersistedCursor()
+    }, CURSOR_PERSIST_MS)
+    ;(this.cursorPersistTimer as unknown as { unref?: () => void }).unref?.()
   }
 
   /* ---------------- lifecycle ---------------- */
@@ -186,18 +210,21 @@ export class ClientEventStream {
   }
 
   stop(): void {
+    this.flushPersistedCursor()
     this.stopped = true
     this.epoch++
     this.clearTimer()
     this.clearWatchdog()
     this.closeSource()
     this.lastEventId = null
+    this.persistedEventId = null
     this.setState('idle')
   }
 
   /** Page hidden: drop the socket (no wakeups while the tab sleeps) but remember to resume. */
   pause(): void {
     if (this.stopped) return
+    this.flushPersistedCursor()
     this.paused = true
     this.epoch++
     this.clearTimer()
@@ -225,6 +252,7 @@ export class ClientEventStream {
 
   /** Credentials changed (settings save / logout): rebuild with the new hub, forget the old generation. */
   restart(): void {
+    this.flushPersistedCursor()
     this.epoch++
     this.closeSource()
     this.clearTimer()
@@ -232,6 +260,7 @@ export class ClientEventStream {
     this.attempt = 0
     this.everLive = false
     this.lastEventId = null
+    this.persistedEventId = null
     this.hub = getHub()
     if (!this.hub) { this.stopped = true; this.setState('idle'); return }
     this.stopped = false
@@ -317,7 +346,7 @@ export class ClientEventStream {
     this.lastActivityAt = Date.now()
     if (this.state === 'live') this.armWatchdog(epoch)
   }
-  private closeSource(): void { const s = this.source; this.source = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
+  private closeSource(): void { this.flushPersistedCursor(); const s = this.source; this.source = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
 
   private async protocol(): Promise<Protocol> {
     if (this.proto) return this.proto
@@ -340,6 +369,7 @@ export class ClientEventStream {
       if (!this.hub) { this.stopped = true; this.setState('idle'); return }
       if (this.lastEventId === null) {
         this.lastEventId = readPersistedCursor(this.hub)
+        this.persistedEventId = this.lastEventId
       }
       const cursor = this.lastEventId && VALID_CURSOR_RE.test(this.lastEventId) ? this.lastEventId : undefined
       this.connectUsedCursor = cursor !== undefined
@@ -507,9 +537,17 @@ function bindVisibility(): void {
     }
     singleton?.resume()
   }
-  const on = (): void => { if (document.visibilityState === 'hidden') schedulePause(); else resumeNow() }
+  const on = (): void => {
+    if (document.visibilityState === 'hidden') {
+      singleton?.flushPersistedCursor()
+      schedulePause()
+    } else {
+      resumeNow()
+    }
+  }
   document.addEventListener('visibilitychange', on)
   if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', () => { singleton?.flushPersistedCursor() })
     window.addEventListener('online', () => {
       if (bgTimer !== null) { clearTimeout(bgTimer); bgTimer = null }
       singleton?.kick()

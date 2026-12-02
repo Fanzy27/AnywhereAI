@@ -19,7 +19,7 @@ const {
   DEFAULT_SERVER_INSTALLER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
 } = require('./release-config.cjs');
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
@@ -45,8 +45,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     } catch { return false; }
   };
   const read = () => {
-    if (!fs.existsSync(file)) return {};
-    const stat = fs.statSync(file);
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch (e) {
+      if (e && e.code === "ENOENT") return {};
+      throw new Error("E_SECURE_STORAGE_UNAVAILABLE");
+    }
     const stamp = stat.mtimeMs + ':' + stat.size;
     if (cachedSecrets && cachedStamp === stamp) return cachedSecrets;
     if (!available()) throw new Error("E_SECURE_STORAGE_UNAVAILABLE");
@@ -79,6 +84,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     data = read();
     return data;
   };
+  const notifySecretsChanged = () => {
+    try { onSecretsChanged?.(); } catch { /* best effort */ }
+  };
   const secretStore = {
     get: (k) => {
       load();
@@ -89,11 +97,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       load();
       data.browser = { ...data.browser, [k]: v };
       save();
+      notifySecretsChanged();
     },
     remove: (k) => {
       load();
       delete data.browser?.[k];
       save();
+      notifySecretsChanged();
     },
   };
   const credentials = {
@@ -723,6 +733,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       if (data.clientToken) {
         data.browser = { ...data.browser, "aa.hub": JSON.stringify(hub()) };
         save();
+        notifySecretsChanged();
       }
       return {
         mode: data.mode,

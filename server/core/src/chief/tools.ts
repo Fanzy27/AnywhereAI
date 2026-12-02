@@ -411,6 +411,23 @@ function normalizeToolArgs(name: string, rawArgs: unknown): unknown {
       }
     }
     if (touched || a['config'] !== undefined) a['config'] = baseCfg
+  } else if (name === 'custom_source') {
+    const paramKeys = [
+      'name', 'kind', 'mode', 'targets', 'cloud_analysis', 'retention_days',
+      'stale_after_minutes', 'text', 'actor', 'conversation', 'subject_id', 'dry_run',
+    ]
+    const baseParams = (a['params'] && typeof a['params'] === 'object' && !Array.isArray(a['params']))
+      ? { ...(a['params'] as Record<string, unknown>) }
+      : {}
+    let touched = false
+    for (const k of paramKeys) {
+      if (a[k] !== undefined) {
+        if (baseParams[k] === undefined) baseParams[k] = a[k]
+        delete a[k]
+        touched = true
+      }
+    }
+    if (touched || a['params'] !== undefined) a['params'] = baseParams
   }
   return a
 }
@@ -450,7 +467,7 @@ const CardFilesSchema = z.array(z.union([
     mime_type: z.string().trim().max(120).optional(),
     stage_to_hub: z.boolean().optional(),
   }).strict(),
-])).max(30).optional().describe('Deliverable/reference files on paired devices or Hub attachments (reports/PDF/CSV/HTML/installers <=100 MiB; set stage_to_hub=true to cache a Hub copy under the unified attachment retention policy so downloads work even if the source device goes offline; never source code)')
+])).max(30).optional().describe('Deliverable/reference files on devices or Hub attachments (<=100 MiB; stage_to_hub=true caches a Hub copy; never source code)')
 const CardLinksSchema = z.array(z.union([
   z.string().trim().min(1).max(4_000),
   z.object({ url: z.string().trim().min(1).max(4_000), title: z.string().trim().max(200).optional(), description: z.string().trim().max(500).optional() }).strict(),
@@ -1008,6 +1025,12 @@ export class ToolRouter {
           dry_run: z.boolean().optional(),
           limit: z.number().int().min(1).max(100).optional(),
         }), (c, a) => this.watcherCall(c, a)),
+      t('custom_source', 'Chief-only: custom bridge sources. Load skill `custom-source` first.', 'act',
+        z.object({
+          action: z.enum(['list', 'get', 'create', 'update', 'pause', 'resume', 'rotate_token', 'test_push']),
+          id: Id.optional(),
+          params: z.record(z.string(), z.unknown()).optional(),
+        }), (c, a) => this.customSourceCall(c, a)),
       t('notify_anywhere', 'Send a short one-way note to your configured supervisor (default: built-in Chief Anywhere, or the supervisor configured in bots/org.md). Bounded and rate-limited.', 'act',
         z.object({ kind: z.enum(['note', 'question', 'blocker', 'done']), subject: z.string().min(1).max(200), text: z.string().min(1).max(2_000), refs: z.array(z.record(z.string(), z.unknown())).max(10).default([]) }), async (c, a) => {
           const from = this.callerAgentIdOf(c) ?? 'anywhere'
@@ -3166,6 +3189,229 @@ export class ToolRouter {
       ...(cfgObj !== undefined ? { config: cfgObj as never } : {}),
     })
     return { ok: true, watcher: formatWatcher(updated.watcher) }
+  }
+
+  private async customSourceCall(c: Ctx, raw: {
+    action: 'list' | 'get' | 'create' | 'update' | 'pause' | 'resume' | 'rotate_token' | 'test_push'
+    id?: string
+    params?: Record<string, unknown>
+  }): Promise<Record<string, unknown>> {
+    this.assertChiefOnly(c.principal, 'custom_source', c)
+    const paramsSchema = z.object({
+      name: z.string().trim().min(1).max(200).optional(),
+      kind: z.enum(['webhook', 'wechat', 'feishu', 'meeting', 'dingtalk', 'wecom', 'qq', 'whatsapp', 'imessage']).optional(),
+      mode: z.enum(['all', 'selected']).optional(),
+      targets: z.array(z.object({
+        id: z.string().trim().min(1).max(300),
+        kind: z.enum(['person', 'group', 'channel', 'meeting', 'mailbox', 'feed']).default('feed'),
+        label: z.string().trim().min(1).max(200),
+        enabled: z.boolean().default(true),
+        note: z.string().max(2000).default(''),
+      }).strict()).max(200).optional(),
+      cloud_analysis: z.boolean().optional(),
+      retention_days: z.number().int().min(1).max(365).optional(),
+      stale_after_minutes: z.number().int().min(1).max(10080).optional(),
+      text: z.string().trim().min(1).max(4000).optional(),
+      actor: z.string().max(200).optional(),
+      conversation: z.string().max(200).optional(),
+      subject_id: z.string().trim().min(1).max(300).optional(),
+      dry_run: z.boolean().optional(),
+    }).strict().default({})
+    const parsedParams = paramsSchema.safeParse(raw.params ?? {})
+    if (!parsedParams.success) {
+      throw new ProtocolError('E_VALIDATION', 'invalid custom_source params', {
+        issues: parsedParams.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      })
+    }
+    const a = { action: raw.action, id: raw.id, ...parsedParams.data }
+    const allowedKinds = new Set(['webhook', 'wechat', 'feishu', 'meeting', 'dingtalk', 'wecom', 'qq', 'whatsapp', 'imessage'])
+    const parsedTargets = a.targets
+    const svc = this.hub.sources?.service ?? new SourcesService(this.hub.db)
+    const hubUrl = (
+      this.d.cfg.AA_PUBLIC_URL ??
+      (this.d.cfg.AA_PORT > 0
+        ? `http://${this.d.cfg.AA_HOST === '0.0.0.0' ? '127.0.0.1' : this.d.cfg.AA_HOST}:${this.d.cfg.AA_PORT}`
+        : '')
+    ).replace(/\/+$/, '')
+    const docsUrl = 'https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md'
+    const endpoints = {
+      push: '/api/v1/ingest/push',
+      events: '/api/v1/ingest/events',
+      catalog: '/api/v1/ingest/catalog',
+      config: '/api/v1/ingest/config',
+      import: '/api/v1/ingest/import',
+      heartbeat: '/api/v1/ingest/heartbeat',
+    }
+    const formatBridgeSource = (s: Awaited<ReturnType<SourcesService['get']>>) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      placement: s.placement,
+      provider: s.provider,
+      state: s.state,
+      paused: s.paused,
+      cloud_analysis: s.cloudAnalysis,
+      retention_days: s.retentionDays,
+      stale_after_minutes: s.staleAfterMinutes,
+      monitoring: s.monitoring,
+      event_count: s.eventCount,
+      events_24h: s.events24h,
+      last_received_at: s.lastReceivedAt,
+      last_heartbeat_at: s.lastHeartbeatAt,
+      error_code: s.errorCode,
+    })
+    const assertBridgeOnly = (s: Awaited<ReturnType<SourcesService['get']>>) => {
+      if (s.placement !== 'bridge' && s.provider !== 'external_bridge') {
+        throw new ProtocolError(
+          'E_FORBIDDEN',
+          'custom_source only manages custom external-bridge sources (placement="bridge"); built-in cloud/local connectors must be configured in the Sources UI.',
+          { sourceId: s.id, placement: s.placement, provider: s.provider },
+        )
+      }
+    }
+
+    if (a.action === 'list') {
+      const all = await svc.list()
+      const custom = all.filter((s) => s.placement === 'bridge' || s.provider === 'external_bridge')
+      return {
+        custom_sources: custom.map(formatBridgeSource),
+        other_sources_count: all.length - custom.length,
+        hub_url: hubUrl || undefined,
+        endpoints,
+        docs_url: docsUrl,
+      }
+    }
+
+    if (a.action === 'create') {
+      if (!a.name || a.name.trim() === '') {
+        throw new ProtocolError('E_VALIDATION', 'name is required for custom_source action="create"')
+      }
+      const targets = parsedTargets ?? []
+      const mode: 'all' | 'selected' = a.mode ?? (targets.length > 0 ? 'selected' : 'all')
+      const kind = a.kind ?? 'webhook'
+      if (!allowedKinds.has(kind)) {
+        throw new ProtocolError('E_VALIDATION', `unsupported custom source kind: ${kind}`)
+      }
+      const created = await svc.create({
+        kind,
+        name: a.name.trim(),
+        connectionMode: 'bridge',
+        placement: 'bridge',
+        provider: 'external_bridge',
+        cloudAnalysis: a.cloud_analysis ?? true,
+        retentionDays: a.retention_days ?? 30,
+        staleAfterMinutes: a.stale_after_minutes ?? 120,
+        monitoring: { mode, targets },
+      })
+      await this.hub.auth.audit(c.principal, 'chief.custom_source.create', 'source', created.source.id, {
+        kind: created.source.kind,
+        mode,
+        targetCount: targets.length,
+      })
+      return {
+        ok: true,
+        source: formatBridgeSource(created.source),
+        ingest_token: created.token,
+        hub_url: hubUrl || undefined,
+        endpoints,
+        config_json: {
+          protocolVersion: '1',
+          hubUrl: hubUrl || '<HUB_URL>',
+          sourceId: created.source.id,
+          token: created.token,
+          format: kind === 'wechat' ? 'chatlab' : 'normalized',
+        },
+        docs_url: docsUrl,
+        security_note: 'ingest_token is shown once and scoped strictly to writing this single source. Never commit it to git or embed it in URLs; save config files with chmod 600.',
+      }
+    }
+
+    if (!a.id) {
+      throw new ProtocolError('E_VALIDATION', `id is required for custom_source action="${a.action}"`)
+    }
+    const existing = await svc.get(a.id)
+    assertBridgeOnly(existing)
+
+    if (a.action === 'get') {
+      const cat = await svc.catalog(a.id)
+      return {
+        source: formatBridgeSource(existing),
+        catalog: cat.subjects,
+        hub_url: hubUrl || undefined,
+        endpoints,
+        docs_url: docsUrl,
+      }
+    }
+
+    if (a.action === 'pause' || a.action === 'resume') {
+      const updated = await svc.patch(a.id, { paused: a.action === 'pause' })
+      await this.hub.auth.audit(c.principal, `chief.custom_source.${a.action}`, 'source', a.id, {})
+      return { ok: true, source: formatBridgeSource(updated) }
+    }
+
+    if (a.action === 'rotate_token') {
+      const rot = await svc.rotate(a.id)
+      await this.hub.auth.audit(c.principal, 'chief.custom_source.rotate_token', 'source', a.id, {})
+      return {
+        ok: true,
+        source_id: a.id,
+        ingest_token: rot.token,
+        issued_at: rot.issuedAt,
+        hub_url: hubUrl || undefined,
+        endpoints,
+        config_json: {
+          protocolVersion: '1',
+          hubUrl: hubUrl || '<HUB_URL>',
+          sourceId: existing.id,
+          token: rot.token,
+          format: existing.kind === 'wechat' ? 'chatlab' : 'normalized',
+        },
+        security_note: 'Previous token is revoked immediately. Save config files with chmod 600.',
+      }
+    }
+
+    if (a.action === 'test_push') {
+      const firstEnabled = existing.monitoring.targets.find((t) => t.enabled)
+      const targetId =
+        a.subject_id ??
+        (existing.monitoring.mode === 'selected' && firstEnabled ? firstEnabled.id : undefined)
+      const out = await svc.push(
+        a.id,
+        {
+          text: a.text ?? 'AnywhereAI 自定义信息源测试推送：链路已接通。',
+          actor: a.actor ?? 'AnywhereAI 测试',
+          conversation: a.conversation ?? firstEnabled?.label ?? existing.name,
+          kind: 'message',
+          ...(targetId ? { targetId } : {}),
+        },
+        { dryRun: a.dry_run === true },
+      )
+      await this.hub.auth.audit(c.principal, 'chief.custom_source.test_push', 'source', a.id, {
+        dryRun: Boolean(out.dryRun),
+        accepted: out.accepted ?? 0,
+        filtered: out.filtered ?? 0,
+      })
+      return { ...out, source_id: a.id }
+    }
+
+    // update
+    const patchBody: Record<string, unknown> = {}
+    if (a.name !== undefined) patchBody['name'] = a.name
+    if (a.cloud_analysis !== undefined) patchBody['cloudAnalysis'] = a.cloud_analysis
+    if (a.retention_days !== undefined) patchBody['retentionDays'] = a.retention_days
+    if (a.stale_after_minutes !== undefined) patchBody['staleAfterMinutes'] = a.stale_after_minutes
+    if (a.mode !== undefined || parsedTargets !== undefined) {
+      patchBody['monitoring'] = {
+        mode: a.mode ?? existing.monitoring.mode,
+        targets: parsedTargets ?? existing.monitoring.targets,
+      }
+    }
+    if (Object.keys(patchBody).length === 0) {
+      throw new ProtocolError('E_VALIDATION', 'provide at least one field to update (name, mode, targets, cloud_analysis, retention_days, stale_after_minutes)')
+    }
+    const updated = await svc.patch(a.id, patchBody)
+    await this.hub.auth.audit(c.principal, 'chief.custom_source.update', 'source', a.id, {})
+    return { ok: true, source: formatBridgeSource(updated) }
   }
 
   private async packCall(c: Ctx, a: {

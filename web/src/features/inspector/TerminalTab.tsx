@@ -6,6 +6,7 @@ import '@xterm/xterm/css/xterm.css'
 import { TerminalInfoSchema, TerminalReadResultSchema } from '../../../../packages/protocol/src/terminal.ts'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { bindXtermCopyShortcut, XTERM_SELECTION_THEME } from '../../lib/clipboard'
 import { useT } from '../../lib/i18n'
 import { buildResumeTerminalCommand } from '../chat/terminalHandoff'
 
@@ -56,8 +57,9 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     let closed = false
     const bridge = window.aaTerminal
     const id = `local_${crypto.randomUUID()}`
-    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 5000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' } })
+    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 5000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
     const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
+    const unbindCopy = bindXtermCopyShortcut(screen, host.current)
     setStatus('opening'); setError(null)
     const offData = bridge.onData((event) => { if (!closed && event.id === id) screen.write(event.data) })
     const offExit = bridge.onExit((event) => { if (!closed && event.id === id) { setStatus('exited'); screen.write(`\r\n${labels.current('insp.terminal.exited', { code: event.exitCode ?? '?' })}\r\n`) } })
@@ -79,7 +81,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const hide = () => { void bridge.close({ id }).catch(() => undefined) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; sendLineRef.current = null; offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
+      closed = true; sendLineRef.current = null; unbindCopy(); offData(); offExit(); observer.disconnect(); input.dispose(); window.removeEventListener('pagehide', hide); hide()
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }
@@ -89,8 +91,9 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     if (!host.current || mode === 'detecting' || mode === 'local') return
     let closed = false, terminalId: string | undefined, cursor = 0, polling: ReturnType<typeof setTimeout> | undefined
     let inputBuffer = '', inputTimer: ReturnType<typeof setTimeout> | undefined, writes = Promise.resolve(), inputFailed = false
-    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 3000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' } })
+    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 3000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec', ...XTERM_SELECTION_THEME } })
     const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
+    const unbindCopy = bindXtermCopyShortcut(screen, host.current)
     const path = () => `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId!)}`
     const fail = (reason: unknown) => { inputFailed = true; if (!closed) { const code = isApiError(reason) ? reason.code : 'E_NETWORK'; setStatus('error'); setError(code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${code})\r\n`) } }
     const flush = () => {
@@ -150,7 +153,7 @@ export function TerminalTab({ sessionId, deviceId, cwd, visible, agentId, sessio
     const hide = () => { if (terminalId) void hubClient.delete(path(), { retries: 0 }).catch(() => {}) }
     window.addEventListener('pagehide', hide)
     return () => {
-      closed = true; sendLineRef.current = null; clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
+      closed = true; sendLineRef.current = null; unbindCopy(); clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
       try { screen.dispose() } catch { /* ignore disposal race during session switch */ }
       terminal.current = null; fit.current = null
     }

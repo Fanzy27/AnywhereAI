@@ -9,21 +9,32 @@ const crypto = require('node:crypto')
 
 const MAX_LINES = 20000
 const MAX_EVENTS_PER_CALL = 5000
+const COMPACT_BYTES = 8 * 1024 * 1024
 
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || 'x'
 const spaceDir = (base, space) => path.join(base, crypto.createHash('sha256').update(String(space)).digest('hex').slice(0, 16))
 const fileOf = (base, space, id) => path.join(spaceDir(base, space), `${safe(id)}.jsonl`)
 const metaOf = (base, space, id) => path.join(spaceDir(base, space), `${safe(id)}.meta.json`)
 
-function readLines(file) {
-  let text
-  try { text = fs.readFileSync(file, 'utf8') } catch { return [] }
+function parseLinesText(text) {
   const out = []
   for (const line of text.split('\n')) {
     if (!line) continue
     try { const e = JSON.parse(line); if (e && typeof e.seq === 'number' && typeof e.kind === 'string') out.push(e) } catch { /* torn last line: ignore */ }
   }
   return out
+}
+
+function readLines(file) {
+  let text
+  try { text = fs.readFileSync(file, 'utf8') } catch { return [] }
+  return parseLinesText(text)
+}
+
+async function readLinesAsync(file) {
+  let text
+  try { text = await fs.promises.readFile(file, 'utf8') } catch { return [] }
+  return parseLinesText(text)
 }
 
 function writeAtomic(file, text) {
@@ -33,7 +44,38 @@ function writeAtomic(file, text) {
   fs.renameSync(tmp, file)
 }
 
+async function writeAtomicAsync(file, text) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true })
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  await fs.promises.writeFile(tmp, text, { mode: 0o600 })
+  await fs.promises.rename(tmp, file)
+}
+
+function normalizeMeta(meta) {
+  return {
+    beforeSeq: meta?.beforeSeq ?? null,
+    windowStartSeq: meta?.windowStartSeq ?? null,
+    hasMoreBefore: meta?.hasMoreBefore === true,
+    lastSeq: Number(meta?.lastSeq) || 0,
+    updatedAt: Number(meta?.updatedAt) || Date.now(),
+  }
+}
+
 function createSessionLog(base) {
+  // Serialize async file operations per (space, id) so concurrent IPC appends/reads/compactions stay strictly ordered
+  // while keeping the Electron main process event loop non-blocking.
+  const queues = new Map()
+  const enqueue = (space, id, task) => {
+    const key = `${space}\0${id}`
+    const prev = queues.get(key) || Promise.resolve()
+    const run = prev.catch(() => undefined).then(task)
+    const cleanup = run.finally(() => {
+      if (queues.get(key) === cleanup) queues.delete(key)
+    })
+    queues.set(key, cleanup)
+    return run
+  }
+
   return {
     /** Append events (append-only; readers sort/dedupe by seq, so out-of-order backfill blocks are fine). */
     append(space, id, events) {
@@ -51,7 +93,7 @@ function createSessionLog(base) {
       // MAX_LINES events so out-of-order backfill/gap-heal appends never evict newer/middle events.
       try {
         const stat = fs.statSync(file)
-        if (stat.size > 8 * 1024 * 1024) {
+        if (stat.size > COMPACT_BYTES) {
           const bySeq = new Map()
           for (const e of readLines(file)) bySeq.set(e.seq, e)
           const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
@@ -64,6 +106,40 @@ function createSessionLog(base) {
       if (fresh.length > 0) this.setMeta(space, id, { ...meta, lastSeq })
       return { appended: fresh.length, lastSeq }
     },
+    /** Non-blocking async variant used by Electron IPC handlers so multi-MB JSONL I/O never stalls the main process. */
+    appendAsync(space, id, events) {
+      if (typeof space !== 'string' || typeof id !== 'string' || !Array.isArray(events)) {
+        return Promise.reject(new Error('E_VALIDATION'))
+      }
+      const list = events.slice(0, MAX_EVENTS_PER_CALL).filter((e) => e && typeof e.seq === 'number' && typeof e.kind === 'string')
+      return enqueue(space, id, async () => {
+        const file = fileOf(base, space, id)
+        let meta = {}
+        try { meta = JSON.parse(await fs.promises.readFile(metaOf(base, space, id), 'utf8')) } catch { meta = {} }
+        const from = meta.lastSeq || 0
+        const fresh = list.slice().sort((a, b) => a.seq - b.seq)
+        if (fresh.length > 0) {
+          await fs.promises.mkdir(path.dirname(file), { recursive: true })
+          await fs.promises.appendFile(file, fresh.map((e) => JSON.stringify(e)).join('\n') + '\n', { mode: 0o600 })
+        }
+        try {
+          const stat = await fs.promises.stat(file)
+          if (stat.size > COMPACT_BYTES) {
+            const bySeq = new Map()
+            for (const e of await readLinesAsync(file)) bySeq.set(e.seq, e)
+            const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+            if (sorted.length > MAX_LINES) {
+              await writeAtomicAsync(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
+            }
+          }
+        } catch { /* no file yet */ }
+        const lastSeq = Math.max(from, ...fresh.map((e) => e.seq))
+        if (fresh.length > 0) {
+          await writeAtomicAsync(metaOf(base, space, id), JSON.stringify(normalizeMeta({ ...meta, lastSeq })))
+        }
+        return { appended: fresh.length, lastSeq }
+      })
+    },
     /** All events held for this session, ascending seq, unique. */
     read(space, id) {
       if (typeof space !== 'string' || typeof id !== 'string') throw new Error('E_VALIDATION')
@@ -71,23 +147,48 @@ function createSessionLog(base) {
       for (const e of readLines(fileOf(base, space, id))) bySeq.set(e.seq, e)
       return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
     },
+    readAsync(space, id) {
+      if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
+      return enqueue(space, id, async () => {
+        const bySeq = new Map()
+        for (const e of await readLinesAsync(fileOf(base, space, id))) bySeq.set(e.seq, e)
+        return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+      })
+    },
     meta(space, id) {
       try { return JSON.parse(fs.readFileSync(metaOf(base, space, id), 'utf8')) } catch { return {} }
     },
+    metaAsync(space, id) {
+      if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
+      return enqueue(space, id, async () => {
+        try { return JSON.parse(await fs.promises.readFile(metaOf(base, space, id), 'utf8')) } catch { return {} }
+      })
+    },
     setMeta(space, id, meta) {
-      const value = {
-        beforeSeq: meta?.beforeSeq ?? null,
-        windowStartSeq: meta?.windowStartSeq ?? null,
-        hasMoreBefore: meta?.hasMoreBefore === true,
-        lastSeq: Number(meta?.lastSeq) || 0,
-        updatedAt: Number(meta?.updatedAt) || Date.now(),
-      }
+      const value = normalizeMeta(meta)
       writeAtomic(metaOf(base, space, id), JSON.stringify(value))
       return value
+    },
+    setMetaAsync(space, id, meta) {
+      if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
+      return enqueue(space, id, async () => {
+        const value = normalizeMeta(meta)
+        await writeAtomicAsync(metaOf(base, space, id), JSON.stringify(value))
+        return value
+      })
     },
     drop(space, id) {
       for (const f of [fileOf(base, space, id), metaOf(base, space, id)]) { try { fs.unlinkSync(f) } catch { /* absent */ } }
       return true
+    },
+    dropAsync(space, id) {
+      if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
+      return enqueue(space, id, async () => {
+        for (const f of [fileOf(base, space, id), metaOf(base, space, id)]) {
+          try { await fs.promises.unlink(f) } catch { /* absent */ }
+        }
+        return true
+      })
     },
     pathOf(space, id) { return fileOf(base, space, id) },
   }
@@ -97,20 +198,20 @@ function createSessionLog(base) {
 function registerSessionLogIpc({ app, ipcMain, trusted }) {
   const base = path.join(process.env.AA_HOME || app.getPath('userData'), 'session-logs')
   const log = createSessionLog(base)
-  const handle = (channel, fn) => ipcMain.handle(channel, (e, arg) => {
+  const handle = (channel, fn) => ipcMain.handle(channel, async (e, arg) => {
     try {
       trusted(e)
       const space = typeof arg?.space === 'string' ? arg.space : ''
       const id = typeof arg?.id === 'string' ? arg.id : ''
       if (!space || !id) throw new Error('E_VALIDATION')
-      return { ok: true, value: fn(space, id, arg) }
+      return { ok: true, value: await fn(space, id, arg) }
     } catch (err) { return { ok: false, error: String(err && err.message || err).slice(0, 200) } }
   })
-  handle('aa:sessionlog:read', (space, id) => log.read(space, id))
-  handle('aa:sessionlog:append', (space, id, arg) => log.append(space, id, arg.events))
-  handle('aa:sessionlog:meta', (space, id) => log.meta(space, id))
-  handle('aa:sessionlog:setmeta', (space, id, arg) => log.setMeta(space, id, arg.meta))
-  handle('aa:sessionlog:drop', (space, id) => log.drop(space, id))
+  handle('aa:sessionlog:read', (space, id) => log.readAsync(space, id))
+  handle('aa:sessionlog:append', (space, id, arg) => log.appendAsync(space, id, arg.events))
+  handle('aa:sessionlog:meta', (space, id) => log.metaAsync(space, id))
+  handle('aa:sessionlog:setmeta', (space, id, arg) => log.setMetaAsync(space, id, arg.meta))
+  handle('aa:sessionlog:drop', (space, id) => log.dropAsync(space, id))
   return log
 }
 

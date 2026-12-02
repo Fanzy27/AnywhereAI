@@ -93,10 +93,39 @@ if (!allowMultiInstance) {
 // ---------- window state (remember size/position/full-screen) ----------
 const stateFile = () => path.join(app.getPath('userData'), 'window-state.json')
 const readState = () => { try { return JSON.parse(fs.readFileSync(stateFile(), 'utf8')) } catch { return {} } }
-const saveState = () => {
-  if (!win || win.isDestroyed() || win.isMinimized()) return
+let saveStateTimer = null
+let pendingStatePayload = null
+let stateWriteChain = Promise.resolve()
+const snapshotWindowState = () => {
+  if (!win || win.isDestroyed() || win.isMinimized()) return null
   // getNormalBounds() is the restored size (not the maximised/full-screen one), so it is safe to record in any state.
-  try { fs.writeFileSync(stateFile(), JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized(), fullscreen: win.isFullScreen() })) } catch { /* best effort */ }
+  return JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized(), fullscreen: win.isFullScreen() })
+}
+const flushStateAsync = () => {
+  if (saveStateTimer) { clearTimeout(saveStateTimer); saveStateTimer = null }
+  const payload = pendingStatePayload ?? snapshotWindowState()
+  pendingStatePayload = null
+  if (!payload) return
+  const target = stateFile()
+  stateWriteChain = stateWriteChain.then(() => fs.promises.writeFile(target, payload).catch(() => undefined))
+}
+const flushStateSync = () => {
+  if (saveStateTimer) { clearTimeout(saveStateTimer); saveStateTimer = null }
+  const payload = pendingStatePayload ?? snapshotWindowState()
+  pendingStatePayload = null
+  if (!payload) return
+  try { fs.writeFileSync(stateFile(), payload) } catch { /* best effort */ }
+}
+const saveState = (immediate = false) => {
+  const payload = snapshotWindowState()
+  if (!payload) return
+  pendingStatePayload = payload
+  if (immediate) {
+    flushStateAsync()
+    return
+  }
+  if (saveStateTimer) clearTimeout(saveStateTimer)
+  saveStateTimer = setTimeout(flushStateAsync, 250)
 }
 // A saved position can point at a monitor that is gone: drop the coordinates and let the OS place the window.
 const onScreen = (b) => screen.getAllDisplays().some(({ workArea: a }) =>
@@ -131,15 +160,15 @@ function createWindow() {
       console.error('E_RENDERER_FAILURE')
   })
 
-  win.on('resize', saveState); win.on('move', saveState); win.on('maximize', saveState); win.on('unmaximize', saveState)
+  win.on('resize', () => saveState(false)); win.on('move', () => saveState(false)); win.on('maximize', () => saveState(true)); win.on('unmaximize', () => saveState(true))
   // Keep Desktop Pet permanently pinned on top whenever the main window minimizes or hides.
   win.on('minimize', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
   win.on('hide', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
   // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
-  win.on('enter-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
-  win.on('leave-full-screen', () => { saveState(); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
+  win.on('enter-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
+  win.on('leave-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
   // Close = hide to tray (the assistant keeps running); Quit from tray/menu really exits.
-  win.on('close', (e) => { saveState(); if (!quitting && process.platform !== 'darwin' && trayPopover?.getTray?.()) { e.preventDefault(); win.hide() } })
+  win.on('close', (e) => { flushStateSync(); if (!quitting && process.platform !== 'darwin' && trayPopover?.getTray?.()) { e.preventDefault(); win.hide() } })
   win.on('closed', () => { win = null })
 
   if (DEV) win.loadURL(DEV_URL); else win.loadURL(uiOrigin)
@@ -193,10 +222,42 @@ ipcMain.on('aa:titlebar-overlay', (_e, opts) => {
     try { win.setTitleBarOverlay({ color, symbolColor, height }) } catch { /* older Electron */ }
   }
 })
-ipcMain.handle('aa:notify', (_e, title, body, hash) => {
+const activeOsNotifications = new Set()
+ipcMain.handle('aa:notify', (_e, title, body, hash, meta) => {
   if (!Notification.isSupported()) return false
   const safeHash = typeof hash === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(hash) ? hash : '#/inbox'
-  const n = new Notification({ title, body, silent: false }); n.on('click', () => showWindow(safeHash)); n.show(); return true
+  const key = meta && typeof meta.key === 'string' ? meta.key.trim().slice(0, 180) : ''
+  const tags = meta && Array.isArray(meta.tags)
+    ? meta.tags.slice(0, 12).map((t) => String(t).trim().slice(0, 180)).filter(Boolean)
+    : []
+  const n = new Notification({ title, body, silent: false })
+  const entry = { n, hash: safeHash, key, tags }
+  activeOsNotifications.add(entry)
+  n.on('close', () => { activeOsNotifications.delete(entry) })
+  n.on('click', () => {
+    activeOsNotifications.delete(entry)
+    showWindow(safeHash)
+  })
+  n.show()
+  return true
+})
+ipcMain.on('aa:tray:dismiss-os-notifs', (e, match) => {
+  try { trusted(e) } catch { return }
+  const all = Boolean(match?.all)
+  const keySet = new Set(Array.isArray(match?.keys) ? match.keys.map((k) => String(k).trim()).filter(Boolean) : [])
+  const hashSet = new Set(Array.isArray(match?.hashes) ? match.hashes.map((h) => String(h).trim()).filter(Boolean) : [])
+  if (!all && keySet.size === 0 && hashSet.size === 0) return
+  for (const entry of [...activeOsNotifications]) {
+    if (
+      all
+      || (entry.key && keySet.has(entry.key))
+      || (entry.hash && hashSet.has(entry.hash))
+      || entry.tags.some((t) => keySet.has(t))
+    ) {
+      try { entry.n.close() } catch { /* ignore */ }
+      activeOsNotifications.delete(entry)
+    }
+  }
 })
 ipcMain.on('aa:badge', (_e, n) => {
   const count = Math.max(0, Math.min(99, n | 0))
@@ -209,8 +270,8 @@ ipcMain.handle('aa:consume-deep-link', () => {
   pendingDeepLink = null
   return url
 })
-// Copy buttons fall back to this when the renderer's async clipboard API is unavailable.
-ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 20000) clipboard.writeText(text) } catch { /* ignore */ } })
+// Copy buttons & copy-shortcut fallback use this when the renderer's async clipboard API is unavailable.
+ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 2000000) clipboard.writeText(text) } catch { /* ignore */ } })
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
 const devOrigin = DEV ? resolveDevOrigin({ dev: DEV, devUrl: DEV_URL }) : undefined
 const setup = createSetupRuntime({
@@ -223,6 +284,9 @@ const setup = createSetupRuntime({
   devOrigin,
   onProvisionProgress: (evt) => {
     try { win?.webContents?.send('aa:setup:provision-progress', evt) } catch { /* window closed */ }
+  },
+  onSecretsChanged: () => {
+    try { win?.webContents?.send('aa:secrets:changed') } catch { /* window closed */ }
   },
 })
 const bootstrapAgent = createBootstrapAgentManager({
@@ -248,6 +312,11 @@ desktopPet = createDesktopPetManager({
   ipcMain,
   dialog,
   desktopCapturer,
+  clipboard,
+  nativeImage,
+  systemPreferences,
+  shell,
+  openExternal,
   trusted,
   getMainWindow: () => win,
   showWindow,
@@ -345,13 +414,61 @@ for (const method of ['get', 'set', 'remove']) ipcMain.on('aa:secrets:' + method
 
 // Reminder bookkeeping (which pending requests the user was already told about). The UI's origin is a random loopback port,
 // so localStorage is wiped on every launch; this file lives in userData instead so a request is announced exactly once.
-const pendingSeenFile = () => path.join(app.getPath('userData'), 'pending-seen.json')
-ipcMain.on('aa:pending-seen:get', e => { try { trusted(e); e.returnValue = fs.readFileSync(pendingSeenFile(), 'utf8') } catch { e.returnValue = null } })
-ipcMain.on('aa:pending-seen:set', (e, value) => { try { trusted(e); if (typeof value !== 'string' || value.length > 200000) throw new Error('invalid'); JSON.parse(value); const file = pendingSeenFile(); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file + '.tmp', value, { mode: 0o600 }); fs.renameSync(file + '.tmp', file); e.returnValue = true } catch { e.returnValue = false } })
+function createAsyncJsonStore(fileFn, maxBytes) {
+  let loaded = false
+  let value = null
+  let pending = null
+  let writeChain = Promise.resolve()
+  const persistAtomic = async (file, text) => {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true })
+    const tmp = `${file}.tmp`
+    await fs.promises.writeFile(tmp, text, { mode: 0o600 })
+    await fs.promises.rename(tmp, file)
+  }
+  return {
+    get() {
+      if (loaded) return value
+      loaded = true
+      try { value = fs.readFileSync(fileFn(), 'utf8') } catch { value = null }
+      return value
+    },
+    set(next) {
+      if (typeof next !== 'string' || next.length > maxBytes) throw new Error('invalid')
+      JSON.parse(next)
+      loaded = true
+      if (value === next) return true
+      value = next
+      pending = next
+      const file = fileFn()
+      writeChain = writeChain.then(async () => {
+        if (pending === null) return
+        const toWrite = pending
+        pending = null
+        try { await persistAtomic(file, toWrite) } catch { /* best effort */ }
+      })
+      return true
+    },
+    flushSync() {
+      if (pending === null) return
+      const toWrite = pending
+      pending = null
+      try {
+        const file = fileFn()
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(`${file}.tmp`, toWrite, { mode: 0o600 })
+        fs.renameSync(`${file}.tmp`, file)
+      } catch { /* best effort */ }
+    },
+  }
+}
+const pendingSeenStore = createAsyncJsonStore(() => path.join(app.getPath('userData'), 'pending-seen.json'), 200000)
+const prefsStore = createAsyncJsonStore(() => path.join(app.getPath('userData'), 'preferences.json'), 100000)
+ipcMain.on('aa:pending-seen:get', (e) => { try { trusted(e); e.returnValue = pendingSeenStore.get() } catch { e.returnValue = null } })
+ipcMain.on('aa:pending-seen:set', (e, value) => { try { trusted(e); e.returnValue = pendingSeenStore.set(value) } catch { e.returnValue = false } })
 
 // Installation preferences survive changing loopback ports; only the fixed non-secret settings key is allowed.
-ipcMain.on('aa:prefs:get', e => { try { trusted(e); e.returnValue = fs.readFileSync(path.join(app.getPath('userData'),'preferences.json'),'utf8') } catch { e.returnValue = null } })
-ipcMain.on('aa:prefs:set', (e, value) => { try { trusted(e); if (typeof value !== 'string' || value.length > 100000) throw new Error('invalid'); JSON.parse(value);const file=path.join(app.getPath('userData'),'preferences.json');fs.mkdirSync(app.getPath('userData'),{recursive:true});fs.writeFileSync(file+'.tmp',value,{mode:0o600});fs.renameSync(file+'.tmp',file);e.returnValue=true } catch {e.returnValue=false} })
+ipcMain.on('aa:prefs:get', (e) => { try { trusted(e); e.returnValue = prefsStore.get() } catch { e.returnValue = null } })
+ipcMain.on('aa:prefs:set', (e, value) => { try { trusted(e); e.returnValue = prefsStore.set(value) } catch { e.returnValue = false } })
 // ---------- app menu (gives macOS the standard Edit/Window commands so copy/paste/⌘Q work) ----------
 function buildMenu() {
   const mac = process.platform === 'darwin'
@@ -407,6 +524,6 @@ app.whenReady().then(async () => {
   app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
 })
 let stopped = false
-app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); bootstrapAgent.closeAll(); trayPopover?.shutdown?.(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
+app.on('before-quit', e => { quitting = true; flushStateSync(); pendingSeenStore.flushSync(); prefsStore.flushSync(); if (stopped) return; e.preventDefault(); bootstrapAgent.closeAll(); trayPopover?.shutdown?.(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
 app.on('will-quit', () => globalShortcut.unregisterAll())
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !trayPopover?.getTray?.()) app.quit() })

@@ -33,6 +33,8 @@ interface Active {
   from: number
   /** number of source lines the textarea currently covers */
   len: number
+  /** original line count in the frozen `draft` snapshot when this block was opened */
+  origLen: number
   /** visible text per line (what the textarea shows) */
   lines: string[]
   /** hidden machine tail per visible line */
@@ -123,6 +125,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   /** the last body known to be in the store — what our pending edit is relative to */
   const baseRef = useRef(body)
   const activeRef = useRef<Active | null>(null)
+  /** frozen text slices before/after the active block so typing doesn't split/re-parse the entire doc on every keystroke */
+  const activeEdgesRef = useRef<{ hasBefore: boolean; before: string; hasAfter: boolean; after: string } | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const caretReq = useRef<number | { start: number; end: number } | null>(null)
   const didAutoFocus = useRef(false)
@@ -139,6 +143,14 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
 
   const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
   const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
+  const captureActiveEdges = useCallback((ls: readonly string[], from: number, len: number) => {
+    activeEdgesRef.current = {
+      hasBefore: from > 0,
+      before: from > 0 ? ls.slice(0, from).join('\n') : '',
+      hasAfter: from + len < ls.length,
+      after: from + len < ls.length ? ls.slice(from + len).join('\n') : '',
+    }
+  }, [])
 
   /* ---------- saving ---------- */
   const flush = useCallback(() => {
@@ -188,19 +200,27 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const a = activeRef.current
     if (a) {
       const oldLines = mine.split('\n').slice(a.from, a.from + a.len)
-      const at = relocate(merged.split('\n'), oldLines, a.from)
-      if (at < 0) setAct(null)
-      else if (at !== a.from) setAct({ ...a, from: at })
+      const mergedLines = merged.split('\n')
+      const at = relocate(mergedLines, oldLines, a.from)
+      if (at < 0) {
+        activeEdgesRef.current = null
+        setAct(null)
+      } else {
+        captureActiveEdges(mergedLines, at, a.len)
+        if (at !== a.from || a.origLen !== a.len) setAct({ ...a, from: at, origLen: a.len })
+      }
     }
     setDraft(merged)
     if (merged !== body) schedule(); else setStatus('saved')
-  }, [body, live, path, setAct, setDraft, schedule])
+  }, [body, live, path, setAct, setDraft, schedule, captureActiveEdges])
 
   /* ---------- structure ---------- */
   const lines = useMemo(() => draft.split('\n'), [draft])
   const start = useMemo(() => bodyStart(draft), [draft])
-  const pre = useMemo(() => parseLines(lines, start, active ? active.from : Infinity), [lines, start, active])
-  const post = useMemo(() => (active ? parseLines(lines, active.from + active.len, Infinity) : []), [lines, active])
+  const activeFrom = active?.from ?? null
+  const activeOrigEnd = active ? active.from + active.origLen : null
+  const pre = useMemo(() => parseLines(lines, start, activeFrom ?? Infinity), [lines, start, activeFrom])
+  const post = useMemo(() => (activeOrigEnd !== null ? parseLines(lines, activeOrigEnd, Infinity) : []), [lines, activeOrigEnd])
   const units = useMemo(() => [...unitsOf(pre), ...unitsOf(post)], [pre, post])
   const bodyEmptyBelowH1 = useMemo(() => {
     let seenH1 = false
@@ -222,28 +242,31 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const visible = parts.map((p) => p.text)
     const text = visible.join('\n')
     caretReq.current = caret === 'end' ? text.length : Math.max(0, Math.min(caret, text.length))
-    setAct({ from, len: src.length, lines: visible, tails: parts.map((p) => p.tail), kind, created })
-  }, [setAct])
+    captureActiveEdges(ls, from, src.length)
+    setAct({ from, len: src.length, origLen: src.length, lines: visible, tails: parts.map((p) => p.tail), kind, created })
+  }, [setAct, captureActiveEdges])
 
   /** Stop editing. An editor this component inserted and that was left empty takes its lines back. Returns the line shift it caused. */
   const close = useCallback((): { at: number; shift: number } => {
     const a = activeRef.current
     if (!a) return { at: 0, shift: 0 }
+    activeEdgesRef.current = null
     setAct(null)
     if (a.created && isEmpty(a)) {
       const ls = draftRef.current.split('\n')
       const n = a.created.n + a.len - 1
       ls.splice(a.created.at, n)
       change(ls.join('\n'))
-      return { at: a.created.at, shift: -n }
+      return { at: a.created.at, shift: -a.created.n }
     }
+    setDraft(draftRef.current)
     flush()
     if (a.kind === 'h1') {
       const committed = (a.lines[0] ?? '').replace(/^#\s*/, '').trim()
       if (committed) onTitleCommitRef.current?.(committed)
     }
-    return { at: a.from, shift: 0 }
-  }, [setAct, change, flush])
+    return { at: a.from, shift: a.len - a.origLen }
+  }, [setAct, setDraft, change, flush])
 
   // Keep active block editor clean when toggling between live preview and source mode.
   const prevSource = useRef(source)
@@ -258,19 +281,29 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     }
   }, [source, close, flush])
 
-  /** Replace the active editor's visible text. */
+  /** Replace the active editor's visible text (O(active block); leaves `pre`/`post` frozen until close). */
   const edit = useCallback((value: string, caret?: number) => {
     const a = activeRef.current
     if (!a) return
     const next = value.split('\n')
     const tails = remapTails(a.lines, a.tails, next)
     const joined = next.map((l, i) => joinHidden(l, tails[i]))
-    const ls = draftRef.current.split('\n')
-    ls.splice(a.from, a.len, ...joined)
+    const edges = activeEdgesRef.current
+    if (edges) {
+      const parts: string[] = []
+      if (edges.hasBefore) parts.push(edges.before)
+      parts.push(...joined)
+      if (edges.hasAfter) parts.push(edges.after)
+      draftRef.current = parts.join('\n')
+    } else {
+      const ls = draftRef.current.split('\n')
+      ls.splice(a.from, a.len, ...joined)
+      draftRef.current = ls.join('\n')
+    }
     if (caret !== undefined) caretReq.current = caret
     setAct({ ...a, len: joined.length, lines: next, tails })
-    change(ls.join('\n'))
-  }, [setAct, change])
+    schedule()
+  }, [setAct, schedule])
 
   /** Open a new paragraph after line `after`, separated by blank lines so it stays its own block. */
   const openNewAfter = useCallback((after: number, text = '') => {
@@ -321,7 +354,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       else ta.setSelectionRange(c.start, c.end)
       ensureVisible()
     }
-  })
+  }, [active, source ? draft : null, autosize, ensureVisible])
   // Newly created blank doc: auto-focus the H1 line and select the placeholder title so typing immediately names the document.
   useEffect(() => {
     if (!autoFocusTitle || readOnly || source || didAutoFocus.current) return
@@ -337,9 +370,10 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       const prefixLen = (/^#\s+/.exec(line)?.[0].length) ?? 2
       const hidden = splitHidden(line)
       caretReq.current = { start: prefixLen, end: hidden.text.length }
-      setAct({ from: h1Line, len: 1, lines: [hidden.text], tails: [hidden.tail], kind: 'h1' })
+      captureActiveEdges(ls, h1Line, 1)
+      setAct({ from: h1Line, len: 1, origLen: 1, lines: [hidden.text], tails: [hidden.tail], kind: 'h1' })
     }
-  }, [autoFocusTitle, readOnly, source, start, setAct])
+  }, [autoFocusTitle, readOnly, source, start, setAct, captureActiveEdges])
   // iOS: the keyboard shrinks the visual viewport, not the layout. Pad the end of the document by the keyboard height and keep the
   // caret line above it.
   useEffect(() => {
@@ -493,7 +527,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const v = ta.value, s = ta.selectionStart, en = ta.selectionEnd
     const collapsed = s === en
     const prevUnit = () => [...units].reverse().find((u) => u.to < a.from)
-    const nextUnit = () => units.find((u) => u.from >= a.from + a.len)
+    const nextUnit = () => units.find((u) => u.from >= a.from + a.origLen)
     if (e.key === 'Enter' && !e.shiftKey && collapsed) {
       if (a.kind === 'li' && a.len === 1) {
         e.preventDefault()
@@ -524,7 +558,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           const committed = head.replace(/^#\s*/, '').trim()
           if (committed) onTitleCommitRef.current?.(committed)
         }
-        openNewAfter(a.from + a.len - 1, rest.replace(/^\s+/, ''))
+        const curLen = activeRef.current?.len ?? a.len
+        openNewAfter(a.from + curLen - 1, rest.replace(/^\s+/, ''))
         return
       }
     }
@@ -650,8 +685,9 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     )
   }
 
-  const hooks = readOnly ? undefined : { onToggleTask: toggleTask }
+  const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask }), [readOnly, toggleTask])
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
+  const showTemplateBar = !readOnly && templateBar && bodyEmptyBelowH1 && !(active && active.kind !== 'h1' && active.lines.some((l) => l.trim()))
   return (
     <div
       className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly', imgDragOver && 'is-img-drop')}
@@ -675,7 +711,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
           </div>
         )}
         <MdBlocks blocks={post} ctx={ctx} live={hooks} />
-        {!readOnly && templateBar && bodyEmptyBelowH1 && (
+        {showTemplateBar && (
           <div className="docs-tplbar-wrap" onMouseDown={(e) => { e.stopPropagation(); flush() }}>
             {templateBar}
           </div>

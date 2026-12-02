@@ -36,12 +36,12 @@ export function notificationFor(t: TFn, items: readonly InboxPending[]): { title
 }
 
 /** One thing in the extraction queue that is waiting on the user (proposal / blocker / delivery acceptance / reply / document or todo candidate). */
-export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string }
+export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string; entityId?: string }
 
 /** Extraction items the user has never been told about. Task candidates are excluded: they wait on Anywhere, not on the user. */
 export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): ExtNotice[] {
   const out: ExtNotice[] = []
-  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title })
+  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title, entityId: p.id })
   for (const a of data.acceptances) {
     // Waiting-on-assistant cards are inactive; stale cards notify via the dedicated server `acceptance_stale` row.
     if (!isAcceptanceActiveForUser(a) || isAcceptanceStaleNoReply(a)) continue
@@ -51,18 +51,23 @@ export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): Ex
     const lastAgentReply = a.replies && a.replies.length > 0
       ? [...a.replies].reverse().find((r) => r.by === 'agent')
       : undefined
+    const activeAt = lastAgentReply
+      ? (lastAgentReply.createdAt || a.updatedAt || a.createdAt || 0)
+      : (a.updatedAt || a.createdAt || 0)
+    // Skip items already marked read on this or another device.
+    if (a.readAt !== undefined && a.readAt >= activeAt) continue
     if (lastAgentReply) {
       const repKey = `ext:acc:${a.id}:rep:${lastAgentReply.id}`
       if (seen[repKey] === undefined) {
         const owner = a.ownerName?.trim() || 'Anywhere'
         const preview = lastAgentReply.text.replace(/\s+/g, ' ').trim().slice(0, 60)
-        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle })
+        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle, entityId: a.id })
       }
     } else if (seen[baseKey] === undefined) {
-      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle })
+      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle, entityId: a.id })
     }
   }
-  for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title })
+  for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title, entityId: c.id })
   return out.filter((n) => seen[n.key] === undefined)
 }
 

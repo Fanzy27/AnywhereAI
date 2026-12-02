@@ -3,7 +3,7 @@
 // quotes, callouts ([!agent] / [!info] / [!warn]), inline code, code fences, bold/italic, [[wikilinks]], [links](url),
 // tables, ```query blocks (live tasks from the store), and agent provenance markers  <!-- agent:名字@35m -->
 // which are hidden and shown as a purple bar + "written by … · undo".
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Image as ImageIcon, ImageOff, RefreshCw, Undo2 } from 'lucide-react'
 import { Check, FileText, Info, AiMark, Pencil, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
@@ -580,7 +580,7 @@ export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
   return <div className="docs-md"><MdBlocks blocks={parseBlocks(body)} ctx={ctx} /></div>
 }
 
-export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {
+export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {
   const { todos } = useStore()
   const t = useT()
   return (
@@ -676,4 +676,4 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
         )
     }
   }
-}
+})

@@ -390,6 +390,7 @@ function createTrayPopoverManager({
   let lastShownArrivalSeq = 0
   let activeArrival = null // { seq, items } | null
   let latestSync = sanitizeTraySyncPayload({})
+  let hasSyncedReminders = false
   let fallbackBadgeCount = 0
 
   let templateIcon = null
@@ -449,7 +450,7 @@ function createTrayPopoverManager({
   }
 
   function currentUnreadCount() {
-    return Math.max(latestSync.unreadCount, fallbackBadgeCount)
+    return hasSyncedReminders ? latestSync.unreadCount : fallbackBadgeCount
   }
 
   function effectiveState() {
@@ -608,6 +609,16 @@ function createTrayPopoverManager({
     } catch { /* ignore */ }
     trayWin.webContents.on('will-navigate', (e) => e.preventDefault())
     trayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    trayWin.webContents.on('before-input-event', (event, input) => {
+      if (!input || input.type !== 'keyDown' || input.alt || input.shift) return
+      const mod = MAC ? (input.meta && !input.control) : (input.control && !input.meta)
+      if (!mod) return
+      const key = String(input.key || '').toLowerCase()
+      if (key === 'c' || input.code === 'KeyC') {
+        event.preventDefault()
+        try { trayWin.webContents.copy() } catch { /* ignore */ }
+      }
+    })
     trayWin.on('blur', () => {
       if (mode === 'popover') {
         lastBlurHideAt = Date.now()
@@ -740,12 +751,14 @@ function createTrayPopoverManager({
 
   function setFallbackBadge(n) {
     fallbackBadgeCount = Math.max(0, Math.min(999, Number(n) | 0))
+    if (hasSyncedReminders) return
     updateTrayAppearance()
     pushStateToTrayWindow()
   }
 
   function syncReminders(rawPayload) {
     const prevUnread = latestSync.unreadCount
+    hasSyncedReminders = true
     latestSync = sanitizeTraySyncPayload(rawPayload)
     // Once renderer syncs reminders, its unread count is authoritative.
     fallbackBadgeCount = latestSync.unreadCount

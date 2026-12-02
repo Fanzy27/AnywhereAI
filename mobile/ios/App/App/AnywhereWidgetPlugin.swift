@@ -18,6 +18,7 @@ public class AnywhereWidgetPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     private let store = WidgetSharedStore.shared
+    private let workQueue = DispatchQueue(label: "app.anywhereai.mobile.widget", qos: .utility)
 
     @objc func getStatus(_ call: CAPPluginCall) {
         let cfg = store.loadConfig()
@@ -80,41 +81,51 @@ public class AnywhereWidgetPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        let decoder = JSONDecoder()
-        if let cfgObj = call.getObject("config"),
-           let data = try? JSONSerialization.data(withJSONObject: cfgObj),
-           let cfg = try? decoder.decode(WidgetConfig.self, from: data) {
-            _ = store.saveConfig(cfg)
-        }
+        let cfgObj = call.getObject("config")
+        let hubObj = call.getObject("hub")
+        let snapObj = call.getObject("snapshot")
 
-        if let hubObj = call.getObject("hub"),
-           let url = hubObj["url"] as? String, !url.isEmpty,
-           let token = hubObj["token"] as? String, !token.isEmpty {
-            _ = store.saveCredentials(WidgetHubCredentials(url: url, token: token))
-        }
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let decoder = JSONDecoder()
+            if let cfgObj = cfgObj,
+               let data = try? JSONSerialization.data(withJSONObject: cfgObj),
+               let cfg = try? decoder.decode(WidgetConfig.self, from: data) {
+                _ = self.store.saveConfig(cfg)
+            }
 
-        var syncedAt = Date().timeIntervalSince1970 * 1000.0
-        if let snapObj = call.getObject("snapshot"),
-           let data = try? JSONSerialization.data(withJSONObject: snapObj),
-           var snap = try? decoder.decode(WidgetSnapshot.self, from: data) {
-            if snap.generatedAt <= 0 { snap.generatedAt = syncedAt }
-            syncedAt = snap.generatedAt
-            _ = store.saveSnapshot(snap, clearError: snap.mode == "live")
-        }
+            if let hubObj = hubObj,
+               let url = hubObj["url"] as? String, !url.isEmpty,
+               let token = hubObj["token"] as? String, !token.isEmpty {
+                _ = self.store.saveCredentials(WidgetHubCredentials(url: url, token: token))
+            }
 
-        if #available(iOS 14.0, *) {
-            WidgetCenter.shared.reloadAllTimelines()
-        }
+            var syncedAt = Date().timeIntervalSince1970 * 1000.0
+            if let snapObj = snapObj,
+               let data = try? JSONSerialization.data(withJSONObject: snapObj),
+               var snap = try? decoder.decode(WidgetSnapshot.self, from: data) {
+                if snap.generatedAt <= 0 { snap.generatedAt = syncedAt }
+                syncedAt = snap.generatedAt
+                _ = self.store.saveSnapshot(snap, clearError: snap.mode == "live")
+            }
 
-        call.resolve(["ok": true, "syncedAt": syncedAt])
+            if #available(iOS 14.0, *) {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+
+            call.resolve(["ok": true, "syncedAt": syncedAt])
+        }
     }
 
     @objc func clearCredentials(_ call: CAPPluginCall) {
-        store.clearCredentials()
-        if #available(iOS 14.0, *) {
-            WidgetCenter.shared.reloadAllTimelines()
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.store.clearCredentials()
+            if #available(iOS 14.0, *) {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            call.resolve(["ok": true])
         }
-        call.resolve(["ok": true])
     }
 
     @objc func refreshNow(_ call: CAPPluginCall) {

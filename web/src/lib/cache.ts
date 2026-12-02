@@ -20,7 +20,13 @@ const inFlight = new Map<string, Promise<unknown>>()
 const keyListeners = new Map<string, Set<() => void>>()
 const LS_PREFIX = 'aa.cache.'
 const LS_MAX_BYTES = 200_000   // one snapshot larger than this is not worth the main-thread JSON cost
+const LS_PERSIST_DEBOUNCE_MS = 500
 let lsBudget = 512_000         // total across all snapshots; trimmed oldest-first when exceeded
+let lsIndexLoaded = false
+const lsIndex = new Map<string, { size: number; at: number }>()
+const pendingPersist = new Set<string>()
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let persistFlushBound = false
 
 function subscribeKey(key: string, fn: () => void): () => void {
   let set = keyListeners.get(key)
@@ -46,15 +52,70 @@ const readLS = (key: string): Entry | null => {
   } catch { return null }
 }
 
-function trimLS() {
+function ensureLsIndex(force = false) {
+  if (lsIndexLoaded && !force) return
+  lsIndexLoaded = true
+  lsIndex.clear()
   try {
-    const keys = Object.keys(localStorage).filter((k) => k.startsWith(LS_PREFIX))
-    const rows = keys.map((k) => ({ k, size: (localStorage.getItem(k) || '').length, at: Number(readLS(k.slice(LS_PREFIX.length))?.at) || 0 }))
-    let total = rows.reduce((n, r) => n + r.size, 0)
+    for (const k of Object.keys(localStorage)) {
+      if (!k.startsWith(LS_PREFIX)) continue
+      const raw = localStorage.getItem(k) || ''
+      let at = 0
+      try { at = Number((JSON.parse(raw) as Entry)?.at) || 0 } catch { /* ignore */ }
+      lsIndex.set(k, { size: raw.length, at })
+    }
+  } catch { /* private mode / quota */ }
+}
+
+function trimLS(forceRescan = false) {
+  try {
+    ensureLsIndex(forceRescan)
+    let total = 0
+    for (const r of lsIndex.values()) total += r.size
     if (total <= lsBudget) return
-    rows.sort((a, b) => a.at - b.at)
-    for (const r of rows) { if (total <= lsBudget) break; localStorage.removeItem(r.k); total -= r.size }
+    const rows = [...lsIndex.entries()].map(([k, v]) => ({ k, size: v.size, at: v.at })).sort((a, b) => a.at - b.at)
+    for (const r of rows) {
+      if (total <= lsBudget) break
+      localStorage.removeItem(r.k)
+      lsIndex.delete(r.k)
+      total -= r.size
+    }
   } catch { /* private mode / quota: snapshots are optional */ }
+}
+
+function flushPersist() {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  if (pendingPersist.size === 0) return
+  const keys = [...pendingPersist]
+  pendingPersist.clear()
+  let wrote = false
+  for (const key of keys) {
+    const entry = mem.get(key)
+    if (!entry) continue
+    try {
+      const raw = JSON.stringify(entry)
+      if (raw.length > LS_MAX_BYTES) continue
+      const fullKey = LS_PREFIX + key
+      localStorage.setItem(fullKey, raw)
+      if (lsIndexLoaded) lsIndex.set(fullKey, { size: raw.length, at: entry.at })
+      wrote = true
+    } catch { /* quota / private mode */ }
+  }
+  if (wrote) trimLS()
+}
+
+function bindPersistFlush() {
+  if (persistFlushBound || typeof window === 'undefined') return
+  persistFlushBound = true
+  window.addEventListener?.('pagehide', flushPersist)
+  if (typeof document !== 'undefined') {
+    document.addEventListener?.('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPersist()
+    })
+  }
 }
 
 /** Last value for `key`, from memory or the persisted snapshot. Cheap enough to call during render. */
@@ -65,28 +126,30 @@ export function snapshot<T>(key: string): { value: T; at: number } | null {
   return { value: e.value as T, at: e.at }
 }
 
-/** Store `value` for `key`. `persist: true` also writes it to localStorage (best effort, trimmed by size/age). */
+/** Store `value` for `key`. `persist: true` coalesces localStorage writes (best effort, trimmed by size/age). */
 export function put<T>(key: string, value: T, persist = false) {
   const at = Date.now()
   mem.set(key, { value, at })
   notifyKey(key)
   if (!persist) return
-  try {
-    const raw = JSON.stringify({ value, at })
-    if (raw.length > LS_MAX_BYTES) return
-    localStorage.setItem(LS_PREFIX + key, raw)
-    trimLS()
-  } catch { /* quota / private mode */ }
+  pendingPersist.add(key)
+  bindPersistFlush()
+  if (persistTimer === null) {
+    persistTimer = setTimeout(flushPersist, LS_PERSIST_DEBOUNCE_MS)
+    ;(persistTimer as unknown as { unref?: () => void }).unref?.()
+  }
 }
 
 /** Drop a cached value (after a destructive change that makes the snapshot wrong). */
 export function invalidate(key: string) {
   mem.delete(key)
+  pendingPersist.delete(key)
+  lsIndex.delete(LS_PREFIX + key)
   try { localStorage.removeItem(LS_PREFIX + key) } catch { /* ignore */ }
 }
 
 /** Test/QA hook: pretend the browser is short on space. */
-export function __setSnapshotBudget(bytes: number) { lsBudget = bytes; trimLS() }
+export function __setSnapshotBudget(bytes: number) { lsBudget = bytes; flushPersist(); trimLS(true) }
 
 /* ---------------- stale-while-revalidate ---------------- */
 

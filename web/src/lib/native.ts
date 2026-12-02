@@ -24,7 +24,7 @@ interface ElectronBridge {
   onFullscreen?: (cb: (on: boolean) => void) => () => void
   toggleMaximize?: () => void
   setTitleBarOverlay?: (opts: { color: string; symbolColor: string; height?: number }) => void
-  notify(title: string, body: string, opts?: { hash?: string }): Promise<boolean>
+  notify(title: string, body: string, opts?: { hash?: string; key?: string; tags?: readonly string[] }): Promise<boolean>
   setBadge(n: number): void
   onCapture(cb: () => void): () => void
   onNavigate(cb: (hash: string) => void): () => void
@@ -180,21 +180,63 @@ export const electronSpeech = (): ElectronSpeechBridge | undefined =>
 export const capacitorSpeech = (): CapacitorSpeechPlugin | undefined =>
   cap('AnywhereSpeech') as CapacitorSpeechPlugin | undefined
 
+/** Deterministic positive 31-bit integer ID in [100_000, 2_000_000_000] (never collides with reminder IDs 1000..1059). */
+export function stableNotificationId(key: string): number {
+  let h = 2166136261 >>> 0
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  return 100_000 + (h % 1_900_000_000)
+}
+
+interface TrackedWebNotification {
+  n: Notification
+  key?: string
+  hash?: string
+  tags: string[]
+}
+const activeWebNotifications = new Set<TrackedWebNotification>()
+
 /** Show a notification now. Returns false if nothing could be shown (permission denied etc.). */
-export async function notifyNow(title: string, body: string, opts?: { hash?: string }): Promise<boolean> {
+export async function notifyNow(
+  title: string,
+  body: string,
+  opts?: { hash?: string; key?: string; tags?: readonly string[] },
+): Promise<boolean> {
   const safeHash = typeof opts?.hash === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(opts.hash) ? opts.hash : undefined
+  const cleanKey = typeof opts?.key === 'string' && opts.key.trim() ? opts.key.trim().slice(0, 180) : undefined
+  const cleanTags = Array.isArray(opts?.tags)
+    ? [...new Set(opts.tags.map((t) => String(t).trim().slice(0, 180)).filter(Boolean))].slice(0, 12)
+    : []
   try {
-    if (window.aaNative) return await window.aaNative.notify(title, body, safeHash ? { hash: safeHash } : undefined)
+    if (window.aaNative) {
+      return await window.aaNative.notify(
+        title,
+        body,
+        safeHash || cleanKey || cleanTags.length > 0
+          ? {
+              ...(safeHash ? { hash: safeHash } : {}),
+              ...(cleanKey ? { key: cleanKey } : {}),
+              ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+            }
+          : undefined,
+      )
+    }
     const ln = cap('LocalNotifications')
     if (ln) {
       const perm = await ln.requestPermissions()
       if (perm.display !== 'granted') return false
+      const extra: Record<string, unknown> = {}
+      if (safeHash) extra.hash = safeHash
+      if (cleanKey) extra.key = cleanKey
+      if (cleanTags.length > 0) extra.tags = cleanTags
       await ln.schedule({
         notifications: [{
-          id: Math.floor(Math.random() * 2 ** 30),
+          id: cleanKey ? stableNotificationId(cleanKey) : Math.floor(100_000 + Math.random() * 1_900_000_000),
           title,
           body,
-          ...(safeHash ? { extra: { hash: safeHash } } : {}),
+          ...(Object.keys(extra).length > 0 ? { extra } : {}),
           schedule: { at: new Date(Date.now() + 800) },
         }],
       })
@@ -203,17 +245,109 @@ export async function notifyNow(title: string, body: string, opts?: { hash?: str
     if ('Notification' in window) {
       if (Notification.permission === 'default') await Notification.requestPermission()
       if (Notification.permission === 'granted') {
-        const n = new Notification(title, { body, icon: '/icon.svg' })
+        const n = new Notification(title, { body, icon: '/icon.svg', ...(cleanKey ? { tag: cleanKey } : {}) })
+        const entry: TrackedWebNotification = { n, ...(cleanKey ? { key: cleanKey } : {}), ...(safeHash ? { hash: safeHash } : {}), tags: cleanTags }
+        activeWebNotifications.add(entry)
+        n.onclose = () => { activeWebNotifications.delete(entry) }
         n.onclick = () => {
           try { window.focus() } catch { /* ignore */ }
           if (safeHash) window.location.hash = safeHash
           try { n.close() } catch { /* ignore */ }
+          activeWebNotifications.delete(entry)
         }
         return true
       }
     }
   } catch { /* fall through */ }
   return false
+}
+
+/**
+ * Dismiss delivered/pending OS system notifications once the user has viewed the item.
+ * Works across Capacitor (Android/iOS notification shade), PWA Service Worker Web Push,
+ * browser Notification API, and Electron desktop. Best-effort; never throws.
+ */
+export async function dismissNativeNotifications(match: {
+  keys?: readonly string[]
+  hashes?: readonly string[]
+  all?: boolean
+}): Promise<void> {
+  const all = match.all === true
+  const keys = all ? [] : [...new Set((match.keys ?? []).map((k) => k.trim()).filter(Boolean))]
+  const hashes = all ? [] : [...new Set((match.hashes ?? []).map((h) => h.trim()).filter(Boolean))]
+  if (!all && keys.length === 0 && hashes.length === 0) return
+
+  const keySet = new Set(keys)
+  const hashSet = new Set(hashes)
+  const idSet = new Set(keys.map(stableNotificationId))
+
+  // 1. Electron desktop active OS notifications (routed via aaTray to preserve aaNative allow-list)
+  try {
+    const trayBridge = (typeof window !== 'undefined' ? (window as unknown as { aaTray?: { dismissOsNotifications?: (m: { keys: string[]; hashes: string[]; all: boolean }) => void } }).aaTray : undefined)
+    trayBridge?.dismissOsNotifications?.({ keys, hashes, all })
+  } catch { /* best effort */ }
+
+  // 2. Capacitor mobile OS notification shade (Android/iOS)
+  try {
+    const ln = cap('LocalNotifications')
+    if (ln) {
+      if (all) {
+        if (typeof ln.removeAllDeliveredNotifications === 'function') {
+          await ln.removeAllDeliveredNotifications()
+        }
+      } else {
+        const matchesCapNotif = (d: { id?: number; extra?: { key?: unknown; hash?: unknown; tags?: unknown } }): boolean => {
+          if (typeof d.id === 'number' && idSet.has(d.id)) return true
+          const extra = d.extra
+          if (!extra || typeof extra !== 'object') return false
+          if (typeof extra.key === 'string' && keySet.has(extra.key)) return true
+          if (typeof extra.hash === 'string' && hashSet.has(extra.hash)) return true
+          if (Array.isArray(extra.tags) && extra.tags.some((t) => typeof t === 'string' && keySet.has(t))) return true
+          return false
+        }
+        if (typeof ln.getDeliveredNotifications === 'function' && typeof ln.removeDeliveredNotifications === 'function') {
+          const delivered = await ln.getDeliveredNotifications()
+          const matched = (delivered?.notifications ?? []).filter(matchesCapNotif)
+          if (matched.length > 0) await ln.removeDeliveredNotifications({ notifications: matched })
+        }
+        if (typeof ln.getPending === 'function' && typeof ln.cancel === 'function') {
+          const pending = await ln.getPending()
+          const matchedPending = (pending?.notifications ?? []).filter(matchesCapNotif)
+          if (matchedPending.length > 0) await ln.cancel({ notifications: matchedPending })
+        }
+      }
+    }
+  } catch { /* best effort */ }
+
+  // 3. Browser/PWA Service Worker Web Push notifications
+  try {
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
+    if (sw?.getRegistration) {
+      const reg = await sw.getRegistration()
+      if (reg && typeof reg.getNotifications === 'function') {
+        const list = await reg.getNotifications()
+        for (const n of list) {
+          const dataUrl = typeof (n.data as { url?: unknown } | undefined)?.url === 'string' ? (n.data as { url: string }).url : ''
+          if (all || (n.tag && keySet.has(n.tag)) || (dataUrl && hashSet.has(dataUrl))) {
+            try { n.close() } catch { /* ignore */ }
+          }
+        }
+      }
+    }
+  } catch { /* best effort */ }
+
+  // 4. In-page Web Notifications
+  for (const entry of [...activeWebNotifications]) {
+    if (
+      all
+      || (entry.key && keySet.has(entry.key))
+      || (entry.hash && hashSet.has(entry.hash))
+      || entry.tags.some((t) => keySet.has(t))
+    ) {
+      try { entry.n.close() } catch { /* ignore */ }
+      activeWebNotifications.delete(entry)
+    }
+  }
 }
 
 /** Mobile (Capacitor): handle taps on scheduled local notifications carrying `extra.hash`. */

@@ -118,11 +118,18 @@
             <span class="pp-mood" id="pp-mood-label"></span>
           </div>
           <div class="pp-head-actions">
+            <button id="pp-pin" type="button" class="pp-icon-btn" title="固定面板（方便拖入文件）" aria-pressed="false">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5.5 2.5h5l-.8 4.2 2.3 2.3v1.2H4V9l2.3-2.3-.8-4.2Z"/>
+                <path d="M8 10.2v3.8"/>
+              </svg>
+            </button>
             <button id="pp-menu-btn" type="button" class="pp-icon-btn" title="更多">⋯</button>
             <button id="pp-open-main" type="button" class="pp-icon-btn" title="打开主窗">↗</button>
             <button id="pp-close" type="button" class="pp-icon-btn" title="收起">✕</button>
           </div>
           <div id="pp-menu" class="pp-menu is-hidden">
+            <button type="button" class="pp-menu-item" id="pp-act-paste">粘贴剪贴板截图 / 文件</button>
             <button type="button" class="pp-menu-item" data-pet-act="resetPosition" id="pp-act-reset">回到默认底边</button>
             <button type="button" class="pp-menu-item is-danger" data-pet-act="hidePet" id="pp-act-hide">暂时隐藏桌宠</button>
           </div>
@@ -139,7 +146,7 @@
         <form id="pp-composer" class="pp-composer">
           <button id="pp-snip-btn" type="button" class="pp-tool-btn" title="框选截图问 Anywhere">✂</button>
           <button id="pp-file-btn" type="button" class="pp-tool-btn" title="添加图片或文件">📎</button>
-          <input id="pp-input" type="text" class="pp-input" autocomplete="off" maxlength="2000" placeholder="直接问 Anywhere，或拖文件到这里…" />
+          <input id="pp-input" type="text" class="pp-input" autocomplete="off" maxlength="2000" placeholder="问 Anywhere，拖文件 / ⌘V 贴截图…" />
           <button id="pp-send-btn" type="submit" class="pp-send-btn" title="发给 Anywhere 总管">↵</button>
         </form>
 
@@ -151,6 +158,7 @@
     </div>
   </div>
 
+  <script src="./pet-markdown.js"></script>
   <script src="./pet-renderer.js"></script>
 </body>
 </html>

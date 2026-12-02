@@ -6,12 +6,15 @@
  */
 ;(function () {
   const bridge = window.aaPetWindow || null
+  const md = window.aaPetMarkdown || null
   const $ = (id) => document.getElementById(id)
   const lerp = (a, b, t) => a + (b - a) * t
   const damp = (a, b, lam, dt) => lerp(a, b, 1 - Math.exp(-lam * dt))
 
+  const IS_MAC = (bridge?.platform || navigator.platform || '').toLowerCase().includes('mac') || bridge?.platform === 'darwin'
+  const PASTE_KEY = IS_MAC ? '⌘V' : 'Ctrl+V'
   const MAX_ATTACHMENTS = 4
-  const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
+  const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
   const TEXT = {
     zh: {
@@ -35,19 +38,28 @@
       overdue: '已逾期',
       allDay: '全天',
       reminder: '提醒',
+      pasteMenu: `粘贴剪贴板截图 / 文件 (${PASTE_KEY})`,
       resetPos: '回到默认底边',
       hidePet: '暂时隐藏桌宠',
-      inputPh: '直接问 Anywhere，或拖文件到这里…',
-      welcomeMsg: '嗨，我是 Anywhere 总管。可以直接发消息、把文件/图片拖到我身上，或点 ✂ 框选截图问我。',
+      pinOn: '固定面板（拖入文件不收起）',
+      pinOff: '取消固定面板',
+      inputPh: `问 Anywhere，拖文件 / ${PASTE_KEY} 贴截图…`,
+      welcomeMsg: `嗨，我是 **Anywhere** 总管。可以直接发消息、把文件/图片拖到我身上、按 \`${PASTE_KEY}\` 粘贴截图，或点 ✂ 框选截图问我。`,
       thinking: '正在思考…',
+      copyCode: '复制',
+      copiedCode: '已复制',
       dropAlertHint: '松手发给 Anywhere 总管',
       dropPanelHint: '松手添加到 Anywhere 对话附件',
-      attachedToast: (n) => `已吸附 ${n} 个附件`,
+      attachedToast: (n) => `已添加 ${n} 个附件`,
       sentDone: '已勾选完成',
       sentTodo: '已加入待办',
       sentAnswer: '已提交处理',
-      fileTooLarge: '单个文件需小于 12 MB',
-      snipPermErr: '请在「系统设置 › 隐私 › 屏幕录制」中允许 AnywhereAI 截图',
+      fileTooLarge: '单个文件需小于 20 MB',
+      folderSkipped: '暂不支持直接拖入文件夹，请拖入具体文件',
+      dropUnreadable: `无法读取拖入内容，请拖入本地文件或按 ${PASTE_KEY} 粘贴截图`,
+      clipboardEmpty: '剪贴板里没有图片或文件',
+      snipPermErr: '需要「屏幕录制」权限才能框选截图',
+      openSettings: '前往设置 ↗',
       snipFail: '截图失败，请重试',
     },
     en: {
@@ -71,19 +83,28 @@
       overdue: 'Overdue',
       allDay: 'All day',
       reminder: 'Reminder',
+      pasteMenu: `Paste clipboard image / file (${PASTE_KEY})`,
       resetPos: 'Reset to bottom edge',
       hidePet: 'Hide desktop pet',
-      inputPh: 'Ask Anywhere, or drop files here…',
-      welcomeMsg: 'Hi, I am Anywhere. Ask directly, drop files/images onto me, or click ✂ to capture a region.',
+      pinOn: 'Pin panel open (great for drag & drop)',
+      pinOff: 'Unpin panel',
+      inputPh: `Ask Anywhere, drop files / ${PASTE_KEY} screenshot…`,
+      welcomeMsg: `Hi, I am **Anywhere**. Ask directly, drop files/images onto me, press \`${PASTE_KEY}\` to paste screenshots, or click ✂ to capture a region.`,
       thinking: 'Thinking…',
+      copyCode: 'Copy',
+      copiedCode: 'Copied',
       dropAlertHint: 'Drop to send to Anywhere',
       dropPanelHint: 'Drop to attach for Anywhere',
       attachedToast: (n) => `Attached ${n} item(s)`,
       sentDone: 'Marked done',
       sentTodo: 'Todo added',
       sentAnswer: 'Response submitted',
-      fileTooLarge: 'Each file must be under 12 MB',
-      snipPermErr: 'Grant Screen Recording permission in System Settings to capture',
+      fileTooLarge: 'Each file must be under 20 MB',
+      folderSkipped: 'Folders are not supported yet — drop individual files',
+      dropUnreadable: `Could not read dropped item — drop local files or press ${PASTE_KEY}`,
+      clipboardEmpty: 'No image or file on clipboard',
+      snipPermErr: 'Screen Recording permission required for capture',
+      openSettings: 'Open Settings ↗',
       snipFail: 'Screen capture failed',
     },
   }
@@ -130,11 +151,16 @@
 
   let activeTab = 'chat' // 'chat' | 'inbox' | 'todos' | 'schedule'
   let menuOpen = false
+  let panelPinned = false
   let alertCursor = 0
   let pendingAttachments = []
   let isDragging = false
   let dragMoved = false
-  let dragFileDepth = 0
+  let isDragOver = false
+  let dragHoverWatchdog = null
+  let lastMainPasteAt = 0
+  let lastChatRenderKey = ''
+  let forceChatScrollBottom = true
   let tempAnim = null
   let tempAnimUntil = 0
   let clickTimer = null
@@ -196,8 +222,12 @@
     return out
   }
 
+  function syncKeepOpen() {
+    bridge?.setKeepOpen?.(Boolean(panelPinned || pendingAttachments.length > 0))
+  }
+
   function effectiveAnim() {
-    if (dragFileDepth > 0) return 'done'
+    if (isDragOver) return 'done'
     if (tempAnim && performance.now() < tempAnimUntil) return tempAnim
     tempAnim = null
     if (getActiveAlerts().length > 0 || snap.waitingCount > 0) return 'waiting'
@@ -214,13 +244,17 @@
     else if (r < 0.44) triggerTempAnim('groom', 2800)
   }, 24000)
 
-  function showToast(msg) {
+  function showToast(msg, opts = {}) {
     const el = $('pp-toast')
     if (!el) return
-    el.textContent = msg
+    if (opts.actionLabel && opts.actionId) {
+      el.innerHTML = `${esc(msg)}<button type="button" class="pp-toast-btn" data-toast-act="${esc(opts.actionId)}">${esc(opts.actionLabel)}</button>`
+    } else {
+      el.textContent = msg
+    }
     el.classList.remove('is-hidden')
     clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => el.classList.add('is-hidden'), 2200)
+    toastTimer = setTimeout(() => el.classList.add('is-hidden'), opts.durationMs || 2400)
   }
 
   function sendAction(action, opts = {}) {
@@ -269,11 +303,15 @@
 
   function openPanel(tab = 'chat', focusInput = true) {
     activeTab = tab
+    if (tab === 'chat') forceChatScrollBottom = true
+    syncKeepOpen()
     setMode('panel', focusInput)
   }
 
   function collapsePanel() {
     menuOpen = false
+    panelPinned = false
+    syncKeepOpen()
     const alerts = getActiveAlerts()
     if (winState.showProactivePill !== false && alerts.length > 0) {
       setMode('alert', false)
@@ -431,13 +469,18 @@
       else { badge.style.left = '34px'; badge.style.top = '-46px' }
     }
 
-    // Drag-over visual cues (work in idle, alert, AND panel modes!)
-    $('pet-drop-halo').classList.toggle('is-hidden', dragFileDepth <= 0 || winState.viewMode === 'panel')
-    $('pp-drop-scrim').classList.toggle('is-hidden', !(dragFileDepth > 0 && winState.viewMode === 'panel'))
-    $('pp-drop-text').textContent = L().dropPanelHint
+    // Drag-over visual cues (work in idle, alert, AND panel modes without rebuilding DOM!)
+    updateDragVisuals()
 
     positionCard($('pet-alert'), 304, 176, 64)
     positionCard($('pet-panel'), 334, 416, 64)
+  }
+
+  function updateDragVisuals() {
+    $('pet-drop-halo').classList.toggle('is-hidden', !isDragOver || winState.viewMode === 'panel')
+    $('pp-drop-scrim').classList.toggle('is-hidden', !(isDragOver && winState.viewMode === 'panel'))
+    $('pp-drop-text').textContent = L().dropPanelHint
+    $('pet-alert').classList.toggle('is-drop-hover', isDragOver && winState.viewMode === 'alert')
   }
 
   /* =====================================================================
@@ -453,16 +496,15 @@
       return
     }
     el.classList.remove('is-hidden')
-    el.classList.toggle('is-drop-hover', dragFileDepth > 0)
+    el.classList.toggle('is-drop-hover', isDragOver)
 
     const idx = ((alertCursor % alerts.length) + alerts.length) % alerts.length
     alertCursor = idx
     const cur = alerts[idx]
     const t = L()
 
-    const dropBanner = dragFileDepth > 0
-      ? `<div class="al-drop-banner"><div class="al-drop-pill">${esc(t.dropAlertHint)}</div></div>`
-      : ''
+    // Always present in DOM and toggled purely via `.pet-alert.is-drop-hover` CSS so dragover never destroys nodes!
+    const dropBanner = `<div class="al-drop-banner"><div class="al-drop-pill">${esc(t.dropAlertHint)}</div></div>`
 
     const pagerHtml = alerts.length > 1
       ? `<span class="al-pager">
@@ -590,6 +632,14 @@
     $('pp-title').textContent = snap.chiefLabel || 'Anywhere'
     $('pp-mood-label').textContent = t.mood[moodKey]
     $('pp-input').placeholder = t.inputPh
+    const pinBtn = $('pp-pin')
+    if (pinBtn) {
+      pinBtn.classList.toggle('is-pinned', panelPinned)
+      pinBtn.setAttribute('aria-pressed', String(panelPinned))
+      pinBtn.title = panelPinned ? t.pinOff : t.pinOn
+    }
+    const pasteItem = $('pp-act-paste')
+    if (pasteItem) pasteItem.textContent = t.pasteMenu
     $('pp-act-reset').textContent = t.resetPos
     $('pp-act-hide').textContent = t.hidePet
     $('pp-menu').classList.toggle('is-hidden', !menuOpen)
@@ -611,22 +661,43 @@
       const msgs = snap.chiefMessages.length > 0
         ? snap.chiefMessages.slice(-10)
         : [{ id: 'welcome', role: 'agent', text: t.welcomeMsg, streaming: false, attachments: [] }]
-      body.innerHTML = msgs.map((m) => {
-        const isUser = m.role === 'user'
-        const attsHtml = Array.isArray(m.attachments) && m.attachments.length > 0
-          ? `<div class="chat-atts">${m.attachments.map((a) =>
-              `<span class="chat-att-pill">${a.kind === 'image' ? '🖼' : '📄'} ${esc(a.name)}</span>`
-            ).join('')}</div>`
-          : ''
-        const textHtml = m.text ? esc(m.text) : (m.streaming ? esc(t.thinking) : '')
-        const dots = m.streaming ? `<span class="stream-dots"><i></i><i></i><i></i></span>` : ''
-        return `
-          <div class="chat-row ${isUser ? 'is-user' : 'is-agent'}">
-            <div class="chat-bubble">${attsHtml}${textHtml}${dots}</div>
-          </div>`
-      }).join('')
-      body.scrollTop = body.scrollHeight
+      const renderKey = `chat|${snap.lang}|${msgs.map((m) => `${m.id}:${m.role}:${m.streaming ? 1 : 0}:${(m.attachments || []).length}:${m.text}`).join('\u001e')}`
+      if (renderKey !== lastChatRenderKey || body.dataset.renderedTab !== 'chat') {
+        const wasNearBottom = body.dataset.renderedTab !== 'chat' || (body.scrollHeight - body.scrollTop - body.clientHeight) < 42
+        lastChatRenderKey = renderKey
+        body.dataset.renderedTab = 'chat'
+        body.innerHTML = msgs.map((m) => {
+          const isUser = m.role === 'user'
+          const attsHtml = Array.isArray(m.attachments) && m.attachments.length > 0
+            ? `<div class="chat-atts">${m.attachments.map((a) =>
+                `<span class="chat-att-pill">${a.kind === 'image' ? '🖼' : '📄'} ${esc(a.name)}</span>`
+              ).join('')}</div>`
+            : ''
+          let contentHtml = ''
+          let useMd = false
+          if (!isUser && m.text && md && typeof md.renderMarkdown === 'function') {
+            contentHtml = `<div class="chat-md">${md.renderMarkdown(m.text, { streaming: Boolean(m.streaming), copyLabel: t.copyCode })}</div>`
+            useMd = true
+          } else {
+            contentHtml = m.text ? esc(m.text) : (m.streaming ? esc(t.thinking) : '')
+          }
+          const dots = m.streaming ? `<span class="stream-dots"><i></i><i></i><i></i></span>` : ''
+          const userActionsHtml = isUser && m.text
+            ? `<div class="chat-user-actions"><button type="button" class="chat-copy-btn" data-chat-copy title="${esc(t.copyCode)}" aria-label="${esc(t.copyCode)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.6" y="8.6" width="11" height="11" rx="2.4"/><path d="M15.4 8.6V6.8a2.4 2.4 0 0 0-2.4-2.4H6.8a2.4 2.4 0 0 0-2.4 2.4V13a2.4 2.4 0 0 0 2.4 2.4h1.8"/></svg></button></div>`
+            : ''
+          return `
+            <div class="chat-row ${isUser ? 'is-user' : 'is-agent'}">
+              <div class="chat-bubble${useMd ? ' is-md' : ''}">${attsHtml}${contentHtml}${dots}</div>${userActionsHtml}
+            </div>`
+        }).join('')
+        if (wasNearBottom || forceChatScrollBottom) {
+          body.scrollTop = body.scrollHeight
+        }
+        forceChatScrollBottom = false
+      }
     } else if (activeTab === 'inbox') {
+      body.dataset.renderedTab = 'inbox'
+      lastChatRenderKey = ''
       if (snap.waiting.length === 0) {
         body.innerHTML = `<div class="empty-note">${esc(t.emptyInbox)}</div>`
       } else {
@@ -665,6 +736,8 @@
         }).join('')
       }
     } else if (activeTab === 'todos') {
+      body.dataset.renderedTab = 'todos'
+      lastChatRenderKey = ''
       const rows = openTodos.length === 0
         ? `<div class="empty-note">${esc(t.emptyTodos)}</div>`
         : openTodos.slice(0, 8).map((td) => {
@@ -686,6 +759,8 @@
           <button type="submit" class="btn-pill is-primary">+</button>
         </form>`
     } else {
+      body.dataset.renderedTab = 'schedule'
+      lastChatRenderKey = ''
       const items = [
         ...snap.events.slice(0, 6).map((ev) => `
           <button type="button" class="sched-row" data-nav="#/calendar">
@@ -726,6 +801,7 @@
   function addAttachments(items) {
     if (!items || !items.length) return
     const next = [...pendingAttachments]
+    let added = 0
     for (const item of items) {
       if (next.length >= MAX_ATTACHMENTS) break
       next.push({
@@ -739,11 +815,34 @@
         width: item.width,
         height: item.height,
       })
+      added++
     }
     pendingAttachments = next
+    syncKeepOpen()
     triggerTempAnim('done', 1000)
     openPanel('chat', true)
-    showToast(L().attachedToast(items.length))
+    if (added > 0) showToast(L().attachedToast(added))
+  }
+
+  function applyAttachmentBatchResult(res, { emptyToast } = {}) {
+    if (res && Array.isArray(res.files) && res.files.length > 0) {
+      addAttachments(res.files)
+      if (res.skippedTooLarge > 0) showToast(L().fileTooLarge)
+      else if (res.skippedNonFiles > 0) showToast(L().folderSkipped)
+      return true
+    }
+    if (res?.skippedTooLarge > 0) {
+      openPanel('chat', true)
+      showToast(L().fileTooLarge)
+      return true
+    }
+    if (res?.skippedNonFiles > 0) {
+      openPanel('chat', true)
+      showToast(L().folderSkipped)
+      return true
+    }
+    if (emptyToast) showToast(emptyToast)
+    return false
   }
 
   function readBrowserFilesFallback(fileList) {
@@ -756,8 +855,16 @@
     const finishOne = () => {
       remaining--
       if (remaining === 0) {
-        if (skippedLarge) showToast(L().fileTooLarge)
-        if (loaded.length) addAttachments(loaded)
+        if (loaded.length) {
+          addAttachments(loaded)
+          if (skippedLarge) showToast(L().fileTooLarge)
+        } else if (skippedLarge) {
+          openPanel('chat', true)
+          showToast(L().fileTooLarge)
+        } else {
+          openPanel('chat', true)
+          showToast(L().dropUnreadable)
+        }
       }
     }
 
@@ -773,10 +880,13 @@
         const comma = res.indexOf(',')
         if (comma >= 0) {
           const b64 = res.slice(comma + 1)
-          const mediaType = f.type || (/\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(f.name) ? 'image/png' : 'application/octet-stream')
-          const kind = mediaType.startsWith('image/') ? 'image' : 'file'
+          const rawType = (f.type || '').trim()
+          const inferredImg = /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|tiff?)$/i.test(f.name || '')
+          const mediaType = rawType || (inferredImg ? 'image/png' : 'application/octet-stream')
+          const kind = mediaType === 'image/svg+xml' ? 'file' : (mediaType.startsWith('image/') ? 'image' : 'file')
+          const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '')
           loaded.push({
-            name: f.name || (kind === 'image' ? `pasted-${Date.now()}.png` : 'file'),
+            name: f.name || (kind === 'image' ? `screenshot-${stamp}.png` : 'file'),
             kind,
             mediaType,
             size: f.size,
@@ -791,23 +901,60 @@
     }
   }
 
-  async function handleDroppedFiles(fileList) {
-    if (!fileList || fileList.length === 0) return
+  function extractDroppedPayloadSync(dt) {
+    if (!dt) return { files: [], uriPaths: [] }
+    // Snapshot into plain Array<File> SYNCHRONOUSLY inside the drop handler before any `await`,
+    // because Chromium clears `e.dataTransfer.files` after the synchronous event returns, AND
+    // Electron `contextBridge` strips `.length` from raw `FileList` objects!
+    let files = dt.files && dt.files.length > 0 ? Array.from(dt.files) : []
+    if (files.length === 0 && dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const it = dt.items[i]
+        if (it && it.kind === 'file') {
+          const f = it.getAsFile()
+          if (f) files.push(f)
+        }
+      }
+    }
+    const uriPaths = []
+    const pushUriText = (raw) => {
+      if (!raw || typeof raw !== 'string') return
+      for (const line of raw.split(/\r?\n/)) {
+        const t = line.trim()
+        if (!t || t.startsWith('#')) continue
+        if (/^file:\/\//i.test(t) || t.startsWith('/')) uriPaths.push(t)
+      }
+    }
+    try { pushUriText(dt.getData('text/uri-list')) } catch { /* ignore */ }
+    try { pushUriText(dt.getData('public.file-url')) } catch { /* ignore */ }
+    return {
+      files: files.slice(0, MAX_ATTACHMENTS),
+      uriPaths: uriPaths.slice(0, MAX_ATTACHMENTS),
+    }
+  }
+
+  async function handleDroppedPayload({ files, uriPaths }) {
+    if ((!files || files.length === 0) && (!uriPaths || uriPaths.length === 0)) {
+      showToast(L().dropUnreadable)
+      return
+    }
     if (bridge && typeof bridge.readDroppedFiles === 'function') {
       try {
-        const res = await bridge.readDroppedFiles(fileList)
-        if (res?.skippedTooLarge > 0) showToast(L().fileTooLarge)
-        if (res?.ok && Array.isArray(res.files) && res.files.length > 0) {
-          addAttachments(res.files)
-          return
-        }
+        const res = await bridge.readDroppedFiles(files, uriPaths)
+        if (applyAttachmentBatchResult(res)) return
       } catch { /* fallback below */ }
     }
-    readBrowserFilesFallback(fileList)
+    if (files && files.length > 0) {
+      readBrowserFilesFallback(files)
+    } else {
+      openPanel('chat', true)
+      showToast(L().dropUnreadable)
+    }
   }
 
   function sendChatToAnywhere(text) {
     const clean = (text || '').trim()
+    const prevPending = [...pendingAttachments]
     const atts = pendingAttachments.map((a) => ({
       name: a.name,
       kind: a.kind,
@@ -817,8 +964,10 @@
     }))
     if (!clean && atts.length === 0) return
     pendingAttachments = []
+    syncKeepOpen()
     $('pp-input').value = ''
     activeTab = 'chat'
+    forceChatScrollBottom = true
     renderPanel()
     triggerTempAnim('working', 1400)
 
@@ -836,26 +985,78 @@
       onDone: (res) => {
         if (res?.ok) {
           if (res.celebrate) triggerTempAnim('done', 1400)
-        } else if (res?.message) {
-          showToast(res.message)
+        } else {
+          if (prevPending.length > 0 && pendingAttachments.length === 0) {
+            pendingAttachments = prevPending
+            syncKeepOpen()
+            renderAttachmentTray()
+          }
+          if (res?.message) showToast(res.message, { durationMs: 3600 })
         }
       },
     })
   }
 
   /* =====================================================================
-   * 60/120fps Frame-Rate-Independent Q-Cat Choreography Loop
-   * (100% Original Closed-Eye Version B Q-Cat Physics!)
+   * Adaptive Frame-Rate-Independent Q-Cat Choreography Loop
+   * (Full 60fps during active interaction; throttled 15–30fps in calm idle/sleep
+   * and paused when hidden to avoid unnecessary transparent-window compositing.)
    * ===================================================================== */
   let lastNow = performance.now()
+  let lastDrawNow = 0
   let animStart = performance.now()
   let prevAnimId = ''
+  let lastPointerMoveAt = 0
+  let rafId = 0
+  const attrCache = new Map()
+  const setAttr = (id, name, val) => {
+    const k = `${id}:${name}`
+    if (attrCache.get(k) === val) return
+    attrCache.set(k, val)
+    const el = $(id)
+    if (el) el.setAttribute(name, val)
+  }
+
+  function scheduleNextFrame() {
+    if (document.hidden) {
+      rafId = 0
+      return
+    }
+    rafId = requestAnimationFrame(updateFrame)
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !rafId) {
+      lastNow = performance.now()
+      lastDrawNow = 0
+      scheduleNextFrame()
+    }
+  })
+
+  function minFrameIntervalMs(anim, now) {
+    if (fixedPhase !== null) return 0
+    if (isDragOver || (now - lastPointerMoveAt) < 1200) return 0
+    if (anim === 'pet' || anim === 'play_orb' || anim === 'done' || anim === 'yawn') return 0
+    if (anim === 'sleep') return 66 // ~15fps gentle breathing
+    if (anim === 'idle' || anim === 'calm') return 50 // ~20fps idle breathing
+    return 33 // ~30fps waiting / working / thinking
+  }
 
   function updateFrame(now) {
-    const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) / 1000))
-    lastNow = now
+    rafId = 0
+    if (document.hidden) return
 
     const anim = effectiveAnim()
+    const minInterval = minFrameIntervalMs(anim, now)
+    if (minInterval > 0 && lastDrawNow > 0 && (now - lastDrawNow) < minInterval) {
+      scheduleNextFrame()
+      return
+    }
+    lastDrawNow = now
+
+    const dt = Math.min(0.06, Math.max(0.004, (now - lastNow) / 1000))
+    lastNow = now
+
     if (anim !== prevAnimId) {
       prevAnimId = anim
       animStart = now
@@ -996,7 +1197,7 @@
     rig.pawLX = sm(rig.pawLX, tPawLX, 16); rig.pawLY = sm(rig.pawLY, tPawLY, 16); rig.pawLRot = sm(rig.pawLRot, tPawLRot, 16); rig.pawLSc = sm(rig.pawLSc, tPawLSc, 14)
     rig.pawRX = sm(rig.pawRX, tPawRX, 16); rig.pawRY = sm(rig.pawRY, tPawRY, 16); rig.pawRRot = sm(rig.pawRRot, tPawRRot, 16); rig.pawRSc = sm(rig.pawRSc, tPawRSc, 14)
 
-    const step60 = dt * 60
+    const step60 = Math.min(2.5, dt * 60)
     rig.svx = (rig.svx + (1 - rig.sx) * 0.18 * step60) * Math.pow(0.72, step60)
     rig.svy = (rig.svy + (1 - rig.sy) * 0.18 * step60) * Math.pow(0.72, step60)
     rig.sx += rig.svx * step60; rig.sy += rig.svy * step60
@@ -1015,82 +1216,82 @@
     const gyT = ovGY !== null ? ovGY : rig.targetGazeY
     rig.gazeX = sm(rig.gazeX, gxT, 10); rig.gazeY = sm(rig.gazeY, gyT, 10)
 
-    $('cat-body-group').setAttribute('transform', `translate(0, ${rig.y.toFixed(2)}) rotate(${rig.bodyRot.toFixed(2)}) scale(${(rig.bodySx * rig.sx).toFixed(3)}, ${(rig.bodySy * rig.sy).toFixed(3)})`)
-    $('cat-tail-wrap').setAttribute('transform', `translate(${rig.tailSide * 31}, 2) scale(${rig.tailSide}, 1) rotate(${rig.tailRot.toFixed(2)})`)
-    $('ear-l').setAttribute('transform', `translate(-20, -26) rotate(${rig.earLRot.toFixed(2)})`)
-    $('ear-r').setAttribute('transform', `translate(20, -26) rotate(${rig.earRRot.toFixed(2)})`)
-    $('cat-face').setAttribute('transform', `translate(${(rig.gazeX * 2.2).toFixed(2)}, ${(rig.gazeY * 1.3).toFixed(2)})`)
+    setAttr('cat-body-group', 'transform', `translate(0, ${rig.y.toFixed(2)}) rotate(${rig.bodyRot.toFixed(2)}) scale(${(rig.bodySx * rig.sx).toFixed(3)}, ${(rig.bodySy * rig.sy).toFixed(3)})`)
+    setAttr('cat-tail-wrap', 'transform', `translate(${rig.tailSide * 31}, 2) scale(${rig.tailSide}, 1) rotate(${rig.tailRot.toFixed(2)})`)
+    setAttr('ear-l', 'transform', `translate(-20, -26) rotate(${rig.earLRot.toFixed(2)})`)
+    setAttr('ear-r', 'transform', `translate(20, -26) rotate(${rig.earRRot.toFixed(2)})`)
+    setAttr('cat-face', 'transform', `translate(${(rig.gazeX * 2.2).toFixed(2)}, ${(rig.gazeY * 1.3).toFixed(2)})`)
 
     const eyeKey = `${eyeMode}:${blink > 0.72 ? 1 : 0}:${snap.theme}`
     if (eyeKey !== lastEyeKey) { lastEyeKey = eyeKey; setClosedEyes(eyeMode, blink) }
 
-    $('cat-mouth').setAttribute('rx', mouthRx.toFixed(2))
-    $('cat-mouth').setAttribute('ry', mouthRy.toFixed(2))
-    $('cat-mouth').setAttribute('opacity', mouthOp.toFixed(2))
-    $('cat-blush').setAttribute('opacity', blushOp.toFixed(2))
+    setAttr('cat-mouth', 'rx', mouthRx.toFixed(2))
+    setAttr('cat-mouth', 'ry', mouthRy.toFixed(2))
+    setAttr('cat-mouth', 'opacity', mouthOp.toFixed(2))
+    setAttr('cat-blush', 'opacity', blushOp.toFixed(2))
 
-    $('paw-l').setAttribute('transform', `translate(${rig.pawLX.toFixed(2)}, ${rig.pawLY.toFixed(2)}) rotate(${rig.pawLRot.toFixed(2)}) scale(${rig.pawLSc.toFixed(2)})`)
-    $('paw-r').setAttribute('transform', `translate(${rig.pawRX.toFixed(2)}, ${rig.pawRY.toFixed(2)}) rotate(${rig.pawRRot.toFixed(2)}) scale(${rig.pawRSc.toFixed(2)})`)
+    setAttr('paw-l', 'transform', `translate(${rig.pawLX.toFixed(2)}, ${rig.pawLY.toFixed(2)}) rotate(${rig.pawLRot.toFixed(2)}) scale(${rig.pawLSc.toFixed(2)})`)
+    setAttr('paw-r', 'transform', `translate(${rig.pawRX.toFixed(2)}, ${rig.pawRY.toFixed(2)}) rotate(${rig.pawRRot.toFixed(2)}) scale(${rig.pawRSc.toFixed(2)})`)
 
-    $('spirit-orb').setAttribute('transform', `translate(${rig.orbX.toFixed(2)}, ${rig.orbY.toFixed(2)}) scale(${rig.orbSc.toFixed(3)})`)
-    $('spirit-orb').setAttribute('opacity', orbOp.toFixed(2))
-    $('orb-halo').setAttribute('opacity', orbHalo.toFixed(2))
+    setAttr('spirit-orb', 'transform', `translate(${rig.orbX.toFixed(2)}, ${rig.orbY.toFixed(2)}) scale(${rig.orbSc.toFixed(3)})`)
+    setAttr('spirit-orb', 'opacity', orbOp.toFixed(2))
+    setAttr('orb-halo', 'opacity', orbHalo.toFixed(2))
     const oh = $('orb-hitbox')
-    oh.style.left = `${(rig.orbX - 12).toFixed(1)}px`
-    oh.style.top = `${(rig.orbY - 12).toFixed(1)}px`
+    const ohLeft = `${(rig.orbX - 12).toFixed(1)}px`
+    const ohTop = `${(rig.orbY - 12).toFixed(1)}px`
+    if (oh.style.left !== ohLeft) oh.style.left = ohLeft
+    if (oh.style.top !== ohTop) oh.style.top = ohTop
 
     if (!snapMode) {
       if (rig.rippleT1 < 1.0) rig.rippleT1 += dt * 0.95
       if (rig.rippleT2 < 1.0) rig.rippleT2 += dt * 0.95
     }
     const updRip = (id, p) => {
-      const el = $(id)
-      if (p <= 0 || p >= 1) { el.setAttribute('opacity', '0'); return }
-      el.setAttribute('cx', rig.orbX.toFixed(1))
-      el.setAttribute('cy', rig.orbY.toFixed(1))
-      el.setAttribute('r', (5.5 + p * 15).toFixed(1))
-      el.setAttribute('opacity', ((1 - p) * 0.72).toFixed(2))
+      if (p <= 0 || p >= 1) { setAttr(id, 'opacity', '0'); return }
+      setAttr(id, 'cx', rig.orbX.toFixed(1))
+      setAttr(id, 'cy', rig.orbY.toFixed(1))
+      setAttr(id, 'r', (5.5 + p * 15).toFixed(1))
+      setAttr(id, 'opacity', ((1 - p) * 0.72).toFixed(2))
     }
     updRip('rip-1', rig.rippleT1); updRip('rip-2', rig.rippleT2)
 
-    $('fx-thinking').setAttribute('opacity', showThinking ? '1' : '0')
+    setAttr('fx-thinking', 'opacity', showThinking ? '1' : '0')
     if (showThinking) {
       const ph = (g * 1.4) % 1
-      $('th-1').setAttribute('opacity', (0.28 + 0.72 * Math.max(0, Math.sin(ph * Math.PI * 2))).toFixed(2))
-      $('th-2').setAttribute('opacity', (0.28 + 0.72 * Math.max(0, Math.sin((ph - 0.18) * Math.PI * 2))).toFixed(2))
-      $('th-3').setAttribute('opacity', (0.28 + 0.72 * Math.max(0, Math.sin((ph - 0.36) * Math.PI * 2))).toFixed(2))
+      setAttr('th-1', 'opacity', (0.28 + 0.72 * Math.max(0, Math.sin(ph * Math.PI * 2))).toFixed(2))
+      setAttr('th-2', 'opacity', (0.28 + 0.72 * Math.max(0, Math.sin((ph - 0.18) * Math.PI * 2))).toFixed(2))
+      setAttr('th-3', 'opacity', (0.28 + 0.72 * Math.max(0, Math.sin((ph - 0.36) * Math.PI * 2))).toFixed(2))
     }
 
-    $('fx-sleep').setAttribute('opacity', showSleep ? '1' : '0')
+    setAttr('fx-sleep', 'opacity', showSleep ? '1' : '0')
     if (showSleep) {
       const za = (id, bx, by, off) => {
         const p = (g * 0.42 + off) % 1
-        const el = $(id)
-        el.setAttribute('x', (bx + p * 10).toFixed(1))
-        el.setAttribute('y', (by - p * 18).toFixed(1))
-        el.setAttribute('opacity', (Math.sin(p * Math.PI) * 0.78).toFixed(2))
+        setAttr(id, 'x', (bx + p * 10).toFixed(1))
+        setAttr(id, 'y', (by - p * 18).toFixed(1))
+        setAttr(id, 'opacity', (Math.sin(p * Math.PI) * 0.78).toFixed(2))
       }
       za('sl-1', 21, -22, 0); za('sl-2', 29, -28, 0.33); za('sl-3', 36, -34, 0.66)
     }
 
-    $('fx-sparkles').setAttribute('opacity', showSparkles ? '1' : '0')
+    setAttr('fx-sparkles', 'opacity', showSparkles ? '1' : '0')
     if (showSparkles) {
       const sa = (id, bx, by, dx, dy, off) => {
         const p = (g * 0.85 + off) % 1
-        const el = $(id)
-        el.setAttribute('transform', `translate(${(bx + dx * p).toFixed(1)}, ${(by + dy * p).toFixed(1)}) scale(${(0.5 + Math.sin(p * Math.PI) * 0.6).toFixed(2)})`)
-        el.setAttribute('opacity', (Math.sin(p * Math.PI) * 0.92).toFixed(2))
+        setAttr(id, 'transform', `translate(${(bx + dx * p).toFixed(1)}, ${(by + dy * p).toFixed(1)}) scale(${(0.5 + Math.sin(p * Math.PI) * 0.6).toFixed(2)})`)
+        setAttr(id, 'opacity', (Math.sin(p * Math.PI) * 0.92).toFixed(2))
       }
       sa('sp-1', -18, -44, -10, -14, 0); sa('sp-2', 19, -43, 11, -15, 0.33); sa('sp-3', 1, -49, 2, -16, 0.65)
     }
 
-    requestAnimationFrame(updateFrame)
+    scheduleNextFrame()
   }
 
   /* =====================================================================
    * Drag-and-Drop (Works in Idle, Alert, AND Panel!), Gaze & Interactions
    * ===================================================================== */
   window.addEventListener('mousemove', (e) => {
+    lastPointerMoveAt = performance.now()
     const dx = (e.clientX - winState.localX) / 80
     const dy = (e.clientY - winState.localY) / 80
     rig.targetGazeX = Math.max(-1, Math.min(1, dx))
@@ -1104,51 +1305,82 @@
   function hasFilePayload(dt) {
     if (!dt) return false
     if (dt.files && dt.files.length > 0) return true
-    if (dt.types && (Array.from(dt.types).includes('Files') || Array.from(dt.types).includes('public.file-url'))) return true
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        if (dt.items[i] && dt.items[i].kind === 'file') return true
+      }
+    }
+    if (dt.types) {
+      const types = Array.from(dt.types)
+      if (
+        types.includes('Files') ||
+        types.includes('public.file-url') ||
+        types.includes('text/uri-list') ||
+        types.some((t) => typeof t === 'string' && t.startsWith('image/'))
+      ) {
+        return true
+      }
+    }
     return false
   }
 
-  document.addEventListener('dragenter', (e) => {
-    if (!hasFilePayload(e.dataTransfer)) return
-    e.preventDefault()
-    dragFileDepth++
-    bridge?.setInteractive(true)
-    layoutAll()
-    if (winState.viewMode === 'alert') renderAlertCard()
-  }, true)
+  function setDragOverState(active) {
+    clearTimeout(dragHoverWatchdog)
+    if (active) {
+      dragHoverWatchdog = setTimeout(() => {
+        if (isDragOver) {
+          isDragOver = false
+          updateDragVisuals()
+        }
+      }, 360)
+    }
+    if (isDragOver === active) return
+    isDragOver = active
+    if (active) bridge?.setInteractive(true)
+    updateDragVisuals()
+  }
 
-  document.addEventListener('dragover', (e) => {
+  window.addEventListener('dragenter', (e) => {
     if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    setDragOverState(true)
   }, true)
 
-  document.addEventListener('dragleave', (e) => {
-    if (dragFileDepth > 0) dragFileDepth--
-    if (e.relatedTarget === null) dragFileDepth = 0
-    if (dragFileDepth === 0) {
-      layoutAll()
-      if (winState.viewMode === 'alert') renderAlertCard()
+  window.addEventListener('dragover', (e) => {
+    if (!hasFilePayload(e.dataTransfer)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    setDragOverState(true)
+  }, true)
+
+  window.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget === null || e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+      setDragOverState(false)
     }
   }, true)
 
-  document.addEventListener('drop', (e) => {
-    if (!hasFilePayload(e.dataTransfer)) return
+  window.addEventListener('drop', (e) => {
+    const looksLikeFile = hasFilePayload(e.dataTransfer)
+    const payload = extractDroppedPayloadSync(e.dataTransfer)
+    if (!looksLikeFile && payload.files.length === 0 && payload.uriPaths.length === 0) return
     e.preventDefault()
-    dragFileDepth = 0
-    layoutAll()
-    if (winState.viewMode === 'alert') renderAlertCard()
-    void handleDroppedFiles(e.dataTransfer.files)
+    e.stopPropagation()
+    setDragOverState(false)
+    void handleDroppedPayload(payload)
   }, true)
 
   window.addEventListener('paste', (e) => {
-    const items = e.clipboardData?.items
-    if (!items) return
-    const files = []
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].kind === 'file') {
-        const f = items[i].getAsFile()
-        if (f) files.push(f)
+    if (Date.now() - lastMainPasteAt < 250) return
+    const dt = e.clipboardData
+    if (!dt) return
+    let files = dt.files && dt.files.length > 0 ? Array.from(dt.files) : []
+    if (files.length === 0 && dt.items) {
+      for (let i = 0; i < dt.items.length; i++) {
+        if (dt.items[i].kind === 'file') {
+          const f = dt.items[i].getAsFile()
+          if (f) files.push(f)
+        }
       }
     }
     if (files.length > 0) {
@@ -1263,6 +1495,12 @@
   })
 
   // Scheme A Panel interactions
+  $('pp-pin')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    panelPinned = !panelPinned
+    syncKeepOpen()
+    renderPanel()
+  })
   $('pp-close').addEventListener('click', () => collapsePanel())
   $('pp-open-main').addEventListener('click', () => {
     const hash = activeTab === 'inbox' ? '#/inbox' : activeTab === 'schedule' ? '#/calendar' : activeTab === 'todos' ? '#/today' : chatDeepLink()
@@ -1273,6 +1511,14 @@
     menuOpen = !menuOpen
     $('pp-menu').classList.toggle('is-hidden', !menuOpen)
   })
+  $('pp-act-paste')?.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    menuOpen = false
+    $('pp-menu').classList.add('is-hidden')
+    if (!bridge || typeof bridge.readClipboard !== 'function') return
+    const res = await bridge.readClipboard()
+    applyAttachmentBatchResult(res, { emptyToast: L().clipboardEmpty })
+  })
 
   $('pet-panel').addEventListener('click', (e) => {
     if (menuOpen && !e.target.closest('#pp-menu') && !e.target.closest('#pp-menu-btn')) {
@@ -1280,8 +1526,63 @@
       $('pp-menu').classList.add('is-hidden')
     }
 
+    const toastAct = e.target.closest('[data-toast-act]')
+    if (toastAct) {
+      if (toastAct.dataset.toastAct === 'openScreenPermissions') {
+        bridge?.openScreenPermissions?.()
+      }
+      return
+    }
+
+    const chatCopy = e.target.closest('[data-chat-copy]')
+    if (chatCopy) {
+      const row = chatCopy.closest('.chat-row')
+      const bubble = row?.querySelector('.chat-bubble')
+      const clone = bubble ? bubble.cloneNode(true) : null
+      if (clone) clone.querySelectorAll('.chat-atts, .stream-dots').forEach((el) => el.remove())
+      const text = clone ? (clone.textContent || '').trim() : ''
+      if (text) {
+        if (bridge?.copyText) bridge.copyText(text)
+        else navigator.clipboard?.writeText?.(text).catch(() => {})
+        chatCopy.classList.add('is-copied')
+        chatCopy.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.4 12.6 4.2 4.2 9-9.2"/></svg>'
+        clearTimeout(chatCopy._copyTimer)
+        chatCopy._copyTimer = setTimeout(() => {
+          chatCopy.classList.remove('is-copied')
+          chatCopy.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.6" y="8.6" width="11" height="11" rx="2.4"/><path d="M15.4 8.6V6.8a2.4 2.4 0 0 0-2.4-2.4H6.8a2.4 2.4 0 0 0-2.4 2.4V13a2.4 2.4 0 0 0 2.4 2.4h1.8"/></svg>'
+        }, 1500)
+      }
+      return
+    }
+
+    const mdCopy = e.target.closest('[data-md-copy]')
+    if (mdCopy) {
+      const codeEl = mdCopy.closest('.md-code-block')?.querySelector('code')
+      const text = codeEl ? codeEl.textContent || '' : ''
+      if (text) {
+        if (bridge?.copyText) bridge.copyText(text)
+        else navigator.clipboard?.writeText?.(text).catch(() => {})
+        mdCopy.textContent = L().copiedCode
+        setTimeout(() => { mdCopy.textContent = L().copyCode }, 1500)
+      }
+      return
+    }
+
+    const extLink = e.target.closest('[data-ext-url]')
+    if (extLink) {
+      e.preventDefault()
+      const url = extLink.dataset.extUrl
+      if (url) sendAction({ type: 'openExternal', url })
+      return
+    }
+
     const tabBtn = e.target.closest('[data-tab]')
-    if (tabBtn) { activeTab = tabBtn.dataset.tab; renderPanel(); return }
+    if (tabBtn) {
+      activeTab = tabBtn.dataset.tab
+      if (activeTab === 'chat') forceChatScrollBottom = true
+      renderPanel()
+      return
+    }
 
     const toggleTodo = e.target.closest('[data-toggle-todo]')
     if (toggleTodo) {
@@ -1320,6 +1621,7 @@
     const rmAtt = e.target.closest('[data-rm-att]')
     if (rmAtt) {
       pendingAttachments.splice(Number(rmAtt.dataset.rmAtt), 1)
+      syncKeepOpen()
       renderAttachmentTray()
       return
     }
@@ -1364,24 +1666,62 @@
     if (res?.ok && res.attachment) {
       addAttachments([res.attachment])
     } else if (!res?.canceled) {
-      showToast(res?.code === 'E_PERMISSION' ? L().snipPermErr : L().snipFail)
+      if (res?.code === 'E_PERMISSION') {
+        showToast(L().snipPermErr, {
+          durationMs: 5500,
+          ...(IS_MAC ? { actionLabel: L().openSettings, actionId: 'openScreenPermissions' } : {}),
+        })
+      } else {
+        showToast(L().snipFail)
+      }
     }
   })
 
   $('pp-file-btn').addEventListener('click', async () => {
     if (!bridge || typeof bridge.pickFiles !== 'function') return
     const res = await bridge.pickFiles()
-    if (res?.ok && Array.isArray(res.files) && res.files.length > 0) {
-      addAttachments(res.files)
+    if (!res?.canceled) {
+      applyAttachmentBatchResult(res)
     }
-    if (res?.skippedTooLarge > 0) showToast(L().fileTooLarge)
   })
+
+  function readPetSelectionText() {
+    const active = document.activeElement
+    if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+      try {
+        const s = active.selectionStart
+        const en = active.selectionEnd
+        if (typeof s === 'number' && typeof en === 'number' && s !== en) {
+          return active.value.slice(Math.min(s, en), Math.max(s, en))
+        }
+      } catch { /* ignore non-selectable input types */ }
+    }
+    const sel = window.getSelection ? window.getSelection() : null
+    return sel && !sel.isCollapsed ? sel.toString() : ''
+  }
+
+  function copyPetSelection() {
+    const text = readPetSelectionText()
+    if (!text) return false
+    if (bridge?.copyText) bridge.copyText(text)
+    else navigator.clipboard?.writeText?.(text).catch(() => {})
+    return true
+  }
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && winState.viewMode === 'panel') {
       collapsePanel()
+      return
     }
-  })
+    if (!e.altKey && !e.shiftKey && !e.repeat) {
+      const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey)
+      if (mod && (String(e.key || '').toLowerCase() === 'c' || e.code === 'KeyC')) {
+        if (copyPetSelection()) {
+          e.preventDefault()
+        }
+      }
+    }
+  }, true)
 
   /* =====================================================================
    * Electron IPC Bridge & Standalone Headless Visual QA Support
@@ -1416,6 +1756,13 @@
       } else if (res.celebrate) {
         triggerTempAnim('done', 1600)
       }
+    })
+    bridge.onClipboardFiles?.((res) => {
+      lastMainPasteAt = Date.now()
+      applyAttachmentBatchResult(res)
+    })
+    bridge.onCopySelection?.(() => {
+      copyPetSelection()
     })
     bridge.ready()
   } else {
@@ -1479,7 +1826,7 @@
       ],
       chiefMessages: [
         { id: 'm1', role: 'user', text: '帮我看看这个 TS 报错怎么修？', at: 1, attachments: [{ name: 'screenshot-1630.png', kind: 'image' }] },
-        { id: 'm2', role: 'agent', text: '这是 TodoItem.doc 联合类型导致的：建议先判断 typeof td.doc === "string" 再取 path。要我直接改掉并跑一遍测试吗？', streaming: false, at: 2, attachments: [] },
+        { id: 'm2', role: 'agent', text: '这是 **`TodoItem.doc`** 联合类型导致的：\n\n- 先判断 `typeof td.doc === "string"`\n- 再安全读取 `td.doc?.path`\n\n```ts\nconst docPath = typeof td.doc === \'string\' ? td.doc : td.doc?.path ?? \'\'\n```\n\n要我直接改掉并跑一遍测试吗？', streaming: false, at: 2, attachments: [] },
       ],
     }
 
@@ -1497,7 +1844,7 @@
         height: 170,
       }]
     }
-    if (wantDrop) dragFileDepth = 1
+    if (wantDrop) isDragOver = true
     if (mode === 'idle' && qp.get('badge') !== '1') {
       snap.waiting = []
       snap.waitingCount = 0
@@ -1506,5 +1853,5 @@
     renderUI()
   }
 
-  requestAnimationFrame(updateFrame)
+  scheduleNextFrame()
 })()

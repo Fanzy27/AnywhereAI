@@ -235,7 +235,7 @@ export function extractPetChatMessages(nodes: readonly TNode[], limit = 8): PetC
       out.push({
         id: n.id,
         role: 'user',
-        text: text.slice(0, 800),
+        text: text.slice(0, 4000),
         at: n.at || 0,
         ...(atts.length ? { attachments: atts } : {}),
       })
@@ -245,7 +245,7 @@ export function extractPetChatMessages(nodes: readonly TNode[], limit = 8): PetC
       out.push({
         id: n.id,
         role: 'agent',
-        text: text.slice(0, 800),
+        text: text.slice(0, 4000),
         streaming: Boolean(n.streaming),
         at: n.at || 0,
       })

@@ -24,6 +24,34 @@ export function docOrder(tree: DocNode[], bodyPaths: string[]): DocInfo[] {
 /** A project document's todos inherit the project (its title) unless a line says `@project(…)`. */
 export const defaultProjectOf = (d: DocInfo | undefined) => (d?.type === 'project' ? d.title : undefined)
 
+// Per-document parse cache so saving a single document doesn't synchronously re-parse every unchanged doc in the Vault.
+const MAX_CACHE_ENTRIES = 2000
+const docParseCache = new Map<string, { md: string; defaultProject: string | undefined; todos: readonly TodoItem[]; events: readonly CalEvent[] }>()
+const detailDocCache = new Map<string, { md: string; parsed: ReturnType<typeof parseTodoDetailDoc> }>()
+
+function parseDocCached(path: string, md: string, defaultProject: string | undefined) {
+  const hit = docParseCache.get(path)
+  if (hit && hit.md === md && hit.defaultProject === defaultProject) return hit
+  const entry = {
+    md,
+    defaultProject,
+    todos: parseTodos(path, md, { defaultProject }),
+    events: parseEvents(path, md, { defaultProject }),
+  }
+  if (docParseCache.size >= MAX_CACHE_ENTRIES) docParseCache.clear()
+  docParseCache.set(path, entry)
+  return entry
+}
+
+function parseDetailCached(path: string, md: string) {
+  const hit = detailDocCache.get(path)
+  if (hit && hit.md === md) return hit.parsed
+  const parsed = parseTodoDetailDoc(md)
+  if (detailDocCache.size >= MAX_CACHE_ENTRIES) detailDocCache.clear()
+  detailDocCache.set(path, { md, parsed })
+  return parsed
+}
+
 /** First occurrence of an id wins (a pasted copy of a line must not shadow the original). */
 export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | undefined): { todos: TodoItem[]; events: CalEvent[] } {
   const todos: TodoItem[] = [], events: CalEvent[] = [], tid = new Set<string>(), eid = new Set<string>()
@@ -69,9 +97,11 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
     const ownProjectPath = nearestProjectOf(d.path, typeByPath)
     const ownAncestors = ownProjectPath ? projectAncestorsOf(ownProjectPath, typeByPath) : []
     const defaultProject = ownProjectPath ? titleByPath.get(ownProjectPath) : defaultProjectOf(d)
-    for (const t of parseTodos(d.path, md, { defaultProject })) {
-      if (tid.has(t.id)) continue
-      tid.add(t.id)
+    const parsedDoc = parseDocCached(d.path, md, defaultProject)
+    for (const rawT of parsedDoc.todos) {
+      if (tid.has(rawT.id)) continue
+      tid.add(rawT.id)
+      const t: TodoItem = { ...rawT, ...(rawT.links ? { links: [...rawT.links] } : {}) }
       // Resolve derived project hierarchy for subtree queries & homepage rollups.
       let projPath: string | undefined
       if (t.project) {
@@ -91,14 +121,14 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
       }
       todos.push(t)
     }
-    for (const e of parseEvents(d.path, md, { defaultProject })) if (!eid.has(e.id)) { eid.add(e.id); events.push(e) }
+    for (const rawE of parsedDoc.events) if (!eid.has(rawE.id)) { eid.add(rawE.id); events.push({ ...rawE }) }
   }
   // Hydrate todo details from companion Markdown detail documents (`[[path|详情]]`) so agent-authored or LiveDoc-edited detail docs are live truth.
   for (const t of todos) {
     if (!t.detailDoc) continue
     const detailMd = bodyOf(t.detailDoc)
     if (!detailMd) continue
-    const parsed = parseTodoDetailDoc(detailMd)
+    const parsed = parseDetailCached(t.detailDoc, detailMd)
     if (parsed.notes !== undefined) t.notes = parsed.notes
     if (parsed.acceptance !== undefined) t.acceptance = parsed.acceptance
     if (parsed.links?.length) {

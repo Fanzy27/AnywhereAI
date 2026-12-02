@@ -90,6 +90,7 @@ export const CHIEF_TOOL_NAMES = [
   'project_status_update',
   'sources_list',
   'source_query',
+  'custom_source',
   'candidates_pending',
   'candidate_resolve',
   'reminder',

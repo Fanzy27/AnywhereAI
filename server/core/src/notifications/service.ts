@@ -35,12 +35,13 @@ export function mapPushNotification(n: Pick<CreateNotification, 'kind' | 'ref'>)
   }
   const docUrl = ref.startsWith('doc:') && ref.length > 4 ? encodeDocHash(ref.slice(4)) : undefined
   const chatUrl = ref === 'se_chief' || ref.startsWith('ses_') ? `#/chat/${encodeURIComponent(ref)}` : undefined
-  if (n.kind === 'task_review' || n.kind === 'acceptance_stale') return { kind: 'task_review', url: '#/inbox' }
+  if (n.kind === 'task_review') return { kind: 'task_review', url: chatUrl ?? '#/inbox' }
+  if (n.kind === 'acceptance_stale') return { kind: 'task_review', url: '#/inbox' }
   if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? chatUrl ?? '#/today' }
   if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: docUrl ?? '#/today' }
   if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: chatUrl ?? '#/inbox' }
   if (REPORT_NOTIFICATION_KINDS.has(n.kind)) return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/chat/se_chief' }
-  return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/settings/notifications' }
+  return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/today' }
 }
 
 export class Notifications {
@@ -125,19 +126,149 @@ export class Notifications {
     return count
   }
   async markReadByRef(ref: string, kinds?: readonly string[]): Promise<number> {
-    const clean = ref.trim()
-    if (!clean) return 0
+    return this.markReadByRefs([ref], kinds)
+  }
+
+  async markReadByRefs(refs: readonly string[], kinds?: readonly string[]): Promise<number> {
+    const clean = [...new Set(refs.map((r) => r.trim()).filter((r) => r.length > 0))]
+    if (clean.length === 0) return 0
     const r = kinds && kinds.length > 0
       ? await this.db.query(
-          `UPDATE user_notifications SET read_at = $1 WHERE ref = $2 AND kind = ANY($3::text[]) AND read_at IS NULL AND dismissed_at IS NULL`,
+          `UPDATE user_notifications SET read_at = $1 WHERE ref = ANY($2::text[]) AND kind = ANY($3::text[]) AND read_at IS NULL AND dismissed_at IS NULL`,
           [this.now(), clean, [...kinds]],
         )
       : await this.db.query(
-          `UPDATE user_notifications SET read_at = $1 WHERE ref = $2 AND read_at IS NULL AND dismissed_at IS NULL`,
+          `UPDATE user_notifications SET read_at = $1 WHERE ref = ANY($2::text[]) AND read_at IS NULL AND dismissed_at IS NULL`,
           [this.now(), clean],
         )
     const count = r.rowCount ?? 0
     if (count > 0) inboxBus.emit()
     return count
+  }
+
+  async dismissByRef(ref: string, kinds?: readonly string[]): Promise<number> {
+    const clean = ref.trim()
+    if (!clean) return 0
+    const now = this.now()
+    const r = kinds && kinds.length > 0
+      ? await this.db.query(
+          `UPDATE user_notifications SET dismissed_at = $1, read_at = COALESCE(read_at, $1) WHERE ref = $2 AND kind = ANY($3::text[]) AND dismissed_at IS NULL`,
+          [now, clean, [...kinds]],
+        )
+      : await this.db.query(
+          `UPDATE user_notifications SET dismissed_at = $1, read_at = COALESCE(read_at, $1) WHERE ref = $2 AND dismissed_at IS NULL`,
+          [now, clean],
+        )
+    const count = r.rowCount ?? 0
+    if (count > 0) inboxBus.emit()
+    return count
+  }
+
+  async listReminderReads(o: { limit?: number; maxAgeMs?: number } = {}): Promise<Record<string, number>> {
+    const now = this.now()
+    const limit = Math.min(Math.max(1, o.limit ?? 500), 1_000)
+    const maxAgeMs = Math.max(60_000, o.maxAgeMs ?? 30 * 86_400_000)
+    const cutoff = now - maxAgeMs
+    const rows = (await this.db.query<{ item_key: string; read_at: string | number }>(
+      `SELECT item_key, read_at FROM reminder_reads WHERE read_at > $1 ORDER BY read_at DESC LIMIT $2`,
+      [cutoff, limit],
+    )).rows
+    const out: Record<string, number> = {}
+    for (const r of rows) {
+      const ts = Number(r.read_at)
+      if (r.item_key && Number.isFinite(ts)) out[r.item_key] = ts
+    }
+    return out
+  }
+
+  async markReminderReads(keys: readonly string[], opts: { emit?: boolean } = {}): Promise<number> {
+    const clean = [...new Set(keys.map((k) => k.trim()).filter((k) => k.length > 0 && k.length <= 240))].slice(0, 200)
+    if (clean.length === 0) return 0
+    const now = this.now()
+    const r = await this.db.query(
+      `INSERT INTO reminder_reads(item_key, read_at)
+       SELECT k, $2::bigint FROM unnest($1::text[]) AS t(k)
+       ON CONFLICT (item_key) DO UPDATE SET read_at = GREATEST(reminder_reads.read_at, EXCLUDED.read_at)`,
+      [clean, now],
+    )
+    // Opportunistic pruning of old receipts (>30 days)
+    void this.db.query(`DELETE FROM reminder_reads WHERE read_at < $1`, [now - 30 * 86_400_000]).catch(() => undefined)
+    const count = r.rowCount ?? 0
+    if (count > 0 && opts.emit !== false) inboxBus.emit()
+    return count
+  }
+
+  /**
+   * Mark every notification/reminder tied to a viewed session as read across devices.
+   * Underlying inbox cards (approvals, acceptances, confirmations) remain pending in Inbox
+   * until the user decides whether to take the next step — only their notification state clears.
+   */
+  async markSessionViewed(sessionId: string, opts: { agentId?: string | null } = {}): Promise<{ notifications: number; reminderReads: number; acceptances: number }> {
+    const sid = sessionId.trim()
+    if (!sid) return { notifications: 0, reminderReads: 0, acceptances: 0 }
+    const now = this.now()
+    const isChief = opts.agentId === 'chief'
+
+    const refs: string[] = [sid, `#/chat/${sid}`]
+    if (isChief) refs.push('se_chief', '#/chat/se_chief')
+    const reminderKeys: string[] = []
+
+    const sessRow = (await this.db.query<{ pending_requests: unknown; task_id: string | null }>(
+      `SELECT pending_requests, task_id FROM sessions WHERE id = $1 LIMIT 1`,
+      [sid],
+    )).rows[0]
+    if (Array.isArray(sessRow?.pending_requests)) {
+      for (const reqId of sessRow.pending_requests) {
+        if (typeof reqId === 'string' && reqId.trim() !== '') reminderKeys.push(`inbox:${sid}:${reqId.trim()}`)
+      }
+    }
+    if (sessRow?.task_id) refs.push(sessRow.task_id)
+
+    const taskRows = (await this.db.query<{ id: string }>(
+      `SELECT id FROM tasks WHERE session_ids ? $1`,
+      [sid],
+    )).rows
+    for (const t of taskRows) refs.push(t.id)
+
+    const confRows = (await this.db.query<{ id: string }>(
+      `SELECT id FROM session_action_confirmations WHERE session_id = $1 AND status = 'pending'`,
+      [sid],
+    )).rows
+    for (const c of confRows) {
+      refs.push(c.id)
+      reminderKeys.push(`ext:conf:${c.id}`)
+    }
+
+    const remRows = (await this.db.query<{ id: string }>(
+      `SELECT id FROM reminders WHERE session_id = $1 AND status = 'fired'`,
+      [sid],
+    )).rows
+    for (const r of remRows) reminderKeys.push(`rem:${r.id}`)
+
+    // Mark pending acceptance cards tied to a dedicated execution session as read (skip Chief & Project Bot main sessions).
+    let acceptances = 0
+    if (!isChief) {
+      const botProj = (await this.db.query<{ id: string }>(
+        `SELECT id FROM projects WHERE bot_session_id = $1 LIMIT 1`,
+        [sid],
+      )).rows[0]
+      if (!botProj) {
+        const accRows = (await this.db.query<{ id: string }>(
+          `UPDATE acceptances
+              SET last_read_at = GREATEST(COALESCE(last_read_at, 0), $2)
+            WHERE session_id = $1 AND status = 'pending'
+              AND (last_read_at IS NULL OR last_read_at < COALESCE(updated_at, created_at))
+            RETURNING id`,
+          [sid, now],
+        )).rows
+        acceptances = accRows.length
+        for (const a of accRows) refs.push(`#/inbox/${a.id}`)
+      }
+    }
+
+    const notifications = await this.markReadByRefs(refs)
+    const reminderReads = await this.markReminderReads(reminderKeys, { emit: false })
+    if ((reminderReads > 0 || acceptances > 0) && notifications === 0) inboxBus.emit()
+    return { notifications, reminderReads, acceptances }
   }
 }

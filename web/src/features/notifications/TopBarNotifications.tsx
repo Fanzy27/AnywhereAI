@@ -198,7 +198,7 @@ export function TopBarNotifications({
       const next = !prev
       if (next) {
         dismissArrival()
-        setFilter(unreadCount > 0 ? 'unread' : 'all')
+        setFilter('unread')
         if (live) refresh()
       }
       return next

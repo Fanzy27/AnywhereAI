@@ -4,8 +4,8 @@
  * Single-method sources: 1. Sign in / Connect -> 2. Pick what to watch.
  */
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, CheckCircle2, ExternalLink, FileUp, PlugZap, ShieldAlert } from 'lucide-react'
-import { Check, Lock, MessageCircle, RefreshCw } from '../../ui/icons'
+import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, ExternalLink, FileUp, PlugZap, ShieldAlert } from 'lucide-react'
+import { AiMark, Check, Lock, MessageCircle, RefreshCw } from '../../ui/icons'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { isApiError } from '../../lib/api/client'
 import { getHub, useHub } from '../../lib/api/hub'
@@ -33,8 +33,10 @@ import { TargetEditor, mergeTargets } from './TargetEditor'
 import { chatMetadata, scopeImport } from './importScope'
 import { KIND_ICONS, defaultProviderFor } from './SourceSetup'
 import {
+  customSourcesDocUrl,
   detectImapPresetFromEmail,
   diagnoseConnectorError,
+  isBridgeSource,
   isInboxSubject,
   isMailSource,
   providerGuideSteps,
@@ -98,6 +100,7 @@ export function SourceSetupModal({
   devices,
   oauthApps,
   onOAuthAppUpdated,
+  onAskChief,
   onClose,
   onCreated,
 }: {
@@ -108,6 +111,7 @@ export function SourceSetupModal({
   devices: DeviceSummary[]
   oauthApps: OAuthAppStatus[]
   onOAuthAppUpdated(updated: OAuthAppStatus): void
+  onAskChief?: (prompt: string) => void
   onClose(): void
   onCreated(source: InfoSource, token: string, results?: ImportResult): Promise<void>
 }) {
@@ -236,6 +240,7 @@ export function SourceSetupModal({
 
   const isDynamicBot = provider === 'wechat_clawbot' || provider === 'telegram_bot'
   const isMail = isMailSource(kind, provider)
+  const isBridge = isBridgeSource(kind, provider)
   const canAllowAll = supportsAllMode(kind, provider)
   const Icon = KIND_ICONS[kind] ?? MessageCircle
   const platformTitle = platformMeta
@@ -598,7 +603,7 @@ export function SourceSetupModal({
     return ''
   })()
 
-  const guideSteps = providerGuideSteps(provider, { imapPresetId, feishuRegion })
+  const guideSteps = providerGuideSteps(provider, { imapPresetId, feishuRegion, lang })
   const canSkipFailedTest =
     Boolean(testResult && !testResult.ok) &&
     ((provider === 'wechat_weflow' && testResult?.errorCode === 'E_DEVICE_OFFLINE') ||
@@ -861,6 +866,31 @@ export function SourceSetupModal({
                   </div>
 
                   <p className="sources-calm-note">{t('sources.simple.weflow.offlineTip')}</p>
+                  <p className="sources-calm-note">{t('sources.custom.weflowCompliance')}</p>
+                  <div className="sources-custom-callout-actions">
+                    <a
+                      className="sources-guide-link"
+                      href={customSourcesDocUrl(lang, 'weflow')}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <BookOpen size={13} aria-hidden />
+                      <span>{t('sources.custom.weflowDocsBtn')}</span>
+                      <ExternalLink size={12} aria-hidden />
+                    </a>
+                    {onAskChief && (
+                      <Button
+                        variant="ghost"
+                        icon={AiMark}
+                        onClick={() => {
+                          onClose()
+                          onAskChief(t('sources.custom.askChiefWeflow'))
+                        }}
+                      >
+                        {t('sources.custom.askChiefWeflowBtn')}
+                      </Button>
+                    )}
+                  </div>
 
                   <details className="sources-collapse">
                     <summary>{t('sources.simple.advanced')}</summary>
@@ -1218,13 +1248,44 @@ export function SourceSetupModal({
               {/* External Bridge */}
               {provider === 'external_bridge' && (
                 <div className="sources-provider-panel">
-                  <ol className="sources-mini-steps">
-                    <li>{t('sources.simple.bridge.s1')}</li>
-                    <li>{t('sources.simple.bridge.s2')}</li>
-                  </ol>
+                  <div className="sources-custom-callout is-compact">
+                    <div className="sources-custom-callout-copy">
+                      <strong>{t('sources.custom.calloutTitle')}</strong>
+                      <p>{t('sources.custom.calloutBody')}</p>
+                    </div>
+                  </div>
+                  {renderGuideSteps(guideSteps)}
+                  <div className="sources-custom-callout-actions">
+                    <a
+                      className="sources-guide-link"
+                      href={customSourcesDocUrl(lang)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <BookOpen size={13} aria-hidden />
+                      <span>{t('sources.custom.docsBtn')}</span>
+                      <ExternalLink size={12} aria-hidden />
+                    </a>
+                    {onAskChief && (
+                      <Button
+                        variant="secondary"
+                        icon={AiMark}
+                        onClick={() => {
+                          onClose()
+                          onAskChief(t('sources.custom.askChiefDefault'))
+                        }}
+                      >
+                        {t('sources.custom.askChiefBtn')}
+                      </Button>
+                    )}
+                  </div>
                   <details className="sources-collapse">
-                    <summary>{t('sources.simple.moreGuide')}</summary>
-                    <p className="sources-calm-note">{t('sources.restricted.body')}</p>
+                    <summary>{t('sources.custom.examplesTitle')}</summary>
+                    <ul className="sources-custom-examples">
+                      <li>{t('sources.custom.ex.weflow')}</li>
+                      <li>{t('sources.custom.ex.im')}</li>
+                      <li>{t('sources.custom.ex.auto')}</li>
+                    </ul>
                   </details>
                 </div>
               )}
@@ -1277,7 +1338,13 @@ export function SourceSetupModal({
             <div className="sources-wizard-pane">
               <div className="sources-wizard-step-head">
                 <h4>{t('sources.wizard.scopeTitle')}</h4>
-                <p>{isMail && allowAll ? t('sources.simple.allowAllMailSub') : t('sources.wizard.scopeSub')}</p>
+                <p>
+                  {isMail && allowAll
+                    ? t('sources.simple.allowAllMailSub')
+                    : isBridge && allowAll
+                      ? t('sources.custom.allowAllSub')
+                      : t('sources.wizard.scopeSub')}
+                </p>
               </div>
 
               {canAllowAll && (
@@ -1289,9 +1356,16 @@ export function SourceSetupModal({
                   />
                   <span>
                     <strong>
-                      {t(isMail ? 'sources.simple.allowAllMail' : 'sources.simple.allowAllDynamic')}
+                      {t(
+                        isMail
+                          ? 'sources.simple.allowAllMail'
+                          : isBridge
+                            ? 'sources.custom.allowAll'
+                            : 'sources.simple.allowAllDynamic',
+                      )}
                     </strong>
                     {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
+                    {isBridge && <small>{t('sources.custom.allowAllSub')}</small>}
                   </span>
                 </label>
               )}
@@ -1302,6 +1376,8 @@ export function SourceSetupModal({
                     ? t('sources.simple.discoveredMailCount', { count: targets.length })
                     : t('sources.simple.allowAllMailActive')}
                 </div>
+              ) : isBridge && allowAll ? (
+                <div className="sources-hint-box">{t('sources.custom.allowAllActive')}</div>
               ) : (
                 <>
                   {targets.length === 0 && supportsTest && (
@@ -1328,7 +1404,9 @@ export function SourceSetupModal({
                 </>
               )}
 
-              <p className="sources-calm-note">{t('sources.wizard.lookbackNote')}</p>
+              <p className="sources-calm-note">
+                {isBridge ? t('sources.custom.lookbackNote') : t('sources.wizard.lookbackNote')}
+              </p>
 
               <label className="sources-checkbox-row sources-analysis-opt">
                 <input

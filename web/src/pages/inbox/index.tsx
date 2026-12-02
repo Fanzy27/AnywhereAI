@@ -16,7 +16,10 @@ import { useBreakpoint } from '../../lib/router'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
 import { docBackend, getHub, HubClient, useLiveMode } from '../../lib/api'
+import { clientStream } from '../../lib/api/clientStream'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import type { ViewedInboxEntry } from '../../features/notifications/reminderCenterModel'
+import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { fetchDocAssetDataUrl } from '../../lib/api/docAssets'
 import { browserAvailable } from '../../lib/browserNative'
 import { WindowBarContent } from '../../shell/WindowBar'
@@ -211,12 +214,27 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     toast(t('inbox.live.synced'))
     void inbox.refresh()
   })
-  const loadReviews = () => {
-    if (!getHub()) return
-    void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: { id: number; kind: string; title: string; body: string; ref: string | null }[] }>('GET', '/api/v1/notifications', { query: { status: 'unread', limit: 20 } })
-      .then((r) => setReviews(r.notifications.filter((n) => n.kind === 'task_review'))).catch(() => undefined)
-  }
-  useEffect(loadReviews, [])
+  const loadReviews = useCallback(() => {
+    const hub = getHub()
+    if (!hub) return
+    const client = new HubClient({ hub: () => getHub() ?? null })
+    void Promise.all([
+      client.request<{ notifications: { id: number; kind: string; title: string; body: string; ref: string | null; readAt?: number | null }[] }>('GET', '/api/v1/notifications', { query: { status: 'all', limit: 50 } }),
+      client.request<{ tasks?: { id: string; state?: string }[] }>('GET', '/api/v1/tasks', { query: { state: 'review', limit: 50 } }).catch(() => null),
+    ]).then(([notifsRes, tasksRes]) => {
+      const reviewNotifs = notifsRes.notifications.filter((n) => n.kind === 'task_review')
+      if (tasksRes && Array.isArray(tasksRes.tasks)) {
+        const reviewTaskIds = new Set(tasksRes.tasks.filter((tk) => tk.state === 'review').map((tk) => tk.id))
+        setReviews(reviewNotifs.filter((n) => Boolean(n.ref && reviewTaskIds.has(n.ref))))
+      } else {
+        setReviews(reviewNotifs.filter((n) => n.readAt == null))
+      }
+    }).catch(() => undefined)
+  }, [])
+  useEffect(() => {
+    loadReviews()
+    return clientStream().subscribeInbox(() => loadReviews())
+  }, [loadReviews])
   const decideReview = async (n: ReviewNotif, decision: 'accept' | 'reject') => {
     if (!n.ref) return
     try {
@@ -233,8 +251,12 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const confirmations = ext.data.confirmations ?? []
   const calendarConflicts = calSync.conflicts
   const extCount = extractionPendingCount(ext.data)
-  const total = items.length + extCount + reviews.length + calendarConflicts.length
-  const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh(), calSync.refresh()]) }
+  const activeReviews = useMemo(() => {
+    const accTaskIds = new Set(ext.data.acceptances.map((a) => a.taskId).filter((x): x is string => Boolean(x)))
+    return reviews.filter((r) => !r.ref || !accTaskIds.has(r.ref))
+  }, [reviews, ext.data.acceptances])
+  const total = items.length + extCount + activeReviews.length + calendarConflicts.length
+  const refreshAll = async (): Promise<void> => { loadReviews(); await Promise.all([inbox.refresh(), ext.refresh(), calSync.refresh()]) }
   const refreshExtAndSessions = async (): Promise<void> => { await Promise.all([ext.refresh(), liveSessions.refresh()]) }
 
   const agentLabel = (i: InboxPending): string => {
@@ -361,7 +383,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         acceptance: a,
       })
     }
-    for (const r of reviews) {
+    for (const r of activeReviews) {
       out.push({
         key: `rev:${r.id}`,
         group: 'acceptances',
@@ -425,7 +447,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     const waitingOut = out.filter((e) => 'acceptance' in e && e.waitingAgent)
     return [...activeOut, ...waitingOut]
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, confirmations, calendarConflicts, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, liveSessions.data, liveProjects.data, lang, t])
+  }, [items, confirmations, calendarConflicts, activeReviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, liveSessions.data, liveProjects.data, lang, t])
 
   const filteredEntries = useMemo(
     () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
@@ -437,6 +459,29 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       : (filteredEntries.find((e) => e.key === selectedKey) ?? filteredEntries[0] ?? null)),
     [phone, mobileOpenKey, allEntries, filteredEntries, selectedKey],
   )
+
+  const activelyViewing = useDocActiveViewing(onActive, phone)
+  const viewedInboxEntries = useMemo<ViewedInboxEntry[] | null>(() => {
+    if (!activelyViewing) return null
+    const mapEntry = (e: LiveEntry): ViewedInboxEntry | null => {
+      if ('item' in e) return { type: 'pending', sessionId: e.item.sessionId, requestId: e.item.requestId }
+      if ('acceptance' in e) return { type: 'acceptance', id: e.acceptance.id }
+      if ('proposal' in e) return { type: 'proposal', id: e.proposal.id }
+      if ('candidate' in e) return { type: 'candidate', id: e.candidate.id }
+      if ('confirmation' in e) return { type: 'confirmation', id: e.confirmation.id }
+      if ('calConflict' in e) return { type: 'calsync', id: e.calConflict.id, ...(e.calConflict.docPath ? { docPath: e.calConflict.docPath } : {}) }
+      if ('review' in e) return { type: 'review', notificationId: e.review.id }
+      return null
+    }
+    if (phone || desktop) {
+      if (!activeEntry) return null
+      const one = mapEntry(activeEntry)
+      return one ? [one] : null
+    }
+    const list = allEntries.map(mapEntry).filter((x): x is ViewedInboxEntry => x !== null)
+    return list.length > 0 ? list : null
+  }, [activelyViewing, phone, desktop, activeEntry, allEntries])
+  useReportViewedTarget('inbox', viewedInboxEntries ? { kind: 'inbox', entries: viewedInboxEntries } : null)
 
   // Pin whatever the detail pane is showing. Without this the pane follows "the first entry", so a request that arrives while you
   // are reading (now within a fraction of a second, because the hub pushes it) would swap the card under you and drop what you typed.
@@ -1318,7 +1363,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
       { id: 'all', label: t('inbox.live.filter.all'), count: activeAllCount },
       { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + blockerCount + confirmations.length + calendarConflicts.length },
-      { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: regularAcceptanceCount + reviews.length },
+      { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: regularAcceptanceCount + activeReviews.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
       { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
     ]
@@ -1692,10 +1737,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             ? null
             : <EmptyState icon={InboxIcon} title={t('inbox.live.empty.title')} body={t('inbox.live.empty.body')} action={<Button onClick={() => go('today')}>{t('inbox.done.cta')}</Button>} />
           : <div className="stack gap-6" aria-label={t('inbox.live.title')}>
-              {reviews.length > 0 && (
+              {activeReviews.length > 0 && (
                 <section className="stack gap-3" aria-label={t('inbox.review.section')}>
-                  <h2 className="inbox-group"><span>{t('inbox.review.section')}</span><span className="inbox-count">{reviews.length}</span></h2>
-                  {reviews.map((n) => <Card key={n.id}>
+                  <h2 className="inbox-group"><span>{t('inbox.review.section')}</span><span className="inbox-count">{activeReviews.length}</span></h2>
+                  {activeReviews.map((n) => <Card key={n.id}>
                     <div className="stack gap-2">
                       <strong>{n.title}</strong>
                       <AcceptanceMarkdown
@@ -1843,6 +1888,14 @@ function DemoPage({ param, go }: PageProps) {
   const fi = flat.length ? Math.min(focusIdx, flat.length - 1) : -1
   const focusedItem = fi >= 0 ? flat[fi] : null
   const focusedId = focusedItem?.id ?? null
+  const activelyViewingDemo = useDocActiveViewing(onActive, phone)
+  const viewedDemoEntries = useMemo<ViewedInboxEntry[] | null>(() => {
+    if (!activelyViewingDemo) return null
+    if (phone) return mobileOpenKey ? [{ type: 'demo', id: mobileOpenKey }] : null
+    if (desktop) return focusedId ? [{ type: 'demo', id: focusedId }] : null
+    return flat.length > 0 ? flat.map((it) => ({ type: 'demo', id: it.id })) : null
+  }, [activelyViewingDemo, phone, desktop, mobileOpenKey, focusedId, flat])
+  useReportViewedTarget('inbox', viewedDemoEntries ? { kind: 'inbox', entries: viewedDemoEntries } : null)
   const editItem = inbox.find((i) => i.id === editId) ?? null
   useEffect(() => { if (editId && !editItem) setEditId(null) }, [editId, editItem])
   const closeEditItem = useCallback(() => setEditId(null), [])

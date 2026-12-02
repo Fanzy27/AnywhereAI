@@ -10,6 +10,9 @@ const sub = (channel, cb) => {
 
 const MAC = process.platform === 'darwin'
 const STRIP_H = 34 // must match main.cjs / shell.css --strip-h
+// Cache fullscreen state in renderer memory to avoid synchronous IPC on every React render.
+let cachedFullscreen = null
+ipcRenderer.on('aa:fullscreen', (_e, on) => { cachedFullscreen = !!on })
 
 contextBridge.exposeInMainWorld('aaNative', {
   platform: process.platform,
@@ -21,7 +24,10 @@ contextBridge.exposeInMainWorld('aaNative', {
     insetRight: MAC ? 8 : 146,
     height: STRIP_H,
   },
-  isFullscreen: () => !!ipcRenderer.sendSync('aa:is-fullscreen'),
+  isFullscreen: () => {
+    if (cachedFullscreen === null) cachedFullscreen = !!ipcRenderer.sendSync('aa:is-fullscreen')
+    return cachedFullscreen
+  },
   onFullscreen: (cb) => sub('aa:fullscreen', cb),
   toggleMaximize: () => ipcRenderer.send('aa:toggle-maximize'),
   setTitleBarOverlay: (opts) => ipcRenderer.send('aa:titlebar-overlay', {
@@ -34,6 +40,12 @@ contextBridge.exposeInMainWorld('aaNative', {
     String(title).slice(0, 200),
     String(body).slice(0, 500),
     typeof opts?.hash === 'string' ? opts.hash.slice(0, 500) : undefined,
+    opts && typeof opts === 'object'
+      ? {
+          ...(typeof opts.key === 'string' ? { key: opts.key.slice(0, 180) } : {}),
+          ...(Array.isArray(opts.tags) ? { tags: opts.tags.slice(0, 12).map((t) => String(t).slice(0, 180)) } : {}),
+        }
+      : undefined,
   ),
   setBadge: (n) => ipcRenderer.send('aa:badge', Number(n) | 0),
   onCapture: (cb) => sub('aa:capture', cb),
@@ -41,7 +53,7 @@ contextBridge.exposeInMainWorld('aaNative', {
   onDeepLink: (cb) => sub('aa:deep-link', cb),
   consumeDeepLink: () => ipcRenderer.invoke('aa:consume-deep-link'),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
-  writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 20000)),
+  writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 2000000)),
   downloadFile: (input) => ipcRenderer.invoke('aa:download:start', {
     id: String(input?.id || '').slice(0, 80),
     url: String(input?.url || '').slice(0, 8192),
@@ -89,16 +101,69 @@ contextBridge.exposeInMainWorld('aaSetup', {
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
 })
 contextBridge.exposeInMainWorld('aaRemote', Object.fromEntries(['list','probe','add','update','connect','disconnect','disconnectAgent','remove','removeByDeviceId'].map(method => [method, input => call('aa:remote:' + method, input)])))
+// Cache browser secrets and small JSON stores in renderer memory so React `useSyncExternalStore`
+// snapshots (`getHub()`) never fire dozens of blocking `ipcRenderer.sendSync` calls on every keystroke.
+const secretCache = new Map()
+ipcRenderer.on('aa:secrets:changed', () => { secretCache.clear() })
 const secretCall = (method, ...args) => { const r = ipcRenderer.sendSync('aa:secrets:' + method, ...args); if (!r?.ok) throw new Error('E_SECURE_STORAGE_UNAVAILABLE'); return r.value }
-contextBridge.exposeInMainWorld('aaSecrets', {get:key=>secretCall('get',key),set:(key,value)=>secretCall('set',key,value),remove:key=>secretCall('remove',key)})
-
-// Reminder bookkeeping store (userData file; survives the random loopback origin per launch). Additive, small surface.
-contextBridge.exposeInMainWorld('aaPendingSeen', {
-  get: () => ipcRenderer.sendSync('aa:pending-seen:get'),
-  set: (value) => ipcRenderer.sendSync('aa:pending-seen:set', String(value).slice(0, 200000)),
+contextBridge.exposeInMainWorld('aaSecrets', {
+  get: (key) => {
+    if (secretCache.has(key)) return secretCache.get(key)
+    const v = secretCall('get', key)
+    secretCache.set(key, v)
+    return v
+  },
+  set: (key, value) => {
+    const r = secretCall('set', key, value)
+    secretCache.set(key, value)
+    return r
+  },
+  remove: (key) => {
+    const r = secretCall('remove', key)
+    secretCache.set(key, null)
+    return r
+  },
 })
 
-contextBridge.exposeInMainWorld('aaPreferences',{get:()=>ipcRenderer.sendSync('aa:prefs:get'),set:v=>ipcRenderer.sendSync('aa:prefs:set',v)})
+// Reminder bookkeeping store (userData file; survives the random loopback origin per launch). Additive, small surface.
+let cachedPendingSeen
+let hasCachedPendingSeen = false
+contextBridge.exposeInMainWorld('aaPendingSeen', {
+  get: () => {
+    if (hasCachedPendingSeen) return cachedPendingSeen
+    cachedPendingSeen = ipcRenderer.sendSync('aa:pending-seen:get')
+    hasCachedPendingSeen = true
+    return cachedPendingSeen
+  },
+  set: (value) => {
+    const s = String(value).slice(0, 200000)
+    const ok = ipcRenderer.sendSync('aa:pending-seen:set', s)
+    if (ok) {
+      cachedPendingSeen = s
+      hasCachedPendingSeen = true
+    }
+    return ok
+  },
+})
+
+let cachedPrefs
+let hasCachedPrefs = false
+contextBridge.exposeInMainWorld('aaPreferences', {
+  get: () => {
+    if (hasCachedPrefs) return cachedPrefs
+    cachedPrefs = ipcRenderer.sendSync('aa:prefs:get')
+    hasCachedPrefs = true
+    return cachedPrefs
+  },
+  set: (v) => {
+    const ok = ipcRenderer.sendSync('aa:prefs:set', v)
+    if (ok) {
+      cachedPrefs = v
+      hasCachedPrefs = true
+    }
+    return ok
+  },
+})
 
 // Native browser workspace: fixed operations only. Guests have no preload and cannot access this bridge.
 // Direct local PTY (this computer only). Remote sessions keep using the hub HTTP terminal path.
@@ -172,6 +237,11 @@ contextBridge.exposeInMainWorld('aaTray', {
   getState: () => call('aa:tray:get-state'),
   setEnabled: (enabled) => call('aa:tray:set-enabled', Boolean(enabled)),
   syncReminders: (payload) => ipcRenderer.send('aa:tray:sync', payload && typeof payload === 'object' ? payload : {}),
+  dismissOsNotifications: (match) => ipcRenderer.send('aa:tray:dismiss-os-notifs', match && typeof match === 'object' ? {
+    all: Boolean(match.all),
+    keys: Array.isArray(match.keys) ? match.keys.slice(0, 100).map((k) => String(k).slice(0, 180)) : [],
+    hashes: Array.isArray(match.hashes) ? match.hashes.slice(0, 100).map((h) => String(h).slice(0, 500)) : [],
+  } : {}),
   onState: (cb) => sub('aa:tray:state', cb),
   onCommand: (cb) => sub('aa:tray:command', cb),
 })

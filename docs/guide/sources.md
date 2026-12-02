@@ -57,4 +57,12 @@ Configure autonomy per source in **Settings → Autonomy**:
 | **L2 — Auto-apply append-only** | Safe additions (appending a log line, adding a non-conflicting to-do) apply automatically with Undo receipts in Weekly Digest; modifications still ask |
 | **L3 — Auto-apply (explicit opt-in)** | Applies structured document updates automatically; `system/AGENTS.md`, `sealed/` documents, and any external side effects (sending emails, running scripts) remain permanently protected |
 
-For standalone headless bridging, see [bridges/README.md](../../bridges/README.md).
+## Custom Sources & Open Ingest API (`anywhere.sources/1`)
+
+AnywhereAI's monitoring pipeline is not limited to built-in cloud connectors. Any message stream pushed via **`POST /api/v1/ingest/push`** (minimal payload: `{"text": "..."}`) or the full bridge protocol immediately receives conversation windowing, the 4-layer read-only Monitor Bot, Vault deduplication, L1/L2/L3 autonomy, Inbox triage, and Super Agent escalation.
+
+Some platforms (such as full desktop WeChat via WeFlow, macOS iMessage, DingTalk/WeCom full archive, WhatsApp, or QQ) are intentionally left as user-configured bridges for licensing and compliance reasons. See the step-by-step guides (with copy-paste `curl`, Python, Node.js, n8n, and WeFlow examples, plus asking Super Agent via `/custom-source`):
+
+- **[Custom Information Sources Guide (English)](custom-sources.md)**
+- **[自定义信息源接入指南（简体中文）](custom-sources.zh-CN.md)**
+- **[Standalone CLI Bridges (`bridges/README.md`)](../../bridges/README.md)**

@@ -571,6 +571,16 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     await clientAuth(req, 'write')
     return { read: (await hub.notifications?.readAll()) ?? 0 }
   })
+  app.get('/api/v1/reminders/reads', async (req) => {
+    await clientAuth(req)
+    return { reads: (await hub.notifications?.listReminderReads()) ?? {} }
+  })
+  app.post('/api/v1/reminders/reads', async (req) => {
+    await clientAuth(req, 'write')
+    const b = parse(z.object({ keys: z.array(z.string().min(1).max(240)).min(1).max(200) }), req.body ?? {})
+    const count = (await hub.notifications?.markReminderReads(b.keys)) ?? 0
+    return { ok: true, count }
+  })
 
   // ── reminders (2026-11-23): server-owned time-based alerts ───────────────────────────────────────────────
   app.get('/api/v1/reminders', async (req) => {
@@ -754,12 +764,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     return hub.store.list({ deviceId: q.deviceId, agentId: q.agentId, projectId: q.projectId, state: q.state, limit: q.limit, before: q.before, includeHidden: q.hidden === 'true' })
   })
   app.get('/api/v1/sessions/:id', async (req) => { await clientAuth(req); return { session: await hub.store.require(parse(IdParam, req.params).id).then((r) => hub.store.getMeta(r.id)) } })
-  /** Mark a session read across devices: persists `last_read_at` and fans out `meta` over SSE. */
+  /** Mark a session read across devices: persists `last_read_at`, fans out `meta` over SSE, and clears session notifications. */
   app.post('/api/v1/sessions/:id/read', async (req) => {
     await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const b = parse(z.object({ readAt: z.number().int().min(0).optional() }), req.body ?? {})
     const session = await hub.store.markRead(id, b.readAt)
+    await hub.notifications?.markSessionViewed(id, { agentId: session.agentId })
     return { session }
   })
   /** Rename / switch model, effort, permission or project in place (bugfix-contract §3.2). */
@@ -1576,7 +1587,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     if (b.decision === 'accept') {
       const { task } = await taskStore.accept(id, b.evidence ?? ['user accepted from inbox'], b.result)
       chief?.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted by user`, ...(task.result ? { replySummary: task.result.slice(0, 1_000) } : {}) })
-      if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+      if (b.notification_id !== undefined) await hub.notifications?.dismiss(b.notification_id)
+      await hub.notifications?.dismissByRef(id, ['task_review'])
       if (pendingAcc) {
         await hub.db.query(
           `UPDATE acceptances SET status='accepted', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, decision_note=$3, updated_at=$2 WHERE id=$1 AND status='pending'`,
@@ -1591,7 +1603,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       return { task, decision: 'accept' }
     }
     const { task } = await taskStore.update(id, { state: 'running', ...(b.result !== undefined ? { result: b.result } : {}) })
-    if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+    if (b.notification_id !== undefined) await hub.notifications?.dismiss(b.notification_id)
+    await hub.notifications?.dismissByRef(id, ['task_review'])
     if (pendingAcc) {
       await hub.db.query(
         `UPDATE acceptances SET status='rejected', turn_state='needs_user', user_replied_at=NULL, stale_notified_at=NULL, last_read_at=$2, decided_by='user', decided_at=$2, reason=$3, decision_note=$4, updated_at=$2 WHERE id=$1 AND status='pending'`,

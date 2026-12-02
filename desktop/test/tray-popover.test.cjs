@@ -337,6 +337,24 @@ test('createTrayPopoverManager persists toggle across restart and suppresses ale
     assert.equal(h2.mgr.getState().enabled, true)
     assert.equal(h2.mgr.getState().active, true)
     if (process.platform === 'darwin') assert.equal(h2.getLastTitle(), ' 1')
+
+    // Regression: once renderer syncs unreadCount=0 (all notifications viewed/read),
+    // a stale fallback badge call (e.g. from pending inbox items) MUST NOT resurrect an unread menu bar badge!
+    h2.mgr.syncReminders({
+      lang: 'zh',
+      theme: 'light',
+      unreadCount: 0,
+      items: [{ id: 'n3', category: 'approval', title: '已读审批', body: '已看过', hash: '#/inbox', urgent: true, read: true }],
+      arrival: null,
+    })
+    assert.equal(h2.mgr.getState().unreadCount, 0)
+    assert.equal(h2.mgr.getState().showBadge, false)
+    if (process.platform === 'darwin') assert.equal(h2.getLastTitle(), '')
+    h2.mgr.setFallbackBadge(4)
+    assert.equal(h2.mgr.getState().unreadCount, 0)
+    assert.equal(h2.mgr.getState().showBadge, false)
+    if (process.platform === 'darwin') assert.equal(h2.getLastTitle(), '')
+    assert.equal(h2.getLastToolTip(), 'AnywhereAI')
     h2.mgr.shutdown()
 
     // Boot 3 (simulated restart after re-enabling): remembers enabled=true!

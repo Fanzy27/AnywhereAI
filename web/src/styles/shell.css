@@ -163,7 +163,7 @@
   background: var(--bg);
   border-right: 0;
 }
-.app:not(.app-phone):has(.page-slot[data-active="on"]:is([data-page="chat"], [data-page="docs"], [data-page="inbox"])) > .sidebar {
+.app:not(.app-phone):is([data-page="chat"], [data-page="docs"], [data-page="inbox"]) > .sidebar {
   border-right: 1px solid var(--line-inner, var(--line));
 }
 .app:not(.app-phone) .main {

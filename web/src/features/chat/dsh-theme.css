@@ -214,7 +214,7 @@
 :root {
   --dsw-alias-bg-base: var(--surface, #f9f9f9);
   --dsw-alias-bg-document-preview: var(--surface-2, #ededed);
-  --dsw-alias-bg-document-selection: color-mix(in srgb, var(--terra, #d97757) 24%, transparent);
+  --dsw-alias-bg-document-selection: var(--selection-bg, rgba(0, 122, 255, 0.13));
   --dsw-alias-label-document-preview: var(--text-2, #4a4a4a);
   --dsw-alias-bg-layer-1: var(--bg, #ededed);
   --dsw-alias-bg-layer-2: var(--surface-2, #ededed);
@@ -363,7 +363,7 @@
 :root[data-theme="dark"] {
   --dsw-alias-bg-base: var(--surface, #070708);
   --dsw-alias-bg-document-preview: var(--surface-card, #111116);
-  --dsw-alias-bg-document-selection: color-mix(in srgb, var(--accent, #4d8ef7) 28%, transparent);
+  --dsw-alias-bg-document-selection: var(--selection-bg, rgba(64, 156, 255, 0.26));
   --dsw-alias-label-document-preview: var(--text-2, #c8c7d2);
   --dsw-alias-bg-layer-1: var(--bg, #111115);
   --dsw-alias-bg-layer-2: var(--surface-2, #14141a);

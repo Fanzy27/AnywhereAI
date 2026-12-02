@@ -1,6 +1,11 @@
 # AnywhereAI — Automated Installation Guide for AI Agents
 
-> **Audience**: External AI coding & ops agents (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **OpenCode**, etc.) invoked when a user hands you this GitHub repository URL and says *"install and configure AnywhereAI for me"*.
+> **Audience**: External AI coding & ops agents (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **CodeBuddy**, etc.) invoked when a user hands you this GitHub repository URL and says *"install and configure AnywhereAI for me"*.
+>
+> **Architecture (Read First — Do Not Confuse Server and Client)**:
+> - **Server (`anywhereai-core` + `anywhereai-chief`)**: Runs 24/7 with Chief, Project Bots, external source monitoring, scheduled digests, and the synced Markdown vault. **Recommended to install on an always-on Linux server** so everything keeps working when laptops sleep.
+> - **Desktop Client (`macOS` / `Windows` / `Linux`)**: Serves two roles in one app — **the user's frontend UI** and **the local node that connects work agents installed on that computer** (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **DeepSeek Harness (DSH)**, **CodeBuddy**; other ACP CLI agents are theoretically compatible though not individually tested). Users install the desktop client on every computer where they want agents to run, pointing all of them at the same Server. *(It also bundles a local server for single-machine trials.)*
+> - **Mobile Client (`iOS` / `Android`)**: Official mobile app paired to the same Server for briefings, reviewing deliverables in Inbox, approvals, and chat.
 >
 > **Golden Rules**:
 > 1. **ALWAYS confirm the deployment mode with the user BEFORE downloading, installing, or modifying anything.**
@@ -14,8 +19,8 @@
 Before taking any action, scan the local machine read-only (`uname -sm`, check `~/.ssh/config` aliases and `~/.ssh/` key filenames — **never** read private key contents), then ask the user **one concise question**:
 
 > **How would you like to install AnywhereAI?**
-> 1. **Full Local Mode (All-in-One on this computer)** — Installs the desktop app with the built-in Hub, embedded PostgreSQL, and Chief Super Agent. Zero server needed, ready in ~1 minute. *(Note: pauses when this computer sleeps/shuts down; phones cannot connect remotely.)*
-> 2. **Remote 24/7 Server + Client (Recommended for daily & mobile use)** — Installs the unified 24/7 Hub + Super Agent on your Linux server with automatic HTTPS (so both desktop & phone work anywhere), then installs and pairs the client on this computer.
+> 1. **Remote 24/7 Server + Client (Recommended)** — Installs the 24/7 Server (`Core + Chief + Markdown Vault + automatic HTTPS`) on your Linux server so monitoring and orchestration stay online even when your laptop is closed, then installs and pairs the Desktop Client on this computer (your UI + the bridge that connects your local work agents) and prints the QR/code for your phone.
+> 2. **Single-Machine Local Mode (Quick Trial)** — Installs only the Desktop Client and starts its built-in local server on this computer. Ready in ~1 minute with zero external server. *(Note: pauses when this computer sleeps/shuts down; phones cannot connect remotely.)*
 
 If the user chooses **Option 2 (Remote 24/7 Server)**, confirm these minimal non-secret details in one follow-up:
 - **Target Linux server**: Offer any host aliases already found in `~/.ssh/config`, or ask for `<user>@<ip>` (and SSH port if not `22`, plus local `.pem` / `~/.ssh/id_*` key path).
@@ -55,7 +60,7 @@ If the user chooses **Option 2 (Remote 24/7 Server)**, confirm these minimal non
    *(If macOS Gatekeeper warns that the unsigned app cannot be verified, tell the user to run `xattr -cr /Applications/AnywhereAI.app` or Right-click → Open.)*
 3. **Complete setup in app**:
    - Tell the user: In the opened **AnywhereAI** window, pick **Try locally on this computer (Local mode)** and click **Start local mode** (or click **Let AI Assistant set up local mode** if they want to customize storage folders).
-   - Once started, prompt them to configure a Model API (DeepSeek / OpenAI / Anthropic / custom gateway) or connect already-installed local CLI agents (Claude Code / Codex / Gemini CLI / etc.).
+   - Once started, prompt them to configure a Model API (DeepSeek / OpenAI / Anthropic / custom gateway) or connect already-installed local work agents (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **DeepSeek Harness**, **CodeBuddy**, or another ACP CLI agent).
 
 > **Fallback (if no GitHub Release binary is published yet)**: Clone the repo, verify `node -v` is `>= 24.9`, run `npm ci && npm run build && (cd agents && npm run build) && (cd web && npm ci && npm run build) && (cd desktop && npm ci && npm run start)`.
 
@@ -131,7 +136,7 @@ curl -fsS "<url>/healthz"
 3. Also present both codes cleanly to the user:
    - **Desktop connection code**: `<url>|<deviceCode>`
    - **Mobile connection code**: `<url>|<clientCode>`
-   - **Mobile setup**: Install the Android `.apk` from GitHub Releases or open `<url>` in iOS Safari → Share → **Add to Home Screen** (PWA with Web Push), then paste/scan the mobile code.
+   - **Mobile setup**: Install the official **Android** (`.apk` from GitHub Releases) or **iOS** (TestFlight / official build) app, then scan the QR code or paste the mobile connection code.
 4. Remind the user: Once connected in the Desktop App, saving their **Model API** in **Settings → Agents** (or during onboarding) automatically syncs to the remote 24/7 **Chief (Super Agent)** — no SSH editing of `/etc/anywhereai/chief.env` needed!
 
 ---

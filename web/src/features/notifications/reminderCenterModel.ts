@@ -62,12 +62,40 @@ export interface ReminderFeedItem {
   notificationId?: number
   /** Server notification `kind` when `source === 'notification'`. */
   notificationKind?: string
+  /** Raw server `user_notifications.ref` when `source === 'notification'`. */
+  notificationRef?: string
   /** Optional server `reminders.id`. */
   reminderId?: string
   /** Optional server `acceptances.id` (for `POST /api/v1/acceptances/:id/read` cross-device sync). */
   acceptanceId?: string
+  /** Optional associated session ID (used for auto-read when viewing that session in Chat & OS notification dismissal). */
+  sessionId?: string
+  /** Optional pending `app_request` request ID (matches Web Push `req:<requestId>` tags). */
+  requestId?: string
+  /** Optional normalized Vault document path (used for auto-read when viewing that document in Docs). */
+  docPath?: string
   /** Optional compact secondary context (agent / session / calendar provider). */
   meta?: string
+}
+
+export type ViewedInboxEntry =
+  | { type: 'pending'; sessionId: string; requestId: string }
+  | { type: 'acceptance'; id: string }
+  | { type: 'proposal'; id: string }
+  | { type: 'candidate'; id: string }
+  | { type: 'confirmation'; id: string }
+  | { type: 'calsync'; id: string; docPath?: string }
+  | { type: 'review'; notificationId: number }
+  | { type: 'demo'; id: string }
+
+export type ViewedTarget =
+  | { kind: 'session'; sessionId: string; isChief?: boolean; isBotSession?: boolean }
+  | { kind: 'inbox'; entries: readonly ViewedInboxEntry[] }
+  | { kind: 'doc'; docPath: string }
+
+export function normalizeDocPathKey(raw: string | undefined | null): string {
+  if (!raw) return ''
+  return raw.trim().replace(/^\/+/, '').replace(/\.md$/i, '')
 }
 
 export interface LocalReminderNotice {
@@ -175,7 +203,7 @@ export function resolveNotificationTarget(n: Pick<UserNotification, 'id' | 'kind
     ? { page: 'chat', param: ref }
     : undefined
 
-  if (kind === 'task_review') return { page: 'inbox', param: `rev:${n.id}` }
+  if (kind === 'task_review') return sessionTarget ?? { page: 'inbox', param: `rev:${n.id}` }
   if (kind === 'acceptance_stale') return { page: 'inbox' }
   if (kind === 'reminder_due') return docTarget ?? sessionTarget ?? { page: 'today' }
   if (kind === 'calendar_soon') return docTarget ?? { page: 'calendar' }
@@ -184,10 +212,13 @@ export function resolveNotificationTarget(n: Pick<UserNotification, 'id' | 'kind
   if (kind === 'agent_stuck' || kind === 'task_failed' || kind === 'task_stall') {
     return sessionTarget ?? docTarget ?? { page: 'inbox' }
   }
+  if (kind === 'quiet_digest') {
+    return docTarget ?? sessionTarget ?? { page: 'chat', param: 'se_chief' }
+  }
   if (isReportNotificationKind(kind)) {
     return docTarget ?? sessionTarget ?? { page: 'chat', param: 'se_chief' }
   }
-  return docTarget ?? sessionTarget ?? { page: 'settings', param: 'notifications' }
+  return docTarget ?? sessionTarget ?? { page: 'today' }
 }
 
 /** Resolve the exact hash URL for OS / browser / mobile notification click routing. */
@@ -297,6 +328,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       read: readMap[id] !== undefined,
       target: r.sessionId ? { page: 'chat', param: r.sessionId } : { page: 'today' },
       reminderId: r.id,
+      ...(r.sessionId ? { sessionId: r.sessionId } : {}),
     })
   }
 
@@ -304,7 +336,15 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
   for (const n of notifications) {
     const id = `notif:${n.id}`
     const kind = (n.kind ?? '').trim()
+    const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
     const isRead = n.readAt != null || readMap[id] !== undefined
+    const target = resolveNotificationTarget(n)
+    const sessionId = target.page === 'chat' && target.param
+      ? target.param
+      : (ref === 'se_chief' || ref.startsWith('ses_') ? ref : undefined)
+    const docPath = target.page === 'docs' && target.param
+      ? normalizeDocPathKey(target.param)
+      : (ref.startsWith('doc:') && ref.length > 4 ? normalizeDocPathKey(ref.slice(4)) : undefined)
     push({
       id,
       source: 'notification',
@@ -313,9 +353,12 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       createdAt: typeof n.createdAt === 'number' && Number.isFinite(n.createdAt) ? n.createdAt : 0,
       urgent: (typeof n.priority === 'number' && n.priority >= 80) || URGENT_NOTIFICATION_KINDS.has(kind),
       read: isRead,
-      target: resolveNotificationTarget(n),
+      target,
       notificationId: n.id,
       notificationKind: kind || undefined,
+      ...(ref ? { notificationRef: ref } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(docPath ? { docPath } : {}),
     })
   }
 
@@ -338,6 +381,8 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       urgent: true,
       read: readMap[id] !== undefined,
       target: { page: 'inbox', param: key },
+      sessionId: p.sessionId,
+      requestId: p.requestId,
       ...(p.agentId ? { meta: p.agentId } : {}),
     })
   }
@@ -383,6 +428,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
         read: serverRead || readMap[id] !== undefined,
         target: { page: 'inbox', param: a.id },
         acceptanceId: a.id,
+        ...(a.sessionId ? { sessionId: a.sessionId } : {}),
         ...(a.projectName ? { meta: a.projectName } : {}),
       })
     } else {
@@ -400,6 +446,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
         read: serverRead || readMap[id] !== undefined,
         target: { page: 'inbox', param: a.id },
         acceptanceId: a.id,
+        ...(a.sessionId ? { sessionId: a.sessionId } : {}),
         ...(a.projectName ? { meta: a.projectName } : a.ownerName ? { meta: a.ownerName } : {}),
       })
     }
@@ -421,6 +468,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       urgent: true,
       read: readMap[id] !== undefined,
       target: { page: 'inbox', param: c.id },
+      ...(c.sessionId ? { sessionId: c.sessionId } : {}),
     })
   }
 
@@ -443,6 +491,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
     const id = `calsync:${c.id}`
     const title = cleanText(c.remote.title || c.local.title, 160) || t('inbox.sync.kind')
     const provider = c.connectionName || (providerLabel ? providerLabel(c.provider) : c.provider)
+    const docPath = normalizeDocPathKey(c.docPath)
     push({
       id,
       source: 'calsync',
@@ -453,6 +502,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       urgent: true,
       read: readMap[id] !== undefined,
       target: { page: 'inbox', param: c.id },
+      ...(docPath ? { docPath } : {}),
       meta: provider,
     })
   }
@@ -595,4 +645,169 @@ export function computeArrivalBatch(opts: {
   }
 
   return { arrivals, nextKnownIds, nextAnnouncedMap, announcedChanged }
+}
+
+/** Merge local and server-authoritative read receipt maps, keeping the newest timestamp per key. */
+export function mergeReadMaps(
+  local: Readonly<ReadTimestampMap>,
+  remote: Readonly<ReadTimestampMap>,
+  now = Date.now(),
+): ReadTimestampMap {
+  const merged: ReadTimestampMap = { ...local }
+  for (const [k, ts] of Object.entries(remote)) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) continue
+    if (merged[k] === undefined || ts > merged[k]!) merged[k] = ts
+  }
+  return pruneTimestampMap(merged, now)
+}
+
+/**
+ * Pure matcher returning every currently-unread reminder item whose underlying content
+ * the user is actively viewing right now (Chat session, Inbox card, or Document).
+ * Viewing marks the notification read immediately across devices; deciding the next action stays in Inbox.
+ */
+export function matchingUnreadForViewedTarget(
+  items: readonly ReminderFeedItem[],
+  target: ViewedTarget | null | undefined,
+): ReminderFeedItem[] {
+  if (!target) return []
+  const matched: ReminderFeedItem[] = []
+  const seen = new Set<string>()
+  const add = (item: ReminderFeedItem) => {
+    if (item.read || seen.has(item.id)) return
+    seen.add(item.id)
+    matched.push(item)
+  }
+
+  if (target.kind === 'session') {
+    const sid = target.sessionId.trim()
+    if (!sid) return []
+    const isChief = target.isChief === true
+    const isSharedBotSession = isChief || target.isBotSession === true
+    for (const item of items) {
+      if (item.read) continue
+      if (
+        item.target.page === 'chat'
+        && (item.target.param === sid || (isChief && item.target.param === 'se_chief'))
+      ) {
+        add(item)
+        continue
+      }
+      if (item.sessionId === sid) {
+        if (item.source === 'extraction' && item.acceptanceId && isSharedBotSession) continue
+        add(item)
+        continue
+      }
+      if (isChief && item.sessionId === 'se_chief') {
+        add(item)
+      }
+    }
+    return matched
+  }
+
+  if (target.kind === 'doc') {
+    const norm = normalizeDocPathKey(target.docPath)
+    if (!norm) return []
+    for (const item of items) {
+      if (item.read) continue
+      if (item.target.page === 'docs' && normalizeDocPathKey(item.target.param) === norm) {
+        add(item)
+        continue
+      }
+      if (item.source === 'notification' && item.docPath === norm) {
+        add(item)
+      }
+    }
+    return matched
+  }
+
+  if (target.kind === 'inbox') {
+    if (target.entries.length === 0) return []
+    for (const entry of target.entries) {
+      for (const item of items) {
+        if (item.read) continue
+        switch (entry.type) {
+          case 'pending': {
+            if (
+              item.id === `inbox:${entry.sessionId}:${entry.requestId}`
+              || (item.source === 'notification' && item.notificationKind === 'approval_waiting' && item.sessionId === entry.sessionId)
+            ) add(item)
+            break
+          }
+          case 'acceptance': {
+            if (
+              item.acceptanceId === entry.id
+              || (item.source === 'notification' && item.target.page === 'inbox' && item.target.param === entry.id)
+            ) add(item)
+            break
+          }
+          case 'proposal': {
+            if (item.id === `ext:prop:${entry.id}`) add(item)
+            break
+          }
+          case 'candidate': {
+            if (item.id === `ext:cand:${entry.id}`) add(item)
+            break
+          }
+          case 'confirmation': {
+            if (
+              item.id === `ext:conf:${entry.id}`
+              || (item.source === 'notification' && item.notificationRef === entry.id)
+            ) add(item)
+            break
+          }
+          case 'calsync': {
+            const normDoc = normalizeDocPathKey(entry.docPath)
+            if (
+              item.id === `calsync:${entry.id}`
+              || (item.source === 'notification' && item.notificationKind === 'calendar_conflict' && normDoc !== '' && item.docPath === normDoc)
+            ) add(item)
+            break
+          }
+          case 'review': {
+            if (item.source === 'notification' && item.notificationId === entry.notificationId) add(item)
+            break
+          }
+          case 'demo': {
+            if (item.id === `demo:${entry.id}`) add(item)
+            break
+          }
+        }
+      }
+    }
+    return matched
+  }
+
+  return matched
+}
+
+export interface NotificationDismissSpec {
+  keys: string[]
+  hashes: string[]
+}
+
+/** Build the exact tag/key + hash list needed to clear matching OS / Capacitor / SW / Electron notifications. */
+export function notificationDismissSpec(items: readonly ReminderFeedItem[]): NotificationDismissSpec {
+  const keys = new Set<string>()
+  const hashes = new Set<string>()
+  for (const item of items) {
+    keys.add(item.id)
+    if (item.requestId) keys.add(`req:${item.requestId}`)
+    if (item.acceptanceId) {
+      keys.add(`acc:${item.acceptanceId}`)
+      keys.add(`ext:acc:${item.acceptanceId}`)
+    }
+    if (item.id.startsWith('ext:prop:')) keys.add(`prop:${item.id.slice('ext:prop:'.length)}`)
+    if (item.id.startsWith('ext:cand:')) keys.add(`cand:${item.id.slice('ext:cand:'.length)}`)
+    if (item.id.startsWith('ext:conf:')) keys.add(`conf:${item.id.slice('ext:conf:'.length)}`)
+    if (item.reminderId) keys.add(`rem:${item.reminderId}`)
+    if (item.notificationKind === 'acceptance_stale' && item.target.page === 'inbox' && item.target.param) {
+      keys.add(`acc:${item.target.param}`)
+    }
+    hashes.add(targetToHash(item.target))
+    if (item.sessionId && (item.source === 'inbox' || item.source === 'notification' || item.source === 'reminder')) {
+      hashes.add(`#/chat/${encodeURIComponent(item.sessionId)}`)
+    }
+  }
+  return { keys: [...keys], hashes: [...hashes] }
 }

@@ -77,7 +77,7 @@ export function useWidgetSync(): void {
     return () => window.clearTimeout(timer)
   }, [todos, events, inbox, docs, documentBodies, lang, theme, hub, config])
 
-  // Immediate flush when the mobile app transitions to background (or returns to foreground).
+  // Immediate flush when the mobile app transitions to background (deduplicated across visibilitychange/pagehide/appStateChange burst).
   useEffect(() => {
     if (kind() !== 'capacitor') return
     const flushNow = () => {
@@ -96,6 +96,19 @@ export function useWidgetSync(): void {
         hubUrl: cur.hub.url,
         source: 'app',
       })
+      const fingerprint = JSON.stringify({
+        hub: `${cur.hub.url}\0${cur.hub.token.slice(0, 8)}`,
+        config: cur.config,
+        mode: snapshot.mode,
+        lang: snapshot.lang,
+        theme: snapshot.theme,
+        todos: snapshot.todos,
+        inbox: snapshot.inbox,
+        events: snapshot.events,
+        projects: snapshot.projects,
+      })
+      if (fingerprint === lastFingerprintRef.current) return
+      lastFingerprintRef.current = fingerprint
       void syncWidgetToNative({ config: cur.config, snapshot, hub: cur.hub })
     }
     const offAppState = onNativeAppState((active) => {

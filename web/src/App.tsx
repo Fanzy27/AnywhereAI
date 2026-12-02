@@ -2,18 +2,32 @@ import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useRef, 
 import { useBreakpoint, useRoute, type PageId } from './lib/router'
 import { phoneLargeTitle } from './shell/phone'
 import { Shell } from './shell/Shell'
-import { loadPage, preloadAllPages, type PageProps } from './lib/pagePreload'
+import { loadPage, prefetchPage, preloadAllPages, type PageProps } from './lib/pagePreload'
 import { PageActiveProvider } from './lib/active'
 import { onIdle } from './lib/cache'
 import { usePrefs } from './pages/settings/prefs'
 import { useT } from './lib/i18n'
 import { Button } from './ui'
-import { ReportWorkerDrawer } from './features/reports/ReportWorkerDrawer'
-import { consumeNativeDeepLink, onNativeDeepLink } from './lib/native'
+import { subscribeWorkerDrawer } from './lib/api/reports'
+import { consumeNativeDeepLink, isNativeApp, kind, onNativeDeepLink } from './lib/native'
 import { extractConnectCodeFromUrl, setPendingConnectCode } from './lib/api/join'
 
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
+const ReportWorkerDrawer = lazy(() => import('./features/reports/ReportWorkerDrawer').then((m) => ({ default: m.ReportWorkerDrawer })))
+
+function ReportWorkerDrawerHost({ go }: { go: PageProps['go'] }) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => subscribeWorkerDrawer((target) => {
+    if (target) setMounted(true)
+  }), [])
+  if (!mounted) return null
+  return (
+    <Suspense fallback={null}>
+      <ReportWorkerDrawer go={go} />
+    </Suspense>
+  )
+}
 
 export type { PageProps }
 
@@ -84,19 +98,30 @@ export function App() {
     })
   }, [route.page, route.param])
 
-  // Chunk prefetch: fetch *every* page chunk right after the first paint, concurrently (a serial idle chain left the
-  // last pages cold for seconds — the reported "every switch is slow"). The idle callback stays as a low-end fallback
-  // and as a retry for chunks that failed on a flaky first connection; both calls are idempotent and never block the
-  // page that is on screen. Nav hover/focus also prefetches its target (see shell/Shell.tsx).
+  // Chunk prefetch: on desktop fetch all page chunks right after first paint so tab switches are instant;
+  // on mobile/Capacitor or save-data connections, stagger into idle slices so WebView startup & first paint stay responsive.
   useEffect(() => {
     let stop: (() => void) | undefined
+    let stopRest: (() => void) | undefined
     let cancelled = false
+    const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: { saveData?: boolean } }).connection : undefined
+    const isMobileRuntime = kind() === 'capacitor' || (typeof window !== 'undefined' && !isNativeApp() && window.innerWidth < 720) || Boolean(conn?.saveData)
     const frame = requestAnimationFrame(() => {
       if (cancelled) return
-      preloadAllPages()
-      stop = onIdle(preloadAllPages, 3000)
+      if (isMobileRuntime) {
+        stop = onIdle(() => {
+          if (cancelled) return
+          for (const id of ['today', 'chat', 'inbox', 'docs'] as const) prefetchPage(id)
+          stopRest = onIdle(() => {
+            if (!cancelled) preloadAllPages()
+          }, 4000)
+        }, 1200)
+      } else {
+        preloadAllPages()
+        stop = onIdle(preloadAllPages, 3000)
+      }
     })
-    return () => { cancelled = true; cancelAnimationFrame(frame); stop?.() }
+    return () => { cancelled = true; cancelAnimationFrame(frame); stop?.(); stopRest?.() }
   }, [])   // once
 
   if (!prefs.onboardingDone) {
@@ -112,7 +137,7 @@ export function App() {
           <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
         ))}
       </Shell>
-      <ReportWorkerDrawer go={go} />
+      <ReportWorkerDrawerHost go={go} />
     </>
   )
 }

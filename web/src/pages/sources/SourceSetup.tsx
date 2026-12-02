@@ -4,8 +4,8 @@
  * opens `SourceSetupModal` to guide the user step by step.
  */
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, CheckCircle2, Cloud, Webhook } from 'lucide-react'
-import { Laptop, MessageCircle, Mic, X } from '../../ui/icons'
+import { ArrowRight, BookOpen, CheckCircle2, Cloud, ExternalLink, Webhook } from 'lucide-react'
+import { AiMark, Laptop, MessageCircle, Mic, X } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import {
   sourcesApi,
@@ -21,6 +21,7 @@ import {
 } from '../../lib/api/sources'
 import { Button, brandIcon, cx } from '../../ui'
 import { SourceSetupModal } from './SourceSetupModal'
+import { customSourcesDocUrl } from './sourceGuidance'
 
 /** Each connected service shows its own mark (ui/brands.tsx); generic kinds (meeting, webhook) keep line icons. */
 export const KIND_ICONS: Record<string, typeof MessageCircle> = {
@@ -284,10 +285,12 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
 export function SourceSetup({
   sources,
   onCancel,
+  onAskChief,
   onCreated,
 }: {
   sources: InfoSource[]
   onCancel?: () => void
+  onAskChief?: (prompt: string) => void
   onCreated(source: InfoSource, token: string, results?: ImportResult): Promise<void>
 }) {
   const t = useT()
@@ -434,6 +437,33 @@ export function SourceSetup({
         <div className="sources-category-label">
           <Laptop size={14} /> {t('sources.simple.catMore')}
         </div>
+        <div className="sources-custom-callout">
+          <div className="sources-custom-callout-copy">
+            <strong>{t('sources.custom.calloutTitle')}</strong>
+            <p>{t('sources.custom.calloutBody')}</p>
+          </div>
+          <div className="sources-custom-callout-actions">
+            <a
+              className="sources-guide-link"
+              href={customSourcesDocUrl(lang)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <BookOpen size={13} aria-hidden />
+              <span>{t('sources.custom.docsBtn')}</span>
+              <ExternalLink size={12} aria-hidden />
+            </a>
+            {onAskChief && (
+              <Button
+                variant="secondary"
+                icon={AiMark}
+                onClick={() => onAskChief(t('sources.custom.askChiefDefault'))}
+              >
+                {t('sources.custom.askChiefBtn')}
+              </Button>
+            )}
+          </div>
+        </div>
         <div className="sources-catalog-grid">
           {GENERAL_KINDS.map((k) => renderCard(k, true))}
         </div>
@@ -448,6 +478,7 @@ export function SourceSetup({
           imapPresets={catalog?.imapPresets ?? []}
           devices={devices}
           oauthApps={oauthApps}
+          onAskChief={onAskChief}
           onOAuthAppUpdated={(updated) => {
             setOAuthApps((cur) => {
               const rest = cur.filter((x) => x.provider !== updated.provider)

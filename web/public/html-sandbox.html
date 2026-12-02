@@ -31,6 +31,49 @@
     });
   }
 
+  function installSelectionEnhancements() {
+    try {
+      var st = document.createElement('style');
+      st.textContent = ':where(*)::selection{background:rgba(0,122,255,0.14);}';
+      (document.head || document.documentElement).appendChild(st);
+    } catch (_) {}
+    var copySeen = false;
+    var timer = 0;
+    document.addEventListener('copy', function () {
+      copySeen = true;
+      if (timer) { clearTimeout(timer); timer = 0; }
+    });
+    window.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.shiftKey || ev.repeat) return;
+      var mac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+      var mod = mac ? (ev.metaKey && !ev.ctrlKey) : (ev.ctrlKey && !ev.metaKey);
+      if (!mod) return;
+      if (String(ev.key || '').toLowerCase() !== 'c' && ev.code !== 'KeyC') return;
+      var text = '';
+      var active = document.activeElement;
+      if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+        try {
+          if (typeof active.selectionStart === 'number' && typeof active.selectionEnd === 'number' && active.selectionStart !== active.selectionEnd) {
+            text = active.value.slice(Math.min(active.selectionStart, active.selectionEnd), Math.max(active.selectionStart, active.selectionEnd));
+          }
+        } catch (_) {}
+      }
+      if (!text) {
+        var sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed) text = sel.toString();
+      }
+      if (!text) return;
+      copySeen = false;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        timer = 0;
+        if (!copySeen) {
+          try { window.parent.postMessage({ type: 'aa-html-sandbox:copy', sid: sid, text: text }, '*'); } catch (_) {}
+        }
+      }, 0);
+    }, true);
+  }
+
   window.addEventListener('message', function onInit(ev) {
     if (ev.source !== window.parent) return;
     var data = ev.data;
@@ -45,8 +88,9 @@
       document.open();
       document.write(data.html);
       document.close();
-      // `document.open()` clears window event listeners per HTML spec, so re-attach zoom bridge afterwards.
+      // `document.open()` clears window event listeners per HTML spec, so re-attach zoom & copy bridges afterwards.
       installZoomListener();
+      installSelectionEnhancements();
       if (typeof data.zoom === 'number' && data.zoom !== 1) {
         applyZoom(data.zoom);
       }

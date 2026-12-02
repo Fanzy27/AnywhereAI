@@ -11,6 +11,7 @@
  */
 import { docBackend, hubClient } from '../../lib/api'
 import { getHub } from '../../lib/api/hub'
+import { onIdle } from '../../lib/cache'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { isApiError } from '../../lib/api/client'
 import { errText } from './errors'
@@ -89,8 +90,13 @@ export function cachedLibraryBodies(): Record<string, string> | null {
 }
 const accepted = new Map<string, { body: string; revision: number }>()
 let libraryTimer: ReturnType<typeof setTimeout> | undefined
+let cancelLibraryIdle: (() => void) | null = null
+let libraryDirty = false
 function persistLibrary(): void {
-  libraryTimer = undefined
+  if (libraryTimer) { clearTimeout(libraryTimer); libraryTimer = undefined }
+  if (cancelLibraryIdle) { cancelLibraryIdle(); cancelLibraryIdle = null }
+  if (!libraryDirty) return
+  libraryDirty = false
   const key = libraryKey(); if (!key) return
   try {
     const text = JSON.stringify({ v: 1, docs: Object.fromEntries(accepted) } satisfies CachedLibrary)
@@ -99,9 +105,15 @@ function persistLibrary(): void {
 }
 function remember(path: string, body: string | undefined | null, revision: number): void {
   if (body === undefined || body === null) accepted.delete(path); else accepted.set(path, { body, revision })
-  if (!libraryTimer) libraryTimer = setTimeout(persistLibrary, 400)
+  libraryDirty = true
+  if (libraryTimer) clearTimeout(libraryTimer)
+  if (cancelLibraryIdle) { cancelLibraryIdle(); cancelLibraryIdle = null }
+  libraryTimer = setTimeout(() => {
+    libraryTimer = undefined
+    cancelLibraryIdle = onIdle(persistLibrary, 2000)
+  }, 1200)
 }
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { if (libraryTimer) { clearTimeout(libraryTimer); persistLibrary() } })
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { if (libraryDirty) persistLibrary() })
 
 // Persist actual unsent drafts by credential fingerprint.
 let draftKey: string | undefined

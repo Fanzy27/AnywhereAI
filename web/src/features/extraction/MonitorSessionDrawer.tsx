@@ -17,6 +17,12 @@ import { hubClient } from '../../lib/api'
 import { errorCodeOf, type SourceWindow } from '../../lib/api/extraction'
 import { loadProtocol, type SessionEvent, type SessionMeta } from '../../lib/api/protocol'
 import { projectAll } from '../../lib/api/timeline'
+import {
+  loadOlderWorkerHistory,
+  loadWorkerSessionTrace,
+  mergeEventsBySeq,
+  WORKER_PAGE_LIMIT,
+} from '../../lib/api/workerHistory'
 import { EMPTY_TRANSCRIPT, foldEvents, type Transcript } from '../../lib/agentEvents'
 import { errText } from '../live/errors'
 import { OrcaTranscript } from '../orca-chat/OrcaTranscript'
@@ -31,28 +37,6 @@ function foldSessionEvents(
 ): Transcript {
   const tl = projectAll(proto, events)
   return foldEvents(tl.events)
-}
-
-function mergeEventsBySeq(
-  older: readonly SessionEvent[],
-  current: readonly SessionEvent[],
-): SessionEvent[] {
-  if (older.length === 0) return [...current]
-  if (current.length === 0) return [...older]
-  const seen = new Set<number>()
-  const merged: SessionEvent[] = []
-  for (const ev of older) {
-    if (seen.has(ev.seq)) continue
-    seen.add(ev.seq)
-    merged.push(ev)
-  }
-  for (const ev of current) {
-    if (seen.has(ev.seq)) continue
-    seen.add(ev.seq)
-    merged.push(ev)
-  }
-  merged.sort((a, b) => a.seq - b.seq)
-  return merged
 }
 
 export interface MonitorSessionDrawerProps {
@@ -109,32 +93,37 @@ export function MonitorSessionDrawer({
       oldestSeqRef.current = null
     }
     try {
-      const [proto, raw] = await Promise.all([
-        protoRef.current ? Promise.resolve(protoRef.current) : loadProtocol(),
-        hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`, { query: { limit: 200 } }),
-      ])
+      const proto = protoRef.current ?? (await loadProtocol())
       if (reqId !== reqIdRef.current) return
       protoRef.current = proto
-      const parsed = proto.SnapshotResponseSchema.parse(raw)
-      if (silent && rawEventsRef.current.length > 0 && parsed.events.length > 0) {
-        const currentFirst = rawEventsRef.current[0]!.seq
-        const snapshotFirst = parsed.events[0]!.seq
-        if (currentFirst < snapshotFirst) {
-          // Preserve earlier paged-in history while refreshing the latest tail.
+      if (silent && rawEventsRef.current.length > 0) {
+        const raw = await hubClient.get<unknown>(
+          `/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`,
+          { query: { limit: WORKER_PAGE_LIMIT } },
+        )
+        if (reqId !== reqIdRef.current) return
+        const parsed = proto.SnapshotResponseSchema.parse(raw)
+        const currentLast = rawEventsRef.current[rawEventsRef.current.length - 1]!.seq
+        const snapshotFirst = parsed.events[0]?.seq
+        if (snapshotFirst === undefined || snapshotFirst <= currentLast + 1) {
           const merged = mergeEventsBySeq(rawEventsRef.current, parsed.events)
           rawEventsRef.current = merged
-          oldestSeqRef.current = merged[0]?.seq ?? null
+          oldestSeqRef.current = merged[0]?.seq ?? parsed.oldestOrderSeq ?? null
           setMeta(parsed.session)
           setTranscript(foldSessionEvents(proto, merged))
           setErrorCode(null)
           return
         }
       }
-      rawEventsRef.current = parsed.events
-      oldestSeqRef.current = parsed.oldestOrderSeq ?? (parsed.events.length > 0 ? parsed.events[0]!.seq : null)
-      setMeta(parsed.session)
-      setHasMore(parsed.hasMoreBefore === true)
-      setTranscript(foldSessionEvents(proto, parsed.events))
+      const trace = await loadWorkerSessionTrace(hubClient, proto, sid, {
+        isStale: () => reqId !== reqIdRef.current,
+      })
+      if (reqId !== reqIdRef.current) return
+      rawEventsRef.current = trace.events
+      oldestSeqRef.current = trace.oldestSeq
+      setMeta(trace.session)
+      setHasMore(trace.hasMore)
+      setTranscript(foldSessionEvents(proto, trace.events))
       setErrorCode(null)
     } catch (e) {
       if (reqId !== reqIdRef.current) return
@@ -181,26 +170,32 @@ export function MonitorSessionDrawer({
   const loadOlder = useCallback(async () => {
     if (!open || loadingOlder || !hasMore || oldestSeqRef.current === null) return
     const beforeSeq = oldestSeqRef.current
+    const reqId = reqIdRef.current
     const activeSid = sessionId
     setLoadingOlder(true)
     try {
       const proto = protoRef.current ?? (await loadProtocol())
+      if (reqId !== reqIdRef.current) return
       protoRef.current = proto
-      const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(activeSid)}/history`, {
-        query: { beforeOrderSeq: beforeSeq, limit: 200 },
-      })
-      const parsed = proto.HistoryResponseSchema.parse(raw)
-      if (parsed.events.length > 0) {
-        const merged = mergeEventsBySeq(parsed.events, rawEventsRef.current)
-        rawEventsRef.current = merged
-        oldestSeqRef.current = parsed.nextBeforeOrderSeq ?? (merged[0]?.seq ?? null)
-        setTranscript(foldSessionEvents(proto, merged))
+      const older = await loadOlderWorkerHistory(
+        hubClient,
+        proto,
+        activeSid,
+        rawEventsRef.current,
+        beforeSeq,
+        { isStale: () => reqId !== reqIdRef.current },
+      )
+      if (reqId !== reqIdRef.current) return
+      if (older.events.length !== rawEventsRef.current.length) {
+        rawEventsRef.current = older.events
+        setTranscript(foldSessionEvents(proto, older.events))
       }
-      setHasMore(parsed.hasMore === true)
+      oldestSeqRef.current = older.oldestSeq
+      setHasMore(older.hasMore)
     } catch {
       // Non-fatal; user can scroll up again to retry
     } finally {
-      setLoadingOlder(false)
+      if (reqId === reqIdRef.current) setLoadingOlder(false)
     }
   }, [open, sessionId, loadingOlder, hasMore])
 
@@ -283,6 +278,7 @@ export function MonitorSessionDrawer({
             </div>
           ) : (
             <OrcaTranscript
+              key={sessionId}
               nodes={transcript.nodes}
               turns={transcript.turns}
               running={meta?.state === 'running'}
@@ -294,7 +290,7 @@ export function MonitorSessionDrawer({
               loadingHistory={loadingOlder}
               onLoadOlder={() => void loadOlder()}
               empty={<div className="rw-state">{t('sources.analysis.windows.drawer.empty')}</div>}
-              loading={<div className="rw-state">{t('common.loading')}</div>}
+              loading={null}
             />
           )}
         </div>

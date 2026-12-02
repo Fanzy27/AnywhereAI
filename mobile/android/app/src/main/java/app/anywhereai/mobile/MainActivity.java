@@ -4,6 +4,7 @@ import android.Manifest;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.view.View;
 import android.webkit.PermissionRequest;
 import android.webkit.WebView;
 
@@ -32,7 +33,9 @@ public class MainActivity extends BridgeActivity {
         // Allow WebView getUserMedia(audio) strictly for our own Capacitor app origin after runtime
         // RECORD_AUDIO grant, so self-hosted Hub SenseVoice fallback can capture microphone audio.
         if (this.bridge != null && this.bridge.getWebView() != null) {
-            this.bridge.getWebView().setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+            WebView webView = this.bridge.getWebView();
+            webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                 @Override
                 public void onPermissionRequest(final PermissionRequest request) {
                     if (isAudioOnlyAppOriginRequest(request)) {

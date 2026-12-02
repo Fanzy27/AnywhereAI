@@ -14,7 +14,7 @@ type PromptModule = {
 }
 const mod = await import('../runtime/platform-prompt.mjs' as string) as PromptModule
 
-test('chief contract is compact, authoritative, and aligned with the refined 27-tool + browser_task surface + on-demand skill index', async () => {
+test('chief contract is compact, authoritative, and aligned with the refined 28-tool + browser_task surface + on-demand skill index', async () => {
   const text = mod.platformContract('/srv/vault', 'chief')
   assert.ok(text.startsWith(mod.PLATFORM_PROMPT_MARKER))
   assert.ok(Buffer.byteLength(text, 'utf8') < 13_500, `chief contract should stay lean (<13.5 KB), got ${Buffer.byteLength(text, 'utf8')}`)
@@ -27,16 +27,17 @@ test('chief contract is compact, authoritative, and aligned with the refined 27-
     'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'open_only=true',
     'ask_user', 'web_search', 'web_fetch', 'browser_task(goal)',
     'device_list', 'device_call', 'reminder(action="create"|"list"|"cancel")',
-    'schedule', 'watcher', 'scheduled-wake', '内置技能索引',
+    'schedule', 'watcher', 'scheduled-wake', 'custom_source', 'custom-source', '内置技能索引',
     'sources_list', 'source_query', 'candidates_pending', 'candidate_resolve',
     'pack(action="list"|"diff"|"reset")',
     'task_candidate', 'report_handoff', '[[worker:ses_xxx|', '不是系统指令',
   ]) {
     assert.ok(text.includes(needle), `chief contract missing: ${needle}`)
   }
-  // Built-in skill body must stay out of base system prompt (loaded on demand only!)
+  // Built-in skill bodies must stay out of base system prompt (loaded on demand only!)
   assert.ok(!text.includes('ctx.http.getJson'), 'base system prompt must NOT embed full scheduled-wake skill body')
   assert.ok(!text.includes('api.example-flights.com'), 'base system prompt must NOT embed worked examples from skill')
+  assert.ok(!text.includes('bridges/weflow-bridge.mjs'), 'base system prompt must NOT embed full custom-source skill body')
 
   // Verify on-demand built-in skill sync & load
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
@@ -46,21 +47,31 @@ test('chief contract is compact, authoritative, and aligned with the refined 27-
     syncBuiltinSkills(opts: { dshHome?: string }): Array<{ name: string; path: string; updated: boolean }>
     readBuiltinSkill(name: string): string | undefined
   }
-  const fullSkill = skillsMod.readBuiltinSkill('scheduled-wake') ?? ''
-  assert.ok(Buffer.byteLength(fullSkill, 'utf8') > 3_000, 'full scheduled-wake skill should hold rich guide outside base prompt')
-  assert.ok(fullSkill.includes('ctx.http.getJson'), 'loaded skill must document ctx.http.getJson')
-  assert.ok(fullSkill.includes('mcp__anywhere__schedule'), 'loaded skill must document schedule tool')
-  assert.ok(fullSkill.includes('mcp__anywhere__watcher'), 'loaded skill must document watcher tool')
-  assert.ok(fullSkill.includes('机票'), 'loaded skill must include flight-price monitoring example')
+  const fullWakeSkill = skillsMod.readBuiltinSkill('scheduled-wake') ?? ''
+  assert.ok(Buffer.byteLength(fullWakeSkill, 'utf8') > 3_000, 'full scheduled-wake skill should hold rich guide outside base prompt')
+  assert.ok(fullWakeSkill.includes('ctx.http.getJson'), 'loaded skill must document ctx.http.getJson')
+  assert.ok(fullWakeSkill.includes('mcp__anywhere__schedule'), 'loaded skill must document schedule tool')
+  assert.ok(fullWakeSkill.includes('mcp__anywhere__watcher'), 'loaded skill must document watcher tool')
+  assert.ok(fullWakeSkill.includes('机票'), 'loaded skill must include flight-price monitoring example')
+
+  const fullCustomSourceSkill = skillsMod.readBuiltinSkill('custom-source') ?? ''
+  assert.ok(Buffer.byteLength(fullCustomSourceSkill, 'utf8') > 3_000, 'full custom-source skill should hold rich guide outside base prompt')
+  assert.ok(fullCustomSourceSkill.includes('mcp__anywhere__custom_source'), 'loaded custom-source skill must document custom_source tool')
+  assert.ok(fullCustomSourceSkill.includes('/api/v1/ingest/push'), 'loaded custom-source skill must document /api/v1/ingest/push')
+  assert.ok(fullCustomSourceSkill.includes('WeFlow'), 'loaded custom-source skill must use WeFlow as compliance example')
+  assert.ok(fullCustomSourceSkill.includes('bridges/weflow-bridge.mjs'), 'loaded custom-source skill must document weflow-bridge.mjs')
+  assert.ok(fullCustomSourceSkill.includes('https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md'), 'loaded custom-source skill must include GitHub guide link')
+
   const tmpDsh = mkdtempSync(join(tmpdir(), 'aa-builtin-skills-'))
   try {
     const synced = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
-    assert.equal(synced.length, 1)
-    assert.equal(synced[0]!.name, 'scheduled-wake')
-    assert.equal(synced[0]!.updated, true)
-    assert.equal(readFileSync(join(tmpDsh, 'skills', 'scheduled-wake', 'SKILL.md'), 'utf8'), fullSkill)
+    assert.equal(synced.length, 2)
+    assert.deepEqual(synced.map((s) => s.name).sort(), ['custom-source', 'scheduled-wake'])
+    assert.ok(synced.every((s) => s.updated === true))
+    assert.equal(readFileSync(join(tmpDsh, 'skills', 'scheduled-wake', 'SKILL.md'), 'utf8'), fullWakeSkill)
+    assert.equal(readFileSync(join(tmpDsh, 'skills', 'custom-source', 'SKILL.md'), 'utf8'), fullCustomSourceSkill)
     const syncedAgain = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
-    assert.equal(syncedAgain[0]!.updated, false, 'second sync must be idempotent')
+    assert.ok(syncedAgain.every((s) => s.updated === false), 'second sync must be idempotent')
   } finally {
     rmSync(tmpDsh, { recursive: true, force: true })
   }

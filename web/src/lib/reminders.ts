@@ -2,8 +2,9 @@
  * Server reminders (2026-11-23): the hub stores time-based alerts; the shell schedules upcoming ones as native
  * local notifications (phone) and alerts on due ones (desktop / browser). The server table is the source of truth.
  */
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { hubClient, useHub } from './api'
+import { hubKey, type HubConfig } from './api/hub'
 import { notifyNow } from './native'
 import { useStore } from './store'
 import { useT } from './i18n'
@@ -99,24 +100,104 @@ const fmt = (r: ServerReminder) => {
   return `${title}${body ? ' — ' + body : ''}`
 }
 
-/** Pending reminders, refreshed once a minute; empty without a hub. */
+const EMPTY_SERVER_REMINDERS: ServerReminder[] = []
+let serverRemindersStore: ServerReminder[] = EMPTY_SERVER_REMINDERS
+let serverRemindersHubId: string | null = null
+let serverRemindersTimer: ReturnType<typeof setInterval> | null = null
+let serverRemindersInFlight = false
+const serverRemindersSubs = new Set<() => void>()
+
+function sameServerReminders(a: readonly ServerReminder[], b: readonly ServerReminder[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!
+    if (
+      x.id !== y.id
+      || x.title !== y.title
+      || x.body !== y.body
+      || x.dueAt !== y.dueAt
+      || x.status !== y.status
+      || x.sessionId !== y.sessionId
+      || x.agentId !== y.agentId
+    ) return false
+  }
+  return true
+}
+
+function emitServerReminders(): void {
+  serverRemindersSubs.forEach((fn) => fn())
+}
+
+async function pollServerReminders(expectedHubId: string): Promise<void> {
+  if (serverRemindersInFlight || serverRemindersHubId !== expectedHubId) return
+  serverRemindersInFlight = true
+  try {
+    const r = await hubClient.get<ListResponse>('/api/v1/reminders?status=pending&limit=100')
+    if (serverRemindersHubId !== expectedHubId) return
+    const next = r.reminders.length > 0 ? map(r.reminders) : EMPTY_SERVER_REMINDERS
+    if (!sameServerReminders(serverRemindersStore, next)) {
+      serverRemindersStore = next
+      emitServerReminders()
+    }
+  } catch { /* offline: keep the last good list */ } finally {
+    serverRemindersInFlight = false
+  }
+}
+
+function syncServerRemindersPoller(hub: HubConfig | null): void {
+  const nextId = hub ? hubKey(hub) : null
+  if (!nextId || serverRemindersSubs.size === 0) {
+    if (serverRemindersTimer !== null) {
+      clearInterval(serverRemindersTimer)
+      serverRemindersTimer = null
+    }
+    if (!nextId && serverRemindersHubId !== null) {
+      serverRemindersHubId = null
+      if (serverRemindersStore !== EMPTY_SERVER_REMINDERS) {
+        serverRemindersStore = EMPTY_SERVER_REMINDERS
+        emitServerReminders()
+      }
+    }
+    return
+  }
+  if (serverRemindersHubId !== nextId) {
+    serverRemindersHubId = nextId
+    if (serverRemindersStore !== EMPTY_SERVER_REMINDERS) {
+      serverRemindersStore = EMPTY_SERVER_REMINDERS
+      emitServerReminders()
+    }
+    if (serverRemindersTimer !== null) {
+      clearInterval(serverRemindersTimer)
+      serverRemindersTimer = null
+    }
+  }
+  if (serverRemindersTimer === null) {
+    void pollServerReminders(nextId)
+    serverRemindersTimer = setInterval(() => { void pollServerReminders(nextId) }, 60_000)
+    ;(serverRemindersTimer as unknown as { unref?: () => void }).unref?.()
+  }
+}
+
+const subscribeServerReminders = (fn: () => void) => {
+  serverRemindersSubs.add(fn)
+  return () => {
+    serverRemindersSubs.delete(fn)
+    if (serverRemindersSubs.size === 0 && serverRemindersTimer !== null) {
+      clearInterval(serverRemindersTimer)
+      serverRemindersTimer = null
+    }
+  }
+}
+
+/** Pending reminders, shared across all callers (single 60s poller, stable array reference when unchanged); empty without a hub. */
 export function useServerReminders(): ServerReminder[] {
   const hub = useHub()
-  const [items, setItems] = useState<ServerReminder[]>([])
+  const items = useSyncExternalStore(subscribeServerReminders, () => serverRemindersStore, () => EMPTY_SERVER_REMINDERS)
   useEffect(() => {
-    if (!hub) { setItems([]); return }
-    let stop = false
-    const load = async () => {
-      try {
-        const r = await hubClient.get<ListResponse>('/api/v1/reminders?status=pending&limit=100')
-        if (!stop) setItems(map(r.reminders))
-      } catch { /* offline: keep the last good list */ }
-    }
-    void load()
-    const id = window.setInterval(() => { void load() }, 60_000)
-    return () => { stop = true; window.clearInterval(id) }
+    syncServerRemindersPoller(hub)
   }, [hub])
-  return items
+  return hub ? items : EMPTY_SERVER_REMINDERS
 }
 
 /** Alert due reminders exactly once and ack them on the hub. Mount once in the shell. */
@@ -135,7 +216,11 @@ export function useReminderAlerts(): void {
           if (stop || alerted.current.has(item.id)) continue
           alerted.current.add(item.id)
           pushTriggeredReminder(item)
-          void notifyNow(t('reminders.notify.title'), fmt(item))
+          void notifyNow(t('reminders.notify.title'), fmt(item), {
+            hash: item.sessionId ? `#/chat/${encodeURIComponent(item.sessionId)}` : '#/today',
+            key: `rem:${item.id}`,
+            tags: [`rem:${item.id}`],
+          })
           toast(t('reminders.notify.toast', { title: formatReminderPlainText(item.title, 120) || item.title }), { tone: 'default' })
           try { await hubClient.post(`/api/v1/reminders/${encodeURIComponent(item.id)}/ack`, {}) } catch { alerted.current.delete(item.id) }
         }

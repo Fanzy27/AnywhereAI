@@ -7,11 +7,10 @@ import { useEffect, type ReactNode } from 'react'
 import { Activity, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Badge, cx } from '../../ui'
+import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useBreakpoint } from '../../lib/router'
-import { useNotificationUnread } from '../../lib/notificationsPush'
 import './settings.css'
 import { Notifications } from './Notifications'
 import { Autonomy } from './Autonomy'
@@ -113,7 +112,6 @@ export default function Page({ param, go }: PageProps) {
   useEffect(() => { applyFontSize(getPrefs().fontSize) }, [])
   const sums = useSummaries()
   const hubOn = useLiveMode()
-  const noticeUnread = useNotificationUnread()
   const widgetConfig = useWidgetConfig()
 
   const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
@@ -198,13 +196,11 @@ export default function Page({ param, go }: PageProps) {
                   TILE[i.id],
                   t(`settings.sec.${i.id}`),
                   () => open(i.id),
-                  i.id === 'notifications' && noticeUnread > 0
-                    ? t('settings.notif.server.sub', { n: noticeUnread })
-                    : i.id === 'widgets'
-                      ? sums.widgets
-                      : i.id === 'voice'
-                        ? sums.voice
-                        : undefined,
+                  i.id === 'widgets'
+                    ? sums.widgets
+                    : i.id === 'voice'
+                      ? sums.voice
+                      : undefined,
                 ))}
                 {g.id === 'app' && row('guide', Compass, 't-indigo', t('guide.entry.title'), startGuide)}
                 {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
@@ -237,7 +233,6 @@ export default function Page({ param, go }: PageProps) {
                   <i.icon size={17} strokeWidth={1.8} aria-hidden />
                   <span className="grow clamp-1">{t(`settings.sec.${i.id}`)}</span>
                   {i.id === 'server' && <span className={cx('settings-nav-dot', hubOn && 'is-on')} aria-hidden />}
-                  {i.id === 'notifications' && noticeUnread > 0 && <Badge n={noticeUnread} tone="count" />}
                 </button>
               ))}
             </div>

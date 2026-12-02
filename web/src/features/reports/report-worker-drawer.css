@@ -106,21 +106,38 @@
   border-radius: var(--r-pill);
 }
 
-.rw-body {
+/* Override `.page.chat` (flex-direction: row; height: 100%; background: var(--bg)) with higher specificity
+   so the drawer body stacks banners + OrcaTranscript vertically while still inheriting `.page.chat` chat tokens. */
+.rw-body,
+.rw-drawer .rw-body.page.chat {
   flex: 1;
   min-height: 0;
+  height: auto;
   display: flex;
   flex-direction: column;
   position: relative;
   background: var(--surface);
+  overflow: hidden;
 }
 
-/* Re-scope OrcaTranscript scroll area cleanly inside the drawer without chat page wrapper */
-.rw-body .chat-scroll {
+.rw-drawer .rw-body.page.chat > .cx-scroll-wrap {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Re-scope OrcaTranscript scroll area cleanly inside the drawer (outranking `.page.chat:not(.chat-phone) .chat-scroll`). */
+.rw-body .chat-scroll,
+.rw-drawer .rw-body.page.chat .chat-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 16px 22px 24px;
+}
+
+.rw-drawer .rw-body.page.chat .orca-jump-btn {
+  bottom: 16px;
 }
 
 .rw-state {
@@ -171,6 +188,8 @@
 }
 
 .rw-archived-banner {
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -268,7 +287,8 @@
   .rw-head {
     padding: 14px 16px 12px;
   }
-  .rw-body .chat-scroll {
+  .rw-body .chat-scroll,
+  .rw-drawer .rw-body.page.chat .chat-scroll {
     padding: 12px 16px 20px;
   }
   .rw-archived-banner {

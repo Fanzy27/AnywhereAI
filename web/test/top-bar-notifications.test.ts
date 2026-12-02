@@ -6,6 +6,9 @@ import {
   categoryOfNotification,
   computeArrivalBatch,
   isReportNotificationKind,
+  matchingUnreadForViewedTarget,
+  mergeReadMaps,
+  notificationDismissSpec,
   notificationTargetHash,
   parseHashTarget,
   pruneTimestampMap,
@@ -24,6 +27,7 @@ const t: TFn = (key, vars) => {
 
 test('resolveNotificationTarget maps server notification kinds and refs to exact in-app routes', () => {
   assert.deepEqual(resolveNotificationTarget({ id: 1, kind: 'task_review', ref: 'tsk_1' }), { page: 'inbox', param: 'rev:1' })
+  assert.deepEqual(resolveNotificationTarget({ id: 12, kind: 'task_review', ref: 'ses_done_1' }), { page: 'chat', param: 'ses_done_1' })
   assert.deepEqual(resolveNotificationTarget({ id: 2, kind: 'reminder_due', ref: 'doc:projects/demo' }), { page: 'docs', param: 'projects/demo' })
   assert.deepEqual(resolveNotificationTarget({ id: 3, kind: 'reminder_due', ref: 'ses_abc' }), { page: 'chat', param: 'ses_abc' })
   assert.deepEqual(resolveNotificationTarget({ id: 4, kind: 'reminder_due', ref: null }), { page: 'today' })
@@ -34,7 +38,8 @@ test('resolveNotificationTarget maps server notification kinds and refs to exact
     page: 'docs',
     param: 'journal/2026/12/2026-12-02',
   })
-  assert.deepEqual(resolveNotificationTarget({ id: 9, kind: 'quiet_digest', ref: null }), { page: 'settings', param: 'notifications' })
+  assert.deepEqual(resolveNotificationTarget({ id: 9, kind: 'quiet_digest', ref: null }), { page: 'chat', param: 'se_chief' })
+  assert.deepEqual(resolveNotificationTarget({ id: 13, kind: 'custom_notice', ref: null }), { page: 'today' })
   assert.equal(parseHashTarget('https://evil.example/x'), null)
   assert.equal(parseHashTarget('#/unknown/page'), null)
 })
@@ -320,4 +325,131 @@ test('daily report notifications resolve exact doc/chat click targets, mark urge
     mountTime: nextMorning + 60_000,
   })
   assert.equal(afterReload.arrivals.length, 0)
+})
+
+test('matchingUnreadForViewedTarget marks notifications read on viewing Chat, Inbox, or Docs without affecting unrelated items', () => {
+  const feed = buildLiveReminderFeed({
+    notifications: [
+      { id: 1, kind: 'task_review', title: '任务已完成', body: '已结束', ref: 'ses_exec_1', priority: 75, createdAt: 1000, readAt: null },
+      { id: 2, kind: 'approval_waiting', title: '等待审批', body: '请确认', ref: 'ses_exec_1', priority: 80, createdAt: 1100, readAt: null },
+      { id: 3, kind: 'morning_brief', title: '早间简报', body: '今日重点', ref: 'se_chief', priority: 65, createdAt: 1200, readAt: null },
+      { id: 4, kind: 'report_handoff', title: '每日日报', body: '点击查看', ref: 'doc:journal/2026/12/2026-12-02', priority: 68, createdAt: 1300, readAt: null },
+      { id: 5, kind: 'acceptance_stale', title: '超时未回应', body: '已超时', ref: '#/inbox/acc_stale', priority: 85, createdAt: 1400, readAt: null },
+      { id: 6, kind: 'approval_waiting', title: '停止会话确认', body: '请确认停止', ref: 'conf_1', priority: 85, createdAt: 1500, readAt: null },
+      { id: 7, kind: 'calendar_conflict', title: '日历冲突', body: '存在冲突', ref: 'doc:calendar/2026-12', priority: 70, createdAt: 1600, readAt: null },
+      { id: 8, kind: 'task_review', title: '旧版待验收', body: '点击验收', ref: 'tsk_legacy', priority: 75, createdAt: 1700, readAt: null },
+    ],
+    triggeredReminders: [
+      { id: 'rem_s1', title: '检查构建', body: '跑一下构建', dueAt: 1800, status: 'fired', triggeredAt: 1800, sessionId: 'ses_exec_1' },
+    ],
+    liveInbox: [
+      { sessionId: 'ses_exec_1', agentId: 'claude', requestId: 'rq_1', kind: 'approval', action: 'Run tests', askedAt: 1900, title: '修测试' },
+      { sessionId: 'ses_other', agentId: 'codex', requestId: 'rq_2', kind: 'question', action: 'Pick option', askedAt: 1950, title: '其他会话' },
+    ],
+    extraction: {
+      candidates: [
+        { id: 'cand_1', sourceId: 'src_1', kind: 'todo', title: '整理待办', confidence: 0.9, evidence: [], payload: {}, status: 'pending', createdAt: 2000 },
+      ],
+      proposals: [
+        { id: 'prop_1', title: '发布版本', goal: '发布', doneWhen: [], target: { mode: 'new' }, message: '', sideEffects: [], risk: 'medium', contentHash: 'h', status: 'pending', createdAt: 2100, updatedAt: 2100 },
+      ],
+      acceptances: [
+        { id: 'acc_exec', cardKind: 'acceptance', status: 'pending', title: '执行会话交付', summary: '已完成', sessionId: 'ses_exec_1', createdAt: 2200, updatedAt: 2200 },
+        { id: 'acc_chief', cardKind: 'acceptance', status: 'pending', title: '总管卡片', summary: '待看', sessionId: 'ses_chief_real', createdAt: 2300, updatedAt: 2300 },
+      ],
+      confirmations: [
+        { id: 'conf_1', sessionId: 'ses_exec_1', action: 'agent_stop', reason: 'stuck', dropQueue: false, requestedBy: 'chief', status: 'pending', createdAt: 2400, sessionTitle: '修测试', agentId: 'claude', privacy: 'normal' },
+      ],
+    },
+    calendarConflicts: [
+      {
+        id: 'cf_1',
+        accountId: 'acc_cal',
+        provider: 'feishu',
+        connectionName: '飞书日历',
+        eventId: 'ev_1',
+        docPath: 'calendar/2026-12',
+        local: { title: '周会', start: '2026-12-03T10:00:00Z', end: '2026-12-03T11:00:00Z' },
+        remote: { title: '周会改期', start: '2026-12-03T11:00:00Z', end: '2026-12-03T12:00:00Z' },
+        status: 'pending',
+        createdAt: 2500,
+      },
+    ],
+    localNotices: [],
+    readMap: {},
+    t,
+  })
+
+  // 1. Viewing execution session `ses_exec_1` clears all notifications for that session (not other sessions or Chief).
+  const execMatched = matchingUnreadForViewedTarget(feed, { kind: 'session', sessionId: 'ses_exec_1' })
+  assert.deepEqual(
+    execMatched.map((x) => x.id).sort(),
+    ['ext:acc:acc_exec', 'ext:conf:conf_1', 'inbox:ses_exec_1:rq_1', 'notif:1', 'notif:2', 'rem:rem_s1'],
+  )
+
+  // 2. Viewing Chief session clears `se_chief` notices, but does NOT clear unrelated Chief-session acceptances.
+  const chiefMatched = matchingUnreadForViewedTarget(feed, { kind: 'session', sessionId: 'ses_chief_real', isChief: true })
+  assert.deepEqual(chiefMatched.map((x) => x.id), ['notif:3'])
+
+  // 3. Viewing a pending approval card in Inbox clears BOTH `inbox:ses_exec_1:rq_1` and its `approval_waiting` notice.
+  const approvalMatched = matchingUnreadForViewedTarget(feed, {
+    kind: 'inbox',
+    entries: [{ type: 'pending', sessionId: 'ses_exec_1', requestId: 'rq_1' }],
+  })
+  assert.deepEqual(approvalMatched.map((x) => x.id).sort(), ['inbox:ses_exec_1:rq_1', 'notif:2'])
+
+  // 4. Viewing an acceptance card (including stale) / proposal / candidate / confirmation / calsync / review in Inbox.
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'acceptance', id: 'acc_stale' }] }).map((x) => x.id),
+    ['notif:5'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'acceptance', id: 'acc_chief' }] }).map((x) => x.id),
+    ['ext:acc:acc_chief'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'proposal', id: 'prop_1' }] }).map((x) => x.id),
+    ['ext:prop:prop_1'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'candidate', id: 'cand_1' }] }).map((x) => x.id),
+    ['ext:cand:cand_1'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'confirmation', id: 'conf_1' }] }).map((x) => x.id).sort(),
+    ['ext:conf:conf_1', 'notif:6'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'calsync', id: 'cf_1', docPath: 'calendar/2026-12' }] }).map((x) => x.id).sort(),
+    ['calsync:cf_1', 'notif:7'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'review', notificationId: 8 }] }).map((x) => x.id),
+    ['notif:8'],
+  )
+
+  // 5. Viewing a Doc clears report/doc notifications regardless of `.md` suffix.
+  const docMatched = matchingUnreadForViewedTarget(feed, { kind: 'doc', docPath: 'journal/2026/12/2026-12-02.md' })
+  assert.deepEqual(docMatched.map((x) => x.id), ['notif:4'])
+
+  // 6. Dismiss spec emits all local & Web Push tags + route hashes so OS notifications disappear too.
+  const spec = notificationDismissSpec(execMatched)
+  assert.ok(spec.keys.includes('inbox:ses_exec_1:rq_1'))
+  assert.ok(spec.keys.includes('req:rq_1'))
+  assert.ok(spec.keys.includes('acc:acc_exec'))
+  assert.ok(spec.keys.includes('notif:1'))
+  assert.ok(spec.hashes.includes('#/chat/ses_exec_1'))
+  assert.ok(spec.hashes.includes('#/inbox/acc_exec'))
+})
+
+test('mergeReadMaps unions local and server read receipts keeping the newest timestamp per key', () => {
+  const now = 1_700_000_000_000
+  const merged = mergeReadMaps(
+    { 'inbox:s1:r1': now - 5_000, 'ext:prop:p1': now - 2_000 },
+    { 'inbox:s1:r1': now - 1_000, 'ext:cand:c1': now - 500 },
+    now,
+  )
+  assert.equal(merged['inbox:s1:r1'], now - 1_000)
+  assert.equal(merged['ext:prop:p1'], now - 2_000)
+  assert.equal(merged['ext:cand:c1'], now - 500)
 })

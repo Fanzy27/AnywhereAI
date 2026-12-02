@@ -56,16 +56,16 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   useDesktopPetSync()
   const pending = live ? livePending : inbox.length
   const { events, todos } = useStore()
-  // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, phone arrival alerts, and settings badge.
-  const noticeUnread = useNotificationPush()
+  // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, desktop menu bar, and phone arrival alerts.
+  useNotificationPush()
   const reminderCenter = useReminderCenter({ enabled: true })
   useDesktopTraySync(reminderCenter, go)
   // Electron desktop hands reminders off to the macOS/OS menu bar icon + popover;
   // Web browsers and mobile shells keep the in-app top-bar notification entry.
   const isDesktopApp = typeof window !== 'undefined' && Boolean(window.aaNative)
 
-  // Native shells: app-icon badge mirrors pending items + unread server notifications/reminders; global shortcut opens capture; tray/menu/local-notification navigates.
-  const appBadge = live ? livePending + reminderCenter.extraUnreadCount : blocking + reminderCenter.extraUnreadCount
+  // Native shells: app-icon badge mirrors unread notifications only (clears once viewed; pending inbox actions stay on Inbox nav badge).
+  const appBadge = reminderCenter.unreadCount
   useEffect(() => { setBadge(appBadge) }, [appBadge])
   useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
@@ -90,12 +90,17 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     }
   }, [live])
   // Mobile: pre-schedule upcoming reminders as local notifications (works offline, needs no push service).
+  // Deduplicate by content signature so doc edits or 60s reminder refreshes don't cancel/reschedule unchanged OS notifications.
+  const lastScheduledRemSig = useRef<string>('')
   useEffect(() => {
     const rem = [
       ...events.filter((e) => e.status !== 'cancelled' && !e.allDay).map((e) => ({ id: e.id, at: new Date(new Date(e.start).getTime() - 15 * 60000), title: e.title, body: t('shell.reminderSoon') })),
       ...todos.filter((x) => !x.done && x.due).map((x) => ({ id: x.id, at: new Date(`${x.due}T09:00:00`), title: x.text, body: t('shell.reminderDue') })),
       ...serverReminders.map((r) => ({ id: r.id, at: new Date(r.dueAt), title: r.title, body: r.body })),
     ].filter((r) => r.at.getTime() > NOW.getTime())
+    const sig = rem.map((r) => `${r.id}@${r.at.getTime()}:${r.title}:${r.body ?? ''}`).join('\n')
+    if (sig === lastScheduledRemSig.current) return
+    lastScheduledRemSig.current = sig
     void scheduleReminders(rem)
   }, [events, todos, serverReminders, t])
 
@@ -123,7 +128,6 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
-    if (id === 'settings') return noticeUnread ? { dot: true, tone: 'plain' } : {}
     if (id !== 'inbox') return {}
     if (live) return pending ? { n: pending, tone: 'alert' } : {}
     return blocking ? { n: blocking, tone: 'alert' } : pending ? { n: pending, tone: 'plain' } : {}
@@ -185,7 +189,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   }
 
   return (
-    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
+    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')} data-page={page}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>

@@ -14,6 +14,7 @@
  * - Applies zoom changes instantaneously via `postMessage` with zero iframe reload.
  */
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { copyText } from '../../../lib/clipboard'
 
 let nextSandboxSeq = 0
 
@@ -66,13 +67,15 @@ export const SandboxedHtmlFrame = memo(function SandboxedHtmlFrame({
     const onMessage = (ev: MessageEvent) => {
       const win = iframeRef.current?.contentWindow
       if (!win || ev.source !== win) return
-      const data = ev.data as { type?: string; sid?: string } | null
+      const data = ev.data as { type?: string; sid?: string; text?: string } | null
       if (!data || typeof data !== 'object' || data.sid !== sid) return
       if (data.type === 'aa-html-sandbox:ready' && !settled) {
         settled = true
         win.postMessage({ type: 'aa-html-sandbox:render', sid, html, zoom: zoomRef.current }, '*')
       } else if (data.type === 'aa-html-sandbox:rendered') {
         renderedRef.current = true
+      } else if (data.type === 'aa-html-sandbox:copy' && typeof data.text === 'string' && data.text.length > 0) {
+        void copyText(data.text)
       }
     }
     window.addEventListener('message', onMessage)
