@@ -502,7 +502,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          generate_release_notes: true
+          name: AnywhereAI ${{ steps.tag.outputs.tag }}
+          body_path: ops/release-notes.md
+          generate_release_notes: false
           files: collected/*
 
       - name: Verify all build jobs succeeded
