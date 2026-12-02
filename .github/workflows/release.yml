@@ -10,17 +10,23 @@ on:
         description: 'Release tag name (e.g. v0.1.0; defaults to v<package.json version>)'
         required: false
         default: ''
+      ios_only:
+        description: 'Only build & upload iOS TestFlight (skip desktop/server/android)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.ios_only == true && 'ios' || 'all' }}
   cancel-in-progress: false
 
 jobs:
   server-linux:
     name: Server Bundle (linux-${{ matrix.arch }})
+    if: ${{ inputs.ios_only != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +63,7 @@ jobs:
 
   desktop-mac:
     name: Desktop macOS (${{ matrix.arch }})
+    if: ${{ inputs.ios_only != true }}
     strategy:
       fail-fast: false
       matrix:
@@ -161,6 +168,7 @@ jobs:
 
   desktop-win:
     name: Desktop Windows (x64)
+    if: ${{ inputs.ios_only != true }}
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -198,6 +206,7 @@ jobs:
 
   desktop-linux:
     name: Desktop Linux (x64)
+    if: ${{ inputs.ios_only != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -240,6 +249,7 @@ jobs:
 
   mobile-android:
     name: Mobile Android (.apk)
+    if: ${{ inputs.ios_only != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -325,7 +335,7 @@ jobs:
 
   mobile-ios:
     name: Mobile iOS (TestFlight)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Check Apple iOS signing secrets
         id: check
@@ -382,6 +392,13 @@ jobs:
           APPLE_API_AUTHKEY_P8: ${{ secrets.APPLE_API_AUTHKEY_P8 }}
         run: |
           set -euo pipefail
+
+          # 0. Select newest Xcode 26+ (Apple requires iOS 26 SDK or later for App Store Connect uploads)
+          LATEST_XCODE=$(ls -d /Applications/Xcode_2*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
 
           # 1. Isolated temporary Keychain for Apple Distribution certificate
           KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
@@ -461,7 +478,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [server-linux, desktop-mac, desktop-win, desktop-linux, mobile-android, mobile-ios]
-    if: always() && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success' || needs.mobile-android.result == 'success')
+    if: always() && inputs.ios_only != true && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success' || needs.mobile-android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
