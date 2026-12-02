@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.1.0; defaults to v<package.json version>)'
         required: false
         default: ''
 
@@ -24,12 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+        arch: [x64, arm64]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -89,6 +85,7 @@ jobs:
           (cd desktop && npm ci)
 
       - name: Package macOS .dmg
+        shell: bash
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -96,6 +93,8 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           cd desktop
           if [ -n "${CSC_LINK:-}" ]; then
             node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web
@@ -104,8 +103,12 @@ jobs:
           fi
           node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
           mkdir -p ../release-artifacts
-          DMG=$(ls dist/*.dmg | head -n 1)
-          cp "$DMG" "../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
+          DMGS=(dist/*.dmg)
+          if [ "${#DMGS[@]}" -eq 0 ]; then
+            echo "No .dmg produced in desktop/dist" >&2
+            exit 1
+          fi
+          cp "${DMGS[0]}" "../release-artifacts/AnywhereAI-mac-${{ matrix.arch }}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -129,14 +132,20 @@ jobs:
       - name: Build workspaces, web UI, and Windows installer
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           npm ci
           npm run build
           (cd agents && npm run build)
           (cd web && npm ci && npm run build)
           (cd desktop && npm ci && node scripts/dist.mjs --win --x64 --unsigned --skip-web)
           mkdir -p release-artifacts
-          EXE=$(ls desktop/dist/*.exe | head -n 1)
-          cp "$EXE" "release-artifacts/AnywhereAI-win-x64.exe"
+          EXES=(desktop/dist/*.exe)
+          if [ "${#EXES[@]}" -eq 0 ]; then
+            echo "No .exe produced in desktop/dist" >&2
+            exit 1
+          fi
+          cp "${EXES[0]}" "release-artifacts/AnywhereAI-win-x64.exe"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -158,17 +167,25 @@ jobs:
           cache: 'npm'
 
       - name: Build workspaces, web UI, and Linux installers
+        shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           npm ci
           npm run build
           (cd agents && npm run build)
           (cd web && npm ci && npm run build)
           (cd desktop && npm ci && node scripts/dist.mjs --linux --x64 --unsigned --skip-web)
           mkdir -p release-artifacts
-          APPIMG=$(ls desktop/dist/*.AppImage | head -n 1)
-          DEB=$(ls desktop/dist/*.deb | head -n 1)
-          cp "$APPIMG" "release-artifacts/AnywhereAI-linux-x64.AppImage"
-          cp "$DEB" "release-artifacts/AnywhereAI-linux-x64.deb"
+          APPIMGS=(desktop/dist/*.AppImage)
+          DEBS=(desktop/dist/*.deb)
+          if [ "${#APPIMGS[@]}" -eq 0 ] || [ "${#DEBS[@]}" -eq 0 ]; then
+            echo "Expected .AppImage and .deb in desktop/dist" >&2
+            ls -la desktop/dist >&2 || true
+            exit 1
+          fi
+          cp "${APPIMGS[0]}" "release-artifacts/AnywhereAI-linux-x64.AppImage"
+          cp "${DEBS[0]}" "release-artifacts/AnywhereAI-linux-x64.deb"
 
       - name: Upload Linux desktop artifacts
         uses: actions/upload-artifact@v4
@@ -181,10 +198,27 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [server-linux, desktop-mac, desktop-win, desktop-linux]
+    if: always() && (needs.server-linux.result == 'success' || needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.desktop-linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="v$(node -p "require('./package.json').version")"
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing release tag: $TAG"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -193,25 +227,44 @@ jobs:
           merge-multiple: true
 
       - name: Assemble installer script and checksums
+        shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p collected
           cp ops/install-server.sh collected/install-server.sh
           chmod +x collected/install-server.sh
           # Provide legacy alias aa-core.tgz pointing at linux-x64 unified server bundle for older desktop builds
           if [ -f collected/anywhereai-server-linux-x64.tar.gz ]; then
             cp collected/anywhereai-server-linux-x64.tar.gz collected/aa-core.tgz
           fi
-          (cd collected && sha256sum AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh > SHA256SUMS.txt)
+          (
+            cd collected
+            FILES=(AnywhereAI-* anywhereai-server-*.tar.gz install-server.sh)
+            if [ "${#FILES[@]}" -gt 0 ]; then
+              sha256sum "${FILES[@]}" > SHA256SUMS.txt
+            fi
+          )
           ls -lh collected/
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ steps.tag.outputs.tag }}
           generate_release_notes: true
-          files: |
-            collected/AnywhereAI-*
-            collected/anywhereai-server-*.tar.gz
-            collected/anywhereai-server-*.tar.gz.sha256
-            collected/aa-core.tgz
-            collected/install-server.sh
-            collected/SHA256SUMS.txt
+          files: collected/*
+
+      - name: Verify all build jobs succeeded
+        shell: bash
+        run: |
+          echo "server-linux:  ${{ needs.server-linux.result }}"
+          echo "desktop-mac:   ${{ needs.desktop-mac.result }}"
+          echo "desktop-win:   ${{ needs.desktop-win.result }}"
+          echo "desktop-linux: ${{ needs.desktop-linux.result }}"
+          if [ "${{ needs.server-linux.result }}" != "success" ] || \
+             [ "${{ needs.desktop-mac.result }}" != "success" ] || \
+             [ "${{ needs.desktop-win.result }}" != "success" ] || \
+             [ "${{ needs.desktop-linux.result }}" != "success" ]; then
+            echo "Some platform builds failed (completed artifacts were still published to the release)." >&2
+            exit 1
+          fi

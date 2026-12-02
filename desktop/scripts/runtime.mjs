@@ -45,9 +45,18 @@ for (const [name, rel] of [
 }
 cpSync(join(desktop, "runtime-package.json"), join(root, "package.json"));
 const lock = join(desktop, "runtime-package-lock.json");
+const runNpm = (args, cwd) => {
+  if (process.platform === "win32") {
+    execFileSync("cmd.exe", ["/d", "/s", "/c", "npm", ...args], {
+      cwd,
+      stdio: "inherit",
+    });
+  } else {
+    execFileSync("npm", args, { cwd, stdio: "inherit" });
+  }
+};
 if (process.argv.includes("--lock")) {
-  execFileSync(
-    "npm",
+  runNpm(
     [
       "install",
       "--package-lock-only",
@@ -55,7 +64,7 @@ if (process.argv.includes("--lock")) {
       "--no-audit",
       "--no-fund",
     ],
-    { cwd: root, stdio: "inherit" },
+    root,
   );
   cpSync(join(root, "package-lock.json"), lock);
 }
@@ -64,10 +73,9 @@ if (!existsSync(lock))
     "Generate the pinned desktop runtime lock first: node scripts/runtime.mjs --lock",
   );
 cpSync(lock, join(root, "package-lock.json"));
-execFileSync(
-  "npm",
+runNpm(
   ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
-  { cwd: root, stdio: "inherit" },
+  root,
 );
 const pgPlatform = process.platform === "win32" ? "windows" : process.platform;
 const hydrate = join(
@@ -106,6 +114,7 @@ const pruneDir = (dir) => {
     if (st.isDirectory()) {
       if (
         !full.includes("@embedded-postgres") &&
+        !full.includes("@anywhereai") &&
         (ent.name === "__tests__" ||
           ent.name === "tests" ||
           ent.name === "test" ||

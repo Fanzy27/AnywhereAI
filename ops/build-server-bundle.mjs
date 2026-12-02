@@ -132,8 +132,8 @@ function pruneNodeModules(nmDir, targetArch) {
           /-(darwin|win32|windows)-/.test(ent.name) ||
           (ent.name.includes(`linux-${wrongArch}`) && !full.includes('prebuilds'))
         ) {
-          // Keep embedded-postgres/playwright-core internal folders intact; only prune obvious doc/test dirs outside native/
-          if (!full.includes('@embedded-postgres')) {
+          // Keep embedded-postgres/playwright-core and @anywhereai/* intact; only prune obvious doc/test dirs outside native/
+          if (!full.includes('@embedded-postgres') && !full.includes('@anywhereai')) {
             rmSync(full, { recursive: true, force: true })
             continue
           }
@@ -203,15 +203,23 @@ try {
 
   let preinstalled = false
   if (installDeps) {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
     const installArgs = existsSync(join(stage, 'package-lock.json'))
-      ? ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund']
-      : ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund']
-    execFileSync(npmBin, installArgs, { cwd: stage, stdio: 'inherit' })
+      ? ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`]
+      : ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`]
+    if (process.platform === 'win32') {
+      execFileSync('cmd.exe', ['/d', '/s', '/c', 'npm', ...installArgs], { cwd: stage, stdio: 'inherit' })
+    } else {
+      execFileSync('npm', installArgs, { cwd: stage, stdio: 'inherit' })
+    }
 
-    const pgHydrate = join(stage, 'node_modules', '@embedded-postgres', `linux-${arch}`, 'scripts', 'hydrate-symlinks.js')
+    const pgPkgDir = join(stage, 'node_modules', '@embedded-postgres', `linux-${arch}`)
+    const pgHydrate = join(pgPkgDir, 'scripts', 'hydrate-symlinks.js')
     if (existsSync(pgHydrate)) {
       execFileSync(process.execPath, [pgHydrate], { cwd: stage, stdio: 'inherit' })
+    }
+    const pgBin = join(pgPkgDir, 'native', 'bin', 'postgres')
+    if (!existsSync(pgBin)) {
+      throw new Error(`Expected embedded-postgres binary missing for linux-${arch}: ${pgBin}`)
     }
     pruneNodeModules(join(stage, 'node_modules'), arch)
     preinstalled = true

@@ -61,23 +61,30 @@ if (!skipRuntime) {
 }
 
 if (!skipWeb) {
-  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
-  execFileSync(npmBin, ["run", "web"], {
-    cwd: desktopDir,
-    env: childEnv,
-    stdio: "inherit",
-  });
+  if (process.platform === "win32") {
+    execFileSync("cmd.exe", ["/d", "/s", "/c", "npm", "run", "web"], {
+      cwd: desktopDir,
+      env: childEnv,
+      stdio: "inherit",
+    });
+  } else {
+    execFileSync("npm", ["run", "web"], {
+      cwd: desktopDir,
+      env: childEnv,
+      stdio: "inherit",
+    });
+  }
 }
 
-const builderBin = join(
+const builderCli = join(
   desktopDir,
   "node_modules",
-  ".bin",
-  process.platform === "win32" ? "electron-builder.cmd" : "electron-builder",
+  "electron-builder",
+  "cli.js",
 );
-if (!existsSync(builderBin)) {
+if (!existsSync(builderCli)) {
   throw new Error(
-    `electron-builder binary not found at ${builderBin}. Run npm ci/install in desktop/ first.`,
+    `electron-builder CLI not found at ${builderCli}. Run npm ci/install in desktop/ first.`,
   );
 }
 
@@ -87,7 +94,7 @@ if (unsigned && platformFlag === "--mac") {
 }
 builderArgs.push(...passthrough);
 
-execFileSync(builderBin, builderArgs, {
+execFileSync(process.execPath, [builderCli, ...builderArgs], {
   cwd: desktopDir,
   env: childEnv,
   stdio: "inherit",
