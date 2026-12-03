@@ -41,6 +41,14 @@ export interface ManagerOptions {
   /** Desktop supplies encrypted credentials and the explicitly selected registered adapters. */
   credentialStore?: TokenStore
   configuredAgents?: () => DeviceNodeOptions['agents']
+  /** Bot runtime host (e.g. desktop Local Edition's embedded Chief DSH). Accepts a thunk so mode switches stay accurate across restarts. */
+  botHost?: DeviceNodeOptions['botHost'] | (() => DeviceNodeOptions['botHost'])
+  /** Extra MCP sync consumer (e.g. desktop Local Edition's embedded Chief DSH channel). */
+  onMcpSync?: DeviceNodeOptions['onMcpSync']
+  /** Extra capabilities advertised in `node.hello.meta.capabilities` (thunk supported for mode switches). */
+  capabilities?: string[] | (() => string[] | undefined)
+  /** Extra non-secret metadata merged into `node.hello.meta` (e.g. hashed `machineFingerprint`). */
+  nodeMeta?: DeviceNodeOptions['nodeMeta'] | (() => DeviceNodeOptions['nodeMeta'])
   /** Ordinary Markdown library replica. Only token getters cross this seam. */
   vaultSync?: { clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:{state:string;documents:number;conflicts:number;error?:string})=>void }
 }
@@ -67,13 +75,21 @@ export function createDeviceManager(o: ManagerOptions) {
     ]
     const homeDir = o.homeDir ?? locations.home.path
     const resolvedDiscovery = typeof o.discovery === 'function' ? o.discovery() : o.discovery
+    const resolvedNodeMeta = typeof o.nodeMeta === 'function' ? o.nodeMeta() : o.nodeMeta
+    const resolvedBotHost = typeof o.botHost === 'function' ? o.botHost() : o.botHost
+    const extraCapabilities = typeof o.capabilities === 'function' ? o.capabilities() : o.capabilities
+    const capabilities = [...new Set([...(o.dsh ? ['dsh-host'] : []), ...(extraCapabilities ?? [])])]
     return new DeviceNode({
       hubUrl: url, stateDir: stateDir(), locations, homeDir, store: credentials(), device, agents,
       // The desktop device node is the only place the Super Agent can touch this computer: it declares the minimum
       // read/act tool set here (the hub still checks the declaration and the node re-validates every path).
       tools: buildDeviceTools({ locations, homeDir, ...(o.env ? { env: o.env } : {}) }),
-      ...(resolvedDiscovery ? { discovery: resolvedDiscovery } : {}), capabilities: o.dsh ? ['dsh-host'] : [], ...(o.log ? { log: o.log } : {}),
-      onMcpSync: async (payload) => { await dsh?.sendMcpSync(payload) },
+      ...(resolvedBotHost ? { botHost: resolvedBotHost } : {}),
+      ...(resolvedDiscovery ? { discovery: resolvedDiscovery } : {}), ...(resolvedNodeMeta ? { nodeMeta: resolvedNodeMeta } : {}), capabilities, ...(o.log ? { log: o.log } : {}),
+      onMcpSync: async (payload) => {
+        await dsh?.sendMcpSync(payload)
+        await o.onMcpSync?.(payload)
+      },
     })
   }
 
@@ -112,6 +128,8 @@ export function createDeviceManager(o: ManagerOptions) {
       return this.status()
     },
     async stop(): Promise<DeviceStatus> { await replica?.stop();replica=undefined;await node?.stop(); node = undefined; await dsh?.stop(); dsh = undefined; return this.status() },
+    /** Wake the active device link after OS sleep/resume. */
+    wake(): void { node?.wake() },
     async dshStart(): Promise<DeviceStatus> {
       if (o.dsh === undefined) throw new Error('DSH host is not installed in this build')
       const l = storage.resolve()
@@ -127,6 +145,14 @@ export function createDeviceManager(o: ManagerOptions) {
     },
     async dshStop(): Promise<DeviceStatus> { await dsh?.stop(); return this.status() },
     async observeVault(input: ParamsOf<'core.vault.observe'>):Promise<unknown> { if(!node)throw new ProtocolError('E_DEVICE_OFFLINE','device is not started');replica?.claimAgentWrites(input.writes);return node.link.request('core.vault.observe',input) },
+    getLatestMcpSync() { return node?.getLatestMcpSync() },
+    async refreshAgents(): Promise<void> {
+      if (!node) return
+      await node.refreshAgents()
+      if (node.link.state() === 'online') {
+        await node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
+      }
+    },
     async health(): Promise<{ node: string; dsh: boolean | null }> { return { node: node?.link.state() ?? 'stopped', dsh: dsh ? (await dsh.health()).ok : null } },
     /** Pause node + DSH around a data move (data-locations §4), then restart if it was running. */
     async moveStorage(input: unknown): Promise<unknown> {

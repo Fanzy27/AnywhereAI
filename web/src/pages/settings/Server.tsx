@@ -7,10 +7,11 @@ import { AutoGrowTextarea, Button, Card, Pill, ScanCodeButton, cx } from '../../
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { clearHub, hubClient, normalizeHubUrl, setHub, useHub } from '../../lib/api'
+import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { HubClient, isApiError } from '../../lib/api/client'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
-import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
+import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode, isLoopbackUrl } from '../../lib/api/join'
 import { checkServer, setupValue } from '../../lib/setup'
 import { AgentSetupChat } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
@@ -62,9 +63,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [browserStatus, setBrowserStatus] = useState<{ profileDir: string; cookies: { domain: string; count: number }[]; tabs: { tab: string; title: string; url: string }[] } | null>(null)
   const [browserBusy, setBrowserBusy] = useState(false)
   const [cookieJson, setCookieJson] = useState('')
-  const [chiefModelState, setChiefModelState] = useState<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean } | null>(null)
+  const [chiefModelState, setChiefModelState] = useState<{ configured: boolean; primaryModel: string | null; models?: string[]; chiefOnline: boolean } | null>(null)
   const [syncingChief, setSyncingChief] = useState(false)
   const [desktopModelReady, setDesktopModelReady] = useState(false)
+  const [desktopModelCount, setDesktopModelCount] = useState(0)
   const [manageQuickApiOpen, setManageQuickApiOpen] = useState(false)
   const [manageAgentOpen, setManageAgentOpen] = useState(false)
   const [manageEngine, setManageEngine] = useState<'api' | 'cli'>('api')
@@ -83,6 +85,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       if (!alive || !r.ok) return
       setPublicUrl(r.value.serverUrl)
       setDesktopModelReady(Boolean(r.value.model?.configured))
+      setDesktopModelCount(Array.isArray(r.value.model?.models) && r.value.model.models.length ? r.value.model.models.length : (r.value.model?.configured ? 1 : 0))
     }).catch(() => undefined)
     return () => { alive = false }
   }, [hub?.url])
@@ -90,7 +93,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   useEffect(() => {
     if (!hub) { setChiefModelState(null); return }
     let alive = true
-    void hubClient.get<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean }>('/api/v1/server/chief-model')
+    void hubClient.get<{ configured: boolean; primaryModel: string | null; models?: string[]; chiefOnline: boolean }>('/api/v1/server/chief-model')
       .then((res) => { if (alive) setChiefModelState(res) })
       .catch(() => { if (alive) setChiefModelState(null) })
     return () => { alive = false }
@@ -102,8 +105,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     try {
       const res = await setupValue(window.aaSetup.syncModelToServer())
       if (res.synced) {
+        invalidateAllCatalogs()
         toast(t('live.server.chiefSyncedOk'), { tone: 'ok' })
-        const next = await hubClient.get<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean }>('/api/v1/server/chief-model').catch(() => null)
+        const next = await hubClient.get<{ configured: boolean; primaryModel: string | null; models?: string[]; chiefOnline: boolean }>('/api/v1/server/chief-model').catch(() => null)
         if (next) setChiefModelState(next)
       } else if (res.reason === 'not_ready') {
         toast(t('live.server.chiefSyncNeedModel'), { tone: 'danger' })
@@ -316,11 +320,19 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               </Pill>
               <span className="settings-hint">
                 {chiefModelState.configured && chiefModelState.primaryModel
-                  ? t('live.server.chiefModelInfo', { model: chiefModelState.primaryModel })
+                  ? t('live.server.chiefModelInfo', {
+                      model: chiefModelState.models && chiefModelState.models.length > 1
+                        ? `${chiefModelState.primaryModel} (+${chiefModelState.models.length - 1})`
+                        : chiefModelState.primaryModel,
+                    })
                   : t('live.server.chiefModelMissing')}
               </span>
             </div>
-            {window.aaSetup?.syncModelToServer && desktopModelReady && (!chiefModelState.configured || !chiefModelState.chiefOnline) && (
+            {window.aaSetup?.syncModelToServer && desktopModelReady && (
+              !chiefModelState.configured
+              || !chiefModelState.chiefOnline
+              || (desktopModelCount > 0 && (chiefModelState.models?.length ?? 0) !== desktopModelCount)
+            ) && (
               <Button size="sm" variant="secondary" disabled={syncingChief} onClick={() => void syncChiefModelNow()}>
                 {syncingChief ? t('first.busy') : t('live.server.syncChiefBtn')}
               </Button>
@@ -330,8 +342,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         <QuickApiModal
           open={manageQuickApiOpen}
           onClose={() => setManageQuickApiOpen(false)}
-          onReadyApi={() => {
+          onReadyApi={(info) => {
             setDesktopModelReady(true)
+            setDesktopModelCount(info.models.length)
             setManageQuickApiOpen(false)
             setManageEngine('api')
             setManageAgentOpen(true)
@@ -349,9 +362,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           engine={manageEngine}
           cliId={manageCliId}
           onClose={() => setManageAgentOpen(false)}
-          onConnected={(nextHub) => {
+          onConnected={(nextHub, _nextMode, remoteServerUrl) => {
             setHub(nextHub)
-            setUrl(nextHub.url)
+            if (remoteServerUrl && !isLoopbackUrl(remoteServerUrl)) {
+              setPublicUrl(remoteServerUrl)
+              setUrl(remoteServerUrl)
+            } else if (!isLoopbackUrl(nextHub.url)) {
+              setUrl(nextHub.url)
+            }
             toast(t('live.server.join.ok'), { tone: 'ok' })
           }}
         />

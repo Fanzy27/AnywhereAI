@@ -364,19 +364,33 @@ test('Multi-page (>550 KiB) Antigravity transcript with lingering bg task still 
     node.discoveryBaseline.evaluate([], new Set(), Date.now() - 60_000, ['antigravity'])
 
     // 1. Page 1 of wire RPC import_history has hasMore=true and MUST NOT prematurely advance discoveryBaseline!
+    const bigSessionId = `dev:antigravity:${bigId}`
     const page1 = await hub.call('node.session.import_history', {
       agentId: 'antigravity',
       engineRef: bigId,
-      sessionId: `dev:antigravity:${bigId}`,
+      sessionId: bigSessionId,
       maxEvents: 300,
       maxBytes: 550_000,
     })
     assert.equal(page1.hasMore, true, 'fixture must span >1 wire import page (>550 KiB)')
     assert.equal(node.discoveryBaseline.syncedLastAt('antigravity', bigId), undefined, 'partial hasMore=true page must NOT mark transcript fully synced')
 
+    // Mirror the real manual-import lifecycle: Hub opens/attaches the session after page 1.
+    await hub.call('node.session.open', {
+      agentId: 'antigravity',
+      mode: 'attach',
+      startedBy: 'device',
+      engineRef: bigId,
+      sessionId: bigSessionId,
+      cwd: work,
+      writes: true,
+      title: 'Improve Gmail integration',
+    })
+    assert.equal(node.discoveryBaseline.syncedLastAt('antigravity', bigId), undefined, 'attach before EOF must NOT prematurely mark transcript synced')
+
     // 2. node.sessions.status MUST bypass page-1 truncation, see page 2's final reply, close bg task BEFORE text, and report completed!
     const statusRes = await hub.call('node.sessions.status', {
-      sessions: [{ sessionId: `dev:antigravity:${bigId}`, agentId: 'antigravity', engineRef: bigId, startedBy: 'device' }],
+      sessions: [{ sessionId: bigSessionId, agentId: 'antigravity', engineRef: bigId, startedBy: 'device' }],
     })
     const st = statusRes.statuses[0]
     assert.equal(st.state, 'idle')
@@ -393,7 +407,7 @@ test('Multi-page (>550 KiB) Antigravity transcript with lingering bg task still 
       lastPage = await hub.call('node.session.import_history', {
         agentId: 'antigravity',
         engineRef: bigId,
-        sessionId: `dev:antigravity:${bigId}`,
+        sessionId: bigSessionId,
         afterSourceSeq: after,
         maxEvents: 300,
         maxBytes: 550_000,

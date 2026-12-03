@@ -24,6 +24,12 @@ export class FakeHub {
   appendCalls = 0
   /** Drop the connection after storing the next append (the node never gets its ack). */
   dropAfterNextAppend = false
+  /** Simulate a reverse proxy / wedged hub that answers WS pong frames but never replies to `core.ping`. */
+  dropCorePing = false
+  /** Simulate a stalled `core.hello` handshake on the next connection (never replies to `core.hello`). */
+  holdNextHello = false
+  /** Count of `core.ping` requests received by the hub. */
+  corePingCalls = 0
   /** Fail the next `core.events.append` once with this protocol error code (for retry tests). */
   failNextAppendWith: Parameters<typeof makeError>[0] | undefined
   /** Optional custom hook invoked before accepting `core.events.append`; return an error code to reject. */
@@ -74,6 +80,11 @@ export class FakeHub {
         case 'core.hello': {
           const deviceId = this.tokens.get(params.deviceToken)
           if (deviceId === undefined) { fail('E_TOKEN_REVOKED', 'revoked'); return }
+          if (this.holdNextHello) {
+            this.holdNextHello = false
+            this.conn = ws
+            return
+          }
           authed = true; this.conn = ws; this.hellos.push(params)
           const cursors = this.omitCursors ? [] : [...this.events.entries()].map(([sessionId, evs]) => {
             const last = evs[evs.length - 1]!
@@ -85,7 +96,11 @@ export class FakeHub {
       }
       if (!authed) { fail('E_UNAUTHENTICATED', 'hello first'); return }
       switch (p.value.method) {
-        case 'core.ping': reply({ serverTime: Date.now() }); return
+        case 'core.ping':
+          this.corePingCalls++
+          if (this.dropCorePing) return
+          reply({ serverTime: Date.now() })
+          return
         case 'core.events.append': {
           this.appendCalls++
           if (this.failNextAppendWith !== undefined) {

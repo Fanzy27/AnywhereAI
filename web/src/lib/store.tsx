@@ -271,6 +271,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setDocumentMeta((current) => ({ ...current, ...change }))
     setData((current) => ({ ...current, docs: body === undefined ? removeDocNode(current.docs, path) : applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
+  /** Apply a batch of remote library document changes in a single React state update (1 index rebuild instead of N). */
+  const putLocalBatch = useCallback((changes: Array<{ path: string; body: string | undefined }>) => {
+    if (changes.length === 0) return
+    const next = { ...overridesRef.current }
+    const addedPaths: string[] = []
+    const removedPaths: string[] = []
+    const metaPatch: Record<string, DocumentMeta> = {}
+    const stamp = localIso(clockNow())
+    for (const { path, body } of changes) {
+      if (body === undefined) {
+        delete next[path]
+        removedPaths.push(path)
+      } else {
+        next[path] = body
+        addedPaths.push(path)
+      }
+      metaPatch[path] = { updatedAt: stamp, by: 'human' }
+    }
+    overridesRef.current = next
+    setDocumentBodies(next)
+    setDocumentMeta((current) => ({ ...current, ...metaPatch }))
+    setData((current) => {
+      let docs = current.docs
+      for (const p of removedPaths) docs = removeDocNode(docs, p)
+      if (addedPaths.length > 0) docs = applyDocumentMeta(withCalendarNodes(docs, addedPaths, langRef.current), metaPatch)
+      return { ...current, docs }
+    })
+  }, [])
   // DocBackend seam: demo mode = localBackend (docSync.push is a no-op, behaviour unchanged); live mode = POST /docs/commit (features/live/docSync.ts)
   const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => { putLocal(path, body, metadata); docSync.push(path, body) }, [putLocal])
 
@@ -571,7 +599,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({}); setFolders([]); setRedirects({})
     setData(() => { const mock = live ? emptyData() : buildMock(langRef.current); return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) } })
   }, [hub])
-  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
+  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), putLocalBatch, setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, putLocalBatch, bodyOf, toast, tr])
   useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
 
   const removeInbox = useCallback((id: string) => {

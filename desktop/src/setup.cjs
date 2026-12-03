@@ -4,10 +4,10 @@ const path = require("node:path"),
   fs = require("node:fs"),
   http = require("node:http"),
   https = require("node:https");
-const { randomBytes } = require("node:crypto"),
+const { randomBytes, createHash } = require("node:crypto"),
   { pathToFileURL } = require("node:url");
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
 const { UI_CSP, HTML_SANDBOX_CSP, isHtmlSandboxUrl, resolveDevOrigin } = require('./csp.cjs');
@@ -23,10 +23,83 @@ const {
   DEFAULT_SERVER_INSTALLER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
 } = require('./release-config.cjs');
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged }) {
+const {
+  normalizeGatewayBaseUrl,
+  listGatewayModels,
+  verifyGatewayModel,
+} = require('./model-gateway.cjs');
+function resolveDefaultMachineFingerprint() {
+  if (
+    process.env.AA_SHELL_DATA ||
+    process.env.AA_ALLOW_MULTI_INSTANCE === "1" ||
+    process.env.NODE_ENV === "test"
+  ) {
+    return null;
+  }
+  let raw = "";
+  try {
+    if (process.platform === "darwin") {
+      const out = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
+        encoding: "utf8",
+        timeout: 1500,
+      });
+      const m = /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(out);
+      if (m && m[1]) raw = m[1].trim();
+    } else if (process.platform === "linux") {
+      for (const candidate of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
+        if (fs.existsSync(candidate)) {
+          raw = fs.readFileSync(candidate, "utf8").trim();
+          if (raw) break;
+        }
+      }
+    } else if (process.platform === "win32") {
+      const out = execFileSync(
+        "reg",
+        ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
+        { encoding: "utf8", timeout: 1500, windowsHide: true },
+      );
+      const m = /MachineGuid\s+REG_\w+\s+([^\r\n]+)/i.exec(out);
+      if (m && m[1]) raw = m[1].trim();
+    }
+  } catch {
+    raw = "";
+  }
+  if (!raw) return null;
+  return createHash("sha256")
+    .update("anywhereai-machine-v1:" + raw.toLowerCase())
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function sameServerHost(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    if (ua.hostname.toLowerCase() !== ub.hostname.toLowerCase()) return false;
+    const pa = ua.port || (ua.protocol === "https:" ? "443" : "80");
+    const pb = ub.port || (ub.protocol === "https:" ? "443" : "80");
+    return pa === pb || ((pa === "80" || pa === "443") && (pb === "80" || pb === "443"));
+  } catch {
+    return a === b;
+  }
+}
+
+const stripBuiltinDsh = (ids) => (Array.isArray(ids) ? ids.filter((id) => id !== "dsh") : []);
+
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, machineFingerprint }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
+  let cachedMachineFingerprint;
+  const getMachineFingerprint = () => {
+    if (typeof machineFingerprint === "string") return machineFingerprint.trim() || null;
+    if (machineFingerprint === null) return null;
+    if (cachedMachineFingerprint === undefined) {
+      cachedMachineFingerprint = resolveDefaultMachineFingerprint();
+    }
+    return cachedMachineFingerprint;
+  };
   let cachedSecrets,
     cachedStamp,
     data = {},
@@ -40,7 +113,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     dshAdapter,
     dshSignature,
     dshWebUrl,
+    dshBotSyncTimer,
     relayManager;
+  const pendingBotNames = new Set();
+  const restHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
+  const restHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
   const available = () => {
     try {
       return safeStorage.isEncryptionAvailable() &&
@@ -144,24 +221,40 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       throw new Error("E_HTTPS_REQUIRED");
     return u.href.replace(/\/$/, "");
   };
+  const makeSetupError = (code, detail, extra = {}) => {
+    const err = new Error(code);
+    err.code = code;
+    if (detail) err.detail = String(detail);
+    Object.assign(err, extra);
+    return err;
+  };
   const request = async (base, route, body, token) => {
-    const r = await fetch(base + route, {
-      method: body ? "POST" : "GET",
-      headers: {
-        ...(token ? { authorization: "Bearer " + token } : {}),
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(15000),
-      redirect: "error",
-    });
-    const j = await r.json();
-    if (!r.ok)
-      throw new Error(
-        /^E_[A-Z_]+$/.test(j?.error?.code)
-          ? j.error.code
-          : "E_CONNECTION_FAILED",
+    let r;
+    try {
+      r = await fetch(base + route, {
+        method: body ? "POST" : "GET",
+        headers: {
+          ...(token ? { authorization: "Bearer " + token } : {}),
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(15000),
+        redirect: "error",
+      });
+    } catch (err) {
+      throw makeSetupError(
+        "E_CONNECTION_FAILED",
+        `Cannot reach ${base}${route}: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j || typeof j !== "object") {
+      const code = /^E_[A-Z_]+$/.test(j?.error?.code) ? j.error.code : "E_CONNECTION_FAILED";
+      const msg = typeof j?.error?.message === "string" && j.error.message
+        ? j.error.message
+        : `HTTP ${r.status} from ${base}${route} (${j ? "unexpected response" : "non-JSON response — check firewall, security group, or reverse proxy"})`;
+      throw makeSetupError(code, msg, { status: r.status });
+    }
     return j;
   };
   const pairing = (code, kind) => ({
@@ -219,11 +312,17 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         const isSse =
           String(req.headers.accept ?? "").includes("text/event-stream") ||
           u.pathname.endsWith("/stream") ||
-          u.pathname === "/api/v1/client/events";
+          u.pathname === "/api/v1/stream" ||
+          u.pathname === "/api/v1/client/events" ||
+          u.pathname === "/api/v1/chief/events";
         const isLargeTransfer =
           u.pathname.startsWith("/api/v1/attachments") ||
           u.pathname.endsWith("/files/raw") ||
           u.pathname.endsWith("/files/chunk");
+        const isLongRest =
+          u.pathname.endsWith("/ask") ||
+          u.pathname.includes("/recheck") ||
+          u.pathname.includes("/provision");
         const headers = { ...req.headers, host: dst.host };
         delete headers.origin;
         delete headers.cookie;
@@ -234,18 +333,31 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           res.socket?.setTimeout?.(0);
           if (isSse) res.socket?.setNoDelay?.(true);
         }
-        const proxy = mod.request(dst, { method: req.method, headers }, (r) => {
+        const agent = isSse ? false : (dst.protocol === "https:" ? restHttpsAgent : restHttpAgent);
+        const proxy = mod.request(dst, { method: req.method, headers, agent }, (r) => {
           res.writeHead(r.statusCode, r.headers);
           if (isSse) res.flushHeaders?.();
+          r.on("aborted", () => { if (!res.writableEnded) res.destroy(); });
+          r.on("error", () => { if (!res.writableEnded) res.destroy(); });
           r.pipe(res);
         });
-        if (isSse || isLargeTransfer) proxy.setTimeout(0);
+        proxy.on("socket", (sock) => {
+          sock.setNoDelay?.(true);
+          sock.setKeepAlive?.(true, 15_000);
+        });
+        if (isSse || isLargeTransfer || isLongRest) {
+          proxy.setTimeout(0);
+        } else {
+          proxy.setTimeout(60_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
+        }
         proxy.on("error", () => {
           if (!res.headersSent) res.writeHead(502);
-          res.end();
+          if (!res.writableEnded) res.end();
         });
         req.on("aborted", () => proxy.destroy());
-        res.on("close", () => proxy.destroy());
+        res.on("close", () => {
+          if (!res.writableEnded) proxy.destroy();
+        });
         req.pipe(proxy);
         return;
       }
@@ -308,6 +420,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         res.end(b);
       });
     });
+    gateway.requestTimeout = 0;
+    gateway.keepAliveTimeout = 65_000;
+    gateway.headersTimeout = 70_000;
     await new Promise((r, j) => {
       gateway.once("error", j);
       gateway.listen(0, "127.0.0.1", r);
@@ -321,9 +436,21 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   const runtimeEntry = () => path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'node_modules', '@anywhereai', 'agents', 'runtime', 'adapter.mjs');
   const dshAvailable = () => fs.existsSync(path.join(path.dirname(runtimeEntry()), 'host.mjs'));
   async function stopManager() {
+    if (dshBotSyncTimer) {
+      clearTimeout(dshBotSyncTimer);
+      dshBotSyncTimer = undefined;
+    }
+    pendingBotNames.clear();
     const owned = dshAdapter; dshAdapter = undefined; dshSignature = undefined;
     await (await getManager()).stop();
     await owned?.dispose();
+  }
+  async function replayCachedMcpSync(manager) {
+    if (data.mode !== "local" || !dshAdapter?.channel || dshAdapter.channel.dead) return;
+    const cachedMcpSync = manager?.getLatestMcpSync?.();
+    if (cachedMcpSync) {
+      await dshAdapter.channel.request("mcp.sync", cachedMcpSync).catch(() => undefined);
+    }
   }
   async function waitOnline(manager) {
     for (let i=0;i<150;i++) {
@@ -381,9 +508,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         "- Required: `--bundle '<BUNDLE_URL>' --print-json`",
         "- HTTPS with custom domain (recommended): `--domain <domain> [--email <email>]` (sets up Caddy automatic Let's Encrypt on ports 80/443)",
         "- No domain options:",
+        "  - Existing Nginx / reverse proxy on port 80: `--behind-nginx [--public-url <url>]` (skips Caddy, keeps Core on `127.0.0.1:<port>`, and writes a ready-to-use Nginx reverse-proxy config to `/etc/anywhereai/nginx-anywhereai.conf`; `install-server.sh` also auto-detects non-Caddy port-80 owners and avoids breaking existing sites).",
         "  - Tailscale Funnel: `--tunnel tailscale --public-url https://<host>.ts.net`",
         "  - Cloudflare Tunnel: `--tunnel cloudflare --public-url https://<host>`",
-        "  - Public-IP quick start (no domain): omit `--domain`. On a public Linux host with TCP 80/443 reachable, `install-server.sh` automatically issues a Let's Encrypt shortlived IP HTTPS certificate (renewed every 6h).",
+        "  - Public-IP quick start (no domain, RECOMMENDED when no domain): omit BOTH `--domain` and `--no-tls` (pass `--public-ip <ip>` if behind cloud 1:1 NAT). On a public Linux host with TCP 80/443 reachable, `install-server.sh` automatically issues a publicly trusted **Let's Encrypt `shortlived` IP HTTPS certificate** (`https://<ip>`, renewed every 6h with `--days 3`) so both desktop and mobile apps can connect directly. If `tlsMode` is `http-local-only`, inspect `tlsError` & firewall (open TCP 80 & 443 in ufw/firewalld and cloud security group) and re-run — **NEVER silently work around failed HTTPS with an `ssh -L` `127.0.0.1` tunnel** (mobile phones cannot reach `127.0.0.1`!). If 80/443 cannot be opened (e.g. unfiled mainland China VPS or NAT), use `--tunnel tailscale`.",
         "  - Container / non-systemd hosts (Docker, cloud devboxes, WSL): natively supported! `install-server.sh` automatically switches from `systemd` to its lightweight background supervisor (`/opt/anywhereai/bin/anywhereai-ctl`). Always tell the user the management command and that container restarts require running `anywhereai-ctl start`.",
         "  - Corporate intranet / private-network hosts: pass `--intranet --advertise-host <reachable-host> [--port <allowed-port>]` (or let auto-detection handle private IPs). This listens directly over intranet HTTP/WebSocket on `0.0.0.0:<port>` with **NO `ssh -L/-D/-R` port forwarding and NO VPN/Tailscale/Cloudflare tunnels** so it never violates corporate security policies. Always inform the user after install about direct intranet HTTP mode, the listening port, management commands, and that mobile apps require trusted HTTPS.",
         "- Idempotent: re-running upgrades an existing installation under `/opt/anywhereai` while preserving `/var/lib/anywhereai/data`.",
@@ -427,8 +555,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         "  2. **HTTP 500 `column \"revoked\" does not exist`**: Older `v0.1.0` core bug triggered whenever any device is online. Fix: upgrade with the latest `install-server.sh` (or replace `WHERE revoked = false` with `WHERE revoked_at IS NULL` in `/opt/anywhereai/current/packages/core/dist/chief/routes.js`, restart `anywhereai-core`, and re-sync Model API from Desktop).",
         "  3. **Expired 1-hour `AA_PAIR_CODE` (`E_PAIRING_INVALID`)**: Older installs left a 1-hour `AA_PAIR_CODE` in `/etc/anywhereai/chief.env` instead of pre-exchanging `/var/lib/anywhereai-chief/node/device-token.json`. Fix: re-run latest `install-server.sh` (auto-provisions durable `device-token.json` and strips `AA_PAIR_CODE`), or exchange a fresh device pairing code into `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai`, `0600`) and restart `anywhereai-chief`.",
         "  4. **Chief `203/EXEC` / `EACCES` (Node under `/root/.nvm` or `/home/...`)**: `anywhereai-chief.service` uses `ProtectHome=true` and runs as `anywhereai-chief`. Fix: re-run latest `install-server.sh` (avoids `/root` & `/home` Node and installs isolated runtime under `/opt/anywhereai/runtime/`).",
-        "  5. **Chief healthy in `awaiting_model` standby**: User only connected local Claude Code / Codex CLI and never saved a Model API. Tell the user to configure a Model API once in Settings › Agents so it encrypt-syncs to server Chief.",
-        "- **Existing Nginx/Caddy occupying 80/443**: Never stop production services without confirmation; if adding an Nginx reverse proxy to `127.0.0.1:<port>`, MUST configure `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `proxy_buffering off`, and `proxy_read_timeout 3600s` (otherwise WebSocket & SSE break).",
+        "  5. **Chief crashes with `dsh: host preparation failed: No usable native binding found for node-addon-require-builtin-linux-*-gnu`**: Older release bundles missed glibc native `optionalDependencies` (or musl hosts lack matching `.node`). Fix: upgrade with latest `install-server.sh` (fixed bundle + isolated self-heal), OR hot-install `node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<ver>` inside a clean `mktemp -d` via `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund` (never run `npm install` directly inside `/opt/anywhereai/current`), copy ONLY that package into `/opt/anywhereai/current/node_modules/`, `chown -R anywhereai:anywhereai`, and restart `anywhereai-chief`.",
+        "  6. **Chief healthy in `awaiting_model` standby**: User only connected local Claude Code / Codex CLI and never saved a Model API. Tell the user to configure a Model API once in Settings › Agents so it encrypt-syncs to server Chief.",
+        "- **Existing Nginx/Caddy occupying 80/443**: Never stop production services without confirmation; pass `--behind-nginx` (writes `/etc/anywhereai/nginx-anywhereai.conf`). When editing an existing Nginx config: (1) back up `nginx.conf` first; (2) NEVER edit blocks via line-by-line `#` commenting (breaks brace nesting) — do whole-block replacement or a separate `conf.d/*.conf`; (3) check & remove stale `/etc/nginx/default.d/anywhereai-acme.conf` or conflicting `location` snippets; (4) `/api/` MUST set `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `X-Forwarded-Proto $scheme`, `X-Forwarded-Host $host`, `proxy_buffering off`, `proxy_read_timeout 3600s`, `client_max_body_size 105m`, plus `= /healthz`; (5) always run `sudo nginx -t` before reload and verify existing services on that host still return HTTP 200.",
+        "- **Connection error triage (`E_CONNECTION_FAILED` vs `E_DEVICE_OFFLINE` vs `E_PAIRING_INVALID`)**: Never spam one-time pairing codes against an unreachable port! Check `curl -i <URL>/healthz` first (`200 {\"ok\":true}`). `E_CONNECTION_FAILED` (502/503/404/timeout) means network/security-group/proxy is broken; `E_DEVICE_OFFLINE` means HTTP `/api/v1/join` already succeeded & consumed the code but WebSocket `/api/v1/link` failed (check Nginx WS `Upgrade`/`Connection` headers); `E_PAIRING_INVALID` means the code was genuinely used/expired or wrong role — mint once via `sudo anywhereai-code` or use `sudo anywhereai-code token`.",
         "- **Low-RAM VPS (<1GB) OOM kills / Vault permissions**: Check `dmesg` / Chief logs for OOM (recommend 1–2GB swap); ensure `/var/lib/anywhereai/data/vault` is `2770 anywhereai:anywhereai` and `/var/lib/anywhereai-chief` is owned by `anywhereai-chief:anywhereai`.",
         "- **User has no `~/.ssh/config` entry**: completely fine — ask for their server IP/hostname, SSH username, port (default 22), and key path (or guide them to use the native password card / Direct SSH panel).",
         "- **Server already installed, user needs a fresh code or token**: run `sudo anywhereai-code` (or `sudo anywhereai-code token --json`) over SSH instead of reinstalling.",
@@ -447,17 +577,108 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       fs.writeFileSync(path.join(skillDir, "SKILL.md"), content, { mode: 0o600 });
     } catch { /* Non-fatal: DSH still boots even if skill write fails. */ }
   }
+  function makeLocalCatalog() {
+    const m = data.model;
+    if (!m?.model) return undefined;
+    const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
+    return {
+      models: modelList.map((id) => ({ id: String(id), name: String(id) })),
+      model: m.model,
+    };
+  }
+  function makeLocalServerBotAgent(dsh, { id, name, model: botModel }) {
+    const effectiveModel = botModel || data.model?.model;
+    const catalog = makeLocalCatalog();
+    return {
+      id,
+      name: name || id,
+      kind: "server-bot",
+      eagerResume: true,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      adapter: dsh.mod.createDshAdapter({
+        channel: dsh.channel,
+        DraftEmitter: dsh.node.DraftEmitter,
+        model: effectiveModel,
+        role: "chief",
+        fixedBotId: id,
+        forkSupported: false,
+        observeVault: (p) => dsh.manager.observeVault(p),
+        ...(catalog ? { catalog } : {}),
+      }),
+    };
+  }
+  function makeLocalBotHostError(dsh, error, fallbackMsg) {
+    const rawCode = typeof error?.code === "string" ? error.code : "";
+    const code = rawCode === "E_CHIEF_TIMEOUT"
+      ? "E_TIMEOUT"
+      : (rawCode === "E_CHIEF_HOST_EXIT" || rawCode === "E_CHIEF_HOST_START")
+        ? "E_AGENT_UNAVAILABLE"
+        : (/^E_[A-Z0-9_]+$/.test(rawCode) ? rawCode : "E_INTERNAL");
+    const msg = error instanceof Error ? error.message : fallbackMsg;
+    const rawDetails = error && typeof error === "object" && error.details && typeof error.details === "object" && !Array.isArray(error.details)
+      ? error.details
+      : undefined;
+    const details = rawDetails ?? (msg === "E_BOT_NAME_TAKEN" ? { reason: "bot_name_taken" } : undefined);
+    if (typeof dsh?.node?.ProtocolError === "function") {
+      return new dsh.node.ProtocolError(code, msg, details);
+    }
+    return Object.assign(new Error(msg), { code, ...(details ? { details } : {}) });
+  }
+  function localBotHost() {
+    if (data.mode !== "local" || !dshAdapter?.channel || dshAdapter.channel.dead) return undefined;
+    return {
+      async delete(input) {
+        const dsh = dshAdapter;
+        if (data.mode !== "local" || !dsh?.channel || dsh.channel.dead) {
+          throw makeLocalBotHostError(dsh, Object.assign(new Error("local chief runtime is not available"), { code: "E_AGENT_UNAVAILABLE" }), "bot delete failed");
+        }
+        try {
+          const r = await dsh.channel.request("bot.delete", { agentId: input.agentId });
+          return { deleted: r?.deleted === true };
+        } catch (error) {
+          throw makeLocalBotHostError(dsh, error, "bot delete failed");
+        }
+      },
+      async create(input) {
+        const dsh = dshAdapter;
+        if (data.mode !== "local" || !dsh?.channel || dsh.channel.dead) {
+          throw makeLocalBotHostError(dsh, Object.assign(new Error("local chief runtime is not available"), { code: "E_AGENT_UNAVAILABLE" }), "bot create failed");
+        }
+        if (typeof input?.name === "string" && input.name !== "") pendingBotNames.add(input.name);
+        try {
+          const r = await dsh.channel.request("bot.create", input);
+          return {
+            agent: makeLocalServerBotAgent(dsh, {
+              id: r.agentId,
+              name: r.name,
+              model: r.model ?? data.model?.model,
+            }),
+          };
+        } catch (error) {
+          throw makeLocalBotHostError(dsh, error, "bot create failed");
+        } finally {
+          if (typeof input?.name === "string") pendingBotNames.delete(input.name);
+        }
+      },
+    };
+  }
   async function makeDshAdapter() {
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
     if (!fs.existsSync(runtimeEntry())) throw new Error('E_DSH_RUNTIME_MISSING');
     const manager = await getManager(), locations = manager.storage.resolve(), m = data.model;
     const signature = JSON.stringify([m.protocol,m.url,m.model,m.models ?? [],data.mode,locations.home.path,locations.vault.path,target]);
     if (dshAdapter && !dshAdapter.channel?.dead && dshSignature === signature) return dshAdapter;
+    if (dshBotSyncTimer) {
+      clearTimeout(dshBotSyncTimer);
+      dshBotSyncTimer = undefined;
+    }
+    pendingBotNames.clear();
     await dshAdapter?.dispose();
-    const [mod, ipc, node] = await Promise.all([
+    const [mod, ipc, node, botHostMod] = await Promise.all([
       import(pathToFileURL(runtimeEntry()).href),
       import(pathToFileURL(path.join(path.dirname(runtimeEntry()), 'channel.mjs')).href),
       loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged)),
+      import(pathToFileURL(path.join(path.dirname(runtimeEntry()), 'bot-host.mjs')).href),
     ]);
     const root = path.join(locations.home.path, 'dsh-runtime'), isolatedHome = path.join(root, 'home'), dshHome = path.join(root, 'dsh');
     for (const d of [root, isolatedHome, dshHome, locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
@@ -469,12 +690,51 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
     child.stdout.on('data',()=>{}); child.stderr.on('data',()=>{});
-    const channel = new ipc.HostChannel(child, { onExit: () => { if (dshAdapter?.channel === channel) void stopManager().catch(()=>{}); }, onMessage: (m) => { if (m && m.type === 'dsh-web' && typeof m.url === 'string') dshWebUrl = m.url } });
-    dshAdapter = mod.createDshAdapter({channel,DraftEmitter:node.DraftEmitter,model:m.model,role:data.mode==='local'?'chief':'agent',forkSupported:data.mode!=='local',observeVault:p=>manager.observeVault(p)});
+    const channel = new ipc.HostChannel(child, { onExit: () => { if (dshAdapter?.channel === channel) void stopManager().catch(()=>{}); }, onMessage: (msg) => { if (msg && msg.type === 'dsh-web' && typeof msg.url === 'string') dshWebUrl = msg.url } });
+    const catalog = makeLocalCatalog();
+    dshAdapter = mod.createDshAdapter({channel,DraftEmitter:node.DraftEmitter,model:m.model,role:data.mode==='local'?'chief':'agent',forkSupported:data.mode!=='local',observeVault:p=>manager.observeVault(p),...(catalog?{catalog}:{})});
     dshAdapter.channel = channel;
     dshAdapter.mod = mod;
     dshAdapter.node = node;
     dshAdapter.manager = manager;
+    dshAdapter.botHostMod = botHostMod;
+    dshAdapter.providerName = 'user-configured';
+    dshAdapter.syncReady = false;
+    let pendingRuntimeBots;
+    const applyRuntimeBots = (bots) => {
+      if (data.mode !== 'local' || dshAdapter?.channel !== channel || !dshAdapter.syncReady) return;
+      if (!currentAdapters.some((a) => a.id === 'dsh' && a.adapter === dshAdapter)) return;
+      const dsh = dshAdapter;
+      const list = botHostMod.botList(bots);
+      const visible = pendingBotNames.size === 0 ? list : list.filter((bot) => !pendingBotNames.has(bot.name));
+      let changed = botHostMod.runBotAgentSync({
+        agents: currentAdapters,
+        bots: visible,
+        addAgent: (spec) => makeLocalServerBotAgent(dsh, {
+          id: spec.id,
+          name: spec.name,
+          model: spec.model ? (botHostMod.bareModel(dsh.providerName || 'user-configured', spec.model) ?? data.model?.model) : data.model?.model,
+        }),
+        renameAgent: (agent, name) => { agent.name = name; },
+      });
+      if (botHostMod.removeMissingBotAgents({ agents: currentAdapters, bots: visible })) changed = true;
+      if (changed) {
+        void manager.refreshAgents?.().catch(() => undefined);
+      }
+    };
+    if (data.mode === 'local') {
+      channel.onMessage((msg) => {
+        if (msg?.type !== 'runtime-state') return;
+        pendingRuntimeBots = msg.state?.bots ?? [];
+        if (dshAdapter?.channel !== channel || !dshAdapter.syncReady) return;
+        if (dshBotSyncTimer) return;
+        dshBotSyncTimer = setTimeout(() => {
+          dshBotSyncTimer = undefined;
+          applyRuntimeBots(pendingRuntimeBots);
+        }, 250);
+        dshBotSyncTimer.unref?.();
+      });
+    }
     dshSignature = signature;
     return dshAdapter;
   }
@@ -490,7 +750,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       }
       if (core) {
         target = data.target;
-        if (data.model && !dshAdapter) { currentAdapters = await adapters(); const manager = await getManager(); await manager.start(); await waitOnline(manager); }
+        if (data.model && !dshAdapter) {
+          await stopManager();
+          currentAdapters = await adapters();
+          const manager = await getManager();
+          await manager.start();
+          await waitOnline(manager);
+          await replayCachedMcpSync(manager);
+        }
         return { hub: hub(), deviceId: data.device?.deviceId };
       }
       const root = app.isPackaged
@@ -536,6 +803,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       data.mode = "local";
       await stopManager();
       managerEnv.AA_HUB_URL = wsUrl(target);
+      let adoptedDevice;
       if (!data.device) {
         // Pair this computer once via /join so local mode creates ONE device row (with both device + full UI client tokens).
         const c = await request(target, "/api/v1/pairing", { role: "device", scope: "full" }, data.adminToken);
@@ -547,9 +815,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           appVersion: app.getVersion(),
         });
         data.clientToken = joined.clientToken;
-        data.device = { deviceId: joined.deviceId };
+        adoptedDevice = { hubUrl: wsUrl(target), deviceId: joined.deviceId, deviceToken: joined.deviceToken };
+        data.device = adoptedDevice;
         save();
-        await manager.adoptDevice({ hubUrl: wsUrl(target), deviceId: joined.deviceId, deviceToken: joined.deviceToken });
       }
       if (!data.clientToken) {
         const c = await request(target, "/api/v1/pairing", { role: "client", scope: "full" }, data.adminToken);
@@ -562,8 +830,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       save();
       await syncDigestGateway();
       if (data.model) currentAdapters = await adapters();
+      if (adoptedDevice) {
+        await manager.adoptDevice(adoptedDevice);
+      }
       await manager.start();
       await waitOnline(manager);
+      await replayCachedMcpSync(manager);
       void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
       return { hub: hub(), deviceId: data.device?.deviceId };
     })().finally(() => {
@@ -572,6 +844,120 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     return starting;
   }
   const managerEnv = { ...process.env };
+  /**
+   * Best-effort cleanup after pairing/re-pairing this desktop to a remote Hub:
+   * - Revokes the previous `deviceId` owned by this same desktop on the same Hub host.
+   * - Revokes any offline non-revoked duplicate registration carrying this physical machine's hashed
+   *   `machineFingerprint` (never touches SSH relays, online devices, or the server's built-in Super Agent).
+   */
+  async function revokeSupersededDevices(baseUrl, token, { keepDeviceId, prevDeviceId, prevTarget, prevMode } = {}) {
+    if (!baseUrl || !token || !keepDeviceId) return [];
+    const fp = getMachineFingerprint();
+    const toRevoke = new Set();
+    const prevMatchesSameServer =
+      prevMode === "remote" &&
+      typeof prevDeviceId === "string" &&
+      prevDeviceId &&
+      prevDeviceId !== keepDeviceId &&
+      sameServerHost(prevTarget, baseUrl);
+    if (prevMatchesSameServer) {
+      toRevoke.add(prevDeviceId);
+    }
+    try {
+      const res = await request(baseUrl, "/api/v1/devices", null, token);
+      const list = Array.isArray(res?.devices) ? res.devices : [];
+      const isProtected = (d) =>
+        Boolean(d?.meta?.transport === "ssh-relay") ||
+        (Array.isArray(d?.agents) && d.agents.some((a) => a && a.kind === "super"));
+      for (const d of list) {
+        if (!d || typeof d.id !== "string" || d.id === keepDeviceId) continue;
+        if (d.revoked === true) {
+          toRevoke.delete(d.id);
+          continue;
+        }
+        if (isProtected(d)) {
+          toRevoke.delete(d.id);
+          continue;
+        }
+        if (fp && d.online !== true && d.meta?.machineFingerprint === fp) {
+          toRevoke.add(d.id);
+        }
+      }
+    } catch {
+      // Keep explicit prevDeviceId cleanup best-effort even if /devices listing fails.
+    }
+    const revoked = [];
+    for (const id of toRevoke) {
+      if (!id || id === keepDeviceId) continue;
+      const ok = await request(baseUrl, `/api/v1/devices/${encodeURIComponent(id)}/revoke`, {}, token)
+        .then(() => true)
+        .catch(() => false);
+      if (ok) revoked.push(id);
+    }
+    return revoked;
+  }
+  /**
+   * Reuse an already-valid remote pairing when this desktop is already connected to the same Hub host
+   * (e.g. Setup Agent retrying `connect_client_and_sync` after fixing Chief or upgrading the server).
+   * Returns `{ hub, deviceId, reused: true }` if valid, or `null` if a fresh pairing is required.
+   */
+  async function reuseConnectedRemote(input) {
+    load();
+    const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
+    const existingDeviceId = data.device?.deviceId;
+    const existingDeviceToken = data.device?.deviceToken;
+    const existingClientToken = data.clientToken;
+    if (
+      data.mode !== "remote" ||
+      !existingDeviceId ||
+      !existingDeviceToken ||
+      !existingClientToken ||
+      !sameServerHost(data.target, url)
+    ) {
+      return null;
+    }
+    let res;
+    try {
+      res = await request(url, "/api/v1/devices", null, existingClientToken);
+    } catch {
+      return null;
+    }
+    const list = Array.isArray(res?.devices) ? res.devices : [];
+    const mine = list.find((d) => d && d.id === existingDeviceId && d.revoked !== true);
+    if (!mine) return null;
+
+    await startGateway();
+    const urlChanged = data.target !== url;
+    const hadLegacyDsh = Array.isArray(data.agentIds) && data.agentIds.includes("dsh");
+    if (urlChanged || hadLegacyDsh) {
+      data.target = url;
+      if (hadLegacyDsh) data.agentIds = stripBuiltinDsh(data.agentIds);
+      save();
+    }
+    target = url;
+    managerEnv.AA_HUB_URL = wsUrl(url);
+    const manager = await getManager();
+    const st = manager.status?.();
+    if (urlChanged || hadLegacyDsh || st?.state !== "online") {
+      await stopManager();
+      currentAdapters = await adapters();
+      if (urlChanged) {
+        await manager.adoptDevice({ hubUrl: wsUrl(url), deviceId: existingDeviceId, deviceToken: existingDeviceToken });
+      }
+      await manager.start();
+      try {
+        await waitOnline(manager);
+      } catch (err) {
+        const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_DEVICE_OFFLINE");
+        throw makeSetupError(
+          code,
+          `Existing device pairing is valid (deviceId=${existingDeviceId}), but the WebSocket link (${wsUrl(url)}) did not come online. If behind nginx/proxy, verify proxy_http_version 1.1 + Upgrade + Connection "upgrade" headers.`,
+        );
+      }
+    }
+    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    return { hub: hub(), deviceId: existingDeviceId, reused: true };
+  }
   async function remote(input) {
     load();
     const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
@@ -584,6 +970,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       { session: "ui", items: [{ path: "system/home", body: null }] },
       input.clientToken,
     );
+    const prevMode = data.mode,
+      prevTarget = data.target,
+      prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
     await stopManager();
     if (core) {
@@ -597,12 +986,21 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     data.mode = "remote";
     data.target = url;
     data.clientToken = input.clientToken;
+    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+      data.agentIds = stripBuiltinDsh(data.agentIds);
+    }
     save();
     target = url;
     managerEnv.AA_HUB_URL = wsUrl(url);
-    if (data.model) currentAdapters = await adapters();
+    currentAdapters = await adapters();
     if (input.pairingCode) {
-      await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
+      const paired = await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
+      await revokeSupersededDevices(url, input.clientToken, {
+        keepDeviceId: paired?.deviceId || data.device?.deviceId,
+        prevDeviceId,
+        prevTarget,
+        prevMode,
+      });
       await manager.start();
       await waitOnline(manager);
       void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
@@ -623,21 +1021,81 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const url = validateUrl(input?.url, { allowInsecureHttp: input?.allowInsecureHttp === true });
     const code = String(input?.code ?? "").trim();
     if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) throw new Error("E_VALIDATION");
-    const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-    const response = await fetch(url + "/api/v1/join", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        code,
-        deviceName: (input.deviceName ? String(input.deviceName) : require("node:os").hostname()).slice(0, 120),
-        platform,
-        appVersion: app.getVersion(),
-      }),
-    });
-    const body = await response.json().catch(() => null);
-    if (!response.ok || !body || body.role !== "device" || typeof body.deviceToken !== "string" || typeof body.clientToken !== "string") {
-      throw new Error(body && body.error && body.error.code ? body.error.code : "E_PAIRING_INVALID");
+
+    // Read-only reachability preflight BEFORE consuming the one-time pairing code:
+    // prevents blocked ports / HTTP 502 / nginx misconfigs from wasting codes or masquerading as E_PAIRING_INVALID.
+    let healthRes;
+    try {
+      healthRes = await fetch(url + "/healthz", {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(10000),
+        redirect: "error",
+      });
+    } catch (err) {
+      throw makeSetupError(
+        "E_CONNECTION_FAILED",
+        `Cannot reach ${url}/healthz: ${err instanceof Error ? err.message : String(err)} (check server port, cloud security group, or reverse proxy before retrying)`,
+      );
     }
+    const healthBody = await healthRes.json().catch(() => null);
+    if (!healthRes.ok || !healthBody || healthBody.ok !== true) {
+      throw makeSetupError(
+        "E_CONNECTION_FAILED",
+        `HTTP ${healthRes.status} from ${url}/healthz (expected AnywhereAI Core {"ok":true} — port may be blocked by cloud security group or reverse proxy is misconfigured; pairing code was NOT consumed)`,
+        { status: healthRes.status },
+      );
+    }
+
+    const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+    let response;
+    try {
+      response = await fetch(url + "/api/v1/join", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          code,
+          deviceName: (input.deviceName ? String(input.deviceName) : require("node:os").hostname()).slice(0, 120),
+          platform,
+          appVersion: app.getVersion(),
+        }),
+        signal: AbortSignal.timeout(15000),
+        redirect: "error",
+      });
+    } catch (err) {
+      throw makeSetupError(
+        "E_CONNECTION_FAILED",
+        `Network error calling ${url}/api/v1/join: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      if (body && body.error && typeof body.error.code === "string" && /^E_[A-Z_]+$/.test(body.error.code)) {
+        throw makeSetupError(body.error.code, body.error.message || body.error.code, { status: response.status });
+      }
+      if (response.status >= 500 || response.status === 404 || !body) {
+        throw makeSetupError(
+          "E_CONNECTION_FAILED",
+          `HTTP ${response.status} from ${url}/api/v1/join (non-JSON or upstream gateway error — check reverse proxy / firewall)`,
+          { status: response.status },
+        );
+      }
+      throw makeSetupError("E_PAIRING_INVALID", `HTTP ${response.status} pairing rejected`, { status: response.status });
+    }
+    if (!body || typeof body.deviceToken !== "string") {
+      throw makeSetupError("E_CONNECTION_FAILED", `Unexpected JSON payload from ${url}/api/v1/join`, { status: response.status });
+    }
+    if (body.role !== "device" || typeof body.clientToken !== "string") {
+      throw makeSetupError(
+        "E_PAIRING_INVALID",
+        body.role === "client"
+          ? "This is a mobile (client) code; desktop pairing requires a device code (mint via `sudo anywhereai-code desktop`)."
+          : "Pairing code did not return desktop device + client tokens.",
+      );
+    }
+    const prevMode = data.mode,
+      prevTarget = data.target,
+      prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
     await stopManager();
     if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
@@ -645,14 +1103,31 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     data.mode = "remote";
     data.target = url;
     data.clientToken = body.clientToken;
-    data.device = { deviceId: body.deviceId };
+    data.device = { deviceId: body.deviceId, deviceToken: body.deviceToken, hubUrl: wsUrl(url) };
+    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+      data.agentIds = stripBuiltinDsh(data.agentIds);
+    }
     save();
     target = url;
     managerEnv.AA_HUB_URL = wsUrl(url);
-    if (data.model) currentAdapters = await adapters();
+    currentAdapters = await adapters();
     await manager.adoptDevice({ hubUrl: wsUrl(url), deviceId: body.deviceId, deviceToken: body.deviceToken });
+    await revokeSupersededDevices(url, body.clientToken, {
+      keepDeviceId: body.deviceId,
+      prevDeviceId,
+      prevTarget,
+      prevMode,
+    });
     await manager.start();
-    await waitOnline(manager);
+    try {
+      await waitOnline(manager);
+    } catch (err) {
+      const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_DEVICE_OFFLINE");
+      throw makeSetupError(
+        code,
+        `HTTP pairing succeeded (deviceId=${body.deviceId}; credentials saved — do NOT retry the consumed code), but the WebSocket link (${wsUrl(url)}) did not come online. If behind nginx/proxy, verify proxy_http_version 1.1 + Upgrade + Connection "upgrade" headers.`,
+      );
+    }
     void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
     void syncModelToServer().catch(() => undefined);
     return { hub: hub(), deviceId: body.deviceId };
@@ -769,6 +1244,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await startGateway();
       if (data.mode === "local") await local();
       else if (data.mode === "remote") {
+        if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+          data.agentIds = stripBuiltinDsh(data.agentIds);
+          save();
+        }
         target = data.target;
         managerEnv.AA_HUB_URL = wsUrl(target);
         if (data.device) {
@@ -788,9 +1267,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         }
       }
       if (data.clientToken) {
-        data.browser = { ...data.browser, "aa.hub": JSON.stringify(hub()) };
-        save();
-        notifySecretsChanged();
+        const nextHubJson = JSON.stringify(hub());
+        if (data.browser?.["aa.hub"] !== nextHubJson) {
+          data.browser = { ...data.browser, "aa.hub": nextHubJson };
+          save();
+          notifySecretsChanged();
+        }
       }
       return {
         mode: data.mode,
@@ -879,8 +1361,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       ...(a.interop ? { interop: a.interop } : {}),
       ...(a.version ? { version: a.version } : {}),
     }));
+    // Bundled DSH is AnywhereAI's built-in Super Agent runtime (auto-hosted on the remote server as
+    // `anywhereai-chief`, or automatically enabled as `Anywhere` in Local Edition) — never expose it
+    // as a selectable local CLI/device agent.
     return [
-      { id: "dsh", name: "DSH", installed: dshAvailable(), version: "0.2.2-rc.1", selected:(data.agentIds??[]).includes('dsh'), readiness:data.model?'ready':'needs_login', configured:!!data.model },
       ...cli,
       ...acpCards,
     ];
@@ -947,7 +1431,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         if (m) return m[1].replace(/^\$HOME/, home).replace(/^~/, home);
       }
     } catch { /* binary or unreadable: fall through */ }
-    if (fs.existsSync(path.join(home, ".codex-gw", "config.toml"))) return path.join(home, ".codex-gw");
+    if (fs.existsSync(path.join(home, ".codex-gw", "config.toml")) || fs.existsSync(path.join(home, ".codex-gw", "sessions"))) return path.join(home, ".codex-gw");
     return path.join(home, ".codex");
   }
   /** True for a user-owned entrypoint (wrapper script / PATH binary), false for a binary inside a vendor .app bundle. */
@@ -975,62 +1459,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   }
   async function listModels(i) {
     if (!i || !["anthropic", "openai"].includes(i.protocol)) throw new Error("E_VALIDATION");
-    const url = validateUrl(i.url);
+    const cleaned = normalizeGatewayBaseUrl(i.url);
+    const url = validateUrl(cleaned);
     load();
     const rawKey = typeof i.key === "string" ? i.key.trim() : "";
-    const key = rawKey || (data.model && data.model.url === url && data.model.key ? data.model.key : "");
+    const savedUrl = data.model?.url ? normalizeGatewayBaseUrl(data.model.url) : "";
+    const key = rawKey || (data.model && savedUrl === url && data.model.key ? data.model.key : "");
     if (!key || key.length < 8 || key.length > 512) throw new Error("E_MODEL_AUTH");
-    const anthropic = i.protocol === "anthropic";
-    const bare = url.replace(/\/+$/, "");
-    const stripped = bare.replace(/\/(anthropic|openai|v1)$/i, "");
-    const candidates = [...new Set(
-      anthropic
-        ? [`${bare}/v1/models`, `${bare}/models`, ...(stripped !== bare ? [`${stripped}/v1/models`, `${stripped}/models`] : [])]
-        : [`${bare}/models`, `${bare}/v1/models`, ...(stripped !== bare ? [`${stripped}/v1/models`, `${stripped}/models`] : [])],
-    )];
-    let sawAuth = false;
-    let sawReachable = false;
-    for (const endpoint of candidates) {
-      let r;
-      try {
-        r = await fetch(endpoint, {
-          method: "GET",
-          headers: {
-            accept: "application/json",
-            ...(anthropic
-              ? { "x-api-key": key, "anthropic-version": "2023-06-01", authorization: "Bearer " + key }
-              : { authorization: "Bearer " + key }),
-          },
-          redirect: "error",
-          signal: AbortSignal.timeout(10000),
-        });
-      } catch { continue; }
-      sawReachable = true;
-      if (r.status === 401 || r.status === 403) { sawAuth = true; await r.body?.cancel(); continue; }
-      if (!r.ok) { await r.body?.cancel(); continue; }
-      let body;
-      try { body = await r.json(); } catch { continue; }
-      const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null;
-      if (!rows) continue;
-      const seen = new Set();
-      const models = [];
-      for (const item of rows) {
-        const id = typeof item === "string" ? item.trim() : typeof item?.id === "string" ? item.id.trim() : "";
-        if (!id || id.length > 200 || seen.has(id)) continue;
-        seen.add(id);
-        const name = typeof item?.display_name === "string" && item.display_name.trim()
-          ? item.display_name.trim()
-          : typeof item?.name === "string" && item.name.trim()
-            ? item.name.trim()
-            : undefined;
-        models.push({ id, ...(name && name !== id ? { name } : {}) });
-        if (models.length >= 200) break;
-      }
-      if (models.length > 0) return { models, source: "gateway" };
-    }
-    if (sawAuth) throw new Error("E_MODEL_AUTH");
-    if (!sawReachable) throw new Error("E_MODEL_UNREACHABLE");
-    throw new Error("E_MODELS_UNSUPPORTED");
+    const res = await listGatewayModels({
+      protocol: i.protocol,
+      url,
+      key,
+    });
+    return { models: res.models, source: res.source };
   }
   async function syncDigestGateway() {
     load();
@@ -1145,8 +1586,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function configureModel(i) {
     load();
     const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
-    const url = i ? validateUrl(i.url) : "";
-    const effectiveKey = rawKey || (data.model && data.model.url === url && data.model.key ? data.model.key : "");
+    const url = i ? validateUrl(normalizeGatewayBaseUrl(i.url)) : "";
+    const savedPrevUrl = data.model?.url ? normalizeGatewayBaseUrl(data.model.url) : "";
+    const effectiveKey = rawKey || (data.model && savedPrevUrl === url && data.model.key ? data.model.key : "");
     const rawModels = Array.isArray(i?.models)
       ? [...new Set(i.models.map((m) => (typeof m === "string" ? m.trim() : "")).filter((m) => m && m.length <= 200))]
       : [];
@@ -1162,107 +1604,32 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       throw new Error("E_VALIDATION");
     const models = [primaryModel, ...rawModels.filter((m) => m !== primaryModel)].slice(0, 64);
     const started = Date.now();
-    const anthropic = i.protocol === "anthropic";
-    const bareUrl = url.replace(/\/+$/, "");
-
-    let verifiedWireApi = anthropic ? "anthropic-messages" : "openai-completions";
-    if (anthropic) {
-      const endpoint = bareUrl.endsWith("/v1") ? `${bareUrl}/messages` : `${bareUrl}/v1/messages`;
-      let r;
-      try {
-        r = await fetch(endpoint, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-api-key": effectiveKey,
-            "anthropic-version": "2023-06-01",
-          },
-          body: JSON.stringify({
-            model: primaryModel,
-            max_tokens: 8,
-            messages: [{ role: "user", content: "Reply OK" }],
-          }),
-          redirect: "error",
-          signal: AbortSignal.timeout(15000),
-        });
-      } catch {
-        throw new Error("E_MODEL_UNREACHABLE");
-      }
-      if (!r.ok) {
-        await r.body?.cancel();
-        throw new Error(r.status === 401 || r.status === 403 ? "E_MODEL_AUTH" : "E_MODEL_REJECTED");
-      }
-      const j = await r.json();
-      if (!Array.isArray(j?.content)) throw new Error("E_MODEL_RESPONSE");
-    } else {
-      // OpenAI & OpenAI-compatible gateways (DeepSeek, OpenRouter, SiliconFlow, Qwen, Moonshot, Ollama, etc.):
-      // Try /chat/completions first for third-party gateways and /responses first for api.openai.com, with automatic fallback.
-      const preferResponses = /^https:\/\/api\.openai\.com(\/|$)/i.test(bareUrl);
-      const attempts = preferResponses
-        ? [
-            { wireApi: "openai-responses", path: "/responses", body: { model: primaryModel, input: "Reply OK", max_output_tokens: 16 }, ok: (j) => j?.object === "response" || Array.isArray(j?.output) },
-            { wireApi: "openai-completions", path: "/chat/completions", body: { model: primaryModel, max_tokens: 8, messages: [{ role: "user", content: "Reply OK" }] }, ok: (j) => Array.isArray(j?.choices) },
-          ]
-        : [
-            { wireApi: "openai-completions", path: "/chat/completions", body: { model: primaryModel, max_tokens: 8, messages: [{ role: "user", content: "Reply OK" }] }, ok: (j) => Array.isArray(j?.choices) },
-            { wireApi: "openai-responses", path: "/responses", body: { model: primaryModel, input: "Reply OK", max_output_tokens: 16 }, ok: (j) => j?.object === "response" || Array.isArray(j?.output) },
-          ];
-      let lastErr = "E_MODEL_REJECTED";
-      let passed = false;
-      for (const att of attempts) {
-        const endpoint = `${bareUrl}${att.path}`;
-        let r;
-        try {
-          r = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: "Bearer " + effectiveKey,
-            },
-            body: JSON.stringify(att.body),
-            redirect: "error",
-            signal: AbortSignal.timeout(15000),
-          });
-        } catch {
-          lastErr = "E_MODEL_UNREACHABLE";
-          continue;
-        }
-        if (r.status === 401 || r.status === 403) {
-          await r.body?.cancel();
-          throw new Error("E_MODEL_AUTH");
-        }
-        if (!r.ok) {
-          await r.body?.cancel();
-          lastErr = "E_MODEL_REJECTED";
-          continue;
-        }
-        let j;
-        try { j = await r.json(); } catch { lastErr = "E_MODEL_RESPONSE"; continue; }
-        if (att.ok(j)) {
-          verifiedWireApi = att.wireApi;
-          passed = true;
-          break;
-        }
-        lastErr = "E_MODEL_RESPONSE";
-      }
-      if (!passed) throw new Error(lastErr);
-    }
+    const verified = await verifyGatewayModel({
+      protocol: i.protocol,
+      url,
+      key: effectiveKey,
+      model: primaryModel,
+    });
+    const verifiedWireApi = verified.wireApi;
+    const savedUrl = verified.effectiveUrl ? validateUrl(verified.effectiveUrl) : url;
 
     load();
-    data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url, key: effectiveKey, model: primaryModel, models };
+    data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url: savedUrl, key: effectiveKey, model: primaryModel, models };
     dshSignature = undefined;
+    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+      data.agentIds = stripBuiltinDsh(data.agentIds);
+    }
     save();
-    data.agentIds = [...new Set(['dsh', ...(data.agentIds ?? [])])]; save();
     if (!data.mode) {
       if (i?.skipAutoLocal !== true) {
         await startGateway();
         await local();
       }
     } else {
-      const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); }
+      const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); await replayCachedMcpSync(manager); }
       await syncModelToServer();
     }
-    return { latencyMs: Date.now() - started, models, wireApi: verifiedWireApi };
+    return { latencyMs: Date.now() - started, models, wireApi: verifiedWireApi, url: savedUrl };
   }
   async function adapters() {
     load();
@@ -1275,26 +1642,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await mod.refreshSearchDirs().catch(() => undefined);
     }
     const result = [];
-    for (const id of data.agentIds ?? []) {
-      if (id === 'dsh') {
-        if (!data.model) continue;
-        const dsh = await makeDshAdapter();
-        result.push({ id: 'dsh', name: data.mode === 'local' ? 'Anywhere' : 'DSH', kind: data.mode === 'local' ? 'super' : 'cli', model: data.model.model, eagerResume: true, adapter: dsh });
-        if (data.mode === 'local' && dsh.channel) {
-          const ready = await dsh.channel.ready.catch(() => null);
-          for (const b of Array.isArray(ready?.bots) ? ready.bots : []) {
-            if (!b?.id || b.name === 'Chief' || b.role !== 'AnywhereAI Bot') continue;
-            result.push({
-              id: b.id,
-              name: b.name || b.id,
-              kind: 'server-bot',
-              model: b.model || data.model.model,
-              adapter: dsh.mod.createDshAdapter({ channel: dsh.channel, DraftEmitter: dsh.node.DraftEmitter, model: b.model || data.model.model, role: 'chief', fixedBotId: b.id, forkSupported: false, observeVault: p => dsh.manager.observeVault(p) }),
-            });
-          }
+    // Built-in Super Agent (DSH): ONLY runs locally inside the desktop node in Local Edition.
+    // In Remote Server mode, the server's `anywhereai-chief` already provides the built-in Super Agent;
+    // advertising a second local bundled `dsh` as a device CLI agent duplicates the platform agent.
+    if (data.mode === "local" && data.model && target && dshAvailable()) {
+      const dsh = await makeDshAdapter();
+      result.push({ id: "dsh", name: "Anywhere", kind: "super", model: data.model.model, eagerResume: true, adapter: dsh });
+      if (dsh.channel) {
+        const ready = await dsh.channel.ready.catch(() => null);
+        const providerName = typeof ready?.provider === "string" && ready.provider ? ready.provider : "user-configured";
+        dsh.providerName = providerName;
+        for (const b of Array.isArray(ready?.bots) ? ready.bots : []) {
+          if (!b?.id || b.name === "Chief" || b.role !== "AnywhereAI Bot") continue;
+          const bare = dsh.botHostMod?.bareModel
+            ? (dsh.botHostMod.bareModel(providerName, b.model) ?? data.model.model)
+            : (b.model || data.model.model);
+          result.push(makeLocalServerBotAgent(dsh, { id: b.id, name: b.name || b.id, model: bare }));
         }
-        continue;
+        dsh.syncReady = true;
       }
+    }
+    for (const id of data.agentIds ?? []) {
+      if (id === "dsh") continue;
       // Generic ACP dialect agents (22+ built-in dialects + user-defined custom ACP agents).
       const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
       const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs) : undefined;
@@ -1394,21 +1763,20 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     load();
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
     const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
-    const allowed = (id) => ["claude", "codex", "dsh"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
-    if (
-      !i ||
-      !Array.isArray(i.ids) ||
-      i.ids.some((id) => !allowed(id))
-    )
-      throw new Error("E_VALIDATION");
+    const allowed = (id) => ["claude", "codex"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
+    if (!i || !Array.isArray(i.ids)) throw new Error("E_VALIDATION");
+    // Silently drop legacy `'dsh'` selections persisted by earlier builds: DSH is the platform's
+    // built-in Super Agent, never a user-selected local CLI agent.
+    const requestedIds = [...new Set(i.ids.filter((id) => id !== "dsh"))];
+    if (requestedIds.some((id) => !allowed(id))) throw new Error("E_VALIDATION");
     const scans = await scanAgents();
-    if (i.ids.some((id) => !scans.find((s) => s.id === id && s.installed)))
+    if (requestedIds.some((id) => !scans.find((s) => s.id === id && s.installed)))
       throw new Error("E_AGENT_UNAVAILABLE");
     const prevIds = Array.isArray(data.agentIds) ? [...data.agentIds] : [];
-    data.agentIds = [...new Set(data.model ? ['dsh', ...i.ids] : i.ids)];
-    const removedIds = prevIds.filter((id) => id !== 'dsh' && !data.agentIds.includes(id));
+    data.agentIds = requestedIds;
+    const removedIds = prevIds.filter((id) => id !== "dsh" && !data.agentIds.includes(id));
     data.nativeAgents ??= {};
-    for (const id of i.ids.filter(id => id === 'claude' || id === 'codex')) {
+    for (const id of requestedIds.filter(id => id === 'claude' || id === 'codex')) {
       const native = nativeAgentConfig(app.getPath('home'), id);
       if (native.ready) data.nativeAgents[id] = native;
     }
@@ -1419,19 +1787,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       try { manager.resetDiscoveryAgent?.(removedId); } catch {}
     }
     currentAdapters = await adapters();
-    if (data.device) { await manager.start(); await waitOnline(manager); }
+    if (data.device) { await manager.start(); await waitOnline(manager); await replayCachedMcpSync(manager); }
     else if (data.mode === "remote") throw new Error("E_PAIRING_REQUIRED");
     return manager.status();
   }
   /**
    * 取消接入一个本机 Agent（Claude Code / Codex / 任意 ACP Agent）：把它从本机 Agent 列表移除，停掉设备节点后带着新的声明重启。
    * 设备重连时 hello 不再声明该 Agent，平台侧随之消失；已存在的会话保留（历史仍在本地/中枢）。
-   * DSH 是 App 自带的配置助手宿主，不允许移除（E_VALIDATION）。
+   * 本地版的内置总管（dsh）不允许移除（E_VALIDATION）。
    */
   async function disconnectAgent(input) {
     const id = typeof input?.id === "string" ? input.id.trim() : "";
-    if (!id || id === "dsh") throw new Error("E_VALIDATION");
     load();
+    if (!id || (id === "dsh" && data.mode === "local")) throw new Error("E_VALIDATION");
     if (!(data.agentIds ?? []).includes(id)) throw new Error("E_NOT_CONNECTED");
     data.agentIds = (data.agentIds ?? []).filter((entry) => entry !== id);
     if (data.nativeAgents) delete data.nativeAgents[id];
@@ -1443,6 +1811,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (data.device) {
       await manager.start();
       await waitOnline(manager);
+      await replayCachedMcpSync(manager);
       return { status: manager.status(), agents: await scanAgents() };
     }
     return { status: undefined, agents: await scanAgents() };
@@ -1481,6 +1850,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       if (data.device) {
         await manager.start();
         await waitOnline(manager);
+        await replayCachedMcpSync(manager);
       }
     }
     return { customAcpAgents: data.customAcpAgents, agents: await scanAgents() };
@@ -1499,7 +1869,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       codexDesktop: codexDesktopHome,
       antigravityDesktop: antigravityDesktopHome,
       homeDir: home,
-      autoSync: data.interop?.autoSync !== false,
+      autoSync: data.interop?.autoSync === true,
       mirrorCodexToDesktop: data.interop?.mirrorCodexToDesktop !== false,
     };
   }
@@ -1521,15 +1891,17 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function setInteropPrefs(input) {
     load();
     data.interop = {
-      autoSync: typeof input?.autoSync === "boolean" ? input.autoSync : (data.interop?.autoSync !== false),
+      autoSync: typeof input?.autoSync === "boolean" ? input.autoSync : (data.interop?.autoSync === true),
       mirrorCodexToDesktop: typeof input?.mirrorCodexToDesktop === "boolean" ? input.mirrorCodexToDesktop : (data.interop?.mirrorCodexToDesktop !== false),
     };
     save();
     if (data.device) {
       const manager = await getManager();
       await stopManager();
+      currentAdapters = await adapters();
       await manager.start();
       await waitOnline(manager);
+      await replayCachedMcpSync(manager);
     }
     return getInteropPrefs();
   }
@@ -1624,11 +1996,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (!data.device) throw new Error('E_PAIRING_REQUIRED');
     const manager = await getManager();
     const locations = manager.storage.resolve();
-    ensureServerSetupSkill(path.join(locations.home.path, 'dsh-runtime', 'dsh'));
-    if (!(data.agentIds ?? []).includes('dsh')) await enableAgents({ ids: ['dsh', ...(data.agentIds ?? [])] });
-    await waitOnline(manager);
-    const list = await request(target, '/api/v1/sessions', null, data.clientToken);
     const wantTitle = serverSetup ? 'Server setup assistant (DSH)' : 'DSH configuration assistant';
+    if (data.mode === 'remote') {
+      const agentsRes = await request(target, '/api/v1/agents', null, data.clientToken);
+      const superAgent = (agentsRes?.agents ?? []).find((a) => a && a.kind === 'super');
+      if (!superAgent?.deviceId || !superAgent?.id) throw new Error('E_AGENT_UNAVAILABLE');
+      const list = await request(target, '/api/v1/sessions', null, data.clientToken);
+      let session = list.sessions?.find((s) => s.deviceId === superAgent.deviceId && s.agentId === superAgent.id && s.state !== 'archived');
+      if (!session) {
+        const r = await request(target, '/api/v1/sessions', { deviceId: superAgent.deviceId, agentId: superAgent.id, mode: 'new', title: wantTitle, writes: true }, data.clientToken);
+        session = r.session;
+      }
+      return { hub: hub(), sessionId: session.id, skill: serverSetup ? 'anywhere-server-setup' : undefined };
+    }
+    ensureServerSetupSkill(path.join(locations.home.path, 'dsh-runtime', 'dsh'));
+    if (!dshAdapter) {
+      await stopManager();
+      currentAdapters = await adapters();
+      await manager.start();
+    }
+    await waitOnline(manager);
+    await replayCachedMcpSync(manager);
+    const list = await request(target, '/api/v1/sessions', null, data.clientToken);
     let session = list.sessions?.find(s => s.deviceId === data.device.deviceId && s.agentId === 'dsh' && s.state !== 'archived' && (!serverSetup || s.title === wantTitle));
     if (!session) {
       const r = await request(target, '/api/v1/sessions', { deviceId: data.device.deviceId, agentId: 'dsh', cwd: locations.workspace.path, mode: 'new', title: wantTitle, writes: true }, data.clientToken);
@@ -1645,6 +2034,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     status,
     startLocal: local,
     connectRemote: remote,
+    reuseConnectedRemote,
     scanAgents,
     scanSshHosts: async () => listSshHosts(),
     configureModel,
@@ -1670,14 +2060,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     getInteropPrefs,
     setInteropPrefs,
     discoveryConfig,
+    nodeMeta: () => {
+      const fp = getMachineFingerprint();
+      return fp ? { machineFingerprint: fp } : undefined;
+    },
     remote: remoteBridge,
     startGateway,
     gatewayTarget: () => target,
+    wakeConnections: () => {
+      void getManager().then((m) => m?.wake?.()).catch(() => undefined);
+      try { relayManager?.wakeAll?.(); } catch { /* ignore */ }
+    },
     secretStore,
     credentials,
     managerEnv,
     vaultSync: { clientToken: () => { load(); return data.clientToken; } },
     configuredAgents: () => currentAdapters,
+    botHost: () => localBotHost(),
+    onMcpSync: async (payload) => {
+      if (data.mode !== "local" || !dshAdapter?.channel || dshAdapter.channel.dead) return;
+      await dshAdapter.channel.request("mcp.sync", payload);
+    },
+    capabilities: () => (data.mode === "local" && dshAdapter?.channel && !dshAdapter.channel.dead ? ["chief", "dsh-host"] : []),
     restoreAdapters,
     beforeStorageMove: async (key) => {
       if (key === "home" && core) {
@@ -1703,6 +2107,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         await new Promise((r) => gateway.close(r));
         gateway = undefined;
       }
+      restHttpAgent.destroy();
+      restHttpsAgent.destroy();
       if (failures.length) throw failures[0];
     },
   };

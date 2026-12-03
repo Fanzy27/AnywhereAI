@@ -14,6 +14,7 @@ import {
   BackgroundTaskTracker,
   boundText,
   canonicalizeToolStart,
+  classifyFailure,
   compactDiffToHunks,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
@@ -157,6 +158,22 @@ export function isRootLikeCwd(p: string | undefined): boolean {
   return s === '' || s === '/' || /^[A-Za-z]:[\\/]?$/.test(s)
 }
 
+type ValidTaskStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'stopped'
+
+function normalizeTaskStatus(raw: string | undefined): ValidTaskStatus | undefined {
+  if (!raw) return undefined
+  const s = raw.trim().toLowerCase()
+  if (s === 'pending' || s === 'queued' || s === 'waiting' || s === 'scheduled' || s === 'created') return 'pending'
+  if (s === 'running' || s === 'in_progress' || s === 'active' || s === 'started' || s === 'working' || s === 'event' || s === 'update') return 'running'
+  if (s === 'paused' || s === 'suspended') return 'paused'
+  if (s === 'completed' || s === 'done' || s === 'succeeded' || s === 'success') return 'completed'
+  if (s === 'failed' || s === 'error' || s === 'errored' || s === 'timeout' || s === 'timed_out') return 'failed'
+  if (s === 'stopped' || s === 'killed' || s === 'cancelled' || s === 'canceled' || s === 'aborted') return 'stopped'
+  return undefined
+}
+
+const VALID_TASK_TYPES = new Set(['shell', 'agent', 'tool', 'workflow', 'other'])
+
 /**
  * Enforce all `@anywhereai/protocol` `SessionEventDraftSchema` scalar/array bounds AND WebSocket frame safety
  * ceilings on an imported event so `node.session.import_history` and `GET /sessions/:id/snapshot` never fail
@@ -174,6 +191,69 @@ export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft 
     raw['source'] = { ...raw['source'], streamId: raw['source']['streamId'].slice(0, 200) }
   }
   switch (raw['kind']) {
+    case 'turn_ended': {
+      const oc = isObj(raw['outcome']) ? raw['outcome'] : undefined
+      const kind = oc && typeof oc['kind'] === 'string' ? oc['kind'] : 'completed'
+      if (kind === 'completed') {
+        raw['outcome'] = oc?.['structuredOutput'] !== undefined
+          ? { kind: 'completed', structuredOutput: oc['structuredOutput'] }
+          : { kind: 'completed' }
+      } else if (kind === 'aborted' || kind === 'interrupted' || kind === 'cancelled' || kind === 'canceled') {
+        raw['outcome'] = { kind: 'aborted' }
+      } else if (kind === 'failed') {
+        const rawReason = typeof oc?.['reason'] === 'string'
+          ? oc['reason']
+          : typeof oc?.['message'] === 'string'
+            ? oc['message']
+            : 'turn failed'
+        const reason = rawReason.slice(0, 8_000)
+        const rawFailure = typeof oc?.['failure'] === 'string' && oc['failure'].trim()
+          ? oc['failure'].trim().slice(0, 60)
+          : classifyFailure(reason)
+        const nextOutcome: Record<string, unknown> = { kind: 'failed', failure: rawFailure, reason }
+        if (typeof oc?.['status'] === 'number' && Number.isInteger(oc['status'])) nextOutcome['status'] = oc['status']
+        if (typeof oc?.['resetsAt'] === 'string') nextOutcome['resetsAt'] = oc['resetsAt']
+        if (oc?.['credential'] === 'missing' || oc?.['credential'] === 'rejected') nextOutcome['credential'] = oc['credential']
+        raw['outcome'] = nextOutcome
+      } else {
+        raw['outcome'] = { kind: 'completed' }
+      }
+      break
+    }
+    case 'task_started':
+      raw['taskId'] = (typeof raw['taskId'] === 'string' && raw['taskId'].trim() ? raw['taskId'].trim() : 'task').slice(0, 200)
+      raw['taskType'] = typeof raw['taskType'] === 'string' && VALID_TASK_TYPES.has(raw['taskType']) ? raw['taskType'] : 'other'
+      if (typeof raw['nativeType'] === 'string') raw['nativeType'] = raw['nativeType'].slice(0, 100)
+      if (typeof raw['description'] === 'string') raw['description'] = raw['description'].slice(0, 2_000)
+      if (typeof raw['toolCallId'] === 'string') raw['toolCallId'] = raw['toolCallId'].slice(0, 200)
+      if (typeof raw['childSessionId'] === 'string') raw['childSessionId'] = raw['childSessionId'].slice(0, 200)
+      if (typeof raw['model'] === 'string') raw['model'] = raw['model'].slice(0, 200)
+      if (typeof raw['effort'] === 'string') raw['effort'] = raw['effort'].slice(0, 60)
+      if (typeof raw['cwd'] === 'string') raw['cwd'] = raw['cwd'].slice(0, 4_096)
+      break
+    case 'task_updated': {
+      raw['taskId'] = (typeof raw['taskId'] === 'string' && raw['taskId'].trim() ? raw['taskId'].trim() : 'task').slice(0, 200)
+      if (raw['status'] !== undefined) {
+        const norm = typeof raw['status'] === 'string' ? normalizeTaskStatus(raw['status']) : undefined
+        if (norm) raw['status'] = norm
+        else delete raw['status']
+      }
+      if (typeof raw['nativeType'] === 'string') raw['nativeType'] = raw['nativeType'].slice(0, 100)
+      if (typeof raw['description'] === 'string') raw['description'] = raw['description'].slice(0, 2_000)
+      if (typeof raw['error'] === 'string') raw['error'] = raw['error'].slice(0, 2_000)
+      if (typeof raw['model'] === 'string') raw['model'] = raw['model'].slice(0, 200)
+      if (typeof raw['effort'] === 'string') raw['effort'] = raw['effort'].slice(0, 60)
+      if (typeof raw['cwd'] === 'string') raw['cwd'] = raw['cwd'].slice(0, 4_096)
+      break
+    }
+    case 'task_ended': {
+      raw['taskId'] = (typeof raw['taskId'] === 'string' && raw['taskId'].trim() ? raw['taskId'].trim() : 'task').slice(0, 200)
+      const norm = typeof raw['status'] === 'string' ? normalizeTaskStatus(raw['status']) : undefined
+      raw['status'] = norm === 'completed' || norm === 'failed' || norm === 'stopped' ? norm : 'completed'
+      if (typeof raw['summary'] === 'string') raw['summary'] = clamp(raw['summary'], MAX_IMPORT_LONG_TEXT) ?? ''
+      if (typeof raw['outputFile'] === 'string') raw['outputFile'] = raw['outputFile'].slice(0, 4_096)
+      break
+    }
     case 'user_message':
       if (typeof raw['input'] === 'string') raw['input'] = clamp(raw['input'], MAX_IMPORT_LONG_TEXT) ?? ''
       break
@@ -767,6 +847,29 @@ export function findClaudeTranscriptFile(claudeRoot: string, engineRef: string):
     const candidate = join(projects, proj.name, targetName)
     if (existsSync(candidate)) return candidate
   }
+  // Fallback: bounded header scan in case the file basename differs from the transcript's internal `sessionId`.
+  const candidates: Array<{ file: string; mtimeMs: number }> = []
+  for (const proj of entries) {
+    if (!proj.isDirectory()) continue
+    const pdir = join(projects, proj.name)
+    let names: string[]
+    try { names = readdirSync(pdir).filter((n) => n.endsWith('.jsonl') && !n.startsWith('agent-')) } catch { continue }
+    for (const n of names) {
+      const full = join(pdir, n)
+      const mtimeMs = safeStatMtimeMs(full)
+      if (mtimeMs !== undefined) candidates.push({ file: full, mtimeMs })
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const { file } of candidates.slice(0, 200)) {
+    const w = readJsonlWindow(file, 8_192, 0)
+    for (const rec of w.head) {
+      if (!isObj(rec)) continue
+      const sid = str(rec['sessionId']) ?? str(rec['session_id'])
+      if (sid === engineRef) return file
+      if (sid) break
+    }
+  }
   return undefined
 }
 
@@ -815,6 +918,8 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   const bgTracker = new BackgroundTaskTracker()
   /** Display-only fallback descriptions keyed by tool_use_id (attached only when an authoritative `system:task_started` omits description). */
   const toolCallDescriptions = new Map<string, string>()
+  /** Tool call name + parsed input keyed by tool_use_id so `tool_call_ended` can attach accurate `deriveDiffs()`. */
+  const pendingToolInputs = new Map<string, { toolName: string; inputObj: unknown }>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -928,11 +1033,12 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           emit(ev, at)
         } else {
           const desc = str(patch['description']) ?? str(patch['summary'])
+          const normSt = normalizeTaskStatus(st)
           const ev = {
             kind: 'task_updated',
             taskId,
-            ...(st ? { status: st } : {}),
-            ...(desc ? { description: desc } : {}),
+            ...(normSt ? { status: normSt } : {}),
+            ...(desc ? { description: desc.slice(0, 2_000) } : {}),
             ...(patch['background'] === true || patch['is_backgrounded'] === true ? { background: true } : {}),
             ...(patch['persistent'] === true ? { persistent: true } : {}),
           }
@@ -1015,11 +1121,17 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
             ? textOfContent(tr['content'])
             : JSON.stringify(tr['content'] ?? '')
         const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+        const pendingTool = pendingToolInputs.get(callId)
+        pendingToolInputs.delete(callId)
+        const diffs = tr['is_error'] !== true && pendingTool
+          ? deriveDiffs(pendingTool.toolName, pendingTool.inputObj)
+          : []
         emit({
           kind: 'tool_call_ended',
           callId,
           result: tr['is_error'] === true ? 'failed' : 'ok',
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
         }, at)
         turnLifecycle = 'working'
         yieldedMonitoring = false
@@ -1087,6 +1199,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
             const callId = String(block['id'] ?? `tu-${seq}`)
             const toolName = String(block['name'] ?? 'tool')
             const inputObj = block['input']
+            pendingToolInputs.set(callId, { toolName, inputObj })
             const desc = extractToolCallDescription(inputObj)
             if (desc) toolCallDescriptions.set(callId, desc)
             const canon = canonicalizeToolStart(toolName, inputObj)
@@ -1196,6 +1309,7 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
   let hasExplicitLifecycle = false
   let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
   let openToolCalls = 0
+  const pendingToolInputs = new Map<string, { toolName: string; diffInput: unknown }>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -1302,6 +1416,8 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
         if (typeof rawArgs === 'string') {
           try { parsedArgs = JSON.parse(rawArgs) } catch { parsedArgs = rawArgs }
         }
+        const diffInput = typeof parsedArgs === 'string' ? { input: parsedArgs } : parsedArgs
+        pendingToolInputs.set(callId, { toolName, diffInput })
         const canon = canonicalizeToolStart(toolName, parsedArgs)
         const inputStr = typeof rawArgs === 'string' ? rawArgs : rawArgs !== undefined ? JSON.stringify(rawArgs) : undefined
         emit({
@@ -1319,11 +1435,17 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
         const callId = str(payload['call_id']) ?? str(payload['id']) ?? `cx-${seq}`
         const rawOut = typeof payload['output'] === 'string' ? payload['output'] : JSON.stringify(payload['output'] ?? '')
         const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+        const pendingTool = pendingToolInputs.get(callId)
+        pendingToolInputs.delete(callId)
+        const diffs = payload['is_error'] !== true && pendingTool
+          ? deriveDiffs(pendingTool.toolName, pendingTool.diffInput)
+          : []
         emit({
           kind: 'tool_call_ended',
           callId,
           result: payload['is_error'] === true ? 'failed' : 'ok',
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
         }, at)
       }
       continue
@@ -1339,10 +1461,13 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
         turnLifecycle = 'completed'
         if (openTurn) {
           const err = payload['error']
+          const errText = err != null
+            ? (typeof err === 'string' ? err : JSON.stringify(err)).slice(0, 2_000)
+            : undefined
           emit({
             kind: 'turn_ended',
-            outcome: err != null
-              ? { kind: 'failed', message: String(typeof err === 'string' ? err : JSON.stringify(err)).slice(0, 500) }
+            outcome: errText !== undefined
+              ? { kind: 'failed', failure: classifyFailure(errText), reason: errText }
               : { kind: 'completed' },
           }, at)
           openTurn = false
@@ -1352,7 +1477,7 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
         hasExplicitLifecycle = true
         turnLifecycle = 'interrupted'
         if (openTurn) {
-          emit({ kind: 'turn_ended', outcome: { kind: 'interrupted' } }, at)
+          emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } }, at)
           openTurn = false
           openToolCalls = 0
         }
@@ -1376,7 +1501,8 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
           const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined)
           const input = num(lastUsage['input_tokens']) ?? 0
           const output = num(lastUsage['output_tokens']) ?? 0
-          const cached = num(lastUsage['cached_input_tokens'])
+          const cacheRead = num(lastUsage['cached_input_tokens'])
+          const reasoning = num(lastUsage['reasoning_output_tokens'])
           const total = num(lastUsage['total_tokens']) ?? (input + output > 0 ? input + output : undefined)
           const win = num(info?.['model_context_window']) ?? null
           if (total !== undefined && total > 0) {
@@ -1384,7 +1510,12 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
             emit({
               kind: 'usage',
               usage: {
-                tokens: { input, output, ...(cached && cached > 0 ? { cached } : {}) },
+                tokens: {
+                  input,
+                  output,
+                  ...(reasoning && reasoning > 0 ? { reasoning } : {}),
+                  ...(cacheRead && cacheRead > 0 ? { cacheRead } : {}),
+                },
                 context: { tokens: total, contextWindow: win, percent: pct },
               },
             }, at)
@@ -1896,6 +2027,7 @@ export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptIm
   let createdAt: number | undefined
   let lastAt: number | undefined
   let openTurn = false
+  const pendingToolInputs = new Map<string, { toolName: string; inputObj: unknown }>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -1915,7 +2047,10 @@ export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptIm
     try { rec = JSON.parse(trimmed) } catch { continue }
     if (!isObj(rec)) continue
 
-    cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory'])
+    const recType = str(rec['type'])
+    const dataObj = isObj(rec['data']) ? rec['data'] : undefined
+    const ctxObj = dataObj && isObj(dataObj['context']) ? dataObj['context'] : undefined
+    cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory']) ?? str(dataObj?.['cwd']) ?? str(ctxObj?.['cwd'])
     title ??= str(rec['title']) ?? str(rec['summary'])
     const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
     if (at !== undefined) {
@@ -1923,12 +2058,123 @@ export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptIm
       lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
     }
 
-    const msgObj = isObj(rec['message']) ? rec['message'] : isObj(rec['data']) ? rec['data'] : rec
-    const role = str(msgObj['role']) ?? str(rec['role']) ?? (str(rec['type']) === 'user' || str(rec['type']) === 'assistant' ? str(rec['type']) : undefined)
-    const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
-    if (!role || !text) continue
+    // GitHub Copilot CLI `events.jsonl` records (`session.start`, `user.message`, `assistant.message`, `tool.execution_*`)
+    if (recType === 'session.start') continue
+    if (recType === 'user.message' && dataObj) {
+      const text = textOfContent(dataObj['content'] ?? dataObj['transformedContent'] ?? dataObj['text']).trim()
+      if (text) {
+        if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at); openTurn = false }
+        firstUser ??= text
+        emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
+        emit({ kind: 'turn_started' }, at)
+        openTurn = true
+      }
+      continue
+    }
+    if (recType === 'assistant.message' && dataObj) {
+      const m = str(dataObj['model']) ?? str(rec['model'])
+      if (m && m !== model) { model = m; emit({ kind: 'model', model: m }, at) }
+      const reasoning = str(dataObj['reasoningText']) ?? str(dataObj['thinking'])
+      const text = textOfContent(dataObj['content'] ?? dataObj['text']).trim()
+      const toolReqs = Array.isArray(dataObj['toolRequests']) ? dataObj['toolRequests'] : []
+      if (reasoning || text || toolReqs.length > 0) {
+        if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+        if (reasoning) emit({ kind: 'reasoning', content: { kind: 'text', text: reasoning } }, at)
+        if (text) emit({ kind: 'text_delta', text }, at)
+        for (const tr of toolReqs) {
+          if (!isObj(tr)) continue
+          const callId = str(tr['toolCallId']) ?? str(tr['id']) ?? `tc-${seq}`
+          const toolName = str(tr['name']) ?? 'tool'
+          const args = tr['arguments'] ?? tr['input']
+          pendingToolInputs.set(callId, { toolName, inputObj: args })
+          const canon = canonicalizeToolStart(toolName, args)
+          const inputStr = args !== undefined && args !== null ? (typeof args === 'string' ? args : JSON.stringify(args)) : undefined
+          emit({
+            kind: 'tool_call_started',
+            callId,
+            tool: toolName,
+            toolKind: canon.toolKind,
+            ...(canon.title ? { title: canon.title } : {}),
+            ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          }, at)
+        }
+      }
+      continue
+    }
+    if (recType === 'tool.execution_start' && dataObj) {
+      const callId = str(dataObj['toolCallId']) ?? str(dataObj['id']) ?? `tc-${seq}`
+      const toolName = str(dataObj['toolName']) ?? str(dataObj['name']) ?? 'tool'
+      if (!pendingToolInputs.has(callId)) {
+        if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+        const args = dataObj['arguments'] ?? dataObj['input']
+        pendingToolInputs.set(callId, { toolName, inputObj: args })
+        const canon = canonicalizeToolStart(toolName, args)
+        const inputStr = args !== undefined && args !== null ? (typeof args === 'string' ? args : JSON.stringify(args)) : undefined
+        emit({
+          kind: 'tool_call_started',
+          callId,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(canon.title ? { title: canon.title } : {}),
+          ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        }, at)
+      }
+      continue
+    }
+    if (recType === 'tool.execution_complete' && dataObj) {
+      const callId = str(dataObj['toolCallId']) ?? str(dataObj['id']) ?? `tc-${seq}`
+      const success = dataObj['success'] !== false && !dataObj['error']
+      const resObj = isObj(dataObj['result']) ? dataObj['result'] : undefined
+      const rawOut = str(resObj?.['content']) ?? str(dataObj['output']) ?? str(dataObj['error']) ?? (resObj ? JSON.stringify(resObj) : '')
+      const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+      const pendingTool = pendingToolInputs.get(callId)
+      pendingToolInputs.delete(callId)
+      const diffs = success && pendingTool ? deriveDiffs(pendingTool.toolName, pendingTool.inputObj) : []
+      emit({
+        kind: 'tool_call_ended',
+        callId,
+        result: success ? 'ok' : 'failed',
+        ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+        ...(diffs.length > 0 ? { diff: diffs } : {}),
+      }, at)
+      continue
+    }
 
+    const msgObj = isObj(rec['message']) ? rec['message'] : dataObj ?? rec
+    const role = str(msgObj['role']) ?? str(rec['role']) ?? (recType === 'user' || recType === 'assistant' ? recType : undefined)
+    if (!role) continue
+
+    const rawContent = msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']
     if (role === 'user') {
+      const toolResults: Array<Record<string, unknown>> = []
+      if (Array.isArray(rawContent)) {
+        for (const b of rawContent) {
+          if (isObj(b) && b['type'] === 'tool_result') toolResults.push(b)
+        }
+      }
+      for (const tr of toolResults) {
+        const callId = String(tr['tool_use_id'] ?? tr['call_id'] ?? `tr-${seq}`)
+        const rawOut = typeof tr['content'] === 'string'
+          ? tr['content']
+          : Array.isArray(tr['content'])
+            ? textOfContent(tr['content'])
+            : JSON.stringify(tr['content'] ?? '')
+        const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+        const pendingTool = pendingToolInputs.get(callId)
+        pendingToolInputs.delete(callId)
+        const diffs = tr['is_error'] !== true && pendingTool ? deriveDiffs(pendingTool.toolName, pendingTool.inputObj) : []
+        emit({
+          kind: 'tool_call_ended',
+          callId,
+          result: tr['is_error'] === true ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at)
+      }
+      const text = textOfContent(rawContent).trim()
+      if (!text || toolResults.length > 0) continue
       if (openTurn) {
         emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
         openTurn = false
@@ -1943,6 +2189,46 @@ export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptIm
         model = m
         emit({ kind: 'model', model: m }, at)
       }
+      if (Array.isArray(rawContent)) {
+        let emittedAny = false
+        for (const b of rawContent) {
+          if (!isObj(b)) continue
+          const bt = str(b['type'])
+          if ((bt === 'thinking' || bt === 'reasoning') && typeof (b['thinking'] ?? b['text']) === 'string') {
+            const rt = String(b['thinking'] ?? b['text']).trim()
+            if (rt) {
+              if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+              emit({ kind: 'reasoning', content: { kind: 'text', text: rt } }, at)
+              emittedAny = true
+            }
+          } else if ((bt === 'text' || bt === 'output_text') && typeof b['text'] === 'string' && b['text'].trim()) {
+            if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+            emit({ kind: 'text_delta', text: b['text'] }, at)
+            emittedAny = true
+          } else if (bt === 'tool_use') {
+            if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+            const callId = String(b['id'] ?? `tu-${seq}`)
+            const toolName = String(b['name'] ?? 'tool')
+            const inputObj = b['input']
+            pendingToolInputs.set(callId, { toolName, inputObj })
+            const canon = canonicalizeToolStart(toolName, inputObj)
+            const inputStr = inputObj !== undefined && inputObj !== null ? JSON.stringify(inputObj) : undefined
+            emit({
+              kind: 'tool_call_started',
+              callId,
+              tool: toolName,
+              toolKind: canon.toolKind,
+              ...(canon.title ? { title: canon.title } : {}),
+              ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+              ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+            }, at)
+            emittedAny = true
+          }
+        }
+        if (emittedAny) continue
+      }
+      const text = textOfContent(rawContent).trim()
+      if (!text) continue
       if (!openTurn) {
         emit({ kind: 'turn_started' }, at)
         openTurn = true
@@ -1951,6 +2237,9 @@ export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptIm
     }
   }
 
+  if (!cwd && file.includes('agent-transcripts')) {
+    cwd = inferCursorCwdFromPath(file)
+  }
   if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
   const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
   const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
@@ -1994,6 +2283,89 @@ export function importOpenCodeStoreTranscript(
     } as unknown as SessionEventDraft)
   }
 
+  const emitOpenCodeMessage = (role: string | undefined, msgModel: string | undefined, parts: Record<string, unknown>[], at: number | undefined): void => {
+    if (role === 'user') {
+      const texts: string[] = []
+      for (const pd of parts) {
+        if (pd['type'] === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
+          texts.push(pd['text'])
+        }
+      }
+      const joined = texts.join('\n').trim()
+      if (!joined) return
+      if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at); openTurn = false }
+      emit({ kind: 'user_message', input: joined, evidence: 'conversation' }, at)
+      emit({ kind: 'turn_started' }, at)
+      openTurn = true
+      return
+    }
+    if (role !== 'assistant') return
+
+    let startedForMsg = false
+    const ensureTurn = (): void => {
+      if (startedForMsg) return
+      startedForMsg = true
+      if (msgModel && msgModel !== model) { model = msgModel; emit({ kind: 'model', model: msgModel }, at) }
+      if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+    }
+
+    for (const pd of parts) {
+      const pType = str(pd['type'])
+      if ((pType === 'reasoning' || pType === 'thinking') && typeof (pd['text'] ?? pd['reasoning']) === 'string') {
+        const rText = String(pd['text'] ?? pd['reasoning']).trim()
+        if (rText) {
+          ensureTurn()
+          emit({ kind: 'reasoning', content: { kind: 'text', text: rText } }, at)
+        }
+      } else if (pType === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
+        ensureTurn()
+        emit({ kind: 'text_delta', text: pd['text'] }, at)
+      } else if (pType === 'tool' || pType === 'tool-invocation' || pType === 'tool_use') {
+        const inv = isObj(pd['toolInvocation']) ? pd['toolInvocation'] : undefined
+        const stateObj = isObj(pd['state']) ? pd['state'] : undefined
+        const callId = str(pd['callID']) ?? str(pd['callId']) ?? str(inv?.['toolCallId']) ?? str(pd['id']) ?? `oc-${seq}`
+        const toolName = str(pd['tool']) ?? str(inv?.['toolName']) ?? str(pd['name']) ?? 'tool'
+        const inputObj = stateObj?.['input'] ?? inv?.['args'] ?? pd['input']
+        const canon = canonicalizeToolStart(toolName, inputObj)
+        const inputStr = inputObj !== undefined && inputObj !== null
+          ? (typeof inputObj === 'string' ? inputObj : JSON.stringify(inputObj))
+          : undefined
+        ensureTurn()
+        emit({
+          kind: 'tool_call_started',
+          callId,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(str(stateObj?.['title']) || canon.title ? { title: str(stateObj?.['title']) ?? canon.title } : {}),
+          ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        }, at)
+        const stName = str(stateObj?.['status']) ?? str(inv?.['state'])
+        const hasOutcome = stName === 'completed' || stName === 'error' || stName === 'result' || stateObj?.['output'] !== undefined || stateObj?.['error'] !== undefined || inv?.['result'] !== undefined
+        if (hasOutcome) {
+          const isFailed = stName === 'error' || stateObj?.['error'] !== undefined
+          const rawOutVal = isFailed
+            ? (stateObj?.['error'] ?? inv?.['result'])
+            : (stateObj?.['output'] ?? inv?.['result'])
+          const rawOut = typeof rawOutVal === 'string'
+            ? rawOutVal
+            : rawOutVal !== undefined && rawOutVal !== null
+              ? JSON.stringify(rawOutVal)
+              : ''
+          const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+          const diffs = !isFailed ? deriveDiffs(toolName, inputObj) : []
+          emit({
+            kind: 'tool_call_ended',
+            callId,
+            result: isFailed ? 'failed' : 'ok',
+            ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+            ...(diffs.length > 0 ? { diff: diffs } : {}),
+          }, at)
+        }
+      }
+    }
+  }
+
   // 1. Try SQLite (`opencode.db` / `kilo.db`) first if present
   const DbCtor = getSyncSqlite()
   for (const dbName of ['opencode.db', 'kilo.db']) {
@@ -2025,29 +2397,16 @@ export function importOpenCodeStoreTranscript(
             let mData: Record<string, unknown> = {}
             try { const p = JSON.parse(String(mr['data'] ?? '{}')); if (isObj(p)) mData = p } catch { /* ignore */ }
             const role = str(mData['role'])
+            const msgModel = str(mData['modelID']) ?? str(mData['model'])
             const pRows = partStmt.all(msgId)
-            const texts: string[] = []
+            const parts: Record<string, unknown>[] = []
             for (const pr of pRows) {
               try {
                 const pd = JSON.parse(String(pr['data'] ?? '{}'))
-                if (isObj(pd) && pd['type'] === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
-                  texts.push(pd['text'])
-                }
+                if (isObj(pd)) parts.push(pd)
               } catch { /* ignore */ }
             }
-            const joined = texts.join('\n').trim()
-            if (!joined) continue
-            if (role === 'user') {
-              if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at); openTurn = false }
-              emit({ kind: 'user_message', input: joined, evidence: 'conversation' }, at)
-              emit({ kind: 'turn_started' }, at)
-              openTurn = true
-            } else if (role === 'assistant') {
-              const m = str(mData['modelID']) ?? str(mData['model'])
-              if (m && m !== model) { model = m; emit({ kind: 'model', model: m }, at) }
-              if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
-              emit({ kind: 'text_delta', text: joined }, at)
-            }
+            emitOpenCodeMessage(role, msgModel, parts, at)
           }
           if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
           const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
@@ -2067,7 +2426,33 @@ export function importOpenCodeStoreTranscript(
     }
   }
 
-  // 2. Try v1 JSON message/part directories
+  // 2. Try v1 JSON session metadata (`storage/session/*/<engineRef>.json`) + message/part directories
+  const sessRoot = join(shareDir, 'storage', 'session')
+  if (existsSync(sessRoot) && (!title || !cwd)) {
+    const readSessMeta = (filePath: string): boolean => {
+      if (!existsSync(filePath)) return false
+      try {
+        const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+        if (!isObj(raw)) return false
+        title ??= str(raw['title'])
+        cwd ??= str(raw['directory']) ?? str(raw['cwd'])
+        const tm = isObj(raw['time']) ? raw['time'] : undefined
+        createdAt ??= parseTimestampMs(tm?.['created'] ?? raw['createdAt'])
+        lastAt ??= parseTimestampMs(tm?.['updated'] ?? raw['updatedAt'])
+        return true
+      } catch {
+        return false
+      }
+    }
+    if (!readSessMeta(join(sessRoot, `${engineRef}.json`))) {
+      let dirs: Dirent[] = []
+      try { dirs = readdirSync(sessRoot, { withFileTypes: true }) } catch { dirs = [] }
+      for (const d of dirs) {
+        if (d.isDirectory() && readSessMeta(join(sessRoot, d.name, `${engineRef}.json`))) break
+      }
+    }
+  }
+
   const msgDir = join(shareDir, 'storage', 'message', engineRef)
   if (!existsSync(msgDir)) return undefined
   let msgFiles: string[]
@@ -2090,35 +2475,23 @@ export function importOpenCodeStoreTranscript(
   msgs.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
   for (const m of msgs) {
     const partDir = join(shareDir, 'storage', 'part', m.id)
-    const texts: string[] = []
+    const parts: Record<string, unknown>[] = []
     if (existsSync(partDir)) {
       let partFiles: string[] = []
       try { partFiles = readdirSync(partDir).filter((f) => f.endsWith('.json')).sort() } catch { /* ignore */ }
       for (const pf of partFiles) {
         try {
           const pd = JSON.parse(readFileSync(join(partDir, pf), 'utf8')) as unknown
-          if (isObj(pd) && pd['type'] === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
-            texts.push(pd['text'])
-          }
+          if (isObj(pd)) parts.push(pd)
         } catch { /* ignore */ }
       }
     }
-    const joined = texts.join('\n').trim()
-    if (!joined) continue
+    if (parts.length === 0) continue
     if (m.createdAt !== undefined) {
       createdAt = createdAt === undefined ? m.createdAt : Math.min(createdAt, m.createdAt)
       lastAt = lastAt === undefined ? m.createdAt : Math.max(lastAt, m.createdAt)
     }
-    if (m.role === 'user') {
-      if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, m.createdAt); openTurn = false }
-      emit({ kind: 'user_message', input: joined, evidence: 'conversation' }, m.createdAt)
-      emit({ kind: 'turn_started' }, m.createdAt)
-      openTurn = true
-    } else if (m.role === 'assistant') {
-      if (m.model && m.model !== model) { model = m.model; emit({ kind: 'model', model: m.model }, m.createdAt) }
-      if (!openTurn) { emit({ kind: 'turn_started' }, m.createdAt); openTurn = true }
-      emit({ kind: 'text_delta', text: joined }, m.createdAt)
-    }
+    emitOpenCodeMessage(m.role, m.model, parts, m.createdAt)
   }
   if (events.length === 0) return undefined
   if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
@@ -2142,11 +2515,12 @@ function scanAntigravityAppDataStore(
 ): DiscoveredSession[] {
   if (!existsSync(storeDir)) return []
   const byId = new Map<string, DiscoveredSession>()
+  const subagentIds = new Set<string>()
   const convDir = join(storeDir, 'conversations')
   const brainDir = join(storeDir, 'brain')
 
   const hasLocalData = (id: string): { hasDb: boolean; transcriptFile?: string } => {
-    const hasDb = existsSync(join(convDir, `${id}.db`))
+    const hasDb = existsSync(join(convDir, `${id}.db`)) || existsSync(join(convDir, `${id}.pb`))
     for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
       const tf = join(brainDir, id, '.system_generated', 'logs', name)
       if (existsSync(tf)) return { hasDb, transcriptFile: tf }
@@ -2165,6 +2539,19 @@ function scanAntigravityAppDataStore(
       if (sqliteHasTable(db, 'conversation_summaries')) {
         const cols = sqliteColumns(db, 'conversation_summaries')
         if (cols.has('conversation_id')) {
+          // Record known subagent conversation IDs so the brain/ supplement never surfaces internal subagents.
+          const subConds: string[] = []
+          if (cols.has('parent_conversation_id')) subConds.push(`COALESCE(parent_conversation_id, '') != ''`)
+          if (cols.has('nesting_depth')) subConds.push(`COALESCE(nesting_depth, 0) > 0`)
+          if (subConds.length > 0) {
+            try {
+              const subRows = db.prepare(`SELECT conversation_id FROM conversation_summaries WHERE ${subConds.join(' OR ')}`).all()
+              for (const sr of subRows) {
+                const sid = str(sr['conversation_id'])
+                if (sid) subagentIds.add(sid)
+              }
+            } catch { /* ignore */ }
+          }
           const sel = [
             'conversation_id', 'title', 'preview', 'step_count', 'last_modified_time',
             'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'last_user_input_time',
@@ -2253,13 +2640,16 @@ function scanAntigravityAppDataStore(
     }
   }
 
-  // 2. Fallback / supplement from `brain/<id>/.system_generated/logs/transcript*.jsonl` when DB is absent
-  if (byId.size === 0 && existsSync(brainDir)) {
+  // 2. Always supplement from `brain/<id>/.system_generated/logs/transcript*.jsonl` (sorted newest-first)
+  //    so sessions not yet indexed in `conversation_summaries.db` are never missed, while excluding known subagents.
+  if (existsSync(brainDir)) {
     let entries: Dirent[] = []
     try { entries = readdirSync(brainDir, { withFileTypes: true }) } catch { entries = [] }
+    const candidates: Array<{ id: string; tf: string; mtimeMs: number }> = []
     for (const e of entries) {
-      if (!e.isDirectory() || byId.size >= maxItems * 2) continue
+      if (!e.isDirectory()) continue
       const id = e.name
+      if (byId.has(id) || subagentIds.has(id)) continue
       const logsDir = join(brainDir, id, '.system_generated', 'logs')
       const tf = existsSync(join(logsDir, 'transcript_full.jsonl'))
         ? join(logsDir, 'transcript_full.jsonl')
@@ -2267,8 +2657,14 @@ function scanAntigravityAppDataStore(
           ? join(logsDir, 'transcript.jsonl')
           : undefined
       if (!tf) continue
+      const mtimeMs = safeStatMtimeMs(tf)
+      if (mtimeMs === undefined) continue
+      candidates.push({ id, tf, mtimeMs })
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const remainingBudget = Math.max(0, maxItems * 2 - byId.size)
+    for (const { id, tf, mtimeMs } of candidates.slice(0, remainingBudget)) {
       try {
-        const st = statSync(tf)
         const w = readJsonlWindow(tf, 32_768, 8_192)
         let firstUser: string | undefined
         let cwd: string | undefined
@@ -2298,9 +2694,9 @@ function scanAntigravityAppDataStore(
         if (probed.lastAt !== undefined) parsedLastAt = Math.max(parsedLastAt ?? 0, probed.lastAt)
         transcriptWorking = probed.working
         if (!firstUser) continue
-        const lastAt = Math.max(parsedLastAt ?? 0, Math.round(st.mtimeMs)) || Math.round(st.mtimeMs)
+        const lastAt = Math.max(parsedLastAt ?? 0, Math.round(mtimeMs)) || Math.round(mtimeMs)
         const externalState: ExternalRunState = transcriptWorking
-          && isFreshExternalActivity(Date.now(), TRANSCRIPT_RUNNING_RECENCY_MS, st.mtimeMs, parsedLastAt)
+          && isFreshExternalActivity(Date.now(), TRANSCRIPT_RUNNING_RECENCY_MS, mtimeMs, parsedLastAt)
           ? 'running'
           : 'idle'
         byId.set(id, {
@@ -2389,47 +2785,54 @@ function scanOpenCodeLikeStore(opts: {
     }
   }
 
-  // 2. JSON session store (`storage/session/<project>/<ses_...>.json`)
+  // 2. JSON session store (`storage/session/<project>/<ses_...>.json`) — sorted newest-first before capping
   const sessRoot = join(opts.shareDir, 'storage', 'session')
   if (existsSync(sessRoot)) {
+    const candidates: Array<{ full: string; mtimeMs: number }> = []
     const walk = (dir: string, depth: number): void => {
-      if (depth > 3 || byId.size >= opts.maxPerAgent * 2) return
+      if (depth > 3 || candidates.length >= 5_000) return
       let entries
       try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
       for (const e of entries) {
         const full = join(dir, e.name)
         if (e.isDirectory()) walk(full, depth + 1)
         else if (e.isFile() && e.name.endsWith('.json')) {
-          try {
-            const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
-            if (raw['parentID'] || raw['parent_id']) continue
-            const id = str(raw['id']) ?? basename(full, '.json')
-            if (byId.has(id)) continue
-            const time = isObj(raw['time']) ? raw['time'] : undefined
-            const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
-            const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(statSync(full).mtimeMs)
-            const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
-            const cwd = str(raw['directory']) ?? str(raw['cwd'])
-            byId.set(id, {
-              engineRef: id,
-              ...(cwd ? { cwd } : {}),
-              title,
-              ...(createdAt !== undefined ? { createdAt } : {}),
-              lastAt,
-              startedBy: 'device',
-              file: full,
-              recent: [],
-              skippedLines: 0,
-              format: 'opencode-json',
-              sourceStore: opts.sourceStore,
-              sourceLabel: opts.sourceLabel,
-              canImportHistory: true,
-            })
-          } catch { /* skip corrupt entry */ }
+          const mtimeMs = safeStatMtimeMs(full)
+          if (mtimeMs !== undefined) candidates.push({ full, mtimeMs })
         }
       }
     }
     walk(sessRoot, 0)
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const { full, mtimeMs } of candidates) {
+      if (byId.size >= opts.maxPerAgent * 2) break
+      try {
+        const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
+        if (raw['parentID'] || raw['parent_id']) continue
+        const id = str(raw['id']) ?? basename(full, '.json')
+        if (byId.has(id)) continue
+        const time = isObj(raw['time']) ? raw['time'] : undefined
+        const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
+        const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(mtimeMs)
+        const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+        const cwd = str(raw['directory']) ?? str(raw['cwd'])
+        byId.set(id, {
+          engineRef: id,
+          ...(cwd ? { cwd } : {}),
+          title,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          lastAt,
+          startedBy: 'device',
+          file: full,
+          recent: [],
+          skippedLines: 0,
+          format: 'opencode-json',
+          sourceStore: opts.sourceStore,
+          sourceLabel: opts.sourceLabel,
+          canImportHistory: true,
+        })
+      } catch { /* skip corrupt entry */ }
+    }
   }
 
   const sorted = [...byId.values()].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, opts.maxPerAgent)
@@ -2438,6 +2841,114 @@ function scanOpenCodeLikeStore(opts: {
     for (const s of sorted) out.push({ ...s, engine })
   }
   return out
+}
+
+/**
+ * Greedily decode a Cursor `~/.cursor/projects/<encoded-proj>` directory name back to a real filesystem path
+ * (e.g. `Users-alice-my-app` -> `/Users/alice/my-app`), ignoring internal `.agent-data-*` or `empty-window` entries.
+ */
+export function decodeCursorProjectDir(encoded: string): string | undefined {
+  if (!encoded || encoded.startsWith('.')) return undefined
+  const parts = encoded.split('-').filter(Boolean)
+  if (parts.length === 0) return undefined
+  let cur = '/'
+  let i = 0
+  while (i < parts.length) {
+    let matched: string | undefined
+    let matchedEnd = i + 1
+    const maxSpan = Math.min(parts.length, i + 8)
+    for (let end = maxSpan; end > i; end--) {
+      const seg = parts.slice(i, end).join('-')
+      const cand = join(cur, seg)
+      if (existsSync(cand)) {
+        matched = cand
+        matchedEnd = end
+        break
+      }
+      if (end > i + 1) {
+        const underCand = join(cur, parts.slice(i, end).join('_'))
+        if (existsSync(underCand)) {
+          matched = underCand
+          matchedEnd = end
+          break
+        }
+      }
+    }
+    if (!matched) break
+    cur = matched
+    i = matchedEnd
+  }
+  if (i === parts.length && cur !== '/') return cur
+  if (i >= 2 && cur !== '/') return join(cur, parts.slice(i).join('-'))
+  return undefined
+}
+
+export function inferCursorCwdFromPath(filePath: string): string | undefined {
+  const segs = filePath.split(/[/\\]/)
+  const idx = segs.lastIndexOf('agent-transcripts')
+  if (idx <= 0) return undefined
+  return decodeCursorProjectDir(segs[idx - 1]!)
+}
+
+function isCursorSubagentOrCompactionPath(fullPath: string): boolean {
+  const norm = fullPath.replace(/\\/g, '/')
+  return norm.includes('/subagents/') || norm.includes('/compaction/')
+}
+
+function probeClaudeLikeWindow(file: string): {
+  sessionId?: string
+  cwd?: string
+  title?: string
+  firstUser?: string
+  createdAt?: number
+  lastAt?: number
+  sidechain: boolean
+  skipped: number
+} {
+  const w = readJsonlWindow(file, 32_768, 16_384)
+  let sessionId: string | undefined
+  let cwd: string | undefined
+  let title: string | undefined
+  let firstUser: string | undefined
+  let createdAt: number | undefined
+  let lastAt: number | undefined
+  let sidechain = false
+  const inspect = (rec: unknown, isHead: boolean): void => {
+    if (!isObj(rec)) return
+    if (rec['isSidechain'] === true) sidechain = true
+    if (rec['isMeta'] === true || rec['isSynthetic'] === true || rec['isCompactSummary'] === true) return
+    sessionId ??= str(rec['sessionId']) ?? str(rec['session_id'])
+    cwd ??= str(rec['cwd'])
+    const at = toMs(rec['timestamp'])
+    if (at !== undefined) {
+      lastAt = Math.max(lastAt ?? 0, at)
+      if (isHead) createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+    }
+    const type = str(rec['type'])
+    if (type === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
+    if (type === 'custom-title' || type === 'ai-title') {
+      title = str(rec['customTitle']) ?? str(rec['title']) ?? str(rec['aiTitle']) ?? title
+    }
+    if (type === 'user' && !firstUser) {
+      const m = isObj(rec['message']) ? rec['message'] : rec
+      const txt = textOfContent(m['content'] ?? rec['content']).trim()
+      if (txt && !CLAUDE_SYSTEM_PREFIXES.some((p) => txt.startsWith(p)) && !txt.startsWith('<bash-input>')) {
+        firstUser = txt
+      }
+    }
+  }
+  for (const r of w.head) inspect(r, true)
+  for (const r of w.tail) inspect(r, false)
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(title ? { title } : {}),
+    ...(firstUser ? { firstUser } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+    sidechain,
+    skipped: w.skipped,
+  }
 }
 
 function scanSimpleJsonlFiles(opts: {
@@ -2467,23 +2978,36 @@ function scanSimpleJsonlFiles(opts: {
       let lastAt: number | undefined
       for (const rec of [...w.head, ...w.tail]) {
         if (!isObj(rec)) continue
-        id ??= str(rec['sessionId']) ?? str(rec['session_id']) ?? str(rec['id'])
-        cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory'])
+        const recType = str(rec['type'])
+        const dataObj = isObj(rec['data']) ? rec['data'] : undefined
+        const ctxObj = dataObj && isObj(dataObj['context']) ? dataObj['context'] : undefined
+        id ??= str(rec['sessionId']) ?? str(rec['session_id']) ?? (recType === 'session.start' ? str(dataObj?.['sessionId']) : undefined) ?? str(rec['id'])
+        cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory']) ?? str(dataObj?.['cwd']) ?? str(ctxObj?.['cwd'])
         const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
         if (at !== undefined) {
           createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
           lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
         }
-        if (str(rec['type']) === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
+        if (recType === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
         if (str(rec['title'])) title ??= str(rec['title'])
-        const msgObj = isObj(rec['message']) ? rec['message'] : isObj(rec['data']) ? rec['data'] : rec
-        const role = str(msgObj['role']) ?? str(rec['role']) ?? (str(rec['type']) === 'user' ? 'user' : undefined)
+        if (recType === 'user.message' && dataObj && !firstUser) {
+          const text = textOfContent(dataObj['content'] ?? dataObj['transformedContent'] ?? dataObj['text']).trim()
+          if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
+        }
+        const msgObj = isObj(rec['message']) ? rec['message'] : dataObj ?? rec
+        const role = str(msgObj['role']) ?? str(rec['role']) ?? (recType === 'user' ? 'user' : undefined)
         if (role === 'user' && !firstUser) {
           const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
           if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
         }
       }
-      const engineRef = id ?? basename(file, '.jsonl')
+      if (!cwd && opts.engine === 'cursor') {
+        cwd = inferCursorCwdFromPath(file)
+      }
+      const fallbackId = basename(file, '.jsonl') === 'events'
+        ? basename(dirname(file))
+        : basename(file, '.jsonl')
+      const engineRef = id ?? fallbackId
       out.push({
         engine: opts.engine,
         engineRef,
@@ -2538,28 +3062,67 @@ export function findNativeAcpTranscriptFile(
     const d = join(homeDir, '.local', 'share', 'mimocode')
     return existsSync(d) ? { file: d, kind: 'opencode-dir' } : undefined
   }
-  const simpleRoots: Record<string, string[]> = {
-    cursor: [join(homeDir, '.cursor', 'projects')],
-    droid: [join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')],
-    copilot: [join(homeDir, '.copilot', 'session-state')],
-    omp: [join(homeDir, '.omp', 'agent', 'sessions'), join(homeDir, '.pi', 'agent', 'sessions')],
+  if (agentId === 'kimi') {
+    for (const root of [join(homeDir, '.kimi-code', 'sessions'), join(homeDir, '.kimi', 'sessions')]) {
+      if (!existsSync(root)) continue
+      for (const fn of ['context.jsonl', 'wire.jsonl']) {
+        const direct = join(root, engineRef, fn)
+        if (existsSync(direct)) return { file: direct, kind: 'simple-jsonl' }
+      }
+      let dirs: Dirent[] = []
+      try { dirs = readdirSync(root, { withFileTypes: true }) } catch { continue }
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue
+        const sdir = join(root, d.name)
+        const statePath = join(sdir, 'state.json')
+        let matches = d.name === engineRef
+        if (!matches && existsSync(statePath)) {
+          try {
+            const raw = JSON.parse(readFileSync(statePath, 'utf8')) as unknown
+            if (isObj(raw) && (str(raw['session_id']) === engineRef || str(raw['id']) === engineRef)) matches = true
+          } catch { /* ignore */ }
+        }
+        if (matches) {
+          for (const fn of ['context.jsonl', 'wire.jsonl']) {
+            const cand = join(sdir, fn)
+            if (existsSync(cand)) return { file: cand, kind: 'simple-jsonl' }
+          }
+        }
+      }
+    }
+    return undefined
   }
-  const roots = simpleRoots[agentId]
-  if (roots) {
+  const simpleRoots: Record<string, { roots: string[]; maxDepth: number; excludeSubagents?: boolean }> = {
+    cursor: { roots: [join(homeDir, '.cursor', 'projects')], maxDepth: 6, excludeSubagents: true },
+    droid: { roots: [join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')], maxDepth: 5 },
+    copilot: { roots: [join(homeDir, '.copilot', 'session-state')], maxDepth: 5 },
+    omp: { roots: [join(homeDir, '.omp', 'agent', 'sessions'), join(homeDir, '.pi', 'agent', 'sessions')], maxDepth: 5 },
+  }
+  const spec = simpleRoots[agentId]
+  if (spec) {
     const target = `${engineRef}.jsonl`
-    for (const root of roots) {
+    for (const root of spec.roots) {
       if (!existsSync(root)) continue
       const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
       while (stack.length > 0) {
         const cur = stack.pop()!
-        if (cur.depth > 4) continue
+        if (cur.depth > spec.maxDepth) continue
         let entries
         try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
         for (const e of entries) {
           const full = join(cur.dir, e.name)
-          if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
-          else if (e.isFile() && (e.name === target || (e.name.endsWith('.jsonl') && e.name.includes(engineRef)))) {
-            return { file: full, kind: 'simple-jsonl' }
+          if (e.isDirectory()) {
+            if (spec.excludeSubagents && (e.name === 'subagents' || e.name === 'compaction')) continue
+            stack.push({ dir: full, depth: cur.depth + 1 })
+          } else if (e.isFile()) {
+            if (spec.excludeSubagents && isCursorSubagentOrCompactionPath(full)) continue
+            if (
+              e.name === target
+              || (e.name === 'events.jsonl' && basename(cur.dir) === engineRef)
+              || (e.name.endsWith('.jsonl') && e.name.includes(engineRef))
+            ) {
+              return { file: full, kind: 'simple-jsonl' }
+            }
           }
         }
       }
@@ -2574,7 +3137,7 @@ export function findNativeAcpTranscriptFile(
  * Hermes, Goose, Oh My Pi). Strictly read-only and best-effort; never throws on missing or unreadable stores.
  */
 export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: number } = {}): DiscoveredSession[] {
-  const maxPerAgent = opts.maxPerAgent ?? 100
+  const maxPerAgent = opts.maxPerAgent ?? 500
   const out: DiscoveredSession[] = []
 
   // 1. Antigravity Desktop (`~/.gemini/antigravity`) + Antigravity CLI (`~/.gemini/antigravity-cli`)
@@ -2627,6 +3190,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
   )
 
   // 3. Claude-compatible JSONL stores: CodeBuddy (`~/.codebuddy/projects`), Qwen Code (`~/.qwen/projects`), Qoder (`~/.qoder/projects`)
+  //    Sort all candidate files by mtime descending BEFORE slicing and parse only head/tail windows (fast + never drops recent sessions).
   const claudeCompatAgents: Array<{ engine: string; root: string; store: string; label: string }> = [
     { engine: 'codebuddy', root: join(homeDir, '.codebuddy'), store: 'codebuddy', label: 'CodeBuddy (~/.codebuddy)' },
     { engine: 'qwen-code', root: join(homeDir, '.qwen'), store: 'qwen-code', label: 'Qwen Code (~/.qwen)' },
@@ -2635,49 +3199,55 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
   for (const entry of claudeCompatAgents) {
     const projects = join(entry.root, 'projects')
     if (!existsSync(projects)) continue
-    const found: DiscoveredSession[] = []
     let dirs
     try { dirs = readdirSync(projects, { withFileTypes: true }) } catch { continue }
+    const candidates: Array<{ full: string; mtimeMs: number }> = []
     for (const proj of dirs) {
       if (!proj.isDirectory()) continue
       const pdir = join(projects, proj.name)
       let files
       try { files = readdirSync(pdir).filter((f) => f.endsWith('.jsonl') && !f.startsWith('agent-')) } catch { continue }
       for (const f of files) {
-        if (found.length >= maxPerAgent * 2) break
         const full = join(pdir, f)
-        try {
-          const st = statSync(full)
-          const id = basename(f, '.jsonl')
-          const imported = importClaudeTranscript(full, { sessionId: 'probe', engineRef: id, maxEvents: 1 })
-          found.push({
-            engine: entry.engine,
-            engineRef: id,
-            ...(imported.cwd ? { cwd: imported.cwd } : {}),
-            title: imported.title ?? '(untitled)',
-            ...(imported.createdAt !== undefined ? { createdAt: imported.createdAt } : {}),
-            lastAt: imported.lastAt ?? Math.round(st.mtimeMs),
-            startedBy: 'device',
-            file: full,
-            recent: [],
-            skippedLines: 0,
-            format: 'claude-compat-jsonl',
-            sourceStore: entry.store,
-            sourceLabel: entry.label,
-            canImportHistory: true,
-          })
-        } catch { /* skip unreadable */ }
+        const mtimeMs = safeStatMtimeMs(full)
+        if (mtimeMs !== undefined) candidates.push({ full, mtimeMs })
       }
     }
-    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const found: DiscoveredSession[] = []
+    for (const { full, mtimeMs } of candidates) {
+      if (found.length >= maxPerAgent) break
+      try {
+        const meta = probeClaudeLikeWindow(full)
+        if (meta.sidechain) continue
+        const id = meta.sessionId ?? basename(full, '.jsonl')
+        found.push({
+          engine: entry.engine,
+          engineRef: id,
+          ...(meta.cwd ? { cwd: meta.cwd } : {}),
+          title: clip((meta.title ?? meta.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+          ...(meta.createdAt !== undefined ? { createdAt: meta.createdAt } : {}),
+          lastAt: meta.lastAt ?? Math.round(mtimeMs),
+          startedBy: 'device',
+          file: full,
+          recent: [],
+          skippedLines: meta.skipped,
+          format: 'claude-compat-jsonl',
+          sourceStore: entry.store,
+          sourceLabel: entry.label,
+          canImportHistory: true,
+        })
+      } catch { /* skip unreadable */ }
+    }
+    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)))
   }
 
-  // 4. Gemini CLI (`~/.gemini/tmp/<projectHash>/chats/session-*.json`)
+  // 4. Gemini CLI (`~/.gemini/tmp/<projectHash>/chats/session-*.json`) — sorted newest-first before capping
   const geminiTmp = join(homeDir, '.gemini', 'tmp')
   if (existsSync(geminiTmp)) {
-    const found: DiscoveredSession[] = []
     let projDirs: Dirent[] = []
     try { projDirs = readdirSync(geminiTmp, { withFileTypes: true }) } catch { projDirs = [] }
+    const candidates: Array<{ full: string; projCwd?: string; mtimeMs: number }> = []
     for (const proj of projDirs) {
       if (!proj.isDirectory()) continue
       const chatsDir = join(geminiTmp, proj.name, 'chats')
@@ -2690,136 +3260,201 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
       let files
       try { files = readdirSync(chatsDir).filter((f) => f.startsWith('session-') && f.endsWith('.json')) } catch { continue }
       for (const f of files) {
-        if (found.length >= maxPerAgent * 2) break
         const full = join(chatsDir, f)
-        try {
-          const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
-          if (!isObj(raw)) continue
-          const id = str(raw['sessionId']) ?? basename(f, '.json')
-          const msgs = Array.isArray(raw['messages']) ? raw['messages'] : []
-          let firstUser: string | undefined
-          for (const m of msgs) {
-            if (isObj(m) && (m['type'] === 'user' || m['role'] === 'user')) {
-              const t = typeof m['content'] === 'string' ? m['content'].trim() : textOfContent(m['content']).trim()
-              if (t) { firstUser = t; break }
-            }
-          }
-          const createdAt = parseTimestampMs(raw['startTime'])
-          const lastAt = parseTimestampMs(raw['lastUpdated']) ?? Math.round(statSync(full).mtimeMs)
-          found.push({
-            engine: 'gemini',
-            engineRef: id,
-            ...(projCwd ? { cwd: projCwd } : {}),
-            title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
-            ...(createdAt !== undefined ? { createdAt } : {}),
-            lastAt,
-            startedBy: 'device',
-            file: full,
-            recent: [],
-            skippedLines: 0,
-            format: 'gemini-json',
-            sourceStore: 'gemini-cli',
-            sourceLabel: 'Gemini CLI',
-            canImportHistory: true,
-          })
-        } catch { /* skip corrupt */ }
+        const mtimeMs = safeStatMtimeMs(full)
+        if (mtimeMs !== undefined) candidates.push({ full, ...(projCwd ? { projCwd } : {}), mtimeMs })
       }
     }
-    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const found: DiscoveredSession[] = []
+    for (const { full, projCwd, mtimeMs } of candidates.slice(0, maxPerAgent)) {
+      try {
+        const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+        if (!isObj(raw)) continue
+        const id = str(raw['sessionId']) ?? basename(full, '.json')
+        const msgs = Array.isArray(raw['messages']) ? raw['messages'] : []
+        let firstUser: string | undefined
+        for (const m of msgs) {
+          if (isObj(m) && (m['type'] === 'user' || m['role'] === 'user')) {
+            const t = typeof m['content'] === 'string' ? m['content'].trim() : textOfContent(m['content']).trim()
+            if (t) { firstUser = t; break }
+          }
+        }
+        const createdAt = parseTimestampMs(raw['startTime'])
+        const lastAt = parseTimestampMs(raw['lastUpdated']) ?? Math.round(mtimeMs)
+        found.push({
+          engine: 'gemini',
+          engineRef: id,
+          ...(projCwd ? { cwd: projCwd } : {}),
+          title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          lastAt,
+          startedBy: 'device',
+          file: full,
+          recent: [],
+          skippedLines: 0,
+          format: 'gemini-json',
+          sourceStore: 'gemini-cli',
+          sourceLabel: 'Gemini CLI',
+          canImportHistory: true,
+        })
+      } catch { /* skip corrupt */ }
+    }
+    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)))
   }
 
-  // 5. Kimi CLI (`~/.kimi-code/sessions/session_*/state.json` & `~/.kimi/sessions/*`)
-  const kimiFound: DiscoveredSession[] = []
-  const kimiSeen = new Set<string>()
+  // 5. Kimi CLI (`~/.kimi-code/sessions/*` & `~/.kimi/sessions/*`: `state.json`, `context.jsonl`, `wire.jsonl`)
+  const kimiCandidates: Array<{ dir: string; dirName: string; stateFile?: string; jsonlFile?: string; mtimeMs: number }> = []
   for (const kimiRoot of [join(homeDir, '.kimi-code', 'sessions'), join(homeDir, '.kimi', 'sessions')]) {
     if (!existsSync(kimiRoot)) continue
     let dirs
     try { dirs = readdirSync(kimiRoot, { withFileTypes: true }) } catch { continue }
     for (const d of dirs) {
-      if (!d.isDirectory() || kimiFound.length >= maxPerAgent * 2) continue
-      const stateFile = join(kimiRoot, d.name, 'state.json')
-      if (!existsSync(stateFile)) continue
-      try {
-        const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as unknown
-        if (!isObj(raw)) continue
-        const id = str(raw['session_id']) ?? str(raw['id']) ?? d.name
-        if (kimiSeen.has(id)) continue
-        kimiSeen.add(id)
-        const cwd = str(raw['work_dir']) ?? str(raw['cwd']) ?? str(raw['directory'])
-        const title = clip((str(raw['title']) ?? str(raw['name']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
-        const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'])
-        const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt']) ?? Math.round(statSync(stateFile).mtimeMs)
-        kimiFound.push({
-          engine: 'kimi',
-          engineRef: id,
-          ...(cwd ? { cwd } : {}),
-          title,
-          ...(createdAt !== undefined ? { createdAt } : {}),
-          lastAt,
-          startedBy: 'device',
-          file: stateFile,
-          recent: [],
-          skippedLines: 0,
-          format: 'kimi-json',
-          sourceStore: 'kimi',
-          sourceLabel: 'Kimi CLI',
-          canImportHistory: true,
-        })
-      } catch { /* skip */ }
+      if (!d.isDirectory()) continue
+      const sdir = join(kimiRoot, d.name)
+      const stateFile = existsSync(join(sdir, 'state.json')) ? join(sdir, 'state.json') : undefined
+      const jsonlFile = existsSync(join(sdir, 'context.jsonl'))
+        ? join(sdir, 'context.jsonl')
+        : existsSync(join(sdir, 'wire.jsonl'))
+          ? join(sdir, 'wire.jsonl')
+          : undefined
+      if (!stateFile && !jsonlFile) continue
+      const mtimeMs = Math.max(
+        stateFile ? (safeStatMtimeMs(stateFile) ?? 0) : 0,
+        jsonlFile ? (safeStatMtimeMs(jsonlFile) ?? 0) : 0,
+      )
+      kimiCandidates.push({
+        dir: sdir,
+        dirName: d.name,
+        ...(stateFile ? { stateFile } : {}),
+        ...(jsonlFile ? { jsonlFile } : {}),
+        mtimeMs,
+      })
     }
   }
+  kimiCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const kimiFound: DiscoveredSession[] = []
+  const kimiSeen = new Set<string>()
+  for (const cand of kimiCandidates) {
+    if (kimiFound.length >= maxPerAgent) break
+    try {
+      let id = cand.dirName
+      let cwd: string | undefined
+      let title: string | undefined
+      let createdAt: number | undefined
+      let lastAt: number | undefined
+      if (cand.stateFile) {
+        const raw = JSON.parse(readFileSync(cand.stateFile, 'utf8')) as unknown
+        if (isObj(raw)) {
+          id = str(raw['session_id']) ?? str(raw['id']) ?? id
+          cwd = str(raw['work_dir']) ?? str(raw['cwd']) ?? str(raw['directory'])
+          title = str(raw['title']) ?? str(raw['name'])
+          createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'])
+          lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'])
+        }
+      }
+      if ((!title || !cwd) && cand.jsonlFile) {
+        const w = readJsonlWindow(cand.jsonlFile, 16_384, 4_096)
+        for (const rec of w.head) {
+          if (!isObj(rec)) continue
+          cwd ??= str(rec['cwd']) ?? str(rec['work_dir']) ?? str(rec['directory'])
+          const msgObj = isObj(rec['message']) ? rec['message'] : rec
+          const role = str(msgObj['role']) ?? str(rec['role'])
+          if (role === 'user' && !title) {
+            const t = textOfContent(msgObj['content'] ?? rec['content'] ?? rec['text']).trim()
+            if (t) title = t
+          }
+        }
+      }
+      if (kimiSeen.has(id)) continue
+      kimiSeen.add(id)
+      kimiFound.push({
+        engine: 'kimi',
+        engineRef: id,
+        ...(cwd ? { cwd } : {}),
+        title: clip((title ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        lastAt: lastAt ?? Math.round(cand.mtimeMs),
+        startedBy: 'device',
+        file: cand.jsonlFile ?? cand.stateFile ?? cand.dir,
+        recent: [],
+        skippedLines: 0,
+        format: 'kimi-json',
+        sourceStore: 'kimi',
+        sourceLabel: 'Kimi CLI',
+        canImportHistory: true,
+      })
+    } catch { /* skip */ }
+  }
   if (kimiFound.length > 0) {
-    out.push(...kimiFound.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    out.push(...kimiFound.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)))
   }
 
   // 6. Role-based JSONL stores: Cursor, Factory Droid, GitHub Copilot, Oh My Pi (OMP)
-  const collectJsonlFiles = (roots: readonly string[], predicate?: (fullPath: string) => boolean): string[] => {
+  const collectJsonlFiles = (
+    roots: readonly string[],
+    optsCollect: { maxDepth?: number; predicate?: (fullPath: string) => boolean; skipDir?: (dirName: string) => boolean } = {},
+  ): string[] => {
     const files: string[] = []
+    const maxDepth = optsCollect.maxDepth ?? 5
     for (const root of roots) {
       if (!existsSync(root)) continue
       const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
-      while (stack.length > 0 && files.length < maxPerAgent * 4) {
+      while (stack.length > 0 && files.length < 5_000) {
         const cur = stack.pop()!
-        if (cur.depth > 4) continue
+        if (cur.depth > maxDepth) continue
         let entries
         try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
         for (const e of entries) {
           const full = join(cur.dir, e.name)
-          if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
-          else if (e.isFile() && e.name.endsWith('.jsonl') && (!predicate || predicate(full))) files.push(full)
+          if (e.isDirectory()) {
+            if (optsCollect.skipDir?.(e.name)) continue
+            stack.push({ dir: full, depth: cur.depth + 1 })
+          } else if (e.isFile() && e.name.endsWith('.jsonl') && (!optsCollect.predicate || optsCollect.predicate(full))) {
+            files.push(full)
+          }
         }
       }
     }
     return files
   }
 
-  const cursorFiles = collectJsonlFiles([join(homeDir, '.cursor', 'projects')], (p) => p.includes('agent-transcripts'))
+  const cursorFiles = collectJsonlFiles([join(homeDir, '.cursor', 'projects')], {
+    maxDepth: 6,
+    skipDir: (name) => name === 'subagents' || name === 'compaction' || name.startsWith('.agent-data-'),
+    predicate: (p) => p.includes('agent-transcripts') && !isCursorSubagentOrCompactionPath(p),
+  })
   if (cursorFiles.length > 0) {
     out.push(...scanSimpleJsonlFiles({ engine: 'cursor', files: cursorFiles, sourceStore: 'cursor', sourceLabel: 'Cursor Agent', maxPerAgent }))
   }
   // Cursor ACP persisted sessions (`~/.cursor/acp-sessions/<uuid>/{meta.json,store.db}`), loaded via ACP `session/load`.
   const cursorAcpRoot = join(homeDir, '.cursor', 'acp-sessions')
   if (existsSync(cursorAcpRoot)) {
-    const cursorAcpFound: DiscoveredSession[] = []
     let dirs: Dirent[] = []
     try { dirs = readdirSync(cursorAcpRoot, { withFileTypes: true }) } catch { dirs = [] }
+    const acpCandidates: Array<{ name: string; metaPath: string; dbPath: string; mtimeMs: number }> = []
     for (const d of dirs) {
-      if (!d.isDirectory() || cursorAcpFound.length >= maxPerAgent * 2) continue
+      if (!d.isDirectory()) continue
       const metaPath = join(cursorAcpRoot, d.name, 'meta.json')
       const dbPath = join(cursorAcpRoot, d.name, 'store.db')
       if (!existsSync(metaPath) || !existsSync(dbPath)) continue
+      const mtimeMs = safeStatMtimeMs(dbPath)
+      if (mtimeMs !== undefined) acpCandidates.push({ name: d.name, metaPath, dbPath, mtimeMs })
+    }
+    acpCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const cursorAcpFound: DiscoveredSession[] = []
+    for (const { name, metaPath, dbPath, mtimeMs } of acpCandidates.slice(0, maxPerAgent)) {
       try {
         const raw = JSON.parse(readFileSync(metaPath, 'utf8')) as unknown
         if (!isObj(raw)) continue
         const cwd = str(raw['cwd'])
         const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
-        const st = statSync(dbPath)
         cursorAcpFound.push({
           engine: 'cursor',
-          engineRef: d.name,
+          engineRef: name,
           ...(cwd ? { cwd } : {}),
           title,
-          lastAt: Math.round(st.mtimeMs),
+          lastAt: Math.round(mtimeMs),
           startedBy: 'device',
           file: dbPath,
           recent: [],
@@ -2832,7 +3467,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
       } catch { /* skip unreadable */ }
     }
     if (cursorAcpFound.length > 0) {
-      out.push(...cursorAcpFound.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+      out.push(...cursorAcpFound)
     }
   }
   const droidFiles = collectJsonlFiles([join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')])
@@ -2848,7 +3483,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     out.push(...scanSimpleJsonlFiles({ engine: 'omp', files: ompFiles, sourceStore: 'omp', sourceLabel: 'Oh My Pi', maxPerAgent }))
   }
 
-  // 7. JSON metadata stores: Cline, Kiro, Grok, Devin
+  // 7. JSON metadata stores: Cline, Kiro, Grok, Devin — sorted newest-first before capping
   const scanJsonMetaStore = (spec: {
     engine: string
     roots: readonly string[]
@@ -2856,53 +3491,59 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     sourceLabel: string
     fileFilter?: (name: string) => boolean
   }): void => {
-    const found: DiscoveredSession[] = []
+    const candidates: Array<{ full: string; mtimeMs: number }> = []
     for (const root of spec.roots) {
       if (!existsSync(root)) continue
       const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
-      while (stack.length > 0 && found.length < maxPerAgent * 2) {
+      while (stack.length > 0 && candidates.length < 5_000) {
         const cur = stack.pop()!
-        if (cur.depth > 2) continue
+        if (cur.depth > 3) continue
         let entries
         try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
         for (const e of entries) {
           const full = join(cur.dir, e.name)
           if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
           else if (e.isFile() && e.name.endsWith('.json') && (!spec.fileFilter || spec.fileFilter(e.name))) {
-            try {
-              const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
-              if (!isObj(raw)) continue
-              const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
-              const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
-              const title = clip(
-                (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
-                200,
-              )
-              const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
-              const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(statSync(full).mtimeMs)
-              found.push({
-                engine: spec.engine,
-                engineRef: id,
-                ...(cwd ? { cwd } : {}),
-                title,
-                ...(createdAt !== undefined ? { createdAt } : {}),
-                lastAt,
-                startedBy: 'device',
-                file: full,
-                recent: [],
-                skippedLines: 0,
-                format: `${spec.engine}-json`,
-                sourceStore: spec.sourceStore,
-                sourceLabel: spec.sourceLabel,
-                canImportHistory: true,
-              })
-            } catch { /* skip corrupt */ }
+            const mtimeMs = safeStatMtimeMs(full)
+            if (mtimeMs !== undefined) candidates.push({ full, mtimeMs })
           }
         }
       }
     }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const found: DiscoveredSession[] = []
+    for (const { full, mtimeMs } of candidates.slice(0, maxPerAgent)) {
+      try {
+        const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+        if (!isObj(raw)) continue
+        const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
+        const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
+        const title = clip(
+          (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
+          200,
+        )
+        const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
+        const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(mtimeMs)
+        found.push({
+          engine: spec.engine,
+          engineRef: id,
+          ...(cwd ? { cwd } : {}),
+          title,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          lastAt,
+          startedBy: 'device',
+          file: full,
+          recent: [],
+          skippedLines: 0,
+          format: `${spec.engine}-json`,
+          sourceStore: spec.sourceStore,
+          sourceLabel: spec.sourceLabel,
+          canImportHistory: true,
+        })
+      } catch { /* skip corrupt */ }
+    }
     if (found.length > 0) {
-      out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+      out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)))
     }
   }
 
@@ -2935,10 +3576,11 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
     sourceLabel: 'Devin CLI',
   })
 
-  // 8. SQLite session stores: Hermes (`~/.hermes/state.db`) & Goose (`~/.local/share/goose/sessions/sessions.db`)
+  // 8. SQLite session stores: Hermes (`$HERMES_HOME/state.db` or `~/.hermes/state.db`) & Goose (`~/.local/share/goose/sessions/sessions.db`)
   const DbCtor = getSyncSqlite()
+  const hermesHome = process.env['HERMES_HOME']?.trim() || join(homeDir, '.hermes')
   const sqliteStores: Array<{ engine: string; dbPath: string; sourceStore: string; sourceLabel: string }> = [
-    { engine: 'hermes', dbPath: join(homeDir, '.hermes', 'state.db'), sourceStore: 'hermes', sourceLabel: 'Hermes' },
+    { engine: 'hermes', dbPath: join(hermesHome, 'state.db'), sourceStore: 'hermes', sourceLabel: 'Hermes' },
     { engine: 'goose', dbPath: join(homeDir, '.local', 'share', 'goose', 'sessions', 'sessions.db'), sourceStore: 'goose', sourceLabel: 'Goose' },
   ]
   for (const st of sqliteStores) {

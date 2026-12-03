@@ -110,14 +110,16 @@ class ReminderReadStore {
     const stream = clientStream()
     let last = stream.state
     const offInbox = stream.subscribeInbox(() => this.schedule())
+    const offReset = stream.subscribeReset(() => this.schedule(1_500))
     const offState = stream.onState((st) => {
-      if (st === 'live' && last !== 'live') this.schedule()
+      if (st === 'live' && last !== 'live' && stream.shouldReconcileRest()) this.schedule(1_500)
       last = st
     })
     this.teardown = () => {
       window.clearInterval(poll)
       document.removeEventListener('visibilitychange', onVis)
       offInbox()
+      offReset()
       offState()
       if (this.pushTimer !== null) {
         window.clearTimeout(this.pushTimer)
@@ -137,12 +139,12 @@ class ReminderReadStore {
     }
   }
 
-  private schedule(): void {
+  private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
     this.pushTimer = window.setTimeout(() => {
       this.pushTimer = null
       void this.load()
-    }, PUSH_DEBOUNCE_MS)
+    }, delayMs)
   }
 
   load = async (): Promise<void> => {

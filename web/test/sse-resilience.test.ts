@@ -280,3 +280,57 @@ test('SessionStream: reset invokes onSnapshotRequired, rewinds cursor, and recon
   assert.deepEqual(msgs, ['reset'])
   s.stop()
 })
+
+test('DocumentStream: decisive active probe verifies live stream via pong and reconnects immediately when server reports delivered=false', async () => {
+  const { DocumentStream } = await loadTs<typeof import('../src/lib/api/documentStream.ts')>('../src/lib/api/documentStream.ts')
+  const sources: ReturnType<typeof makeFakeSource>[] = []
+  let probeCalls = 0
+  let delivered = true
+  const ds = new DocumentStream({
+    client: {
+      post: async (path: string, body?: { nonce?: string }) => {
+        if (path === '/api/v1/docs/sync-ticket') return { ticket: `dt_${sources.length + 1}` } as never
+        if (path === '/api/v1/docs/stream/probe') {
+          probeCalls++
+          if (delivered) {
+            const active = sources.at(-1)!
+            setTimeout(() => active.emit('pong', { nonce: body?.nonce ?? '', serverTime: Date.now() }), 10)
+          }
+          return { ok: true, delivered } as never
+        }
+        throw new Error(`unexpected post ${path}`)
+      },
+      urlOf: (path, q) => `${path}?${new URLSearchParams(Object.entries(q ?? {}).map(([k, v]) => [k, String(v)])).toString()}`,
+    } as never,
+    after: 0,
+    onChange: () => {},
+    source: (url) => {
+      const s = makeFakeSource(url)
+      sources.push(s)
+      return s
+    },
+    staleTimeoutMs: 60_000,
+    idleProbeMs: 0,
+    decisiveProbeTimeoutMs: 180,
+  })
+
+  ds.start()
+  await flush()
+  assert.equal(sources.length, 1)
+  sources[0]!.emit('subscribed', { cursor: 0, latestSeq: 0, streamId: 'dsse_1' })
+  await flush()
+
+  // Healthy stream: probe triggers pong -> no reconnect
+  ds.probeNow('resume', 180)
+  await new Promise((r) => setTimeout(r, 220))
+  assert.equal(probeCalls, 1)
+  assert.equal(sources.length, 1, 'healthy docs stream answering pong must stay open')
+
+  // Dead stream on server: delivered=false -> immediate reconnect
+  delivered = false
+  ds.probeNow('resume', 180)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(probeCalls, 2)
+  assert.equal(sources.length, 2, 'delivered=false must immediately reopen docs stream')
+  ds.stop()
+})

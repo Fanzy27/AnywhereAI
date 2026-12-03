@@ -173,6 +173,8 @@ export interface FetchSseOptions {
   signal?: AbortSignal
   /** Called on open and on every incoming chunk (including SSE comments/heartbeats) for liveness watchdogs. */
   onActivity?: () => void
+  /** Called once HTTP 200 headers arrive (exposes optional server replay cursor and active stream id for probing). */
+  onOpen?: (info: { cursor?: string; streamId?: string }) => void
   /** Abort the initial HTTP handshake if response headers do not arrive within this many ms. */
   connectTimeoutMs?: number
 }
@@ -183,28 +185,59 @@ export interface FetchSseHandle {
   status: number
   /** Optional server-provided replay cursor header (`x-sse-cursor`) from the initial handshake. */
   cursor?: string
+  /** Optional server-provided stream id header (`x-sse-stream-id`) used for active end-to-end probes. */
+  streamId?: string
   source: SseSource
   close(): void
 }
 
-interface SourceBase { source: SseSource; listeners: Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>; ctl: AbortController; release: () => void }
+interface SourceBase {
+  source: SseSource
+  listeners: Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>
+  ctl: AbortController
+  release: () => void
+  setReader: (reader: ReadableStreamDefaultReader<Uint8Array> | undefined) => void
+}
+
+const YIELD_EVERY_FRAMES = 48
+const yieldToMain = (): Promise<void> => new Promise((resolve) => {
+  const t = setTimeout(resolve, 0)
+  ;(t as unknown as { unref?: () => void }).unref?.()
+})
 
 /** A ready-to-use source: listeners can be attached synchronously, before the HTTP request resolves. */
 function makeSource(signal?: AbortSignal): SourceBase {
   const ctl = new AbortController()
-  const onAbort = (): void => ctl.abort()
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  const cancelReader = (): void => {
+    const r = activeReader
+    activeReader = undefined
+    if (r && typeof r.cancel === 'function') {
+      try { void r.cancel().catch(() => {}) } catch { /* ignore */ }
+    }
+  }
+  const onAbort = (): void => { cancelReader(); ctl.abort() }
   signal?.addEventListener('abort', onAbort, { once: true })
   const listeners = new Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>()
-  const release = (): void => { signal?.removeEventListener('abort', onAbort) }
+  const release = (): void => { activeReader = undefined; signal?.removeEventListener('abort', onAbort) }
   const source: SseSource = {
     onopen: null, onerror: null,
     addEventListener: (t, cb) => { listeners.set(t, [...(listeners.get(t) ?? []), cb]) },
-    close: () => { release(); ctl.abort() },
+    close: () => { cancelReader(); release(); ctl.abort() },
   }
-  return { source, listeners, ctl, release }
+  return {
+    source,
+    listeners,
+    ctl,
+    release,
+    setReader: (r) => {
+      activeReader = r
+      if (r && ctl.signal.aborted) cancelReader()
+    },
+  }
 }
 
-async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number; cursor?: string }> {
+async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'onOpen' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number; cursor?: string; streamId?: string }> {
   let res: Response
   let connectTimer: ReturnType<typeof setTimeout> | undefined
   if (o.connectTimeoutMs && o.connectTimeoutMs > 0) {
@@ -216,6 +249,8 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
   if (connectTimer) clearTimeout(connectTimer)
   if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
   const cursorHeader = res.headers?.get?.('x-sse-cursor')?.trim() || undefined
+  const streamIdHeader = res.headers?.get?.('x-sse-stream-id')?.trim() || undefined
+  o.onOpen?.({ ...(cursorHeader ? { cursor: cursorHeader } : {}), ...(streamIdHeader ? { streamId: streamIdHeader } : {}) })
   o.onActivity?.()
   void (async () => {
     // Yield to the next macrotask so all async callers awaiting `openFetchSse` finish attaching `onerror` and event listeners before reading begins.
@@ -231,12 +266,14 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
     try {
       base.source.onopen?.({})
       const dec = new TextDecoder(); let buf = ''
-      const feed = (chunk: Uint8Array) => {
+      const feed = async (chunk: Uint8Array): Promise<void> => {
         o.onActivity?.()
         buf += dec.decode(chunk, { stream: true })
         if (buf.includes('\r')) buf = buf.replace(/\r\n/g, '\n')
         let i: number
+        let dispatched = 0
         while ((i = buf.indexOf('\n\n')) >= 0) {
+          if (base.ctl.signal.aborted) return
           const frame = buf.slice(0, i); buf = buf.slice(i + 2)
           let type = 'message', id = '', data = ''
           for (const line of frame.split('\n')) {
@@ -246,38 +283,51 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
             else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /, '')
           }
           for (const cb of base.listeners.get(type) ?? []) cb({ data, lastEventId: id })
+          dispatched++
+          if (dispatched >= YIELD_EVERY_FRAMES && buf.includes('\n\n')) {
+            dispatched = 0
+            await yieldToMain()
+            if (base.ctl.signal.aborted) return
+          }
         }
       }
       const body = res.body as ReadableStream<Uint8Array> & Partial<AsyncIterable<Uint8Array>>
       if (typeof body.getReader === 'function') {
         reader = body.getReader()
+        base.setReader(reader)
         for (;;) {
           const { value, done } = await reader.read()
           if (done || base.ctl.signal.aborted) break
-          if (value) feed(value)
+          if (value) await feed(value)
         }
       } else {
         for await (const chunk of body as AsyncIterable<Uint8Array>) {
           if (base.ctl.signal.aborted) break
-          feed(chunk)
+          await feed(chunk)
         }
       }
       if (!base.ctl.signal.aborted) base.source.onerror?.({})
     } catch { if (!base.ctl.signal.aborted) base.source.onerror?.({}) }
     finally {
-      if (reader) { try { reader.releaseLock() } catch { /* already released */ } }
+      base.setReader(undefined)
+      if (reader) {
+        if (base.ctl.signal.aborted && typeof reader.cancel === 'function') {
+          try { void reader.cancel().catch(() => {}) } catch { /* ignore */ }
+        }
+        try { reader.releaseLock() } catch { /* already released */ }
+      }
       base.release()
     }
   })()
-  return { ok: true, status: res.status, ...(cursorHeader ? { cursor: cursorHeader } : {}) }
+  return { ok: true, status: res.status, ...(cursorHeader ? { cursor: cursorHeader } : {}), ...(streamIdHeader ? { streamId: streamIdHeader } : {}) }
 }
 
 /** One fetch-based SSE exchange for callers that need the HTTP status (auth detection) before reading frames. */
 export async function openFetchSse(url: string, o: FetchSseOptions = {}): Promise<FetchSseHandle> {
   const base = makeSource(o.signal)
-  const { ok, status, cursor } = await pump(base, url, o.fetchFn ?? fetch, o.headers, o)
+  const { ok, status, cursor, streamId } = await pump(base, url, o.fetchFn ?? fetch, o.headers, o)
   if (!ok) base.source.close()
-  return { ok, status, ...(cursor ? { cursor } : {}), source: base.source, close: () => base.source.close() }
+  return { ok, status, ...(cursor ? { cursor } : {}), ...(streamId ? { streamId } : {}), source: base.source, close: () => base.source.close() }
 }
 
 /** Minimal fetch-based SSE source (EventSource replacement). Listeners may be attached synchronously. */

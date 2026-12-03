@@ -18,6 +18,7 @@
 #   --public-url <https://...>   Public URL exposed by tunnel (auto-detected for Tailscale when omitted)
 #   --mirror <prefix>            Mirror prefix for GitHub downloads (e.g. https://ghfast.top/)
 #   --with-browser               Also install Playwright Chromium + OS libs (skipped by default for fast low-RAM install)
+#   --behind-nginx               Keep Core on 127.0.0.1:<port>, skip Caddy, and write a ready-to-use Nginx reverse-proxy config to /etc/anywhereai/nginx-anywhereai.conf (alias: --behind-proxy)
 #   --no-tls                     Skip HTTPS setup (LAN / direct HTTP mode; binds 127.0.0.1:<port> unless --lan or --intranet is set)
 #   --lan                        With --no-tls, listen on 0.0.0.0:<port> for trusted LAN / intranet access
 #   --intranet                   Direct intranet HTTP/WebSocket mode (implies --no-tls --lan; never uses SSH tunnels or VPN)
@@ -52,6 +53,7 @@ DOMAIN=""
 EMAIL=""
 PUBLIC_IP_OVERRIDE=""
 NO_TLS=0
+BEHIND_PROXY=0
 LAN_BIND=0
 INTRANET_MODE=0
 CORE_PORT=${AA_PORT:-8787}
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
     --email) EMAIL=${2:?}; shift 2 ;;
     --public-ip) PUBLIC_IP_OVERRIDE=${2:?}; shift 2 ;;
     --no-tls) NO_TLS=1; shift ;;
+    --behind-nginx|--behind-proxy) BEHIND_PROXY=1; shift ;;
     --lan) LAN_BIND=1; shift ;;
     --intranet) INTRANET_MODE=1; NO_TLS=1; LAN_BIND=1; shift ;;
     --port) CORE_PORT=${2:?}; PORT_EXPLICIT=1; shift 2 ;;
@@ -263,7 +266,7 @@ detect_public_ip() {
     return 0
   fi
   local ip=""
-  for ep in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
+  for ep in "https://api.ipify.org" "https://4.ipw.cn" "https://myip.ipip.net/s" "https://ifconfig.me/ip" "https://icanhazip.com" "https://ip.sb"; do
     ip=$(curl -fsS -4 --connect-timeout 4 --max-time 6 "$ep" 2>/dev/null | tr -d '[:space:]' || true)
     if is_public_ipv4 "$ip"; then
       printf '%s' "$ip"
@@ -640,7 +643,7 @@ write_caddy_site() {
   cat <<SITE
 $site_header {
 ${tls_directive:+	$tls_directive}
-	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
+	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/stream /api/v1/chief/events /api/v1/sessions/*/stream
 	encode @compressible gzip
 $acme_block
 $web_block
@@ -653,29 +656,43 @@ $web_block
 SITE
 }
 
+is_stock_caddyfile() {
+  local f=$1
+  [ ! -s "$f" ] && return 0
+  grep -q '/usr/share/caddy' "$f" || return 1
+  # Stock Debian/Ubuntu Caddyfile only defines a single `:80 { ... }` placeholder block.
+  if grep -E '^[[:space:]]*[^#[:space:]][^{]*\{' "$f" | grep -qvE '^[[:space:]]*:80[[:space:]]*\{'; then
+    return 1
+  fi
+  return 0
+}
+
 apply_caddyfile() {
   local match_key=$1 site_block=$2
   local caddyfile=/etc/caddy/Caddyfile
   install -d -m 0755 /etc/caddy
-  if [ ! -s "$caddyfile" ] || (grep -q '/usr/share/caddy' "$caddyfile" && ! grep -qE '^[^#[:space:]][^{]*\{' "$caddyfile"); then
-    printf '%s\n' "$site_block" > "$caddyfile"
-  elif grep -Fq "$match_key {" "$caddyfile"; then
+  if is_stock_caddyfile "$caddyfile"; then
+    printf '# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" > "$caddyfile"
+  elif grep -q '# BEGIN ANYWHEREAI' "$caddyfile"; then
     local backup="$caddyfile.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
     cp "$caddyfile" "$backup"
-    # Replace existing managed site cleanly only if marked, else leave intact
-    if grep -q '# BEGIN ANYWHEREAI' "$caddyfile"; then
-      awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' "$backup" > "$caddyfile"
-      printf '\n# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" >> "$caddyfile"
-    else
-      say "Caddy already has a site for $match_key; leaving it unchanged"
+    awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' "$backup" > "$caddyfile"
+    printf '\n# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" >> "$caddyfile"
+    if ! caddy validate --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1; then
+      cp "$backup" "$caddyfile"
+      say "ERROR: Caddy rejected updated site for $match_key; restored $backup"
+      return 1
     fi
+  elif grep -Fq "$match_key {" "$caddyfile"; then
+    say "Caddy already has an unmanaged site for $match_key; leaving it unchanged"
   else
     local backup="$caddyfile.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
     cp "$caddyfile" "$backup"
     printf '\n# BEGIN ANYWHEREAI\n%s\n# END ANYWHEREAI\n' "$site_block" >> "$caddyfile"
     if ! caddy validate --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1; then
       cp "$backup" "$caddyfile"
-      die "Caddy rejected the new site; restored $backup"
+      say "ERROR: Caddy rejected the new site for $match_key; restored $backup"
+      return 1
     fi
     say "appended site to existing Caddyfile (backup: $backup)"
   fi
@@ -684,7 +701,9 @@ apply_caddyfile() {
 
 say "release bundle: $BUNDLE"
 [ -n "$CHIEF_BUNDLE" ] && say "chief bundle (separate): $CHIEF_BUNDLE"
-if [ -n "$DOMAIN" ]; then
+if [ "$BEHIND_PROXY" = 1 ]; then
+  say "network mode: behind existing reverse proxy / Nginx (127.0.0.1:$CORE_PORT, Caddy skipped)"
+elif [ -n "$DOMAIN" ]; then
   say "domain: $DOMAIN"
 elif [ "$INTRANET_MODE" = 1 ]; then
   say "network mode: direct intranet HTTP (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
@@ -777,6 +796,91 @@ fi
 
 [ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/package.json" ] || die "bundle does not look like an AnywhereAI server release (package.json missing)"
 
+detect_linux_libc() {
+  if ldd --version 2>&1 | grep -qi musl; then
+    printf 'musl'
+  else
+    printf 'gnu'
+  fi
+}
+
+install_native_addon_isolated() {
+  local pkg_spec=$1 pkg_name=$2 dest_nm=$3
+  local tmp_nb
+  tmp_nb=$(mktemp -d)
+  printf '{"name":"aa-native-addon-fetch","private":true}\n' > "$tmp_nb/package.json"
+  local npm_reg_args=()
+  if ! curl -fsSI --connect-timeout 5 https://registry.npmjs.org >/dev/null 2>&1; then
+    npm_reg_args+=(--registry=https://registry.npmmirror.com)
+  fi
+  local ok=0
+  if ( cd "$tmp_nb" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --no-audit --no-fund "$pkg_spec" "${npm_reg_args[@]}" >/dev/null 2>&1 ); then
+    ok=1
+  elif [ "${#npm_reg_args[@]}" -eq 0 ]; then
+    say "retrying $pkg_spec via https://registry.npmmirror.com..."
+    if ( cd "$tmp_nb" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --no-audit --no-fund "$pkg_spec" --registry=https://registry.npmmirror.com >/dev/null 2>&1 ); then
+      ok=1
+    fi
+  fi
+  if [ "$ok" = 1 ] && [ -d "$tmp_nb/node_modules/$pkg_name" ]; then
+    mkdir -p "$(dirname "$dest_nm/$pkg_name")"
+    rm -rf "$dest_nm/$pkg_name"
+    cp -a "$tmp_nb/node_modules/$pkg_name" "$dest_nm/$pkg_name"
+    rm -rf "$tmp_nb"
+    return 0
+  fi
+  rm -rf "$tmp_nb"
+  return 1
+}
+
+ensure_chief_native_bindings() {
+  local nm_dir="$CORE_DIR/node_modules"
+  local libc
+  libc=$(detect_linux_libc)
+
+  # Restore executable bits on helper binaries skipped by --ignore-scripts
+  local bin_path
+  for bin_path in \
+    "$nm_dir/@vscode/ripgrep-linux-${ARCH}/bin/rg" \
+    "$nm_dir/node-pty/prebuilds/linux-${ARCH}/spawn-helper" \
+    "$nm_dir/@deepseek-ai/dsh-subprocess-local/node_modules/node-pty/prebuilds/linux-${ARCH}/spawn-helper"; do
+    [ -f "$bin_path" ] && chmod 0755 "$bin_path" 2>/dev/null || true
+  done
+
+  # Verify & self-heal platform-specific native optionalDependencies (protects against older tarballs or musl hosts)
+  local checks=(
+    "node-addon-require-builtin|node-addon-require-builtin-linux-${ARCH}-${libc}|required"
+    "@deepseek-ai/node-addon-system|@deepseek-ai/node-addon-system-linux-${ARCH}|optional"
+    "@ubjs/node|@ubjs/node-linux-${ARCH}-${libc}|optional"
+  )
+  local entry parent_pkg child_pkg severity parent_json child_dir ver spec
+  for entry in "${checks[@]}"; do
+    IFS='|' read -r parent_pkg child_pkg severity <<< "$entry"
+    parent_json="$nm_dir/$parent_pkg/package.json"
+    [ -f "$parent_json" ] || continue
+    child_dir="$nm_dir/$child_pkg"
+    if [ -d "$child_dir" ] && find "$child_dir" -type f -name '*.node' 2>/dev/null | grep -q .; then
+      continue
+    fi
+    ver=$("$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const name = process.argv[2];
+      process.stdout.write((p.optionalDependencies && p.optionalDependencies[name]) || p.version || "");
+    ' "$parent_json" "$child_pkg" 2>/dev/null || true)
+    spec="${child_pkg}${ver:+@${ver}}"
+    say "native addon ${child_pkg} missing from bundle; auto-installing ${spec} in isolated staging..."
+    if install_native_addon_isolated "$spec" "$child_pkg" "$nm_dir" \
+      && find "$child_dir" -type f -name '*.node' 2>/dev/null | grep -q .; then
+      say "installed missing native addon: ${spec}"
+    elif [ "$severity" = "required" ]; then
+      die "Chief native binding ${spec} is missing and could not be installed automatically. Check npm registry connectivity or upgrade to a fixed AnywhereAI server release."
+    else
+      say "WARNING: optional native addon ${spec} could not be installed; continuing"
+    fi
+  done
+}
+
 if [ "$DRY_RUN" = 0 ]; then
   PG_PKG="$CORE_DIR/node_modules/@embedded-postgres/linux-$ARCH"
   if [ -d "$PG_PKG" ]; then
@@ -789,13 +893,14 @@ if [ "$DRY_RUN" = 0 ]; then
       NPM_REG_ARGS+=(--registry=https://registry.npmmirror.com)
     fi
     if [ -f "$CORE_DIR/package-lock.json" ]; then
-      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --include=optional --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
     else
-      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --include=optional --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
     fi
   fi
   [ -d "$PG_PKG" ] || die "embedded Postgres for linux-$ARCH was not installed"
   [ -f "$PG_PKG/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$PG_PKG/scripts/hydrate-symlinks.js" >/dev/null 2>&1 || true
+  ensure_chief_native_bindings
 
   # Optional headless browser for Super Agent (skipped by default for fast/low-RAM installs)
   if [ "$WITH_BROWSER" = 1 ] && [ -f "$CORE_DIR/node_modules/playwright-core/cli.js" ]; then
@@ -830,20 +935,23 @@ upsert_env() {
 
 ENV_FILE="$STATE_DIR/core.env"
 CORE_HOST="127.0.0.1"
+CORE_TRUST_PROXY="true"
 if [ "$LAN_BIND" = 1 ] || [ "$INTRANET_MODE" = 1 ]; then
   CORE_HOST="0.0.0.0"
+  CORE_TRUST_PROXY="false"
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
   ADMIN_TOKEN="aa-admin-$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT) with generated owner token"
+    say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT AA_TRUST_PROXY=$CORE_TRUST_PROXY) with generated owner token"
   else
     (
       umask 077
       cat > "$ENV_FILE" <<ENV
 AA_HOST=$CORE_HOST
 AA_PORT=$CORE_PORT
+AA_TRUST_PROXY=$CORE_TRUST_PROXY
 AA_DATA_DIR=$DATA_DIR
 AA_VAULT=$DATA_DIR/vault
 AA_LOG_LEVEL=info
@@ -869,6 +977,9 @@ else
     else
       EXISTING_HOST=$(sed -n 's/^AA_HOST=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
       [ -n "$EXISTING_HOST" ] && CORE_HOST="$EXISTING_HOST"
+      if [ "$CORE_HOST" = "127.0.0.1" ]; then
+        grep -q '^AA_TRUST_PROXY=' "$ENV_FILE" || printf 'AA_TRUST_PROXY=true\n' >> "$ENV_FILE"
+      fi
     fi
   fi
 fi
@@ -1212,11 +1323,14 @@ CUNIT
   fi
 fi
 
-# ── 7. HTTPS & networking (Domain -> Auto Public IP HTTPS -> Tunnel -> Intranet/Local HTTP) ──────────────────
+# ── 7. HTTPS & networking (Behind-Proxy -> Domain -> Tunnel -> Intranet -> Auto Public IP HTTPS) ────────────
 EXTERNAL_URL=""
 TLS_MODE="none"
 TLS_WARNING=""
+TLS_ERROR=""
 IS_INTRANET="false"
+PORT80_OWNER=""
+NGINX_SNIPPET_PATH=""
 
 ensure_core_bind_all() {
   if [ "$DRY_RUN" = 0 ] && [ "$CORE_HOST" != "0.0.0.0" ]; then
@@ -1227,14 +1341,169 @@ ensure_core_bind_all() {
   fi
 }
 
+detect_port80_owner() {
+  [ "$DRY_RUN" = 0 ] || return 0
+  local out="" proc=""
+  if command -v ss >/dev/null 2>&1; then
+    out=$(ss -tlnp 2>/dev/null | awk 'NR>1 && ($3 ~ /:80$/ || $4 ~ /:80$/) {print}' || true)
+    if [ -n "$out" ]; then
+      proc=$(printf '%s\n' "$out" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx 'caddy' | head -n 1 || true)
+      if [ -z "$proc" ] && ! printf '%s\n' "$out" | grep -q '"caddy"'; then
+        proc="unknown"
+      fi
+    fi
+  elif command -v netstat >/dev/null 2>&1; then
+    out=$(netstat -tlnp 2>/dev/null | awk 'NR>2 && $4 ~ /:80$/ {print}' || true)
+    if [ -n "$out" ]; then
+      proc=$(printf '%s\n' "$out" | awk '{print $7}' | sed 's/^[0-9]*\///; s/:.*//' | grep -vx 'caddy' | head -n 1 || true)
+      if [ -z "$proc" ] && ! printf '%s\n' "$out" | grep -q '/caddy'; then
+        proc="unknown"
+      fi
+    fi
+  fi
+  printf '%s' "$proc"
+}
+
+write_nginx_proxy_snippet() {
+  local server_name=${1:-_}
+  NGINX_SNIPPET_PATH="$STATE_DIR/nginx-anywhereai.conf"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: write Nginx reverse-proxy snippet to $NGINX_SNIPPET_PATH (server_name $server_name -> 127.0.0.1:$CORE_PORT)"
+    return 0
+  fi
+  chmod o+rx "$STATE_DIR" 2>/dev/null || true
+  local web_section=""
+  if [ -d "$ROOT/current/web" ]; then
+    chmod o+x "$ROOT" "$ROOT/releases" "$(readlink -f "$ROOT/current")" 2>/dev/null || true
+    chmod -R o+rX "$ROOT/current/web" 2>/dev/null || true
+    web_section="    root $ROOT/current/web;
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }"
+  else
+    web_section="    location / {
+        proxy_pass http://127.0.0.1:${CORE_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \"upgrade\";
+        gzip off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 600s;
+    }"
+  fi
+  cat > "$NGINX_SNIPPET_PATH" <<NGINXCONF
+# AnywhereAI Nginx reverse proxy configuration (generated by install-server.sh)
+# AnywhereAI Core listens on 127.0.0.1:${CORE_PORT}.
+#
+# Option A - Dedicated vhost (domain or dedicated port 80):
+#   Copy this file to /etc/nginx/conf.d/anywhereai.conf (or /etc/nginx/sites-enabled/anywhereai.conf)
+#   and adjust listen / server_name / TLS certificates if needed.
+#
+# Option B - Shared port-80 default server (Nginx already hosts other services):
+#   1. Back up your existing nginx.conf before editing.
+#   2. Check /etc/nginx/default.d/ for stale anywhereai-acme.conf or conflicting location blocks and remove them.
+#   3. Replace/insert the location blocks inside your existing server { ... } as a WHOLE block
+#      (never edit nginx.conf by commenting lines one-by-one).
+#   4. Always validate before reload:
+#        sudo nginx -t && sudo systemctl reload nginx
+
+server {
+    listen 80;
+    server_name ${server_name};
+
+    client_max_body_size 105m;
+
+    location = /healthz {
+        proxy_pass http://127.0.0.1:${CORE_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:${CORE_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        gzip off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 600s;
+    }
+
+${web_section}
+}
+NGINXCONF
+  chmod 0644 "$NGINX_SNIPPET_PATH"
+}
+
+cleanup_temp_caddy_block() {
+  if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
+    awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > /etc/caddy/Caddyfile.tmp.clean
+    mv /etc/caddy/Caddyfile.tmp.clean /etc/caddy/Caddyfile
+    svc_reload_caddy >/dev/null 2>&1 || true
+  fi
+}
+
+extract_acme_error() {
+  printf '%s\n' "$1" \
+    | sed -E $'s/\x1B\\[[0-9;]*[A-Za-z]//g' \
+    | grep -Ei 'error|invalid|timeout|refused|firewall|detail|status|forbidden|failed|cannot|unable|rate' \
+    | tail -n 3 \
+    | tr '\r\n' ' ' \
+    | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' \
+    | cut -c1-280
+}
+
 setup_ip_shortlived_https() {
   local ip=$1
+  TLS_ERROR=""
   say "configuring automatic Let's Encrypt shortlived HTTPS for public IP: $ip"
-  install_caddy
+
+  # acme.sh requires openssl for CSR/key generation
+  if ! command -v openssl >/dev/null 2>&1; then
+    say "installing openssl for Let's Encrypt certificate generation..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q openssl >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q openssl >/dev/null 2>&1 || true
+    fi
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    TLS_ERROR="openssl_missing: install openssl and re-run to issue Let's Encrypt shortlived IP certificate"
+    say "WARNING: $TLS_ERROR"
+    return 1
+  fi
+
+  if ! ( install_caddy ); then
+    TLS_ERROR="caddy_install_failed: could not install Caddy reverse proxy"
+    say "WARNING: $TLS_ERROR"
+    return 1
+  fi
+
   local acme_webroot="/var/lib/anywhereai/acme-webroot"
   local cert_dir="$STATE_DIR/certs"
   local acme_home="$ROOT/acme"
-  install -d -m 0755 "$acme_webroot/.well-known/acme-challenge" "$cert_dir" "$acme_home"
+  install -d -m 0755 /var/lib/anywhereai "$acme_webroot" "$acme_webroot/.well-known" "$acme_webroot/.well-known/acme-challenge" "$cert_dir" "$acme_home"
+  chmod 0755 /var/lib/anywhereai "$acme_webroot" "$acme_webroot/.well-known" "$acme_webroot/.well-known/acme-challenge" 2>/dev/null || true
   chmod o+rx "$STATE_DIR" "$cert_dir" 2>/dev/null || true
 
   # Temporary HTTP-only Caddy listener on :80 for ACME HTTP-01 validation
@@ -1251,14 +1520,38 @@ http://$ip {
 }
 TMPSITE
 )
-  apply_caddyfile "http://$ip" "$temp_site"
+  if ! apply_caddyfile "http://$ip" "$temp_site"; then
+    TLS_ERROR="caddy_port80_bind_failed: failed to start or reload Caddy on port 80"
+    say "WARNING: $TLS_ERROR"
+    cleanup_temp_caddy_block
+    return 1
+  fi
+
+  # Verify Caddy is actually serving the ACME webroot locally on port 80 before calling Let's Encrypt
+  local probe_name="aa-probe-$$"
+  local probe_ok=0
+  ( umask 0022 && printf 'ok' > "$acme_webroot/.well-known/acme-challenge/$probe_name" )
+  for _ in 1 2 3 4 5; do
+    if [ "$(curl -fsS --max-time 3 --noproxy '*' -H "Host: $ip" "http://127.0.0.1/.well-known/acme-challenge/$probe_name" 2>/dev/null || true)" = "ok" ]; then
+      probe_ok=1
+      break
+    fi
+    sleep 1
+  done
+  rm -f "$acme_webroot/.well-known/acme-challenge/$probe_name"
+  if [ "$probe_ok" != 1 ]; then
+    TLS_ERROR="caddy_port80_self_check_failed: Caddy is not serving /.well-known/acme-challenge/ on port 80 (check if another service occupies port 80 or Caddy logs)"
+    say "WARNING: $TLS_ERROR"
+    cleanup_temp_caddy_block
+    return 1
+  fi
 
   # Install acme.sh into /opt/anywhereai/acme
   if [ ! -x "$acme_home/acme.sh" ]; then
     local acme_tmp
     acme_tmp=$(mktemp -d)
     local acme_tar_url="https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz"
-    if download_url "$acme_tar_url" "$acme_tmp/acme.tar.gz"; then
+    if ( download_url "$acme_tar_url" "$acme_tmp/acme.tar.gz" ); then
       tar -xzf "$acme_tmp/acme.tar.gz" -C "$acme_tmp"
       local acme_src
       acme_src=$(find "$acme_tmp" -maxdepth 1 -type d -name 'acme.sh-*' | head -n 1)
@@ -1268,23 +1561,32 @@ TMPSITE
     fi
     rm -rf "$acme_tmp"
   fi
-  [ -x "$acme_home/acme.sh" ] || return 1
+  if [ ! -x "$acme_home/acme.sh" ]; then
+    TLS_ERROR="acme_sh_install_failed: failed to download or install acme.sh from GitHub (pass --mirror if GitHub is blocked)"
+    say "WARNING: $TLS_ERROR"
+    cleanup_temp_caddy_block
+    return 1
+  fi
 
   local email_args=()
   [ -n "$EMAIL" ] && email_args=(--accountemail "$EMAIL")
   "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
     --register-account --server letsencrypt "${email_args[@]}" >/dev/null 2>&1 || true
 
-  if ! "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
-    --issue --server letsencrypt --cert-profile shortlived \
-    -d "$ip" --webroot "$acme_webroot" --keylength ec-256 >/dev/null 2>&1; then
-    # Retry only if an existing valid cert is already installed; otherwise clean temporary :80 ACME block.
+  # Issue shortlived (~6 days) Let's Encrypt IP cert with --days 3 renewal threshold and world-readable challenge files.
+  local acme_rc=0
+  local acme_log=""
+  acme_log=$( ( umask 0022 && "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
+    --issue --server letsencrypt --cert-profile shortlived --days 3 \
+    -d "$ip" --webroot "$acme_webroot" --keylength ec-256 ) 2>&1 ) || acme_rc=$?
+  # acme.sh exits 2 when a valid cert is already issued and not yet due for renewal
+  if [ "$acme_rc" -ne 0 ] && [ "$acme_rc" -ne 2 ]; then
     if [ ! -s "$cert_dir/ip.fullchain.pem" ] || [ ! -s "$cert_dir/ip.key.pem" ]; then
-      if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
-        awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > /etc/caddy/Caddyfile.tmp.clean
-        mv /etc/caddy/Caddyfile.tmp.clean /etc/caddy/Caddyfile
-        svc_reload_caddy >/dev/null 2>&1 || true
-      fi
+      local err_summary
+      err_summary=$(extract_acme_error "$acme_log")
+      TLS_ERROR="acme_issue_failed (exit $acme_rc): ${err_summary:-Lets Encrypt HTTP-01 validation failed; verify cloud security group and host firewall allow inbound TCP 80 and 443}"
+      say "WARNING: $TLS_ERROR"
+      cleanup_temp_caddy_block
       return 1
     fi
   fi
@@ -1293,11 +1595,21 @@ TMPSITE
   if [ "$SERVICE_MANAGER" != "systemd" ]; then
     reload_cmd="$ROOT/bin/anywhereai-ctl reload caddy || $ROOT/bin/anywhereai-ctl restart caddy"
   fi
-  "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
+  local install_log=""
+  local install_rc=0
+  install_log=$( "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
     --install-cert -d "$ip" --ecc \
     --fullchain-file "$cert_dir/ip.fullchain.pem" \
     --key-file "$cert_dir/ip.key.pem" \
-    --reloadcmd "$reload_cmd" >/dev/null 2>&1 || return 1
+    --reloadcmd "$reload_cmd" 2>&1 ) || install_rc=$?
+  if [ "$install_rc" -ne 0 ] || [ ! -s "$cert_dir/ip.fullchain.pem" ] || [ ! -s "$cert_dir/ip.key.pem" ]; then
+    local inst_err
+    inst_err=$(extract_acme_error "$install_log")
+    TLS_ERROR="acme_install_cert_failed (exit $install_rc): ${inst_err:-failed to install shortlived IP certificate into $cert_dir}"
+    say "WARNING: $TLS_ERROR"
+    cleanup_temp_caddy_block
+    return 1
+  fi
 
   chown root:caddy "$cert_dir/ip.fullchain.pem" "$cert_dir/ip.key.pem" 2>/dev/null || true
   chmod 644 "$cert_dir/ip.fullchain.pem"
@@ -1319,17 +1631,28 @@ http://$ip {
 $(write_caddy_site "https://$ip" "tls $cert_dir/ip.fullchain.pem $cert_dir/ip.key.pem" "$acme_webroot")
 IPSITE
 )
-  # Replace our managed block cleanly
-  if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
-    local b="/etc/caddy/Caddyfile.tmp.ip"
-    awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > "$b"
-    mv "$b" /etc/caddy/Caddyfile
-  elif [ -f /etc/caddy/Caddyfile ] && grep -Fq "http://$ip {" /etc/caddy/Caddyfile; then
-    : > /etc/caddy/Caddyfile
+  if ! apply_caddyfile "https://$ip" "$final_site"; then
+    TLS_ERROR="caddy_https_reload_failed: certificate was issued but Caddy failed to start/reload on port 443"
+    say "WARNING: $TLS_ERROR"
+    return 1
   fi
-  apply_caddyfile "https://$ip" "$final_site"
 
-  # 6-hour automatic renewal (shortlived IP certs are valid ~6 days)
+  # Verify Caddy is serving HTTPS locally on 443
+  local tls_ok=0
+  for _ in 1 2 3 4 5; do
+    if curl -fsSk --max-time 3 --noproxy '*' --resolve "$ip:443:127.0.0.1" "https://$ip/healthz" >/dev/null 2>&1; then
+      tls_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$tls_ok" != 1 ]; then
+    TLS_ERROR="caddy_port443_self_check_failed: Caddy did not answer https://$ip/healthz on port 443"
+    say "WARNING: $TLS_ERROR"
+    return 1
+  fi
+
+  # 6-hour automatic renewal (shortlived IP certs are valid ~6 days; --days 3 renews midway)
   if [ "$SERVICE_MANAGER" = "systemd" ]; then
     cat > /etc/systemd/system/anywhereai-ip-cert-renew.service <<RENEWSVC
 [Unit]
@@ -1338,6 +1661,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0022
 ExecStart=$acme_home/acme.sh --cron --home $acme_home --config-home $acme_home/config --cert-home $acme_home/certs
 RENEWSVC
     cat > /etc/systemd/system/anywhereai-ip-cert-renew.timer <<'RENEWTMR'
@@ -1360,16 +1684,44 @@ RENEWTMR
   return 0
 }
 
-if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
-  if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:$CORE_PORT"
+if [ "$BEHIND_PROXY" = 1 ]; then
+  [ "$DRY_RUN" = 0 ] && upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
+  PORT80_OWNER=$(detect_port80_owner)
+  if [ -n "$PUBLIC_URL" ]; then
+    EXTERNAL_URL="${PUBLIC_URL%/}"
+  elif [ -n "$DOMAIN" ]; then
+    if [ "$NO_TLS" = 1 ]; then EXTERNAL_URL="http://$DOMAIN"; else EXTERNAL_URL="https://$DOMAIN"; fi
+  elif [ -n "$ADVERTISE_HOST" ]; then
+    EXTERNAL_URL="http://${ADVERTISE_HOST}"
   else
-    install_caddy
-    SITE=$(write_caddy_site "$DOMAIN" "" "")
-    apply_caddyfile "$DOMAIN" "$SITE"
+    EXTERNAL_URL="http://$(detect_public_ip)"
   fi
-  EXTERNAL_URL="https://$DOMAIN"
-  TLS_MODE="domain-https"
+  write_nginx_proxy_snippet "${DOMAIN:-_}"
+  TLS_MODE="behind-nginx"
+  say "behind-nginx mode: Core listens on ${CORE_HOST}:${CORE_PORT}; Caddy skipped. Nginx snippet written to ${NGINX_SNIPPET_PATH}"
+  say "configure your Nginx with ${NGINX_SNIPPET_PATH}, verify with 'sudo nginx -t && sudo systemctl reload nginx', then connect via ${EXTERNAL_URL}"
+elif [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
+  PORT80_OWNER=$(detect_port80_owner)
+  if [ -n "$PORT80_OWNER" ]; then
+    upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
+    write_nginx_proxy_snippet "$DOMAIN"
+    EXTERNAL_URL="${PUBLIC_URL:-https://$DOMAIN}"
+    EXTERNAL_URL="${EXTERNAL_URL%/}"
+    TLS_MODE="behind-existing-proxy"
+    TLS_WARNING="port_80_occupied_by_${PORT80_OWNER}"
+    say "WARNING: port 80 is already occupied by '${PORT80_OWNER}'; skipped Caddy so existing web services are untouched."
+    say "Core listens on ${CORE_HOST}:${CORE_PORT}. Ready-to-use Nginx reverse-proxy config written to: ${NGINX_SNIPPET_PATH}"
+  else
+    if [ "$DRY_RUN" = 1 ]; then
+      say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:$CORE_PORT"
+    else
+      install_caddy
+      SITE=$(write_caddy_site "$DOMAIN" "" "")
+      apply_caddyfile "$DOMAIN" "$SITE"
+    fi
+    EXTERNAL_URL="https://$DOMAIN"
+    TLS_MODE="domain-https"
+  fi
 elif [ "$TUNNEL" != "none" ]; then
   if [ "$TUNNEL" = "tailscale" ]; then
     if [ "$DRY_RUN" = 1 ]; then
@@ -1432,9 +1784,13 @@ elif [ "$NO_TLS" = 1 ]; then
   EXTERNAL_URL="http://${HOST_ADDR:-127.0.0.1}:${CORE_PORT}"
   TLS_MODE="http-no-tls"
   say "no TLS: connection card uses $EXTERNAL_URL (direct HTTP; mobile apps require trusted HTTPS)"
+  if [ "$LAN_BIND" = 0 ]; then
+    say "NOTE: Core is bound to ${CORE_HOST}:${CORE_PORT} (loopback only). Put Nginx/reverse proxy in front (or use --behind-nginx), or pass --lan to listen on 0.0.0.0:${CORE_PORT}."
+  fi
 else
-  # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (or auto-switch to intranet HTTP if private)
+  # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (or reuse existing reverse proxy / intranet HTTP)
   DETECTED_IP=$(detect_public_ip)
+  PORT80_OWNER=$(detect_port80_owner)
   if [ "$DRY_RUN" = 1 ]; then
     say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h renewal"
     EXTERNAL_URL="https://$DETECTED_IP"
@@ -1447,6 +1803,18 @@ else
     TLS_MODE="intranet-http"
     IS_INTRANET="true"
     say "private/intranet network detected (no public IPv4); configured direct intranet HTTP at $EXTERNAL_URL (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
+  elif [ -n "$PORT80_OWNER" ]; then
+    # Port 80 already owned by nginx/apache/etc.: do NOT install Caddy or disrupt existing web services.
+    upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
+    write_nginx_proxy_snippet "_"
+    HOST_ADDR="${ADVERTISE_HOST:-$DETECTED_IP}"
+    EXTERNAL_URL="${PUBLIC_URL:-http://${HOST_ADDR}}"
+    EXTERNAL_URL="${EXTERNAL_URL%/}"
+    TLS_MODE="behind-existing-proxy"
+    TLS_WARNING="port_80_occupied_by_${PORT80_OWNER}"
+    say "WARNING: port 80 is already occupied by '${PORT80_OWNER}'; skipped Caddy/ACME so existing web services are untouched."
+    say "Core listens on ${CORE_HOST}:${CORE_PORT}. Ready-to-use Nginx reverse-proxy snippet written to: ${NGINX_SNIPPET_PATH}"
+    say "Apply ${NGINX_SNIPPET_PATH} to your existing ${PORT80_OWNER} (test with 'sudo nginx -t' before reload) to expose AnywhereAI at ${EXTERNAL_URL}."
   elif setup_ip_shortlived_https "$DETECTED_IP"; then
     EXTERNAL_URL="https://$DETECTED_IP"
     TLS_MODE="ip-https"
@@ -1466,20 +1834,32 @@ else
       EXTERNAL_URL="http://${DETECTED_IP:-127.0.0.1}:${CORE_PORT}"
       TLS_MODE="http-local-only"
       TLS_WARNING="ip_https_unavailable_ports_80_443_or_private_ip"
-      say "WARNING: could not issue public IP HTTPS certificate for $DETECTED_IP (ports 80/443 may be blocked or IP is private)."
-      say "To enable phone HTTPS access: open TCP 80 & 443 and re-run, OR run with --tunnel tailscale (on personal hosts)."
+      say "WARNING: could not issue public IP HTTPS certificate for $DETECTED_IP (ports 80/443 may be blocked or IP is private). Core is bound to ${CORE_HOST}:${CORE_PORT}."
+      say "Options: open TCP 80 & 443 and re-run for HTTPS; OR use --behind-nginx if behind an existing reverse proxy; OR use --tunnel tailscale (on personal hosts)."
     fi
   fi
 fi
 
-# Keep AA_ADVERTISE_URL in sync so `anywhereai-code` always knows the resolved address;
+# Keep AA_ADVERTISE_URL in sync so `anywhereai-code` and `/api/v1/pairing` always know the resolved address;
 # keep AA_PUBLIC_URL strictly for https:// origins so OAuth callbacks work cleanly.
+# Never persist loopback 127.0.0.1/localhost as an advertised server URL.
 if [ "$DRY_RUN" = 0 ] && [ -n "$EXTERNAL_URL" ]; then
-  upsert_env "$ENV_FILE" "AA_ADVERTISE_URL" "$EXTERNAL_URL"
-  if [[ "$EXTERNAL_URL" == https://* ]]; then
-    upsert_env "$ENV_FILE" "AA_PUBLIC_URL" "$EXTERNAL_URL"
-    svc_restart anywhereai-core
-    wait_health || die "core failed to restart after updating AA_PUBLIC_URL"
+  if ! printf '%s' "$EXTERNAL_URL" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then
+    PREV_ADV=$(sed -n 's/^AA_ADVERTISE_URL=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+    PREV_PUB=$(sed -n 's/^AA_PUBLIC_URL=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+    NEED_CORE_RELOAD=0
+    if [ "$PREV_ADV" != "$EXTERNAL_URL" ]; then
+      upsert_env "$ENV_FILE" "AA_ADVERTISE_URL" "$EXTERNAL_URL"
+      NEED_CORE_RELOAD=1
+    fi
+    if [[ "$EXTERNAL_URL" == https://* ]] && [ "$PREV_PUB" != "$EXTERNAL_URL" ]; then
+      upsert_env "$ENV_FILE" "AA_PUBLIC_URL" "$EXTERNAL_URL"
+      NEED_CORE_RELOAD=1
+    fi
+    if [ "$NEED_CORE_RELOAD" = 1 ]; then
+      svc_restart anywhereai-core
+      wait_health || die "core failed to restart after updating AA_PUBLIC_URL/AA_ADVERTISE_URL"
+    fi
   fi
 fi
 
@@ -1708,11 +2088,16 @@ function postJson(port, path, body, bearer) {
   }
   console.log("============================================================");
   if (out.mobilePairString) {
-    try {
-      const { execFileSync } = require("node:child_process");
-      console.log("\n手机扫码（客户端连接码）:");
-      execFileSync("qrencode", ["-t", "ANSIUTF8", out.mobilePairString], { stdio: "inherit" });
-    } catch {}
+    const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
+    if (isLoopback) {
+      console.log("\n[提示] 当前地址为本机回环地址 (" + url + ")，手机无法直连，已跳过生成手机二维码。请先配置公网 HTTPS（开放 80/443 或 --domain / --tunnel tailscale），或通过 --url https://<公网地址> 指定对外地址。");
+    } else {
+      try {
+        const { execFileSync } = require("node:child_process");
+        console.log("\n手机扫码（客户端连接码）:");
+        execFileSync("qrencode", ["-t", "ANSIUTF8", out.mobilePairString], { stdio: "inherit" });
+      } catch {}
+    }
   }
 })().catch((err) => {
   console.error("anywhereai-code error:", err.message || String(err));
@@ -1764,6 +2149,9 @@ fi
 if [ "$IS_INTRANET" = "true" ]; then
   NOTICES_LIST+=("intranet_direct_http_mode")
 fi
+if [ "$TLS_MODE" = "behind-nginx" ] || [ "$TLS_MODE" = "behind-existing-proxy" ]; then
+  NOTICES_LIST+=("behind_reverse_proxy_mode")
+fi
 NOTICES_CSV=$(IFS=,; echo "${NOTICES_LIST[*]:-}")
 
 print_json() {
@@ -1778,6 +2166,7 @@ print_json() {
       deepLink: process.argv[4],
       tlsMode: process.argv[5],
       ...(process.argv[6] ? { tlsWarning: process.argv[6] } : {}),
+      ...(process.argv[21] ? { tlsError: process.argv[21] } : {}),
       chiefInstalled: process.argv[7] === "true",
       chiefStatus: process.argv[18] || "unknown",
       dataDir: process.argv[8],
@@ -1790,11 +2179,14 @@ print_json() {
       manageCommand: process.argv[15],
       logPath: process.argv[16],
       codeCommand: "sudo anywhereai-code",
+      ...(process.argv[19] ? { nginxSnippetPath: process.argv[19] } : {}),
+      ...(process.argv[20] ? { port80Owner: process.argv[20] } : {}),
       ...(notices.length ? { notices } : {}),
     };
     process.stdout.write(JSON.stringify(out) + "\n");
   ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
-    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS"
+    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
+    "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
 }
 
 print_card() {
@@ -1841,17 +2233,30 @@ SUPWARN
   • 如客户端无法直连 ${u}，请确认内网防火墙/平台是否放行端口 ${CORE_PORT}（可用 --port <允许端口> 重跑本脚本切换端口）。
   • 手机 App 远程接入需受信任 HTTPS；内网直连模式主要供同内网桌面客户端使用。
 NETWARN
+  elif [ -n "$NGINX_SNIPPET_PATH" ]; then
+    cat <<NGINXWARN
+[环境告知 · 复用现有 Nginx / 反向代理模式]
+  • ${PORT80_OWNER:+检测到 80 端口已被 ${PORT80_OWNER} 占用，已跳过 Caddy 以避免影响现有业务。}${PORT80_OWNER:-已跳过 Caddy，采用外部反向代理模式。}
+  • Core 监听在 ${CORE_HOST}:${CORE_PORT}；可直接参考生成的 Nginx 反代配置（含 WebSocket/SSE 参数）：
+    ${NGINX_SNIPPET_PATH}
+  • 修改现有 Nginx 配置时请先备份，检查 /etc/nginx/default.d/ 是否残留 anywhereai-acme.conf 或冲突 location 块，采用整块替换（勿逐行注释），并先执行：
+    sudo nginx -t && sudo systemctl reload nginx
+NGINXWARN
   elif [ -n "$TLS_WARNING" ]; then
     cat <<WARN
 [提示] 未能自动签发公网 IP HTTPS 证书（可能是安全组未放行 80/443 或为内网/国内未备案主机）。
-  • 海外/开放 80·443 的公网主机：放行 TCP 80 与 443 后重新运行本脚本即可自动升级为 HTTPS。
+${TLS_ERROR:+  • 失败原因: ${TLS_ERROR}
+}  • 海外/开放 80·443 的公网主机：放行 TCP 80 与 443 后重新运行本脚本即可自动升级为 HTTPS。
+  • 若本机 80 端口已有 Nginx：可加 --behind-nginx 生成反代配置（不安装 Caddy）。
   • 个人无公网 IP 或国内未备案主机：执行下方命令用 Tailscale 一键开启手机 HTTPS 访问：
     sudo bash ${0} --tunnel tailscale
 WARN
   fi
   if command -v qrencode >/dev/null 2>&1; then
-    printf '\n手机扫码（客户端连接码）:\n'
-    qrencode -t ANSIUTF8 "$u|$CLIENT_CODE" || true
+    if ! printf '%s' "$u" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then
+      printf '\n手机扫码（客户端连接码）:\n'
+      qrencode -t ANSIUTF8 "$u|$CLIENT_CODE" || true
+    fi
   fi
 }
 

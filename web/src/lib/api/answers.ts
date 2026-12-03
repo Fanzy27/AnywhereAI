@@ -50,7 +50,7 @@ export async function submitAnswer(
   const sleep = o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)))
   for (let attempt = 0; ; attempt++) {
     try {
-      const r = await client.post<{ accepted: boolean }>(path, body)
+      const r = await client.post<{ accepted: boolean }>(path, body, { idempotentRetry: 'safe_status_only', retries: 2 })
       return { accepted: r.accepted !== false, key }
     } catch (e) {
       if (attempt === 0 && isApiError(e) && e.code === 'E_RATE_LIMITED') {

@@ -15,6 +15,7 @@ import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { hubClient, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
 import type { HubDevice } from '../../lib/api/mappers'
 import {
   setupValue,
@@ -361,29 +362,54 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
   const t = useT()
   const { toast } = useStore()
   const hub = useHub()
+  const isDesktop = Boolean(window.aaSetup)
   const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
+  const [statusLoaded, setStatusLoaded] = useState(!isDesktop)
   useEffect(() => {
     if (!open) return
     let alive = true
-    if (window.aaSetup) void window.aaSetup.status().then((r) => { if (alive && r.ok) setPublicUrl(r.value.serverUrl) }).catch(() => undefined)
+    if (window.aaSetup) {
+      setStatusLoaded(false)
+      void window.aaSetup.status()
+        .then((r) => { if (alive && r.ok) setPublicUrl(r.value.serverUrl) })
+        .catch(() => undefined)
+        .finally(() => { if (alive) setStatusLoaded(true) })
+    } else {
+      setStatusLoaded(true)
+    }
     return () => { alive = false }
   }, [open])
   const role: Role = initialRole
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
-  const [code, setCode] = useState<{ pairingCode: string; expiresAt: number } | null>(null)
+  const [code, setCode] = useState<{ pairingCode: string; expiresAt: number; serverUrl?: string } | null>(null)
   const [now, setNow] = useState(Date.now())
   useEffect(() => { if (!code) return; const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id) }, [code])
   useEffect(() => { if (!open) { setCode(null); setErr(null) } }, [open])
   const create = async () => {
     setBusy(true); setErr(null)
-    try { setCode(await hubClient.post<{ pairingCode: string; expiresAt: number }>('/api/v1/pairing', { role, scope: 'full', ttlSeconds: 600 })); setNow(Date.now()) }
+    try { setCode(await hubClient.post<{ pairingCode: string; expiresAt: number; serverUrl?: string }>('/api/v1/pairing', { role, scope: 'full', ttlSeconds: 600 })); setNow(Date.now()) }
     catch (e) { setErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK')) } finally { setBusy(false) }
   }
   const copy = (value: string) => {
     void copyText(value).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }))
   }
   const left = code ? Math.max(0, Math.round((code.expiresAt - now) / 1000)) : 0
+  // Prefer the authoritative non-loopback serverUrl returned by `/api/v1/pairing`, then desktop's `serverUrl`.
+  // Never fall back to Electron's local `127.0.0.1:<gateway>` proxy URL while `window.aaSetup.status()` is resolving.
+  const webFallbackUrl = !isDesktop
+    ? ((hub?.url && !isLoopbackUrl(hub.url) ? hub.url : '')
+      || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') && !isLoopbackUrl(window.location.origin) ? window.location.origin : ''))
+    : ''
+  const resolvedUrl = (code?.serverUrl && !isLoopbackUrl(code.serverUrl) ? code.serverUrl : '')
+    || (publicUrl && !isLoopbackUrl(publicUrl) ? publicUrl : '')
+    || webFallbackUrl
+    || publicUrl
+    || (!isDesktop ? (hub?.url || '') : '')
+  const resolvingDesktopUrl = isDesktop && !resolvedUrl && !statusLoaded
+  const isLoopback = !resolvingDesktopUrl && (!resolvedUrl || isLoopbackUrl(resolvedUrl))
+  const isPlainHttp = !resolvingDesktopUrl && !isLoopback && isPlainHttpUrl(resolvedUrl)
+  const payload = !resolvingDesktopUrl && !isLoopback && code ? `${resolvedUrl}|${code.pairingCode}` : ''
   return (
     <Overlay open={open} onClose={onClose} title={t(`live.pair.title.${role}`)}>
       <div className="stack gap-3">
@@ -405,18 +431,29 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
           </div>
           <p className="settings-hint">{t('live.pair.once')}</p>
           <output className="pair-code">{code.pairingCode}</output>
-          {(hub || publicUrl) && <div className="pair-qr-block">
-            {(() => {
-              const url = publicUrl || hub?.url || ''
-              const payload = `${url}|${code.pairingCode}`
-              return <>
-                <QrCode value={payload} size={200} label={t('live.pair.qr')} />
-                <p className="settings-hint">{t(role === 'device' ? 'live.pair.instruction.device' : 'live.pair.instruction.client')}</p>
-                <code className="pair-link">{payload}</code>
-                <Button variant="ghost" size="sm" icon={Copy} onClick={() => copy(payload)}>{t('live.pair.copy.link')}</Button>
-              </>
-            })()}
-          </div>}
+          {resolvingDesktopUrl ? (
+            <div className="pair-qr-block">
+              <p className="settings-hint">{t('common.loading')}</p>
+            </div>
+          ) : isLoopback ? (
+            <div className="server-probe-alert is-warn" role="alert">
+              <strong>{t('live.pair.loopbackTitle')}</strong>
+              <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: resolvedUrl || '127.0.0.1' })}</p>
+            </div>
+          ) : payload ? (
+            <div className="pair-qr-block">
+              {role === 'client' && isPlainHttp && (
+                <div className="server-probe-alert is-warn" role="note" style={{ width: '100%' }}>
+                  <strong>{t('live.pair.httpMobileTitle')}</strong>
+                  <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.httpMobileBody')}</p>
+                </div>
+              )}
+              <QrCode value={payload} size={200} label={t('live.pair.qr')} />
+              <p className="settings-hint">{t(role === 'device' ? 'live.pair.instruction.device' : 'live.pair.instruction.client')}</p>
+              <code className="pair-link">{payload}</code>
+              <Button variant="ghost" size="sm" icon={Copy} onClick={() => copy(payload)}>{t('live.pair.copy.link')}</Button>
+            </div>
+          ) : null}
           <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
             <Button variant="ghost" icon={Copy} onClick={() => copy(code.pairingCode)}>{t('live.pair.copy')}</Button>
             <Button variant="primary" onClick={onClose}>{t('common.close')}</Button>

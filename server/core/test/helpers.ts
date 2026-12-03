@@ -32,7 +32,7 @@ export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))
   const logs: string[] = []
   const log = createRootLogger({ level: 'debug', destination: { write: (s: string) => { logs.push(s); return true } } as unknown as NodeJS.WritableStream })
-  const envVars: Record<string, string | undefined> = { AA_DATA_DIR: '/tmp/aa-test-data', AA_ADMIN_TOKEN: ADMIN, AA_PORT: '0', AA_HEARTBEAT_MS: '60000', AA_RPC_TIMEOUT_MS: '2000', AA_HELLO_TIMEOUT_MS: '2000', AA_MAX_FRAME_BYTES: '65536', AA_MAINT_INTERVAL_MS: '3600000', ...over }
+  const envVars: Record<string, string | undefined> = { AA_DATA_DIR: '/tmp/aa-test-data', AA_ADMIN_TOKEN: ADMIN, AA_PORT: '0', AA_HEARTBEAT_MS: '60000', AA_RPC_TIMEOUT_MS: '2000', AA_HELLO_TIMEOUT_MS: '2000', AA_MAX_FRAME_BYTES: '65536', AA_MAINT_INTERVAL_MS: '3600000', AA_DEVICE_OFFLINE_GRACE_MS: '0', ...over }
   if (over['NO_ADMIN'] !== undefined) { delete envVars['AA_ADMIN_TOKEN']; delete envVars['NO_ADMIN'] }
   const cfg = loadConfig(envVars)
   const db = new Db(dbUrl, log)

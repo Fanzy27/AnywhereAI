@@ -84,7 +84,7 @@ export function createHostMcpSyncController({
     return isSuperAgentEligibleForMcp(
       {
         id,
-        kind: id === 'chief' ? 'super' : 'server-bot',
+        kind: (id === 'chief' || id === 'dsh') ? 'super' : 'server-bot',
         name: bot?.name,
         role: bot?.role,
         projectId: bot?.projectId,
@@ -174,8 +174,8 @@ export function createHostMcpSyncController({
         }
         latestSync = { agents: sanitizedAgents, revision }
 
-        // 1) Reconcile Chief
-        await syncLiveBot('chief', chief, sanitizedAgents['chief'] ?? [], true)
+        // 1) Reconcile Chief (remote server uses 'chief'; desktop Local Edition uses 'dsh')
+        await syncLiveBot('chief', chief, sanitizedAgents['chief'] ?? sanitizedAgents['dsh'] ?? [], true)
 
         // 2) Reconcile live user server-bots from DS-Bot state
         const state = await api('state', { locale: 'zh' }).catch(() => undefined)
@@ -222,7 +222,7 @@ export function createHostMcpSyncController({
           return
         }
         if (latestSync === null) return
-        const desired = latestSync.agents[agentId] ?? []
+        const desired = latestSync.agents[agentId] ?? (agentId === 'chief' ? latestSync.agents['dsh'] : undefined) ?? []
         await bridge.syncAgent(agentId, agent.ctx, desired)
       })
     },

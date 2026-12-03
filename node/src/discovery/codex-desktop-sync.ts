@@ -79,6 +79,9 @@ export async function listCodexStoreSessions(opts: {
 }): Promise<DiscoveredSession[]> {
   if (!opts.root || !existsSync(opts.root)) return []
   const byId = new Map<string, DiscoveredSession>()
+  const archivedIds = new Set<string>()
+  const subagentIds = new Set<string>()
+  const limit = opts.limit ?? 500
 
   // 1. Read SQLite `threads` index if available (fast + carries exact Codex Desktop title/name/model)
   const dbPath = findCodexStateDb(opts.root)
@@ -90,20 +93,32 @@ export async function listCodexStoreSessions(opts: {
       db.exec('PRAGMA busy_timeout = 3000')
       const cols = getTableColumns(db, 'threads')
       if (cols.has('id') && cols.has('rollout_path')) {
+        if (cols.has('archived')) {
+          try {
+            const archivedRows = db.prepare('SELECT id FROM threads WHERE COALESCE(archived, 0) != 0').all()
+            for (const ar of archivedRows) {
+              if (typeof ar['id'] === 'string' && ar['id']) archivedIds.add(ar['id'])
+            }
+          } catch { /* ignore */ }
+        }
         const selectCols = [
           'id', 'rollout_path', 'created_at', 'updated_at', 'cwd', 'title', 'archived',
           'first_user_message', 'model', 'created_at_ms', 'updated_at_ms', 'name', 'source',
         ].filter((c) => cols.has(c))
         const whereArchived = cols.has('archived') ? 'WHERE COALESCE(archived, 0) = 0' : ''
         const orderCol = cols.has('updated_at_ms') ? 'updated_at_ms' : cols.has('updated_at') ? 'updated_at' : 'rowid'
-        const limit = opts.limit ?? 200
-        const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads ${whereArchived} ORDER BY ${orderCol} DESC LIMIT ?`).all(limit)
+        // Over-fetch slightly before filtering internal subagent rows so we still return up to `limit` user sessions.
+        const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads ${whereArchived} ORDER BY ${orderCol} DESC LIMIT ?`).all(limit * 2)
         for (const r of rows) {
           const id = typeof r['id'] === 'string' ? r['id'] : ''
           if (!id) continue
           // Skip subagent/internal threads
           const src = typeof r['source'] === 'string' ? r['source'] : ''
-          if (src.includes('subAgent') || src.includes('subagent') || src === 'internal') continue
+          if (src.includes('subAgent') || src.includes('subagent') || src === 'internal') {
+            subagentIds.add(id)
+            continue
+          }
+          if (byId.size >= limit) continue
           const rolloutPath = typeof r['rollout_path'] === 'string' ? r['rollout_path'] : ''
           const rawTitle =
             (typeof r['name'] === 'string' && r['name'].trim()) ||
@@ -142,7 +157,8 @@ export async function listCodexStoreSessions(opts: {
 
   // 2. Supplement with on-disk rollout files (in case a fresh session hasn't been indexed or SQLite is absent)
   //    and propagate live rollout `externalState` + newer `lastAt` onto SQLite rows.
-  for (const s of scanCodexSessions({ root: opts.root, maxFiles: opts.limit ?? 300 })) {
+  for (const s of scanCodexSessions({ root: opts.root, maxFiles: Math.max(limit, 500), includeSubagents: false })) {
+    if (archivedIds.has(s.engineRef) || subagentIds.has(s.engineRef) || s.isSubagent) continue
     const existing = byId.get(s.engineRef)
     if (!existing) {
       byId.set(s.engineRef, {
@@ -166,7 +182,7 @@ export async function listCodexStoreSessions(opts: {
 
   return [...byId.values()]
     .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
-    .slice(0, opts.limit ?? 200)
+    .slice(0, limit)
 }
 
 export interface MirrorCodexThreadOptions {

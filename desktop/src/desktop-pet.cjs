@@ -122,6 +122,21 @@ function resolvePetAlwaysOnTopLevel(platform = process.platform) {
   return platform === 'darwin' ? 'floating' : 'screen-saver'
 }
 
+/**
+ * True when AnywhereAI's main window is currently visible, unminimized, and focused in the foreground.
+ * Proactive desktop pet alert cards are suppressed while the user is actively looking at the main UI.
+ */
+function isMainWindowActive(mainWin) {
+  if (!mainWin || typeof mainWin.isDestroyed !== 'function' || mainWin.isDestroyed()) return false
+  try {
+    if (typeof mainWin.isMinimized === 'function' && mainWin.isMinimized()) return false
+    if (typeof mainWin.isVisible === 'function' && !mainWin.isVisible()) return false
+    return typeof mainWin.isFocused === 'function' ? Boolean(mainWin.isFocused()) : false
+  } catch {
+    return false
+  }
+}
+
 function inferMimeFromName(name) {
   const ext = path.extname(String(name || '')).toLowerCase()
   return MIME_BY_EXT[ext] || 'application/octet-stream'
@@ -918,8 +933,63 @@ function createDesktopPetManager({
   let keepPanelOpen = false
   let panelFocusGraceUntil = 0
   let blurRecheckTimer = null
+  let alertsSuppressed = isMainWindowActive(getMainWindow?.())
+  let alertUnsuppressTimer = null
   let destroyingPet = false
   let cursorPollTimer = null
+
+  function clearAlertUnsuppressTimer() {
+    if (alertUnsuppressTimer) {
+      clearTimeout(alertUnsuppressTimer)
+      alertUnsuppressTimer = null
+    }
+  }
+
+  function isPetWindowFocused() {
+    if (!petWin || petWin.isDestroyed()) return false
+    try {
+      return typeof petWin.isFocused === 'function' ? Boolean(petWin.isFocused()) : false
+    } catch {
+      return false
+    }
+  }
+
+  function syncMainWindowFocus({ immediateUnsuppress = false } = {}) {
+    const mainActive = isMainWindowActive(getMainWindow?.())
+    if (mainActive) {
+      clearAlertUnsuppressTimer()
+      const changed = !alertsSuppressed
+      alertsSuppressed = true
+      if (viewMode === 'alert') {
+        viewMode = 'idle'
+        applyLayout()
+        return
+      }
+      if (changed) pushStateToPet()
+      return
+    }
+    if (!alertsSuppressed) return
+
+    // Moving focus from the main window directly to the pet window (e.g., clicking or dragging the cat
+    // while the main window is open) should NOT flash a proactive alert card until the user leaves the app.
+    if (isPetWindowFocused() && !immediateUnsuppress) return
+
+    const releaseSuppression = () => {
+      clearAlertUnsuppressTimer()
+      if (isMainWindowActive(getMainWindow?.())) return
+      if (isPetWindowFocused() && !immediateUnsuppress) return
+      if (!alertsSuppressed) return
+      alertsSuppressed = false
+      pushStateToPet()
+    }
+
+    if (immediateUnsuppress) {
+      releaseSuppression()
+      return
+    }
+    clearAlertUnsuppressTimer()
+    alertUnsuppressTimer = setTimeout(releaseSuppression, 140)
+  }
 
   function clearBlurRecheck() {
     if (blurRecheckTimer) {
@@ -1041,6 +1111,7 @@ function createDesktopPetManager({
       scaleFactor: SCALE_FACTORS[config.scale] || 1.0,
       autoSleep: config.autoSleep,
       showProactivePill: config.showProactivePill,
+      alertsSuppressed,
       viewMode,
       panelOpen: viewMode === 'panel',
       panelSide: layout.panelSide,
@@ -1117,6 +1188,8 @@ function createDesktopPetManager({
     lastLayout = layout
     viewMode = 'idle'
     isInteractive = true
+    alertsSuppressed = isMainWindowActive(getMainWindow?.())
+    clearAlertUnsuppressTimer()
 
     petWin = new BrowserWindow({
       x: layout.bounds.x,
@@ -1221,23 +1294,28 @@ function createDesktopPetManager({
     // Clicking outside an open Scheme A panel collapses the panel (NEVER collapses persistent `alert` cards,
     // pinned panels, panels with pending unsent attachments, nor during region screenshot / OS file picker / post-drop focus handoff!).
     petWin.on('blur', () => {
-      if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile || keepPanelOpen) return
-      const remaining = panelFocusGraceUntil - Date.now()
-      if (remaining > 0) {
-        // Never permanently drop a blur that fired during brief focus handoff:
-        // re-check right after the grace window ends and collapse if still unfocused.
-        clearBlurRecheck()
-        blurRecheckTimer = setTimeout(collapsePanelIfStillUnfocused, remaining + 24)
-        return
+      if (viewMode === 'panel' && !dragOffset && !capturingScreen && !pickingFile && !keepPanelOpen) {
+        const remaining = panelFocusGraceUntil - Date.now()
+        if (remaining > 0) {
+          // Never permanently drop a blur that fired during brief focus handoff:
+          // re-check right after the grace window ends and collapse if still unfocused.
+          clearBlurRecheck()
+          blurRecheckTimer = setTimeout(collapsePanelIfStillUnfocused, remaining + 24)
+        } else {
+          clearBlurRecheck()
+          viewMode = 'idle'
+          applyLayout()
+        }
       }
-      clearBlurRecheck()
-      viewMode = 'idle'
-      applyLayout()
+      // If alerts stayed suppressed only while focus sat on the pet window (from mainWin -> petWin),
+      // leaving the pet for another app should cleanly release suppression.
+      syncMainWindowFocus()
     })
 
     petWin.on('closed', () => {
       stopCursorPoller()
       clearBlurRecheck()
+      clearAlertUnsuppressTimer()
       petWin = null
       viewMode = 'idle'
       dragOffset = null
@@ -1271,6 +1349,7 @@ function createDesktopPetManager({
     destroyingPet = true
     stopCursorPoller()
     clearBlurRecheck()
+    clearAlertUnsuppressTimer()
     destroySnipWindow()
     if (!petWin || petWin.isDestroyed()) { petWin = null; destroyingPet = false; return }
     try { petWin.destroy() } catch { /* ignore */ }
@@ -1539,6 +1618,10 @@ function createDesktopPetManager({
   // ---------- Pet-window IPC (`window.aaPetWindow`) ----------
   ipcMain.on('aa:pet-win:ready', (e) => {
     try { trustedPet(e) } catch { return }
+    if (isMainWindowActive(getMainWindow?.())) {
+      clearAlertUnsuppressTimer()
+      alertsSuppressed = true
+    }
     pushStateToPet()
     pushSnapshotToPet()
   })
@@ -1557,7 +1640,13 @@ function createDesktopPetManager({
   ipcMain.on('aa:pet-win:mode', (e, opts) => {
     try { trustedPet(e) } catch { return }
     const raw = opts?.mode === 'spotlight' ? 'panel' : opts?.mode
-    const nextMode = VALID_MODES.has(raw) ? raw : 'idle'
+    let nextMode = VALID_MODES.has(raw) ? raw : 'idle'
+    const suppressedAlert = nextMode === 'alert' && (alertsSuppressed || isMainWindowActive(getMainWindow?.()))
+    if (suppressedAlert) {
+      clearAlertUnsuppressTimer()
+      alertsSuppressed = true
+      nextMode = 'idle'
+    }
     const wantFocus = nextMode === 'panel' && opts?.focus !== false
     if (nextMode === 'panel') {
       panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 150)
@@ -1577,6 +1666,8 @@ function createDesktopPetManager({
       } else {
         setIgnoreMouse(false)
       }
+    } else if (suppressedAlert) {
+      pushStateToPet()
     } else if (wantFocus && petWin && !petWin.isDestroyed()) {
       focusPetWindow()
     }
@@ -1685,7 +1776,7 @@ function createDesktopPetManager({
     const action = sanitizePetAction(rawAction)
     if (!action) return
     if (action.type === 'navigate') {
-      if (viewMode === 'panel' && !keepPanelOpen) {
+      if ((viewMode === 'panel' && !keepPanelOpen) || viewMode === 'alert') {
         viewMode = 'idle'
         applyLayout()
       }
@@ -1700,7 +1791,7 @@ function createDesktopPetManager({
       return
     }
     if (action.type === 'openMain') {
-      if (viewMode === 'panel') {
+      if (viewMode === 'panel' || viewMode === 'alert') {
         viewMode = 'idle'
         applyLayout()
       }
@@ -1733,20 +1824,31 @@ function createDesktopPetManager({
 
   let disposed = false
   let displayListenersAttached = false
+  let appFocusListenersAttached = false
   const onDisplayChange = () => {
     if (petWin && !petWin.isDestroyed() && !dragOffset) applyLayout()
   }
-  const attachDisplayListeners = () => {
-    if (disposed || displayListenersAttached || !screen?.on) return
-    displayListenersAttached = true
-    screen.on('display-metrics-changed', onDisplayChange)
-    screen.on('display-added', onDisplayChange)
-    screen.on('display-removed', onDisplayChange)
+  const onBrowserWindowFocusChange = () => {
+    if (!disposed) syncMainWindowFocus()
+  }
+  const attachRuntimeListeners = () => {
+    if (disposed) return
+    if (!displayListenersAttached && screen?.on) {
+      displayListenersAttached = true
+      screen.on('display-metrics-changed', onDisplayChange)
+      screen.on('display-added', onDisplayChange)
+      screen.on('display-removed', onDisplayChange)
+    }
+    if (!appFocusListenersAttached && app?.on) {
+      appFocusListenersAttached = true
+      app.on('browser-window-focus', onBrowserWindowFocusChange)
+      app.on('browser-window-blur', onBrowserWindowFocusChange)
+    }
   }
   if (!app || typeof app.isReady !== 'function' || app.isReady()) {
-    attachDisplayListeners()
+    attachRuntimeListeners()
   } else if (typeof app.whenReady === 'function') {
-    void app.whenReady().then(attachDisplayListeners)
+    void app.whenReady().then(attachRuntimeListeners)
   }
 
   return {
@@ -1754,15 +1856,22 @@ function createDesktopPetManager({
     configure,
     toggle: () => configure({ enabled: !config.enabled }),
     ensureOnTop: () => pinPetOnTop({ showIfHidden: true }),
+    syncMainWindowFocus,
     resetPosition,
     startIfEnabled,
     shutdown: () => {
       disposed = true
+      clearAlertUnsuppressTimer()
       if (displayListenersAttached && screen?.removeListener) {
         screen.removeListener('display-metrics-changed', onDisplayChange)
         screen.removeListener('display-added', onDisplayChange)
         screen.removeListener('display-removed', onDisplayChange)
         displayListenersAttached = false
+      }
+      if (appFocusListenersAttached && app?.removeListener) {
+        app.removeListener('browser-window-focus', onBrowserWindowFocusChange)
+        app.removeListener('browser-window-blur', onBrowserWindowFocusChange)
+        appFocusListenersAttached = false
       }
       destroyPetWindow()
     },
@@ -1773,6 +1882,7 @@ module.exports = {
   DEFAULT_PET_CONFIG,
   SCALE_FACTORS,
   resolvePetAlwaysOnTopLevel,
+  isMainWindowActive,
   normalizePetConfig,
   defaultAnchorForWorkArea,
   resolvePetDock,

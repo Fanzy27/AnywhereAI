@@ -22,6 +22,7 @@ const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { scrubSecrets } = require("./server-provisioner.cjs");
 const { buildLocalTerminalEnv, shellFor, resolveTerminalCwd } = require("./local-terminal.cjs");
+const { normalizeGatewayBaseUrl, ANTHROPIC_VERSION } = require("./model-gateway.cjs");
 const {
   GITHUB_REPO,
   RELEASE_TAG,
@@ -141,6 +142,7 @@ const TOOL_SPECS = [
         ...SSH_CONN_PROPERTIES,
         domain: { type: "string" },
         tunnel: { type: "string", enum: ["none", "tailscale", "cloudflare"] },
+        behindNginx: { type: "boolean", description: "Set true when port 80 is already used by an existing Nginx/reverse proxy." },
         noTls: { type: "boolean" },
         intranet: { type: "boolean", description: "Optional override for direct intranet HTTP mode (auto-detected when omitted)." },
         servicePort: { type: "integer", description: "Optional Core HTTP/WebSocket listen port (default 8787)." },
@@ -151,18 +153,20 @@ const TOOL_SPECS = [
   {
     name: "install_remote_server",
     description:
-      "Run the official AnywhereAI server installer (`install-server.sh`) over SSH with live progress streaming. Supports systemd VMs and non-systemd containers, domain/IP HTTPS or direct intranet HTTP, and optional custom `installerUrl`/`bundleUrl`/`mirror`. Before running, concisely state your planned changes in chat and get user confirmation in chat.",
+      "Run the official AnywhereAI server installer (`install-server.sh`) over SSH with live progress streaming. Supports systemd VMs and non-systemd containers, domain/IP HTTPS, `--behind-nginx` (when port 80 is occupied by an existing Nginx/reverse proxy), direct intranet HTTP, and optional custom `installerUrl`/`bundleUrl`/`mirror`. Before running, concisely state your planned changes in chat and get user confirmation in chat.",
     parameters: {
       type: "object",
       properties: {
         ...SSH_CONN_PROPERTIES,
-        domain: { type: "string", description: "Optional custom domain for Caddy HTTPS." },
+        domain: { type: "string", description: "Optional custom domain for Caddy HTTPS (or server_name in --behind-nginx mode)." },
+        publicIp: { type: "string", description: "Optional explicit public IPv4 for automatic Let's Encrypt shortlived IP HTTPS (auto-detected from SSH host when omitted)." },
         tunnel: { type: "string", enum: ["none", "tailscale", "cloudflare"] },
-        publicUrl: { type: "string" },
+        publicUrl: { type: "string", description: "Optional advertised public URL (for tunnels or --behind-nginx)." },
         mirror: { type: "string", description: "Optional GitHub mirror prefix for restricted networks (e.g. https://ghfast.top/)." },
         installerUrl: { type: "string", description: "Optional custom install-server.sh URL." },
         bundleUrl: { type: "string", description: "Optional custom server bundle tarball URL." },
-        noTls: { type: "boolean" },
+        behindNginx: { type: "boolean", description: "Set true when port 80 is already occupied by Nginx/reverse proxy: skips Caddy, keeps Core on 127.0.0.1:<port>, and generates /etc/anywhereai/nginx-anywhereai.conf." },
+        noTls: { type: "boolean", description: "DO NOT set true on a public-IP server without a domain! Omit both domain and noTls so install-server.sh automatically issues a free Let's Encrypt shortlived IP HTTPS certificate (https://<public-ip>) usable by both desktop and mobile." },
         intranet: { type: "boolean", description: "Optional override for direct intranet HTTP mode (auto-detected when omitted)." },
         servicePort: { type: "integer", description: "Optional Core HTTP/WebSocket listen port (default 8787)." },
       },
@@ -199,18 +203,19 @@ const TOOL_SPECS = [
   {
     name: "connect_client_and_sync",
     description:
-      "Connect this desktop client to the AnywhereAI server using either a one-time `deviceCode` OR a `clientToken`, sync the user's configured Model API to the remote 7×24 Chief so it activates immediately, and display the Connected + Mobile QR Code card in chat.",
+      "Connect this desktop client to the AnywhereAI server using either a one-time `deviceCode` OR a `clientToken` (if this desktop is already validly paired to the same server, automatically reuses the existing device pairing without creating a duplicate Mac/PC!), sync the user's configured Model API to the remote 7×24 Chief so it activates immediately, and display the Connected + Mobile QR Code card in chat.",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Server base URL (e.g. https://47.x.x.x or http://10.x.x.x:8787)." },
+        url: { type: "string", description: "Externally reachable server base URL (e.g. https://47.x.x.x, https://hub.example.com, https://host.ts.net, or intranet http://10.x.x.x:8787). NEVER pass 127.0.0.1 / localhost unless the user explicitly requested a temporary desktop-only SSH tunnel (with allowLoopbackTunnel: true)." },
         deviceCode: { type: "string", description: "One-time desktop device pairing code." },
         clientToken: { type: "string", description: "Alternative long-lived client token when deviceCode is not used." },
-        clientCode: { type: "string", description: "Optional mobile one-time code to render a scannable mobile QR code." },
+        clientCode: { type: "string", description: "Optional mobile one-time code to render a scannable mobile QR code (omitted automatically if url is loopback)." },
         deepLink: { type: "string" },
         tlsMode: { type: "string" },
         deviceName: { type: "string" },
         allowInsecureHttp: { type: "boolean", description: "Set true when connecting over verified HTTP (e.g. intranet or temporary non-TLS)." },
+        allowLoopbackTunnel: { type: "boolean", description: "Only set true if the user explicitly agreed to a temporary desktop-only SSH tunnel via 127.0.0.1 (mobile QR will be disabled because phones cannot reach 127.0.0.1)." },
         syncModelApi: { type: "boolean", description: "Defaults to true when a Model API is configured." },
       },
       required: ["url"],
@@ -306,11 +311,18 @@ function buildSystemPrompt({ mode, lang }) {
       "     - 若用户明确希望在服务器配 Deploy Key，直接用 `run_ssh_command` 在服务器生成密钥对（如 `ssh-keygen -t ed25519 -N '' -f ~/.ssh/anywhereai_deploy`）并读取 `.pub` 公钥原文贴给用户，同时给出 GitHub 添加 Deploy Key 的完整点击路径；",
       "     - 若走 GitHub Token 下载，清晰说明如何生成 `repo` 只读 Token，拿到后通过 `curl -H 'Authorization: Bearer ...'` 下载或用 GitHub API 下载 Release 资产。",
       "   - **80 / 443 端口被已有 nginx / Caddy / Apache 占用**：",
-      "     - 用 `run_ssh_command` 查清占用进程与现有配置（如 `ss -tlnp`、`nginx -T` 或 `/etc/nginx/sites-enabled/`）；",
-      "     - 绝不未经确认就停掉用户线上服务！向用户清晰给出可行方案（例如：① 保留现有 nginx，由你帮他在 nginx 里加一条反代规则转发到 `127.0.0.1:8787`——**务必配置 `proxy_http_version 1.1`、`Upgrade $http_upgrade`、`Connection \"upgrade\"`、`proxy_buffering off`、`proxy_read_timeout 3600s`**，否则 WebSocket 掉线、设备与总管离线、流式回复卡住；② 用 `--no-tls --port <端口>` 走其他端口；③ 确认旧 nginx 是闲置测试站后再停止它），等用户回复选定后直接动手配置并验证。",
+      "     - 用 `probe_server`（会返回 `existingInstall.port80Owner`）或 `run_ssh_command`（`ss -tlnp`、`nginx -T`、`/etc/nginx/default.d/`）查清占用进程与现有配置；",
+      "     - 绝不未经确认就停掉用户线上服务！优先采用原生 `--behind-nginx` 模式（调 `install_remote_server` 传 `behindNginx: true` + `publicUrl`，或 `install-server.sh --behind-nginx`）：不装 Caddy、Core 监听 `127.0.0.1:8787`，并自动生成 `/etc/anywhereai/nginx-anywhereai.conf`；",
+      "     - **安全修改现有 Nginx 配置铁律**：① 修改前务必先备份原 `nginx.conf`；② **严禁逐行加 `#` 注释修改配置块**（极易破坏花括号层级导致 `\"location\" directive is not allowed here`），必须采用**整块替换**或独立 `conf.d/*.conf`；③ 检查并清理 `/etc/nginx/default.d/anywhereai-acme.conf` 等残留 ACME/重复 `location` 片段（`diagnose_server` 会报告 `nginx.hasStaleAcmeConf`）；④ 反代 `/api/` 务必配齐 `proxy_http_version 1.1`、`Upgrade $http_upgrade`、`Connection \"upgrade\"`、`X-Forwarded-Proto $scheme`、`X-Forwarded-Host $host`、`proxy_buffering off`、`proxy_read_timeout 3600s`、`client_max_body_size 105m` 与 `= /healthz`；⑤ 每次重载前先跑 `sudo nginx -t`，重载后除验收 AnywhereAI `/healthz` 外，**必须复核该主机原有其他业务端口/站点仍返回 200**。",
       "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL）**：原生支持轻量守护进程 `/opt/anywhereai/bin/anywhereai-ctl`，安装前后需告知管理命令、同时确认 `core` 与 `chief` 均为 `active`，以及容器重启后需重新执行 `/opt/anywhereai/bin/anywhereai-ctl start`。",
       "   - **公司内网 / 私有网络环境**：自动走纯内网 HTTP/WebSocket 直连（`0.0.0.0:<端口>`），**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 或 Tailscale/Cloudflare 穿透隧道**。",
-      "   - **公网无域名 Linux 服务器**：默认走公网 IP 自动签发 Let's Encrypt 短期 HTTPS（无需域名、手机可直连）；80/443 受限时可建议 Tailscale 或其他方案。",
+      "   - **公网无域名 Linux 服务器（HTTPS 短期 IP 证书铁律，严禁静默走 `127.0.0.1` SSH 隧道！）**：",
+      "     - 只要服务器有公网 IP 且没有域名，**默认必须不传 `--domain` 且绝不传 `--no-tls`**，让 `install-server.sh` 自动通过 Caddy + `acme.sh --server letsencrypt --cert-profile shortlived --days 3` 签发受全球信任的 **Let's Encrypt 短期 IP HTTPS 证书**（返回 `https://<公网IP>`，每 6 小时自动续期，无需域名、手机可直接扫码连接）。",
+      "     - 若自动签发短期 IP 证书失败（`tlsMode: \"http-local-only\"` 或返回 `tlsError`）：**严禁私自建 `ssh -L 8787:127.0.0.1:8787` 隧道并用 `http://127.0.0.1:8787` 调用 `connect_client_and_sync`！**（`127.0.0.1` 只能连本机，会导致手机扫码扫出 `127.0.0.1` 且完全连不上中枢！）必须按顺序排查并修通真正的 `https://`：",
+      "       ① 先看 `tlsError` / `diagnose_server`：若本机 `ufw`/`firewalld` 挡住 80/443 先征得同意后放行；若是云安全组未开放，明确告诉用户在云控制台安全组放行入站 **TCP 80 和 443** 后重跑安装（不带 `--no-tls`）即可拿到 `https://<公网IP>`；",
+      "       ② 若 80 端口被已有 Nginx 占用：不要只配 80 明文 HTTP 了事（iOS/Android App 默认拦截明文 HTTP），向用户说明并协助在现有 Nginx 上放行 `/.well-known/acme-challenge/`、用 `acme.sh --issue --server letsencrypt --cert-profile shortlived --days 3 -d <公网IP>` 签发短期 IP 证书并在 443 启用 HTTPS 反代 + 6 小时续期；",
+      "       ③ 若主机确实无法开放 80/443（例如国内未备案云主机或处于 NAT 后）：直接建议并协助启用 `--tunnel tailscale`（获得 `https://<host>.ts.net`）或绑定已备案域名 / Cloudflare Tunnel，确保电脑和手机都能正常 HTTPS 接入。",
+      "     - 除非用户明确只要「仅这台电脑临时 SSH 隧道连接、暂不用手机」，否则绝不使用 `127.0.0.1` 连接远程服务器，也绝不把 `127.0.0.1` / `localhost` 作为手机二维码或连接码发给用户。",
       "5. **总管（`anywhereai-chief`）安装验收硬标准 & 常见踩坑防呆手册（极其重要！）**：",
       "   **绝对铁律：只有中枢（`anywhereai-core`）起来不算安装成功！必须同时确认内置总管（`anywhereai-chief`）正常存活、已完成持久配对，并在接入桌面端且同步模型 API 后确认 `chiefOnline: true`（若用户暂未配置模型 API，也必须确认总管处于健康的 `awaiting_model` 待机并明确提醒用户配置模型 API 激活总管）。**",
       "   遇到以下常见安装/总管问题，按对应方案直接规避与修复：",
@@ -336,6 +348,14 @@ function buildSystemPrompt({ mode, lang }) {
       "   - **坑 6：小内存 VPS（≤1GB RAM）OOM / Vault 权限问题 / `umask`**：",
       "     - 识别：`logs.chief` 或 `dmesg` 出现 `Killed` / `Out of memory`、或 `EACCES` 写 Vault 失败。",
       "     - 处理：1GB 以下主机建议提醒并协助加 1–2GB swap；确认 `/var/lib/anywhereai/data/vault` 为 `2770 anywhereai:anywhereai`、`/var/lib/anywhereai-chief` 为 `anywhereai-chief:anywhereai`、`/etc/anywhereai/chief.env` 为 `600 anywhereai-chief:anywhereai`。",
+      "   - **坑 7：总管崩溃 `No usable native binding found for node-addon-require-builtin-linux-*-gnu`**：",
+      "     - 原因：旧版 release 打包漏打了 glibc 原生 `optionalDependencies`（或 Alpine/musl 宿主机缺对应 `.node`）。",
+      "     - 识别：`diagnose_server` 返回 `chief.hasNativeBinding === false`，或 `logs.chief` 出现 `dsh: host preparation failed: No usable native binding found`。",
+      "     - 修复：优先用最新版 `install-server.sh` 原地重跑（新版打包已内置且带隔离自愈）；若现场只能热修旧安装目录，**不要直接在 `/opt/anywhereai/current` 里跑 `npm install`（可能误删其他依赖）**，而是在临时目录 `mktemp -d` 里用 `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<版本>`，再把生成的 `node_modules/node-addon-require-builtin-linux-*` 复制到 `/opt/anywhereai/current/node_modules/`（并 `chown -R anywhereai:anywhereai`），重启 `anywhereai-chief` 验收上线。",
+      "   - **坑 8：分清 `E_CONNECTION_FAILED` / `E_DEVICE_OFFLINE` / `E_PAIRING_INVALID`，不要对着不通端口反复刷码**：",
+      "     - `E_CONNECTION_FAILED`（含 HTTP 502/503/404/超时）：说明客户端根本没触达 AnywhereAI Core（常见：云安全组挡住 `8787`/`80`、Core 仅绑定 `127.0.0.1:8787` 却直连公网 `:8787`、或 Nginx 502）。**先在本机用 `run_local_shell` 执行 `curl -i <URL>/healthz` 验证返回 `200 {\"ok\":true}`，修通网络/反代后再配对，不要反复刷一次性码！**",
+      "     - `E_DEVICE_OFFLINE`：说明 HTTP 配对（`/api/v1/join`）其实**已成功并消耗了该一次性码**，但随后的 WebSocket（`/api/v1/link`）握手失败。不要拿旧码重试！检查 Nginx 的 `Upgrade`/`Connection \"upgrade\"` 与 `proxy_http_version 1.1` 配置。",
+      "     - `E_PAIRING_INVALID`：该一次性码确实已被消耗、过期，或把手机 `client` 码当电脑 `device` 码使用。确认 `/healthz` 通畅后重新签发一次新码，或改用 `mint_server_code(mode: \"token\")` / `sudo anywhereai-code token` 拿长期令牌。（注：安装日志中的一次 `device paired` 是内置总管自身配对，脚本最后输出的 `deviceCode`/`clientCode` 为全新未消耗的码。）",
       "   - **原地升级服务端 & 客户端安装包**：",
       "     - 推荐顺序：**先升级服务端，再覆盖安装新版桌面/手机安装包**（无需重新配对，数据、文档库与配对凭证全部保留）。",
       "     - 升级服务端前先通过 `diagnose_server` 或读 `/etc/anywhereai/core.env` 核对原部署参数（自有域名 `--domain`、Tailscale `--tunnel tailscale`、内网 `--intranet --advertise-host ...`），确认后带相同参数重跑最新版 `install-server.sh`（私有仓库/离线可用本机 `gh` 下载传 `/tmp/` 走 `--bundle`），并验收 `core` 与 `chief` 均在线。",
@@ -369,8 +389,11 @@ function buildSystemPrompt({ mode, lang }) {
     "3. Start by calling `scan_local_env` to see local SSH hosts/keys and connection state.",
     "4. **Use your shell/SSH/SCP tools proactively to solve real issues**:",
     "   - **Private GitHub repo / 404 download**: check if local `gh` is authenticated (`run_local_shell` → `gh auth status`); if so, download `install-server.sh` + `anywhereai-server-linux-<x64|arm64>.tar.gz` locally, upload via `upload_file_to_server`, and install offline (`--bundle /tmp/...`). Or generate an SSH deploy key on the server via `run_ssh_command`, show the `.pub` key, and guide the user where to add it on GitHub. Or explain how to create a GitHub PAT and download with Bearer auth.",
-    "   - **Port 80/443 conflict (e.g. nginx running)**: inspect via `run_ssh_command`, never kill production services without asking; offer concrete options (add nginx reverse proxy to `127.0.0.1:8787` — **MUST include `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `proxy_buffering off`, and `proxy_read_timeout 3600s`** or WebSocket/SSE/Chief streams will break; pick another port; or stop unused nginx after confirmation).",
+    "   - **Port 80/443 conflict (e.g. nginx running)**: inspect via `probe_server` (`existingInstall.port80Owner`) or `run_ssh_command`; never stop existing production services without confirmation! Prefer `--behind-nginx` (`install_remote_server` with `behindNginx: true` + `publicUrl`), which skips Caddy, keeps Core on `127.0.0.1:8787`, and writes `/etc/anywhereai/nginx-anywhereai.conf`. **Safe Nginx editing rules**: (1) back up `nginx.conf` first; (2) **NEVER edit Nginx blocks by commenting lines one-by-one** (breaks brace nesting causing `\"location\" directive is not allowed here`) — do clean whole-block replacement or a dedicated `conf.d/*.conf`; (3) check `/etc/nginx/default.d/` for stale `anywhereai-acme.conf` (`diagnose_server` reports `nginx.hasStaleAcmeConf`) or duplicate `location` blocks; (4) `/api/` MUST include `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `X-Forwarded-Proto $scheme`, `X-Forwarded-Host $host`, `proxy_buffering off`, `proxy_read_timeout 3600s`, `client_max_body_size 105m`, plus `= /healthz`; (5) always run `sudo nginx -t` before reloading and verify existing upstream sites on that host still return HTTP 200.",
     "   - **Container / non-systemd** (`anywhereai-ctl` — verify BOTH `core` and `chief` are active and remind user to run `anywhereai-ctl start` after container restarts) and **corporate intranet** (direct HTTP, NEVER suggest VPN/Tailscale/SSH `-L` tunnels on corporate intranets).",
+    "   - **Public-IP Linux server without a custom domain (MANDATORY Let's Encrypt shortlived IP HTTPS — NEVER silently fall back to a `127.0.0.1` SSH tunnel!)**:",
+    "     - Omit BOTH `domain` and `noTls` (NEVER pass `--no-tls` / `noTls: true`) so `install-server.sh` automatically issues a publicly trusted **Let's Encrypt `shortlived` IP HTTPS certificate** (`https://<public-ip>`, auto-renewed every 6h via `--days 3`), which works directly on desktop AND iOS/Android mobile apps.",
+    "     - If shortlived IP HTTPS fails (`tlsMode: \"http-local-only\"` or `tlsError` present): **NEVER work around it by opening an `ssh -L` tunnel and calling `connect_client_and_sync` with `http://127.0.0.1:...`** (that produces a broken `127.0.0.1` mobile QR code that phones cannot reach!). Instead: (1) inspect `tlsError` & host firewall (`ufw`/`firewalld`), tell the user the exact cloud console steps to open inbound TCP **80** and **443** in their security group, then re-run `install_remote_server` for `https://<public-ip>`; (2) if port 80 is already used by Nginx, configure Nginx `/.well-known/acme-challenge/` + `acme.sh --issue --server letsencrypt --cert-profile shortlived --days 3 -d <public-ip>` + `listen 443 ssl` (plain HTTP breaks mobile apps); (3) if TCP 80/443 cannot be opened (e.g. unfiled mainland China VPS or NAT), use `--tunnel tailscale` (`https://<host>.ts.net`) or a domain / Cloudflare Tunnel.",
     "5. **Mandatory Chief (Super Agent) Verification Gate & Installation Pitfall Playbook (CRITICAL!)**:",
     "   **Iron Rule: A server install is NOT complete just because `anywhereai-core` responds to `/healthz`! You MUST also verify `anywhereai-chief` is active, has durable pairing credentials (`/var/lib/anywhereai-chief/node/device-token.json`), and reaches `chiefOnline: true` after desktop connects & syncs Model API (or healthy `awaiting_model` standby if the user has not configured a Model API yet, in which case explicitly instruct them to save a Model API in Settings › Agents).**",
     "   Know these common pitfalls, how to prevent them, and how to fix them immediately:",
@@ -380,6 +403,8 @@ function buildSystemPrompt({ mode, lang }) {
     "   - **Pitfall 4 — User only connected local Claude Code / Codex CLI without configuring a Model API**: Chief runs on server-side DSH and remains in `awaiting_model` standby until a Model API is configured & synced from the client. Clearly tell the user to save a Model API once in Settings › Agents.",
     "   - **Pitfall 5 — Switching from Local Edition to Remote Server caused 401 on sync**: Ensure the desktop app is updated (uses `clientToken` in remote mode) and re-sync in Settings › Server.",
     "   - **Pitfall 6 — Low-RAM VPS (≤1GB) OOM or Vault permission errors**: Check `dmesg`/Chief logs for OOM kills (advise adding 1–2GB swap on <1GB VPS), and ensure `/var/lib/anywhereai/data/vault` is `2770 anywhereai:anywhereai` and `/var/lib/anywhereai-chief` is owned by `anywhereai-chief:anywhereai`.",
+    "   - **Pitfall 7 — Chief crashes with `No usable native binding found for node-addon-require-builtin-linux-*-gnu`**: Older release bundles omitted glibc native `optionalDependencies` (or musl hosts lack matching `.node`). Detect via `diagnose_server` (`chief.hasNativeBinding === false`) or Chief logs. Fix: upgrade with the latest `install-server.sh` (fixed bundle + isolated self-heal), or hot-install `node-addon-require-builtin-linux-<x64|arm64>-<gnu|musl>@<ver>` in a clean `mktemp -d` using `/opt/anywhereai/runtime/node-*/bin/npm install --ignore-scripts --no-audit --no-fund` (NEVER run `npm install` directly inside `/opt/anywhereai/current` as npm may prune existing packages), copy ONLY that package into `/opt/anywhereai/current/node_modules/`, `chown -R anywhereai:anywhereai`, and restart `anywhereai-chief`.",
+    "   - **Pitfall 8 — Distinguish `E_CONNECTION_FAILED` vs `E_DEVICE_OFFLINE` vs `E_PAIRING_INVALID` (never spam codes against an unreachable URL!)**: `E_CONNECTION_FAILED` (HTTP 502/503/404/timeout) means Core was never reached (security group blocking `:8787`/`:80`, Core bound to `127.0.0.1`, or broken nginx) — verify `curl -i <URL>/healthz` returns `200 {\"ok\":true}` FIRST before minting/using any code. `E_DEVICE_OFFLINE` means HTTP `/api/v1/join` ALREADY succeeded & consumed the code, but WebSocket `/api/v1/link` failed — do NOT retry the consumed code; fix nginx WebSocket `Upgrade`/`Connection \"upgrade\"` headers. `E_PAIRING_INVALID` means the code was genuinely used/expired or wrong role (mobile vs desktop) — mint a fresh code once or use `mint_server_code(mode: \"token\")` / `sudo anywhereai-code token`. (Note: the `device paired` log during install is Chief's own pairing; the `deviceCode`/`clientCode` printed at the end are brand new.)",
     "   - **Upgrading existing Server & Client installers**: Always upgrade the **Server first**, then overwrite-install the latest **Desktop / Mobile** packages (zero data loss, no re-pairing needed). Before upgrading the server, read `/etc/anywhereai/core.env` via `diagnose_server` to preserve original `--domain` / `--tunnel` / `--intranet` flags, re-run the latest `install-server.sh` (or offline `--bundle`), and verify Core + Chief are online. For clients: quit the app first and overwrite-install from GitHub Releases (macOS `.dmg` → Replace in `/Applications`, Windows `.exe`, Linux `.deb`/`AppImage`, Android `.apk`, iOS TestFlight Update, Web/PWA auto-updates with Server).",
     "6. **Keep the bottom progress bar in sync (important)**: Whenever you deploy, configure, or recover via alternative tools (such as local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or editing nginx, verifying `/healthz` and `anywhereai-chief`) or after `install_remote_server` fails, **always call `update_setup_progress`** at key milestones (e.g. 25% downloading → 45% uploading → 70% installing/configuring → 90% verifying Core & Chief → 100% done; or `clear: true` when canceling or returning to normal Q&A) so the progress bar never stays stuck on an outdated step.",
     "7. Run read-only checks freely; before modifying a server (fresh install, stopping services, editing nginx, removing files), briefly state your plan in chat and get user confirmation in chat first.",
@@ -387,6 +412,17 @@ function buildSystemPrompt({ mode, lang }) {
     "9. For Local Edition (never call it a 'trial'), explain clearly it runs locally with no default multi-device sync and pauses on sleep/shutdown, then call `setup_local_server`.",
     "10. Keep replies concise, clear, and well-structured.",
   ].join("\n");
+}
+
+function isLoopbackServerUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  try {
+    const host = new URL(s).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]" || host.startsWith("127.");
+  } catch {
+    return /^https?:\/\/(127\.\d+\.\d+\.\d+|localhost|\[::1\])(?::|\/|$)/i.test(s);
+  }
 }
 
 function truncateMiddle(text, maxChars = 16_000) {
@@ -628,6 +664,7 @@ function createBootstrapAgentManager({
       ...(args.mirror ? { mirror: String(args.mirror).trim() } : {}),
       ...(args.installerUrl ? { installerUrl: String(args.installerUrl).trim() } : {}),
       ...(args.bundleUrl ? { bundleUrl: String(args.bundleUrl).trim() } : {}),
+      ...(args.behindNginx === true ? { behindNginx: true } : {}),
       ...(args.noTls === true ? { noTls: true } : {}),
       ...(typeof args.intranet === "boolean" ? { intranet: args.intranet } : {}),
       ...(args.servicePort ? { servicePort: Number(args.servicePort) } : {}),
@@ -951,30 +988,57 @@ function createBootstrapAgentManager({
         const url = String(args.url || "").trim();
         const deviceCode = String(args.deviceCode || "").trim();
         const clientToken = String(args.clientToken || "").trim();
-        if (!url || (!deviceCode && !clientToken)) {
+        if (!url) {
           emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
-          return { ok: false, error: "E_VALIDATION", detail: "url and either deviceCode or clientToken are required" };
+          return { ok: false, error: "E_VALIDATION", detail: "url is required" };
         }
-        let joined;
-        if (deviceCode) {
+        const loopbackUrl = isLoopbackServerUrl(url);
+        if (loopbackUrl && args.allowLoopbackTunnel !== true) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_LOOPBACK_URL_FORBIDDEN" });
+          return {
+            ok: false,
+            error: "E_LOOPBACK_URL_FORBIDDEN",
+            detail:
+              "Refused to connect a remote server using a loopback URL (127.0.0.1 / localhost). Loopback SSH tunnel URLs break mobile QR codes and connection codes because phones cannot reach 127.0.0.1. For a public-IP server without a domain, fix automatic Let's Encrypt shortlived IP HTTPS (https://<public-ip>) first: inspect tlsError / host firewall (open TCP 80 & 443 in ufw/firewalld and cloud security group) and re-run install_remote_server without --no-tls; if port 80 is used by Nginx, issue a shortlived IP cert via acme.sh and serve 443 ssl; if TCP 80/443 cannot be opened (e.g. unfiled mainland China VPS / NAT), use --tunnel tailscale. Only pass allowLoopbackTunnel: true if the user explicitly agreed to a desktop-only temporary SSH tunnel (mobile QR will be disabled).",
+          };
+        }
+        let joined = null;
+        // If this desktop is already validly paired to the same Hub host, reuse that device
+        // instead of consuming another code and creating a duplicate computer entry on the Hub.
+        if (typeof setup.reuseConnectedRemote === "function") {
           joined = await raceWithAbort(
-            setup.joinRemote({
+            setup.reuseConnectedRemote({
               url,
-              code: deviceCode,
-              ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
               allowInsecureHttp: args.allowInsecureHttp === true,
             }),
             signal,
           );
-        } else {
-          joined = await raceWithAbort(
-            setup.connectRemote({
-              url,
-              clientToken,
-              allowInsecureHttp: args.allowInsecureHttp === true,
-            }),
-            signal,
-          );
+        }
+        if (!joined) {
+          if (!deviceCode && !clientToken) {
+            emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+            return { ok: false, error: "E_VALIDATION", detail: "url and either deviceCode or clientToken are required" };
+          }
+          if (deviceCode) {
+            joined = await raceWithAbort(
+              setup.joinRemote({
+                url,
+                code: deviceCode,
+                ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
+                allowInsecureHttp: args.allowInsecureHttp === true,
+              }),
+              signal,
+            );
+          } else {
+            joined = await raceWithAbort(
+              setup.connectRemote({
+                url,
+                clientToken,
+                allowInsecureHttp: args.allowInsecureHttp === true,
+              }),
+              signal,
+            );
+          }
         }
         let chiefSynced = false;
         let chiefOnline = false;
@@ -1063,14 +1127,27 @@ function createBootstrapAgentManager({
           });
         }
         const meta = session.lastInstallMeta || {};
+        const safeClientCode = loopbackUrl ? "" : (typeof args.clientCode === "string" ? args.clientCode : "");
+        const warnings = [];
+        if (chiefWarning) warnings.push(chiefWarning);
+        if (loopbackUrl) {
+          warnings.push(
+            "Connected via a loopback URL (127.0.0.1 / localhost). Mobile QR code was intentionally omitted because phones cannot reach 127.0.0.1. Tell the user that mobile pairing requires configuring HTTPS (public-IP shortlived HTTPS via open TCP 80/443, custom domain, or Tailscale).",
+          );
+        } else if (/^http:\/\//i.test(url)) {
+          warnings.push(
+            "Connected over plain HTTP (not HTTPS). iOS and Android mobile apps require trusted HTTPS; tell the user to enable public-IP shortlived HTTPS, a custom domain, or Tailscale if they want mobile access.",
+          );
+        }
+        const combinedWarning = warnings.join(" ");
         emit(session.id, {
           type: "connected_card",
           mode: "remote",
           url,
           hub: joined.hub,
           deviceId: joined.deviceId || "",
-          clientCode: typeof args.clientCode === "string" ? args.clientCode : "",
-          deepLink: typeof args.deepLink === "string" ? args.deepLink : "",
+          clientCode: safeClientCode,
+          deepLink: loopbackUrl ? "" : (typeof args.deepLink === "string" ? args.deepLink : ""),
           tlsMode: typeof args.tlsMode === "string" ? args.tlsMode : "",
           chiefSynced,
           chiefOnline,
@@ -1091,11 +1168,12 @@ function createBootstrapAgentManager({
           connected: true,
           url,
           deviceId: joined.deviceId || "",
+          mobileQrEmitted: Boolean(safeClientCode),
           chiefSynced,
           chiefOnline,
           chiefStatus,
           ...(chiefSyncError ? { chiefSyncError, chiefSyncHttpStatus } : {}),
-          ...(chiefWarning ? { warning: chiefWarning } : {}),
+          ...(combinedWarning ? { warning: combinedWarning } : {}),
         };
       }
 
@@ -1184,33 +1262,42 @@ function createBootstrapAgentManager({
 
   async function callAnthropic(modelCfg, systemPrompt, messages, signal) {
     if (signal?.aborted) throw makeAbortError();
-    const bare = modelCfg.url.replace(/\/+$/, "");
-    const endpoint = bare.endsWith("/v1") ? `${bare}/messages` : `${bare}/v1/messages`;
+    const bare = normalizeGatewayBaseUrl(modelCfg.url);
+    const endpoint = /\/v\d+$/i.test(bare) ? `${bare}/messages` : `${bare}/v1/messages`;
     const tools = TOOL_SPECS.map((t) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
     }));
-    const r = await raceWithAbort(
-      fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": modelCfg.key,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: modelCfg.model,
-          max_tokens: 2048,
-          system: systemPrompt,
-          tools,
-          messages,
+    const payload = JSON.stringify({
+      model: modelCfg.model,
+      max_tokens: 2048,
+      system: systemPrompt,
+      tools,
+      messages,
+    });
+    const headerVariants = [
+      { "content-type": "application/json", "x-api-key": modelCfg.key, "anthropic-version": ANTHROPIC_VERSION },
+      { "content-type": "application/json", authorization: `Bearer ${modelCfg.key}`, "anthropic-version": ANTHROPIC_VERSION },
+    ];
+    let r;
+    for (let idx = 0; idx < headerVariants.length; idx++) {
+      r = await raceWithAbort(
+        fetchImpl(endpoint, {
+          method: "POST",
+          headers: headerVariants[idx],
+          body: payload,
+          signal: combineAbortSignals(signal, 90_000),
+          redirect: "error",
         }),
-        signal: combineAbortSignals(signal, 90_000),
-        redirect: "error",
-      }),
-      signal,
-    );
+        signal,
+      );
+      if ((r.status === 401 || r.status === 403) && idx < headerVariants.length - 1) {
+        await r.body?.cancel?.().catch(() => {});
+        continue;
+      }
+      break;
+    }
     if (!r.ok) {
       const body = await r.text().catch(() => "");
       throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
@@ -1232,13 +1319,46 @@ function createBootstrapAgentManager({
     };
   }
 
-  async function callOpenAi(modelCfg, systemPrompt, messages, signal) {
+  function toResponsesInput(messages) {
+    const input = [];
+    for (const m of messages) {
+      if (!m || typeof m !== "object") continue;
+      if (m.role === "user") {
+        input.push({ role: "user", content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "") });
+      } else if (m.role === "assistant") {
+        if (typeof m.content === "string" && m.content) {
+          input.push({ role: "assistant", content: m.content });
+        }
+        if (Array.isArray(m.tool_calls)) {
+          for (const tc of m.tool_calls) {
+            input.push({
+              type: "function_call",
+              call_id: tc.id,
+              name: tc?.function?.name || "",
+              arguments: typeof tc?.function?.arguments === "string" ? tc.function.arguments : "{}",
+            });
+          }
+        }
+      } else if (m.role === "tool") {
+        input.push({
+          type: "function_call_output",
+          call_id: m.tool_call_id,
+          output: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
+        });
+      }
+    }
+    return input;
+  }
+
+  async function callOpenAiResponses(modelCfg, systemPrompt, messages, signal) {
     if (signal?.aborted) throw makeAbortError();
-    const bare = modelCfg.url.replace(/\/+$/, "");
-    const endpoint = `${bare}/chat/completions`;
+    const bare = normalizeGatewayBaseUrl(modelCfg.url);
+    const endpoint = `${bare}/responses`;
     const tools = TOOL_SPECS.map((t) => ({
       type: "function",
-      function: { name: t.name, description: t.description, parameters: t.parameters },
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
     }));
     const r = await raceWithAbort(
       fetchImpl(endpoint, {
@@ -1249,15 +1369,99 @@ function createBootstrapAgentManager({
         },
         body: JSON.stringify({
           model: modelCfg.model,
-          max_tokens: 2048,
-          messages: [{ role: "system", content: systemPrompt }, ...messages],
+          instructions: systemPrompt,
+          input: toResponsesInput(messages),
           tools,
+          max_output_tokens: 2048,
         }),
         signal: combineAbortSignals(signal, 90_000),
         redirect: "error",
       }),
       signal,
     );
+    if (!r.ok) {
+      const body = await r.text().catch(() => "");
+      throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
+    }
+    const j = await raceWithAbort(r.json(), signal);
+    const output = Array.isArray(j?.output) ? j.output : [];
+    const textParts = [];
+    const rawToolCalls = [];
+    const toolCalls = [];
+    for (const item of output) {
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "message" && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (typeof part?.text === "string" && part.text.trim()) textParts.push(part.text.trim());
+        }
+      } else if (item.type === "function_call") {
+        const callId = item.call_id || item.id || ("tc_" + randomBytes(4).toString("hex"));
+        const rawArgs = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});
+        let parsedArgs = {};
+        try { parsedArgs = JSON.parse(rawArgs || "{}"); } catch { parsedArgs = {}; }
+        rawToolCalls.push({
+          id: callId,
+          type: "function",
+          function: { name: item.name || "", arguments: rawArgs },
+        });
+        toolCalls.push({ id: callId, name: item.name || "", args: parsedArgs });
+      }
+    }
+    const text = (textParts.join("\n").trim() || (typeof j?.output_text === "string" ? j.output_text.trim() : ""));
+    return {
+      text,
+      toolCalls,
+      rawAssistantMessage: {
+        role: "assistant",
+        content: text || null,
+        ...(rawToolCalls.length ? { tool_calls: rawToolCalls } : {}),
+      },
+    };
+  }
+
+  async function callOpenAi(modelCfg, systemPrompt, messages, signal) {
+    if (signal?.aborted) throw makeAbortError();
+    if (modelCfg.wireApi === "openai-responses") {
+      return callOpenAiResponses(modelCfg, systemPrompt, messages, signal);
+    }
+    const bare = normalizeGatewayBaseUrl(modelCfg.url);
+    const endpoint = `${bare}/chat/completions`;
+    const tools = TOOL_SPECS.map((t) => ({
+      type: "function",
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
+    const sendChat = (tokenField) =>
+      raceWithAbort(
+        fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${modelCfg.key}`,
+          },
+          body: JSON.stringify({
+            model: modelCfg.model,
+            [tokenField]: 2048,
+            messages: [{ role: "system", content: systemPrompt }, ...messages],
+            tools,
+          }),
+          signal: combineAbortSignals(signal, 90_000),
+          redirect: "error",
+        }),
+        signal,
+      );
+    let r = await sendChat("max_tokens");
+    if (r.status === 404 || r.status === 405 || r.status === 501) {
+      await r.body?.cancel?.().catch(() => {});
+      return callOpenAiResponses(modelCfg, systemPrompt, messages, signal);
+    }
+    if (r.status === 400) {
+      const errBody = await r.text().catch(() => "");
+      if (/max_completion_tokens|max_tokens/i.test(errBody)) {
+        r = await sendChat("max_completion_tokens");
+      } else {
+        throw new Error(`Model API error (400): ${errBody.slice(0, 200)}`);
+      }
+    }
     if (!r.ok) {
       const body = await r.text().catch(() => "");
       throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
@@ -1672,7 +1876,8 @@ function createBootstrapAgentManager({
     };
     sessions.set(id, session);
 
-    const kickoff = lang === "zh"
+    const errCtx = typeof input.errorContext === "string" ? input.errorContext.trim().slice(0, 800) : "";
+    const baseKickoff = lang === "zh"
       ? (mode === "manage-server"
         ? "请先扫描我的本机与已连接服务器环境，用简洁的中文告诉我当前信息，并问我想做什么维护、排查或重新获取连接码/令牌。"
         : mode === "setup-local"
@@ -1683,6 +1888,11 @@ function createBootstrapAgentManager({
         : mode === "setup-local"
           ? "I want to set up Local Edition of AnywhereAI on this computer. Scan my environment, briefly note its local-only characteristics, and ask if I'm ready to start."
           : "Scan my local SSH environment first, then concisely let me know I can either pick a detected SSH host or directly share my server IP, username, and password/key in chat (with a quick hint where to find them) so you can deploy, troubleshoot, and connect it over SSH.");
+    const kickoff = errCtx
+      ? (lang === "zh"
+          ? `${baseKickoff}\n\n刚才直连安装遇到报错：${errCtx}\n请先扫描本机环境并帮我排查修复这个报错。`
+          : `${baseKickoff}\n\nDirect SSH installation just failed with: ${errCtx}\nPlease scan my local environment and help diagnose and fix this error first.`)
+      : baseKickoff;
 
     if (engine === "cli") {
       session.cliHistory.push({ role: "user", text: kickoff });

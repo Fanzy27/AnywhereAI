@@ -812,6 +812,9 @@ if (remoteCmd.includes("AA_SERVICE_MANAGER=")) {
     "AA_CHIEF_HAS_DEVICE_TOKEN=0",
     "AA_CHIEF_STALE_PAIR_CODE=1",
     "AA_CHIEF_NODE_BIN=/root/.nvm/versions/node/v24.10.0/bin/node",
+    "AA_CHIEF_NATIVE_BINDING=0",
+    "AA_NGINX_SNIPPET=1",
+    "AA_NGINX_STALE_ACME=1",
     "AA_CHIEF_STATUS_JSON={\\"state\\":\\"error\\",\\"code\\":\\"E_PAIRING_INVALID\\",\\"error\\":\\"expired\\"}",
     "AA_CHIEF_MODEL_API=http=500 body={\\"error\\":{\\"code\\":\\"E_INTERNAL\\"}}",
     "AA_GITHUB_OK=1",
@@ -855,10 +858,13 @@ process.exit(0);
   assert.equal(diag.chief.envExists, true);
   assert.equal(diag.chief.hasDeviceToken, false);
   assert.equal(diag.chief.hasStalePairCode, true);
+  assert.equal(diag.chief.hasNativeBinding, false);
   assert.equal(diag.chief.nodeBinBlockedByProtectHome, true);
   assert.equal(diag.chief.runtimeState, "error");
   assert.equal(diag.chief.runtimeError, "expired");
   assert.equal(diag.chief.modelApiHttpStatus, 500);
+  assert.equal(diag.nginx.hasSnippet, true);
+  assert.equal(diag.nginx.hasStaleAcmeConf, true);
 
   // 2. provisionServer refuses to report success if chiefInstalled is false / chiefStatus is error
   await assert.rejects(
@@ -868,4 +874,182 @@ process.exit(0);
     ),
     (err) => err?.code === "E_INSTALL_CHIEF_FAILED",
   );
+});
+
+test("probeServer & provisionServer: port-80 nginx detection and --behind-nginx flow", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-behind-nginx-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const cmdLog = path.join(tmpDir, "cmds.log");
+  const fakeSsh = path.join(tmpDir, "fake-ssh-nginx.cjs");
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const remoteCmd = process.argv[process.argv.length - 1] || "";
+fs.appendFileSync(${JSON.stringify(cmdLog)}, JSON.stringify({ remoteCmd }) + "\\n");
+if (remoteCmd.includes("AA_OS=")) {
+  console.log([
+    "AA_OS=Linux",
+    "AA_ARCH=x86_64",
+    "AA_DISTRO=Alibaba Cloud Linux 3",
+    "AA_MEM_MB=4096",
+    "AA_DISK_MB=30000",
+    "AA_USER=root",
+    "AA_UID=0",
+    "AA_HAS_SYSTEMD=1",
+    "AA_CONTAINER=none",
+    "AA_PID1=systemd",
+    "AA_HOSTNAME=ecs-host",
+    "AA_LOCAL_IPS=172.16.0.10",
+    "AA_HAS_CURL=1",
+    "AA_HAS_TAR=1",
+    "AA_HAS_XZ=1",
+    "AA_HAS_SUDO=1",
+    "AA_SUDO_NOPASS=1",
+    "AA_INSTALLED=0",
+    "AA_HAS_SERVICE=0",
+    "AA_SERVICE_ACTIVE=inactive",
+    "AA_HAS_DATA=0",
+    "AA_HAS_CADDY=0",
+    "AA_HAS_CADDYFILE=0",
+    "AA_PORT80_OWNER=nginx",
+    "AA_FW=none",
+    "AA_FW_ACTIVE=0",
+  ].join("\\n"));
+  process.exit(0);
+}
+if (remoteCmd.includes("aa-install.sh")) {
+  console.log(JSON.stringify({
+    ok: true,
+    url: "http://203.0.113.55",
+    deviceCode: "NGX1-DEV1",
+    clientCode: "NGX1-MOB1",
+    tlsMode: "behind-nginx",
+    chiefInstalled: true,
+    chiefStatus: "awaiting_model",
+    nginxSnippetPath: "/etc/anywhereai/nginx-anywhereai.conf",
+    port80Owner: "nginx",
+    notices: ["behind_reverse_proxy_mode"],
+  }));
+  process.exit(0);
+}
+console.log("UID=0\\nSUDO_NP=1\\nHAS_SYSTEMD=1\\nCONTAINER=none\\nLOCAL_IPS=172.16.0.10");
+process.exit(0);
+`,
+  );
+
+  const hooks = {
+    homeDir: tmpDir,
+    sshBin: fakeSsh,
+    keyscanBin: fakeSsh,
+    keygenBin: fakeSsh,
+    dnsLookup: async () => "203.0.113.55",
+  };
+
+  // 1. Default probe warns about W_PORT_80_OCCUPIED when nginx owns port 80
+  const probeWarn = await probeServer(
+    { authMode: "password", host: "203.0.113.55", user: "root", password: "SecretPassword!1" },
+    hooks,
+  );
+  assert.equal(probeWarn.existingInstall.port80Owner, "nginx");
+  assert.ok(probeWarn.warnings.includes("W_PORT_80_OCCUPIED"));
+
+  // 2. Probe with behindNginx: true clears W_PORT_80_OCCUPIED and plans behind_nginx instead of Caddy
+  const probeBehind = await probeServer(
+    { authMode: "password", host: "203.0.113.55", user: "root", password: "SecretPassword!1", behindNginx: true },
+    hooks,
+  );
+  assert.ok(!probeBehind.warnings.includes("W_PORT_80_OCCUPIED"));
+  assert.ok(probeBehind.plannedActions.some((a) => a.id === "behind_nginx"));
+
+  // 3. Provision with behindNginx: true passes --behind-nginx & --public-url and exposes nginxSnippetPath + pendingNginxConfig
+  const res = await provisionServer(
+    {
+      authMode: "password",
+      host: "203.0.113.55",
+      user: "root",
+      password: "SecretPassword!1",
+      behindNginx: true,
+      publicUrl: "http://203.0.113.55",
+      confirmed: true,
+    },
+    {
+      ...hooks,
+      fetch: async () => ({ ok: false, status: 404 }),
+    },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.tlsMode, "behind-nginx");
+  assert.equal(res.nginxSnippetPath, "/etc/anywhereai/nginx-anywhereai.conf");
+  assert.equal(res.port80Owner, "nginx");
+  assert.equal(res.healthCheck.reachable, false);
+  assert.equal(res.healthCheck.pendingNginxConfig, true);
+  assert.equal(res.healthCheck.tunnelCommand, undefined);
+
+  const recordedCmds = fs.readFileSync(cmdLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).remoteCmd);
+  const installCmd = recordedCmds.find((c) => c.includes("aa-install.sh")) || "";
+  assert.ok(installCmd.includes("--behind-nginx"), `Expected --behind-nginx in ${installCmd}`);
+  assert.ok(installCmd.includes("--public-url 'http://203.0.113.55'"), `Expected --public-url in ${installCmd}`);
+});
+
+test("provisionServer passes --public-ip for public-IP no-domain hosts and surfaces tlsError + httpsRemediation on http-local-only", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-prov-pubip-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cmdLog = path.join(tmpDir, "ssh-cmds.log");
+  const fakeSsh = path.join(tmpDir, "fake-ssh-pubip.cjs");
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const remoteCmd = args[args.length - 1] || "";
+fs.appendFileSync(${JSON.stringify(cmdLog)}, JSON.stringify({ remoteCmd }) + "\\n");
+if (remoteCmd.includes("aa-install.sh")) {
+  console.log(JSON.stringify({
+    ok: true,
+    url: "http://203.0.113.88:8787",
+    deviceCode: "IP11-DEV1",
+    clientCode: "IP11-MOB1",
+    tlsMode: "http-local-only",
+    tlsWarning: "ip_https_unavailable_ports_80_443_or_private_ip",
+    tlsError: "acme_issue_failed (exit 1): Timeout during connect (likely firewall problem)",
+    chiefInstalled: true,
+    chiefStatus: "awaiting_model",
+    listenHost: "127.0.0.1",
+    listenPort: 8787,
+  }));
+  process.exit(0);
+}
+console.log("UID=0\\nSUDO_NP=1\\nHAS_SYSTEMD=1\\nCONTAINER=none\\nLOCAL_IPS=172.16.0.10");
+process.exit(0);
+`,
+  );
+
+  const res = await provisionServer(
+    {
+      authMode: "password",
+      host: "203.0.113.88",
+      user: "root",
+      password: "SecretPassword!1",
+      confirmed: true,
+    },
+    {
+      homeDir: tmpDir,
+      sshBin: fakeSsh,
+      keyscanBin: fakeSsh,
+      keygenBin: fakeSsh,
+      dnsLookup: async () => "203.0.113.88",
+      fetch: async () => { throw new Error("ECONNREFUSED"); },
+    },
+  );
+
+  const recordedCmds = fs.readFileSync(cmdLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).remoteCmd);
+  const installCmd = recordedCmds.find((c) => c.includes("aa-install.sh")) || "";
+  assert.ok(installCmd.includes("--public-ip '203.0.113.88'"), `Expected --public-ip in ${installCmd}`);
+  assert.ok(!installCmd.includes("--no-tls"), "Must not pass --no-tls on public-IP no-domain install");
+  assert.equal(res.tlsMode, "http-local-only");
+  assert.ok(res.tlsError.includes("Timeout during connect"));
+  assert.ok(res.httpsRemediation.includes("127.0.0.1"));
+  assert.equal(res.healthCheck.desktopOnlyTunnel, true);
 });

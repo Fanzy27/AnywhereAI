@@ -10,20 +10,54 @@
 
 const CACHE_TTL_MS = 5 * 60_000
 const REQUEST_TIMEOUT_MS = 4_000
+const MAX_CATALOG_MODELS = 64
+const MAX_PAGINATION_PAGES = 5
+const ANTHROPIC_VERSION = '2023-06-01'
 const cache = new Map()
 
 const titleCase = (id) => id === 'xhigh' ? 'Extra high' : id === 'max' ? 'Max' : id === 'ultra' ? 'Ultra' : id.charAt(0).toUpperCase() + id.slice(1)
 
 /** Candidate URLs for a provider's model list, most specific first. */
-export function modelListCandidates(baseUrl) {
+export function modelListCandidates(baseUrl, protocol) {
   const raw = String(baseUrl || '').trim()
   if (!raw) return []
-  const bare = raw.replace(/\/+$/, '')
-  const out = [`${bare}/models`]
-  const stripped = bare.replace(/\/(anthropic|openai|v1)$/i, '')
-  if (stripped !== bare) out.push(`${stripped}/models`, `${stripped}/v1/models`)
-  try { out.push(`${new URL(bare).origin}/v1/models`) } catch { /* not an absolute URL */ }
-  return [...new Set(out)]
+  const bare = raw.replace(/\/+$/, '').replace(/\/(chat\/completions|completions|responses|messages|models)$/i, '').replace(/\/+$/, '')
+  const out = []
+  const push = (u) => { if (u && !out.includes(u)) out.push(u) }
+  const isAnthropic = protocol === 'anthropic-messages' || protocol === 'anthropic'
+  let pathname = ''
+  let origin = ''
+  try {
+    const parsed = new URL(bare)
+    pathname = parsed.pathname.replace(/\/+$/, '')
+    origin = parsed.origin
+  } catch { /* not an absolute URL */ }
+  const versioned = /\/(v\d+[a-z0-9_-]*|openai)$/i.test(pathname)
+
+  if (isAnthropic && !versioned) {
+    push(`${bare}/v1/models`)
+    push(`${bare}/models`)
+  } else {
+    push(`${bare}/models`)
+  }
+
+  // Iteratively strip trailing protocol/version sub-paths (e.g. `/anthropic/v1`, `/anthropic`, `/openai`, `/v1`).
+  let cur = bare
+  for (let i = 0; i < 4; i++) {
+    const stripped = cur.replace(/\/(anthropic|openai|v\d+[a-z0-9_-]*)$/i, '')
+    if (!stripped || stripped === cur) break
+    cur = stripped
+    push(`${cur}/models`)
+    push(`${cur}/v1/models`)
+  }
+  if (!isAnthropic && !versioned) {
+    push(`${bare}/v1/models`)
+  }
+  if (origin) {
+    push(`${origin}/v1/models`)
+    push(`${origin}/models`)
+  }
+  return out
 }
 
 function extractInputModalities(entry) {
@@ -46,15 +80,46 @@ function extractInputModalities(entry) {
 
 /** Map one provider model entry onto DSH's model config (and our catalogue shape). */
 export function mapProviderModel(entry) {
-  if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id) return undefined
+  if (typeof entry === 'string') {
+    const id = entry.trim()
+    return id && id.length <= 200 ? { id, name: id } : undefined
+  }
+  if (!entry || typeof entry !== 'object') return undefined
+  const rawId = typeof entry.id === 'string' && entry.id.trim()
+    ? entry.id.trim()
+    : typeof entry.model === 'string' && entry.model.trim()
+      ? entry.model.trim()
+      : typeof entry.name === 'string' && entry.name.trim()
+        ? entry.name.trim()
+        : ''
+  if (!rawId || rawId.length > 200) return undefined
   const levels = Array.isArray(entry.effort?.supported_levels) ? entry.effort.supported_levels.filter((l) => typeof l === 'string' && l) : []
   const efforts = levels.map((id) => ({ id, name: titleCase(id) }))
   const input = extractInputModalities(entry)
+  const displayName = typeof entry.display_name === 'string' && entry.display_name.trim()
+    ? entry.display_name.trim()
+    : typeof entry.displayName === 'string' && entry.displayName.trim()
+      ? entry.displayName.trim()
+      : typeof entry.name === 'string' && entry.name.trim()
+        ? entry.name.trim()
+        : rawId
+  const ctxWin = Number.isFinite(entry.context_window)
+    ? entry.context_window
+    : Number.isFinite(entry.context_length)
+      ? entry.context_length
+      : undefined
+  const maxOut = Number.isFinite(entry.max_output_tokens)
+    ? entry.max_output_tokens
+    : Number.isFinite(entry.max_tokens)
+      ? entry.max_tokens
+      : Number.isFinite(entry.top_provider?.max_completion_tokens)
+        ? entry.top_provider.max_completion_tokens
+        : undefined
   return {
-    id: entry.id,
-    name: typeof entry.name === 'string' && entry.name ? entry.name : entry.id,
-    ...(Number.isFinite(entry.context_window) ? { contextWindow: entry.context_window } : {}),
-    ...(Number.isFinite(entry.max_output_tokens) ? { maxTokens: entry.max_output_tokens } : {}),
+    id: rawId,
+    name: displayName,
+    ...(ctxWin !== undefined ? { contextWindow: ctxWin } : {}),
+    ...(maxOut !== undefined ? { maxTokens: maxOut } : {}),
     ...(input && input.length ? { input } : {}),
     ...(efforts.length ? { efforts, defaultEffort: typeof entry.effort?.default_level === 'string' && entry.effort.default_level ? entry.effort.default_level : efforts[0].id } : {}),
   }
@@ -115,8 +180,37 @@ export function configuredModelList(env = process.env) {
 export function fallbackCatalogue(env = process.env) {
   const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL || 'deepseek-flash'
   const selected = configuredModelList(env)
-  const ids = selected ? [id, ...selected.filter((x) => x !== id)] : [id]
+  const ids = (selected ? [id, ...selected.filter((x) => x !== id)] : [id]).slice(0, MAX_CATALOG_MODELS)
   return { models: withConfiguredEfforts(ids.map((m) => ({ id: m, name: m })), env), model: id, source: 'static' }
+}
+
+function boundCatalogModels(models, configured) {
+  const seen = new Set()
+  const deduped = []
+  for (const m of models) {
+    if (!m || !m.id || seen.has(m.id)) continue
+    seen.add(m.id)
+    deduped.push(m)
+  }
+  if (deduped.length <= MAX_CATALOG_MODELS) return deduped
+  if (configured) {
+    const primary = deduped.find((m) => m.id === configured)
+    if (primary) {
+      return [primary, ...deduped.filter((m) => m.id !== configured)].slice(0, MAX_CATALOG_MODELS)
+    }
+  }
+  return deduped.slice(0, MAX_CATALOG_MODELS)
+}
+
+function buildDiscoveryHeaderVariants(isAnthropic, apiKey) {
+  if (!apiKey) return [{ accept: 'application/json' }]
+  if (isAnthropic) {
+    return [
+      { accept: 'application/json', 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION },
+      { accept: 'application/json', authorization: `Bearer ${apiKey}`, 'anthropic-version': ANTHROPIC_VERSION },
+    ]
+  }
+  return [{ accept: 'application/json', authorization: `Bearer ${apiKey}` }]
 }
 
 /**
@@ -129,31 +223,82 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
   if (!baseUrl || typeof fetchImpl !== 'function') return fallbackCatalogue(env)
   const keyEnv = env.AA_MODEL_KEY_ENV || 'AA_MODEL_API_KEY'
   const apiKey = env[keyEnv] || env.DEEPSEEK_API_KEY
+  const protocol = env.AA_MODEL_PROTOCOL
   const configured = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
   const selected = configuredModelList(env)
-  const cacheKey = `${baseUrl}\u0000${configured ?? ''}\u0000${selected?.join(',') ?? ''}`
+  const cacheKey = `${baseUrl}\u0000${protocol ?? ''}\u0000${configured ?? ''}\u0000${selected?.join(',') ?? ''}`
   const hit = cache.get(cacheKey)
   if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
-  for (const url of modelListCandidates(baseUrl)) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-    try {
-      const res = await fetchImpl(url, {
-        headers: { accept: 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
-        signal: controller.signal,
-      })
-      if (!res.ok) continue
-      const body = await res.json()
-      const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : undefined
-      if (!rows) continue
-      const discovered = withConfiguredEfforts(rows.map(mapProviderModel).filter(Boolean), env)
-      if (discovered.length === 0) continue
+  const isAnthropic = protocol === 'anthropic-messages'
+    || protocol === 'anthropic'
+    || /^https:\/\/api\.anthropic\.com(\/|$)/i.test(baseUrl)
+    || /\/anthropic(\/|$)/i.test(baseUrl)
+  const headerVariants = buildDiscoveryHeaderVariants(isAnthropic, apiKey)
+  for (const url of modelListCandidates(baseUrl, protocol)) {
+    for (const headers of headerVariants) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+      let res
+      try {
+        res = await fetchImpl(url, { headers, signal: controller.signal })
+      } catch {
+        clearTimeout(timer)
+        break
+      }
+      clearTimeout(timer)
+      if (res.status === 401 || res.status === 403) continue
+      if (!res.ok) break
+      let body
+      try { body = await res.json() } catch { break }
+      const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : Array.isArray(body) ? body : undefined
+      if (!rows) break
+      const collected = rows.map(mapProviderModel).filter(Boolean)
+
+      // Follow cursor pagination (Anthropic `/v1/models` returns 20 models per page with `has_more` + `last_id`).
+      let page = 1
+      let curBody = body
+      while (
+        page < MAX_PAGINATION_PAGES &&
+        collected.length < 500 &&
+        curBody?.has_more === true &&
+        typeof curBody?.last_id === 'string' &&
+        curBody.last_id.trim() !== ''
+      ) {
+        page += 1
+        const nextCtl = new AbortController()
+        const nextTimer = setTimeout(() => nextCtl.abort(), REQUEST_TIMEOUT_MS)
+        let nextRes
+        try {
+          const sep = url.includes('?') ? '&' : '?'
+          nextRes = await fetchImpl(`${url}${sep}after_id=${encodeURIComponent(curBody.last_id.trim())}`, { headers, signal: nextCtl.signal })
+        } catch {
+          clearTimeout(nextTimer)
+          break
+        }
+        clearTimeout(nextTimer)
+        if (!nextRes.ok) break
+        let nextBody
+        try { nextBody = await nextRes.json() } catch { break }
+        const nextRows = Array.isArray(nextBody?.data) ? nextBody.data : Array.isArray(nextBody?.models) ? nextBody.models : undefined
+        if (!nextRows || nextRows.length === 0) break
+        const before = collected.length
+        for (const item of nextRows) {
+          const mapped = mapProviderModel(item)
+          if (mapped) collected.push(mapped)
+        }
+        if (collected.length === before || nextBody?.last_id === curBody.last_id) break
+        curBody = nextBody
+      }
+
+      const discovered = withConfiguredEfforts(collected, env)
+      if (discovered.length === 0) break
       let models = discovered
       if (selected) {
         const byId = new Map(discovered.map((m) => [m.id, m]))
         const ordered = configured ? [configured, ...selected.filter((x) => x !== configured)] : selected
         models = withConfiguredEfforts(ordered.map((id) => byId.get(id) ?? { id, name: id }), env)
       }
+      models = boundCatalogModels(models, configured)
       const value = {
         models,
         ...(configured && models.some((m) => m.id === configured) ? { model: configured } : {}),
@@ -161,7 +306,7 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
       }
       cache.set(cacheKey, { at: Date.now(), value })
       return value
-    } catch { /* try the next candidate */ } finally { clearTimeout(timer) }
+    }
   }
   const value = fallbackCatalogue(env)
   cache.set(cacheKey, { at: Date.now(), value })

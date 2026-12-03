@@ -125,6 +125,8 @@ export interface EngineSessionMeta {
   startedBy: 'device'
   /** Parent engine session when this one is a sub-agent / fork. */
   parentEngineRef?: string | undefined
+  /** True when this transcript belongs to an internal subagent/sidechain rather than a top-level or user-forked session. */
+  isSubagent?: boolean | undefined
   /** Earlier engine ids this session was resumed from (resume may mint a new id). */
   resumedFrom?: string[] | undefined
   agentPath?: string[] | undefined

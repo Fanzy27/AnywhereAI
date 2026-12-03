@@ -22,7 +22,7 @@ const DEVICE_TERMINAL_SESSION_ID = '__device__'
 export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: FastifyRequest, need: 'write') => Promise<Principal>): void {
   const owner = async (req: FastifyRequest) => { const principal = await auth(req, 'write'); return principal.kind === 'admin' ? 'admin' : principal.tokenId }
   const requireDeviceTerminal = async (deviceId: string) => {
-    if (!hub.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is offline')
+    await hub.ensureDeviceOnline(deviceId)
     const device = (await hub.db.query<{ node_hello: unknown; revoked_at: string | null }>('SELECT node_hello, revoked_at FROM devices WHERE id=$1', [deviceId])).rows[0]
     if (!device || device.revoked_at) throw new ProtocolError('E_NOT_FOUND', 'unknown device')
     const hello = NodeHelloSchema.safeParse(device.node_hello)
@@ -32,7 +32,8 @@ export function terminalRoutes(app: FastifyInstance, hub: Hub, auth: (req: Fasti
   const target = async (id: string) => {
     const session = await hub.store.require(id)
     if (session.state === 'archived') throw new ProtocolError('E_FORBIDDEN', 'the session is archived')
-    if (!session.device_id || !hub.isOnline(session.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'session device is offline')
+    if (!session.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session device is offline')
+    await hub.ensureDeviceOnline(session.device_id)
     return requireDeviceTerminal(session.device_id)
   }
   app.post('/api/v1/sessions/:id/terminals', async req => {

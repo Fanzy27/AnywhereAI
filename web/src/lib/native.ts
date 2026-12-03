@@ -29,6 +29,7 @@ interface ElectronBridge {
   onCapture(cb: () => void): () => void
   onNavigate(cb: (hash: string) => void): () => void
   onDeepLink?(cb: (url: string) => void): () => void
+  onSystemResume?(cb: () => void): () => void
   consumeDeepLink?(): Promise<string | null>
   openExternal(url: string): void
   writeClipboard?(text: string): void
@@ -470,6 +471,11 @@ export function windowChrome(): TitleBarInfo {
 }
 export const isFullscreen = (): boolean => { try { return window.aaNative?.isFullscreen?.() === true } catch { return false } }
 export const onFullscreenChange = (cb: (on: boolean) => void) => window.aaNative?.onFullscreen?.(cb) ?? (() => {})
+/** Desktop OS wake-from-sleep notification (Electron `powerMonitor.on('resume')`). No-op on web/mobile. */
+export const onSystemResume = (cb: () => void): (() => void) => {
+  try { return (typeof window !== 'undefined' ? window.aaNative?.onSystemResume?.(cb) : undefined) ?? (() => {}) }
+  catch { return () => {} }
+}
 /** Double-clicking the drag strip maximises the window. macOS does this natively; Windows/Linux need the IPC hop. */
 export const toggleMaximize = () => { try { window.aaNative?.toggleMaximize?.() } catch { /* browser */ } }
 /** Sync desktop window backing color (all platforms) and caption buttons (Windows/Linux) with current theme. */
@@ -627,6 +633,24 @@ export function onNativeAppState(cb: (active: boolean) => void): () => void {
   try {
     sub = Promise.resolve(app.addListener('appStateChange', (e: { isActive?: boolean }) => {
       if (typeof e?.isActive === 'boolean') cb(e.isActive)
+    }))
+  } catch { return () => {} }
+  return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }
+}
+
+/** Mobile (Capacitor): optional native network transition listener (`@capacitor/network` when bundled). */
+export function onNativeNetworkChange(cb: (status: { connected: boolean; connectionType?: string }) => void): () => void {
+  const net = cap('Network')
+  if (!net?.addListener) return () => {}
+  let sub: Promise<{ remove: () => void }> | undefined
+  try {
+    sub = Promise.resolve(net.addListener('networkStatusChange', (e: { connected?: boolean; connectionType?: string }) => {
+      if (typeof e?.connected === 'boolean') {
+        cb({
+          connected: e.connected,
+          ...(typeof e.connectionType === 'string' && e.connectionType ? { connectionType: e.connectionType } : {}),
+        })
+      }
     }))
   } catch { return () => {} }
   return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }

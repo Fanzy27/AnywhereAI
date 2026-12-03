@@ -202,32 +202,69 @@ try {
 
   const opsDest = join(stage, 'ops')
   mkdirSync(opsDest, { recursive: true })
-  for (const f of ['provision-monitor.mjs', 'anywhereai-core.service', 'anywhereai-chief.service']) {
+  for (const f of ['provision-monitor.mjs', 'anywhereai-core.service', 'anywhereai-chief.service', 'nginx-anywhereai.conf']) {
     const src = join(platform, 'ops', f)
     if (existsSync(src)) cpSync(src, join(opsDest, f))
   }
 
   let preinstalled = false
   if (installDeps) {
+    // CRITICAL: Always pass `--include=optional` AND `--libc=glibc` alongside `--os=linux --cpu=<arch>`.
+    // Without `--libc=glibc`, npm treats target libc as `null` and silently skips glibc native optionalDependencies
+    // such as `node-addon-require-builtin-linux-<arch>-gnu` (causing Chief DSH to crash on boot).
     const installArgs = existsSync(join(stage, 'package-lock.json'))
-      ? ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`]
-      : ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`]
+      ? ['ci', '--omit=dev', '--include=optional', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`, '--libc=glibc']
+      : ['install', '--omit=dev', '--include=optional', '--ignore-scripts', '--no-audit', '--no-fund', '--os=linux', `--cpu=${arch}`, '--libc=glibc']
     if (process.platform === 'win32') {
       execFileSync('cmd.exe', ['/d', '/s', '/c', 'npm', ...installArgs], { cwd: stage, stdio: 'inherit' })
     } else {
       execFileSync('npm', installArgs, { cwd: stage, stdio: 'inherit' })
     }
 
-    const pgPkgDir = join(stage, 'node_modules', '@embedded-postgres', `linux-${arch}`)
+    const nmDir = join(stage, 'node_modules')
+    const pgPkgDir = join(nmDir, '@embedded-postgres', `linux-${arch}`)
     const pgHydrate = join(pgPkgDir, 'scripts', 'hydrate-symlinks.js')
     if (existsSync(pgHydrate)) {
       execFileSync(process.execPath, [pgHydrate], { cwd: stage, stdio: 'inherit' })
     }
+    pruneNodeModules(nmDir, arch)
+
+    // Restore executable bits for prebuilt helper binaries skipped by `--ignore-scripts`.
+    const execCandidates = [
+      join(nmDir, '@vscode', `ripgrep-linux-${arch}`, 'bin', 'rg'),
+      join(nmDir, 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
+      join(nmDir, '@deepseek-ai', 'dsh-subprocess-local', 'node_modules', 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
+    ]
+    for (const binPath of execCandidates) {
+      if (existsSync(binPath)) chmodSync(binPath, 0o755)
+    }
+
+    // Hard build-time verification: never ship a tarball missing Postgres or Chief DSH native bindings.
     const pgBin = join(pgPkgDir, 'native', 'bin', 'postgres')
     if (!existsSync(pgBin)) {
       throw new Error(`Expected embedded-postgres binary missing for linux-${arch}: ${pgBin}`)
     }
-    pruneNodeModules(join(stage, 'node_modules'), arch)
+    const findNodeAddon = (dir) => {
+      if (!existsSync(dir)) return false
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name)
+        if (ent.isFile() && ent.name.endsWith('.node')) return true
+        if (ent.isDirectory() && findNodeAddon(full)) return true
+      }
+      return false
+    }
+    if (existsSync(join(nmDir, 'node-addon-require-builtin'))) {
+      const requireBuiltinNative = join(nmDir, `node-addon-require-builtin-linux-${arch}-gnu`)
+      if (!findNodeAddon(requireBuiltinNative)) {
+        throw new Error(`Expected Chief native addon missing for linux-${arch}: ${requireBuiltinNative} (*.node)`)
+      }
+    }
+    if (existsSync(join(nmDir, '@deepseek-ai', 'node-addon-system'))) {
+      const sysNative = join(nmDir, '@deepseek-ai', `node-addon-system-linux-${arch}`)
+      if (!findNodeAddon(sysNative)) {
+        throw new Error(`Expected @deepseek-ai/node-addon-system native addon missing for linux-${arch}: ${sysNative}`)
+      }
+    }
     preinstalled = true
   }
 

@@ -22,6 +22,29 @@ export interface JoinResult {
 
 const CODE_RE = /^[A-Za-z0-9-]{4,64}$/
 
+/** True when a URL points to a loopback / local-only host (127.x.x.x, localhost, ::1, 0.0.0.0) unreachable from another device or phone. */
+export function isLoopbackUrl(rawUrl: string | null | undefined): boolean {
+  const s = String(rawUrl ?? '').trim()
+  if (!s) return false
+  try {
+    const host = new URL(s).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    return host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.startsWith('127.')
+  } catch {
+    return /^https?:\/\/(127\.\d+\.\d+\.\d+|localhost|\[::1\]|0\.0\.0\.0)(?::|\/|$)/i.test(s)
+  }
+}
+
+/** True when a URL uses cleartext `http://` (blocked on native iOS/Android mobile apps by ATS / cleartext policy). */
+export function isPlainHttpUrl(rawUrl: string | null | undefined): boolean {
+  const s = String(rawUrl ?? '').trim()
+  if (!s) return false
+  try {
+    return new URL(s).protocol === 'http:'
+  } catch {
+    return /^http:\/\//i.test(s)
+  }
+}
+
 export function parseConnectionCode(raw: string, fallbackUrl?: string): ConnectionCode | null {
   const text = String(raw ?? '').trim()
   if (text === '') return null
@@ -146,9 +169,18 @@ export async function exchangeConnectionCode(value: ConnectionCode, info: { devi
     throw new ApiError('E_NETWORK', 'server unreachable')
   }
   const body = await response.json().catch(() => null) as { error?: { code?: string; message?: string }; deviceToken?: string; clientToken?: string; role?: 'device' | 'client'; scope?: string; deviceId?: string } | null
-  if (!response.ok || !body || typeof body.deviceToken !== 'string' || (body.role !== 'device' && body.role !== 'client')) {
-    const code = body?.error?.code ?? (response.status === 401 ? 'E_PAIRING_INVALID' : 'E_VALIDATION')
-    throw new ApiError(code, body?.error?.message ?? 'connection code exchange failed', response.status)
+  if (!response.ok) {
+    if (body?.error?.code) {
+      throw new ApiError(body.error.code, body.error.message ?? 'connection code exchange failed', response.status)
+    }
+    if (response.status >= 500 || response.status === 404 || !body) {
+      throw new ApiError('E_NETWORK', `HTTP ${response.status}: server unreachable or reverse proxy misconfigured`, response.status)
+    }
+    const code = response.status === 401 ? 'E_PAIRING_INVALID' : 'E_VALIDATION'
+    throw new ApiError(code, 'connection code exchange failed', response.status)
+  }
+  if (!body || typeof body.deviceToken !== 'string' || (body.role !== 'device' && body.role !== 'client')) {
+    throw new ApiError('E_NETWORK', 'unexpected response from server /api/v1/join', response.status)
   }
   return { deviceId: String(body.deviceId ?? ''), deviceToken: body.deviceToken, ...(body.clientToken ? { clientToken: body.clientToken } : {}), role: body.role, scope: body.scope ?? 'write' }
 }

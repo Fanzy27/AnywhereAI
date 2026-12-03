@@ -197,5 +197,10 @@ export function invalidateAgentCatalog(agentId: string, deviceId?: string | null
   }
 }
 
+/** Drop every cached agent catalogue (e.g. immediately after updating the user's model gateway or Chief model list). */
+export function invalidateAllCatalogs(): void {
+  cache.clear()
+}
+
 /** Test/QA hook: forget every cached catalogue. */
 export function __clearCatalogCache() { cache.clear(); inflight.clear() }

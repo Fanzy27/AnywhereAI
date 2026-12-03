@@ -762,10 +762,17 @@ export function getMcpStore(): StoreApi<McpStoreState> {
       for (const aid of Object.keys(st.botBindingsByAgent)) void st.refreshBotBindings(aid).catch(() => {})
     })
     let prevState = stream.state
+    let mcpStagger: ReturnType<typeof setTimeout> | null = null
     stream.onState((nextState) => {
-      if (nextState === 'live' && prevState !== 'live' && getHub() !== null) {
-        const st = singleton?.getState()
-        if (st?.serversLoaded) void st.refreshServers().catch(() => {})
+      if (nextState === 'live' && prevState !== 'live' && getHub() !== null && stream.shouldReconcileRest()) {
+        if (mcpStagger === null) {
+          mcpStagger = setTimeout(() => {
+            mcpStagger = null
+            if (getHub() === null) return
+            const st = singleton?.getState()
+            if (st?.serversLoaded) void st.refreshServers().catch(() => {})
+          }, 2_200)
+        }
       }
       prevState = nextState
     })

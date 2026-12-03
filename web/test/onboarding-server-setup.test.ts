@@ -129,9 +129,9 @@ async function _loadBundle() {
           computeExpandedModalBox,
         } from './src/pages/settings/SetupAgentModal'
         import Onboarding from './src/pages/settings/Onboarding'
-        import { MobileOnboarding } from './src/pages/settings/MobileOnboarding'
-        import { checkServer } from './src/lib/setup'
-        import { parseConnectionCode, exchangeConnectionCode } from './src/lib/api/join'
+        import { MobileOnboarding, resolveMobileFallbackUrl, validateMobileTargetUrl } from './src/pages/settings/MobileOnboarding'
+        import { checkServer, isSystemBootstrapDoc } from './src/lib/setup'
+        import { parseConnectionCode, exchangeConnectionCode, isLoopbackUrl, isPlainHttpUrl } from './src/lib/api/join'
         import zhFirst from './src/i18n/zh/firstRun'
         import enFirst from './src/i18n/en/firstRun'
         import zhSettings from './src/i18n/zh/settings'
@@ -156,9 +156,14 @@ async function _loadBundle() {
           getInstallFailureSuggestions,
           Onboarding,
           MobileOnboarding,
+          resolveMobileFallbackUrl,
+          validateMobileTargetUrl,
           checkServer,
+          isSystemBootstrapDoc,
           parseConnectionCode,
           exchangeConnectionCode,
+          isLoopbackUrl,
+          isPlainHttpUrl,
         }
         export const zh = { ...zhFirst, ...zhSettings, ...zhLive }
         export const en = { ...enFirst, ...enSettings, ...enLive }
@@ -395,4 +400,141 @@ test('SetupAgentModal resize/move geometry clamps cleanly & Onboarding excludes 
   assert.ok(!onbSrc.includes('electronPet'), 'Onboarding must not mutate desktop pet config')
   assert.ok(!onbSrc.includes('onb-showcase-grid'), 'Onboarding daily digest card should stay compact without showcase clutter')
   assert.ok(!onbSrc.includes('first.personalize.advanced'), 'Onboarding should not include bulky advanced doc-type/folder pickers')
+})
+
+test('checkServer ignores untouched AA_VAULT system bootstrap docs so new users see the template picker', async (t) => {
+  const mod = await loadBundle()
+  ensureDomStubs(false)
+
+  // Unit-check classifier directly
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'memory', session: 'system' }), true)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/AGENTS.md', session: 'system' }), true)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/org', session: 'system' }), true)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/chief/memory', session: 'system' }), true)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/ag_monitor/profile', session: 'system' }), true)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/ag_reporter/memory', session: 'system' }), true)
+  // Human/disk/agent edits or regular docs must NEVER be classified as bootstrap
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'memory', session: 'ui' }), false)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'memory', session: 'vault-files' }), false)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'bots/org', session: 'ui' }), false)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'system/home', session: 'system' }), false)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'projects/demo', session: 'system' }), false)
+  assert.equal(mod.isSystemBootstrapDoc({ path: 'memory' }), false)
+
+  let serverDocs: Array<{ path: string; session?: string; revision: number; lang: 'zh' | 'en'; updated_at: number }> = [
+    { path: 'memory', session: 'system', revision: 2, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/AGENTS.md', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/chief/memory', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/org', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/ag_monitor/profile', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/ag_monitor/memory', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/ag_reporter/profile', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+    { path: 'bots/ag_reporter/memory', session: 'system', revision: 1, lang: 'zh', updated_at: Date.now() },
+  ]
+
+  const server = http.createServer((req, res) => {
+    const send = (status: number, obj: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(obj))
+    }
+    if (req.url === '/healthz') return send(200, { ok: true })
+    if (req.url === '/api/v1/devices') return send(200, { devices: [{ id: 'dev-1' }] })
+    if (req.url === '/api/v1/docs' || req.url?.startsWith('/api/v1/docs?')) {
+      return send(200, { docs: serverDocs, nextCursor: null })
+    }
+    if (req.url === '/api/v1/docs/approvals') return send(200, { token: 'ok', expiresAt: Date.now() + 60000 })
+    send(404, { error: { code: 'E_NOT_FOUND' } })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
+
+  const freshChecked = await mod.checkServer({ url: baseUrl, token: 'client-token-fresh-123456' })
+  assert.equal(freshChecked.documents, 0, 'fresh AA_VAULT server with only system bootstrap docs must report 0 existing documents')
+
+  // Once the user edits memory.md or has any real workspace document, existing docs are detected accurately
+  serverDocs = [
+    ...serverDocs.filter((d) => d.path !== 'memory'),
+    { path: 'memory', session: 'ui', revision: 3, lang: 'zh', updated_at: Date.now() },
+    { path: 'projects/alpha', session: 'vault-files', revision: 1, lang: 'zh', updated_at: Date.now() },
+  ]
+  const existingChecked = await mod.checkServer({ url: baseUrl, token: 'client-token-fresh-123456' })
+  assert.equal(existingChecked.documents, 2, 'edited memory + real project doc should be counted while untouched bots/* stay excluded')
+})
+
+test('exchangeConnectionCode classifies HTTP 502 HTML gateway responses as E_NETWORK (never E_PAIRING_INVALID or E_VALIDATION)', async (t) => {
+  const mod = await loadBundle()
+  ensureDomStubs(false)
+  const server = http.createServer((_req, res) => {
+    res.writeHead(502, { 'content-type': 'text/html' })
+    res.end('<html><body>502 Bad Gateway</body></html>')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
+
+  const parsed = mod.parseConnectionCode(`${baseUrl}|MOB1-9999`)
+  assert.ok(parsed)
+  await assert.rejects(
+    mod.exchangeConnectionCode(parsed, { deviceName: 'Test Phone', appVersion: '1.1' }),
+    (err: any) => err?.code === 'E_NETWORK' && err?.status === 502,
+  )
+})
+
+test('mobile pairing helpers reject loopback 127.0.0.1/localhost URLs, never fall back to Capacitor https://localhost, and flag plain HTTP on native mobile', async () => {
+  const mod = await loadBundle()
+
+  assert.equal(mod.isLoopbackUrl('http://127.0.0.1:8787'), true)
+  assert.equal(mod.isLoopbackUrl('https://localhost'), true)
+  assert.equal(mod.isLoopbackUrl('http://[::1]:8787'), true)
+  assert.equal(mod.isLoopbackUrl('https://203.0.113.10'), false)
+  assert.equal(mod.isPlainHttpUrl('http://203.0.113.10:8787'), true)
+  assert.equal(mod.isPlainHttpUrl('https://203.0.113.10'), false)
+
+  // Native Capacitor Android runs on https://localhost — pasting a bare 8-char code must NOT resolve to https://localhost
+  const capFallback = mod.resolveMobileFallbackUrl({
+    url: '',
+    savedUrl: '',
+    isNative: true,
+    origin: 'https://localhost',
+    protocol: 'https:',
+  })
+  assert.equal(capFallback, undefined)
+  assert.equal(mod.parseConnectionCode('ABCD-EFGH', capFallback), null)
+
+  // Web deployment on a real HTTPS origin still resolves bare codes to that origin
+  const webFallback = mod.resolveMobileFallbackUrl({
+    url: '',
+    savedUrl: '',
+    isNative: false,
+    origin: 'https://hub.example.com',
+    protocol: 'https:',
+  })
+  assert.equal(webFallback, 'https://hub.example.com')
+
+  // Loopback saved URL is ignored as fallback
+  assert.equal(mod.resolveMobileFallbackUrl({ url: '', savedUrl: 'http://127.0.0.1:51923', isNative: false }), undefined)
+
+  // Validation produces specific errors instead of generic E_NETWORK
+  assert.equal(mod.validateMobileTargetUrl('http://127.0.0.1:8787', true), 'E_LOOPBACK_URL')
+  assert.equal(mod.validateMobileTargetUrl('http://127.0.0.1:8787', false), 'E_LOOPBACK_URL')
+  assert.equal(mod.validateMobileTargetUrl('http://203.0.113.10:8787', true), 'E_MOBILE_HTTPS_REQUIRED')
+  assert.equal(mod.validateMobileTargetUrl('https://203.0.113.10', true), null)
+
+  // Both zh and en i18n bundles expose the new loopback/HTTP pairing guidance strings
+  for (const key of [
+    'mobileSetup.errLoopback',
+    'mobileSetup.errHttpsRequired',
+    'live.pair.loopbackTitle',
+    'live.pair.loopbackBody',
+    'live.pair.httpMobileTitle',
+    'live.pair.httpMobileBody',
+  ]) {
+    assert.ok(typeof mod.zh[key] === 'string' && mod.zh[key].length > 0, `zh missing ${key}`)
+    assert.ok(typeof mod.en[key] === 'string' && mod.en[key].length > 0, `en missing ${key}`)
+  }
 })

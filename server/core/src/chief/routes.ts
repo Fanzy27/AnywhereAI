@@ -171,6 +171,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const p = await userAuth(req, 'write')
     const b = parse(ChiefModelConfigBody, req.body ?? {})
     const updated = await chief.modelConfig.update(b, await isChiefOnline())
+    hub.invalidateCatalogs()
     // Keep digest memory summarizer gateway synced too (best-effort, non-blocking on failures).
     await chief.digest.syncGatewaySettings({
       protocol: b.protocol,

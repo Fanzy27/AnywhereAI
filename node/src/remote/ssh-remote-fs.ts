@@ -604,11 +604,63 @@ from urllib.parse import unquote, urlparse
 home = sys.argv[1]
 host = sys.argv[2]
 enabled = set(x for x in sys.argv[3].split(',') if x)
-limit_per = 120
+limit_per = 300
 now_ms = int(time.time() * 1000)
 noise_claude = ('<command-name>', '<local-command-', '<system-reminder>', '<task-notification', 'Caveat:', '[Request interrupted')
 noise_codex = ('<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions')
 claude_terminal_stops = {'end_turn', 'max_tokens', 'stop_sequence', 'refusal'}
+
+def is_codex_subagent_source(src):
+    if isinstance(src, str):
+        s = src.strip().lower()
+        return ('subagent' in s) or (s == 'internal')
+    if isinstance(src, dict):
+        for k in src.keys():
+            lk = str(k).lower()
+            if ('subagent' in lk) or (lk == 'internal'):
+                return True
+        if src.get('subagent') is not None or src.get('subAgent') is not None:
+            return True
+    return False
+
+def decode_cursor_project_dir(encoded):
+    if not encoded or encoded.startswith('.'): return None
+    parts = [p for p in encoded.split('-') if p]
+    if not parts: return None
+    cur = '/'
+    i = 0
+    n = len(parts)
+    while i < n:
+        matched = None
+        matched_end = i + 1
+        max_span = min(n, i + 8)
+        for end in range(max_span, i, -1):
+            cand = os.path.join(cur, '-'.join(parts[i:end]))
+            if os.path.exists(cand):
+                matched = cand
+                matched_end = end
+                break
+            if end > i + 1:
+                ucand = os.path.join(cur, '_'.join(parts[i:end]))
+                if os.path.exists(ucand):
+                    matched = ucand
+                    matched_end = end
+                    break
+        if not matched: break
+        cur = matched
+        i = matched_end
+    if i == n and cur != '/': return cur
+    if i >= 2 and cur != '/': return os.path.join(cur, '-'.join(parts[i:]))
+    return None
+
+def infer_cursor_cwd(path):
+    segs = path.replace('\\', '/').split('/')
+    try:
+        idx = len(segs) - 1 - segs[::-1].index('agent-transcripts')
+    except ValueError:
+        return None
+    if idx <= 0: return None
+    return decode_cursor_project_dir(segs[idx - 1])
 
 def is_fresh(max_age_ms, mtime_ms, last_ms):
     if mtime_ms is not None and now_ms - mtime_ms > max_age_ms: return False
@@ -734,15 +786,25 @@ def scan_claude_like(agent_id, engine, root_dir, store_id, label):
         try: files.append((os.path.getmtime(p), p))
         except Exception: pass
     files.sort(reverse=True)
-    for mtime, p in files[:limit_per]:
-        sid = os.path.splitext(os.path.basename(p))[0]
+    emitted = 0
+    for mtime, p in files:
+        if emitted >= limit_per: break
+        sid = None
         cwd = title = first_user = None
         created = last = None
         lifecycle = None
+        is_sidechain = False
         for line in read_jsonl_window(p):
             try: rec = json.loads(line)
             except Exception: continue
-            if not isinstance(rec, dict) or rec.get('isSidechain') is True: continue
+            if not isinstance(rec, dict): continue
+            if rec.get('isSidechain') is True:
+                is_sidechain = True
+                continue
+            if rec.get('isMeta') is True or rec.get('isSynthetic') is True or rec.get('isCompactSummary') is True:
+                continue
+            if not sid and isinstance(rec.get('sessionId') or rec.get('session_id'), str):
+                sid = (rec.get('sessionId') or rec.get('session_id')).strip() or None
             if not cwd and isinstance(rec.get('cwd'), str) and rec['cwd']: cwd = rec['cwd']
             at = to_ms(rec.get('timestamp'))
             if at:
@@ -772,7 +834,10 @@ def scan_claude_like(agent_id, engine, root_dir, store_id, label):
                 msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
                 cls = classify_claude_assistant(msg)
                 if cls: lifecycle = cls
+        if is_sidechain: continue
+        sid = sid or os.path.splitext(os.path.basename(p))[0]
         ext_state = 'running' if (lifecycle == 'working' and is_fresh(5 * 60 * 1000, int(mtime * 1000), last)) else 'idle'
+        emitted += 1
         emit({
             'agentId': agent_id, 'engine': engine, 'engineRef': sid,
             'title': clip(title or first_user or '(untitled)'),
@@ -784,6 +849,8 @@ def scan_claude_like(agent_id, engine, root_dir, store_id, label):
 def scan_codex_store(agent_id, root_dir, store_id, label):
     if not os.path.isdir(root_dir): return
     by_id = {}
+    archived_ids = set()
+    subagent_ids = set()
     # 1. SQLite state_*.sqlite
     dbs = []
     try:
@@ -797,14 +864,23 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
             con = sqlite3.connect('file:' + dbs[0][1] + '?mode=ro', uri=True, timeout=2.0)
             cols = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
             if 'id' in cols and 'rollout_path' in cols:
+                if 'archived' in cols:
+                    try:
+                        for ar in con.execute('SELECT id FROM threads WHERE COALESCE(archived, 0) != 0'):
+                            if ar[0]: archived_ids.add(ar[0])
+                    except Exception: pass
                 sel = [c for c in ('id', 'rollout_path', 'created_at', 'updated_at', 'created_at_ms', 'updated_at_ms', 'cwd', 'title', 'name', 'first_user_message', 'model', 'archived', 'source') if c in cols]
                 where = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
                 order = 'updated_at_ms' if 'updated_at_ms' in cols else ('updated_at' if 'updated_at' in cols else 'rowid')
-                for row in con.execute(f'SELECT {", ".join(sel)} FROM threads {where} ORDER BY {order} DESC LIMIT ?', (limit_per,)):
+                for row in con.execute(f'SELECT {", ".join(sel)} FROM threads {where} ORDER BY {order} DESC LIMIT ?', (limit_per * 2,)):
                     d = dict(zip(sel, row))
                     sid = d.get('id')
                     src = str(d.get('source') or '')
-                    if not sid or 'subAgent' in src or 'subagent' in src or src == 'internal': continue
+                    if not sid: continue
+                    if 'subAgent' in src or 'subagent' in src or src == 'internal':
+                        subagent_ids.add(sid)
+                        continue
+                    if len(by_id) >= limit_per: continue
                     rp = d.get('rollout_path') or ''
                     raw_t = d.get('name') or d.get('title') or d.get('first_user_message') or '(untitled)'
                     file_ok = rp if (rp and os.path.isfile(rp)) else ''
@@ -843,14 +919,19 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
                     except Exception: pass
         files.sort(reverse=True)
         uuid_re = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$', re.I)
-        for mtime, p in files[:limit_per]:
+        scanned = 0
+        for mtime, p in files:
+            if scanned >= limit_per * 2: break
             m = uuid_re.search(p)
             sid = m.group(1) if m else os.path.splitext(os.path.basename(p))[0]
+            if sid in archived_ids or sid in subagent_ids:
+                continue
             if sid in by_id:
                 if not by_id[sid]['file']: by_id[sid]['file'] = p
                 continue
             cwd = title = first_user = None
             created = last = None
+            is_sub = False
             if p.endswith('.jsonl'):
                 for line in read_jsonl_window(p):
                     try: rec = json.loads(line)
@@ -863,6 +944,10 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
                     t = rec.get('type')
                     pl = rec.get('payload') if isinstance(rec.get('payload'), dict) else None
                     if t == 'session_meta' and pl:
+                        if is_codex_subagent_source(pl.get('source')):
+                            is_sub = True
+                            break
+                        sid = pl.get('id') or sid
                         cwd = cwd or pl.get('cwd')
                         title = title or pl.get('title') or pl.get('name')
                     elif t == 'turn_context' and pl:
@@ -873,6 +958,8 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
                     elif t == 'event_msg' and pl and pl.get('type') == 'user_message' and not first_user:
                         txt = str(pl.get('message') or '').strip()
                         if txt and not any(txt.startswith(n) for n in noise_codex): first_user = txt
+            if is_sub or sid in archived_ids or sid in subagent_ids: continue
+            scanned += 1
             ext_state = 'idle'
             if p.endswith('.jsonl') and (now_ms - int(mtime * 1000)) <= 10 * 60 * 1000:
                 lc, exp, t_last = probe_codex_lifecycle(p)
@@ -901,11 +988,20 @@ def scan_antigravity_store(app_dir, store_id, label):
         return ''
     dbp = os.path.join(app_dir, 'conversation_summaries.db')
     seen = set()
+    subagent_ids = set()
     if os.path.isfile(dbp):
         try:
             con = sqlite3.connect('file:' + dbp + '?mode=ro', uri=True, timeout=2.0)
             cols = {r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}
             if 'conversation_id' in cols:
+                sub_wh = []
+                if 'parent_conversation_id' in cols: sub_wh.append("COALESCE(parent_conversation_id, '') != ''")
+                if 'nesting_depth' in cols: sub_wh.append('COALESCE(nesting_depth, 0) > 0')
+                if sub_wh:
+                    try:
+                        for sr in con.execute('SELECT conversation_id FROM conversation_summaries WHERE ' + ' OR '.join(sub_wh)):
+                            if sr[0]: subagent_ids.add(sr[0])
+                    except Exception: pass
                 sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'created_time', 'created_at', 'start_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'status', 'not_fully_idle', 'killed') if c in cols]
                 wh = []
                 if 'parent_conversation_id' in cols: wh.append("COALESCE(parent_conversation_id, '') = ''")
@@ -918,7 +1014,7 @@ def scan_antigravity_store(app_dir, store_id, label):
                     cid = d.get('conversation_id')
                     if not cid: continue
                     tf = find_transcript(cid)
-                    has_db = os.path.isfile(os.path.join(conv_dir, cid + '.db'))
+                    has_db = os.path.isfile(os.path.join(conv_dir, cid + '.db')) or os.path.isfile(os.path.join(conv_dir, cid + '.pb'))
                     if not has_db and not tf: continue
                     cwd = None
                     wuris = d.get('workspace_uris')
@@ -962,6 +1058,48 @@ def scan_antigravity_store(app_dir, store_id, label):
                     })
             con.close()
         except Exception: pass
+    # Always supplement from brain/ for conversations not yet in DB, excluding known subagents.
+    if os.path.isdir(brain_dir):
+        cands = []
+        try:
+            for cid in os.listdir(brain_dir):
+                if cid in seen or cid in subagent_ids: continue
+                tf = find_transcript(cid)
+                if not tf: continue
+                try: cands.append((os.path.getmtime(tf), cid, tf))
+                except Exception: pass
+        except Exception: pass
+        cands.sort(reverse=True)
+        for mtime, cid, tf in cands[:max(0, limit_per - len(seen))]:
+            first_u = cwd = None
+            created = last = None
+            for line in read_jsonl_window(tf):
+                try: rec = json.loads(line)
+                except Exception: continue
+                if not isinstance(rec, dict): continue
+                at = to_ms(rec.get('created_at'))
+                if at:
+                    created = at if created is None else min(created, at)
+                    last = at if last is None else max(last, at)
+                if not cwd and isinstance(rec.get('cwd') or rec.get('workspace'), str):
+                    c = (rec.get('cwd') or rec.get('workspace')).strip()
+                    if c and c != '/': cwd = c
+                src = rec.get('source')
+                typ = rec.get('type')
+                if not first_u and src in ('USER_EXPLICIT', 'USER') and typ in ('USER_INPUT', 'REQUEST'):
+                    txt = str(rec.get('content') or '').strip()
+                    m_req = re.search(r'<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>', txt)
+                    if m_req and m_req.group(1).strip(): txt = m_req.group(1).strip()
+                    if txt: first_u = txt
+            if not first_u: continue
+            emit({
+                'agentId': 'antigravity', 'engine': 'antigravity', 'engineRef': cid,
+                'title': clip(first_u), 'cwd': cwd,
+                **({'createdAt': created} if created else {}),
+                'lastAt': max(last or 0, int(mtime * 1000)) or int(mtime * 1000),
+                'sourceStore': store_id, 'sourceLabel': label,
+                'file': tf, 'importKind': 'antigravity',
+            })
 
 def scan_opencode_like(agent_id, engine, share_dir, store_id, label, db_names):
     if not os.path.isdir(share_dir): return
@@ -996,7 +1134,12 @@ def scan_opencode_like(agent_id, engine, share_dir, store_id, label, db_names):
         except Exception: pass
     sdir = os.path.join(share_dir, 'storage', 'session')
     if os.path.isdir(sdir):
+        jfiles = []
         for p in glob.glob(os.path.join(sdir, '*', '*.json')) + glob.glob(os.path.join(sdir, '*.json')):
+            try: jfiles.append((os.path.getmtime(p), p))
+            except Exception: pass
+        jfiles.sort(reverse=True)
+        for mtime, p in jfiles[:limit_per * 2]:
             try:
                 raw = json.load(open(p, 'r', encoding='utf-8'))
                 if not isinstance(raw, dict) or raw.get('parentID') or raw.get('parent_id'): continue
@@ -1008,7 +1151,7 @@ def scan_opencode_like(agent_id, engine, share_dir, store_id, label, db_names):
                     'title': clip(raw.get('title') or '(untitled)'),
                     'cwd': raw.get('directory') or raw.get('cwd') or None,
                     'createdAt': to_ms(tm.get('created') or raw.get('createdAt')),
-                    'lastAt': to_ms(tm.get('updated') or raw.get('updatedAt')) or int(os.path.getmtime(p) * 1000),
+                    'lastAt': to_ms(tm.get('updated') or raw.get('updatedAt')) or int(mtime * 1000),
                     'sourceStore': store_id, 'sourceLabel': label, 'file': '', 'importKind': '',
                 }
             except Exception: pass
@@ -1018,8 +1161,13 @@ def scan_opencode_like(agent_id, engine, share_dir, store_id, label, db_names):
 def scan_gemini():
     root = os.path.join(home, '.gemini', 'tmp')
     if not os.path.isdir(root): return
-    items = []
+    files = []
     for p in glob.glob(os.path.join(root, '*', 'chats', 'session-*.json')):
+        try: files.append((os.path.getmtime(p), p))
+        except Exception: pass
+    files.sort(reverse=True)
+    items = []
+    for mtime, p in files[:limit_per]:
         try:
             raw = json.load(open(p, 'r', encoding='utf-8'))
             if not isinstance(raw, dict): continue
@@ -1037,20 +1185,25 @@ def scan_gemini():
                 'agentId': 'gemini', 'engine': 'gemini', 'engineRef': sid,
                 'title': clip(raw.get('title') or first_u or '(untitled)'),
                 'cwd': cwd, 'createdAt': to_ms(raw.get('startTime')),
-                'lastAt': to_ms(raw.get('lastUpdated')) or int(os.path.getmtime(p) * 1000),
+                'lastAt': to_ms(raw.get('lastUpdated')) or int(mtime * 1000),
                 'sourceStore': 'remote-gemini', 'sourceLabel': f'Gemini CLI ({host})', 'file': p, 'importKind': 'gemini',
             })
         except Exception: pass
     for rec in sorted(items, key=lambda x: x.get('lastAt') or 0, reverse=True)[:limit_per]:
         emit(rec)
 
-def scan_simple_jsonl(agent_id, engine, patterns, store_id, label):
+def scan_simple_jsonl(agent_id, engine, patterns, store_id, label, exclude_subagents=False):
     files = []
+    seen_p = set()
     for pat in patterns:
         for p in glob.glob(pat, recursive=True):
-            if os.path.isfile(p):
-                try: files.append((os.path.getmtime(p), p))
-                except Exception: pass
+            if p in seen_p or not os.path.isfile(p): continue
+            norm = p.replace('\\', '/')
+            if exclude_subagents and ('/subagents/' in norm or '/compaction/' in norm or '/.agent-data-' in norm):
+                continue
+            seen_p.add(p)
+            try: files.append((os.path.getmtime(p), p))
+            except Exception: pass
     files.sort(reverse=True)
     for mtime, p in files[:limit_per]:
         sid = cwd = title = first_u = None
@@ -1059,35 +1212,191 @@ def scan_simple_jsonl(agent_id, engine, patterns, store_id, label):
             try: rec = json.loads(line)
             except Exception: continue
             if not isinstance(rec, dict): continue
-            sid = sid or rec.get('sessionId') or rec.get('session_id') or rec.get('id')
-            cwd = cwd or rec.get('cwd') or rec.get('workingDirectory') or rec.get('directory')
-            title = title or rec.get('title') or (rec.get('summary') if rec.get('type') == 'summary' else None)
+            rt = rec.get('type')
+            data = rec.get('data') if isinstance(rec.get('data'), dict) else None
+            ctx = data.get('context') if (data and isinstance(data.get('context'), dict)) else None
+            sid = sid or rec.get('sessionId') or rec.get('session_id') or (data.get('sessionId') if (rt == 'session.start' and data) else None) or rec.get('id')
+            cwd = cwd or rec.get('cwd') or rec.get('workingDirectory') or rec.get('directory') or (data.get('cwd') if data else None) or (ctx.get('cwd') if ctx else None)
+            title = title or rec.get('title') or (rec.get('summary') if rt == 'summary' else None)
             at = to_ms(rec.get('timestamp') or rec.get('createdAt') or rec.get('created_at'))
             if at:
                 created = at if created is None else min(created, at)
                 last = at if last is None else max(last, at)
-            msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
-            role = msg.get('role') or rec.get('role') or (rec.get('type') if rec.get('type') == 'user' else None)
+            if rt == 'user.message' and data and not first_u:
+                txt = text_of(data.get('content') or data.get('transformedContent') or data.get('text')).strip()
+                if txt and not any(txt.startswith(n) for n in noise_claude): first_u = txt
+            msg = rec.get('message') if isinstance(rec.get('message'), dict) else (data or rec)
+            role = msg.get('role') or rec.get('role') or (rt if rt == 'user' else None)
             if role == 'user' and not first_u:
                 txt = text_of(msg.get('content') or rec.get('content') or msg.get('text')).strip()
-                if txt: first_u = txt
+                if txt and not any(txt.startswith(n) for n in noise_claude): first_u = txt
+        if not cwd and engine == 'cursor':
+            cwd = infer_cursor_cwd(p)
+        bn = os.path.splitext(os.path.basename(p))[0]
+        fallback_id = os.path.basename(os.path.dirname(p)) if bn == 'events' else bn
         emit({
-            'agentId': agent_id, 'engine': engine, 'engineRef': sid or os.path.splitext(os.path.basename(p))[0],
+            'agentId': agent_id, 'engine': engine, 'engineRef': sid or fallback_id,
             'title': clip(title or first_u or '(untitled)'), 'cwd': cwd,
             'createdAt': created, 'lastAt': last or int(mtime * 1000),
             'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'simple-jsonl',
         })
 
+def scan_cursor_acp():
+    root = os.path.join(home, '.cursor', 'acp-sessions')
+    if not os.path.isdir(root): return
+    cands = []
+    try:
+        for name in os.listdir(root):
+            mp = os.path.join(root, name, 'meta.json')
+            dp = os.path.join(root, name, 'store.db')
+            if os.path.isfile(mp) and os.path.isfile(dp):
+                try: cands.append((os.path.getmtime(dp), name, mp))
+                except Exception: pass
+    except Exception: pass
+    cands.sort(reverse=True)
+    for mtime, name, mp in cands[:limit_per]:
+        try:
+            raw = json.load(open(mp, 'r', encoding='utf-8'))
+            if not isinstance(raw, dict): continue
+            emit({
+                'agentId': 'cursor', 'engine': 'cursor', 'engineRef': name,
+                'title': clip(raw.get('title') or '(untitled)'),
+                'cwd': raw.get('cwd') or None,
+                'lastAt': int(mtime * 1000),
+                'sourceStore': 'cursor-acp', 'sourceLabel': f'Cursor ({host})', 'file': '', 'importKind': '',
+            })
+        except Exception: pass
+
+def scan_kimi():
+    cands = []
+    for root in (os.path.join(home, '.kimi-code', 'sessions'), os.path.join(home, '.kimi', 'sessions')):
+        if not os.path.isdir(root): continue
+        try:
+            for name in os.listdir(root):
+                sdir = os.path.join(root, name)
+                if not os.path.isdir(sdir): continue
+                sf = os.path.join(sdir, 'state.json')
+                jf = os.path.join(sdir, 'context.jsonl')
+                if not os.path.isfile(jf): jf = os.path.join(sdir, 'wire.jsonl')
+                has_sf = os.path.isfile(sf)
+                has_jf = os.path.isfile(jf)
+                if not has_sf and not has_jf: continue
+                mt = max(os.path.getmtime(sf) if has_sf else 0, os.path.getmtime(jf) if has_jf else 0)
+                cands.append((mt, name, sf if has_sf else '', jf if has_jf else ''))
+        except Exception: pass
+    cands.sort(reverse=True)
+    seen = set()
+    for mt, name, sf, jf in cands[:limit_per]:
+        sid = name
+        cwd = title = created = last = None
+        if sf:
+            try:
+                raw = json.load(open(sf, 'r', encoding='utf-8'))
+                if isinstance(raw, dict):
+                    sid = raw.get('session_id') or raw.get('id') or sid
+                    cwd = raw.get('work_dir') or raw.get('cwd') or raw.get('directory')
+                    title = raw.get('title') or raw.get('name')
+                    created = to_ms(raw.get('created_at') or raw.get('createdAt'))
+                    last = to_ms(raw.get('updated_at') or raw.get('updatedAt'))
+            except Exception: pass
+        if (not title or not cwd) and jf:
+            for line in read_jsonl_window(jf):
+                try: rec = json.loads(line)
+                except Exception: continue
+                if not isinstance(rec, dict): continue
+                cwd = cwd or rec.get('cwd') or rec.get('work_dir') or rec.get('directory')
+                msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
+                if not title and (msg.get('role') or rec.get('role')) == 'user':
+                    t = text_of(msg.get('content') or rec.get('content') or rec.get('text')).strip()
+                    if t: title = t
+        if sid in seen: continue
+        seen.add(sid)
+        emit({
+            'agentId': 'kimi', 'engine': 'kimi', 'engineRef': sid,
+            'title': clip(title or '(untitled)'), 'cwd': cwd,
+            'createdAt': created, 'lastAt': last or int(mt * 1000),
+            'sourceStore': 'remote-kimi', 'sourceLabel': f'Kimi CLI ({host})',
+            'file': jf, 'importKind': 'simple-jsonl' if jf else '',
+        })
+
+def scan_json_meta(agent_id, engine, roots, store_id, label, filename_only=None):
+    files = []
+    for root in roots:
+        if not os.path.isdir(root): continue
+        for r, dirs, fns in os.walk(root):
+            rel = os.path.relpath(r, root)
+            if rel != '.' and rel.count(os.sep) >= 2:
+                dirs[:] = []
+            for fn in fns:
+                if not fn.endswith('.json'): continue
+                if filename_only and fn != filename_only: continue
+                p = os.path.join(r, fn)
+                try: files.append((os.path.getmtime(p), p))
+                except Exception: pass
+    files.sort(reverse=True)
+    for mt, p in files[:limit_per]:
+        try:
+            raw = json.load(open(p, 'r', encoding='utf-8'))
+            if not isinstance(raw, dict): continue
+            sid = raw.get('session_id') or raw.get('sessionId') or raw.get('id') or os.path.splitext(os.path.basename(p))[0]
+            cwd = raw.get('cwd') or raw.get('working_directory') or raw.get('workspace') or raw.get('directory')
+            title = raw.get('title') or raw.get('name') or raw.get('summary') or raw.get('first_prompt') or '(untitled)'
+            created = to_ms(raw.get('created_at') or raw.get('createdAt') or raw.get('timestamp'))
+            last = to_ms(raw.get('updated_at') or raw.get('updatedAt') or raw.get('last_modified')) or int(mt * 1000)
+            emit({
+                'agentId': agent_id, 'engine': engine, 'engineRef': sid,
+                'title': clip(title), 'cwd': cwd,
+                'createdAt': created, 'lastAt': last,
+                'sourceStore': store_id, 'sourceLabel': label, 'file': '', 'importKind': '',
+            })
+        except Exception: pass
+
+def scan_sqlite_sessions(agent_id, engine, db_path, store_id, label):
+    if not os.path.isfile(db_path): return
+    try:
+        con = sqlite3.connect('file:' + db_path + '?mode=ro', uri=True, timeout=2.0)
+        cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
+        if 'id' in cols:
+            sel = [c for c in ('id', 'title', 'name', 'description', 'cwd', 'working_dir', 'created_at', 'started_at', 'updated_at', 'last_activity_at') if c in cols]
+            order = next((c for c in ('last_activity_at', 'updated_at', 'started_at', 'created_at') if c in cols), 'rowid')
+            wh = "WHERE COALESCE(parent_session_id, '') = ''" if 'parent_session_id' in cols else ''
+            for row in con.execute(f'SELECT {", ".join(sel)} FROM sessions {wh} ORDER BY {order} DESC LIMIT ?', (limit_per,)):
+                d = dict(zip(sel, row))
+                sid = d.get('id')
+                if not sid: continue
+                created = to_ms(d.get('created_at') or d.get('started_at'))
+                last = to_ms(d.get('last_activity_at') or d.get('updated_at')) or created
+                emit({
+                    'agentId': agent_id, 'engine': engine, 'engineRef': sid,
+                    'title': clip(d.get('title') or d.get('name') or d.get('description') or '(untitled)'),
+                    'cwd': d.get('cwd') or d.get('working_dir') or None,
+                    'createdAt': created, 'lastAt': last,
+                    'sourceStore': store_id, 'sourceLabel': label, 'file': '', 'importKind': '',
+                })
+        con.close()
+    except Exception: pass
+
+claude_root = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(home, '.claude')
+codex_roots = []
+env_codex = os.environ.get('CODEX_HOME')
+for cand, sid, lbl in (
+    (os.path.join(home, '.codex'), 'remote-codex', f'Codex ({host})'),
+    (os.path.join(home, '.codex-gw'), 'remote-codex-gw', f'Codex CLI ({host})'),
+    (env_codex, 'remote-codex-env', f'Codex ({host})'),
+):
+    if cand and os.path.isdir(cand) and cand not in [r[0] for r in codex_roots]:
+        codex_roots.append((cand, sid, lbl))
+
 if 'claude' in enabled:
-    scan_claude_like('claude', 'claude', os.path.join(home, '.claude'), 'remote-claude', f'Claude ({host})')
+    scan_claude_like('claude', 'claude', claude_root, 'remote-claude', f'Claude ({host})')
 if 'claude-acp' in enabled:
-    scan_claude_like('claude-acp', 'claude-acp', os.path.join(home, '.claude'), 'remote-claude-acp', f'Claude ACP ({host})')
+    scan_claude_like('claude-acp', 'claude-acp', claude_root, 'remote-claude-acp', f'Claude ACP ({host})')
 if 'codex' in enabled:
-    scan_codex_store('codex', os.path.join(home, '.codex'), 'remote-codex', f'Codex ({host})')
-    gw = os.path.join(home, '.codex-gw')
-    if os.path.isdir(gw): scan_codex_store('codex', gw, 'remote-codex-gw', f'Codex CLI ({host})')
+    for rdir, sid, lbl in codex_roots:
+        scan_codex_store('codex', rdir, sid, lbl)
 if 'codex-acp' in enabled:
-    scan_codex_store('codex-acp', os.path.join(home, '.codex'), 'remote-codex-acp', f'Codex ACP ({host})')
+    for rdir, sid, lbl in codex_roots:
+        scan_codex_store('codex-acp', rdir, sid + '-acp', lbl.replace('Codex', 'Codex ACP', 1))
 if 'codebuddy' in enabled:
     scan_claude_like('codebuddy', 'codebuddy', os.path.join(home, '.codebuddy'), 'remote-codebuddy', f'CodeBuddy ({host})')
 if 'qwen-code' in enabled:
@@ -1107,14 +1416,33 @@ if 'mimo' in enabled:
     scan_opencode_like('mimo', 'mimo', os.path.join(home, '.local', 'share', 'mimocode'), 'remote-mimo', f'MiMo ({host})', ())
 if 'gemini' in enabled:
     scan_gemini()
+if 'kimi' in enabled:
+    scan_kimi()
 if 'cursor' in enabled:
-    scan_simple_jsonl('cursor', 'cursor', [os.path.join(home, '.cursor', 'projects', '**', 'agent-transcripts', '*.jsonl')], 'remote-cursor', f'Cursor ({host})')
+    scan_simple_jsonl('cursor', 'cursor', [
+        os.path.join(home, '.cursor', 'projects', '*', 'agent-transcripts', '*', '*.jsonl'),
+        os.path.join(home, '.cursor', 'projects', '*', 'agent-transcripts', '*.jsonl'),
+    ], 'remote-cursor', f'Cursor ({host})', exclude_subagents=True)
+    scan_cursor_acp()
 if 'droid' in enabled:
     scan_simple_jsonl('droid', 'droid', [os.path.join(home, '.factory', 'sessions', '**', '*.jsonl'), os.path.join(home, '.factory', 'projects', '**', '*.jsonl')], 'remote-droid', f'Droid ({host})')
 if 'copilot' in enabled:
     scan_simple_jsonl('copilot', 'copilot', [os.path.join(home, '.copilot', 'session-state', '**', '*.jsonl')], 'remote-copilot', f'Copilot ({host})')
 if 'omp' in enabled:
     scan_simple_jsonl('omp', 'omp', [os.path.join(home, '.omp', 'agent', 'sessions', '**', '*.jsonl'), os.path.join(home, '.pi', 'agent', 'sessions', '**', '*.jsonl')], 'remote-omp', f'Oh My Pi ({host})')
+if 'cline' in enabled:
+    scan_json_meta('cline', 'cline', [os.path.join(home, '.cline', 'data', 'sessions')], 'remote-cline', f'Cline ({host})')
+if 'kiro' in enabled:
+    scan_json_meta('kiro', 'kiro', [os.path.join(home, '.kiro', 'sessions', 'cli')], 'remote-kiro', f'Kiro ({host})')
+if 'grok' in enabled:
+    scan_json_meta('grok', 'grok', [os.path.join(home, '.grok', 'sessions'), os.path.join(home, '.config', 'grok', 'sessions')], 'remote-grok', f'Grok CLI ({host})', 'summary.json')
+if 'devin' in enabled:
+    scan_json_meta('devin', 'devin', [os.path.join(home, '.local', 'share', 'devin', 'cli', 'transcripts'), os.path.join(home, '.local', 'share', 'devin', 'cli', 'agent_logs')], 'remote-devin', f'Devin CLI ({host})')
+if 'hermes' in enabled:
+    hhome = os.environ.get('HERMES_HOME') or os.path.join(home, '.hermes')
+    scan_sqlite_sessions('hermes', 'hermes', os.path.join(hhome, 'state.db'), 'remote-hermes', f'Hermes ({host})')
+if 'goose' in enabled:
+    scan_sqlite_sessions('goose', 'goose', os.path.join(home, '.local', 'share', 'goose', 'sessions', 'sessions.db'), 'remote-goose', f'Goose ({host})')
 `
 
 /** Remote external session discovery and lossless full-history import over `ssh -T` across all installed agent stores. */
@@ -1131,7 +1459,7 @@ export function createRemoteDiscoveryBridge(
     const addClaudeLike = (tag: string, dir: string): void => {
       const root = shellQuote(posix.join(cleanHome, dir, 'projects'))
       parts.push(
-        `if [ -d ${root} ]; then find ${root} -maxdepth 2 -type f -name '*.jsonl' ! -name 'agent-*' 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800); printf '${tag}\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
+        `if [ -d ${root} ]; then find ${root} -maxdepth 2 -type f -name '*.jsonl' ! -name 'agent-*' 2>/dev/null | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done | sort -rn | head -n 200 | while IFS=$(printf '\\t') read -r m f; do h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800); printf '${tag}\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
       )
     }
     if (agents.includes('claude')) addClaudeLike('CLAUDE', '.claude')
@@ -1143,7 +1471,7 @@ export function createRemoteDiscoveryBridge(
       for (const dir of ['.codex', '.codex-gw']) {
         const root = shellQuote(posix.join(cleanHome, dir, 'sessions'))
         parts.push(
-          `if [ -d ${root} ]; then find ${root} -maxdepth 5 -type f \\( -name 'rollout-*.jsonl' -o -name 'rollout-*.jsonl.zst' \\) 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=""; case "$f" in *.jsonl) h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800) ;; esac; printf 'CODEX\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
+          `if [ -d ${root} ]; then find ${root} -maxdepth 5 -type f \\( -name 'rollout-*.jsonl' -o -name 'rollout-*.jsonl.zst' \\) 2>/dev/null | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); printf '%s\\t%s\\n' "$m" "$f"; done | sort -rn | head -n 200 | while IFS=$(printf '\\t') read -r m f; do h=""; case "$f" in *.jsonl) h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800) ;; esac; printf 'CODEX\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
         )
       }
     }
@@ -1297,20 +1625,36 @@ export function createRemoteDiscoveryBridge(
         let kind: RemoteImportKind | undefined
         if (params.agentId === 'claude' || params.agentId === 'claude-acp') {
           kind = 'claude'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.claude', 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
+          const defaultClaudeProjects = shellQuote(posix.join(cleanHome, '.claude', 'projects'))
+          findCmd = `croot="\${CLAUDE_CONFIG_DIR:+\${CLAUDE_CONFIG_DIR}/projects}"; find \${croot:+"$croot"} ${defaultClaudeProjects} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
         } else if (params.agentId === 'codebuddy' || params.agentId === 'qwen-code' || params.agentId === 'qoder') {
           kind = 'claude'
           const dir = params.agentId === 'codebuddy' ? '.codebuddy' : params.agentId === 'qwen-code' ? '.qwen' : '.qoder'
           findCmd = `find ${shellQuote(posix.join(cleanHome, dir, 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
         } else if (params.agentId === 'codex' || params.agentId === 'codex-acp') {
           kind = 'codex'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.codex-gw', 'sessions'))} -maxdepth 5 -type f \\( -name ${shellQuote(`*${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}.jsonl.zst`)} \\) 2>/dev/null | head -n 1`
+          findCmd = `eroot="\${CODEX_HOME:+\${CODEX_HOME}/sessions}"; find \${eroot:+"$eroot"} ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.codex-gw', 'sessions'))} -maxdepth 5 -type f \\( -name ${shellQuote(`*${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}.jsonl.zst`)} \\) 2>/dev/null | head -n 1`
         } else if (params.agentId === 'antigravity') {
           kind = 'antigravity'
           findCmd = `for d in antigravity antigravity-cli; do for fn in transcript_full.jsonl transcript.jsonl; do p=${shellQuote(posix.join(cleanHome, '.gemini'))}/"$d"/brain/${shellQuote(safeRef)}/.system_generated/logs/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
         } else if (params.agentId === 'gemini') {
           kind = 'gemini'
           findCmd = `find ${shellQuote(posix.join(cleanHome, '.gemini', 'tmp'))} -maxdepth 3 -type f -name ${shellQuote(`*${safeRef}*.json`)} 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'cursor') {
+          kind = 'simple-jsonl'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.cursor', 'projects'))} -maxdepth 6 -type f \\( -name ${shellQuote(`${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) ! -path '*/subagents/*' ! -path '*/compaction/*' 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'droid') {
+          kind = 'simple-jsonl'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.factory', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.factory', 'projects'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'copilot') {
+          kind = 'simple-jsonl'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.copilot', 'session-state'))} -maxdepth 5 -type f \\( -path ${shellQuote(`*/${safeRef}/events.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'omp') {
+          kind = 'simple-jsonl'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.omp', 'agent', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.pi', 'agent', 'sessions'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'kimi') {
+          kind = 'simple-jsonl'
+          findCmd = `for d in ${shellQuote(posix.join(cleanHome, '.kimi-code', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.kimi', 'sessions'))}; do for fn in context.jsonl wire.jsonl; do p="$d"/${shellQuote(safeRef)}/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
         }
         if (findCmd && kind) {
           const found = await transport.execShell(findCmd, { timeoutMs: 10_000 })

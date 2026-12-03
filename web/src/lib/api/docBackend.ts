@@ -146,7 +146,7 @@ export interface CommitRequest { path: string; body: string | null; baseRevision
 
 export interface DocBackend {
   readonly kind: 'local' | 'http'
-  list(): Promise<{ path: string; revision: number; lang: 'zh' | 'en'; updatedAt: number }[]>
+  list(): Promise<{ path: string; revision: number; lang: 'zh' | 'en'; updatedAt: number; session?: string }[]>
   get(path: string): Promise<RemoteDoc | null>
   commit(req: CommitRequest): Promise<CommitOutcome>
   revert(changesetId: string): Promise<{ ok: true; changesetId: string } | { ok: false; code: string; message: string; paths?: string[] }>
@@ -505,11 +505,11 @@ export function createHttpBackend(client: HubClient): DocBackend {
   return {
     kind: 'http',
     async list() {
-      const out: { path: string; revision: number; lang: 'zh' | 'en'; updatedAt: number }[] = []
+      const out: { path: string; revision: number; lang: 'zh' | 'en'; updatedAt: number; session?: string }[] = []
       let after: string | undefined
       for (let page = 0; page < 50; page++) {   // 50 x 200 docs is far beyond a personal vault; stops a runaway cursor
-        const r = await client.get<{ docs: { path: string; revision: number; lang: 'zh' | 'en'; updated_at: number }[]; nextCursor: string | null }>('/api/v1/docs', { query: { limit: 200, after } })
-        for (const d of r.docs) out.push({ path: d.path, revision: d.revision, lang: d.lang, updatedAt: d.updated_at })
+        const r = await client.get<{ docs: { path: string; session?: string; revision: number; lang: 'zh' | 'en'; updated_at: number }[]; nextCursor: string | null }>('/api/v1/docs', { query: { limit: 200, after } })
+        for (const d of r.docs) out.push({ path: d.path, revision: d.revision, lang: d.lang, updatedAt: d.updated_at, ...(typeof d.session === 'string' ? { session: d.session } : {}) })
         if (!r.nextCursor) break
         after = r.nextCursor
       }

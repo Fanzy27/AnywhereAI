@@ -53,6 +53,34 @@ jobs:
         run: |
           node ops/build-server-bundle.mjs --arch ${{ matrix.arch }} --install-deps --out release-artifacts
 
+      - name: Verify server bundle & Chief native bindings
+        run: |
+          set -euo pipefail
+          SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          tar -xzf "release-artifacts/anywhereai-server-linux-${{ matrix.arch }}.tar.gz" -C "$SMOKE_DIR"
+          test -x "$SMOKE_DIR/node_modules/@embedded-postgres/linux-${{ matrix.arch }}/native/bin/postgres"
+          ls "$SMOKE_DIR/node_modules/node-addon-require-builtin-linux-${{ matrix.arch }}-gnu"/prebuilt/*.node >/dev/null
+          if [ "${{ matrix.arch }}" = "x64" ]; then
+            (
+              cd "$SMOKE_DIR"
+              node --expose-internals --input-type=module -e '
+                const rb = await import("node-addon-require-builtin");
+                const info = (rb.getBindingInfo || rb.default?.getBindingInfo)?.();
+                if (!info || !info.bindingPath) {
+                  throw new Error("node-addon-require-builtin failed to load native binding");
+                }
+                console.log("Loaded native binding:", info.optionalPackageName, info.bindingSource);
+                await import("@anywhereai/node");
+                await import("@anywhereai/protocol");
+                await import("@anywhereai/agents");
+                await import("@deepseek-ai/dsh-app-boot");
+                await import("@deepseek-ai/dsh/profile-boot");
+                console.log("Server bundle native-binding smoke test PASSED (linux-x64)");
+              '
+            )
+          fi
+
       - name: Upload server bundle artifact
         uses: actions/upload-artifact@v4
         with:

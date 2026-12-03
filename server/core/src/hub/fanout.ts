@@ -36,6 +36,25 @@ function mergeKey(e: SessionEvent): string | null {
 }
 const mergeField = (e: SessionEvent): 'text' | 'delta' | 'outputDelta' => (e.kind === 'text_delta' ? 'text' : e.kind === 'tool_call_input_delta' ? 'delta' : 'outputDelta')
 
+/** Merge two adjacent same-session, same-item delta StreamMsgs (`text_delta` / `tool_call_input_delta` / `tool_call_progress`). Returns null if not mergeable. */
+export function coalesceStreamDelta(prev: StreamMsg, next: StreamMsg): StreamMsg | null {
+  if (prev.type !== 'event' || next.type !== 'event') return null
+  if (prev.event.sessionId !== next.event.sessionId) return null
+  const k = mergeKey(next.event)
+  if (k === null || mergeKey(prev.event) !== k) return null
+  const f = mergeField(next.event)
+  const a = prev.event as Delta
+  const b = next.event as Delta
+  const merged: Delta = {
+    ...a,
+    [f]: String(a[f] ?? '') + String(b[f] ?? ''),
+    seq: next.event.seq,
+    receivedAt: next.event.receivedAt,
+  }
+  merged['coalescedFromSeq'] = (a['coalescedFromSeq'] as number | undefined) ?? prev.event.seq
+  return { type: 'event', event: merged as SessionEvent }
+}
+
 export class Channel {
   private state: 'buffering' | 'live' | 'closed' = 'live'
   private held: StreamMsg[] = []

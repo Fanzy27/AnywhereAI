@@ -3,7 +3,8 @@ import { HubClient, ApiError } from './api/client'
 import { createHttpBackend } from './api/docBackend'
 import { normalizeHubUrl, type HubConfig } from './api/hub'
 import { type PackId } from './presets'
-import { setupDocuments, initializeSetupDocs } from './setupDocs'
+import { setupDocuments, initializeSetupDocs, isSystemBootstrapDoc } from './setupDocs'
+export { isSystemBootstrapDoc }
 import type { Lang } from '../data/types'
 
 export interface AcpInteropInfo {
@@ -318,11 +319,11 @@ export interface SetupBridge {
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
-  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string }>>
+  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string; url?: string }>>
   syncModelToServer?(): Promise<SetupResult<{ synced: boolean; reason?: string; status?: number; error?: string; detail?: string; chief?: Record<string, unknown> }>>
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
-  bootstrapStart?(input: { mode: BootstrapAgentMode; lang?: 'zh' | 'en'; engine?: 'api' | 'cli'; cliId?: 'claude' | 'codex' }): Promise<SetupResult<{ sessionId: string; mode: BootstrapAgentMode; engine: 'api' | 'cli' }>>
+  bootstrapStart?(input: { mode: BootstrapAgentMode; lang?: 'zh' | 'en'; engine?: 'api' | 'cli'; cliId?: 'claude' | 'codex'; errorContext?: string }): Promise<SetupResult<{ sessionId: string; mode: BootstrapAgentMode; engine: 'api' | 'cli' }>>
   bootstrapSend?(input: { sessionId: string; text: string }): Promise<SetupResult<{ ok: boolean }>>
   bootstrapStop?(input: { sessionId: string }): Promise<SetupResult<{ ok: boolean; stopped?: boolean }>>
   bootstrapSubmitSecret?(input: { sessionId: string; requestId: string; secrets?: { password?: string; sudoPassword?: string; passphrase?: string; keyContent?: string }; canceled?: boolean }): Promise<SetupResult<{ ok: boolean }>>
@@ -388,7 +389,10 @@ export async function checkServer(input: HubConfig): Promise<{ hub: HubConfig; d
   const [devices, docs] = await Promise.all([client.get<{ devices: unknown[] }>('/api/v1/devices'), createHttpBackend(client).list()])
   // Minting an approval checks write scope without editing a document. Its unused token expires.
   await createHttpBackend(client).approve([{ path: 'system/home', body: null }])
-  return { hub, devices: devices.devices.length, documents: docs.length, latencyMs: Math.max(1, Date.now() - started) }
+  // Exclude untouched system-bootstrapped runtime docs (`memory`, `bots/*` with session='system') so a
+  // brand-new AA_VAULT server is still recognized as uninitialized and shows the starter pack picker.
+  const existingDocs = docs.filter((d) => !isSystemBootstrapDoc(d))
+  return { hub, devices: devices.devices.length, documents: existingDocs.length, latencyMs: Math.max(1, Date.now() - started) }
 }
 
 export function starterDocuments(pack: PackId, lang: Lang, selectedTypes: readonly string[]) {

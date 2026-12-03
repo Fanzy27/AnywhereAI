@@ -787,7 +787,38 @@ test('core.sessions.sync proactively full-imports new/updated external sessions,
   })
 
   try {
-    // 1. core.sessions.sync for a new external session proactively triggers full background history import!
+    // 0. Strict manual-import-only: `core.sessions.sync` MUST NOT auto-create unknown external sessions!
+    const ignoredSync = await dev.rpc('core.sessions.sync', {
+      agentId: 'codex',
+      sessions: [
+        {
+          id: 'dev:codex:never-auto-imported',
+          agentId: 'codex',
+          deviceId: devId,
+          title: 'Must not auto import',
+          cwd: '/home/dev/app',
+          engineRef: 'never-auto-imported',
+          state: 'idle',
+          startedBy: 'device',
+          writes: false,
+          lastAt: 1_795_900_000_000,
+        },
+      ],
+      complete: false,
+    }) as { count: number }
+    assert.equal(ignoredSync.count, 0, 'core.sessions.sync must ignore unimported external sessions')
+    assert.equal(await env.core.store.getRow('dev:codex:never-auto-imported'), undefined)
+
+    // 1. For an ALREADY-IMPORTED external session, core.sessions.sync catches up history proactively!
+    await dev.upsertSession(autoSid, {
+      agentId: 'codex',
+      title: 'Auto Sync',
+      cwd: '/home/dev/app',
+      engineRef: 'auto-sync-ref-1',
+      startedBy: 'device',
+      writes: false,
+      lastAt: 1_795_899_999_000,
+    })
     await dev.rpc('core.sessions.sync', {
       agentId: 'codex',
       sessions: [
@@ -1148,7 +1179,16 @@ test('hub live external session import: preserves running state while inProgress
   })
 
   try {
-    // 1. Device auto-sync announces newly created running session -> Hub imports & preserves running state!
+    // 1. Seed manually imported external session; device update announces running state -> Hub imports & preserves running state!
+    await dev.upsertSession(liveSid, {
+      agentId: 'codex',
+      title: 'Build mobile layout',
+      cwd: '/tmp/live-proj',
+      engineRef: liveRef,
+      startedBy: 'device',
+      writes: false,
+      lastAt: t0,
+    })
     await dev.rpc('core.sessions.sync', {
       agentId: 'codex',
       complete: false,
@@ -1259,7 +1299,16 @@ test('hub external auto-sync survives commands_updated/mode_changed probes, runt
   })
 
   try {
-    // 1. Initial sync imports Turn 1 up to the premature turn_ended (`state: idle`)
+    // 1. Seed manually imported session; initial sync imports Turn 1 up to the premature turn_ended (`state: idle`)
+    await dev.upsertSession(sid, {
+      agentId: 'antigravity',
+      title: 'Session Loading Scroll Jump Fix',
+      cwd: '/tmp/scroll-proj',
+      engineRef: ref,
+      startedBy: 'device',
+      writes: false,
+      lastAt: t0,
+    })
     await dev.rpc('core.sessions.sync', {
       agentId: 'antigravity',
       complete: false,
@@ -1356,15 +1405,9 @@ test('legacy imported project sessions can be detached or archived (including wh
   const sDetach = 'dev:codex:legacy-detach-1'
   const sArchive = 'dev:codex:legacy-archive-2'
 
-  // Seed two legacy device-imported sessions auto-attached to this project
-  await dev.rpc('core.sessions.sync', {
-    agentId: 'codex',
-    complete: false,
-    sessions: [
-      { id: sDetach, agentId: 'codex', deviceId: devId, title: 'Legacy 1', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-detach-1', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 100 },
-      { id: sArchive, agentId: 'codex', deviceId: devId, title: 'Legacy 2', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-archive-2', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 200 },
-    ],
-  })
+  // Seed two legacy already-imported device sessions auto-attached to this project
+  await dev.upsertSession(sDetach, { agentId: 'codex', title: 'Legacy 1', cwd: workDir, engineRef: 'legacy-detach-1', startedBy: 'device', writes: false, lastAt: t0 + 100 })
+  await dev.upsertSession(sArchive, { agentId: 'codex', title: 'Legacy 2', cwd: workDir, engineRef: 'legacy-archive-2', startedBy: 'device', writes: false, lastAt: t0 + 200 })
 
   const getBoardSessions = async () => {
     const r = await env.http('GET', `/api/v1/projects/${encodeURIComponent(pid)}/board`)
@@ -1402,6 +1445,17 @@ test('legacy imported project sessions can be detached or archived (including wh
     else dev.handlers.delete('node.session.archive')
   }
   assert.deepEqual(await getBoardSessions(), [], 'archived legacy session must disappear from project board / right sidebar')
+
+  // Archived session MUST NEVER be resurrected by a subsequent `core.sessions.sync`
+  const resSync = await dev.rpc('core.sessions.sync', {
+    agentId: 'codex',
+    complete: false,
+    sessions: [
+      { id: sArchive, agentId: 'codex', deviceId: devId, title: 'Legacy 2', titleSource: 'engine', cwd: workDir, engineRef: 'legacy-archive-2', state: 'idle', startedBy: 'device', writes: false, createdAt: t0, lastAt: t0 + 500 },
+    ],
+  }) as { count: number }
+  assert.equal(resSync.count, 0, 'archived session must never be resurrected by core.sessions.sync')
+  assert.equal((await env.core.store.getRow(sArchive))?.state, 'archived')
 
   // 3. `discoverExternalSessions` must not mark archived session as already imported even if device reports stale `importedSessionId`
   const prevDiscover = dev.handlers.get('node.session.discover')
@@ -1465,6 +1519,15 @@ test('syncExternalSession on unchanged mid-tool-call codex rollout never reopens
 
   const sse = await openSse(`${env.base}/api/v1/client/events`, ADMIN)
   try {
+    await dev.upsertSession(sid, {
+      agentId: 'codex',
+      title: 'Mid-tool-call Codex rollout',
+      cwd: '/tmp/midtool-ws',
+      engineRef: ref,
+      startedBy: 'device',
+      writes: false,
+      lastAt: t0,
+    })
     await dev.rpc('core.sessions.sync', {
       agentId: 'codex',
       complete: false,
@@ -1536,6 +1599,76 @@ test('syncExternalSession on unchanged mid-tool-call codex rollout never reopens
     assert.ok(snap.events.some((e: any) => e.kind === 'text_delta' && e.text === 'Finished after wait'))
   } finally {
     sse.abort()
+    if (prevImport) dev.handlers.set('node.session.import_history', prevImport)
+    else dev.handlers.delete('node.session.import_history')
+  }
+})
+
+test('manual POST /api/v1/sessions/import uses mode=attach, sets engine titleSource, and falls back to device default cwd when historical folder was deleted', async () => {
+  const prevLease = dev.handlers.get('node.lease.acquire')
+  const prevOpen = dev.handlers.get('node.session.open')
+  const prevImport = dev.handlers.get('node.session.import_history')
+  const openCalls: Array<Record<string, unknown>> = []
+  const ref = 'deleted-cwd-ref-1'
+  const deletedDir = '/tmp/deleted-historical-folder-xyz'
+
+  dev.handlers.set('node.lease.acquire', (p: Record<string, unknown>) => {
+    if (p['cwd'] === deletedDir) {
+      throw Object.assign(new Error('cwd does not exist'), { code: 'E_VALIDATION' })
+    }
+    return { lease: { leaseId: 'ls_fb', deviceId: devId, sessionId: p['sessionId'], cwd: p['cwd'], acquiredAt: Date.now() } }
+  })
+  dev.handlers.set('node.session.open', (p: Record<string, unknown>) => {
+    openCalls.push({ ...p })
+    return {
+      session: {
+        id: p['sessionId'],
+        agentId: p['agentId'],
+        deviceId: devId,
+        title: p['title'] ?? '',
+        titleSource: 'engine',
+        cwd: p['cwd'],
+        engineRef: p['engineRef'],
+        state: 'idle',
+        startedBy: p['startedBy'],
+        writes: p['writes'],
+        permissionMode: p['permissionMode'],
+      },
+    }
+  })
+  dev.handlers.set('node.session.import_history', (p: Record<string, unknown>) => {
+    if (p['engineRef'] !== ref && prevImport) return prevImport(p)
+    const sid = String(p['sessionId'])
+    const ts = Date.now() - 60_000
+    return {
+      title: 'Deleted Folder Session',
+      cwd: deletedDir,
+      events: [
+        { kind: 'user_message', input: 'Old prompt', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: ts, source: { streamId: `import:${ref}`, seq: 0, index: 0 } },
+        { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: ts + 1, source: { streamId: `import:${ref}`, seq: 1, index: 0 } },
+        { kind: 'text_delta', text: 'Old answer', sessionId: sid, agentPath: [], receivedAt: ts + 2, source: { streamId: `import:${ref}`, seq: 2, index: 0 } },
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: sid, agentPath: [], receivedAt: ts + 3, source: { streamId: `import:${ref}`, seq: 3, index: 0 } },
+      ],
+      nextSourceSeq: 3,
+      hasMore: false,
+      truncated: false,
+    }
+  })
+
+  try {
+    const res = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: ref, cwd: deletedDir },
+    })
+    assert.equal(res.status, 201, JSON.stringify(res.body))
+    assert.equal(res.body.importedEvents, 4)
+    assert.equal(openCalls.length, 1, 'should retry cleanly without stale cwd after E_VALIDATION on lease acquire')
+    assert.equal(openCalls[0]!['mode'], 'attach', 'manual import must use mode=attach, never mode=resume')
+    assert.equal(res.body.session.titleSource, 'engine')
+  } finally {
+    if (prevLease) dev.handlers.set('node.lease.acquire', prevLease)
+    else dev.handlers.delete('node.lease.acquire')
+    if (prevOpen) dev.handlers.set('node.session.open', prevOpen)
+    else dev.handlers.delete('node.session.open')
     if (prevImport) dev.handlers.set('node.session.import_history', prevImport)
     else dev.handlers.delete('node.session.import_history')
   }

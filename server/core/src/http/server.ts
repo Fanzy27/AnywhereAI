@@ -22,6 +22,7 @@ import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import type { Principal } from '../auth/service.ts'
 import { DeviceLink } from '../hub/link.ts'
+import { coalesceStreamDelta } from '../hub/fanout.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
 import { registerDocRoutes } from '../docs/routes.ts'
@@ -165,7 +166,7 @@ export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokeni
 
 export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
-  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
+  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
 
@@ -262,6 +263,29 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
     return hub.auth.completeSetup(b.setupToken, req.ip)
   })
 
+  const isNonLoopbackOrigin = (raw: string | undefined): string | undefined => {
+    const s = (raw ?? '').trim()
+    if (!s) return undefined
+    try {
+      const u = new URL(s)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (!host || host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.startsWith('127.')) return undefined
+      return (u.origin + u.pathname).replace(/\/+$/, '')
+    } catch {
+      return undefined
+    }
+  }
+  const resolvePairingServerUrl = (req: FastifyRequest): string | undefined => {
+    const configured = isNonLoopbackOrigin(cfg.AA_PUBLIC_URL) ?? isNonLoopbackOrigin(cfg.AA_ADVERTISE_URL)
+    if (configured) return configured
+    const rawProto = cfg.AA_TRUST_PROXY ? String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() : ''
+    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : (req.protocol === 'https' ? 'https' : 'http')
+    const rawHost = (cfg.AA_TRUST_PROXY ? String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim() : '') || String(req.headers.host ?? '').trim()
+    if (!rawHost || /[\s/\\@]/.test(rawHost)) return undefined
+    return isNonLoopbackOrigin(`${proto}://${rawHost}`)
+  }
+
   // ── pairing ───────────────────────────────────────────────────────────────────────────────────────────
   app.post('/api/v1/pair', async (req) => {
     rest.hit(req.ip)
@@ -271,7 +295,9 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
   app.post('/api/v1/pairing', async (req) => {
     const p = await clientAuth(req, 'full')
     const b = parse(PairingBody, req.body ?? {})
-    return hub.auth.createPairingCode(p, b)
+    const out = await hub.auth.createPairingCode(p, b)
+    const serverUrl = resolvePairingServerUrl(req)
+    return serverUrl ? { ...out, serverUrl } : out
   })
 
   /**
@@ -345,7 +371,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       const role: 'device' | 'client' = d.node_hello !== null || d.has_device_token ? 'device' : 'client'
       const clientKind = typeof d.info?.client?.kind === 'string' ? d.info.client.kind : undefined
       return {
-        id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id),
+        id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnlineOrReconnecting(d.id),
         role,
         ...(clientKind ? { clientKind } : {}),
         ...(typeof d.last_used_at === 'number' && Number.isFinite(d.last_used_at) ? { lastUsedAt: d.last_used_at } : {}),
@@ -364,7 +390,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
       agentId: Id.optional(),
       cwd: z.string().max(4_096).optional(),
       query: z.string().max(500).optional(),
-      limit: z.coerce.number().int().min(1).max(200).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
     }), req.query ?? {})
     return hub.discoverExternalSessions(id, q)
   })
@@ -640,7 +666,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, c
             } : {}),
             deviceId: d.id,
             deviceName: d.name,
-            deviceOnline: hub.isOnline(d.id),
+            deviceOnline: hub.isOnlineOrReconnecting(d.id),
             ...(d.node_hello?.meta ? { deviceMeta: d.node_hello.meta } : {}),
           }
         }),
@@ -1413,15 +1439,20 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
    */
   // Candidates / proposals / acceptances / calendar conflicts are written outside any session timeline; this is how the shell hears about them at once.
   const clientStreams = new Set<(reason: string) => void>()
+  const clientStreamProbes = new Map<string, { ownerKey: string; probe: (nonce: string) => boolean }>()
+  const streamOwnerKey = (who: Principal): string => (who.kind === 'admin' ? 'admin' : `tok:${who.tokenId}`)
+  const ClientStreamProbeBody = z.object({ streamId: Id, nonce: z.string().min(1).max(64) })
   const offInbox = inboxBus.subscribe(() => hub.fanout.publishGlobal({ type: 'inbox_changed', at: Date.now() }))
   app.addHook('preClose', async () => {
     for (const close of [...clientStreams]) close('shutdown')
     clientStreams.clear()
+    clientStreamProbes.clear()
   })
   app.addHook('onClose', async () => { offInbox() })
 
   const handleClientEvents = async (req: FastifyRequest, reply: FastifyReply) => {
-    await clientAuth(req)
+    const who = await clientAuth(req)
+    const ownerKey = streamOwnerKey(who)
     const q = parse(ClientEventsQuery, req.query ?? {})
     const le = req.headers['last-event-id']
     const after = typeof q.after === 'string'
@@ -1432,9 +1463,11 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
     reply.hijack()
     req.socket?.setNoDelay?.(true)
+    req.socket?.setKeepAlive?.(true, 15_000)
     req.socket?.setTimeout?.(0)
     const raw = reply.raw
     raw.setTimeout?.(0)
+    const streamId = newId('sse')
     const initialCursor = hub.sseReplay ? hub.sseReplay.lastKnownSeq('client') : undefined
     raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -1442,26 +1475,47 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
       'access-control-allow-origin': '*',
-      ...(initialCursor !== undefined ? { 'x-sse-cursor': String(initialCursor), 'access-control-expose-headers': 'x-sse-cursor' } : {}),
+      'x-sse-stream-id': streamId,
+      ...(initialCursor !== undefined ? { 'x-sse-cursor': String(initialCursor) } : {}),
+      'access-control-expose-headers': initialCursor !== undefined ? 'x-sse-cursor, x-sse-stream-id' : 'x-sse-stream-id',
     })
     raw.write(': ok\n\n')
     const maxBacklog = 4_000_000
+    const coalesceMs = cfg.AA_COALESCE_MS
     let closed = false
     let buffering = true
     let detach: (() => void) | undefined
     const held: Array<{ wire: StreamMsg; replayId?: number }> = []
+    const livePending: Array<{ wire: StreamMsg; replayId?: number }> = []
+    let coalesceTimer: ReturnType<typeof setTimeout> | undefined
     const cleanup = (reason: string): void => {
       if (closed) return
       closed = true
       buffering = false
       held.length = 0
+      livePending.length = 0
+      if (coalesceTimer !== undefined) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
       clientStreams.delete(cleanup)
+      clientStreamProbes.delete(streamId)
       clearInterval(keepalive)
       detach?.()
       try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ }
     }
     clientStreams.add(cleanup)
-    const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 15_000)
+    clientStreamProbes.set(streamId, {
+      ownerKey,
+      probe: (nonce: string): boolean => {
+        if (closed) return false
+        try {
+          raw.write(`event: pong\ndata: ${JSON.stringify({ type: 'pong', nonce, serverTime: Date.now() })}\n\n`)
+          return true
+        } catch {
+          cleanup('gone')
+          return false
+        }
+      },
+    })
+    const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 12_000)
     keepalive.unref()
     const drainClient = async (): Promise<void> => {
       if (closed || !raw.writableNeedDrain) return
@@ -1477,6 +1531,69 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         if (opts.checkBacklog !== false && raw.writableLength > maxBacklog) cleanup('slow_consumer')
       } catch { cleanup('gone') }
     }
+    const flushLivePending = (): void => {
+      if (livePending.length === 0) return
+      const batch = livePending.splice(0, livePending.length)
+      for (const item of batch) {
+        if (closed) return
+        writeClientFrame(item.wire, item.replayId)
+      }
+    }
+    const armCoalesce = (): void => {
+      if (coalesceTimer !== undefined || coalesceMs <= 0) return
+      coalesceTimer = setTimeout(() => {
+        coalesceTimer = undefined
+        if (closed) return
+        if (livePending.length > 0) {
+          flushLivePending()
+          if (!closed) armCoalesce()
+        }
+      }, coalesceMs)
+      coalesceTimer.unref?.()
+    }
+    const enqueueLive = (wire: StreamMsg, replayId?: number): void => {
+      if (coalesceMs <= 0) { writeClientFrame(wire, replayId); return }
+      // Non-event frames act as ordering barriers: flush pending coalesced deltas first.
+      if (wire.type !== 'event') {
+        flushLivePending()
+        writeClientFrame(wire, replayId)
+        return
+      }
+      if (coalesceTimer === undefined) {
+        // Leading edge: write immediately with 0ms latency, then coalesce bursts within `coalesceMs`.
+        writeClientFrame(wire, replayId)
+        armCoalesce()
+        return
+      }
+      const last = livePending[livePending.length - 1]
+      const merged = last ? coalesceStreamDelta(last.wire, wire) : null
+      if (merged !== null) {
+        livePending[livePending.length - 1] = {
+          wire: merged,
+          ...(replayId !== undefined ? { replayId } : (last!.replayId !== undefined ? { replayId: last!.replayId } : {})),
+        }
+      } else {
+        livePending.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
+      }
+      if (livePending.length > 5_000) cleanup('slow_consumer')
+    }
+    const compactFrames = (items: Array<{ wire: StreamMsg; replayId?: number }>): Array<{ wire: StreamMsg; replayId?: number }> => {
+      if (items.length <= 1) return items
+      const out: Array<{ wire: StreamMsg; replayId?: number }> = []
+      for (const item of items) {
+        const prev = out[out.length - 1]
+        const merged = prev ? coalesceStreamDelta(prev.wire, item.wire) : null
+        if (merged !== null) {
+          out[out.length - 1] = {
+            wire: merged,
+            ...(item.replayId !== undefined ? { replayId: item.replayId } : (prev!.replayId !== undefined ? { replayId: prev!.replayId } : {})),
+          }
+        } else {
+          out.push(item)
+        }
+      }
+      return out
+    }
     detach = hub.fanout.attachAll((sessionId, msg, replayId) => {
       if (closed) return
       const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
@@ -1485,7 +1602,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         held.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
         return
       }
-      writeClientFrame(wire, replayId)
+      enqueueLive(wire, replayId)
     })
     raw.on('close', () => cleanup('client_gone'))
     raw.on('error', () => cleanup('client_error'))
@@ -1494,6 +1611,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       let cursor: number | undefined = after
       if (cursor !== undefined && hub.sseReplay) {
         let replayCursor: number = cursor
+        let totalRawReplayed = 0
+        const maxReplayFrames = cfg.AA_SSE_REPLAY_MAX_FRAMES
         for (;;) {
           if (closed) return
           const page = await hub.sseReplay.since<StreamMsg>('client', replayCursor, { limit: 500 })
@@ -1504,30 +1623,51 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
             replayCursor = page.lastId
             break
           }
-          for (const row of page.events) {
+          if (page.events.length > 0 && totalRawReplayed + page.events.length > maxReplayFrames) {
+            const latestSeq = Math.max(page.lastId, hub.sseReplay.lastKnownSeq('client') ?? page.lastId)
+            const resetMsg: StreamMsg = { type: 'reset', resetSeq: latestSeq, reason: 'replay_cap' }
+            writeClientFrame(resetMsg, latestSeq > 0 ? latestSeq : undefined)
+            replayCursor = latestSeq
+            break
+          }
+          const compacted = compactFrames(page.events.map((row) => ({ wire: row.payload, replayId: row.id })))
+          for (const item of compacted) {
             if (closed) return
-            writeClientFrame(row.payload, row.id, { checkBacklog: false })
+            writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
             if (raw.writableNeedDrain) await drainClient()
-            replayCursor = row.id
+          }
+          if (page.events.length > 0) {
+            replayCursor = page.events[page.events.length - 1]!.id
+            totalRawReplayed += page.events.length
           }
           if (!page.hasMore) break
         }
         cursor = replayCursor
       }
-      buffering = false
-      for (const item of held) {
-        if (closed) return
-        if (cursor !== undefined && item.replayId !== undefined && item.replayId <= cursor) continue
-        writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
-        if (raw.writableNeedDrain) await drainClient()
+      while (held.length > 0 && !closed) {
+        const batch = held.splice(0, held.length)
+        const filtered = batch.filter((item) => !(cursor !== undefined && item.replayId !== undefined && item.replayId <= cursor))
+        for (const item of compactFrames(filtered)) {
+          if (closed) return
+          writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
+          if (raw.writableNeedDrain) await drainClient()
+          if (item.replayId !== undefined) cursor = Math.max(cursor ?? 0, item.replayId)
+        }
       }
-      held.length = 0
+      buffering = false
     } catch (err) {
       cleanup(toError(err).code)
     }
   }
   app.get('/api/v1/client/events', handleClientEvents)
   app.get('/api/v1/stream', handleClientEvents)
+  app.post('/api/v1/client/events/probe', async (req) => {
+    const who = await clientAuth(req)
+    const body = parse(ClientStreamProbeBody, req.body ?? {})
+    const entry = clientStreamProbes.get(body.streamId)
+    const delivered = Boolean(entry && entry.ownerKey === streamOwnerKey(who) && entry.probe(body.nonce))
+    return { ok: true, delivered, serverTime: Date.now() }
+  })
 
   // ── device link ───────────────────────────────────────────────────────────────────────────────────────
   await app.register(async (scope) => {

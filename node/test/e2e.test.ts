@@ -53,12 +53,13 @@ test('e2e: pairing -> hello -> discovery -> open -> stream with seq/source dedup
     assert.ok(hello.node.paths.denied.includes('~/.claude'))
     assert.ok(!JSON.stringify(hello.node).includes(paired.deviceToken), 'token never inside the declaration')
 
-    // 3. discovery (fixtures only)
+    // 3. discovery (fixtures only; strict manual-import-only: never listed as active or auto-synced)
     const listed = await hub.call('node.session.list', { agentId: 'claude-1' })
-    const dev = listed.sessions.filter((s: any) => s.startedBy === 'device')
-    assert.ok(dev.length >= 3, `device-started sessions discovered (${dev.length})`)
-    assert.ok(dev.some((s: any) => s.engineRef === 'aaa-111' && s.cwd === '/workspace/myapp'))
-    await waitFor(() => hub.synced.length > 0, 4000, 'sessions.sync')
+    assert.equal(listed.sessions.length, 0, 'unimported external sessions must never appear in node.session.list')
+    assert.equal(hub.synced.length, 0, 'strict manual-import-only must never auto-sync external sessions')
+    const discovered = await hub.call('node.session.discover', { agentId: 'claude-1', limit: 50 })
+    assert.ok(discovered.sessions.length >= 3, `device-started sessions discovered on demand (${discovered.sessions.length})`)
+    assert.ok(discovered.sessions.some((s: any) => s.engineRef === 'aaa-111' && s.cwd === '/workspace/myapp'))
 
     // 4. open + lease conflict
     const work = cwd('work')
@@ -108,8 +109,12 @@ test('e2e: pairing -> hello -> discovery -> open -> stream with seq/source dedup
     // 8. hub cannot make the node run things
     await assert.rejects(hub.call('node.tool.call', { tool: 'exec', args: { cmd: 'rm -rf /' }, requestId: 'r1' }), (e: any) => e.code === 'E_TOOL_NOT_DECLARED')
     await assert.rejects(hub.call('node.exec', {}), (e: any) => e.code === 'E_UNSUPPORTED_METHOD')
-    // `node.session.fork` is a real method now: an adapter without native fork answers E_FORK_UNSUPPORTED.
-    await assert.rejects(hub.call('node.session.fork', { sessionId: 'S1' }), (e: any) => e.code === 'E_FORK_UNSUPPORTED', 'the fake adapter has no fork')
+    // `node.session.fork` is supported on ClaudeAdapter; fake-claude.mjs writes no JSONL transcript, so it rejects cleanly with E_NO_ENGINE_REF (fork_not_persisted).
+    await assert.rejects(
+      hub.call('node.session.fork', { sessionId: 'S1' }),
+      (e: any) => e.code === 'E_NO_ENGINE_REF' && e.details?.reason === 'fork_not_persisted',
+      'fake-claude does not persist a JSONL transcript on disk',
+    )
 
     // 9. archive releases the lease
     await hub.call('node.session.archive', { sessionId: 'S1' })

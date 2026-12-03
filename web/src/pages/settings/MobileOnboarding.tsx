@@ -34,7 +34,10 @@ import {
   exchangeConnectionCode,
   consumePendingConnectCode,
   subscribePendingConnectCode,
+  isLoopbackUrl,
+  isPlainHttpUrl,
 } from '../../lib/api/join'
+import { isNativeApp } from '../../lib/native'
 import { checkServer, initializeDocuments } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
@@ -61,6 +64,33 @@ const hostLabel = (rawUrl: string): string => {
  */
 export function shouldSkipMobileDailySetup(checked: { documents: number; devices: number }): boolean {
   return checked.documents > 0
+}
+
+/**
+ * Fallback base URL when a user pastes only a bare short pairing code (without `https://...|`).
+ * Never falls back to Capacitor's bundled `https://localhost` / `capacitor://localhost` or any loopback address.
+ */
+export function resolveMobileFallbackUrl(opts: {
+  url?: string
+  savedUrl?: string
+  isNative?: boolean
+  origin?: string
+  protocol?: string
+}): string | undefined {
+  const trimmed = (opts.url ?? '').trim()
+  if (trimmed && trimmed !== '/' && !isLoopbackUrl(trimmed)) return trimmed
+  const saved = (opts.savedUrl ?? '').trim()
+  if (saved && saved !== '/' && !isLoopbackUrl(saved)) return saved
+  if (!opts.isNative && opts.protocol?.startsWith('http') && opts.origin && !isLoopbackUrl(opts.origin)) {
+    return opts.origin
+  }
+  return undefined
+}
+
+export function validateMobileTargetUrl(rawUrl: string, nativeMobile: boolean): 'E_LOOPBACK_URL' | 'E_MOBILE_HTTPS_REQUIRED' | null {
+  if (isLoopbackUrl(rawUrl)) return 'E_LOOPBACK_URL'
+  if (nativeMobile && isPlainHttpUrl(rawUrl)) return 'E_MOBILE_HTTPS_REQUIRED'
+  return null
 }
 
 export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat') => void; onClose?: () => void }) {
@@ -103,25 +133,26 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
     })
   }, [])
 
-  const resolveFallbackUrl = (): string | undefined => {
-    const trimmed = url.trim()
-    if (trimmed && trimmed !== '/') return trimmed
-    const saved = getHub()?.url
-    if (saved && saved !== '/') return saved
-    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
-      return window.location.origin
-    }
-    return undefined
-  }
+  const nativeMobile = isNativeApp()
+  const resolveFallbackUrl = (): string | undefined => resolveMobileFallbackUrl({
+    url,
+    savedUrl: getHub()?.url,
+    isNative: nativeMobile,
+    origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+    protocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
+  })
 
   const parsedCode = useMemo(
     () => (code.trim() ? parseConnectionCode(code, resolveFallbackUrl()) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [code, url],
   )
+  const parsedUrlIssue = parsedCode ? validateMobileTargetUrl(parsedCode.url, nativeMobile) : null
 
   const renderErrorText = (err: string): string => {
     if (err === 'E_CONNECTION_CODE') return t('first.join.invalid')
+    if (err === 'E_LOOPBACK_URL') return t('mobileSetup.errLoopback')
+    if (err === 'E_MOBILE_HTTPS_REQUIRED') return t('mobileSetup.errHttpsRequired')
     if (/^E_[A-Z_]+$/.test(err)) return t('mobileSetup.error', { code: errText(t, err) })
     return err
   }
@@ -221,11 +252,15 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
       if (!useManualUrl && activeCode !== '') {
         const parsed = parseConnectionCode(activeCode, resolveFallbackUrl())
         if (parsed === null) throw new Error('E_CONNECTION_CODE')
+        const urlIssue = validateMobileTargetUrl(parsed.url, nativeMobile)
+        if (urlIssue) throw new Error(urlIssue)
         const joined = await exchangeConnectionCode(parsed, { deviceName: name.trim() || undefined, appVersion: '1.1' })
         hubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
       } else {
         const candidate = { url: url.trim(), token: token.trim() }
         if (!candidate.url || !candidate.token) throw new Error('E_VALIDATION')
+        const urlIssue = validateMobileTargetUrl(candidate.url, nativeMobile)
+        if (urlIssue) throw new Error(urlIssue)
         hubConfig = candidate
       }
       const checked = await checkServer(hubConfig)
@@ -247,6 +282,11 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
     setError('')
     const parsed = parseConnectionCode(trimmed, resolveFallbackUrl())
     if (parsed !== null) {
+      const urlIssue = validateMobileTargetUrl(parsed.url, nativeMobile)
+      if (urlIssue) {
+        setError(urlIssue)
+        return
+      }
       void connect({ codeOverride: trimmed, mode: 'code' })
     } else {
       setError('E_CONNECTION_CODE')
@@ -325,9 +365,9 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
               {code.trim() !== '' && (
                 <div className="mobile-detected-card">
                   <div className="mobile-detected-head">
-                    <span className={cx('mobile-detected-badge', parsedCode ? 'is-ok' : 'is-raw')}>
-                      {parsedCode && <Check size={13} strokeWidth={2.4} aria-hidden />}
-                      <span>{parsedCode ? t('mobileSetup.parsedHost') : t('mobileSetup.code')}</span>
+                    <span className={cx('mobile-detected-badge', parsedCode && !parsedUrlIssue ? 'is-ok' : 'is-raw')}>
+                      {parsedCode && !parsedUrlIssue && <Check size={13} strokeWidth={2.4} aria-hidden />}
+                      <span>{parsedCode && !parsedUrlIssue ? t('mobileSetup.parsedHost') : t('mobileSetup.code')}</span>
                     </span>
                     <button
                       type="button"
@@ -342,6 +382,11 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
                   <div className="mobile-detected-host">
                     {parsedCode ? hostLabel(parsedCode.url) : code.trim()}
                   </div>
+                  {parsedUrlIssue && error === '' && (
+                    <p className="mobile-err-banner" role="alert" style={{ marginTop: 8 }}>
+                      {renderErrorText(parsedUrlIssue)}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -547,11 +592,16 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
                       autoCorrect="off"
                       spellCheck={false}
                     />
-                    {parsedCode && (
+                    {parsedCode && !parsedUrlIssue && (
                       <div className="mobile-parsed-chip">
                         <Check size={12} strokeWidth={2.5} aria-hidden />
                         <span>{t('mobileSetup.parsedHost')}: {hostLabel(parsedCode.url)}</span>
                       </div>
+                    )}
+                    {parsedUrlIssue && error === '' && (
+                      <p className="mobile-err-banner" role="alert">
+                        {renderErrorText(parsedUrlIssue)}
+                      </p>
                     )}
                   </div>
                 ) : (

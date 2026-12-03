@@ -286,17 +286,26 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       )).rows[0]
       assert.equal(headSubAfter?.project_id, pChild.id)
 
-      // core.sessions.sync attribution: /work/app/other -> pParent; /work/app2 -> null; C:\work\winapp\src -> pWin; C:\work\winapp2 -> null
-      await dev.rpc('core.sessions.sync', {
+      // Strict manual-import-only: `core.sessions.sync` must never create unknown sessions.
+      const syncNewRes = await dev.rpc('core.sessions.sync', {
         agentId: 'claude',
         sessions: [
-          { id: 'ses_sync_parent', agentId: 'claude', title: 'P', cwd: '/work/app/other', state: 'idle', startedBy: 'device', writes: false },
-          { id: 'ses_sync_outside', agentId: 'claude', title: 'O', cwd: '/work/app2', state: 'idle', startedBy: 'device', writes: false },
-          { id: 'ses_sync_noprj', agentId: 'claude', title: 'N', cwd: '/work/app/sub/x', noProject: true, state: 'idle', startedBy: 'device', writes: false },
-          { id: 'ses_sync_win', agentId: 'claude', title: 'W', cwd: 'c:\\work\\winapp\\src', state: 'idle', startedBy: 'device', writes: false },
-          { id: 'ses_sync_win2', agentId: 'claude', title: 'W2', cwd: 'C:\\Work\\WinApp2', state: 'idle', startedBy: 'device', writes: false },
+          { id: 'ses_sync_blocked', agentId: 'claude', title: 'Blocked', cwd: '/work/app/other', state: 'idle', startedBy: 'device', writes: false },
         ],
-      })
+      }) as { count: number }
+      assert.equal(syncNewRes.count, 0)
+      assert.equal(await env.store.getMeta('ses_sync_blocked'), undefined)
+
+      // core.session.upsert attribution: /work/app/other -> pParent; /work/app2 -> null; C:\work\winapp\src -> pWin; C:\work\winapp2 -> null
+      for (const s of [
+        { id: 'ses_sync_parent', agentId: 'claude', title: 'P', cwd: '/work/app/other', state: 'idle', startedBy: 'device', writes: false },
+        { id: 'ses_sync_outside', agentId: 'claude', title: 'O', cwd: '/work/app2', state: 'idle', startedBy: 'device', writes: false },
+        { id: 'ses_sync_noprj', agentId: 'claude', title: 'N', cwd: '/work/app/sub/x', noProject: true, state: 'idle', startedBy: 'device', writes: false },
+        { id: 'ses_sync_win', agentId: 'claude', title: 'W', cwd: 'c:\\work\\winapp\\src', state: 'idle', startedBy: 'device', writes: false },
+        { id: 'ses_sync_win2', agentId: 'claude', title: 'W2', cwd: 'C:\\Work\\WinApp2', state: 'idle', startedBy: 'device', writes: false },
+      ]) {
+        await dev.rpc('core.session.upsert', { session: s })
+      }
       assert.equal((await env.store.getMeta('ses_sync_parent'))?.projectId, pParent.id)
       assert.equal((await env.store.getMeta('ses_sync_outside'))?.projectId, null)
       assert.equal((await env.store.getMeta('ses_sync_noprj'))?.projectId, null)

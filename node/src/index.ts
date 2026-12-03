@@ -1,3 +1,4 @@
+export { ProtocolError } from '@anywhereai/protocol'
 export * from './locations/index.ts'
 export * from './adapters/index.ts'
 export * from './runtime/supervisor.ts'

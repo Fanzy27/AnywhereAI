@@ -70,3 +70,27 @@ test('cross-origin join from a mobile/webview origin is allowed (preflight + res
   assert.equal(r.status, 200, await r.text())
   assert.equal(r.headers.get('access-control-allow-origin'), '*')
 })
+
+test('POST /api/v1/pairing omits loopback serverUrl and returns authoritative AA_PUBLIC_URL / AA_ADVERTISE_URL when configured', async () => {
+  const localPair = await env.http('POST', '/api/v1/pairing', { body: { role: 'client', scope: 'full' } })
+  assert.equal(localPair.status, 200)
+  assert.equal(localPair.body.serverUrl, undefined, 'loopback-only requests must not advertise 127.0.0.1 as serverUrl')
+
+  const pubEnv = await makeEnv({ AA_PUBLIC_URL: 'https://203.0.113.42/' })
+  try {
+    const pubPair = await pubEnv.http('POST', '/api/v1/pairing', { body: { role: 'client', scope: 'full' } })
+    assert.equal(pubPair.status, 200)
+    assert.equal(pubPair.body.serverUrl, 'https://203.0.113.42')
+  } finally {
+    await pubEnv.close()
+  }
+
+  const advEnv = await makeEnv({ AA_ADVERTISE_URL: 'http://10.20.30.40:8787/' })
+  try {
+    const advPair = await advEnv.http('POST', '/api/v1/pairing', { body: { role: 'device', scope: 'full' } })
+    assert.equal(advPair.status, 200)
+    assert.equal(advPair.body.serverUrl, 'http://10.20.30.40:8787')
+  } finally {
+    await advEnv.close()
+  }
+})

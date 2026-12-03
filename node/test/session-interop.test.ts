@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
@@ -16,6 +16,7 @@ import {
   listCodexStoreSessions,
   mirrorCodexThread,
   sanitizeImportedBatch,
+  scanClaudeSessions,
   scanCodexSessions,
   scanNativeAcpStores,
   updateCodexStoreTitle,
@@ -27,7 +28,7 @@ import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
 import { DeviceNode, isRelevantLocalStoreWatchFile } from '../src/node.ts'
 import { createDeviceManager } from '../src/manager.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
-import { LIMITS, parseResult, utf8ByteLength } from '@anywhereai/protocol'
+import { LIMITS, parseResult, SessionEventDraftSchema, SessionImportHistoryResultSchema, utf8ByteLength } from '@anywhereai/protocol'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 async function initFakeCodexStateDb(codexHome: string) {
@@ -634,16 +635,15 @@ test('manual-import-only discovery baseline never auto-imports pre-existing or b
     // Wait a brief moment for onLinkState('online') initial syncDiscovered() to settle
     await new Promise((r) => setTimeout(r, 150))
 
-    // 1. First install: pre-existing sessions recorded in baseline, ZERO auto-synced!
-    assert.equal(node.discoveryBaseline.isInitialized(), true)
+    // 1. First install: ZERO pre-existing sessions auto-synced!
     assert.equal(hub.synced.length, 0, 'first install must not auto-sync pre-existing sessions')
 
-    // 2. Subsequent scan with no changes: still ZERO auto-synced!
+    // 2. Subsequent scan with no imported sessions: still ZERO auto-synced!
     assert.equal(await node.syncDiscovered(), 0)
     assert.equal(hub.synced.length, 0)
 
     // 3. Brand-new post-install desktop session MUST NOT auto-import either (manual-import-only policy)!
-    const afterInstall = (node.discoveryBaseline.installedAt() ?? Date.now()) + 5_000
+    const afterInstall = Date.now() + 5_000
     remoteSessions = [
       remoteSessions[0]!, // untouched pre-existing
       { ...remoteSessions[1]!, lastAt: afterInstall }, // pre-existing unselected session got a new turn -> MUST NOT auto-import!
@@ -652,12 +652,26 @@ test('manual-import-only discovery baseline never auto-imports pre-existing or b
     assert.equal(await node.syncDiscovered(), 0, 'brand-new external sessions must never auto-import')
     assert.equal(hub.synced.length, 0)
 
+    // Stale `discoveryBaseline.markImported` WITHOUT a real imported session (`node.session.open`) must ALSO never fabricate `dev:` sessions!
+    node.discoveryBaseline.markImported('antigravity', 'old-awakened', afterInstall - 1_000)
+    assert.equal(await node.syncDiscovered(), 0, 'stale baseline.synced entry without active imported session must NOT push dev: session')
+    assert.equal(hub.synced.length, 0)
+
     // Brand-new session IS still discoverable on demand for manual import UI
     const disc = await node.discoverExternalSessions({ limit: 50 })
     assert.ok(disc.sessions.some((s) => s.engineRef === 'brand-new-1'), 'manual discovery must still list brand-new desktop sessions')
 
-    // 4. Once user manually imports `old-awakened`, subsequent external turns DO sync incrementally (while `brand-new-1` stays excluded!)
-    node.discoveryBaseline.markImported('antigravity', 'old-awakened', afterInstall)
+    // 4. Once user manually imports `old-awakened` via `node.session.open(mode: 'attach')`, subsequent external turns DO sync incrementally (while `brand-new-1` stays excluded!)
+    await hub.call('node.session.open', {
+      agentId: 'antigravity',
+      mode: 'attach',
+      startedBy: 'device',
+      engineRef: 'old-awakened',
+      sessionId: 'ses_manual_old_awakened',
+      cwd: workDir,
+      writes: true,
+      title: 'Old awakened',
+    })
     remoteSessions = [
       remoteSessions[0]!,
       { ...remoteSessions[1]!, lastAt: afterInstall + 5_000 },
@@ -665,8 +679,8 @@ test('manual-import-only discovery baseline never auto-imports pre-existing or b
     ]
     assert.equal(await node.syncDiscovered(), 1)
     assert.equal(hub.synced.length, 1)
-    const manualSyncRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef)
-    assert.deepEqual(manualSyncRefs, ['old-awakened'])
+    const syncedSessions = (hub.synced[0] as { sessions: Array<{ id: string; engineRef: string }> }).sessions
+    assert.deepEqual(syncedSessions.map((s) => ({ id: s.id, engineRef: s.engineRef })), [{ id: 'ses_manual_old_awakened', engineRef: 'old-awakened' }])
 
     // 5. Subsequent scan with no further changes: 0 redundant syncs
     assert.equal(await node.syncDiscovered(), 0)
@@ -1205,10 +1219,21 @@ test('DeviceNode.syncDiscovered tracks live running external sessions and pushes
     assert.equal(hub.synced.length, 0)
 
     // Now the user manually imports this live session -> live tracking & running->idle settlement activates!
-    node.discoveryBaseline.markImported('antigravity', convId, t0 - 1_000)
+    const liveSid = 'ses_live_agy_1'
+    await hub.call('node.session.open', {
+      agentId: 'antigravity',
+      mode: 'attach',
+      startedBy: 'device',
+      engineRef: convId,
+      sessionId: liveSid,
+      cwd: join(dir, 'work'),
+      writes: true,
+      title: 'Live task',
+    })
 
     assert.equal(await node.syncDiscovered(), 1)
     assert.equal(hub.synced.length, 1)
+    assert.equal((hub.synced[0] as { sessions: Array<{ id: string; state: string }> }).sessions[0]!.id, liveSid)
     assert.equal((hub.synced[0] as { sessions: Array<{ state: string }> }).sessions[0]!.state, 'running')
 
     // 2. Unchanged tick while still running: must NOT spam Hub
@@ -1231,11 +1256,11 @@ test('DeviceNode.syncDiscovered tracks live running external sessions and pushes
     // 5. Subsequent idle tick: quiet (0 synced)
     assert.equal(await node.syncDiscovered(), 0)
 
-    // 6. Simulate Hub calling import_history (which records lineage for `dev:antigravity:<convId>`)
+    // 6. Simulate Hub calling import_history for the manually imported session
     const imp1 = await node.importSessionHistory({
       agentId: 'antigravity',
       engineRef: convId,
-      sessionId: `dev:antigravity:${convId}`,
+      sessionId: liveSid,
       maxEvents: 300,
       maxBytes: 550_000,
     })
@@ -1546,11 +1571,10 @@ test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not c
     await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
     await new Promise((r) => setTimeout(r, 150))
 
-    assert.equal(node.discoveryBaseline.isAgentInitialized('claude-acp'), true)
     assert.equal(hub.synced.length, 0, 'pre-existing claude-acp session must not auto-import')
 
     // Pre-existing unselected session receives a new turn -> MUST STILL NOT auto-import!
-    const afterTs = new Date((node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 5_000).toISOString()
+    const afterTs = new Date(Date.now() + 5_000).toISOString()
     writeFileSync(
       oldFile,
       [
@@ -1563,7 +1587,7 @@ test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not c
     assert.equal(hub.synced.length, 0)
 
     // Brand-new session created after import -> MUST NOT auto-import!
-    const newTsMs = (node.discoveryBaseline.agentAddedAt('claude-acp') ?? Date.now()) + 10_000
+    const newTsMs = Date.now() + 10_000
     const newTs = new Date(newTsMs).toISOString()
     const newFile = join(projDir, 'new-cacp-2.jsonl')
     writeFileSync(
@@ -1582,8 +1606,17 @@ test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not c
     assert.ok(foundNew)
     assert.equal(foundNew!.agentId, 'claude-acp')
 
-    // Once manually imported, subsequent external turns sync incrementally under `agentId: 'claude-acp'`!
-    node.discoveryBaseline.markImported('claude-acp', 'new-cacp-2', newTsMs)
+    // Once manually imported via `node.session.open(mode: 'attach')`, subsequent external turns sync incrementally under `agentId: 'claude-acp'`!
+    await hub.call('node.session.open', {
+      agentId: 'claude-acp',
+      mode: 'attach',
+      startedBy: 'device',
+      engineRef: 'new-cacp-2',
+      sessionId: 'ses_manual_cacp_2',
+      cwd: workDir,
+      writes: true,
+      title: 'Brand new prompt',
+    })
     const followTs = new Date(newTsMs + 5_000).toISOString()
     writeFileSync(
       newFile,
@@ -1599,8 +1632,9 @@ test('DeviceNode maps claude-acp discovery sessions to agentId claude-acp (not c
     const synced = hub.synced[0] as { agentId: string; sessions: Array<{ id: string; agentId: string; engineRef: string }> }
     assert.equal(synced.agentId, 'claude-acp')
     assert.equal(synced.sessions.length, 1)
-    assert.equal(synced.sessions[0]!.id, 'dev:claude-acp:new-cacp-2')
+    assert.equal(synced.sessions[0]!.id, 'ses_manual_cacp_2')
     assert.equal(synced.sessions[0]!.agentId, 'claude-acp')
+    assert.equal(synced.sessions[0]!.engineRef, 'new-cacp-2')
   } finally {
     await node.stop()
     await hub.close()
@@ -1982,6 +2016,281 @@ test('Dual CODEX_HOME: DeviceNode refreshes stale CLI rollout from newer Codex D
     const userInputs = batch.events.filter((e) => e.kind === 'user_message').map((e) => (e as { input?: string }).input)
     assert.ok(userInputs.includes('Turn 3 added in Codex Desktop'), 'importSessionHistory without sourceStore must pick fresher Codex Desktop rollout')
     assert.match(readFileSync(cliFile, 'utf8'), /Turn 3 added in Codex Desktop/)
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('importCodexRollout emits Zod-valid aborted/failed outcomes, cacheRead usage, and apply_patch diffs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-codex-zod-'))
+  try {
+    const f = join(dir, 'rollout-2026-12-03-aaaa1111-1111-4111-8111-111111111111.jsonl')
+    const patchText = [
+      '*** Begin Patch',
+      '*** Update File: /work/app/src/foo.ts',
+      '@@',
+      '-export const x = 1',
+      '+export const x = 2',
+      '*** End Patch',
+    ].join('\n')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-03T10:00:00Z', payload: { id: 'aaaa1111-1111-4111-8111-111111111111', cwd: '/work/app' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-03T10:00:01Z', payload: { type: 'task_started' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-03T10:00:02Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Update x to 2' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-03T10:00:03Z', payload: { type: 'custom_tool_call', call_id: 'call_patch_1', name: 'apply_patch', input: patchText } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-03T10:00:04Z', payload: { type: 'custom_tool_call_output', call_id: 'call_patch_1', output: 'Success. Updated the following files:\nM /work/app/src/foo.ts' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-03T10:00:05Z', payload: { type: 'token_count', info: { model_context_window: 200_000, last_token_usage: { input_tokens: 1000, output_tokens: 200, cached_input_tokens: 400, reasoning_output_tokens: 50, total_tokens: 1200 } } } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-03T10:00:06Z', payload: { type: 'turn_aborted' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-03T10:01:00Z', payload: { type: 'task_started' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-03T10:01:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Retry request' }] } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-12-03T10:01:02Z', payload: { type: 'task_complete', error: '429 rate limit exceeded' } }),
+    ]
+    writeFileSync(f, lines.join('\n') + '\n')
+    const batch = sanitizeImportedBatch(importCodexRollout(f, { sessionId: 'ses_cx_zod', engineRef: 'aaaa1111-1111-4111-8111-111111111111' }))
+
+    // Entire batch and every event must pass protocol Zod schemas strictly!
+    SessionImportHistoryResultSchema.parse(batch)
+    for (const ev of batch.events) SessionEventDraftSchema.parse(ev)
+
+    const turnEnds = batch.events.filter((e) => e.kind === 'turn_ended') as Array<{ outcome: { kind: string; failure?: string; reason?: string } }>
+    assert.equal(turnEnds.length, 2)
+    assert.equal(turnEnds[0]!.outcome.kind, 'aborted')
+    assert.equal(turnEnds[1]!.outcome.kind, 'failed')
+    assert.equal(turnEnds[1]!.outcome.failure, 'rate_limited')
+    assert.match(turnEnds[1]!.outcome.reason ?? '', /429/)
+
+    const usageEv = batch.events.find((e) => e.kind === 'usage') as { usage?: { tokens?: { cacheRead?: number; reasoning?: number } } } | undefined
+    assert.equal(usageEv?.usage?.tokens?.cacheRead, 400)
+    assert.equal(usageEv?.usage?.tokens?.reasoning, 50)
+
+    const toolEnd = batch.events.find((e) => e.kind === 'tool_call_ended') as { diff?: Array<{ path: string; oldText: string | null; newText: string }> } | undefined
+    assert.ok(toolEnd?.diff && toolEnd.diff.length === 1, 'apply_patch tool_call_ended must carry derived diff')
+    assert.equal(toolEnd!.diff![0]!.path, '/work/app/src/foo.ts')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('scanners sort newest-first before capping, distinguish Codex user forks from subagents, respect archived SQLite rows, and exclude Cursor/Antigravity subagents', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-scan-coverage-'))
+  try {
+    // 1. Codex: old 2023 file vs new 2026 file, user fork (`source: 'vscode'`), subagent (`source: { subagent: ... }`), and SQLite archived row
+    const codexRoot = join(dir, 'codex')
+    const oldDir = join(codexRoot, 'sessions', '2023', '01', '01')
+    const newDir = join(codexRoot, 'sessions', '2026', '12', '01')
+    mkdirSync(oldDir, { recursive: true })
+    mkdirSync(newDir, { recursive: true })
+
+    const oldFile = join(oldDir, 'rollout-1-11111111-1111-4111-8111-111111111111.jsonl')
+    const newFile = join(newDir, 'rollout-2-22222222-2222-4222-8222-222222222222.jsonl')
+    const forkFile = join(newDir, 'rollout-3-33333333-3333-4333-8333-333333333333.jsonl')
+    const subFile = join(newDir, 'rollout-4-44444444-4444-4444-8444-444444444444.jsonl')
+    const archFile = join(newDir, 'rollout-5-55555555-5555-4555-8555-555555555555.jsonl')
+
+    writeFileSync(oldFile, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2023-01-01T00:00:00Z', payload: { id: '11111111-1111-4111-8111-111111111111', cwd: '/old', source: 'cli' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2023-01-01T00:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Very old thread' }] } }),
+    ].join('\n') + '\n')
+    writeFileSync(newFile, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T00:00:00Z', payload: { id: '22222222-2222-4222-8222-222222222222', cwd: '/new', source: 'vscode' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T00:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Newest main thread' }] } }),
+    ].join('\n') + '\n')
+    writeFileSync(forkFile, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T01:00:00Z', payload: { id: '33333333-3333-4333-8333-333333333333', cwd: '/new', forked_from_id: '22222222-2222-4222-8222-222222222222', source: 'vscode' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'User forked thread' }] } }),
+    ].join('\n') + '\n')
+    writeFileSync(subFile, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T02:00:00Z', payload: { id: '44444444-4444-4444-8444-444444444444', cwd: '/new', source: { subagent: { thread_spawn: { parent_thread_id: '22222222-2222-4222-8222-222222222222', depth: 1 } } } } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T02:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Internal subagent' }] } }),
+    ].join('\n') + '\n')
+    writeFileSync(archFile, [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T03:00:00Z', payload: { id: '55555555-5555-4555-8555-555555555555', cwd: '/new', source: 'cli' } }),
+      JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T03:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Archived thread' }] } }),
+    ].join('\n') + '\n')
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    utimesSync(oldFile, nowSec - 10_000, nowSec - 10_000)
+    utimesSync(newFile, nowSec - 300, nowSec - 300)
+    utimesSync(forkFile, nowSec - 200, nowSec - 200)
+    utimesSync(subFile, nowSec - 100, nowSec - 100)
+    utimesSync(archFile, nowSec - 50, nowSec - 50)
+
+    const top2 = scanCodexSessions({ root: codexRoot, maxFiles: 2, includeSubagents: false })
+    assert.deepEqual(
+      top2.map((s) => s.engineRef).sort(),
+      ['33333333-3333-4333-8333-333333333333', '55555555-5555-4555-8555-555555555555'],
+      'scanCodexSessions must sort newest-first before maxFiles, keep user-forked thread, and exclude subagent',
+    )
+    const forkMeta = top2.find((s) => s.engineRef === '33333333-3333-4333-8333-333333333333')
+    assert.equal(forkMeta?.isSubagent, undefined)
+    assert.equal(forkMeta?.parentEngineRef, '22222222-2222-4222-8222-222222222222')
+
+    const { db } = await initFakeCodexStateDb(codexRoot)
+    try {
+      db.prepare(`INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, archived, first_user_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run('55555555-5555-4555-8555-555555555555', archFile, nowSec - 50, nowSec - 50, 'cli', 'openai', '/new', 'Archived thread', '{}', 'on-request', 1, 'Archived thread')
+      db.prepare(`INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, archived, first_user_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run('22222222-2222-4222-8222-222222222222', newFile, nowSec - 300, nowSec - 300, 'vscode', 'openai', '/new', 'Newest main thread', '{}', 'on-request', 0, 'Newest main thread')
+    } finally { db.close() }
+
+    const listed = await listCodexStoreSessions({ root: codexRoot, sourceStore: 'codex-desktop', sourceLabel: 'Codex Desktop', limit: 20 })
+    assert.equal(listed.some((s) => s.engineRef === '55555555-5555-4555-8555-555555555555'), false, 'archived SQLite thread must NOT be resurrected by rollout scan')
+    assert.equal(listed.some((s) => s.engineRef === '44444444-4444-4444-8444-444444444444'), false, 'subagent rollout must be excluded')
+    assert.equal(listed.some((s) => s.engineRef === '33333333-3333-4333-8333-333333333333'), true, 'user-forked thread must be preserved')
+
+    // 2. Claude: newest-first before maxFiles + subagent exclusion + task_updated status normalization + Edit diff
+    const claudeRoot = join(dir, 'claude')
+    const pA = join(claudeRoot, 'projects', 'aaa-old')
+    const pZ = join(claudeRoot, 'projects', 'zzz-new')
+    mkdirSync(join(pA, 'c-old', 'subagents'), { recursive: true })
+    mkdirSync(pZ, { recursive: true })
+    const cOld = join(pA, 'c-old.jsonl')
+    const cSub = join(pA, 'c-old', 'subagents', 'agent-sub1.jsonl')
+    const cNew = join(pZ, 'c-new.jsonl')
+    writeFileSync(cOld, JSON.stringify({ type: 'user', sessionId: 'c-old', cwd: '/old', timestamp: '2025-01-01T00:00:00Z', message: { role: 'user', content: 'Old' } }) + '\n')
+    writeFileSync(cSub, JSON.stringify({ type: 'user', sessionId: 'c-old', agentId: 'sub1', isSidechain: true, timestamp: '2026-12-03T00:00:00Z', message: { role: 'user', content: 'Sub' } }) + '\n')
+    writeFileSync(cNew, [
+      JSON.stringify({ type: 'user', sessionId: 'c-new', cwd: '/new', timestamp: '2026-12-02T00:00:00Z', message: { role: 'user', content: 'Edit file' } }),
+      JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'bg-1', timestamp: '2026-12-02T00:00:01Z', patch: { status: 'in_progress', description: 'Running checks' } }),
+      JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'bg-1', timestamp: '2026-12-02T00:00:02Z', patch: { status: 'unexpected_native_state', description: 'Custom update' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'c-new', timestamp: '2026-12-02T00:00:03Z', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'ed1', name: 'Edit', input: { file_path: '/new/a.ts', old_string: 'const a = 1', new_string: 'const a = 2' } }] } }),
+      JSON.stringify({ type: 'user', sessionId: 'c-new', timestamp: '2026-12-02T00:00:04Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ed1', content: 'OK' }] } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'c-new', timestamp: '2026-12-02T00:00:05Z', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done!' }] } }),
+    ].join('\n') + '\n')
+    utimesSync(cOld, nowSec - 5000, nowSec - 5000)
+    utimesSync(cSub, nowSec - 10, nowSec - 10)
+    utimesSync(cNew, nowSec - 100, nowSec - 100)
+
+    const claudeTop1 = scanClaudeSessions({ root: claudeRoot, maxFiles: 1, includeSubagents: false })
+    assert.equal(claudeTop1.length, 1)
+    assert.equal(claudeTop1[0]!.engineRef, 'c-new', 'scanClaudeSessions must pick newest top-level session without subagent pollution')
+
+    const claudeBatch = sanitizeImportedBatch(importClaudeTranscript(cNew, { sessionId: 'ses_cl_1', engineRef: 'c-new' }))
+    SessionImportHistoryResultSchema.parse(claudeBatch)
+    for (const ev of claudeBatch.events) SessionEventDraftSchema.parse(ev)
+    const editEnd = claudeBatch.events.find((e) => e.kind === 'tool_call_ended') as { diff?: Array<{ path: string }> } | undefined
+    assert.equal(editEnd?.diff?.[0]?.path, '/new/a.ts', 'Claude Edit tool_call_ended must include derived diff')
+
+    // 3. Antigravity brain/ supplement excludes DB subagents + Cursor excludes subagents & decodes cwd + OpenCode v1 reasoning/tools
+    const home = join(dir, 'home')
+    const agyDir = join(home, '.gemini', 'antigravity')
+    mkdirSync(join(agyDir, 'conversations'), { recursive: true })
+    mkdirSync(join(agyDir, 'brain', 'agy-indexed', '.system_generated', 'logs'), { recursive: true })
+    mkdirSync(join(agyDir, 'brain', 'agy-subagent', '.system_generated', 'logs'), { recursive: true })
+    mkdirSync(join(agyDir, 'brain', 'agy-unindexed', '.system_generated', 'logs'), { recursive: true })
+    writeFileSync(join(agyDir, 'conversations', 'agy-indexed.db'), '')
+    writeFileSync(join(agyDir, 'brain', 'agy-indexed', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-01T00:00:00Z', content: '<USER_REQUEST>Indexed chat</USER_REQUEST>' }) + '\n')
+    writeFileSync(join(agyDir, 'brain', 'agy-subagent', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-02T00:00:00Z', content: '<USER_REQUEST>Subagent chat</USER_REQUEST>' }) + '\n')
+    writeFileSync(join(agyDir, 'brain', 'agy-unindexed', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-03T00:00:00Z', content: '<USER_REQUEST>Unindexed brain chat</USER_REQUEST>' }) + '\n')
+    const { DatabaseSync } = await import('node:sqlite')
+    const agyDb = new DatabaseSync(join(agyDir, 'conversation_summaries.db'))
+    try {
+      agyDb.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, parent_conversation_id TEXT, nesting_depth INTEGER, last_modified_time TEXT)`)
+      agyDb.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)`).run('agy-indexed', 'Indexed chat', 2, '', 0, '2026-12-01T00:00:00Z')
+      agyDb.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)`).run('agy-subagent', 'Subagent chat', 2, 'agy-indexed', 1, '2026-12-02T00:00:00Z')
+    } finally { agyDb.close() }
+
+    // Cursor project folder named after real temp dir so decoder resolves it on disk!
+    const cursorProjReal = join(dir, 'cursor-my-proj')
+    mkdirSync(cursorProjReal, { recursive: true })
+    const cursorEncoded = cursorProjReal.replace(/^\/+/, '').replace(/\//g, '-')
+    const curMainDir = join(home, '.cursor', 'projects', cursorEncoded, 'agent-transcripts', 'cur-main-1')
+    const curSubDir = join(curMainDir, 'subagents')
+    mkdirSync(curSubDir, { recursive: true })
+    writeFileSync(join(curMainDir, 'cur-main-1.jsonl'), JSON.stringify({ role: 'user', content: [{ type: 'text', text: 'Cursor top prompt' }] }) + '\n')
+    writeFileSync(join(curSubDir, 'cur-sub-1.jsonl'), JSON.stringify({ role: 'user', content: [{ type: 'text', text: 'Cursor subagent prompt' }] }) + '\n')
+
+    const native = scanNativeAcpStores(home, { maxPerAgent: 50 })
+    const agyIds = native.filter((s) => s.engine === 'antigravity').map((s) => s.engineRef).sort()
+    assert.deepEqual(agyIds, ['agy-indexed', 'agy-unindexed'], 'Antigravity must supplement unindexed brain/ chats while excluding DB subagents')
+    const cursorFound = native.filter((s) => s.engine === 'cursor')
+    assert.deepEqual(cursorFound.map((s) => s.engineRef), ['cur-main-1'], 'Cursor must exclude subagents/*.jsonl')
+    assert.equal(cursorFound[0]!.cwd, cursorProjReal, 'Cursor must decode project folder name back to real cwd')
+
+    // OpenCode v1 JSON reasoning + tool parts + session meta
+    const ocDir = join(home, '.local', 'share', 'opencode')
+    mkdirSync(join(ocDir, 'storage', 'session', 'proj1'), { recursive: true })
+    mkdirSync(join(ocDir, 'storage', 'message', 'oc_ses_1'), { recursive: true })
+    mkdirSync(join(ocDir, 'storage', 'part', 'm1'), { recursive: true })
+    mkdirSync(join(ocDir, 'storage', 'part', 'm2'), { recursive: true })
+    writeFileSync(join(ocDir, 'storage', 'session', 'proj1', 'oc_ses_1.json'), JSON.stringify({ id: 'oc_ses_1', title: 'OpenCode Rich', directory: '/work/oc', time: { created: 1700000000000, updated: 1700000010000 } }))
+    writeFileSync(join(ocDir, 'storage', 'message', 'oc_ses_1', 'm1.json'), JSON.stringify({ id: 'm1', role: 'user', time: { created: 1700000001000 } }))
+    writeFileSync(join(ocDir, 'storage', 'message', 'oc_ses_1', 'm2.json'), JSON.stringify({ id: 'm2', role: 'assistant', modelID: 'gpt-5', time: { created: 1700000002000 } }))
+    writeFileSync(join(ocDir, 'storage', 'part', 'm1', 'p1.json'), JSON.stringify({ type: 'text', text: 'Check tests' }))
+    writeFileSync(join(ocDir, 'storage', 'part', 'm2', 'p1.json'), JSON.stringify({ type: 'reasoning', text: 'Let me run vitest' }))
+    writeFileSync(join(ocDir, 'storage', 'part', 'm2', 'p2.json'), JSON.stringify({ type: 'tool', callID: 'tc1', tool: 'bash', state: { status: 'completed', input: { command: 'npm test' }, output: 'All green' } }))
+    writeFileSync(join(ocDir, 'storage', 'part', 'm2', 'p3.json'), JSON.stringify({ type: 'text', text: 'Tests passed!' }))
+    const ocBatch = importOpenCodeStoreTranscript(ocDir, 'oc_ses_1', { sessionId: 'ses_oc_1', engineRef: 'oc_ses_1' })
+    assert.ok(ocBatch)
+    SessionImportHistoryResultSchema.parse(sanitizeImportedBatch(ocBatch!))
+    assert.equal(ocBatch!.title, 'OpenCode Rich')
+    assert.equal(ocBatch!.cwd, '/work/oc')
+    assert.ok(ocBatch!.events.some((e) => e.kind === 'reasoning'))
+    assert.ok(ocBatch!.events.some((e) => e.kind === 'tool_call_started'))
+    assert.ok(ocBatch!.events.some((e) => e.kind === 'tool_call_ended'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode default autoSync (omitted) and includePreexisting: true NEVER auto-import any external session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-no-auto-import-'))
+  const homeDir = join(dir, 'home')
+  const stateDir = join(dir, 'state')
+  const workDir = join(dir, 'work')
+  const claudeRoot = join(homeDir, '.claude')
+  const projDir = join(claudeRoot, 'projects', 'p1')
+  mkdirSync(projDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(projDir, 'ext-never-auto.jsonl'), JSON.stringify({
+    type: 'user', sessionId: 'ext-never-auto', cwd: workDir, timestamp: new Date().toISOString(),
+    message: { role: 'user', content: 'Should never auto import' },
+  }) + '\n')
+
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-no-auto-1')
+  const stubAdapter: AgentAdapter = {
+    kind: 'claude',
+    detect: async () => ({ found: true, path: '/usr/bin/claude', signedIn: 'yes' }),
+    listModels: async () => [],
+    defaultModel: () => undefined,
+    capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true, transport: 'cli', commands: false }),
+    open: async () => { throw new Error('must not auto-open') },
+    dispose: async () => undefined,
+  }
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(dir, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(dir, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'NoAutoMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'claude', name: 'Claude', adapter: stubAdapter }],
+    // Intentionally omit `autoSync` AND pass legacy `includePreexisting: true` — both must be ignored!
+    discovery: { claude: claudeRoot, homeDir, includePreexisting: true },
+    discoveryIntervalMs: 0,
+  })
+  try {
+    await node.link.pair('pair-no-auto-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(hub.synced.length, 0, 'ZERO sessions may be auto-synced when autoSync is not explicitly true')
+    const disc = await node.discoverExternalSessions({ limit: 50 })
+    assert.equal(disc.sessions.some((s) => s.engineRef === 'ext-never-auto'), true, 'manual discovery still finds it')
+    assert.equal(disc.total, 1)
   } finally {
     await node.stop()
     await hub.close()

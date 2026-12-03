@@ -197,6 +197,9 @@ export class Hub {
   readonly downloadTickets = new DownloadTicketStore()
   readonly metrics = { slowDeviceSockets: 0, connects: 0, replacedLinks: 0 }
   private readonly links = new Map<string, DeviceLink>()
+  /** Unexpected device disconnects held briefly before marking offline so transient WS blips stay invisible to clients. */
+  private readonly offlineGrace = new Map<string, { timer: ReturnType<typeof setTimeout>; since: number; waiters: Set<(online: boolean) => void> }>()
+  private readonly recoveredGraceLinks = new WeakSet<DeviceLink>()
   private readonly openLanes = new KeyedQueue()
   private readonly presence = new Map<string, Presence>()
   /** wall-clock time this hub process started (a device never seen since then counts as offline since this instant) */
@@ -321,28 +324,61 @@ export class Hub {
   // ── registry ──────────────────────────────────────────────────────────────────────────────────────────────
   attach(link: DeviceLink, deviceId: string, opts: { emitOnline?: boolean } = {}): void {
     const old = this.links.get(deviceId)
+    const grace = this.offlineGrace.get(deviceId)
+    if (grace) {
+      clearTimeout(grace.timer)
+      this.offlineGrace.delete(deviceId)
+      this.recoveredGraceLinks.add(link)
+      for (const resolve of grace.waiters) { try { resolve(true) } catch { /* ignore */ } }
+      grace.waiters.clear()
+    }
     this.links.set(deviceId, link)
     this.metrics.connects++
     if (old && old !== link) { this.metrics.replacedLinks++; old.close(CLOSE.replaced, 'replaced by a newer connection') }
     this.presence.set(deviceId, { state: 'online' })
     this.offlineSince.delete(deviceId)
     this.savePresence(deviceId, 'online', null)
-    if (opts.emitOnline !== false) {
+    if (opts.emitOnline !== false && !grace) {
       this.fireOnline(deviceId, true)
     }
   }
   emitDeviceOnline(link: DeviceLink, deviceId: string): void {
     if (this.shuttingDown || !link.isOpen || this.links.get(deviceId) !== link) return
+    if (this.recoveredGraceLinks.delete(link)) return
     this.fireOnline(deviceId, true)
   }
-  detach(link: DeviceLink): void {
+  detach(link: DeviceLink, opts: { immediate?: boolean } = {}): void {
     const id = link.deviceId
     if (id !== undefined && this.links.get(id) === link) {
+      this.links.delete(id)
       const now = Date.now()
-      this.links.delete(id); this.presence.set(id, { state: 'offline' }); this.offlineSince.set(id, now)
-      this.savePresence(id, 'offline', now)
-      this.fireOnline(id, false)
+      const graceMs = opts.immediate || this.shuttingDown ? 0 : this.cfg.AA_DEVICE_OFFLINE_GRACE_MS
+      if (graceMs <= 0) {
+        this.finalizeOffline(id, now)
+        return
+      }
+      const prev = this.offlineGrace.get(id)
+      if (prev) clearTimeout(prev.timer)
+      const waiters = prev?.waiters ?? new Set<(online: boolean) => void>()
+      const timer = setTimeout(() => this.finalizeOffline(id, now), graceMs)
+      timer.unref?.()
+      this.offlineGrace.set(id, { timer, since: now, waiters })
+      this.log.debug({ deviceId: id, graceMs }, 'device disconnected; entering offline grace period')
     }
+  }
+  private finalizeOffline(deviceId: string, since: number): void {
+    const grace = this.offlineGrace.get(deviceId)
+    if (grace) {
+      clearTimeout(grace.timer)
+      this.offlineGrace.delete(deviceId)
+      for (const resolve of grace.waiters) { try { resolve(false) } catch { /* ignore */ } }
+      grace.waiters.clear()
+    }
+    if (this.isOnline(deviceId)) return
+    this.presence.set(deviceId, { state: 'offline' })
+    this.offlineSince.set(deviceId, since)
+    this.savePresence(deviceId, 'offline', since)
+    this.fireOnline(deviceId, false)
   }
   /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
   onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
@@ -351,12 +387,48 @@ export class Hub {
     this.fanout.publishGlobal({ type: 'device_presence', deviceId, online, at: Date.now() })
     for (const l of this.onlineListeners) { try { l(deviceId, online) } catch (e) { this.log.error({ err: (e as Error).message }, 'online listener failed') } }
   }
-  /** Since when the device has been offline (epoch ms); undefined while online. */
-  offlineSinceOf(deviceId: string): number | undefined { return this.isOnline(deviceId) ? undefined : (this.offlineSince.get(deviceId) ?? this.startedAt) }
+  /** Since when the device has been offline (epoch ms); undefined while online or within transient reconnect grace. */
+  offlineSinceOf(deviceId: string): number | undefined { return this.isOnlineOrReconnecting(deviceId) ? undefined : (this.offlineSince.get(deviceId) ?? this.startedAt) }
   isOnline(deviceId: string): boolean { return this.links.get(deviceId)?.isOpen === true }
+  isReconnecting(deviceId: string): boolean { return this.offlineGrace.has(deviceId) }
+  /** True while connected OR within the short disconnect grace window (used by UI list endpoints so brief blips don't flash offline). */
+  isOnlineOrReconnecting(deviceId: string): boolean { return this.isOnline(deviceId) || this.offlineGrace.has(deviceId) }
+  /** Wait up to `maxWaitMs` for a device currently in its disconnect grace window to reconnect. Returns immediately if already online or truly offline. */
+  waitForDevice(deviceId: string, maxWaitMs?: number): Promise<boolean> {
+    if (this.isOnline(deviceId)) return Promise.resolve(true)
+    const grace = this.offlineGrace.get(deviceId)
+    if (!grace || this.shuttingDown) return Promise.resolve(false)
+    const budget = Math.max(0, Math.min(maxWaitMs ?? 8_000, this.cfg.AA_DEVICE_OFFLINE_GRACE_MS))
+    if (budget === 0) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(t)
+        grace.waiters.delete(done)
+        resolve(ok)
+      }
+      const t = setTimeout(() => done(this.isOnline(deviceId)), budget)
+      t.unref?.()
+      grace.waiters.add(done)
+    })
+  }
+  /** Ensure a device is reachable, seamlessly waiting through its transient reconnect grace window before throwing `E_DEVICE_OFFLINE`. */
+  async ensureDeviceOnline(deviceId: string, maxWaitMs?: number): Promise<void> {
+    if (this.isOnline(deviceId)) return
+    if (this.offlineGrace.has(deviceId) && await this.waitForDevice(deviceId, maxWaitMs)) return
+    throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+  }
   get onlineDevices(): string[] { return [...this.links.keys()] }
   linkOrigin(deviceId: string): string | undefined { return this.links.get(deviceId)?.upgradeOrigin }
-  presenceOf(deviceId: string): Presence { return this.presence.get(deviceId) ?? { state: this.isOnline(deviceId) ? 'online' : 'offline' } }
+  presenceOf(deviceId: string): Presence {
+    if (this.isOnlineOrReconnecting(deviceId)) {
+      const p = this.presence.get(deviceId)
+      return p && p.state !== 'offline' ? p : { state: 'online' }
+    }
+    return this.presence.get(deviceId) ?? { state: 'offline' }
+  }
   setPresence(deviceId: string, p: unknown): void {
     if (!p || typeof p !== 'object') return
     this.presence.set(deviceId, p as Presence)
@@ -400,10 +472,13 @@ export class Hub {
     const rows = (await this.db.query<{ device_id: string; state: PresenceRow['state']; last_seen_at: number | null; offline_since: number | null; revision: number }>(
       `SELECT d.id AS device_id, COALESCE(p.state, 'offline') AS state, p.last_seen_at, p.offline_since, COALESCE(p.revision, 0) AS revision
          FROM devices d LEFT JOIN device_presence p ON p.device_id = d.id WHERE d.revoked_at IS NULL ORDER BY d.id`)).rows
-    return rows.map((r) => ({ deviceId: r.device_id, state: this.isOnline(r.device_id) ? 'online' : r.state, lastSeenAt: r.last_seen_at, offlineSince: r.offline_since, revision: r.revision }))
+    return rows.map((r) => ({ deviceId: r.device_id, state: this.isOnlineOrReconnecting(r.device_id) ? 'online' : r.state, lastSeenAt: r.last_seen_at, offlineSince: r.offline_since, revision: r.revision }))
   }
 
   kick(deviceId: string, reason: 'revoked' | 'device_removed'): void {
+    if (this.offlineGrace.has(deviceId)) {
+      this.finalizeOffline(deviceId, Date.now())
+    }
     const l = this.links.get(deviceId)
     if (l) {
       l.notify('node.auth.revoked', { reason })
@@ -421,7 +496,7 @@ export class Hub {
    * previous process's high-water mark — without force a restarted/rebuilt app would keep serving the OLD hello forever
    * (stale tools/capabilities after an upgrade).
    */
-  async saveNodeHello(deviceId: string, node: NodeHello, opts: { force?: boolean; skipMcpSync?: boolean } = {}): Promise<number> {
+  async saveNodeHello(deviceId: string, node: NodeHello, opts: { force?: boolean; skipMcpSync?: boolean; emitPresence?: boolean } = {}): Promise<number> {
     let prevEligibleKey: string | undefined
     if (opts.skipMcpSync !== true && this.isOnline(deviceId) && this.mcpSync) {
       const prevRow = (await this.db.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [deviceId])).rows[0]
@@ -440,7 +515,12 @@ export class Hub {
       `UPDATE devices SET node_hello = CASE WHEN ${apply} THEN $2::jsonb ELSE node_hello END, node_rev = GREATEST(node_rev, $3), name = CASE WHEN ${apply} THEN $4 ELSE name END
         WHERE id=$1 AND revoked_at IS NULL RETURNING node_rev`, [deviceId, JSON.stringify(node), node.revision, node.device.name])
     if (!r.rows[0]) throw new ProtocolError('E_TOKEN_REVOKED', 'device was revoked')
-    this.fanout.publishGlobal({ type: 'device_presence', deviceId, online: this.isOnline(deviceId), revision: r.rows[0].node_rev, at: Date.now() })
+    if (opts.force === true) {
+      this.invalidateCatalogs(deviceId)
+    }
+    if (opts.emitPresence !== false) {
+      this.fanout.publishGlobal({ type: 'device_presence', deviceId, online: this.isOnlineOrReconnecting(deviceId), revision: r.rows[0].node_rev, at: Date.now() })
+    }
     if (prevEligibleKey !== undefined && this.isOnline(deviceId) && this.mcpSync) {
       const nextIds = node.agents
         .filter((a) => isSuperAgentEligibleForMcp(a, {
@@ -460,9 +540,13 @@ export class Hub {
   }
 
   // ── hub -> device ────────────────────────────────────────────────────────────────────────────────────────
-  callDevice<M extends MethodName>(deviceId: string, method: M, params: ParamsOf<M>, timeoutMs?: number): Promise<ResultOf<M>> {
-    const l = this.links.get(deviceId)
-    if (!l || !l.isOpen) return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId }))
+  async callDevice<M extends MethodName>(deviceId: string, method: M, params: ParamsOf<M>, timeoutMs?: number): Promise<ResultOf<M>> {
+    let l = this.links.get(deviceId)
+    if ((!l || !l.isOpen) && this.offlineGrace.has(deviceId)) {
+      await this.waitForDevice(deviceId)
+      l = this.links.get(deviceId)
+    }
+    if (!l || !l.isOpen) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
     return l.call(method, params, timeoutMs)
   }
 
@@ -511,7 +595,7 @@ export class Hub {
       }
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     const { decl, delivery: deliveryCaps } = await this.resolveAgentDelivery(s.device_id, s.agent_id)
     // Defense-in-depth: reject explicit interrupt on a running non-steer agent before touching the device or ledger,
     // so older/remote nodes can never silently queue or silently cancel the active turn.
@@ -620,7 +704,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    await this.ensureDeviceOnline(deviceId)
     if (!opts.forceOpen) {
       let listed: ResultOf<'node.session.list'>
       try {
@@ -740,7 +824,7 @@ export class Hub {
     }
     const dev = await this.auth.getDevice(input.deviceId)
     if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
-    if (!this.isOnline(input.deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: input.deviceId })
+    await this.ensureDeviceOnline(input.deviceId)
     const hello=dev.node_hello as NodeHello|undefined
     const decl=hello?.agents?.find(a=>a.id===input.agentId)
     if(!decl)throw new ProtocolError('E_NO_AGENT','agent is not advertised by this device')
@@ -867,7 +951,8 @@ export class Hub {
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
         ...(res.session.planMode === undefined && input.planMode !== undefined ? { planMode: input.planMode } : {}),
         ...(res.session.modeId === undefined && input.modeId !== undefined ? { modeId: input.modeId } : {}),
-        ...(input.privacy ? { privacy: input.privacy } : {}), ...(input.title ? { titleSource: 'user' as const } : {}) }
+        ...(input.privacy ? { privacy: input.privacy } : {}),
+        ...(input.title ? { titleSource: (input.startedBy === 'device' && input.mode === 'attach' ? 'engine' : 'user') as 'engine' | 'user' } : {}) }
       let projectOverride: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' } | undefined
       if (lockedProject) {
         const activeOnDevice = (await this.db.query<{ id: string; root_path: string }>(
@@ -1108,6 +1193,20 @@ export class Hub {
   }
 
   /**
+   * Drop Hub-side cached `node.agent.catalog` entries (for one device on fresh reconnect, or all devices on Chief model update).
+   */
+  invalidateCatalogs(deviceId?: string): void {
+    if (!deviceId) {
+      this.catalogs.clear()
+      return
+    }
+    const prefix = `${deviceId}\u0000`
+    for (const key of this.catalogs.keys()) {
+      if (key.startsWith(prefix)) this.catalogs.delete(key)
+    }
+  }
+
+  /**
    * Per-agent model catalogue from the device (`node.agent.catalog`), cached for 60 s per (device, agent); an offline device is reported as such
    * instead of serving a stale catalogue (bugfix-contract §3.1).
    */
@@ -1175,7 +1274,7 @@ export class Hub {
   async sessionCommands(sessionId: string): Promise<ResultOf<'node.session.commands'>> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     try {
       let res: ResultOf<'node.session.commands'>
       try {
@@ -1218,7 +1317,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     if (input.attachments?.length && this.attachments) {
       await this.attachments.verifyAndPin(sessionId, input.attachments)
     }
@@ -1683,7 +1782,11 @@ export class Hub {
       opts.latestTitle
       && opts.latestTitle.trim()
       && opts.latestTitle.trim() !== '(untitled)'
-      && (row.title_source === 'default' || row.title_source === 'auto'),
+      && (
+        row.title_source === 'default'
+        || row.title_source === 'auto'
+        || (row.title_source === 'engine' && (!row.title || row.title === '(untitled)'))
+      ),
     )
     const canAutoProject = (row.project_id ?? null) === null
       && (row.project_pin ?? 'auto') === 'auto'
@@ -1900,9 +2003,9 @@ export class Hub {
         ...(query.agentId ? { agentId: query.agentId } : {}),
         ...(query.cwd ? { cwd: query.cwd } : {}),
         ...(query.query ? { query: query.query } : {}),
-        limit: query.limit ?? 50,
+        limit: query.limit ?? 100,
       },
-      25_000,
+      30_000,
     )
     const [rows, archivedRows, projects] = await Promise.all([
       this.db.query<{ id: string; agent_id: string; engine_ref: string; project_id: string | null }>(
@@ -1936,6 +2039,7 @@ export class Hub {
           ...(matchedProj ? { matchedProjectId: matchedProj.id, matchedProjectName: matchedProj.name } : {}),
         }
       }),
+      ...(res.total !== undefined ? { total: res.total } : {}),
     }
   }
 
@@ -1958,7 +2062,7 @@ export class Hub {
   }> {
     const dev = await this.auth.getDevice(input.deviceId)
     if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
-    if (!this.isOnline(input.deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: input.deviceId })
+    await this.ensureDeviceOnline(input.deviceId)
 
     // If this (deviceId, agentId, engineRef) is already imported and unarchived, perform incremental sync instead of duplicating.
     const existing = (await this.db.query<{ id: string }>(
@@ -1975,8 +2079,9 @@ export class Hub {
 
     const sessionId = newId('ses')
     const importStream = `import:${input.engineRef}`
+    const maxBytes = Math.min(550_000, Math.max(16_384, Math.floor(this.cfg.AA_MAX_FRAME_BYTES * 0.6)))
     // Pull page 1 FIRST so we obtain authoritative cwd/title/model AND let Codex Desktop mirror copy the thread
-    // into the CLI's active CODEX_HOME before `openSession` calls `thread/resume`.
+    // into the CLI's active CODEX_HOME before `openSession` attaches the session.
     const firstPage = await this.callDevice(
       input.deviceId,
       'node.session.import_history',
@@ -1987,7 +2092,7 @@ export class Hub {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
         maxEvents: 300,
-        maxBytes: 550_000,
+        maxBytes,
       },
       IMPORT_RPC_TIMEOUT_MS,
     )
@@ -1999,25 +2104,49 @@ export class Hub {
     const preMatch = (await this.matchProjectOnDevice(input.deviceId, input.agentId, [firstPageCwd, inputCwd]))
       ?? (await this.matchProjectFromPaths(input.deviceId, input.agentId, firstPagePaths))
     const openCwd = preMatch?.matchedCwd ?? firstPageCwd ?? inputCwd
-    const opened = await this.openSession({
-      deviceId: input.deviceId,
-      agentId: input.agentId,
-      mode: 'resume',
-      engineRef: input.engineRef,
-      sessionId,
-      ...(openCwd ? { cwd: openCwd } : {}),
-      ...(preMatch ? { projectId: preMatch.project.id } : {}),
-      ...(input.title || firstPage.title ? { title: input.title ?? firstPage.title } : {}),
-      ...(firstPage.model ? { model: firstPage.model } : {}),
-      startedBy: 'device',
-      permissionMode,
-      writes: permissionMode !== 'read',
-    })
+    let opened: { session: SessionMeta }
+    try {
+      opened = await this.openSession({
+        deviceId: input.deviceId,
+        agentId: input.agentId,
+        mode: 'attach',
+        engineRef: input.engineRef,
+        sessionId,
+        ...(openCwd ? { cwd: openCwd } : {}),
+        ...(preMatch ? { projectId: preMatch.project.id } : {}),
+        ...(input.title || firstPage.title ? { title: input.title ?? firstPage.title } : {}),
+        ...(firstPage.model ? { model: firstPage.model } : {}),
+        startedBy: 'device',
+        permissionMode,
+        writes: permissionMode !== 'read',
+      })
+    } catch (err) {
+      // Historical external sessions may reference a deleted/moved directory on disk (`E_VALIDATION` from
+      // `node.lease.acquire` / `node.session.open`). Retry once without the stale `cwd` so the device falls
+      // back to its default workspace and full conversation history still imports cleanly.
+      if (openCwd && err instanceof ProtocolError && err.code === 'E_VALIDATION') {
+        opened = await this.openSession({
+          deviceId: input.deviceId,
+          agentId: input.agentId,
+          mode: 'attach',
+          engineRef: input.engineRef,
+          sessionId,
+          ...(input.title || firstPage.title ? { title: input.title ?? firstPage.title } : {}),
+          ...(firstPage.model ? { model: firstPage.model } : {}),
+          startedBy: 'device',
+          permissionMode,
+          writes: permissionMode !== 'read',
+        })
+      } else {
+        throw err
+      }
+    }
 
     let importedEvents = 0
     let duplicates = 0
     let truncated = firstPage.truncated
     let page = firstPage
+    let prevAfterSeq: number | undefined
     let latestCwd: string | undefined = firstPageCwd
     let latestTitle: string | undefined = firstPage.title?.trim() || undefined
     const collectedPaths = new Set<string>(firstPagePaths)
@@ -2039,7 +2168,13 @@ export class Hub {
         pending.push(...drafts)
       }
       if (!page.hasMore) {
-        truncated = firstPage.truncated && !firstPage.hasMore
+        truncated = page.truncated
+        reachedEof = true
+        inProgress = page.inProgress === true || page.workingMode === 'monitoring'
+        break
+      }
+      if (prevAfterSeq !== undefined && page.nextSourceSeq <= prevAfterSeq && page.events.length === 0) {
+        truncated = page.truncated
         reachedEof = true
         inProgress = page.inProgress === true || page.workingMode === 'monitoring'
         break
@@ -2061,6 +2196,7 @@ export class Hub {
         duplicates += appended.duplicates
       }
       truncated = true
+      prevAfterSeq = page.nextSourceSeq
       page = await this.callDevice(
         input.deviceId,
         'node.session.import_history',
@@ -2072,7 +2208,7 @@ export class Hub {
           ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
           afterSourceSeq: page.nextSourceSeq,
           maxEvents: 300,
-          maxBytes: 550_000,
+          maxBytes,
         },
         IMPORT_RPC_TIMEOUT_MS,
       )
@@ -2255,7 +2391,7 @@ export class Hub {
   }> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     if (!s.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engineRef to sync')
 
     const prevProjectId = s.project_id ?? null
@@ -2375,6 +2511,12 @@ export class Hub {
         inProgress = page.inProgress === true || page.workingMode === 'monitoring'
         break
       }
+      if (afterSourceSeq !== undefined && page.nextSourceSeq <= afterSourceSeq && page.events.length === 0) {
+        truncated = page.truncated
+        reachedEof = true
+        inProgress = page.inProgress === true || page.workingMode === 'monitoring'
+        break
+      }
       // Flush only up through the latest completed root `turn_ended` while more pages remain.
       let lastTurnEnd = -1
       for (let j = pending.length - 1; j >= 0; j--) {
@@ -2483,7 +2625,7 @@ export class Hub {
     const s = await this.store.require(sourceId)
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    await this.ensureDeviceOnline(deviceId)
     const dev = await this.auth.getDevice(deviceId)
     const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
     const fork = decl?.capabilities?.fork ?? 'none'
@@ -3156,7 +3298,7 @@ export class Hub {
     }
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    await this.ensureDeviceOnline(deviceId)
     return { deviceId, path: rawPath }
   }
   /** Validate lexical path rules before forwarding a read-only device file call (the device node re-validates + enforces OS/SSH permissions). */
@@ -3252,7 +3394,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    await this.ensureDeviceOnline(deviceId)
     try {
       // Bounded read: opening a cold engine can take a moment, but a catalog must not hang the panel.
       return await this.callDevice(deviceId, 'node.subagent.list', { sessionId }, 15_000)
@@ -3274,7 +3416,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    await this.ensureDeviceOnline(deviceId)
     return this.callDevice(deviceId, 'node.subagent.prompt', { sessionId, childId, text: input.text, delivery: input.delivery, ...(input.requestId !== undefined ? { requestId: input.requestId } : {}) })
   }
 
@@ -3521,7 +3663,7 @@ export class Hub {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     try {
       return await this.callDevice(s.device_id, 'node.session.stop_task', { sessionId, taskId }, 15_000)
     } catch (err) {
@@ -3606,7 +3748,7 @@ export class Hub {
       throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be cancelled', { code: 'not_cancellable', inputId })
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
     const queue = (r as { queue?: SessionQueueState }).queue
     if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
@@ -3628,7 +3770,7 @@ export class Hub {
       throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be edited', { code: 'not_cancellable', inputId })
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.queue_edit', { sessionId, inputId, text })
     if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
     if (!r.updated) {
@@ -3653,7 +3795,7 @@ export class Hub {
       throw new ProtocolError('E_FORBIDDEN', 'automatic queued messages cannot be promoted', { code: 'not_cancellable', inputId })
     }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
     const r = await this.callDevice(s.device_id, 'node.session.queue_steer', {
       sessionId,
       inputId,
@@ -3778,7 +3920,7 @@ export class Hub {
       }
     }
     if (!s.pending_requests.includes(input.requestId)) throw new ProtocolError('E_CONFLICT', `requestId ${input.requestId} is not a pending app_request for this session (unknown or already resolved)`)
-    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    await this.ensureDeviceOnline(s.device_id)
 
     // ledger: insert-or-reclaim-failed (idempotencyKey)
     if (input.idempotencyKey) {
@@ -4071,6 +4213,12 @@ export class Hub {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true
+    for (const grace of this.offlineGrace.values()) {
+      clearTimeout(grace.timer)
+      for (const resolve of grace.waiters) { try { resolve(false) } catch { /* ignore */ } }
+      grace.waiters.clear()
+    }
+    this.offlineGrace.clear()
     for (const t of this.connectReconcileTimers.values()) clearTimeout(t)
     this.connectReconcileTimers.clear()
     for (const l of this.links.values()) { l.notify('node.hub.closing', { reason: 'shutdown', reconnectAfterMs: 2000 }); l.close(CLOSE.shutdown, 'server shutdown') }

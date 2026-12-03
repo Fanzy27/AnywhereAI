@@ -188,11 +188,15 @@ class LiveInboxStore {
       if (k !== 'app_request' && k !== 'app_resolved' && k !== 'app_answered' && k !== 'app_request_cancelled') return
       this.schedule()
     })
-    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    const offReset = stream.subscribeReset(() => this.schedule(800))
+    const offState = stream.onState((st) => {
+      if (st === 'live' && last !== 'live' && stream.shouldReconcileRest()) this.schedule(800)
+      last = st
+    })
     this.teardown = () => {
       window.clearInterval(poll)
       document.removeEventListener('visibilitychange', onVisible)
-      offFrames(); offState()
+      offFrames(); offReset(); offState()
       if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
     }
   }
@@ -203,9 +207,9 @@ class LiveInboxStore {
     if (this.snap.data.length || this.snap.loading || this.snap.error) this.set({ data: EMPTY_LIVE_INBOX, loading: false, error: null })
   }
 
-  private schedule(): void {
+  private schedule(delayMs = 120): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load({ silent: true }) }, 120)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load({ silent: true }) }, delayMs)
   }
 
   load = async (opts: { silent?: boolean } = {}): Promise<void> => {

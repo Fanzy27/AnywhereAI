@@ -727,7 +727,7 @@ export default function Page({ param, go }: PageProps) {
         clientMessageId: `cm_${inputId}`,
         origin: { kind: 'user' },
         ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
-      }).catch((e: unknown) => {
+      }, { idempotentRetry: true, retries: 2 }).catch((e: unknown) => {
         // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
         // optimistic bubble/working header and put the text in THIS conversation's composer; the user can retry safely.
         const code = isApiError(e) ? e.code : 'E_NETWORK'
@@ -1239,7 +1239,7 @@ export default function Page({ param, go }: PageProps) {
       }
     }
     const orphanBusy = creating || loading || (liveOn && (liveSessions.refreshing || liveAgents.loading || liveProjects.loading))
-    const streamDown = liveOn && (!online || clientStream().state === 'offline' || clientStream().state === 'reconnecting')
+    const streamDown = liveOn && (!online || clientStream().displayState === 'offline' || clientStream().displayState === 'auth')
     const orphanErr = openError
       ?? (liveOn && liveSessions.error ? errText(t, liveSessions.error.code) : null)
       ?? (liveOn && liveProjects.error && deepLinkProjId ? errText(t, liveProjects.error.code) : null)
@@ -3086,10 +3086,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const lastNode = tr.nodes.at(-1)
   const awaitingStart = liveOn && !running && !offline && !showPendingHeader && lastNode?.k === 'user' && lastNode.from === 'you'
     && !tr.nodes.some((n) => n.k === 'assistant' || n.k === 'tool' || n.k === 'thought' || n.k === 'plan')
-  const notes = [
-    !online ? t('chat.netOffline', { name: agent.name }) : offline ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
-  ].filter(Boolean)
   const roReason = !isBotAgent && cli && offline ? t('cx.ro.offline', { name: agent.name }) : ''
+  const showOfflineDock = Boolean(roReason && !running)
+  const notes = [
+    !online ? t('chat.netOffline', { name: agent.name }) : (offline && !showOfflineDock) ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
+  ].filter(Boolean)
+  const sendDisabled = !online || showOfflineDock
+  const sendDisabledReason = !online ? t('chat.netOffline', { name: agent.name }) : (showOfflineDock ? roReason : undefined)
   const liveUi = (rid: string) => dockUi(t, ls.answers.stateOf(rid), () => { void ls.answers.recheck(rid) })
   // ONE pending queue for the session: fold-order requests (question, approval, unknown) merged with the
   // late-join snapshot (`pendingRequestDetails`) and de-duplicated by request id. Agent kind never branches here.
@@ -3314,7 +3317,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
         catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
         catalogNote={catalogNote} onConfigure={configureSession}
-        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
+        onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p, agent.id)} busy={foregroundBusy} monitoring={isMonitoring || liveBackgroundTasks.length > 0} canSteer={foregroundBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={sendDisabled} disabledReason={sendDisabledReason} notes={notes}
         onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
         commands={liveOn ? liveCommands : undefined}
         modes={liveOn ? liveModes : undefined}
@@ -3454,10 +3457,11 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
           {folded ? composer : null}
         </div>
-      ) : roReason && !running ? (
-        <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (
         <div className="chat-bottom-dock">
+          {showOfflineDock && (
+            <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
+          )}
           <OrcaBackgroundTasksStrip tasks={liveBackgroundTasks} monitoring={isMonitoring} waiting={isWaitingBgTasks} onStopTask={liveOn ? stopBgTask : undefined} onStopAll={stop} onEndWait={isWaitingBgTasks ? endBgWait : undefined} />
           <OrcaDockedTaskList nodes={viewNodes} running={running} />
           <QueueDock items={queue} canSteer={foregroundBusy} supportsDirectSteer={cli && (!liveOn || supportsLiveSteer)}

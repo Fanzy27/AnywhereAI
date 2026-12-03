@@ -349,6 +349,7 @@ export function DraftSession({
           busy={false}
           canSteer={false}
           disabled={!deviceOnline}
+          disabledReason={offlineReason}
           notes={notes}
           onSend={submit}
           onStop={() => undefined}

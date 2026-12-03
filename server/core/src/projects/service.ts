@@ -396,7 +396,7 @@ export class ProjectsService {
       updatedAt: Number(row.updated_at),
       archivedAt: row.archived_at !== null && row.archived_at !== undefined ? Number(row.archived_at) : null,
       ...(row.device_name ? { deviceName: row.device_name } : {}),
-      deviceOnline: this.hub.isOnline(row.device_id),
+      deviceOnline: this.hub.isOnlineOrReconnecting(row.device_id),
       hasBot: row.bot_agent_id !== null,
       ...(stats ? { stats } : {}),
     }
@@ -712,7 +712,7 @@ export class ProjectsService {
     return {
       project: this.toView(row, stats),
       sessions: sessRows.map(rowToMeta),
-      deviceOnline: this.hub.isOnline(row.device_id),
+      deviceOnline: this.hub.isOnlineOrReconnecting(row.device_id),
       availableAgents,
     }
   }
@@ -1551,7 +1551,7 @@ export class ProjectsService {
 
     return {
       project: view,
-      deviceOnline: this.hub.isOnline(row.device_id),
+      deviceOnline: this.hub.isOnlineOrReconnecting(row.device_id),
       effectiveTier,
       agents,
       sessions,

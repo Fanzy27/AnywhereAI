@@ -420,10 +420,12 @@ function validateServerInput(input, homeDir = os.homedir()) {
     input?.bundleUrl ?? DEFAULT_SERVER_BUNDLE_URL,
   ).trim();
   const domain = String(input?.domain ?? "").trim();
+  const publicIp = String(input?.publicIp ?? "").trim();
   const tunnel = String(input?.tunnel ?? "none").trim().toLowerCase();
   const publicUrl = String(input?.publicUrl ?? "").trim();
   const mirror = normalizeMirrorPrefix(input?.mirror ?? DEFAULT_MIRROR_PREFIX);
   const noTls = input?.noTls === true;
+  const behindNginx = input?.behindNginx === true || input?.behindProxy === true;
   const lan = input?.lan === true;
   const intranet = typeof input?.intranet === "boolean" ? input.intranet : undefined;
   const hasServicePort =
@@ -445,6 +447,9 @@ function validateServerInput(input, homeDir = os.homedir()) {
     domain &&
     (!/^[A-Za-z0-9.-]{1,253}$/.test(domain) || domain.startsWith("-"))
   ) {
+    throw makeError("E_VALIDATION");
+  }
+  if (publicIp && !isPublicIpv4(publicIp)) {
     throw makeError("E_VALIDATION");
   }
   if (!Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) {
@@ -477,10 +482,12 @@ function validateServerInput(input, homeDir = os.homedir()) {
     installerUrl,
     bundleUrl,
     domain,
+    publicIp,
     tunnel,
     publicUrl,
     mirror,
     noTls,
+    behindNginx,
     lan,
     intranet,
     servicePort,
@@ -987,6 +994,8 @@ const PROBE_SCRIPT = [
   "echo AA_HAS_DATA=$(test -d /var/lib/anywhereai/data && echo 1 || echo 0);",
   "echo AA_HAS_CADDY=$(command -v caddy >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_HAS_CADDYFILE=$(test -s /etc/caddy/Caddyfile && echo 1 || echo 0);",
+  "P80=\"\"; if command -v ss >/dev/null 2>&1; then P80=$(ss -tlnp 2>/dev/null | awk \"NR>1 && (\\$3 ~ /:80\\$/ || \\$4 ~ /:80\\$/) { if (match(\\$0, /users:\\(\\(\\\"[^\\\"]+\\\"/)) { s=substr(\\$0, RSTART+9, RLENGTH-10); if (s != \\\"caddy\\\") { print s; exit } } }\" || true); fi;",
+  "echo AA_PORT80_OWNER=$P80;",
   "FW=none; FW_ACTIVE=0;",
   "if command -v ufw >/dev/null 2>&1; then FW=ufw; ufw status 2>/dev/null | grep -qi \"Status: active\" && FW_ACTIVE=1; elif command -v firewall-cmd >/dev/null 2>&1; then FW=firewalld; firewall-cmd --state >/dev/null 2>&1 && FW_ACTIVE=1; fi;",
   "echo AA_FW=$FW;",
@@ -1044,7 +1053,17 @@ function buildPlannedActions(info, cfg) {
       preserved: info.existingInstall.hasDataDir,
     },
   });
-  if (cfg.domain && !cfg.noTls) {
+  if (cfg.behindNginx) {
+    actions.push({
+      id: "behind_nginx",
+      severity: "modify",
+      target: "/etc/anywhereai/nginx-anywhereai.conf",
+      params: {
+        port: cfg.servicePort,
+        domain: cfg.domain || "",
+      },
+    });
+  } else if (cfg.domain && !cfg.noTls) {
     if (!info.existingInstall.hasCaddy) {
       actions.push({
         id: "install_caddy",
@@ -1197,14 +1216,17 @@ async function probeServer(input, hooks = {}) {
       hasDataDir: kv.AA_HAS_DATA === "1",
       hasCaddy: kv.AA_HAS_CADDY === "1",
       hasCaddyfile: kv.AA_HAS_CADDYFILE === "1",
+      port80Owner: kv.AA_PORT80_OWNER || null,
     };
 
     const portsNeeded =
-      network.isIntranet || cfg.noTls
-        ? [22, cfg.servicePort]
-        : cfg.tunnel && cfg.tunnel !== "none"
-          ? [22]
-          : [22, 80, 443];
+      cfg.behindNginx
+        ? [22, 80]
+        : network.isIntranet || cfg.noTls
+          ? [22, cfg.servicePort]
+          : cfg.tunnel && cfg.tunnel !== "none"
+            ? [22]
+            : [22, 80, 443];
     const firewall = {
       tool: kv.AA_FW || "none",
       active: kv.AA_FW_ACTIVE === "1",
@@ -1228,9 +1250,12 @@ async function probeServer(input, hooks = {}) {
     if (system.memMb > 0 && system.memMb < 1024) warnings.push("W_LOW_MEMORY");
     if (system.diskFreeMb > 0 && system.diskFreeMb < 1536) warnings.push("W_LOW_DISK");
     if (existingInstall.installed) warnings.push("W_EXISTING_INSTALL");
+    if (existingInstall.port80Owner && !cfg.behindNginx && !cfg.noTls && !network.isIntranet && (!cfg.tunnel || cfg.tunnel === "none")) {
+      warnings.push("W_PORT_80_OCCUPIED");
+    }
     if (network.isIntranet && !cfg.domain && (!cfg.tunnel || cfg.tunnel === "none")) {
       warnings.push("W_INTRANET_HOST");
-    } else if (!cfg.domain && !cfg.noTls && (!cfg.tunnel || cfg.tunnel === "none")) {
+    } else if (!cfg.behindNginx && !cfg.domain && !cfg.noTls && (!cfg.tunnel || cfg.tunnel === "none")) {
       warnings.push("W_NO_DOMAIN");
     }
     if (firewall.active) warnings.push("W_FIREWALL_ACTIVE");
@@ -1313,21 +1338,27 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}, runtimeOpts
   if (cfg.domain) argList.push("--domain", sq(cfg.domain));
   if (cfg.tunnel && cfg.tunnel !== "none") {
     argList.push("--tunnel", sq(cfg.tunnel));
-    if (cfg.publicUrl) argList.push("--public-url", sq(cfg.publicUrl));
   }
+  if (cfg.publicUrl) argList.push("--public-url", sq(cfg.publicUrl));
   if (cfg.mirror) argList.push("--mirror", sq(cfg.mirror));
-  const useIntranet = Boolean(runtimeOpts.intranet);
-  if (useIntranet) {
+  const useIntranet = Boolean(runtimeOpts.intranet) && !cfg.behindNginx;
+  if (cfg.behindNginx) {
+    argList.push("--behind-nginx");
+  } else if (useIntranet) {
     argList.push("--intranet");
   } else {
     if (cfg.noTls) argList.push("--no-tls");
     if (cfg.lan) argList.push("--lan");
+    const resolvedPublicIp = cfg.publicIp || (isPublicIpv4(runtimeOpts.publicIp) ? runtimeOpts.publicIp : "");
+    if (resolvedPublicIp && !cfg.domain && !cfg.noTls && (!cfg.tunnel || cfg.tunnel === "none")) {
+      argList.push("--public-ip", sq(resolvedPublicIp));
+    }
   }
   if (cfg.servicePort && cfg.servicePort !== 8787) {
     argList.push("--port", String(cfg.servicePort));
   }
   const advertiseHost = runtimeOpts.advertiseHost || cfg.advertiseHost;
-  if (advertiseHost && (useIntranet || cfg.noTls || cfg.lan)) {
+  if (advertiseHost && (useIntranet || cfg.noTls || cfg.lan || cfg.behindNginx)) {
     argList.push("--advertise-host", sq(advertiseHost));
   }
   if (cfg.withBrowser) argList.push("--with-browser");
@@ -1374,7 +1405,7 @@ function detectPhaseFromLine(line, currentPhase) {
       ? null
       : { phase: "install", step: 3, percent: 55 };
   }
-  if (/caddy|https:\/\/|tailscale|cloudflared|Caddyfile|intranet direct HTTP/i.test(s)) {
+  if (/caddy|https:\/\/|tailscale|cloudflared|Caddyfile|intranet direct HTTP|behind-nginx|nginx-anywhereai/i.test(s)) {
     return currentPhase === "verify" ? null : { phase: "tls", step: 4, percent: 80 };
   }
   if (/"ok"\s*:\s*true/i.test(s)) {
@@ -1511,6 +1542,7 @@ async function provisionServer(input, hooks = {}) {
     const cmd = buildInstallCommand(cfg, useSudo, useSudoStdin, hooks, {
       intranet: netTopology.isIntranet,
       advertiseHost: netTopology.advertiseHost,
+      publicIp: isPublicIpv4(targetIp) ? targetIp : "",
     });
     const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, cmd], {
       env: ctx.env,
@@ -1639,7 +1671,14 @@ async function provisionServer(input, hooks = {}) {
     const isPlainHttpRemote =
       card.url.startsWith("http://") &&
       !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(card.url);
-    if (!healthCheck.reachable && isPlainHttpRemote) {
+    const isBehindProxy =
+      card.tlsMode === "behind-nginx" ||
+      card.tlsMode === "behind-existing-proxy" ||
+      Boolean(card.nginxSnippetPath);
+    if (!healthCheck.reachable && isBehindProxy) {
+      healthCheck.pendingNginxConfig = true;
+      noticeSet.add("behind_reverse_proxy_mode");
+    } else if (!healthCheck.reachable && isPlainHttpRemote) {
       if (isIntranet) {
         // Never suggest SSH -L port forwarding or VPN tunnels on corporate / private intranet hosts.
         healthCheck.intranetPortBlocked = true;
@@ -1648,6 +1687,7 @@ async function provisionServer(input, hooks = {}) {
         const sshPortFlag = cfg.port && cfg.port !== 22 ? ` -p ${cfg.port}` : "";
         healthCheck.tunnelCommand = `ssh -N -L ${listenPort}:127.0.0.1:${listenPort}${sshPortFlag} ${cfg.target}`;
         healthCheck.tunnelUrl = `http://127.0.0.1:${listenPort}`;
+        healthCheck.desktopOnlyTunnel = true;
       }
     }
 
@@ -1657,6 +1697,14 @@ async function provisionServer(input, hooks = {}) {
         detail: "Server Core started, but Chief (Super Agent) failed to install or start cleanly. Inspect anywhereai-chief logs and re-run installer.",
       });
     }
+
+    const tlsError = typeof card.tlsError === "string" && card.tlsError.trim() ? card.tlsError.trim() : "";
+    const httpsRemediation =
+      card.tlsMode === "http-local-only"
+        ? "Public-IP Let's Encrypt shortlived HTTPS did not complete. Do NOT silently work around this with an SSH -L tunnel to 127.0.0.1 (mobile apps cannot connect to 127.0.0.1). Inspect tlsError, verify host firewall (ufw/firewalld) and cloud security group allow inbound TCP 80 & 443, then re-run install_remote_server; or if ports 80/443 cannot be opened (e.g. unfiled mainland China VPS / NAT), re-run with tunnel='tailscale'."
+        : card.tlsMode === "behind-existing-proxy" && !String(card.url || "").startsWith("https://")
+          ? "Port 80 is occupied by an existing reverse proxy (e.g. nginx). Configure HTTPS (for a public IP without a domain, issue a Let's Encrypt shortlived IP cert via acme.sh --server letsencrypt --cert-profile shortlived --days 3 and serve 443 ssl) so both desktop and mobile apps can connect."
+          : "";
 
     const notices = [...noticeSet];
     emit("verify", 5, 100, "setup.agentSetup.progressDone");
@@ -1668,6 +1716,10 @@ async function provisionServer(input, hooks = {}) {
       ...(typeof card.deepLink === "string" && card.deepLink ? { deepLink: card.deepLink } : {}),
       ...(typeof card.tlsMode === "string" && card.tlsMode ? { tlsMode: card.tlsMode } : {}),
       ...(typeof card.tlsWarning === "string" && card.tlsWarning ? { tlsWarning: card.tlsWarning } : {}),
+      ...(tlsError ? { tlsError } : {}),
+      ...(httpsRemediation ? { httpsRemediation } : {}),
+      ...(typeof card.nginxSnippetPath === "string" && card.nginxSnippetPath ? { nginxSnippetPath: card.nginxSnippetPath } : {}),
+      ...(typeof card.port80Owner === "string" && card.port80Owner ? { port80Owner: card.port80Owner } : {}),
       ...(typeof card.chiefInstalled === "boolean" ? { chiefInstalled: card.chiefInstalled } : {}),
       ...(typeof card.chiefStatus === "string" && card.chiefStatus ? { chiefStatus: card.chiefStatus } : {}),
       serviceManager,
@@ -1736,6 +1788,10 @@ const DIAGNOSE_SCRIPT = [
   "echo AA_CHIEF_STALE_PAIR_CODE=$CHIEF_STALE_PAIR;",
   "CHIEF_EXEC=$(RUN_PRIV sed -n \"s/^ExecStart=//p\" /etc/systemd/system/anywhereai-chief.service 2>/dev/null | head -1 | awk \"{print \\$1}\" || true);",
   "echo AA_CHIEF_NODE_BIN=$CHIEF_EXEC;",
+  "NB_STATE=na; if [ -d /opt/anywhereai/current/node_modules/node-addon-require-builtin ]; then if find /opt/anywhereai/current/node_modules/node-addon-require-builtin-linux-* -type f -name \"*.node\" 2>/dev/null | grep -q .; then NB_STATE=1; else NB_STATE=0; fi; fi;",
+  "echo AA_CHIEF_NATIVE_BINDING=$NB_STATE;",
+  "echo AA_NGINX_SNIPPET=$(test -f /etc/anywhereai/nginx-anywhereai.conf && echo 1 || echo 0);",
+  "echo AA_NGINX_STALE_ACME=$(test -f /etc/nginx/default.d/anywhereai-acme.conf && echo 1 || echo 0);",
   "CHIEF_ST_LINE=$(RUN_PRIV cat /var/lib/anywhereai-chief/node/status.json 2>/dev/null | tr \"\\r\\n\" \"  \" | cut -c1-240 || true);",
   "echo AA_CHIEF_STATUS_JSON=$CHIEF_ST_LINE;",
   "ADMIN_TOK=$(RUN_PRIV sed -n \"s/^AA_ADMIN_TOKEN=//p\" /etc/anywhereai/core.env 2>/dev/null | head -1 || true);",
@@ -1833,12 +1889,22 @@ async function diagnoseServer(input, hooks = {}) {
         envExists: kv.AA_CHIEF_ENV_EXISTS === "1",
         hasDeviceToken: kv.AA_CHIEF_HAS_DEVICE_TOKEN === "1",
         hasStalePairCode: kv.AA_CHIEF_STALE_PAIR_CODE === "1",
+        hasNativeBinding:
+          kv.AA_CHIEF_NATIVE_BINDING === "1"
+            ? true
+            : kv.AA_CHIEF_NATIVE_BINDING === "0"
+              ? false
+              : null,
         nodeBin: chiefNodeBin,
         nodeBinBlockedByProtectHome: chiefNodeInHome,
         runtimeState: chiefStatusParsed?.state || null,
         runtimeError: chiefStatusParsed?.error || null,
         modelApiHttpStatus: chiefModelHttp,
         modelApiRaw: chiefModelApiRaw || null,
+      },
+      nginx: {
+        hasSnippet: kv.AA_NGINX_SNIPPET === "1",
+        hasStaleAcmeConf: kv.AA_NGINX_STALE_ACME === "1",
       },
       localHealth: {
         ok: localHealthy,

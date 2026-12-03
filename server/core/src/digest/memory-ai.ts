@@ -532,47 +532,55 @@ export class GatewaySummaryClient {
   }
 
   private async completeAnthropic(systemPrompt: string, userPrompt: string, maxTokens: number): Promise<{ text: string; model: string }> {
-    const endpoint = this.baseUrl.endsWith('/v1') ? `${this.baseUrl}/messages` : `${this.baseUrl}/v1/messages`
-    const ac = new AbortController()
-    const timer = setTimeout(() => ac.abort(), this.timeoutMs)
-    let res: Response
-    try {
-      res = await this.f(endpoint, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': this.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: this.model,
-          max_tokens: maxTokens,
-          temperature: 0.1,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: userPrompt }],
-        }),
-        signal: ac.signal,
-      })
-    } catch (e) {
+    const endpoint = /\/v\d+$/i.test(this.baseUrl) ? `${this.baseUrl}/messages` : `${this.baseUrl}/v1/messages`
+    const payload = JSON.stringify({
+      model: this.model,
+      max_tokens: maxTokens,
+      temperature: 0.1,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userPrompt }],
+    })
+    const headerVariants: Record<string, string>[] = [
+      { 'content-type': 'application/json', 'x-api-key': this.apiKey, 'anthropic-version': '2023-06-01' },
+      { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}`, 'anthropic-version': '2023-06-01' },
+    ]
+    let res!: Response
+    for (let idx = 0; idx < headerVariants.length; idx++) {
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), this.timeoutMs)
+      try {
+        res = await this.f(endpoint, {
+          method: 'POST',
+          headers: headerVariants[idx]!,
+          body: payload,
+          signal: ac.signal,
+        })
+      } catch (e) {
+        clearTimeout(timer)
+        const aborted = (e as Error).name === 'AbortError'
+        throw new Error(aborted ? 'summary model timed out' : `summary model transport failed: ${(e as Error).message}`)
+      }
       clearTimeout(timer)
-      const aborted = (e as Error).name === 'AbortError'
-      throw new Error(aborted ? 'summary model timed out' : `summary model transport failed: ${(e as Error).message}`)
+      if ((res.status === 401 || res.status === 403) && idx < headerVariants.length - 1) {
+        await res.body?.cancel().catch(() => {})
+        continue
+      }
+      break
     }
-    clearTimeout(timer)
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       throw new Error(`summary model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 200) : ''}`)
     }
-    const payload = (await res.json().catch(() => null)) as { content?: { type?: string; text?: string }[]; model?: string } | null
-    const text = Array.isArray(payload?.content)
-      ? payload.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string).join('\n').trim()
+    const payloadJson = (await res.json().catch(() => null)) as { content?: { type?: string; text?: string }[]; model?: string } | null
+    const text = Array.isArray(payloadJson?.content)
+      ? payloadJson.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string).join('\n').trim()
       : ''
     if (!text) throw new Error('anthropic summary response contained no text')
-    return { text, model: typeof payload?.model === 'string' && payload.model ? payload.model : this.model }
+    return { text, model: typeof payloadJson?.model === 'string' && payloadJson.model ? payloadJson.model : this.model }
   }
 
   private async completeOpenAi(systemPrompt: string, userPrompt: string, maxTokens: number): Promise<{ text: string; model: string }> {
-    const chatRes = await this.postOpenAi(`${this.baseUrl}/chat/completions`, {
+    let chatRes = await this.postOpenAi(`${this.baseUrl}/chat/completions`, {
       model: this.model,
       messages: [
         { role: 'system', content: systemPrompt },
@@ -581,6 +589,22 @@ export class GatewaySummaryClient {
       temperature: 0.1,
       max_tokens: maxTokens,
     })
+
+    if (chatRes.status === 400) {
+      const errBody = await chatRes.text().catch(() => '')
+      if (/max_completion_tokens|max_tokens|temperature/i.test(errBody)) {
+        chatRes = await this.postOpenAi(`${this.baseUrl}/chat/completions`, {
+          model: this.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          max_completion_tokens: maxTokens,
+        })
+      } else {
+        throw new Error(`summary model HTTP 400${errBody ? ': ' + errBody.slice(0, 200) : ''}`)
+      }
+    }
 
     if (chatRes.status === 404 || chatRes.status === 405 || chatRes.status === 501) {
       // Fallback for Responses-API-only OpenAI gateways (matching desktop setup.cjs /responses check).

@@ -43,9 +43,9 @@ function useLiveList<R, T>(
   name: string,
   path: string,
   pick: (r: R) => T[],
-  opts: { persist?: boolean; skipRefreshOnCursorReplay?: boolean } = {},
+  opts: { persist?: boolean; skipRefreshOnCursorReplay?: boolean; staggerMs?: number } = {},
 ): LiveList<T> {
-  const { persist = false, skipRefreshOnCursorReplay = false } = opts
+  const { persist = false, skipRefreshOnCursorReplay = true, staggerMs = 0 } = opts
   const hub = useHub(); const on = hub !== null
   const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist, enabled: on })
   useInterval(() => {
@@ -56,21 +56,31 @@ function useLiveList<R, T>(
     if (!on) return
     const stream = clientStream()
     let prev = stream.state
+    let staggerTimer: number | null = null
+    const scheduleStaggered = (coalesceMs: number) => {
+      if (staggerMs <= 0) { void c.refresh({ coalesceMs }); return }
+      if (staggerTimer !== null) return
+      const jitter = Math.floor(Math.random() * 250)
+      staggerTimer = window.setTimeout(() => {
+        staggerTimer = null
+        void c.refresh({ coalesceMs })
+      }, staggerMs + jitter)
+    }
     const offState = stream.onState((st) => {
       if (st === 'live' && prev !== 'live') {
-        // When SSE reconnected with a valid replay cursor (`?after=`), the hub already streams all missed
-        // session meta/event deltas directly into the cache via `liveIngest`: avoid a redundant full-list poll.
-        if (!(skipRefreshOnCursorReplay && stream.lastConnectUsedCursor)) {
-          void c.refresh({ coalesceMs: 1_500 })
+        // When SSE reconnected with a valid replay cursor (`?after=`) across a short disconnect, the hub already
+        // streamed all missed presence/meta/event/project/inbox frames: skip the redundant REST thundering herd.
+        if (!(skipRefreshOnCursorReplay && !stream.shouldReconcileRest())) {
+          scheduleStaggered(1_500)
         }
       }
       prev = st
     })
-    const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 0 }) })
+    const offReset = stream.subscribeReset(() => { scheduleStaggered(0) })
     const onForeground = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       if (skipRefreshOnCursorReplay && stream.cursor && stream.state !== 'offline') return
-      void c.refresh({ coalesceMs: 0 })
+      scheduleStaggered(0)
     }
     const onVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') onForeground()
@@ -82,17 +92,18 @@ function useLiveList<R, T>(
       offState()
       offReset()
       offNative()
+      if (staggerTimer !== null) window.clearTimeout(staggerTimer)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
       if (typeof window !== 'undefined') window.removeEventListener('pageshow', onForeground)
     }
-  }, [on, c.refresh, skipRefreshOnCursorReplay])
+  }, [on, c.refresh, skipRefreshOnCursorReplay, staggerMs])
   const refresh = useCallback((o?: { coalesceMs?: number }) => c.refresh(o), [c.refresh])
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
 }
 
 /** Devices incl. revoked ones are filtered out (the hub keeps them for audit). Refreshes immediately on SSE `device_presence`. */
 export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
-  const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices)
+  const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices, { staggerMs: 100 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -102,7 +113,7 @@ export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
   return { ...l, data, raw: l.data }
 }
 export function useLiveAgents(): LiveList<Agent> {
-  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents)
+  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents, { staggerMs: 250 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -332,7 +343,7 @@ export function useLiveSessions(): LiveList<Session> {
   return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
 }
 export function useLiveTasks(): LiveList<MappedTask> {
-  const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r))
+  const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r), { staggerMs: 1_400 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -349,7 +360,7 @@ export function useLiveTasks(): LiveList<MappedTask> {
 }
 /** Home/settings show the same real metadata as the Sources page; no connector simulations. */
 export function useLiveSources(): LiveList<Source> {
-  const l = useLiveList<{ sources: InfoSource[] }, InfoSource>('sources', '/api/v1/sources', (r) => r.sources)
+  const l = useLiveList<{ sources: InfoSource[] }, InfoSource>('sources', '/api/v1/sources', (r) => r.sources, { staggerMs: 1_800 })
   return { ...l, data: useMemo(() => l.data.map((s): Source => ({
     id: s.id, name: s.name, kind: 'protocol',
     state: s.state === 'fresh' ? 'ok' : s.state === 'error' ? 'error' : s.state === 'paused' ? 'off' : 'quiet',
@@ -368,7 +379,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
   if (includeStats) qs.set('include_stats', 'true')
   const query = qs.toString()
   const path = query ? `/api/v1/projects?${query}` : '/api/v1/projects'
-  const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r))
+  const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r), { staggerMs: 400 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -425,7 +436,11 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
       due = window.setTimeout(() => { due = null; void c.refresh({ coalesceMs: 1_500 }) }, 220)
     }
     const offState = stream.onState((st) => {
-      if (st === 'live' && prev !== 'live') void c.refresh({ coalesceMs: 2_500 })
+      if (st === 'live' && prev !== 'live' && stream.shouldReconcileRest()) {
+        if (due === null) {
+          due = window.setTimeout(() => { due = null; void c.refresh({ coalesceMs: 2_500 }) }, 600)
+        }
+      }
       prev = st
     })
     const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
@@ -603,16 +618,36 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   }, [hk, id, pendingOpen])
 
   // The connection state is the tab-wide mux state: switching sessions must never change it.
+  // Short (<8s) background reconnects stay silent as `live` so brief blips feel like subtle latency rather than disconnects.
   useEffect(() => {
     if (!streaming) return
     const cs = clientStream()
-    setConn(connOf(cs.state)); setLastLiveAt(cs.liveAt)
-    return cs.onState((st, info) => {
-      setConn(connOf(st))
+    let revealTimer: number | null = null
+    const syncDisplay = (st: ClientStreamState) => {
+      if (revealTimer !== null) { window.clearTimeout(revealTimer); revealTimer = null }
+      const shown = cs.displayState ?? cs.state
+      setConn(connOf(shown))
+      if (st === 'reconnecting' && shown === 'live' && cs.disconnectedSince !== null && cs.disconnectedSince !== undefined) {
+        const silentMs = cs.silentReconnectMs ?? 8_000
+        const waitMs = Math.max(100, silentMs - (Date.now() - cs.disconnectedSince) + 50)
+        revealTimer = window.setTimeout(() => {
+          revealTimer = null
+          setConn(connOf(cs.displayState ?? cs.state))
+        }, waitMs)
+      }
+    }
+    syncDisplay(cs.state)
+    setLastLiveAt(cs.liveAt)
+    const off = cs.onState((st, info) => {
+      syncDisplay(st)
       setLastLiveAt(info.liveAt ?? null)
-      if (info.error) setError(info.error)
+      if (info.error && (st === 'offline' || st === 'auth')) setError(info.error)
       else if (st === 'live') setError(null)
     })
+    return () => {
+      off()
+      if (revealTimer !== null) window.clearTimeout(revealTimer)
+    }
   }, [streaming, hk])
 
   // Stall/watchdog: while a session is marked running, poll a lightweight snapshot if either:
@@ -656,7 +691,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       clientMessageId: `cm_${inputId}`,
       origin: { kind: 'user' },
       ...(attachments?.length ? { attachments } : {}),
-    })
+    }, { idempotentRetry: true, retries: 2 })
   }, [id])
   const ask = useCallback(async (question: string, mode: 'auto' | 'fork' | 'snapshot' | 'digest' = 'auto') => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
@@ -767,7 +802,11 @@ export type { ConnState }
  */
 export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; projectId?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string; planMode?: boolean; modeId?: string }): Promise<Session> {
   const agentId = wireAgentId(o.deviceId, o.agentId)
-  const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' }, { timeoutMs: 25_000 })
+  const r = await hubClient.post<{ session: SessionMeta }>(
+    '/api/v1/sessions',
+    { ...o, agentId, mode: 'new' },
+    { timeoutMs: 25_000, idempotentRetry: o.sessionId ? true : 'safe_status_only', retries: 2 },
+  )
   const hub = getHub()
   if (hub) {
     const hk = hubKey(hub)

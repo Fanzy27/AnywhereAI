@@ -2615,6 +2615,12 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   border-radius: var(--r-pill);
   font-size: var(--fs-sm);
 }
+.setup-modal-card.is-quick-api {
+  width: min(580px, 100%);
+}
+.model-picker.is-compact .model-picker-list {
+  max-height: 200px;
+}
 .quick-api-presets {
   display: flex;
   flex-wrap: wrap;

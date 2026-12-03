@@ -36,6 +36,26 @@ try {
   })
   if(core) { await core.stop(); core=null }
  }
+ await check('AA_VAULT fresh boot: checkServer ignores system bootstrap docs & initializes starter pack cleanly', async () => {
+  const log = createRootLogger({ level: 'silent' }), token = 'aa-admin-' + randomBytes(24).toString('base64url')
+  const url = await createDatabase(pg.url, 'first_with_vault')
+  core = await bootCore(loadConfig({ AA_DATA_DIR: join(root, 'vault-data'), AA_VAULT: join(root, 'vault-md'), AA_ADMIN_TOKEN: token, AA_PORT: '0', AA_LOG_LEVEL: 'silent' }), log, new Db(url, log), { tokenizer: false })
+  const cfg = { url: 'http://127.0.0.1:' + core.app.server.address().port, token }
+  const rawCount = (await core.db.query('SELECT COUNT(*)::int AS n FROM documents')).rows[0].n
+  assert.ok(rawCount >= 4, 'bootCore with AA_VAULT auto-creates memory + bots/* docs; got ' + rawCount)
+  const probe = await S.checkServer(cfg)
+  assert.equal(probe.documents, 0, 'fresh AA_VAULT server should report 0 existing user/workspace docs')
+  const r = await S.initializeDocuments(cfg, 'general', 'zh', ['project','daily','note','tasks','paper','person'])
+  assert.equal(r.existing, false)
+  assert.ok(r.documents.find(d => d.path === 'system/home'))
+  assert.ok(r.documents.find(d => d.path === 'system/nav'))
+  assert.ok(r.documents.find(d => d.path === 'AGENTS.md'))
+  const afterProbe = await S.checkServer(cfg)
+  assert.ok(afterProbe.documents >= 6, 'after starter pack init, checkServer reports existing workspace docs')
+  const second = await S.initializeDocuments(cfg, 'general', 'zh', ['project','daily','note','tasks','paper','person'])
+  assert.equal(second.existing, true)
+  await core.stop(); core = null
+ })
  await check('read token rejected; invalid token rejected; no documents changed by connection probe', async () => {
   const log = createRootLogger({ level:'silent' }), token = 'aa-admin-' + randomBytes(24).toString('base64url')
   core = await bootCore(loadConfig({ AA_DATA_DIR: root, AA_ADMIN_TOKEN: token, AA_PORT:'0', AA_LOG_LEVEL:'silent' }), log, new Db(await createDatabase(pg.url,'first_permissions'),log), { tokenizer:false })

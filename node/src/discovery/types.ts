@@ -25,4 +25,6 @@ export interface ScanOptions {
   modifiedSince?: number
   /** Cap on files visited. */
   maxFiles?: number
+  /** Whether to include subagent/sidechain transcripts in the result (default true). */
+  includeSubagents?: boolean
 }

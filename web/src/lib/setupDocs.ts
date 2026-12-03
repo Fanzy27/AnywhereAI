@@ -1,9 +1,31 @@
 /** First-run document initialization. Own work: reuses starter packs and the single HTTP commit pipeline. */
 import { packDocs, packById, type PackId, type ResetPlan } from './presets'
 import { MEMORY_PATH, renderMemorySeedDoc } from '../../../packages/docs/src/docSchemas.ts'
+import { BOT_GUIDE_PATH, BOT_ORG_PATH, CHIEF_MEMORY_PATH } from '../../../packages/docs/src/botOrg.ts'
 import { HubClient, ApiError, errorFromResponse } from './api/client'
 import { getHub } from './api/hub'
 import { UI_SESSION, createHttpBackend, type RemoteDoc, type PathIssues } from './api/docBackend'
+
+const BOT_RUNTIME_DOC_RE = /^bots\/[^/]+\/(memory|profile)$/
+
+/**
+ * True for runtime metadata documents that `bootCore` (`MemoryAtlasMaintainer` & `BotOrgService`)
+ * auto-creates under `session === 'system'` whenever `AA_VAULT` is configured, before the user
+ * chooses a starter pack or adds any documents of their own.
+ *
+ * If a human or agent edits any of these files (`session !== 'system'`), it is treated as an
+ * existing workspace document and preserved.
+ */
+export function isSystemBootstrapDoc(doc: { path: string; session?: string }): boolean {
+  if (doc.session !== 'system') return false
+  return (
+    doc.path === MEMORY_PATH
+    || doc.path === BOT_GUIDE_PATH
+    || doc.path === BOT_ORG_PATH
+    || doc.path === CHIEF_MEMORY_PATH
+    || BOT_RUNTIME_DOC_RE.test(doc.path)
+  )
+}
 
 export interface SetupDocsResult { created: number; preserved: number; documents: RemoteDoc[] }
 export class SetupDocsError extends ApiError {
@@ -95,9 +117,9 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
 export async function initializeSetupDocs(pack: PackId, lang: 'zh' | 'en', client = new HubClient({ hub: getHub }), now = new Date(), selectedTypes?: readonly string[]): Promise<SetupDocsResult> {
   const backend = createHttpBackend(client)
   const existing = await backend.list()
-  const have = new Set(existing.map(d => d.path))
+  const existingByPath = new Map(existing.map(d => [d.path, d]))
   const wanted = setupDocuments(pack, lang, now, selectedTypes)
-  const missing = wanted.filter(d => !have.has(d.path))
+  const missing = wanted.filter(d => !existingByPath.has(d.path))
   let created = 0
   if (missing.length) {
     const input = { session: UI_SESSION, lang, description: 'User confirmed first-run starter pack', writes: missing.map(d => ({ path: d.path, body: d.body, base_revision: 0 })) }
@@ -124,7 +146,11 @@ export async function initializeSetupDocs(pack: PackId, lang: 'zh' | 'en', clien
     if (!remote) throw new SetupDocsError('E_DOC_NOT_FOUND')
     documents.push(remote)
   }
-  return { created, preserved: wanted.length - missing.length, documents }
+  const preserved = wanted.filter(d => {
+    const cur = existingByPath.get(d.path)
+    return cur !== undefined && !isSystemBootstrapDoc(cur)
+  }).length
+  return { created, preserved, documents }
 }
 
 export interface LivePackApplyResult {

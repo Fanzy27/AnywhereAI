@@ -24,6 +24,10 @@ export const ConfigSchema = z.object({
   AA_CATCHUP_MAX_EVENTS: int(50_000, 100, 5_000_000),
   AA_COALESCE_MS: int(33, 0, 1_000),
   AA_STREAM_MAX_BACKLOG: int(1_048_576, 1_024, 268_435_456),
+  /** grace period (ms) before an unexpected device WS disconnect is broadcast as offline */
+  AA_DEVICE_OFFLINE_GRACE_MS: int(10_000, 0, 60_000),
+  /** max raw replay frames per SSE reconnect before falling back to a single `reset` snapshot */
+  AA_SSE_REPLAY_MAX_FRAMES: int(2_000, 100, 50_000),
   AA_REST_RATE_PER_MIN: int(600, 10, 100_000),
   /** document writes (commit / revert / approvals / mark-read) per principal per minute */
   AA_DOC_WRITES_PER_MIN: int(120, 1, 100_000),
@@ -102,8 +106,10 @@ export const ConfigSchema = z.object({
   AA_SOURCE_SECRET_KEY: z.string().min(16).max(512).optional(),
   /** Auto-start configured cloud source connectors on Core boot. */
   AA_CONNECTORS_AUTOSTART: bool.default(true),
-  /** Optional public base URL for OAuth redirect URIs (defaults to request Host / X-Forwarded-Proto). */
+  /** Optional public base URL for OAuth redirect URIs and pairing cards (defaults to request Host / X-Forwarded-Proto). */
   AA_PUBLIC_URL: z.string().url().max(300).optional(),
+  /** Optional advertised base URL written by install-server.sh (e.g. intranet HTTP or public HTTPS) for pairing cards. */
+  AA_ADVERTISE_URL: z.string().url().max(300).optional(),
   /** Optional pre-configured OAuth2 app credentials (admins can also configure these in the UI). */
   AA_OAUTH_GOOGLE_CLIENT_ID: z.string().min(1).max(300).optional(),
   AA_OAUTH_GOOGLE_CLIENT_SECRET: z.string().min(1).max(500).optional(),

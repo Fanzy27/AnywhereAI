@@ -8,7 +8,8 @@
  */
 import { clientStream, type ClientFrame, type ClientStreamState } from '../../lib/api/clientStream'
 import { getHub, hubKey, onHubChange } from '../../lib/api/hub'
-import { refreshOpenSessions, storeApplyFrame, storeClear, storeMarkAllStale } from './sessionStore'
+import type { SessionEvent, SessionMeta } from '../../lib/api/protocol'
+import { refreshOpenSessions, storeApplyEventBatch, storeApplyFrame, storeClear, storeMarkAllStale } from './sessionStore'
 import { patchCachedSessionLifecycle, patchCachedSessionMeta } from './useLive'
 import { docSync } from './docSync'
 
@@ -16,23 +17,101 @@ let installed = false
 let lastState: ClientStreamState = 'idle'
 let unsubs: (() => void)[] = []
 
+/** Per-session event batch coalesced across a single microtask/tick (eliminates N array copies during SSE replay bursts). */
+const pendingEvents = new Map<string, { hk: string; sid: string; events: SessionEvent[] }>()
+let eventFlushScheduled = false
+
+/** Coalesce noisy session-list meta updates (120ms) so high-frequency bursts don't re-render the sidebar on every frame. */
+const pendingMeta = new Map<string, { hk: string; meta: SessionMeta }>()
+const pendingLifecycle = new Map<string, { hk: string; event: SessionEvent }>()
+let listPatchTimer: ReturnType<typeof setTimeout> | null = null
+
+function flushSessionEvents(key: string): void {
+  const bucket = pendingEvents.get(key)
+  if (!bucket) return
+  pendingEvents.delete(key)
+  storeApplyEventBatch(bucket.hk, bucket.sid, bucket.events)
+}
+
+function flushAllEvents(): void {
+  eventFlushScheduled = false
+  if (pendingEvents.size === 0) return
+  const entries = [...pendingEvents.values()]
+  pendingEvents.clear()
+  for (const bucket of entries) {
+    storeApplyEventBatch(bucket.hk, bucket.sid, bucket.events)
+  }
+}
+
+function flushListPatches(): void {
+  if (listPatchTimer !== null) {
+    clearTimeout(listPatchTimer)
+    listPatchTimer = null
+  }
+  if (pendingMeta.size > 0) {
+    const metas = [...pendingMeta.values()]
+    pendingMeta.clear()
+    for (const item of metas) patchCachedSessionMeta(item.hk, item.meta)
+  }
+  if (pendingLifecycle.size > 0) {
+    const events = [...pendingLifecycle.values()]
+    pendingLifecycle.clear()
+    for (const item of events) patchCachedSessionLifecycle(item.hk, item.event)
+  }
+}
+
+function scheduleListPatchFlush(): void {
+  if (listPatchTimer !== null) return
+  listPatchTimer = setTimeout(flushListPatches, 120)
+  ;(listPatchTimer as unknown as { unref?: () => void }).unref?.()
+}
+
+function clearPendingBuffers(): void {
+  pendingEvents.clear()
+  eventFlushScheduled = false
+  pendingMeta.clear()
+  pendingLifecycle.clear()
+  if (listPatchTimer !== null) {
+    clearTimeout(listPatchTimer)
+    listPatchTimer = null
+  }
+}
+
 function onFrame(frame: ClientFrame): void {
   const hub = getHub()
   if (!hub) return
   const hk = hubKey(hub)
   const { sessionId, msg } = frame
-  if (msg.type === 'event' && msg.event.kind === 'doc_written') {
-    // Document receipts are useful for every session, not just the one on screen (kept from the per-session stream).
-    const e = msg.event
-    void docSync.receiveWrite(e.path, e.revision, e.changesetId)
+  const bucketKey = `${hk}\u0000${sessionId}`
+  if (msg.type === 'event') {
+    if (msg.event.kind === 'doc_written') {
+      // Document receipts are useful for every session, not just the one on screen (kept from the per-session stream).
+      const e = msg.event
+      void docSync.receiveWrite(e.path, e.revision, e.changesetId)
+    }
+    let bucket = pendingEvents.get(bucketKey)
+    if (!bucket) {
+      bucket = { hk, sid: sessionId, events: [] }
+      pendingEvents.set(bucketKey, bucket)
+    }
+    bucket.events.push(msg.event)
+    if (!eventFlushScheduled) {
+      eventFlushScheduled = true
+      queueMicrotask(flushAllEvents)
+    }
+    const k = msg.event.kind
+    if (k === 'turn_started' || k === 'turn_ended' || k === 'exited' || k === 'app_request' || k === 'app_resolved') {
+      pendingLifecycle.set(bucketKey, { hk, event: msg.event })
+      scheduleListPatchFlush()
+    }
+    return
   }
+  // Barrier frame (`meta` / `queue` / `reset`): flush any queued events for this session first to preserve strict ordering.
+  flushSessionEvents(bucketKey)
   storeApplyFrame(hk, sessionId, msg)
-  // Keep the global sessions list cache live on EVERY tab (Home / Inbox / Docs / Chat) and during background-resume
-  // SSE delta replay, even before the user navigates back into the Chat page.
   if (msg.type === 'meta') {
-    patchCachedSessionMeta(hk, msg.session)
-  } else if (msg.type === 'event') {
-    patchCachedSessionLifecycle(hk, msg.event)
+    pendingMeta.set(bucketKey, { hk, meta: msg.session })
+    scheduleListPatchFlush()
   }
 }
 
@@ -57,6 +136,8 @@ export function installLiveIngest(): void {
       lastState = state
     }),
     stream.subscribeReset(() => {
+      flushAllEvents()
+      flushListPatches()
       const hub = getHub()
       if (!hub) return
       const hk = hubKey(hub)
@@ -64,6 +145,7 @@ export function installLiveIngest(): void {
       refreshOpenSessions(hk)
     }),
     onHubChange(() => {
+      clearPendingBuffers()
       storeClear()                 // never paint another account's sessions
       lastState = 'idle'
     }),
@@ -77,5 +159,6 @@ export function uninstallLiveIngest(): void {
   unsubs = []
   installed = false
   lastState = 'idle'
+  clearPendingBuffers()
   storeClear()
 }

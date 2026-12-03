@@ -33,7 +33,20 @@ export interface ClientOptions {
   retries?: number
   timeoutMs?: number
 }
-export interface ReqOptions { query?: Record<string, string | number | boolean | undefined>; body?: unknown; signal?: AbortSignal; retries?: number; timeoutMs?: number; auth?: boolean }
+export interface ReqOptions {
+  query?: Record<string, string | number | boolean | undefined>
+  body?: unknown
+  signal?: AbortSignal
+  retries?: number
+  timeoutMs?: number
+  auth?: boolean
+  /**
+   * Opt-in retry for write requests carrying a server-enforced idempotency key (e.g. `clientMessageId`, `sessionId`, `idempotencyKey`).
+   * - `true`: retry transient gateway/device statuses (`502`/`503`/`504`/`E_DEVICE_OFFLINE`) and pre-response transport drops.
+   * - `'safe_status_only'`: retry only explicit unexecuted upstream statuses (`502`/`503`/`504`/`E_DEVICE_OFFLINE`).
+   */
+  idempotentRetry?: boolean | 'safe_status_only'
+}
 export interface RawResponse { status: number; ok: boolean; json: unknown }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
@@ -78,7 +91,8 @@ export class HubClient {
     const sleep = this.o.sleep ?? defaultSleep
     const random = this.o.random ?? Math.random
     const idempotent = method === 'GET'
-    const maxAttempts = 1 + (idempotent ? (o.retries ?? this.o.retries) : 0)
+    const idempotentWrite = o.idempotentRetry === true || o.idempotentRetry === 'safe_status_only'
+    const maxAttempts = 1 + (idempotent || idempotentWrite ? (o.retries ?? this.o.retries) : 0)
     let last: ApiError | undefined
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
@@ -97,9 +111,16 @@ export class HubClient {
         let json: unknown = null
         const text = await res.text()
         if (text) { try { json = JSON.parse(text) } catch { json = null } }
-        const retryable = idempotent && (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
+        const errCode = isObj(json) && isObj(json.error) && typeof json.error.code === 'string' ? json.error.code : undefined
+        const retryable = idempotent
+          ? (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
+          : (idempotentWrite && (res.status === 502 || res.status === 503 || res.status === 504 || errCode === 'E_DEVICE_OFFLINE'))
         if (retryable && attempt + 1 < maxAttempts) {
-          const wait = res.status === 429 && isObj(json) && isObj(json.error) && isObj(json.error.details) && typeof json.error.details.retryAfterMs === 'number' ? Math.min(5_000, json.error.details.retryAfterMs) : backoffMs(attempt, random)
+          const wait = res.status === 429 && isObj(json) && isObj(json.error) && isObj(json.error.details) && typeof json.error.details.retryAfterMs === 'number'
+            ? Math.min(5_000, json.error.details.retryAfterMs)
+            : idempotentWrite
+              ? (attempt === 0 ? 600 : 1_500)
+              : backoffMs(attempt, random)
           await sleep(wait); continue
         }
         return { status: res.status, ok: res.ok, json }
@@ -107,7 +128,11 @@ export class HubClient {
         if (isApiError(e)) throw e
         if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
         last = timedOut ? new ApiError('E_TIMEOUT', 'request timed out') : idempotent ? new ApiError('E_NETWORK', 'hub unreachable') : new ApiError('E_OUTCOME_UNKNOWN', 'connection lost; the request may or may not have been applied')
-        if (idempotent && attempt + 1 < maxAttempts) { await sleep(backoffMs(attempt, random)); continue }
+        const retryTransport = idempotent || (o.idempotentRetry === true && !timedOut)
+        if (retryTransport && attempt + 1 < maxAttempts) {
+          await sleep(o.idempotentRetry === true ? (attempt === 0 ? 600 : 1_500) : backoffMs(attempt, random))
+          continue
+        }
         throw last
       } finally { clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort) }
     }

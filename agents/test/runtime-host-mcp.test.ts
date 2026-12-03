@@ -216,6 +216,20 @@ describe('createHostMcpSyncController (dynamic per-Super-Agent mounting, hot-syn
       await ctrl.reconcileStateBots(botsMap)
       assert.equal(betaAgent.tools.size, 0)
       assert.ok(chiefAgent.tools.has('mcp__chiefhttp__http_echo'))
+
+      // Local Edition declares Chief with agent id 'dsh': handleSync and syncBot must reconcile Chief under 'dsh' too
+      const dshSync = await ctrl.handleSync({
+        revision: 'boot1-5',
+        agents: {
+          dsh: [
+            { serverId: 's_http', slug: 'localhttp', name: 'Local Chief HTTP', transport: 'streamable-http', url: httpSrv.url },
+          ],
+        },
+      })
+      assert.equal(dshSync.applied, true)
+      assert.ok(chiefAgent.tools.has('mcp__localhttp__http_echo'), 'Local Edition chief id "dsh" must mount onto Chief agent')
+      await ctrl.syncBot(chief, chiefAgent)
+      assert.ok(chiefAgent.tools.has('mcp__localhttp__http_echo'), 'syncBot for Chief must keep mounts keyed by "dsh"')
     } finally {
       await ctrl.close()
       await sse.close()

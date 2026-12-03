@@ -179,7 +179,9 @@ test('inbox parseInbox preserves allowOther=true and DecisionPanel renders Other
 
 test('chat collapsed PendingDecisions stays inside .chat-bottom-dock and fade seam stays compact', () => {
   const chatTsx = readFileSync(join(webDir, 'src/pages/chat/index.tsx'), 'utf8')
-  const pendingBlock = chatTsx.slice(chatTsx.indexOf('{pending.length > 0 ? ('), chatTsx.indexOf(': roReason && !running ? ('))
+  const startIdx = chatTsx.indexOf('{pending.length > 0 ? (')
+  const endIdx = chatTsx.indexOf(') : (', startIdx)
+  const pendingBlock = chatTsx.slice(startIdx, endIdx)
   assert.ok(pendingBlock.includes('<div className="chat-bottom-dock">'), 'pending branch must wrap dock in .chat-bottom-dock')
   assert.ok(
     pendingBlock.indexOf('<div className="chat-bottom-dock">') < pendingBlock.indexOf('<PendingDecisions'),

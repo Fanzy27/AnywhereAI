@@ -48,6 +48,7 @@ import {
   exchangeConnectionCode,
   consumePendingConnectCode,
   subscribePendingConnectCode,
+  isLoopbackUrl,
 } from '../../lib/api/join'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
@@ -1396,7 +1397,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         onClose={() => setQuickApiOpen(false)}
         onReadyApi={(info) => {
           setModelSaved(true)
-          setModelSummary(info.model)
+          setModelSummary(info.models.length > 1 ? `${info.model} (+${info.models.length - 1})` : info.model)
           setQuickApiOpen(false)
           setSetupAgentEngine('api')
           setSetupAgentOpen(true)
@@ -1421,14 +1422,17 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
             enterSetupStage(pending.mode, pending.checked)
           }
         }}
-        onConnected={async (nextHub, nextMode) => {
+        onConnected={async (nextHub, nextMode, remoteServerUrl) => {
           try {
             const checked = await checkServer(nextHub)
             docSync.reset()
             setHub(checked.hub)
             setMode(nextMode)
             setConnection(checked)
-            patch({ version: 4, step: 3, mode: nextMode, serverUrl: checked.hub.url || '/' })
+            const persistedUrl = remoteServerUrl && !isLoopbackUrl(remoteServerUrl)
+              ? remoteServerUrl
+              : (isLoopbackUrl(checked.hub.url) ? '' : (checked.hub.url || '/'))
+            patch({ version: 4, step: 3, mode: nextMode, serverUrl: persistedUrl })
             pendingSetupTargetRef.current = { mode: nextMode, checked }
           } catch (e) {
             setError(errorCode(e))

@@ -24,6 +24,7 @@ interface Pending { method: string; sideEffects: boolean; resolve(v: unknown): v
 const hashParams = (p: unknown): string => createHash('sha256').update(JSON.stringify(p ?? null)).digest('hex')
 const SECRET_METHODS = new Set(['core.pairing.create'])
 const PRE_AUTH_FRAMES = 8
+const HEARTBEAT_MISSED_PROBE_LIMIT = 3
 export const CLOSE = { revoked: 4401, replaced: 4409, slow: 1013, shutdown: 1001, helloTimeout: 4408, heartbeat: 4410 } as const
 
 export class DeviceLink {
@@ -34,13 +35,20 @@ export class DeviceLink {
   scope: TokenScope = 'read'
   readonly connectedAt: number = Date.now()
   lastRxAt: number = Date.now()
+  /** Timestamp of the most recent valid protocol frame from the device (WS ping/pong alone never advances this). */
+  lastAppRxAt: number = Date.now()
   nodeRevision = 0
   private readonly pending = new Map<string, Pending>()
   private seq = 1
   private closed = false
+  private closeCode: number | undefined
   private frames = 0
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private helloTimer: ReturnType<typeof setTimeout> | undefined
+  private transportAlive = true
+  private transportMissedProbes = 0
+  private lastBeatTickAt = 0
+  private appProbeInFlight = false
   private readonly log: Log
   private readonly ws: WebSocket
   private readonly hub: Hub
@@ -53,8 +61,12 @@ export class DeviceLink {
   }
 
   start(): void {
+    const sock = (this.ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void; setKeepAlive?: (enable: boolean, delay?: number) => void } })._socket
+    sock?.setNoDelay?.(true)
+    sock?.setKeepAlive?.(true, 15_000)
     this.ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => this.onMessage(data, isBinary))
-    this.ws.on('pong', () => { this.lastRxAt = Date.now() })
+    this.ws.on('ping', () => { this.lastRxAt = Date.now(); this.transportAlive = true })
+    this.ws.on('pong', () => { this.lastRxAt = Date.now(); this.transportAlive = true })
     this.ws.on('close', () => this.onClose())
     this.ws.on('error', (e: Error) => { this.log.warn({ err: e.message }, 'ws error') })
     this.helloTimer = setTimeout(() => { if (!this.deviceId) this.close(CLOSE.helloTimeout, 'hello timeout') }, this.hub.cfg.AA_HELLO_TIMEOUT_MS)
@@ -65,6 +77,7 @@ export class DeviceLink {
 
   close(code: number, reason: string): void {
     if (this.closed) return
+    this.closeCode = code
     this.log.info({ code, reason }, 'closing link')
     try { this.ws.close(code, reason.slice(0, 120)) } catch { /* already closing */ }
     // make sure pending calls settle even if the peer never completes the close handshake
@@ -83,12 +96,15 @@ export class DeviceLink {
         : new ProtocolError('E_DEVICE_OFFLINE', 'connection lost', { method: p.method }))
     }
     this.pending.clear()
-    this.hub.detach(this)
+    const immediate = this.closeCode === CLOSE.revoked || this.closeCode === CLOSE.replaced || this.closeCode === CLOSE.shutdown
+    this.hub.detach(this, { immediate })
   }
 
   // ── inbound ──────────────────────────────────────────────────────────────────────────────────────────────
   private onMessage(data: WebSocket.RawData, isBinary: boolean): void {
-    this.lastRxAt = Date.now()
+    const now = Date.now()
+    this.lastRxAt = now
+    this.transportAlive = true
     if (!this.deviceId && ++this.frames > PRE_AUTH_FRAMES) { this.close(1008, 'too many frames before hello'); return }
     if (isBinary) { this.sendError('?', { code: 'E_VALIDATION', message: 'binary frames are not supported' }); return }
     const text = Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.concat(data as Buffer[]).toString('utf8')
@@ -98,6 +114,7 @@ export class DeviceLink {
       this.sendError(id, dec.error)
       return
     }
+    this.lastAppRxAt = now
     const f = dec.value
     this.log.trace({ frame: describeFrame(f) }, 'rx')
     if (f.type === 'response') this.onResponse(f)
@@ -219,6 +236,12 @@ export class DeviceLink {
         const autoImportIds: string[] = []
         for (const s of p.sessions) {
           const prev = await hub.store.getRow(s.id)
+          // Strict manual-import-only policy: `core.sessions.sync` MUST NEVER create new sessions
+          // or resurrect archived sessions. External sessions enter the Hub ONLY when the user
+          // explicitly imports them via `POST /api/v1/sessions/import`.
+          if (!prev || prev.device_id !== deviceId || prev.state === 'archived') {
+            continue
+          }
           let saved: SessionMeta
           try {
             saved = await hub.store.upsertSession(deviceId, s, leases)
@@ -234,9 +257,9 @@ export class DeviceLink {
             saved.startedBy === 'device'
             && saved.engineRef
             && saved.state !== 'archived'
+            && s.state !== 'archived'
             && (
               p.complete === false
-              || !prev
               || prev.last_seq === 0
               || prev.state === 'running'
               || prev.state === 'waiting_user'
@@ -282,7 +305,8 @@ export class DeviceLink {
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
     // A fresh connection's hello is authoritative: a restarted node starts its revision counter over.
-    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true, skipMcpSync: true })
+    // Presence is emitted by `emitDeviceOnline` after `attach()` + `sendOk`, not here (before attach, the device isn't online yet).
+    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true, skipMcpSync: true, emitPresence: false })
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) clearTimeout(this.helloTimer)
     this.hub.attach(this, who.deviceId, { emitOnline: false })
@@ -299,6 +323,12 @@ export class DeviceLink {
       const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted', { skipSessionIds: pendingOutboxSet })
       if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
     }
+    const hbStartedAt = Date.now()
+    this.transportAlive = true
+    this.transportMissedProbes = 0
+    this.lastRxAt = hbStartedAt
+    this.lastAppRxAt = hbStartedAt
+    this.lastBeatTickAt = hbStartedAt
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
     this.heartbeat.unref()
     const cursors = await this.hub.store.cursorsFor(who.deviceId)
@@ -317,8 +347,59 @@ export class DeviceLink {
   }
 
   private beat(): void {
-    if (Date.now() - this.lastRxAt > this.hub.cfg.AA_HEARTBEAT_MS * 3) { this.close(CLOSE.heartbeat, 'heartbeat timeout'); return }
+    if (this.closed) return
+    const now = Date.now()
+    const hb = this.hub.cfg.AA_HEARTBEAT_MS
+    const elapsedMs = now - this.lastBeatTickAt
+    this.lastBeatTickAt = now
+    // Guard against OS sleep / event-loop stall: never charge a peer for probes it could not receive,
+    // while preserving banked misses so a dead socket cannot hide behind stalls.
+    const stalledTick = elapsedMs < 0 || elapsedMs > hb * 1.5
+    if (this.transportAlive) {
+      this.transportAlive = false
+      this.transportMissedProbes = 0
+    } else if (!stalledTick) {
+      this.transportMissedProbes += 1
+      if (this.transportMissedProbes >= HEARTBEAT_MISSED_PROBE_LIMIT) {
+        this.close(CLOSE.heartbeat, 'heartbeat timeout')
+        return
+      }
+    }
     try { this.ws.ping() } catch { /* closing */ }
+    if (stalledTick) {
+      this.lastAppRxAt = now
+      return
+    }
+    // Layer 2 (application heartbeat): RFC 6455 pong only proves the nearest hop/socket layer.
+    // When a link has been protocol-silent for 1.5x heartbeat (30s at default 20s), send one lightweight `node.ping`
+    // so a wedged device runtime or proxy answering WS pongs is still detected and recycled.
+    const appIntervalMs = Math.round(hb * 1.5)
+    if (!this.appProbeInFlight && now - this.lastAppRxAt >= appIntervalMs) {
+      this.startAppHeartbeatProbe(now, appIntervalMs)
+    }
+  }
+
+  private startAppHeartbeatProbe(startedAt: number, timeoutMs: number): void {
+    this.appProbeInFlight = true
+    void this.call('node.ping', { t: startedAt }, timeoutMs).then(
+      () => {
+        // Response frame already updated lastAppRxAt in onMessage.
+      },
+      (err: unknown) => {
+        if (this.closed) return
+        // Only E_TIMEOUT proves an unresponsive app loop; E_UNSUPPORTED_METHOD or any other protocol reply
+        // already passed through onMessage and proved the remote runtime is alive.
+        const code = err instanceof ProtocolError ? err.code : undefined
+        if (code !== 'E_TIMEOUT') return
+        if (this.lastAppRxAt >= startedAt) return
+        // If our own process slept/stalled across the timeout window, do not misblame the peer.
+        if (Date.now() - startedAt > timeoutMs * 1.75) return
+        this.log.warn({ silentAppMs: Date.now() - this.lastAppRxAt, timeoutMs }, 'device app heartbeat timed out')
+        this.close(CLOSE.heartbeat, 'app heartbeat timeout')
+      },
+    ).finally(() => {
+      this.appProbeInFlight = false
+    })
   }
 
   // ── idempotency ──────────────────────────────────────────────────────────────────────────────────────────

@@ -143,6 +143,37 @@ describe('chief remote model config sync', () => {
       assert.equal(afterChief.status, 200)
       assert.equal(afterChief.body.configured, true)
       assert.equal(afterChief.body.chiefOnline, true)
+
+      // Updating Chief's model list invalidates the Hub's cached node.agent.catalog immediately (no 60s stale single-model list).
+      let currentCatalogModels = [{ id: 'deepseek-chat', name: 'deepseek-chat' }]
+      chiefDev.handlers.set('node.agent.catalog', () => ({
+        agentId: 'chief',
+        models: currentCatalogModels,
+        model: currentCatalogModels[0]!.id,
+        canSwitch: true,
+        source: 'runtime',
+      }))
+      const catBefore = await env.http('GET', `/api/v1/agents/chief/catalog?deviceId=${encodeURIComponent(chiefPaired.deviceId)}`, { token: ADMIN })
+      assert.equal(catBefore.status, 200)
+      assert.deepEqual(catBefore.body.catalog.models.map((m: { id: string }) => m.id), ['deepseek-chat'])
+
+      currentCatalogModels = [
+        { id: 'deepseek-chat', name: 'deepseek-chat' },
+        { id: 'deepseek-reasoner', name: 'deepseek-reasoner' },
+      ]
+      const resynced = await env.http('PUT', '/api/v1/server/chief-model', {
+        token: ADMIN,
+        body: {
+          protocol: 'openai',
+          baseUrl: 'https://api.deepseek.com/v1',
+          primaryModel: 'deepseek-chat',
+          models: ['deepseek-chat', 'deepseek-reasoner'],
+        },
+      })
+      assert.equal(resynced.status, 200)
+      const catAfter = await env.http('GET', `/api/v1/agents/chief/catalog?deviceId=${encodeURIComponent(chiefPaired.deviceId)}`, { token: ADMIN })
+      assert.equal(catAfter.status, 200)
+      assert.deepEqual(catAfter.body.catalog.models.map((m: { id: string }) => m.id), ['deepseek-chat', 'deepseek-reasoner'])
     } finally {
       laptop.close()
       chiefDev.close()

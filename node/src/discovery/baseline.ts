@@ -134,9 +134,7 @@ export class DiscoveryBaselineStore {
         const prevAgentTs = agents[item.agentId]?.addedAt ?? now
         agents[item.agentId] = { addedAt: Math.max(prevAgentTs, ts) }
         const key = baselineKey(item.agentId, item.engineRef)
-        if (ownedRefs.has(item.engineRef)) {
-          synced[key] = { lastAt: ts }
-        } else {
+        if (!ownedRefs.has(item.engineRef)) {
           ignored[key] = { lastAt: ts }
         }
       }
@@ -174,9 +172,7 @@ export class DiscoveryBaselineStore {
       if (newAgents.has(item.agentId)) {
         const curAgent = agents[item.agentId]!
         if (ts > curAgent.addedAt) curAgent.addedAt = ts
-        if (ownedRefs.has(item.engineRef)) {
-          this.state.synced[key] = { lastAt: ts }
-        } else if (!(key in this.state.synced)) {
+        if (!ownedRefs.has(item.engineRef) && !(key in this.state.synced)) {
           this.state.ignored[key] = { lastAt: ts }
         }
         dirty = true
@@ -186,11 +182,6 @@ export class DiscoveryBaselineStore {
       if (ownedRefs.has(item.engineRef)) {
         if (key in this.state.ignored) {
           delete this.state.ignored[key]
-          dirty = true
-        }
-        const prev = this.state.synced[key]
-        if (prev === undefined) {
-          this.state.synced[key] = { lastAt: ts }
           dirty = true
         }
         continue

@@ -193,6 +193,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const [setupAgentOpen, setSetupAgentOpen] = useState(false)
   const [setupEngine, setSetupEngine] = useState<'api' | 'cli'>('api')
   const [setupCliId, setSetupCliId] = useState<'claude' | 'codex'>('claude')
+  const [setupErrorContext, setSetupErrorContext] = useState<string | undefined>(undefined)
   const [manualFormOpen, setManualFormOpen] = useState(sshOnly)
 
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
@@ -349,8 +350,10 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     setAgentError('')
     setAgentNeedModel(false)
 
-    // Preferred zero-Postgres conversational Bootstrap Agent (with native in-chat secret cards)
-    if (bridge?.bootstrapStart && !errContext) {
+    // Preferred zero-Postgres conversational Bootstrap Agent (also handles SSH failure troubleshooting
+    // without falling back to legacy openAssistant/local-DSH).
+    if (bridge?.bootstrapStart) {
+      setSetupErrorContext(errContext || undefined)
       if (modelConfigured) {
         setSetupEngine('api')
         setSetupAgentOpen(true)
@@ -641,7 +644,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         mode={agentMode}
         engine={setupEngine}
         cliId={setupCliId}
-        onClose={() => setSetupAgentOpen(false)}
+        errorContext={setupErrorContext}
+        onClose={() => { setSetupAgentOpen(false); setSetupErrorContext(undefined) }}
         onConnected={async (nextHub) => {
           try {
             const checked = await checkServer(nextHub)

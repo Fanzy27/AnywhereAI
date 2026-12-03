@@ -180,10 +180,40 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   )
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0 }: {
+/**
+ * Pure draft-sync reconciler for Composer: prevents an in-flight debounced flush from rolling back
+ * newer keystrokes / IME composition when a parent or store re-render arrives before `onDraft` commits.
+ */
+export function reconcileComposerDraft(input: {
+  sessionChanged: boolean
+  propText: string
+  prevPropText: string
+  localText: string
+  pendingFlushed: string[]
+}): { nextText: string; nextPrevPropText: string; nextPendingFlushed: string[]; externalSync: boolean } {
+  const { sessionChanged, propText, prevPropText, localText, pendingFlushed } = input
+  if (sessionChanged) {
+    return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
+  }
+  if (propText === prevPropText) {
+    return { nextText: localText, nextPrevPropText: prevPropText, nextPendingFlushed: pendingFlushed, externalSync: false }
+  }
+  const echoIdx = pendingFlushed.indexOf(propText)
+  if (echoIdx >= 0) {
+    return {
+      nextText: localText,
+      nextPrevPropText: propText,
+      nextPendingFlushed: pendingFlushed.slice(echoIdx + 1),
+      externalSync: false,
+    }
+  }
+  return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
+}
+
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0 }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
-  busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
+  busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn' | 'interrupt', opts?: { mode?: 'interrupt' | 'queue'; stopAndSend?: boolean }) => void
   onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
@@ -263,7 +293,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const { attachments } = draft
   const sessionKey = sessionId ?? '__draft__'
   const [localText, setLocalText] = useState(draft.text)
-  const lastSyncedTextRef = useRef(draft.text)
+  const prevPropTextRef = useRef(draft.text)
+  const pendingFlushedTextsRef = useRef<string[]>([])
   const prevSessionKeyRef = useRef(sessionKey)
   const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dirtyTextRef = useRef(false)
@@ -281,11 +312,17 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   }
 
   // Keep localText isolated during typing so every keystroke doesn't re-render the entire ChatPage / Transcript / Sidebar.
-  // Flush any dirty text for the previous session immediately on session switch, and accept external draft resets/prefills.
-  const effectiveText = prevSessionKeyRef.current !== sessionKey
-    ? draft.text
-    : (draft.text !== lastSyncedTextRef.current ? draft.text : localText)
-  if (prevSessionKeyRef.current !== sessionKey) {
+  // Flush any dirty text for the previous session immediately on session switch, and accept genuine external draft resets/prefills
+  // WITHOUT ever rolling back active typing/IME when a stale parent prop re-renders before a local flush commits.
+  const sessionChanged = prevSessionKeyRef.current !== sessionKey
+  const reconciled = reconcileComposerDraft({
+    sessionChanged,
+    propText: draft.text,
+    prevPropText: prevPropTextRef.current,
+    localText,
+    pendingFlushed: pendingFlushedTextsRef.current,
+  })
+  if (sessionChanged) {
     if (dirtyTextRef.current) {
       const prevSnap = sessionDraftsRef.current.get(prevSessionKeyRef.current)
       if (prevSnap) prevSnap.onDraft(prevSnap.draft)
@@ -293,16 +330,20 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
     cancelPendingDraftFlush()
     prevSessionKeyRef.current = sessionKey
-    lastSyncedTextRef.current = draft.text
-    if (localText !== draft.text) setLocalText(draft.text)
-  } else if (draft.text !== lastSyncedTextRef.current) {
-    cancelPendingDraftFlush()
-    dirtyTextRef.current = false
-    lastSyncedTextRef.current = draft.text
-    if (localText !== draft.text) setLocalText(draft.text)
+    prevPropTextRef.current = reconciled.nextPrevPropText
+    pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
+    if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
+  } else {
+    prevPropTextRef.current = reconciled.nextPrevPropText
+    pendingFlushedTextsRef.current = reconciled.nextPendingFlushed
+    if (reconciled.externalSync) {
+      cancelPendingDraftFlush()
+      dirtyTextRef.current = false
+      if (localText !== reconciled.nextText) setLocalText(reconciled.nextText)
+    }
   }
 
-  const text = effectiveText
+  const text = reconciled.nextText
   const draftRef = useRef<Draft>({ text, attachments })
   draftRef.current = { text, attachments }
   sessionDraftsRef.current.set(sessionKey, { draft: draftRef.current, onDraft })
@@ -311,12 +352,21 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const uploadControllers = useRef(new Map<string, AbortController>())
   const isLiveUpload = liveUpload ?? Boolean(runtime)
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
+  const recordPendingFlush = (val: string, replace = false) => {
+    if (replace) {
+      pendingFlushedTextsRef.current = [val]
+      return
+    }
+    const list = pendingFlushedTextsRef.current
+    list.push(val)
+    if (list.length > 8) list.splice(0, list.length - 8)
+  }
   const flushDraftNow = () => {
     cancelPendingDraftFlush()
     if (!dirtyTextRef.current) return
     dirtyTextRef.current = false
     const snap = draftRef.current
-    lastSyncedTextRef.current = snap.text
+    recordPendingFlush(snap.text, false)
     sessionDraftsRef.current.set(sessionKey, { draft: snap, onDraft: onDraftRef.current })
     onDraftRef.current(snap)
   }
@@ -324,7 +374,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     cancelPendingDraftFlush()
     dirtyTextRef.current = false
     draftRef.current = nextDraft
-    lastSyncedTextRef.current = nextDraft.text
+    recordPendingFlush(nextDraft.text, true)
     setLocalText(nextDraft.text)
     sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft: onDraftRef.current })
     onDraftRef.current(nextDraft)
@@ -1101,7 +1151,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       }
     }
-    if ((!v && !attachments.length) || disabled || hasUploading || hasUploadError) return
+    if (!v && !attachments.length) return
+    if (disabled) {
+      toast(disabledReason || notes[0] || t('live.conn.offline.hint'))
+      return
+    }
+    if (hasUploading || hasUploadError) return
     releaseSentAttachments(attachments)
     if (busy) {
       onSend(v, attachments, 'after_turn', { mode: 'queue' })
@@ -1324,7 +1379,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   </>)
 
   const input = (
-<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
+<textarea ref={ta} className="chat-input" rows={1} value={text} enterKeyHint={newlineOnEnter ? 'enter' : 'send'} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
           onChange={(e) => setTextLocal(e.target.value)}
           onBlur={flushDraftNow}
           onPaste={(e) => {

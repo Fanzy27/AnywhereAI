@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld('aaNative', {
   onCapture: (cb) => sub('aa:capture', cb),
   onNavigate: (cb) => sub('aa:navigate', cb),
   onDeepLink: (cb) => sub('aa:deep-link', cb),
+  onSystemResume: (cb) => sub('aa:system-resume', cb),
   consumeDeepLink: () => ipcRenderer.invoke('aa:consume-deep-link'),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
   writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 2000000)),

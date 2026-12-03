@@ -152,6 +152,8 @@ export interface DocSyncState {
 }
 export interface DocSyncHost {
   putLocal: (path: string, body: string | undefined) => void
+  /** Optional batched mutation applied in a single React state update (avoids N full Markdown re-indexes during hydrate). */
+  putLocalBatch?: (changes: Array<{ path: string; body: string | undefined }>) => void
   setFolders?: (folders: string[]) => void
   setRedirects?: (redirects: Record<string, string>) => void
   bodyOf: (path: string) => string | undefined
@@ -224,8 +226,13 @@ export const docSync = {
     if (epoch !== libraryEpoch || !host) return 0
     const present = new Set(snapshot.docs.map(d => d.path))
     const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
-    for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision)
-    for (const path of previous) if (!present.has(path)) applyAccepted(path, undefined, revisions.get(path) ?? 0)
+    const batch: Array<{ path: string; body: string | undefined }> = []
+    for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision, undefined, batch)
+    for (const path of previous) if (!present.has(path)) applyAccepted(path, undefined, revisions.get(path) ?? 0, undefined, batch)
+    if (batch.length > 0) {
+      if (host.putLocalBatch) host.putLocalBatch(batch)
+      else for (const item of batch) host.putLocal(item.path, item.body)
+    }
     if (Array.isArray(snapshot.folders)) host.setFolders?.(snapshot.folders)
     if (snapshot.redirects && typeof snapshot.redirects === 'object') host.setRedirects?.(snapshot.redirects)
     libraryCursor = snapshot.asOfSeq
@@ -638,7 +645,13 @@ function fail(path: string, e: unknown): void {
   h.toast(h.t('live.doc.syncFail', { path, error: errText(h.t, code) }), { tone: 'danger' })
 }
 
-function applyAccepted(path: string, body: string | undefined, revision: number, changesetId?: string): void {
+function applyAccepted(
+  path: string,
+  body: string | undefined,
+  revision: number,
+  changesetId?: string,
+  batch?: Array<{ path: string; body: string | undefined }>,
+): void {
   const h = host
   if (!h || revision < (latest.get(path) ?? 0)) return
   const local = h.bodyOf(path)
@@ -662,7 +675,10 @@ function applyAccepted(path: string, body: string | undefined, revision: number,
   remember(path, body, revision)
   if (body === undefined) revisions.delete(path); else revisions.set(path, revision)
   if (changesetId) changesets.set(path, changesetId)
-  if (local !== body) h.putLocal(path, body)
+  if (local !== body) {
+    if (batch) batch.push({ path, body })
+    else h.putLocal(path, body)
+  }
   if (state.unsynced.includes(path)) {
     dropDrafts([path])
     const nextConflictErrors = { ...state.conflictErrors }

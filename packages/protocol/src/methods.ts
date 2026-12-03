@@ -127,10 +127,11 @@ export const SessionDiscoverParamsSchema = looseObject({
   agentId: Id.optional(),
   cwd: z.string().max(4_096).optional(),
   query: z.string().max(500).optional(),
-  limit: z.number().int().min(1).max(200).default(50),
+  limit: z.number().int().min(1).max(500).default(50),
 })
 export const SessionDiscoverResultSchema = looseObject({
-  sessions: z.array(ExternalSessionItemSchema).max(200),
+  sessions: z.array(ExternalSessionItemSchema).max(500),
+  total: z.number().int().min(0).optional(),
 })
 
 export const SessionImportHistoryParamsSchema = looseObject({

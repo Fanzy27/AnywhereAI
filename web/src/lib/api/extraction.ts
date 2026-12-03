@@ -1465,12 +1465,15 @@ class ExtractionStore {
     const stream = clientStream()
     let last = stream.state
     const offPush = stream.subscribeInbox(() => this.schedule())
-    // the mux has no replay: whatever happened while it was down or paused is only recoverable by refetching on reconnect
-    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    const offReset = stream.subscribeReset(() => this.schedule(1_200))
+    const offState = stream.onState((st) => {
+      if (st === 'live' && last !== 'live' && stream.shouldReconcileRest()) this.schedule(1_200)
+      last = st
+    })
     this.teardown = () => {
       window.clearInterval(poll)
       document.removeEventListener('visibilitychange', onVisible)
-      offPush(); offState()
+      offPush(); offReset(); offState()
       if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
     }
   }
@@ -1481,9 +1484,9 @@ class ExtractionStore {
     if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || (this.snap.data.confirmations?.length ?? 0) || this.snap.loading || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, error: null })
   }
 
-  private schedule(): void {
+  private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, PUSH_DEBOUNCE_MS)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
   }
 
   /** Silent refetch; overlapping requests collapse into one trailing rerun so the newest server state always wins. */
@@ -1582,10 +1585,14 @@ class CompletedInboxStore {
     const stream = clientStream()
     let last = stream.state
     const offPush = stream.subscribeInbox(() => this.schedule())
-    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    const offReset = stream.subscribeReset(() => this.schedule(1_800))
+    const offState = stream.onState((st) => {
+      if (st === 'live' && last !== 'live' && stream.shouldReconcileRest()) this.schedule(1_800)
+      last = st
+    })
     this.teardown = () => {
       document.removeEventListener('visibilitychange', onVisible)
-      offPush(); offState()
+      offPush(); offReset(); offState()
       if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
     }
   }
@@ -1596,9 +1603,9 @@ class CompletedInboxStore {
     if (this.snap.items.length || this.snap.loading || this.snap.error) this.set({ items: EMPTY_COMPLETED, loading: false, error: null })
   }
 
-  private schedule(): void {
+  private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, PUSH_DEBOUNCE_MS)
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
   }
 
   load = async (): Promise<void> => {

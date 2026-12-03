@@ -64,6 +64,8 @@ export interface SessionEntry {
   hydrated: boolean
   /** Marked stale on SSE reconnect / global reset so next switch revalidates in background without flashing a skeleton. */
   stale?: boolean
+  /** Incrementally maintained flag: true iff `events` contains any internal seq hole (keeps `schedulePersist` O(1)). */
+  hasSeqGap: boolean
   /** Stable on-disk cache namespace (hub origin, token-free; survives reloads). */
   space: string
 }
@@ -257,6 +259,7 @@ export function openSessions(hub: string): string[] { return [...(open.get(hub) 
 /* ---------------- projection + incremental fold ---------------- */
 
 function project(entry: SessionEntry): void {
+  entry.hasSeqGap = findSeqGaps(entry.events).length > 0
   if (!proto) { void protocol().then(() => { project(entry); notify(entry.hub, entry.id) }); return }
   entry.tl = projectAll(proto, entry.events)
   entry.web = entry.tl.events
@@ -286,6 +289,12 @@ function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): bo
   if (!tailOnly || !entry.tl || !entry.folder) {
     project(entry)
   } else {
+    // Incrementally maintain `hasSeqGap` in O(incoming.length) so live deltas never scan the full history.
+    if (!entry.hasSeqGap) {
+      for (let i = prevLen; i < merged.length; i++) {
+        if (merged[i]!.seq > merged[i - 1]!.seq + 1) { entry.hasSeqGap = true; break }
+      }
+    }
     // Pure O(1) tail extension: project & fold ONLY the appended suffix
     for (let i = prevLen; i < merged.length; i++) {
       const deltas = entry.tl.pushDelta(merged[i]!)
@@ -302,7 +311,7 @@ function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): bo
 
 /** Build a contiguous cache record containing BOTH the revealed window and any already-fetched older carry/chunk events. */
 function buildCacheRecord(entry: SessionEntry): CachedSession | null {
-  if (findSeqGaps(entry.events).length > 0) return null
+  if (entry.hasSeqGap) return null
   const windowStartSeq = entry.events[0]?.seq ?? null
   let all = entry.events
   let olderHasMore = entry.hasMoreBefore
@@ -348,7 +357,7 @@ if (typeof window !== 'undefined') {
 
 function schedulePersist(entry: SessionEntry): void {
   // Never bake an internal seq hole into durable local storage: wait until `healInternalGaps` closes or trims it.
-  if (findSeqGaps(entry.events).length > 0) return
+  if (entry.hasSeqGap) return
   const key = keyOf(entry.hub, entry.id)
   const prev = persistTimers.get(key)
   if (prev !== undefined) clearTimeout(prev)
@@ -441,6 +450,7 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
       meta: null, pendingMeta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
       carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, stale: false,
+      hasSeqGap: false,
       space: stableHubKey(getHub()),
     }
     entries.set(key, entry)
@@ -579,6 +589,68 @@ export function storeError(hub: string, sid: string, error: ApiError | null): vo
 
 /* ---------------- mux frames ---------------- */
 
+function applyEventMetaPatches(entry: SessionEntry, event: SessionEvent): boolean {
+  if ((event.agentPath?.length ?? 0) !== 0) return false
+  const curMeta = entry.meta ?? entry.pendingMeta
+  if (event.kind === 'commands_updated') {
+    applyMetaPatch(entry, {
+      commands: event.commands,
+      ...(event.modes !== undefined ? { availableModes: event.modes } : {}),
+    })
+    return true
+  }
+  if (event.kind === 'mode_changed') {
+    const nextPlan = event.planMode !== undefined
+      ? event.planMode
+      : (event.modeId !== undefined ? event.modeId === 'plan' : curMeta?.planMode)
+    applyMetaPatch(
+      entry,
+      {
+        ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
+        ...(event.modeId !== undefined ? { modeId: event.modeId } : {}),
+        ...(event.permissionMode !== undefined ? { permissionMode: event.permissionMode } : {}),
+      },
+      { clearPlanModeId: true },
+    )
+    return true
+  }
+  if (event.kind === 'command_result' && (event.planMode !== undefined || event.modeId !== undefined)) {
+    const nextPlan = event.planMode !== undefined
+      ? event.planMode
+      : (event.modeId !== undefined ? event.modeId === 'plan' : curMeta?.planMode)
+    applyMetaPatch(
+      entry,
+      {
+        ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
+        ...(event.modeId !== undefined ? { modeId: event.modeId } : {}),
+      },
+      { clearPlanModeId: true },
+    )
+    return true
+  }
+  return false
+}
+
+/** Apply a batch of consecutive events for ONE session in a single array merge + projection pass. */
+export function storeApplyEventBatch(hub: string, sid: string, events: readonly SessionEvent[]): boolean {
+  if (events.length === 0) return false
+  const entry = storeGet(hub, sid)
+  if (!entry) return false
+  entry.lastFrameAt = Date.now()
+  const prevTailSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : 0
+  const changed = applyEvents(entry, events)
+  const firstIncomingSeq = events[0]!.seq
+  if (changed && ((prevTailSeq > 0 && firstIncomingSeq > prevTailSeq + 1) || entry.hasSeqGap)) {
+    void healInternalGaps(hub, sid).catch(() => undefined)
+  }
+  let metaChanged = false
+  for (let i = 0; i < events.length; i++) {
+    if (applyEventMetaPatches(entry, events[i]!)) metaChanged = true
+  }
+  if (changed || metaChanged) notify(hub, sid)
+  return changed || metaChanged
+}
+
 /** Apply one frame from the whole-shell mux to the cache (sessions we have never seen are ignored: the snapshot covers them). */
 export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boolean {
   const entry = storeGet(hub, sid)
@@ -586,55 +658,7 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
   entry.lastFrameAt = Date.now()
   switch (msg.type) {
     case 'event': {
-      const prevTailSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : 0
-      const changed = applyEvents(entry, [msg.event])
-      // If a live SSE frame jumped ahead of our cached tail (e.g. after sleep/disconnect), immediately heal the
-      // missing middle range instead of letting the gap sit permanently between old cache and live frames.
-      if (changed && prevTailSeq > 0 && msg.event.seq > prevTailSeq + 1) {
-        void healInternalGaps(hub, sid).catch(() => undefined)
-      }
-      let metaChanged = false
-      if ((msg.event.agentPath?.length ?? 0) === 0) {
-        const curMeta = entry.meta ?? entry.pendingMeta
-        if (msg.event.kind === 'commands_updated') {
-          applyMetaPatch(entry, {
-            commands: msg.event.commands,
-            ...(msg.event.modes !== undefined ? { availableModes: msg.event.modes } : {}),
-          })
-          metaChanged = true
-        } else if (msg.event.kind === 'mode_changed') {
-          const nextPlan = msg.event.planMode !== undefined
-            ? msg.event.planMode
-            : (msg.event.modeId !== undefined ? msg.event.modeId === 'plan' : curMeta?.planMode)
-          applyMetaPatch(
-            entry,
-            {
-              ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
-              ...(msg.event.modeId !== undefined ? { modeId: msg.event.modeId } : {}),
-              ...(msg.event.permissionMode !== undefined ? { permissionMode: msg.event.permissionMode } : {}),
-            },
-            { clearPlanModeId: true },
-          )
-          metaChanged = true
-        } else if (msg.event.kind === 'command_result') {
-          if (msg.event.planMode !== undefined || msg.event.modeId !== undefined) {
-            const nextPlan = msg.event.planMode !== undefined
-              ? msg.event.planMode
-              : (msg.event.modeId !== undefined ? msg.event.modeId === 'plan' : curMeta?.planMode)
-            applyMetaPatch(
-              entry,
-              {
-                ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
-                ...(msg.event.modeId !== undefined ? { modeId: msg.event.modeId } : {}),
-              },
-              { clearPlanModeId: true },
-            )
-            metaChanged = true
-          }
-        }
-      }
-      if (changed || metaChanged) notify(hub, sid)
-      return changed || metaChanged
+      return storeApplyEventBatch(hub, sid, [msg.event])
     }
     case 'meta': storeSetMeta(hub, sid, msg.session); return true
     case 'queue': storeSetQueue(hub, sid, msg.queue); return true
@@ -644,6 +668,7 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.tl = null
       entry.folder = null
       entry.transcript = EMPTY_TRANSCRIPT
+      entry.hasSeqGap = false
       if (entry.meta) {
         const nextMeta = { ...entry.meta }
         delete nextMeta.workingMode

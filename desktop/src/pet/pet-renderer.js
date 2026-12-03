@@ -116,6 +116,7 @@
     scaleFactor: 1.0,
     autoSleep: true,
     showProactivePill: true,
+    alertsSuppressed: false,
     viewMode: 'idle', // 'idle' | 'alert' | 'panel'
     panelOpen: false,
     panelSide: 'above',
@@ -291,10 +292,14 @@
     }
   }
 
+  function canShowProactiveAlerts() {
+    return winState.showProactivePill !== false && !winState.alertsSuppressed
+  }
+
   function reconcileViewMode() {
     if (isDragging || winState.viewMode === 'panel') return
     const alerts = getActiveAlerts()
-    if (winState.showProactivePill !== false && alerts.length > 0) {
+    if (canShowProactiveAlerts() && alerts.length > 0) {
       if (winState.viewMode !== 'alert') setMode('alert', false)
     } else if (winState.viewMode === 'alert') {
       setMode('idle', false)
@@ -315,7 +320,7 @@
     panelPinned = false
     syncKeepOpen()
     const alerts = getActiveAlerts()
-    if (winState.showProactivePill !== false && alerts.length > 0) {
+    if (canShowProactiveAlerts() && alerts.length > 0) {
       setMode('alert', false)
     } else {
       setMode('idle', false)
@@ -326,7 +331,7 @@
     if (alertId) dismissedAlerts.add(alertId)
     alertCursor = 0
     const remaining = getActiveAlerts()
-    if (remaining.length > 0 && winState.showProactivePill !== false) {
+    if (remaining.length > 0 && canShowProactiveAlerts()) {
       renderUI()
     } else {
       setMode('idle', false)
@@ -491,7 +496,7 @@
   function renderAlertCard() {
     const el = $('pet-alert')
     const alerts = getActiveAlerts()
-    if (winState.viewMode !== 'alert' || alerts.length === 0) {
+    if (winState.viewMode !== 'alert' || !canShowProactiveAlerts() || alerts.length === 0) {
       el.classList.add('is-hidden')
       el.classList.remove('is-drop-hover')
       el.innerHTML = ''
@@ -1789,10 +1794,15 @@
     bridge.onState((next) => {
       if (!next || typeof next !== 'object') return
       const prevMode = winState.viewMode
+      const prevSuppressed = Boolean(winState.alertsSuppressed)
       winState = { ...winState, ...next }
-      if (!isDragging && prevMode === 'panel' && winState.viewMode === 'idle') {
-        menuOpen = false
-        reconcileViewMode()
+      if (!isDragging) {
+        if (prevMode === 'panel' && winState.viewMode === 'idle') {
+          menuOpen = false
+          reconcileViewMode()
+        } else if (prevSuppressed !== Boolean(winState.alertsSuppressed)) {
+          reconcileViewMode()
+        }
       }
       renderUI()
     })

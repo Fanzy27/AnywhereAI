@@ -106,3 +106,73 @@ test('custom DeepSeek gateway maps inputModalities for dsh-llm-deepseek and pres
   const fallbackWithEnvModalities = fallbackCatalogue({ AA_MODEL_ID: 'deepseek-flash', AA_MODEL_INPUT_MODALITIES: 'text,image' })
   assert.deepEqual(fallbackWithEnvModalities.models[0].input, ['text', 'image'])
 })
+
+test('discoverProviderModels supports official Anthropic (x-api-key + pagination + display_name), Bearer fallback, and bounds huge catalogs to 64', async () => {
+  __clearProviderModelCache()
+  // 1. Official Anthropic with x-api-key + cursor pagination
+  const anthEnv = {
+    AA_MODEL_PROVIDER: 'user-configured',
+    AA_MODEL_PROTOCOL: 'anthropic-messages',
+    AA_MODEL_BASE_URL: 'https://api.anthropic.com',
+    AA_MODEL_ID: 'claude-sonnet-4-5',
+    AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY',
+    AA_MODEL_API_KEY: 'sk-ant-key',
+  }
+  const anthFound = await discoverProviderModels(anthEnv, (async (url: string, opts: { headers: Record<string, string> }) => {
+    assert.equal(opts.headers['x-api-key'], 'sk-ant-key')
+    assert.equal(opts.headers['anthropic-version'], '2023-06-01')
+    assert.equal(opts.headers.authorization, undefined)
+    if (!url.includes('after_id=')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' }],
+          has_more: true,
+          last_id: 'claude-sonnet-4-5',
+        }),
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [{ id: 'claude-opus-4-5', display_name: 'Claude Opus 4.5' }],
+        has_more: false,
+      }),
+    }
+  }) as never)
+  assert.equal(anthFound.source, 'runtime')
+  assert.deepEqual(anthFound.models.map((m: { id: string; name: string }) => [m.id, m.name]), [
+    ['claude-sonnet-4-5', 'Claude Sonnet 4.5'],
+    ['claude-opus-4-5', 'Claude Opus 4.5'],
+  ])
+
+  // 2. Bearer-only Anthropic proxy falls back to Authorization: Bearer on 401
+  __clearProviderModelCache()
+  const proxyFound = await discoverProviderModels({
+    ...anthEnv,
+    AA_MODEL_BASE_URL: 'https://proxy.example.invalid/anthropic/v1',
+  }, (async (url: string, opts: { headers: Record<string, string> }) => {
+    if (url.includes('/anthropic')) return { ok: false, status: 404, json: async () => ({}) }
+    if (!opts.headers.authorization) return { ok: false, status: 401, json: async () => ({}) }
+    return { ok: true, status: 200, json: async () => ({ data: [{ id: 'claude-sonnet-4-5' }, { id: 'claude-haiku-4-5' }] }) }
+  }) as never)
+  assert.deepEqual(proxyFound.models.map((m: { id: string }) => m.id), ['claude-sonnet-4-5', 'claude-haiku-4-5'])
+
+  // 3. Large OpenRouter catalog (> 64 models) is bounded to 64 with configured model kept first, and context_length is mapped
+  __clearProviderModelCache()
+  const many = Array.from({ length: 90 }, (_, i) => ({ id: `provider/m-${i}`, name: `M ${i}`, context_length: 128000 }))
+  many.push({ id: 'provider/configured-model', name: 'Configured', context_length: 200000 })
+  const bounded = await discoverProviderModels({
+    AA_MODEL_PROVIDER: 'user-configured',
+    AA_MODEL_PROTOCOL: 'openai-completions',
+    AA_MODEL_BASE_URL: 'https://openrouter.ai/api/v1',
+    AA_MODEL_ID: 'provider/configured-model',
+    AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY',
+    AA_MODEL_API_KEY: 'sk-or-key',
+  }, (async () => ({ ok: true, status: 200, json: async () => ({ data: many }) })) as never)
+  assert.equal(bounded.models.length, 64)
+  assert.equal(bounded.models[0].id, 'provider/configured-model')
+  assert.equal(bounded.models[0].contextWindow, 200000)
+})

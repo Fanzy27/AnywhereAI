@@ -3,7 +3,7 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
@@ -161,15 +161,20 @@ function createWindow() {
   })
 
   win.on('resize', () => saveState(false)); win.on('move', () => saveState(false)); win.on('maximize', () => saveState(true)); win.on('unmaximize', () => saveState(true))
+  // Suppress Desktop Pet proactive alert popups while the main window is focused/open in foreground.
+  win.on('focus', () => { desktopPet?.syncMainWindowFocus?.() })
+  win.on('blur', () => { desktopPet?.syncMainWindowFocus?.() })
+  win.on('show', () => { desktopPet?.syncMainWindowFocus?.() })
+  win.on('restore', () => { desktopPet?.syncMainWindowFocus?.() })
   // Keep Desktop Pet permanently pinned on top whenever the main window minimizes or hides.
-  win.on('minimize', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
-  win.on('hide', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
+  win.on('minimize', () => { desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }); setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
+  win.on('hide', () => { desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }); setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
   // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
   win.on('enter-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', true); desktopPet?.ensureOnTop?.() })
   win.on('leave-full-screen', () => { saveState(true); win.webContents.send('aa:fullscreen', false); desktopPet?.ensureOnTop?.() })
   // Close = hide to tray (the assistant keeps running); Quit from tray/menu really exits.
   win.on('close', (e) => { flushStateSync(); if (!quitting && process.platform !== 'darwin' && trayPopover?.getTray?.()) { e.preventDefault(); win.hide() } })
-  win.on('closed', () => { win = null })
+  win.on('closed', () => { win = null; desktopPet?.syncMainWindowFocus?.({ immediateUnsuppress: true }) })
 
   if (DEV) win.loadURL(DEV_URL); else win.loadURL(uiOrigin)
   return win
@@ -523,6 +528,19 @@ app.whenReady().then(async () => {
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())
   app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
+  let lastSystemWakeAt = 0
+  const dispatchSystemWake = () => {
+    const now = Date.now()
+    // Coalesce back-to-back OS wake signals (e.g. macOS/Windows firing `resume` followed immediately by `unlock-screen`).
+    if (now - lastSystemWakeAt < 500) return
+    lastSystemWakeAt = now
+    try { setup.wakeConnections?.() } catch { /* ignore */ }
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('aa:system-resume') } catch { /* ignore */ }
+    }
+  }
+  powerMonitor?.on?.('resume', dispatchSystemWake)
+  powerMonitor?.on?.('unlock-screen', dispatchSystemWake)
 })
 let stopped = false
 app.on('before-quit', e => { quitting = true; flushStateSync(); pendingSeenStore.flushSync(); prefsStore.flushSync(); if (stopped) return; e.preventDefault(); bootstrapAgent.closeAll(); trayPopover?.shutdown?.(); desktopPet?.shutdown?.(); localSpeech.shutdown(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })

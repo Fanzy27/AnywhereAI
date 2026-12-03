@@ -1,4 +1,5 @@
 /** Library-wide accepted Markdown changes. Own transport over real HTTP/SSE. */
+import { randomBytes } from 'node:crypto'
 import type {FastifyInstance,FastifyRequest} from 'fastify'
 import {z} from 'zod'
 import {ProtocolError,issuesOf,type JsonValue} from '@anywhereai/protocol'
@@ -15,17 +16,26 @@ export const DocumentSnapshotSchema=z.object({asOfSeq:z.number().int().min(0),do
 export type DocumentChange=z.infer<typeof DocumentChangeSchema>
 export type DocumentSnapshot=z.infer<typeof DocumentSnapshotSchema>
 const qSchema=z.object({after:z.coerce.number().int().min(0).default(0),limit:z.coerce.number().int().min(1).max(500).default(200)})
+const docProbeBody=z.object({streamId:z.string().min(1).max(128),nonce:z.string().min(1).max(64)})
+const ownerKeyOf=(p:Principal):string=>p.kind==='admin'?'admin':`tok:${p.tokenId}`
 const bearer=(req:FastifyRequest)=>{const h=req.headers.authorization;return typeof h==='string'&&h.toLowerCase().startsWith('bearer ')?h.slice(7).trim():undefined}
 const parse=<T extends z.ZodType>(schema:T,value:unknown):z.infer<T>=>{const result=schema.safeParse(value);if(!result.success)throw new ProtocolError('E_VALIDATION','invalid document sync request',{issues:issuesOf(result.error) as unknown as JsonValue});return result.data}
 export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>{
  const tickets=new TicketStore()
  const rest=new RateLimiter(hub.cfg.AA_REST_RATE_PER_MIN,60000)
  const streams=new Set<()=>void>()
+ const streamProbes=new Map<string,{ownerKey:string;probe:(nonce:string)=>boolean}>()
+ const streamsByDevice=new Map<string,Set<()=>void>>()
  const wakers=new Set<()=>void>()
  const folderPushers=new Set<(folders:string[])=>void>()
  const offCommit=onDocCommitted(hub.db,()=>{for(const wake of [...wakers])wake()})
  const offFolders=onFoldersChanged(hub.db,(folders)=>{for(const push of [...folderPushers])push(folders)})
- app.addHook('preClose',async()=>{offCommit();offFolders();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear()})
+ const offRevoked=hub.auth.onRevoked((deviceId)=>{
+  const set=streamsByDevice.get(deviceId)
+  if(!set)return
+  for(const close of [...set])close()
+ })
+ app.addHook('preClose',async()=>{offCommit();offFolders();offRevoked();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear();streamProbes.clear();streamsByDevice.clear()})
  const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
  const isAgent=(p:Principal):boolean=>p.kind==='token'&&(p.role==='device'||p.agent===true)
  const changes=async(after:number,limit:number,excludeSealed=false)=>{
@@ -47,6 +57,14 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  })
  app.get('/api/v1/docs/changes',async(req,reply)=>{const p=await authorize(req);reply.header('cache-control','no-store');const q=parse(qSchema,req.query);return changes(q.after,q.limit,isAgent(p))})
  app.post('/api/v1/docs/sync-ticket',async(req,reply)=>{const p=await authorize(req);reply.header('cache-control','no-store');tickets.sweep();return tickets.issue(p,'document-library')})
+ app.post('/api/v1/docs/stream/probe',async(req,reply)=>{
+  const p=await authorize(req)
+  const body=parse(docProbeBody,req.body??{})
+  reply.header('cache-control','no-store')
+  const entry=streamProbes.get(body.streamId)
+  const delivered=Boolean(entry&&entry.ownerKey===ownerKeyOf(p)&&entry.probe(body.nonce))
+  return {ok:true,delivered,serverTime:Date.now()}
+ })
  app.get('/api/v1/docs/stream',async(req,reply)=>{
   rest.hit(req.ip)
   const q=parse(z.object({ticket:z.string().min(8).max(200),after:z.coerce.number().int().min(0).default(0)}),req.query),ticket=tickets.consume(q.ticket,'document-library')
@@ -56,23 +74,33 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    if(!valid.rowCount)throw new ProtocolError('E_TOKEN_REVOKED','document stream token was revoked')
   }
   const latestSeq=await maxSeq()
+  const streamId='dsse_'+randomBytes(8).toString('hex')
+  const ownerKey=ownerKeyOf(ticket.principal)
   reply.hijack()
   req.socket?.setNoDelay?.(true)
+  req.socket?.setKeepAlive?.(true,15_000)
   req.socket?.setTimeout?.(0)
-  reply.raw.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache, no-store, no-transform','connection':'keep-alive','x-accel-buffering':'no','access-control-allow-origin':'*'})
+  reply.raw.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache, no-store, no-transform','connection':'keep-alive','x-accel-buffering':'no','access-control-allow-origin':'*','x-sse-stream-id':streamId,'access-control-expose-headers':'x-sse-stream-id'})
   reply.raw.flushHeaders?.()
-  let closed=false,cursor=q.after,busy=false,pending=false
+  let closed=false,cursor=q.after,busy=false,pending=false,lastAuthCheckAt=Date.now()
+  const tokenDeviceId=ticket.principal.kind==='token'?ticket.principal.deviceId:undefined
   const close=()=>{
    if(closed)return
    closed=true
    clearInterval(timer);clearInterval(heartbeat)
-   streams.delete(close);wakers.delete(wake);folderPushers.delete(pushFolders)
+   streams.delete(close);streamProbes.delete(streamId);wakers.delete(wake);folderPushers.delete(pushFolders)
+   if(tokenDeviceId){
+    const set=streamsByDevice.get(tokenDeviceId)
+    set?.delete(close)
+    if(set&&set.size===0)streamsByDevice.delete(tokenDeviceId)
+   }
    try{reply.raw.end()}catch{/* already ended */}
   }
   const send=(chunk:string):boolean=>{
    if(closed)return false
    try{reply.raw.write(chunk);return true}catch{close();return false}
   }
+  streamProbes.set(streamId,{ownerKey,probe:(nonce:string)=>send(`event: pong\ndata: ${JSON.stringify({nonce,serverTime:Date.now()})}\n\n`)})
   const pushFolders=(folders:string[])=>{send(`event: folders\ndata: ${JSON.stringify({folders})}\n\n`)}
   const tick=async()=>{
    if(closed)return
@@ -81,7 +109,9 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    try{
     do{
      pending=false
-     if(ticket.principal.kind==='token'){
+     const now=Date.now()
+     if(ticket.principal.kind==='token'&&now-lastAuthCheckAt>=30_000){
+      lastAuthCheckAt=now
       const valid=await hub.db.query('SELECT 1 FROM device_tokens t JOIN devices d ON d.id=t.device_id WHERE t.id=$1 AND t.revoked_at IS NULL AND d.revoked_at IS NULL',[ticket.principal.tokenId])
       if(!valid.rowCount){close();return}
      }
@@ -100,12 +130,18 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   }
   const wake=()=>{void tick()}
   // Named `event: ping` (not an SSE comment) so clients can detect a silently dead stream.
-  const timer=setInterval(wake,500),heartbeat=setInterval(()=>{send(`event: ping\ndata: ${JSON.stringify({cursor})}\n\n`)},15000)
+  // Primary delivery is event-driven via `onDocCommitted`; fallback sweep runs every 15s (was 500ms).
+  const timer=setInterval(wake,15_000),heartbeat=setInterval(()=>{send(`event: ping\ndata: ${JSON.stringify({cursor})}\n\n`)},12_000)
   timer.unref?.();heartbeat.unref?.()
   streams.add(close);wakers.add(wake);folderPushers.add(pushFolders)
+  if(tokenDeviceId){
+   let set=streamsByDevice.get(tokenDeviceId)
+   if(!set){set=new Set();streamsByDevice.set(tokenDeviceId,set)}
+   set.add(close)
+  }
   reply.raw.on('close',close)
   reply.raw.on('error',close)
-  if(!send(`event: subscribed\ndata: ${JSON.stringify({cursor,latestSeq})}\n\n`))return
+  if(!send(`event: subscribed\ndata: ${JSON.stringify({cursor,latestSeq,streamId})}\n\n`))return
   if(cursor>latestSeq){
    cursor=latestSeq
    if(!send(`event: reset\ndata: ${JSON.stringify({asOfSeq:latestSeq})}\n\n`))return

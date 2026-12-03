@@ -48,6 +48,18 @@ export interface HubLinkOptions {
   /** Test hook: extra WebSocket options. */
   wsOptions?: ConstructorParameters<typeof WebSocket>[2]
   requestTimeoutMs?: number
+  /** App-layer RPC heartbeat interval (`core.ping`) when protocol-silent. Defaults to 1.5x negotiated `heartbeatMs` (30s at 20s hb). */
+  appHeartbeatMs?: number
+  /** App-layer RPC heartbeat timeout. Defaults to 1.5x negotiated `heartbeatMs`. */
+  appHeartbeatTimeoutMs?: number
+  /** Decisive wake probe deadline (ms) on OS resume / network recovery / clock jump. Default 5_000ms. */
+  wakeProbeTimeoutMs?: number
+  /** Recent app-frame grace (ms) below which a wake probe is skipped. Default 3_000ms. */
+  wakeRecentActivityMs?: number
+  /** Hold time (ms) a connection must remain online before resetting reconnect backoff (flapping guard). Default 30_000ms. */
+  stableConnectionMs?: number
+  /** Minimum age (ms) of an in-flight `connecting` handshake before `kick()` aborts and redials it. Default 2_000ms. */
+  staleConnectMs?: number
 }
 
 interface Pending { method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
@@ -55,14 +67,32 @@ interface Settled { id: string; method: string; idempotencyKey?: string | undefi
 
 const LEDGER_MAX = 500
 const OUTBOX_BATCH_MAX_BYTES = 768 * 1024
+const TRANSPORT_MISSED_PROBE_LIMIT = 3
+const DEFAULT_WAKE_PROBE_TIMEOUT_MS = 5_000
+const DEFAULT_WAKE_RECENT_ACTIVITY_MS = 3_000
+const DEFAULT_STABLE_CONNECTION_MS = 30_000
+const DEFAULT_STALE_CONNECT_MS = 2_000
 
 export class HubLink {
   private ws: WebSocket | undefined
+  private connectingWs: WebSocket | undefined
+  private connectStartedAt = 0
+  private connectGeneration = 0
   private st: LinkState = 'idle'
   private attempt = 0
   private reconnectTimer: NodeJS.Timeout | undefined
   private hbTimer: NodeJS.Timeout | undefined
+  private probeTimer: NodeJS.Timeout | undefined
+  private stableResetTimer: NodeJS.Timeout | undefined
   private flushRetryTimer: NodeJS.Timeout | undefined
+  private lastRxAt = 0
+  private lastAppRxAt = 0
+  private lastHbTickAt = 0
+  private transportAlive = false
+  private transportMissedProbes = 0
+  private appProbeInFlight = false
+  private wakeProbeInFlight = false
+  private wakeProbeStartedAt = 0
   private flushAttempt = 0
   private nextId = 0
   private readonly pending = new Map<string, Pending>()
@@ -130,12 +160,24 @@ export class HubLink {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.connectGeneration++
     this.setState('stopped')
-    clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer); clearTimeout(this.flushRetryTimer)
+    clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer); clearTimeout(this.probeTimer); clearTimeout(this.stableResetTimer); clearTimeout(this.flushRetryTimer)
+    this.reconnectTimer = undefined
+    this.hbTimer = undefined
+    this.probeTimer = undefined
+    this.stableResetTimer = undefined
     this.flushRetryTimer = undefined
+    this.appProbeInFlight = false
+    this.wakeProbeInFlight = false
     this.flushAttempt = 0
     this.sessionStalledSince.clear()
     this.failPending(new ProtocolError('E_DEVICE_OFFLINE', 'link stopped'))
+    const pendingWs = this.connectingWs
+    this.connectingWs = undefined
+    if (pendingWs && pendingWs !== this.ws) {
+      try { pendingWs.terminate() } catch { /* ignore */ }
+    }
     const ws = this.ws
     this.ws = undefined
     if (ws && ws.readyState === WebSocket.OPEN) await new Promise<void>((r) => { ws.once('close', () => { r() }); ws.close(1000, 'bye') })
@@ -144,23 +186,184 @@ export class HubLink {
   /** Test/ops hook: drop the socket without stopping (reconnect logic takes over). */
   forceDisconnect(): void { this.ws?.terminate() }
 
-  private open(): Promise<WebSocket> {
+  /** Wake the link after sleep or network recovery: reset backoff, abort stalled handshakes, or run a decisive end-to-end probe. */
+  kick(): void {
+    if (this.stopped || this.st === 'revoked') return
+    // Wake / network return always resets the reconnect backoff ladder (failures while asleep do not prove current unreachability).
+    this.attempt = 0
+    if (this.st === 'backoff' || this.st === 'idle') {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = undefined
+      void this.connectOnce()
+      return
+    }
+    if (this.st === 'connecting') {
+      const staleMs = this.o.staleConnectMs ?? DEFAULT_STALE_CONNECT_MS
+      if (Date.now() - this.connectStartedAt >= staleMs) {
+        this.connectGeneration++
+        const stalePending = this.connectingWs
+        this.connectingWs = undefined
+        const staleWs = this.ws
+        this.ws = undefined
+        this.failPending(new ProtocolError('E_DEVICE_OFFLINE', 'aborted stalled handshake on wake'))
+        try { stalePending?.terminate() } catch { /* ignore */ }
+        if (staleWs && staleWs !== stalePending) {
+          try { staleWs.terminate() } catch { /* ignore */ }
+        }
+        void this.connectOnce()
+      }
+      return
+    }
+    if (this.st === 'online' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.runDecisiveWakeProbe(this.ws, 'wake')
+    }
+  }
+
+  private clearWakeProbe(): void {
+    clearTimeout(this.probeTimer)
+    this.probeTimer = undefined
+    this.wakeProbeInFlight = false
+  }
+
+  /**
+   * Decisive short-deadline probe on OS wake, network switch, or timer clock jump:
+   * sends BOTH a WS transport ping and an end-to-end `core.ping` RPC so proxy/NAT-answered WS pongs
+   * cannot mask a wedged or orphaned Hub connection. Any valid protocol frame settles the probe immediately.
+   */
+  private runDecisiveWakeProbe(ws: WebSocket, cause: 'wake' | 'clock_jump'): void {
+    if (this.stopped || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return
+    if (this.wakeProbeInFlight) return
+    const probeAt = Date.now()
+    const recentMs = this.o.wakeRecentActivityMs ?? DEFAULT_WAKE_RECENT_ACTIVITY_MS
+    if (cause === 'wake' && probeAt - this.lastAppRxAt < recentMs) return
+    const timeoutMs = Math.max(200, this.o.wakeProbeTimeoutMs ?? DEFAULT_WAKE_PROBE_TIMEOUT_MS)
+    this.wakeProbeInFlight = true
+    this.wakeProbeStartedAt = probeAt
+    try {
+      ws.ping()
+    } catch {
+      this.clearWakeProbe()
+      this.attempt = 0
+      ws.terminate()
+      return
+    }
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined
+      if (ws === this.ws && this.wakeProbeInFlight && this.lastAppRxAt < probeAt) {
+        this.wakeProbeInFlight = false
+        this.attempt = 0
+        this.log('warn', 'wake probe timed out; reconnecting', { cause, timeoutMs })
+        ws.terminate()
+      } else {
+        this.wakeProbeInFlight = false
+      }
+    }, timeoutMs)
+    this.probeTimer.unref()
+    void this.rawRequest(ws, 'core.ping', { t: probeAt }, undefined, timeoutMs).then(
+      () => {
+        if (ws === this.ws) this.clearWakeProbe()
+      },
+      () => {
+        if (ws !== this.ws || this.stopped || !this.wakeProbeInFlight) return
+        if (this.lastAppRxAt >= probeAt) {
+          this.clearWakeProbe()
+          return
+        }
+        this.clearWakeProbe()
+        this.attempt = 0
+        this.log('warn', 'wake probe RPC failed; reconnecting', { cause, timeoutMs })
+        ws.terminate()
+      },
+    )
+  }
+
+  private startAppHeartbeatProbe(ws: WebSocket, startedAt: number, timeoutMs: number): void {
+    this.appProbeInFlight = true
+    void this.rawRequest(ws, 'core.ping', { t: startedAt }, undefined, timeoutMs).then(
+      () => {
+        // Response frame already updated lastAppRxAt in onMessage.
+      },
+      (err: unknown) => {
+        if (ws !== this.ws || this.stopped) return
+        const code = err instanceof ProtocolError ? err.code : undefined
+        if (code !== 'E_TIMEOUT') return
+        if (this.lastAppRxAt >= startedAt) return
+        // If this process slept/stalled across the timeout window, do not misblame the hub.
+        if (Date.now() - startedAt > timeoutMs * 1.75) return
+        this.log('warn', 'app heartbeat timed out (hub unresponsive); reconnecting', {
+          silentAppMs: Date.now() - this.lastAppRxAt,
+          timeoutMs,
+        })
+        ws.terminate()
+      },
+    ).finally(() => {
+      if (ws === this.ws) this.appProbeInFlight = false
+    })
+  }
+
+  private open(trackConnecting = false): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.o.url, { maxPayload: LIMITS.maxFrameBytes, ...this.o.wsOptions })
-      ws.once('open', () => { resolve(ws) })
-      ws.once('error', (e) => { reject(e) })
+      const ws = new WebSocket(this.o.url, { maxPayload: LIMITS.maxFrameBytes, handshakeTimeout: 10_000, ...this.o.wsOptions })
+      if (trackConnecting) this.connectingWs = ws
+      let settled = false
+      const cleanup = (): void => {
+        if (trackConnecting && this.connectingWs === ws) this.connectingWs = undefined
+      }
+      ws.once('open', () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        const sock = (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void; setKeepAlive?: (enable: boolean, delay?: number) => void } })._socket
+        sock?.setNoDelay?.(true)
+        sock?.setKeepAlive?.(true, 15_000)
+        resolve(ws)
+      })
+      ws.once('error', (e) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(e)
+      })
+      ws.once('close', () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error('socket closed during connect'))
+      })
     })
   }
 
   private async connectOnce(): Promise<void> {
     const creds = this.o.store.load()
     if (creds === undefined) { this.log('warn', 'no device token: pair first'); this.setState('idle'); return }
+    const gen = ++this.connectGeneration
+    this.connectStartedAt = Date.now()
     this.setState('connecting')
     let ws: WebSocket
-    try { ws = await this.open() } catch (e) { this.log('warn', 'connect failed', { error: String((e as Error).message) }); this.scheduleReconnect(); return }
+    try {
+      ws = await this.open(true)
+    } catch (e) {
+      if (gen !== this.connectGeneration || this.stopped) return
+      this.log('warn', 'connect failed', { error: String((e as Error).message) })
+      this.scheduleReconnect()
+      return
+    }
+    if (gen !== this.connectGeneration || this.stopped) {
+      try { ws.terminate() } catch { /* ignore */ }
+      return
+    }
     this.ws = ws
+    const connectedAt = Date.now()
+    this.lastRxAt = connectedAt
+    this.lastAppRxAt = connectedAt
+    this.transportAlive = true
+    this.transportMissedProbes = 0
+    this.appProbeInFlight = false
+    this.wakeProbeInFlight = false
     this.socketIds.set(ws, ++this.nextSocketId)
     ws.on('message', (data) => { this.onMessage(ws, typeof data === 'string' ? data : (data as Buffer).toString('utf8')) })
+    ws.on('ping', () => { if (ws === this.ws) { this.lastRxAt = Date.now(); this.transportAlive = true } })
+    ws.on('pong', () => { if (ws === this.ws) { this.lastRxAt = Date.now(); this.transportAlive = true } })
     ws.on('close', () => { this.onClose(ws) })
     ws.on('error', () => { /* close follows */ })
     try {
@@ -171,18 +374,44 @@ export class HubLink {
         client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' },
         features: [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency], node,
       })
+      if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {
+        try { ws.terminate() } catch { /* ignore */ }
+        return
+      }
       const parsed = parseResult('core.hello', res)
       if (!parsed.ok) throw new ProtocolError('E_VALIDATION', 'invalid hello result')
       this.hello_ = parsed.value
     } catch (e) {
+      if (gen !== this.connectGeneration || ws !== this.ws || this.stopped) {
+        try { ws.terminate() } catch { /* ignore */ }
+        return
+      }
       const code = e instanceof ProtocolError ? e.code : undefined
       if (code === 'E_TOKEN_REVOKED' || code === 'E_UNAUTHENTICATED') { this.revoke(); ws.close(); return }
       this.log('warn', 'hello failed', { code })
       ws.terminate()
       return
     }
-    this.attempt = 0
+    const stableMs = this.o.stableConnectionMs ?? DEFAULT_STABLE_CONNECTION_MS
+    clearTimeout(this.stableResetTimer)
+    this.stableResetTimer = undefined
+    if (stableMs <= 0) {
+      this.attempt = 0
+    } else {
+      // Only reset the reconnect backoff ladder once the link holds steady, preventing tight flapping loops.
+      this.stableResetTimer = setTimeout(() => {
+        this.stableResetTimer = undefined
+        if (ws === this.ws && this.st === 'online') this.attempt = 0
+      }, stableMs)
+      this.stableResetTimer.unref()
+    }
     this.flushAttempt = 0
+    const readyAt = Date.now()
+    this.lastRxAt = readyAt
+    this.lastAppRxAt = readyAt
+    this.lastHbTickAt = readyAt
+    this.transportAlive = true
+    this.transportMissedProbes = 0
     this.notFoundAttempts.clear()
     this.internalErrors.clear()
     this.singleInternalErrors.clear()
@@ -195,12 +424,39 @@ export class HubLink {
     for (const c of this.hello_.cursors) if (c.lastSource) this.outbox.pruneToCursor(c.sessionId, c.lastSource)
     clearInterval(this.hbTimer)
     const hb = Math.max(1_000, this.hello_.heartbeatMs)
-    let missed = 0
+    const appIntervalMs = this.o.appHeartbeatMs ?? Math.round(hb * 1.5)
+    const appTimeoutMs = this.o.appHeartbeatTimeoutMs ?? Math.round(hb * 1.5)
     this.hbTimer = setInterval(() => {
       if (ws !== this.ws) return
-      if (missed >= 2) { this.log('warn', 'heartbeat lost'); ws.terminate(); return }
-      missed++
-      void this.request('core.ping', { t: Date.now() }, { timeoutMs: hb }).then(() => { missed = 0 }, () => { /* counted */ })
+      const now = Date.now()
+      const tickElapsedMs = now - this.lastHbTickAt
+      this.lastHbTickAt = now
+      // Sleep / event-loop stall detection (works even for standalone CLI nodes without Electron powerMonitor):
+      // do not blindly reap on stale timestamps or passively wait 3x hb — fire a decisive short probe immediately.
+      if (tickElapsedMs < 0 || tickElapsedMs > hb * 1.5) {
+        this.transportAlive = false
+        this.transportMissedProbes = 0
+        this.runDecisiveWakeProbe(ws, 'clock_jump')
+        return
+      }
+      // Layer 1 (transport): RFC 6455 WS ping/pong with 3-miss tolerance for transient packet loss.
+      if (this.transportAlive) {
+        this.transportAlive = false
+        this.transportMissedProbes = 0
+      } else {
+        this.transportMissedProbes += 1
+        if (this.transportMissedProbes >= TRANSPORT_MISSED_PROBE_LIMIT) {
+          this.log('warn', 'heartbeat lost', { missedProbes: this.transportMissedProbes, idleMs: now - this.lastRxAt, hb })
+          ws.terminate()
+          return
+        }
+      }
+      try { ws.ping() } catch { /* closing */ }
+      // Layer 2 (application): separate `core.ping` RPC heartbeat when protocol-silent so a proxy answering
+      // WS pongs or a wedged hub runtime is detected and recycled.
+      if (!this.appProbeInFlight && !this.wakeProbeInFlight && appIntervalMs > 0 && now - this.lastAppRxAt >= appIntervalMs) {
+        this.startAppHeartbeatProbe(ws, now, appTimeoutMs)
+      }
     }, hb)
     this.hbTimer.unref()
     void this.announceSettled(ws)
@@ -211,6 +467,11 @@ export class HubLink {
     if (ws !== this.ws) return
     this.ws = undefined
     clearInterval(this.hbTimer)
+    this.hbTimer = undefined
+    clearTimeout(this.stableResetTimer)
+    this.stableResetTimer = undefined
+    this.clearWakeProbe()
+    this.appProbeInFlight = false
     clearTimeout(this.flushRetryTimer)
     this.flushRetryTimer = undefined
     this.sessionStalledSince.clear()
@@ -222,7 +483,7 @@ export class HubLink {
   private scheduleReconnect(): void {
     if (this.stopped) return
     this.setState('backoff')
-    const d = backoffDelay(this.attempt++, { ...this.o.backoff, ...(this.o.random ? { random: this.o.random } : {}) })
+    const d = backoffDelay(this.attempt++, { baseMs: 250, capMs: 15_000, ...this.o.backoff, ...(this.o.random ? { random: this.o.random } : {}) })
     clearTimeout(this.reconnectTimer)
     this.reconnectTimer = setTimeout(() => { void this.connectOnce() }, d)
     this.reconnectTimer.unref()
@@ -543,8 +804,19 @@ export class HubLink {
 
   // ── requests (hub -> device) ─────────────────────────────────────────────────────────────────────────────────────
   private onMessage(ws: WebSocket, text: string): void {
+    const now = Date.now()
+    if (ws === this.ws) {
+      this.lastRxAt = now
+      this.transportAlive = true
+    }
     const d = decodeFrame(text)
     if (!d.ok) { this.log('warn', 'bad frame', { code: d.error.code }); return }
+    if (ws === this.ws) {
+      this.lastAppRxAt = now
+      if (this.wakeProbeInFlight && now >= this.wakeProbeStartedAt) {
+        this.clearWakeProbe()
+      }
+    }
     const f: Frame = d.value
     if (f.type === 'response') {
       const p = this.pending.get(f.id)

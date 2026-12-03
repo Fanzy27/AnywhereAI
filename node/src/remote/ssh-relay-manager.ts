@@ -755,6 +755,11 @@ export class SshRelayManager {
     return task
   }
 
+  /** Wake all active relayed device links after OS sleep/resume. */
+  wakeAll(): void {
+    for (const relay of this.active.values()) relay.node.wake()
+  }
+
   async stopAll(): Promise<void> {
     const ids = [...new Set([...this.active.keys(), ...this.connecting.keys()])]
     await Promise.all(ids.map((id) => this.disconnect(id)))

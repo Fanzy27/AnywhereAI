@@ -72,13 +72,15 @@ export interface DiscoveryRoots {
   codexDesktop?: string
   /** User home directory for scanning native ACP agent stores (OpenCode, CodeBuddy, Qwen Code, etc.). */
   homeDir?: string
-  /** Auto-sync incremental external updates for already manually imported sessions on a timer. Never auto-imports brand-new external sessions unless `includePreexisting` is `true`. */
+  /**
+   * Opt-in background sync of newer external turns ONLY for sessions the user has ALREADY manually
+   * imported (`POST /api/v1/sessions/import`). Defaults to `false`. NEVER auto-imports unimported
+   * external sessions (neither pre-existing nor newly created).
+   */
   autoSync?: boolean
   /**
-   * When `true`, auto-sync pre-existing sessions immediately on first install (used by legacy fixture tests).
-   * Defaults to `false`: external desktop/CLI sessions (both pre-existing and newly created) are never
-   * auto-imported; users explicitly import sessions via `node.session.discover` / `POST /api/v1/sessions/import`,
-   * and `autoSync` only syncs incremental updates for already-imported sessions.
+   * @deprecated Strict manual-import-only policy is always enforced; this flag is ignored and never
+   * auto-imports unimported external sessions.
    */
   includePreexisting?: boolean
   /** Mirror AnywhereAI Codex sessions into `codexDesktop` (`~/.codex`) safely (rollouts + SQLite index only; never touches config.toml/auth.json). */
@@ -127,7 +129,7 @@ export interface DeviceBotHost {
     color?: string
     projectMeta?: ParamsOf<'node.bot.create'>['projectMeta']
   }): Promise<{
-    agent: { id: string; name: string; kind: string; model?: string; adapter: AgentAdapter }
+    agent: { id: string; name: string; kind: string; model?: string; eagerResume?: boolean; adapter: AgentAdapter }
   }>
   /** Remove one Bot from the runtime (its conversations are the hub's timeline, archived by the hub). */
   delete?(input: { agentId: string }): Promise<{ deleted: boolean }>
@@ -163,6 +165,8 @@ export interface DeviceNodeOptions {
   /** Optional remote attachment stager for relayed virtual devices (e.g. SSH stdio relay). */
   remoteAttachments?: RemoteAttachmentStager
   leaseDisconnectMs?: number
+  /** Grace period (ms) before closing open interactive terminals after a transient WS disconnect (default 60_000). */
+  terminalDisconnectGraceMs?: number
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void
   backoff?: { baseMs?: number; capMs?: number }
   random?: () => number
@@ -476,6 +480,7 @@ export class DeviceNode {
   private _lastMcpRevision: string | null = null
   private readonly _seenMcpRevisions = new Set<string>()
   private _mcpSyncQueue: Promise<void> = Promise.resolve()
+  private terminalCloseTimer: NodeJS.Timeout | undefined
 
   constructor(o: DeviceNodeOptions) {
     this.o = o
@@ -991,12 +996,12 @@ export class DeviceNode {
       const live = await Promise.race([
         entry.adapter.listSessions(p.cwd).catch(() => []),
         new Promise<never[]>((resolve) => {
-          timer = setTimeout(() => resolve([]), 8_000)
+          timer = setTimeout(() => resolve([]), 12_000)
           timer.unref()
         }),
       ]).finally(() => { if (timer) clearTimeout(timer) })
       for (const s of live) {
-        if (s.parentEngineRef) continue
+        if (s.isSubagent) continue
         addItem({
           agentId: entry.id,
           engine: s.engine,
@@ -1018,7 +1023,7 @@ export class DeviceNode {
         this.o.remoteDiscovery.discover({
           ...(p.agentId ? { agentId: p.agentId } : {}),
           ...(p.cwd ? { cwd: p.cwd } : {}),
-          limit: Math.max(p.limit, 100),
+          limit: Math.max(p.limit, 300),
         }).catch(() => []),
         Promise.all(this.o.agents.map((entry) => listAdapterSessionsWithTimeout(entry))),
       ])
@@ -1045,10 +1050,10 @@ export class DeviceNode {
       if (d?.claude) {
         const claudeAgentIds = agentsForEngine('claude').filter((aid) => !p.agentId || p.agentId === aid)
         if (claudeAgentIds.length > 0) {
-          const scanned = scanClaudeSessions({ root: d.claude, maxFiles: 400 })
+          const scanned = scanClaudeSessions({ root: d.claude, maxFiles: 1_000, includeSubagents: false })
           for (const claudeAgentId of claudeAgentIds) {
             for (const s of scanned) {
-              if (s.parentEngineRef) continue
+              if (s.isSubagent || s.parentEngineRef) continue
               addItem({
                 agentId: claudeAgentId,
                 engine: 'claude',
@@ -1083,10 +1088,11 @@ export class DeviceNode {
           })
         }
         for (const store of codexStores) {
-          const list = await listCodexStoreSessions({ root: store.root, sourceStore: store.id, sourceLabel: store.label, limit: 200 }).catch(() => [])
+          const list = await listCodexStoreSessions({ root: store.root, sourceStore: store.id, sourceLabel: store.label, limit: 500 }).catch(() => [])
           for (const codexAgentId of codexAgentIds) {
             for (const s of list) {
-              if (s.parentEngineRef) continue
+              // Only skip internal subagent rollouts; preserve user-forked Codex threads!
+              if (s.isSubagent) continue
               addItem({
                 agentId: codexAgentId,
                 engine: 'codex',
@@ -1109,7 +1115,7 @@ export class DeviceNode {
       // 3. On-disk ACP native stores (Antigravity Desktop & CLI, OpenCode/2, Kilo, MiMo, CodeBuddy, Qwen, Qoder, Gemini, Kimi, Cursor, Droid, Copilot, Cline, Kiro, Devin, Grok, Hermes, Goose, OMP)
       const scanHome = d?.homeDir ?? this.o.homeDir
       if (d && scanHome) {
-        for (const s of scanNativeAcpStores(scanHome)) {
+        for (const s of scanNativeAcpStores(scanHome, { maxPerAgent: 500 })) {
           for (const aid of agentsForEngine(s.engine)) {
             if (p.agentId && p.agentId !== aid) continue
             addItem({
@@ -1170,7 +1176,7 @@ export class DeviceNode {
       )
     }
     items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
-    return { sessions: items.slice(0, p.limit) }
+    return { sessions: items.slice(0, p.limit), total: items.length }
   }
 
   /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
@@ -1194,45 +1200,34 @@ export class DeviceNode {
       const bestTitle = (!rawTitle || rawTitle === '(untitled)')
         ? (agyMeta?.title ?? (cached?.title && cached.title !== '(untitled)' ? cached.title : undefined))
         : rawTitle
-      // Record the session's real `lastAt` ONLY once the full transcript reached EOF and is no longer actively running
-      // (never advance `syncedLastAt` on an intermediate `hasMore: true` page or mid-turn `inProgress: true` snapshot,
-      // otherwise an interrupted multi-page sync could skip importing pages 2..N!).
-      if (!batch.hasMore && batch.inProgress !== true && batch.workingMode !== 'monitoring') {
-        if (batch.lastAt !== undefined) {
-          this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
-        } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
-          this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+      // Record the session's real `lastAt` ONLY once this session is ALREADY owned in `this.recs` (never on a
+      // speculative page-1 read before `node.session.open` succeeds) and ONLY after reaching EOF while idle.
+      const ownedRec = this.recs.get(p.sessionId)
+      if (ownedRec && ownedRec.meta.startedBy === 'device' && ownedRec.meta.state !== 'archived') {
+        if (!batch.hasMore && batch.inProgress !== true && batch.workingMode !== 'monitoring') {
+          if (batch.lastAt !== undefined) {
+            this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
+          } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
+            this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+          }
         }
-      }
-      // Track any external session imported while still `inProgress: true` or actively monitoring so DeviceNode watches
-      // for its `running -> idle` transition even after a restart or lazy snapshot pull.
-      const extKey = `${agent.id}\u0000${p.engineRef}`
-      if (batch.inProgress === true || batch.workingMode === 'monitoring') {
-        const extState: 'running' | 'waiting_user' = batch.externalState === 'waiting_user' ? 'waiting_user' : 'running'
-        const prevEntry = this.activeExternalSessions.get(extKey)
-        const baseMeta: SessionMeta = prevEntry?.meta ?? cached ?? {
-          id: p.sessionId,
-          agentId: agent.id,
-          deviceId: this.localId,
-          title: bestTitle ?? '',
-          titleSource: bestTitle ? 'engine' : 'default',
-          ...(bestCwd ? { cwd: bestCwd } : {}),
-          engineRef: p.engineRef,
-          state: extState,
-          startedBy: 'device',
-          writes: false,
-          lastAt: batch.lastAt ?? Date.now(),
+        // Track an already-imported external session while still `inProgress: true` or actively monitoring so
+        // DeviceNode watches for its `running -> idle` transition when opt-in `autoSync` is enabled.
+        const extKey = `${agent.id}\u0000${p.engineRef}`
+        if (batch.inProgress === true || batch.workingMode === 'monitoring') {
+          const extState: 'running' | 'waiting_user' = batch.externalState === 'waiting_user' ? 'waiting_user' : 'running'
+          const prevEntry = this.activeExternalSessions.get(extKey)
+          this.activeExternalSessions.set(extKey, {
+            ...prevEntry,
+            meta: { ...ownedRec.meta, state: extState, ...(bestTitle && ownedRec.meta.titleSource !== 'user' ? { title: bestTitle } : {}), ...(bestCwd ? { cwd: bestCwd } : {}) },
+            state: extState,
+            lastAt: Math.max(prevEntry?.lastAt ?? 0, batch.lastAt ?? 0) || Date.now(),
+          })
+          this.reconcileActiveExternalWatchers()
+        } else if (batch.inProgress === false && this.activeExternalSessions.has(extKey)) {
+          this.activeExternalSessions.delete(extKey)
+          this.reconcileActiveExternalWatchers()
         }
-        this.activeExternalSessions.set(extKey, {
-          ...prevEntry,
-          meta: { ...baseMeta, id: p.sessionId, state: extState, ...(bestTitle ? { title: bestTitle } : {}), ...(bestCwd ? { cwd: bestCwd } : {}) },
-          state: extState,
-          lastAt: Math.max(prevEntry?.lastAt ?? 0, batch.lastAt ?? 0) || Date.now(),
-        })
-        this.reconcileActiveExternalWatchers()
-      } else if (batch.inProgress === false && this.activeExternalSessions.has(extKey)) {
-        this.activeExternalSessions.delete(extKey)
-        this.reconcileActiveExternalWatchers()
       }
       return sanitizeImportedBatch({
         ...batch,
@@ -1240,7 +1235,9 @@ export class DeviceNode {
         ...(bestTitle ? { title: bestTitle } : {}),
       }) as unknown as ResultOf<'node.session.import_history'>
     }
-    this.lineage.record(p.sessionId, p.engineRef)
+    if (this.recs.has(p.sessionId)) {
+      this.lineage.record(p.sessionId, p.engineRef)
+    }
 
     if (this.o.remoteDiscovery) {
       const batch = await this.o.remoteDiscovery.importHistory(p).catch(() => undefined)
@@ -1333,13 +1330,23 @@ export class DeviceNode {
       return importSimpleRoleJsonlTranscript(hit.file, importOpts)
     }
 
-    // For Antigravity (both Desktop and CLI stores), prefer reading the on-disk transcript directly first:
-    // it preserves exact historical timestamps, extracts authoritative `cwd`/`title` from `conversation_summaries.db`,
-    // avoids 60s `agy acp` `session/load` timeouts and huge whole-file diff bloat, and falls back to ACP `session/load`
-    // cleanly when no local transcript JSONL exists (e.g. DB-only conversations).
-    if (agent.id === 'antigravity') {
+    // For agents with reliable on-disk transcript stores (Antigravity, CodeBuddy, Qwen, Qoder, Gemini,
+    // OpenCode/2, Kilo, MiMo, Kimi, and Cursor JSONL), prefer fast lossless on-disk import first:
+    // it preserves exact historical timestamps/metadata, avoids slow/flaky ACP `session/load` subprocesses,
+    // and falls back cleanly to ACP `session/load` when no local transcript exists (e.g. Cursor ACP SQLite or DB-only).
+    const PREFER_LOCAL_FIRST = new Set([
+      'antigravity', 'codebuddy', 'qwen-code', 'qoder', 'gemini',
+      'opencode', 'opencode2', 'kilo', 'mimo', 'kimi',
+    ])
+    const preferLocalFirst = PREFER_LOCAL_FIRST.has(agent.id) || (agent.id === 'cursor' && p.sourceStore !== 'cursor-acp')
+    const hasUsableBatch = (batch: ImportedHistoryBatch | undefined): batch is ImportedHistoryBatch => Boolean(
+      batch && (batch.events.length > 0 || ((p.afterSourceSeq ?? -1) >= 0 && (batch.totalMessages ?? 0) > 0)),
+    )
+    let triedLocalFallback = false
+    if (preferLocalFirst) {
+      triedLocalFallback = true
       const localBatch = importNativeFallback()
-      if (localBatch && (localBatch.events.length > 0 || (p.afterSourceSeq ?? -1) >= 0)) {
+      if (hasUsableBatch(localBatch)) {
         return finish(localBatch)
       }
     }
@@ -1353,14 +1360,16 @@ export class DeviceNode {
         maxEvents: p.maxEvents,
         maxBytes: p.maxBytes,
       }).catch(() => undefined)
-      if (batch && (batch.events.length > 0 || (p.afterSourceSeq ?? -1) >= 0)) {
+      if (hasUsableBatch(batch)) {
         return finish(batch)
       }
     }
 
     // 4. Universal on-disk transcript fallback across all native ACP stores
-    const fallback = importNativeFallback()
-    if (fallback) return finish(fallback)
+    if (!triedLocalFallback) {
+      const fallback = importNativeFallback()
+      if (fallback) return finish(fallback)
+    }
 
     return finish({
       events: [],
@@ -1912,7 +1921,7 @@ export class DeviceNode {
   }
 
   private scheduleDebouncedExternalSync(delayMs = 800): void {
-    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.discoveryIntervalMs() <= 0) return
+    if (this.o.discovery === undefined || this.o.discovery.autoSync !== true || this.discoveryIntervalMs() <= 0) return
     if (this.link.state() !== 'online') return
     if (this.fsWatchDebounceTimer !== undefined) return
     this.fsWatchDebounceTimer = setTimeout(() => {
@@ -1923,7 +1932,7 @@ export class DeviceNode {
   }
 
   private startLocalStoreWatchers(): void {
-    if (this.o.remoteDiscovery || this.o.discovery === undefined || this.o.discovery.autoSync === false || this.discoveryIntervalMs() <= 0) return
+    if (this.o.remoteDiscovery || this.o.discovery === undefined || this.o.discovery.autoSync !== true || this.discoveryIntervalMs() <= 0) return
     const d = this.o.discovery
     const home = d.homeDir ?? this.o.homeDir
     const dirs = new Set<string>()
@@ -1951,7 +1960,7 @@ export class DeviceNode {
   }
 
   private reconcileActiveExternalWatchers(): void {
-    const timersEnabled = this.o.discovery !== undefined && this.o.discovery.autoSync !== false && this.discoveryIntervalMs() > 0
+    const timersEnabled = this.o.discovery !== undefined && this.o.discovery.autoSync === true && this.discoveryIntervalMs() > 0
     if (!timersEnabled || this.activeExternalSessions.size === 0) {
       if (this.activeScanTimer !== undefined) {
         clearInterval(this.activeScanTimer)
@@ -2018,7 +2027,7 @@ export class DeviceNode {
     }
     this.link.start()
     const interval = this.discoveryIntervalMs()
-    if (this.o.discovery && this.o.discovery.autoSync !== false && interval > 0) {
+    if (this.o.discovery && this.o.discovery.autoSync === true && interval > 0) {
       this.scanTimer = setInterval(() => { void this.syncDiscovered() }, interval)
       this.scanTimer.unref()
       this.startLocalStoreWatchers()
@@ -2030,6 +2039,8 @@ export class DeviceNode {
     clearInterval(this.authRecheckTimer)
     this.authRecheckTimer = undefined
     clearTimeout(this.leaseTimer)
+    clearTimeout(this.terminalCloseTimer)
+    this.terminalCloseTimer = undefined
     this.localSources.stop()
     await this.terminals.closeAll()
     // Close active running sessions BEFORE detaching `r.off` and stopping the link so terminal `turn_ended(aborted)`
@@ -2054,14 +2065,39 @@ export class DeviceNode {
     for (const a of this.o.agents) await a.adapter.dispose().catch(() => undefined)
   }
 
+  /** Wake the underlying hub WebSocket after OS sleep/resume or network change. */
+  wake(): void {
+    this.link.kick()
+  }
+
   private onLinkState(s: LinkState): void {
-    if (s === 'backoff' || s === 'revoked' || s === 'stopped') void this.terminals.closeAll()
+    if (s === 'revoked' || s === 'stopped') {
+      clearTimeout(this.terminalCloseTimer)
+      this.terminalCloseTimer = undefined
+      void this.terminals.closeAll()
+    } else if (s === 'backoff') {
+      if (this.terminalCloseTimer === undefined) {
+        const graceMs = this.o.terminalDisconnectGraceMs ?? 60_000
+        if (graceMs <= 0) {
+          void this.terminals.closeAll()
+        } else {
+          this.terminalCloseTimer = setTimeout(() => {
+            this.terminalCloseTimer = undefined
+            if (this.link.state() !== 'online') void this.terminals.closeAll()
+          }, graceMs)
+          this.terminalCloseTimer.unref?.()
+        }
+      }
+    } else if (s === 'online') {
+      clearTimeout(this.terminalCloseTimer)
+      this.terminalCloseTimer = undefined
+    }
     this.syncAuthRecheckTimer()
     if (s === 'online') {
       this.offlineSince = undefined
       clearTimeout(this.leaseTimer)
       for (const r of this.recs.values()) this.pushQueue(r)
-      if (this.o.discovery && this.o.discovery.autoSync !== false) void this.syncDiscovered()
+      if (this.o.discovery && this.o.discovery.autoSync === true) void this.syncDiscovered()
     } else if (this.offlineSince === undefined && s !== 'idle') {
       this.offlineSince = Date.now()
       clearTimeout(this.leaseTimer)
@@ -2107,22 +2143,30 @@ export class DeviceNode {
     return out
   }
 
-  private resolveDiscoveredAgentId(engine: string): string {
-    const direct = this.o.agents.find((a) => a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`)
-    if (direct) return direct.id
-    if (engine === 'claude') {
+  private resolveDiscoveredAgentIds(engine: string): string[] {
+    const ids: string[] = []
+    for (const a of this.o.agents) {
+      if (a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`) {
+        ids.push(a.id)
+      }
+    }
+    if (engine === 'claude' && this.o.agents.some((a) => a.id === 'claude-acp' || a.adapter.kind === 'acp:claude-acp') && !ids.includes('claude-acp')) {
       const acp = this.o.agents.find((a) => a.id === 'claude-acp' || a.adapter.kind === 'acp:claude-acp')
-      if (acp) return acp.id
+      if (acp) ids.push(acp.id)
     }
-    if (engine === 'codex') {
+    if (engine === 'codex' && this.o.agents.some((a) => a.id === 'codex-acp' || a.adapter.kind === 'acp:codex-acp') && !ids.includes('codex-acp')) {
       const acp = this.o.agents.find((a) => a.id === 'codex-acp' || a.adapter.kind === 'acp:codex-acp')
-      if (acp) return acp.id
+      if (acp) ids.push(acp.id)
     }
-    return engine
+    return ids.length > 0 ? ids : [engine]
   }
 
-  private metaOfDiscovered(s: DiscoveredSession): SessionMeta {
-    const agentId = this.resolveDiscoveredAgentId(s.engine)
+  private resolveDiscoveredAgentId(engine: string): string {
+    return this.resolveDiscoveredAgentIds(engine)[0] ?? engine
+  }
+
+  private metaOfDiscovered(s: DiscoveredSession, explicitAgentId?: string): SessionMeta {
+    const agentId = explicitAgentId ?? this.resolveDiscoveredAgentId(s.engine)
     const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
     return {
       id: `dev:${agentId}:${s.engineRef}`, agentId, deviceId: this.localId, title: s.title, titleSource: 'engine', ...(s.cwd ? { cwd: s.cwd } : {}), engineRef: s.engineRef,
@@ -2137,7 +2181,7 @@ export class DeviceNode {
   }
 
   async syncDiscovered(): Promise<number> {
-    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
+    if (this.o.discovery === undefined || this.o.discovery.autoSync !== true || this.link.state() !== 'online') return 0
     if (this.syncDiscoveredRunning) {
       this.syncDiscoveredPending = true
       return 0
@@ -2155,30 +2199,33 @@ export class DeviceNode {
     return totalSynced
   }
 
+  /**
+   * Opt-in incremental sync for ALREADY MANUALLY IMPORTED external sessions (`this.recs` with `startedBy === 'device'`).
+   * Strict manual-import-only guarantee: NEVER discovers, fabricates, or pushes any unimported external session.
+   */
   private async runSyncDiscoveredPass(): Promise<number> {
-    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
-    const activeAgentIds = this.o.agents.map((a) => a.id)
-    const isBaselineInit = this.o.discovery.includePreexisting !== true && this.discoveryBaseline.hasUninitializedAgents(activeAgentIds)
-    if (this.o.discovery.includePreexisting !== true && !isBaselineInit) {
-      let hasExternalRec = false
-      for (const r of this.recs.values()) {
-        if (r.meta.startedBy === 'device' && r.meta.state !== 'archived' && r.meta.engineRef) {
-          hasExternalRec = true
-          break
-        }
-      }
-      if (!hasExternalRec && !this.discoveryBaseline.hasSyncedSessions() && this.activeExternalSessions.size === 0) {
-        this.reconcileActiveExternalWatchers()
-        return 0
+    if (this.o.discovery === undefined || this.o.discovery.autoSync !== true || this.link.state() !== 'online') return 0
+
+    const activeRecByRef = new Map<string, Rec>()
+    for (const r of this.recs.values()) {
+      if (r.meta.startedBy === 'device' && r.meta.state !== 'archived' && r.meta.engineRef) {
+        activeRecByRef.set(`${r.meta.agentId}\u0000${r.meta.engineRef}`, r)
       }
     }
+    // Zero manually imported active external sessions -> do ZERO background disk/SSH scanning and ZERO syncs.
+    if (activeRecByRef.size === 0) {
+      if (this.activeExternalSessions.size > 0) this.activeExternalSessions.clear()
+      this.reconcileActiveExternalWatchers()
+      return 0
+    }
+
     const allDiscovered: SessionMeta[] = []
     const discoveredByKey = new Map<string, SessionMeta>()
     const fileByKey = new Map<string, string>()
     const collect = (m: SessionMeta, file?: string): void => {
       if (!m.engineRef) return
       const key = `${m.agentId}\u0000${m.engineRef}`
-      if (discoveredByKey.has(key)) return
+      if (!activeRecByRef.has(key) || discoveredByKey.has(key)) return
       discoveredByKey.set(key, m)
       if (file) fileByKey.set(key, file)
       this.discoveredMetaCache.set(m.id, m)
@@ -2188,9 +2235,8 @@ export class DeviceNode {
     if (this.o.remoteDiscovery) {
       let remote: ResultOf<'node.session.discover'>['sessions']
       try {
-        remote = await this.o.remoteDiscovery.discover({ limit: isBaselineInit ? 500 : 250 })
+        remote = await this.o.remoteDiscovery.discover({ limit: 300 })
       } catch {
-        // Do not initialize an empty baseline on a transient SSH failure; retry on the next scan.
         return 0
       }
       for (const s of remote) {
@@ -2213,54 +2259,43 @@ export class DeviceNode {
         })
       }
     } else {
-      // Include Codex SQLite titles from both CLI and Desktop stores + all sync-discovered Claude & native ACP stores
       const d = this.o.discovery
-      const codexEntry = this.o.agents.find((a) => a.id === 'codex' || a.adapter.kind === 'codex')
-        ?? this.o.agents.find((a) => a.id === 'codex-acp' || a.adapter.kind === 'acp:codex-acp')
-      if (codexEntry && (d?.codexDesktop || d?.codex)) {
-        const codexLimit = isBaselineInit ? 500 : 80
+      const codexAgentIds = [...new Set([...activeRecByRef.values()]
+        .filter((r) => r.agent.adapter.kind === 'codex' || r.agent.id === 'codex' || r.agent.id === 'codex-acp')
+        .map((r) => r.meta.agentId))]
+      if (codexAgentIds.length > 0 && (d?.codexDesktop || d?.codex)) {
         for (const root of [...new Set([d.codexDesktop, d.codex].filter((x): x is string => Boolean(x)))]) {
-          const list = await listCodexStoreSessions({ root, sourceStore: 'codex', sourceLabel: 'Codex', limit: codexLimit }).catch(() => [])
-          for (const s of list) {
-            if (s.parentEngineRef) continue
-            const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
-            collect({
-              id: `dev:${codexEntry.id}:${s.engineRef}`,
-              agentId: codexEntry.id,
-              deviceId: this.localId,
-              title: s.title,
-              titleSource: 'engine',
-              ...(s.cwd ? { cwd: s.cwd } : {}),
-              ...(s.model ? { model: s.model } : {}),
-              engineRef: s.engineRef,
-              state,
-              startedBy: 'device',
-              writes: false,
-              ...(s.lastAt ? { lastAt: s.lastAt } : {}),
-              ...(s.createdAt ? { createdAt: s.createdAt } : {}),
-            }, s.file || undefined)
+          const list = await listCodexStoreSessions({ root, sourceStore: 'codex', sourceLabel: 'Codex', limit: 300 }).catch(() => [])
+          for (const codexAgentId of codexAgentIds) {
+            for (const s of list) {
+              if (s.isSubagent) continue
+              const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
+              collect({
+                id: `dev:${codexAgentId}:${s.engineRef}`,
+                agentId: codexAgentId,
+                deviceId: this.localId,
+                title: s.title,
+                titleSource: 'engine',
+                ...(s.cwd ? { cwd: s.cwd } : {}),
+                ...(s.model ? { model: s.model } : {}),
+                engineRef: s.engineRef,
+                state,
+                startedBy: 'device',
+                writes: false,
+                ...(s.lastAt ? { lastAt: s.lastAt } : {}),
+                ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+              }, s.file || undefined)
+            }
           }
         }
       }
-      const scanned = this.discover(isBaselineInit ? { maxFiles: 1_000, maxPerAgent: 500 } : { maxPerAgent: 60 })
-      for (const s of scanned) collect(this.metaOfDiscovered(s), s.file || undefined)
-    }
-
-    const ownedRefs = new Set<string>()
-    const activeRecByRef = new Map<string, Rec>()
-    for (const r of this.recs.values()) {
-      if (r.meta.engineRef && r.meta.state !== 'archived') {
-        ownedRefs.add(r.meta.engineRef)
-        activeRecByRef.set(`${r.meta.agentId}\u0000${r.meta.engineRef}`, r)
+      const scanned = this.discover({ maxFiles: 500, maxPerAgent: 200 })
+      for (const s of scanned) {
+        for (const aid of this.resolveDiscoveredAgentIds(s.engine)) {
+          if (!activeRecByRef.has(`${aid}\u0000${s.engineRef}`)) continue
+          collect(this.metaOfDiscovered(s, aid), s.file || undefined)
+        }
       }
-    }
-    for (const m of allDiscovered) {
-      if (!m.engineRef) continue
-      // Only treat a lineage entry as `ownedRefs` when it maps to a DIFFERENT platform session (e.g. a resumed
-      // `ses_...` copy). Auto-synced `dev:<agent>:<engineRef>` sessions recorded during `importSessionHistory`
-      // must remain eligible in `discoveryBaseline.evaluate()` so Turn 2 / Turn 3 updates continue syncing!
-      const mappedSid = this.lineage.sessionFor(m.engineRef)
-      if (mappedSid && mappedSid !== m.id) ownedRefs.add(m.engineRef)
     }
 
     const byAgent = new Map<string, {
@@ -2284,64 +2319,38 @@ export class DeviceNode {
       byAgent.set(m.agentId, bucket)
     }
 
-    const eligibleKeys = new Set<string>()
-    if (this.o.discovery.includePreexisting === true) {
-      for (const m of allDiscovered) {
-        if (!m.engineRef || ownedRefs.has(m.engineRef)) continue
-        eligibleKeys.add(`${m.agentId}\u0000${m.engineRef}`)
-        queueForSync(m, { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt })
-      }
-    } else {
-      const evalCandidates = allDiscovered
-        .filter((m): m is SessionMeta & { engineRef: string } => typeof m.engineRef === 'string' && m.engineRef !== '')
-        .map((m) => ({ meta: m, agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt }))
-      const result = this.discoveryBaseline.evaluate(evalCandidates, ownedRefs, Date.now(), activeAgentIds)
-      if (result.initialized) {
-        this.reconcileActiveExternalWatchers()
-        return 0
-      }
-
-      for (const hit of result.toSync) {
-        eligibleKeys.add(`${hit.agentId}\u0000${hit.engineRef}`)
-        queueForSync(hit.meta, { agentId: hit.agentId, engineRef: hit.engineRef, lastAt: hit.lastAt, createdAt: hit.createdAt })
-      }
-
-      // Also sync incremental external turns for already-imported/adopted idle external sessions when their store file advances.
-      const defaultSyncCwd = normalizeImportedCwd(this.o.locations.workspace.path)
-      for (const m of allDiscovered) {
-        if (!m.engineRef) continue
-        const key = `${m.agentId}\u0000${m.engineRef}`
-        if (this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) !== undefined) eligibleKeys.add(key)
-        if (m.lastAt === undefined) continue
-        const rec = activeRecByRef.get(key)
-        if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state === 'archived' || rec.session?.state() === 'running') continue
-        eligibleKeys.add(key)
-        const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
-        const normMCwd = normalizeImportedCwd(m.cwd)
-        const normRecCwd = normalizeImportedCwd(rec.meta.cwd)
-        const betterCwd = normMCwd && !isRootLikeCwd(normMCwd)
-          && normMCwd !== normRecCwd
-          && (!normRecCwd || isRootLikeCwd(normRecCwd) || (normRecCwd === defaultSyncCwd && normMCwd !== defaultSyncCwd))
-          ? normMCwd
-          : undefined
-        const stateBecameActive = (m.state === 'running' || m.state === 'waiting_user') && !this.activeExternalSessions.has(key)
-        if (m.lastAt > prevTs + 1_000 || betterCwd || stateBecameActive) {
-          queueForSync(
-            {
-              ...rec.meta,
-              state: m.state,
-              ...(betterCwd ? { cwd: betterCwd } : {}),
-              lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt),
-              ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
-            },
-            { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
-            betterCwd ? { rec, cwd: betterCwd } : undefined,
-          )
-        }
+    // Sync incremental external turns ONLY for already manually-imported active external sessions in `this.recs`.
+    const defaultSyncCwd = normalizeImportedCwd(this.o.locations.workspace.path)
+    for (const m of allDiscovered) {
+      if (!m.engineRef || m.lastAt === undefined) continue
+      const key = `${m.agentId}\u0000${m.engineRef}`
+      const rec = activeRecByRef.get(key)
+      if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state === 'archived' || rec.session?.state() === 'running') continue
+      const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
+      const normMCwd = normalizeImportedCwd(m.cwd)
+      const normRecCwd = normalizeImportedCwd(rec.meta.cwd)
+      const betterCwd = normMCwd && !isRootLikeCwd(normMCwd)
+        && normMCwd !== normRecCwd
+        && (!normRecCwd || isRootLikeCwd(normRecCwd) || (normRecCwd === defaultSyncCwd && normMCwd !== defaultSyncCwd))
+        ? normMCwd
+        : undefined
+      const stateBecameActive = (m.state === 'running' || m.state === 'waiting_user') && !this.activeExternalSessions.has(key)
+      if (m.lastAt > prevTs + 1_000 || betterCwd || stateBecameActive) {
+        queueForSync(
+          {
+            ...rec.meta,
+            state: m.state,
+            ...(betterCwd ? { cwd: betterCwd } : {}),
+            lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt),
+            ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
+          },
+          { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
+          betterCwd ? { rec, cwd: betterCwd } : undefined,
+        )
       }
     }
 
-    // Track active (running/waiting_user) external sessions for fast live tailing & immediate running->idle settlement.
+    // Track active (running/waiting_user) manually-imported external sessions for fast live tailing & running->idle settlement.
     const nextActiveByAgent = new Map<string, Array<{
       key: string
       entry: { meta: SessionMeta; state: 'running' | 'waiting_user'; lastAt: number; file?: string; fileSize?: number; fileMtimeMs?: number } | null
@@ -2372,20 +2381,17 @@ export class DeviceNode {
       const isRunning = m.state === 'running' || m.state === 'waiting_user'
       if (!isRunning) continue
       const rec = activeRecByRef.get(key)
-      if (rec && (rec.meta.startedBy !== 'device' || rec.session?.state() === 'running')) continue
-      if (!eligibleKeys.has(key) && !this.activeExternalSessions.has(key)) continue
+      if (!rec || rec.meta.startedBy !== 'device' || rec.session?.state() === 'running') continue
       const file = fileByKey.get(key)
       const st = statFileMeta(file)
-      const targetMeta: SessionMeta = rec
-        ? {
-            ...rec.meta,
-            state: m.state,
-            ...(m.workingMode ? { workingMode: m.workingMode } : {}),
-            lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt ?? 0) || Date.now(),
-            ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
-          }
-        : m
-      if (rec && !m.workingMode) delete targetMeta.workingMode
+      const targetMeta: SessionMeta = {
+        ...rec.meta,
+        state: m.state,
+        ...(m.workingMode ? { workingMode: m.workingMode } : {}),
+        lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt ?? 0) || Date.now(),
+        ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
+      }
+      if (!m.workingMode) delete targetMeta.workingMode
       const nextEntry = {
         meta: targetMeta,
         state: m.state as 'running' | 'waiting_user',
@@ -2407,23 +2413,21 @@ export class DeviceNode {
       recordActiveMutation(m.agentId, key, nextEntry)
     }
 
-    // Any previously active external session that is now idle (or gone) MUST trigger an immediate sync so the Hub closes its open turn cleanly.
+    // Any previously active manually-imported external session that is now idle (or gone) triggers immediate idle settlement.
     for (const [key, prev] of this.activeExternalSessions) {
+      const rec = activeRecByRef.get(key)
+      if (!rec) {
+        recordActiveMutation(prev.meta.agentId, key, null)
+        continue
+      }
       const cur = discoveredByKey.get(key)
       if (cur && (cur.state === 'running' || cur.state === 'waiting_user')) continue
-      const rec = activeRecByRef.get(key)
-      const settledMeta: SessionMeta = rec
-        ? {
-            ...rec.meta,
-            state: 'idle',
-            lastAt: Math.max(rec.meta.lastAt ?? 0, cur?.lastAt ?? prev.lastAt),
-            ...(cur?.title && rec.meta.titleSource !== 'user' ? { title: cur.title } : {}),
-          }
-        : {
-            ...(cur ?? prev.meta),
-            state: 'idle',
-            lastAt: Math.max(cur?.lastAt ?? 0, prev.lastAt),
-          }
+      const settledMeta: SessionMeta = {
+        ...rec.meta,
+        state: 'idle',
+        lastAt: Math.max(rec.meta.lastAt ?? 0, cur?.lastAt ?? prev.lastAt),
+        ...(cur?.title && rec.meta.titleSource !== 'user' ? { title: cur.title } : {}),
+      }
       delete settledMeta.workingMode
       const engineRef = settledMeta.engineRef ?? prev.meta.engineRef
       if (engineRef) {
@@ -2453,15 +2457,18 @@ export class DeviceNode {
         await this.link.request('core.sessions.sync', {
           agentId,
           sessions: sorted,
-          complete: this.o.discovery.includePreexisting === true,
+          complete: false,
         })
-        if (this.o.discovery.includePreexisting !== true) {
-          this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
-        }
+        this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
         let cwdPersisted = false
         for (const item of paired) {
           if (item.cwdUpdate && item.cwdUpdate.rec.meta.cwd !== item.cwdUpdate.cwd) {
             item.cwdUpdate.rec.meta.cwd = item.cwdUpdate.cwd
+            cwdPersisted = true
+          }
+          const rec = activeRecByRef.get(`${item.b.agentId}\u0000${item.b.engineRef}`)
+          if (rec && item.s.lastAt !== undefined && item.s.lastAt > (rec.meta.lastAt ?? 0)) {
+            rec.meta.lastAt = item.s.lastAt
             cwdPersisted = true
           }
         }
@@ -2706,9 +2713,11 @@ export class DeviceNode {
     }
     void s.whenEngineRef().then((ref) => {
       if (ref === undefined) return
-      // Resume may mint a NEW engine id: remember every id so discovery does not announce the resumed copy as a new device session.
+      // Resume may mint a NEW engine id: remember every id so discovery tracks lineage cleanly.
       this.lineage.record(r.meta.id, ref)
-      this.discoveryBaseline.markImported(r.meta.agentId, ref, r.meta.lastAt)
+      if (r.meta.startedBy === 'device') {
+        this.discoveryBaseline.markImported(r.meta.agentId, ref, r.meta.lastAt)
+      }
       if (r.meta.engineRef !== ref) { r.meta.engineRef = ref; this.persist(); void this.link.request('core.session.upsert', { session: r.meta }).catch(() => undefined) }
       this.adoptEngineTitle(r)
     })
@@ -3146,23 +3155,47 @@ export class DeviceNode {
      * is refreshed and pushed, and the result is the AgentDecl from that fresh hello. Every other route resolves agents
      * by id, so `node.agent.catalog` and `node.session.open/configure` work for the new Bot with no extra wiring.
      */
+    const toBotHostError = (err: unknown, fallbackMessage: string): ProtocolError => {
+      if (err instanceof ProtocolError) return err
+      const obj = err !== null && typeof err === 'object' ? (err as { code?: unknown; details?: unknown; message?: unknown }) : undefined
+      const rawCode = typeof obj?.code === 'string' ? obj.code : ''
+      const mappedCode = isKnownErrorCode(rawCode)
+        ? rawCode
+        : rawCode === 'E_CHIEF_TIMEOUT'
+          ? 'E_TIMEOUT'
+          : rawCode === 'E_CHIEF_HOST_EXIT' || rawCode === 'E_CHIEF_HOST_START'
+            ? 'E_AGENT_UNAVAILABLE'
+            : 'E_INTERNAL'
+      const msg = err instanceof Error ? err.message : (typeof obj?.message === 'string' && obj.message ? obj.message : fallbackMessage)
+      const details = obj?.details !== null && obj?.details !== undefined && typeof obj.details === 'object' && !Array.isArray(obj.details)
+        ? (obj.details as never)
+        : undefined
+      return new ProtocolError(mappedCode, msg, details)
+    }
     L.handle('node.bot.create', (async (p: ParamsOf<'node.bot.create'>) => {
       const host = this.o.botHost
       if (host === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this device cannot create bots')
-      const created = await host.create({
-        name: p.name,
-        ...(p.role !== undefined ? { role: p.role } : {}),
-        ...(p.instructions !== undefined ? { instructions: p.instructions } : {}),
-        ...(p.model !== undefined ? { model: p.model } : {}),
-        ...(p.effort !== undefined ? { effort: p.effort } : {}),
-        ...(p.color !== undefined ? { color: p.color } : {}),
-        ...(p.projectMeta !== undefined ? { projectMeta: p.projectMeta } : {}),
-      })
+      const created = await (async () => {
+        try {
+          return await host.create({
+            name: p.name,
+            ...(p.role !== undefined ? { role: p.role } : {}),
+            ...(p.instructions !== undefined ? { instructions: p.instructions } : {}),
+            ...(p.model !== undefined ? { model: p.model } : {}),
+            ...(p.effort !== undefined ? { effort: p.effort } : {}),
+            ...(p.color !== undefined ? { color: p.color } : {}),
+            ...(p.projectMeta !== undefined ? { projectMeta: p.projectMeta } : {}),
+          })
+        } catch (err) {
+          throw toBotHostError(err, 'bot create failed')
+        }
+      })()
       // The runtime mints the id: a create that lands on a live id must not shadow the existing agent entry.
       if (this.o.agents.some((a) => a.id === created.agent.id)) throw new ProtocolError('E_CONFLICT', 'an agent with this id already exists', { agentId: created.agent.id } as never)
       this.o.agents.push({
         id: created.agent.id, adapter: created.agent.adapter, name: created.agent.name, kind: created.agent.kind,
         ...(created.agent.model !== undefined ? { model: created.agent.model } : {}),
+        ...(created.agent.eagerResume !== undefined ? { eagerResume: created.agent.eagerResume } : {}),
       })
       await this.refreshAgents()
       const decl = this.agentDecls.find((a) => a.id === created.agent.id)
@@ -3179,10 +3212,17 @@ export class DeviceNode {
      */
     L.handle('node.bot.delete', (async (p: ParamsOf<'node.bot.delete'>) => {
       const host = this.o.botHost
-      if (host?.delete === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this device cannot delete bots')
+      const del = host?.delete?.bind(host)
+      if (del === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'this device cannot delete bots')
       const agent = this.o.agents.find((a) => a.id === p.agentId && a.kind === 'server-bot')
       if (agent === undefined) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { agentId: p.agentId } as never)
-      const result = await host.delete({ agentId: p.agentId })
+      const result = await (async () => {
+        try {
+          return await del({ agentId: p.agentId })
+        } catch (err) {
+          throw toBotHostError(err, 'bot delete failed')
+        }
+      })()
       if (result.deleted !== true) throw new ProtocolError('E_INTERNAL', 'the runtime did not delete the bot', { agentId: p.agentId } as never)
       const index = this.o.agents.indexOf(agent)
       if (index >= 0) this.o.agents.splice(index, 1)
@@ -3497,14 +3537,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.list', ((p: ParamsOf<'node.session.list'>) => {
       const own = [...this.recs.values()].filter((r) => r.meta.agentId === p.agentId && r.meta.state !== 'archived' && (p.cwd === undefined || r.meta.cwd === p.cwd)).map((r) => r.meta)
-      const includeUnimported = this.o.discovery?.includePreexisting === true
-      const found = this.discoveredMetas().filter((m) =>
-        m.agentId === p.agentId
-        && (p.cwd === undefined || m.cwd === p.cwd)
-        && !own.some((o) => o.engineRef === m.engineRef)
-        && (includeUnimported || (m.engineRef !== undefined && this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) !== undefined)),
-      )
-      const sorted = [...own, ...found].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, p.limit)
+      const sorted = own.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, p.limit)
       const fits = (sessions: readonly SessionMeta[]) => utf8ByteLength(JSON.stringify({ sessions })) <= SESSION_LIST_MAX_BYTES
       if (fits(sorted)) return { sessions: sorted }
       const withoutCommands = sorted.map((s) => {
@@ -3541,7 +3574,17 @@ export class DeviceNode {
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
       const id = p.sessionId ?? `s_${randomUUID()}`
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id && r.meta.id !== id && r.meta.state !== 'archived')) throw new ProtocolError('E_CONFLICT', 'Super Agent has one permanent conversation')
-      const cwd = await this.validateCwd(p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
+      const candidateCwd = p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path
+      let cwd: string
+      if (p.startedBy === 'device' && p.mode !== 'new') {
+        try {
+          cwd = await this.validateCwd(candidateCwd)
+        } catch {
+          cwd = await this.validateCwd(this.o.locations.workspace.path)
+        }
+      } else {
+        cwd = await this.validateCwd(candidateCwd)
+      }
       const permissionMode = p.permissionMode ?? (p.writes ? 'write' : 'read')
       if ((permissionMode !== 'read') !== p.writes) throw new ProtocolError('E_VALIDATION', 'permissionMode and writes must agree')
       if (p.mode === 'resume' || p.mode === 'attach') {
@@ -3553,18 +3596,19 @@ export class DeviceNode {
       const prevEffort = existing?.meta.effort
       const prevPlanMode = existing?.meta.planMode
       const prevModeId = existing?.meta.modeId
+      const isExternalAttach = p.mode === 'attach' && p.startedBy === 'device' && p.engineRef !== undefined
       const meta: SessionMeta = existing?.meta ?? {
         id, agentId: p.agentId, deviceId: this.localId,
         // The hub owns the visible title. A device never invents "New session"; it says "untitled" with titleSource default
         // and adopts the engine's own title later when the hub has not named it.
-        title: p.title ?? '', titleSource: p.title !== undefined && p.title !== '' ? 'user' : 'default',
+        title: p.title ?? '', titleSource: p.title !== undefined && p.title !== '' ? (isExternalAttach ? 'engine' : 'user') : 'default',
         cwd, ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy ?? 'you', writes: p.writes,
         ...(p.taskId ? { taskId: p.taskId } : {}), ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}),
         ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}),
         ...(p.worker === true ? { worker: true } : {}),
         createdAt: Date.now(), lastAt: Date.now(),
       }
-      if (p.title !== undefined) { meta.title = p.title; meta.titleSource = p.title === '' ? 'default' : 'user' }
+      if (p.title !== undefined) { meta.title = p.title; meta.titleSource = p.title === '' ? 'default' : (isExternalAttach ? 'engine' : 'user') }
       if (p.model !== undefined) meta.model = p.model
       if (p.effort !== undefined) meta.effort = p.effort
       const reqModeId = cleanModeId(p.modeId)
@@ -3581,9 +3625,12 @@ export class DeviceNode {
       meta.writes = p.writes
       meta.permissionMode = permissionMode
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
-      // Resuming a CLI session the device discovered: reuse the engine's real name instead of a placeholder.
-      const known = existing === undefined && p.engineRef !== undefined ? this.discover().find((x) => x.engineRef === p.engineRef) : undefined
-      if (known !== undefined && (meta.titleSource === 'default' || meta.titleSource === 'auto') && known.title.trim() !== '') { meta.title = known.title.slice(0, 500); meta.titleSource = 'engine' }
+      // Resuming/attaching a CLI session the device discovered: reuse the engine's real name instead of a placeholder.
+      if (existing === undefined && p.engineRef !== undefined && (meta.titleSource === 'default' || meta.titleSource === 'auto')) {
+        const cachedTitle = this.discoveredMetaCache.get(`dev:${p.agentId}:${p.engineRef}`)?.title?.trim()
+        const knownTitle = cachedTitle || this.discover().find((x) => x.engineRef === p.engineRef)?.title?.trim()
+        if (knownTitle) { meta.title = knownTitle.slice(0, 500); meta.titleSource = 'engine' }
+      }
       const r = existing ?? this.newRec(meta, agent)
       this.recs.set(id, r)
       // An explicit model/effort/mode on open is applied like every other launch option: an already-open engine session is
@@ -3596,7 +3643,19 @@ export class DeviceNode {
       )) {
         r.off?.(); await r.session.close(); r.session = undefined
       }
-      try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) { if (p.writes) this.leases.releaseBySession(id); if (existing === undefined) this.recs.delete(id); throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed') }
+      if (isExternalAttach) {
+        // Manual external session import attaches metadata/lineage lazily without spawning the native CLI or
+        // replaying ACP `session/load` / risking fallback `session/new` thread creation; the runtime opens on first send.
+        // Do NOT prematurely mark `discoveryBaseline` here with `Date.now()` — `importSessionHistory` records the
+        // authoritative historical `batch.lastAt` once the final page (`hasMore: false`) completes.
+        this.lineage.record(id, p.engineRef!)
+      } else {
+        try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) { if (p.writes) this.leases.releaseBySession(id); if (existing === undefined) this.recs.delete(id); throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed') }
+        if (p.startedBy === 'device' && r.meta.engineRef) {
+          this.lineage.record(id, r.meta.engineRef)
+          this.discoveryBaseline.markImported(p.agentId, r.meta.engineRef, r.meta.lastAt)
+        }
+      }
       if (p.model !== undefined || p.effort !== undefined) {
         this.recordApplied(p.agentId, { ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}) })
       }

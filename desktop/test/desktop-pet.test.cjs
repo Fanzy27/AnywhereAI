@@ -10,6 +10,7 @@ const { pathToFileURL } = require('node:url')
 const {
   resolvePetDock,
   resolvePetAlwaysOnTopLevel,
+  isMainWindowActive,
   computePetWindowBounds,
   isCursorInPetZone,
   normalizePetConfig,
@@ -432,6 +433,134 @@ test('createDesktopPetManager uses standard focusable window (not NSPanel), floa
     assert.equal(dropRes.files.length, 1)
     assert.equal(dropRes.files[0].name, 'drop-note.txt')
     assert.equal(Buffer.from(dropRes.files[0].dataBase64, 'base64').toString('utf8'), 'dropped content')
+  } finally {
+    mgr.shutdown()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('desktop pet suppresses proactive alert popups while main window is active/focused and resumes in background', async () => {
+  const { EventEmitter } = require('node:events')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-pet-alert-suppress-'))
+
+  // Pure helper checks
+  assert.equal(isMainWindowActive(null), false)
+  assert.equal(isMainWindowActive({ isDestroyed: () => true, isVisible: () => true, isMinimized: () => false, isFocused: () => true }), false)
+  assert.equal(isMainWindowActive({ isDestroyed: () => false, isVisible: () => false, isMinimized: () => false, isFocused: () => true }), false)
+  assert.equal(isMainWindowActive({ isDestroyed: () => false, isVisible: () => true, isMinimized: () => true, isFocused: () => true }), false)
+  assert.equal(isMainWindowActive({ isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => false }), false)
+  assert.equal(isMainWindowActive({ isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => true }), true)
+
+  const mainState = { destroyed: false, visible: true, minimized: false, focused: true }
+  const mockMainWin = {
+    isDestroyed: () => mainState.destroyed,
+    isVisible: () => mainState.visible,
+    isMinimized: () => mainState.minimized,
+    isFocused: () => mainState.focused,
+    webContents: { send: () => {} },
+  }
+
+  let petWin = null
+  class MockPetWin extends EventEmitter {
+    constructor(opts) {
+      super()
+      this.opts = opts
+      this.destroyed = false
+      this.visible = true
+      this.focused = false
+      this.sent = []
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: { id: 1 },
+        setWindowOpenHandler: () => {},
+        setBackgroundThrottling: () => {},
+        send: (ch, payload) => { this.sent.push({ ch, payload }) },
+        focus: () => {},
+      })
+      petWin = this
+    }
+    isDestroyed() { return this.destroyed }
+    isMinimized() { return false }
+    isVisible() { return this.visible }
+    isFocused() { return this.focused }
+    setBounds() {}
+    setFocusable() {}
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setIgnoreMouseEvents() {}
+    showInactive() { this.visible = true }
+    show() { this.visible = true }
+    focus() { this.focused = true; this.emit('focus') }
+    loadFile() {}
+    destroy() { this.destroyed = true; this.emit('closed') }
+  }
+
+  const ipcOnHandlers = new Map()
+  const ipcMain = {
+    on: (ch, fn) => ipcOnHandlers.set(ch, fn),
+    handle: () => {},
+    removeListener: () => {},
+  }
+  const screen = Object.assign(new EventEmitter(), {
+    getPrimaryDisplay: () => ({ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }),
+    getAllDisplays: () => [{ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }],
+    getDisplayNearestPoint: () => ({ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }),
+    getCursorScreenPoint: () => ({ x: 500, y: 500 }),
+  })
+  const app = Object.assign(new EventEmitter(), {
+    isReady: () => true,
+    getPath: () => tmpDir,
+  })
+
+  const mgr = createDesktopPetManager({
+    app,
+    BrowserWindow: MockPetWin,
+    screen,
+    ipcMain,
+    trusted: () => {},
+    getMainWindow: () => mockMainWin,
+    showWindow: () => {},
+    capture: () => {},
+    onConfigChange: () => {},
+  })
+
+  try {
+    mgr.configure({ enabled: true })
+    const petEvent = { sender: petWin.webContents, senderFrame: petWin.webContents.mainFrame }
+    const lastState = () => petWin.sent.filter((m) => m.ch === 'aa:pet-win:state').at(-1)?.payload
+
+    // 1. Main window is open & focused -> initial state suppresses alerts & blocks 'alert' mode requests
+    ipcOnHandlers.get('aa:pet-win:ready')(petEvent)
+    assert.equal(lastState().alertsSuppressed, true)
+    ipcOnHandlers.get('aa:pet-win:mode')(petEvent, { mode: 'alert', focus: false })
+    assert.equal(lastState().viewMode, 'idle')
+    assert.equal(lastState().alertsSuppressed, true)
+
+    // 2. Focus moves from main window directly to pet window (e.g. clicking cat while main UI is open) -> stays suppressed
+    mainState.focused = false
+    petWin.focused = true
+    app.emit('browser-window-blur', {}, mockMainWin)
+    await new Promise((r) => setTimeout(r, 180))
+    assert.equal(lastState().alertsSuppressed, true)
+
+    // 3. User switches away to another app (neither mainWin nor petWin focused) -> suppression releases, alerts allowed
+    petWin.focused = false
+    petWin.emit('blur')
+    await new Promise((r) => setTimeout(r, 180))
+    assert.equal(lastState().alertsSuppressed, false)
+    ipcOnHandlers.get('aa:pet-win:mode')(petEvent, { mode: 'alert', focus: false })
+    assert.equal(lastState().viewMode, 'alert')
+
+    // 4. User opens/focuses main window while an alert card is visible -> immediately collapses to idle
+    mainState.focused = true
+    app.emit('browser-window-focus', {}, mockMainWin)
+    assert.equal(lastState().viewMode, 'idle')
+    assert.equal(lastState().alertsSuppressed, true)
+
+    // 5. User minimizes main window -> immediate unsuppression
+    mainState.minimized = true
+    mainState.focused = false
+    mgr.syncMainWindowFocus({ immediateUnsuppress: true })
+    assert.equal(lastState().alertsSuppressed, false)
   } finally {
     mgr.shutdown()
     fs.rmSync(tmpDir, { recursive: true, force: true })

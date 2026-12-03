@@ -862,3 +862,138 @@ test("BootstrapAgent connect_client_and_sync verifies Chief online and surfaces 
   const cardFail = eventsFail.find((e) => e.type === "connected_card");
   assert.equal(cardFail?.chiefStatus, "sync_failed");
 });
+
+test("BootstrapAgent connect_client_and_sync refuses loopback 127.0.0.1 by default and omits mobile QR even if allowLoopbackTunnel is set", async () => {
+  let joinCalls = 0;
+  const baseSetup = {
+    getModelConfigInternal: () => ({ protocol: "openai", url: "https://api.example.com/v1", key: "k", model: "gpt-test" }),
+    status: async () => ({ mode: "unconfigured", sshHosts: [], sshKeys: [] }),
+    joinRemote: async (args) => {
+      joinCalls++;
+      return { hub: { url: args.url, token: "tok_loopback" }, deviceId: "dev_loopback" };
+    },
+    syncModelToServer: async () => ({ synced: true, chief: { configured: true, chiefOnline: true } }),
+    getChiefModelStatus: async () => ({ ok: true, configured: true, chiefOnline: true }),
+  };
+
+  // Case 1: Agent tries to connect via SSH tunnel 127.0.0.1 without allowLoopbackTunnel -> rejected with E_LOOPBACK_URL_FORBIDDEN
+  const eventsBlocked = [];
+  let blockedToolResult = null;
+  let turn1 = 0;
+  const mgrBlocked = createBootstrapAgentManager({
+    setup: baseSetup,
+    chiefOnlinePollMs: 0,
+    fetchImpl: async (_url, opts) => {
+      turn1++;
+      const reqBody = JSON.parse(opts.body);
+      if (turn1 === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: null,
+                tool_calls: [{
+                  id: "tc_loop_1",
+                  type: "function",
+                  function: {
+                    name: "connect_client_and_sync",
+                    arguments: JSON.stringify({
+                      url: "http://127.0.0.1:8787",
+                      deviceCode: "DEV-LOOP-1",
+                      clientCode: "MOB-LOOP-1",
+                    }),
+                  },
+                }],
+              },
+            }],
+          }),
+        };
+      }
+      const toolMsg = reqBody.messages.find((m) => m.role === "tool" && m.tool_call_id === "tc_loop_1");
+      blockedToolResult = JSON.parse(toolMsg.content);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: "需要先放行 80/443 获取公网 IP 短期 HTTPS 证书。" } }] }),
+      };
+    },
+    emitEvent: (evt) => eventsBlocked.push(evt),
+  });
+
+  const s1 = await mgrBlocked.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  for (let i = 0; i < 60 && !eventsBlocked.some((e) => e.type === "thinking" && !e.active); i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await mgrBlocked.close({ sessionId: s1.sessionId });
+
+  assert.equal(joinCalls, 0, "joinRemote must NOT be called when loopback URL is rejected");
+  assert.equal(blockedToolResult?.ok, false);
+  assert.equal(blockedToolResult?.error, "E_LOOPBACK_URL_FORBIDDEN");
+  assert.ok(String(blockedToolResult?.detail || "").includes("shortlived IP HTTPS"));
+  assert.equal(eventsBlocked.find((e) => e.type === "connected_card"), undefined);
+
+  // Case 2: Explicit allowLoopbackTunnel: true connects desktop ONLY and strips clientCode/deepLink so no 127.0.0.1 QR is rendered
+  const eventsTunnel = [];
+  let tunnelToolResult = null;
+  let turn2 = 0;
+  const mgrTunnel = createBootstrapAgentManager({
+    setup: baseSetup,
+    chiefOnlinePollMs: 0,
+    fetchImpl: async (_url, opts) => {
+      turn2++;
+      const reqBody = JSON.parse(opts.body);
+      if (turn2 === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: null,
+                tool_calls: [{
+                  id: "tc_loop_2",
+                  type: "function",
+                  function: {
+                    name: "connect_client_and_sync",
+                    arguments: JSON.stringify({
+                      url: "http://127.0.0.1:8787",
+                      deviceCode: "DEV-LOOP-2",
+                      clientCode: "MOB-LOOP-2",
+                      deepLink: "anywhereai://connect?url=http%3A%2F%2F127.0.0.1%3A8787&code=DEV-LOOP-2",
+                      allowLoopbackTunnel: true,
+                    }),
+                  },
+                }],
+              },
+            }],
+          }),
+        };
+      }
+      const toolMsg = reqBody.messages.find((m) => m.role === "tool" && m.tool_call_id === "tc_loop_2");
+      tunnelToolResult = JSON.parse(toolMsg.content);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: "仅电脑通过本机隧道连接，未生成手机二维码。" } }] }),
+      };
+    },
+    emitEvent: (evt) => eventsTunnel.push(evt),
+  });
+
+  const s2 = await mgrTunnel.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  for (let i = 0; i < 60 && !eventsTunnel.some((e) => e.type === "thinking" && !e.active); i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await mgrTunnel.close({ sessionId: s2.sessionId });
+
+  assert.equal(joinCalls, 1);
+  assert.equal(tunnelToolResult?.ok, true);
+  assert.equal(tunnelToolResult?.mobileQrEmitted, false);
+  assert.ok(String(tunnelToolResult?.warning || "").includes("127.0.0.1"));
+  const cardTunnel = eventsTunnel.find((e) => e.type === "connected_card");
+  assert.ok(cardTunnel, "Expected connected_card event");
+  assert.equal(cardTunnel.clientCode, "", "Loopback connected_card must strip clientCode so mobile QR is never shown");
+  assert.equal(cardTunnel.deepLink, "");
+});

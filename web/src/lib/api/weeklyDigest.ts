@@ -266,14 +266,14 @@ export function useWeeklyDigest(days = 7, enabled = true): LiveWeeklyDigestState
     const stream = clientStream()
     let prev = stream.state
     let due: number | null = null
-    const schedule = () => {
+    const schedule = (delayMs = 300) => {
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void c.refresh() }, 300)
+      due = window.setTimeout(() => { due = null; void c.refresh() }, delayMs)
     }
-    const offInbox = stream.subscribeInbox(schedule)
-    const offReset = stream.subscribeReset(schedule)
+    const offInbox = stream.subscribeInbox(() => schedule())
+    const offReset = stream.subscribeReset(() => schedule(2_000))
     const offState = stream.onState((st) => {
-      if (st === 'live' && prev !== 'live') schedule()
+      if (st === 'live' && prev !== 'live' && stream.shouldReconcileRest()) schedule(2_000)
       prev = st
     })
     const offFrame = stream.subscribe((frame) => {

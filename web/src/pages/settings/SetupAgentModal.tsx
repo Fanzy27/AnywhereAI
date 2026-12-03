@@ -22,6 +22,7 @@ import {
   type ServerProvisionProgress,
 } from '../../lib/setup'
 import type { HubConfig } from '../../lib/api'
+import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
 
 interface SetupProgressState {
   phase: ServerProvisionProgress['phase'] | 'done'
@@ -67,8 +68,9 @@ export interface SetupAgentModalProps {
   mode: BootstrapAgentMode
   engine: 'api' | 'cli'
   cliId?: 'claude' | 'codex'
+  errorContext?: string
   onClose: () => void
-  onConnected?: (hub: HubConfig, mode: 'remote' | 'local') => void | Promise<void>
+  onConnected?: (hub: HubConfig, mode: 'remote' | 'local', serverUrl?: string) => void | Promise<void>
 }
 
 export interface ModalBox {
@@ -263,7 +265,9 @@ function ConnectedCardInline({
   const t = useT()
   const { toast } = useStore()
   const [qrUrl, setQrUrl] = useState<string>('')
-  const mobilePayload = item.clientCode ? `${item.url}|${item.clientCode}` : ''
+  const loopbackUrl = isLoopbackUrl(item.url)
+  const plainHttpUrl = !loopbackUrl && isPlainHttpUrl(item.url)
+  const mobilePayload = !loopbackUrl && item.clientCode ? `${item.url}|${item.clientCode}` : ''
 
   useEffect(() => {
     if (!mobilePayload) return
@@ -332,6 +336,13 @@ function ConnectedCardInline({
         </div>
       )}
 
+      {item.mode === 'remote' && loopbackUrl && (
+        <div className="server-probe-alert is-warn" role="alert">
+          <strong>{t('live.pair.loopbackTitle')}</strong>
+          <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('live.pair.loopbackBody', { url: item.url })}</p>
+        </div>
+      )}
+
       {mobilePayload && (
         <div className="bs-qr-row">
           {qrUrl && <img src={qrUrl} alt={t('live.pair.qr')} className="bs-qr-img" width={132} height={132} />}
@@ -341,6 +352,9 @@ function ConnectedCardInline({
               <strong>{t('setupAgent.mobileReadyTitle')}</strong>
             </div>
             <p className="settings-hint" style={{ margin: 0 }}>{t('setupAgent.mobileReadySub')}</p>
+            {plainHttpUrl && (
+              <p className="settings-err" style={{ margin: 0 }}>{t('live.pair.httpMobileBody')}</p>
+            )}
             <div className="row gap-2 wrap">
               <Button
                 size="sm"
@@ -362,7 +376,7 @@ function ConnectedCardInline({
   )
 }
 
-export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose, onConnected }: SetupAgentModalProps) {
+export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorContext, onClose, onConnected }: SetupAgentModalProps) {
   const t = useT()
   const { lang } = useStore()
   const bridge = window.aaSetup
@@ -626,7 +640,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
           notices: evt.notices,
         }])
         if (evt.hub) {
-          void onConnected?.(evt.hub, evt.mode)
+          void onConnected?.(evt.hub, evt.mode, evt.url)
         }
       } else if (evt.type === 'error') {
         setStopping(false)
@@ -647,7 +661,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
       })
     })
 
-    void setupValue(bridge.bootstrapStart({ mode, lang, engine, cliId }))
+    void setupValue(bridge.bootstrapStart({ mode, lang, engine, cliId, ...(errorContext ? { errorContext } : {}) }))
       .then((res) => {
         if (!active) {
           void bridge.bootstrapClose?.({ sessionId: res.sessionId })

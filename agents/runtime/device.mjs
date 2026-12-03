@@ -156,7 +156,8 @@ const channel = new HostChannel(child, {
 })
 const ready = channel.ready
 const observeVault = params => node.link.request('core.vault.observe', params)
-const catalog = { models: (provider.plugin?.config?.models??[{id:model,name:model}]).map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{})})), model }
+const providerModels = provider.plugin?.config?.models ?? provider.plugin?.config?.providers?.[provider.provider]?.models ?? [{ id: model, name: model }]
+const catalog = { models: providerModels.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Number.isFinite(m.contextWindow)&&m.contextWindow>0?{contextWindow:Math.round(m.contextWindow)}:{})})), model }
 adapter = createDshAdapter({channel,DraftEmitter,model,role:process.env.AA_DSH_ROLE === 'agent' ? 'agent' : 'chief',forkSupported:process.env.AA_DSH_ROLE === 'agent',observeVault,catalog})
 // Every non-Chief Bot is its own DSH agent: one adapter pinned to that Bot id over the same host process.
 // Enable eagerResume so permanent Project Bot sessions restore their event observer on startup and background wakes
@@ -261,7 +262,7 @@ try {
         clearInterval(watchTimer)
         void stop()
       }
-    }, 30_000)
+    }, 10_000)
     watchTimer.unref?.()
   }
   console.log(JSON.stringify({ level: 'info', message: 'Chief DeviceNode started', hostname: hostname(), model }))

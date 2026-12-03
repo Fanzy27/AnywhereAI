@@ -385,8 +385,11 @@ class CalendarSyncStore {
     const stream = clientStream()
     let last = stream.state
     const offInbox = stream.subscribeInbox(() => this.schedule())
-    const offReset = stream.subscribeReset(() => this.schedule())
-    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    const offReset = stream.subscribeReset(() => this.schedule(1_600))
+    const offState = stream.onState((st) => {
+      if (st === 'live' && last !== 'live' && stream.shouldReconcileRest()) this.schedule(1_600)
+      last = st
+    })
     const offFrame = stream.subscribe((frame) => {
       if (frame.msg.type === 'event' && frame.msg.event.kind === 'doc_written' && frame.msg.event.path.startsWith('calendar/')) {
         this.schedule()
@@ -413,9 +416,9 @@ class CalendarSyncStore {
     }
   }
 
-  private schedule(): void {
+  private schedule(delayMs = PUSH_DEBOUNCE_MS): void {
     if (this.pushTimer !== null) return
-    this.pushTimer = setTimeout(() => { this.pushTimer = null; void this.load() }, PUSH_DEBOUNCE_MS)
+    this.pushTimer = setTimeout(() => { this.pushTimer = null; void this.load() }, delayMs)
   }
 
   load = async (): Promise<void> => {

@@ -8,6 +8,7 @@ import { mkdtempSync, mkdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DeviceNode, type DeviceBotHost } from '../src/node.ts'
+import { createDeviceManager } from '../src/manager.ts'
 import { DraftEmitter } from '../src/adapters/emitter.ts'
 import type { AgentAdapter, CatalogInfo, OpenOptions } from '../src/adapters/types.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
@@ -182,4 +183,132 @@ test('node without a bot host refuses node.bot.delete with E_UNSUPPORTED_METHOD'
   try {
     await assert.rejects(hub.call('node.bot.delete', { agentId: 'bot-1' }), (e: { code?: string }) => e.code === 'E_UNSUPPORTED_METHOD')
   } finally { await node.stop(); await hub.close() }
+})
+
+test('createDeviceManager wires dynamic botHost, capabilities, onMcpSync, refreshAgents, and preserves structured bot errors', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-mgr-bot-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const userDataDir = join(root, 'shell'); mkdirSync(userDataDir)
+  const hub = await FakeHub.start()
+  const superFake = fakeAdapter('deepseek-chat')
+  const currentAgents: Array<{ id: string; name: string; kind: string; model?: string; eagerResume?: boolean; adapter: AgentAdapter }> = [
+    { id: 'dsh', name: 'Anywhere', kind: 'super', model: 'deepseek-chat', eagerResume: true, adapter: superFake.adapter },
+  ]
+  const mcpPayloads: unknown[] = []
+  const deleted: string[] = []
+  let localMode = true
+  let failNextWith: Error | undefined
+  let botSeq = 0
+
+  const manager = createDeviceManager({
+    userDataDir,
+    homeDir,
+    appVersion: '0.1.0-test',
+    platform: process.platform,
+    configuredAgents: () => currentAgents,
+    capabilities: () => (localMode ? ['chief', 'dsh-host'] : []),
+    onMcpSync: (payload) => { mcpPayloads.push(payload) },
+    botHost: () => (!localMode ? undefined : {
+      async create(input) {
+        if (failNextWith) {
+          const err = failNextWith
+          failNextWith = undefined
+          throw err
+        }
+        botSeq++
+        const fake = fakeAdapter(input.model ?? 'deepseek-chat')
+        return {
+          agent: {
+            id: `local-bot-${String(botSeq)}`,
+            name: input.name,
+            kind: 'server-bot',
+            model: input.model ?? 'deepseek-chat',
+            eagerResume: true,
+            adapter: fake.adapter,
+          },
+        }
+      },
+      async delete(input) {
+        deleted.push(input.agentId)
+        return { deleted: true }
+      },
+    }),
+  })
+
+  try {
+    hub.pairCodes.add('mgr-bot-code-1')
+    await manager.pair({ code: 'mgr-bot-code-1', hubUrl: hub.url })
+    await manager.start()
+    await waitFor(() => hub.hellos.length > 0, 6000, 'manager hello')
+
+    const hello = (hub.hellos.at(-1) as { node: { meta?: { capabilities?: string[] }; agents: Array<{ id: string; kind: string }> } }).node
+    assert.ok(hello.meta?.capabilities?.includes('chief'), 'local mode manager must advertise chief capability')
+    assert.ok(hello.agents.some((a) => a.id === 'dsh' && a.kind === 'super'))
+
+    // Project Bot creation via node.bot.create succeeds on DeviceManager
+    const created = await hub.call('node.bot.create', {
+      name: 'Demo 管家',
+      role: '项目管家',
+      projectMeta: {
+        projectId: 'prj_local_1',
+        name: 'Demo',
+        slug: 'demo',
+        deviceId: 'dev_local',
+        rootPath: homeDir,
+        docPath: 'projects/demo',
+        autonomyMode: 'auto_low_risk',
+      },
+    })
+    assert.equal(created.agent.id, 'local-bot-1')
+    assert.equal(created.agent.kind, 'server-bot')
+    assert.equal(currentAgents.find((a) => a.id === 'local-bot-1')?.eagerResume, true, 'eagerResume must be preserved')
+
+    // Plain Error with platform code/details from a CJS botHost is converted cleanly into ProtocolError
+    failNextWith = Object.assign(new Error('E_BOT_NAME_TAKEN'), { code: 'E_CONFLICT', details: { reason: 'bot_name_taken' } })
+    await assert.rejects(
+      hub.call('node.bot.create', { name: 'Demo 管家' }),
+      (e: { code?: string; details?: { reason?: string } }) => e.code === 'E_CONFLICT' && e.details?.reason === 'bot_name_taken',
+    )
+
+    failNextWith = Object.assign(new Error('host exited'), { code: 'E_CHIEF_HOST_EXIT' })
+    await assert.rejects(
+      hub.call('node.bot.create', { name: 'After Exit' }),
+      (e: { code?: string }) => e.code === 'E_AGENT_UNAVAILABLE',
+    )
+
+    // MCP sync reaches the external onMcpSync hook and caches latest payload
+    const syncRes = await hub.call('node.mcp.sync', {
+      revision: 'local-1',
+      agents: { dsh: [], 'local-bot-1': [] },
+    })
+    assert.equal(syncRes.applied, true)
+    assert.equal(mcpPayloads.length, 1)
+    assert.equal(manager.getLatestMcpSync()?.revision, 'local-1')
+
+    // refreshAgents pushes an updated hello when runtime-state updates currentAgents
+    currentAgents.find((a) => a.id === 'local-bot-1')!.name = 'Demo 管家 v2'
+    await manager.refreshAgents()
+    assert.equal((hub.updates.at(-1) as any).agents.find((a: any) => a.id === 'local-bot-1')?.name, 'Demo 管家 v2')
+
+    // node.bot.delete forwards to botHost.delete and removes the agent
+    const delRes = await hub.call('node.bot.delete', { agentId: 'local-bot-1' })
+    assert.deepEqual(delRes, { deleted: true })
+    assert.deepEqual(deleted, ['local-bot-1'])
+
+    // Switching to remote mode (botHost thunk returns undefined) rebuilds DeviceNode without botHost
+    localMode = false
+    await manager.stop()
+    const hellosBefore = hub.hellos.length
+    await manager.start()
+    await waitFor(() => hub.hellos.length > hellosBefore, 6000, 'remote mode hello')
+    const remoteHello = (hub.hellos.at(-1) as { node: { meta?: { capabilities?: string[] } } }).node
+    assert.ok(!remoteHello.meta?.capabilities?.includes('chief'), 'remote mode must not advertise chief capability')
+    await assert.rejects(
+      hub.call('node.bot.create', { name: 'Remote Refused' }),
+      (e: { code?: string }) => e.code === 'E_UNSUPPORTED_METHOD',
+    )
+  } finally {
+    await manager.stop()
+    await hub.close()
+  }
 })

@@ -5,7 +5,7 @@
  * code copied). Tolerant: unknown/malformed lines are skipped and counted; fields are probed under several names.
  * `root` MUST be passed by the caller; nothing here knows the real `~/.claude`.
  */
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, statSync, type Dirent } from 'node:fs'
 import { basename, join } from 'node:path'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
@@ -141,22 +141,50 @@ function listJsonl(dir: string): string[] {
   try { return readdirSync(dir).filter((n) => n.endsWith('.jsonl')).map((n) => join(dir, n)) } catch { return [] }
 }
 
-/** Scan `<root>/projects`. Sub-agent transcripts become sessions with `parentEngineRef` + `agentPath`. */
+/** Scan `<root>/projects`. Sub-agent transcripts become sessions with `parentEngineRef` + `agentPath` + `isSubagent: true`. */
 export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
   const projects = join(opts.root, 'projects')
   if (!existsSync(projects)) return []
+  const includeSubagents = opts.includeSubagents !== false
+  const candidates: Array<{ file: string; mtime: number; parentRef?: string; agentPath?: string[] }> = []
+  let projDirs
+  try { projDirs = readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch { return [] }
+  for (const proj of projDirs) {
+    const pdir = join(projects, proj.name)
+    for (const f of listJsonl(pdir)) {
+      if (!includeSubagents && basename(f).startsWith('agent-')) continue
+      let mtime: number
+      try { mtime = statSync(f).mtimeMs } catch { continue }
+      if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) continue
+      candidates.push({ file: f, mtime })
+    }
+    // new layout: <session>/subagents/agent-*.jsonl
+    if (includeSubagents) {
+      let subDirs: Dirent[] = []
+      try { subDirs = readdirSync(pdir, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch { subDirs = [] }
+      for (const sd of subDirs) {
+        for (const f of listJsonl(join(pdir, sd.name, 'subagents'))) {
+          let mtime: number
+          try { mtime = statSync(f).mtimeMs } catch { continue }
+          if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) continue
+          candidates.push({ file: f, mtime, parentRef: sd.name, agentPath: [basename(f, '.jsonl').replace(/^agent-/, '')] })
+        }
+      }
+    }
+  }
+  // Sort by newest modification time BEFORE applying `maxFiles` so older projects never shadow recent sessions.
+  candidates.sort((a, b) => b.mtime - a.mtime)
+
   const out: DiscoveredSession[] = []
-  let visited = 0
   const max = opts.maxFiles ?? 5_000
-  const add = (file: string, parentRef?: string, agentPath?: string[]): void => {
-    if (visited++ >= max) return
-    let mtime: number
-    try { mtime = statSync(file).mtimeMs } catch { return }
-    if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) return
-    const useDefaultWindow = opts.headBytes === undefined && opts.tailBytes === undefined && opts.recentLimit === undefined
+  const useDefaultWindow = opts.headBytes === undefined && opts.tailBytes === undefined && opts.recentLimit === undefined
+  for (const cand of candidates) {
+    if (out.length >= max) break
+    const { file, mtime, parentRef, agentPath } = cand
     const info = (useDefaultWindow ? claudeTranscriptCache.getOrParse(file, () => parseClaudeTranscript(file, opts)) : undefined) ?? parseClaudeTranscript(file, opts)
     const id = info.sessionId ?? basename(file, '.jsonl')
-    const isSub = parentRef !== undefined || info.sidechain
+    const isSub = parentRef !== undefined || info.sidechain || basename(file).startsWith('agent-')
+    if (!includeSubagents && isSub) continue
     const engineRef = isSub ? (info.agentId !== undefined ? `${info.sessionId ?? parentRef ?? id}:${info.agentId}` : `${id}:${basename(file, '.jsonl')}`) : id
     const parent = parentRef ?? (info.sidechain ? info.sessionId : undefined)
     const monitoringFresh = info.hasOpenBgMonitor
@@ -173,22 +201,10 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
       lastAt: info.lastAt ?? Math.round(mtime), createdAt: info.startedAt, startedBy: 'device',
       externalState,
       ...(workingMode ? { workingMode } : {}),
+      ...(isSub ? { isSubagent: true } : {}),
       ...(isSub && parent !== undefined && parent !== engineRef ? { parentEngineRef: parent, agentPath: agentPath ?? [info.agentId ?? basename(file, '.jsonl')] } : {}),
       file, recent: info.recent, skippedLines: info.skipped, format: info.format,
     })
-  }
-  for (const proj of readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory())) {
-    const pdir = join(projects, proj.name)
-    for (const f of listJsonl(pdir)) {
-      const name = basename(f, '.jsonl')
-      // legacy sidechain files live next to the session files, named agent-<id>.jsonl
-      add(f)
-      void name
-    }
-    // new layout: <session>/subagents/agent-*.jsonl
-    for (const sd of readdirSync(pdir, { withFileTypes: true }).filter((d) => d.isDirectory())) {
-      for (const f of listJsonl(join(pdir, sd.name, 'subagents'))) add(f, sd.name, [basename(f, '.jsonl').replace(/^agent-/, '')])
-    }
   }
   return out.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
 }
