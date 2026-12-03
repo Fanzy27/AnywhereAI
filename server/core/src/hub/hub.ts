@@ -838,12 +838,17 @@ export class Hub {
     // touching the device/lease; a same-owner retry is idempotent (the server may have committed the first attempt even
     // when its HTTP response was lost), while a collision with another session is a hard conflict.
     if (input.sessionId !== undefined) {
-      if (!/^ses_[A-Za-z0-9_-]{8,}$/.test(input.sessionId)) throw new ProtocolError('E_VALIDATION', 'sessionId must look like ses_<8+ url-safe chars>')
-      if (input.mode === 'new') {
-        const existing = await this.store.getMeta(input.sessionId)
-        if (existing) {
+      if (!/^ses_[A-Za-z0-9_-]{8,120}$/.test(input.sessionId)) {
+        throw new ProtocolError('E_VALIDATION', 'sessionId must look like ses_<8..120 url-safe chars>')
+      }
+      const existing = await this.store.getMeta(input.sessionId)
+      if (existing) {
+        if (input.mode === 'new') {
           if (existing.deviceId === input.deviceId && existing.agentId === input.agentId && existing.state !== 'archived') return { session: existing }
           throw new ProtocolError('E_CONFLICT', 'session id already exists', { sessionId: input.sessionId })
+        }
+        if (existing.deviceId !== input.deviceId || existing.agentId !== input.agentId || existing.state === 'archived') {
+          throw new ProtocolError('E_CONFLICT', 'session id belongs to another device/agent or is archived', { sessionId: input.sessionId })
         }
       }
     }
@@ -1026,6 +1031,7 @@ export class Hub {
   async patchSession(sessionId: string, patch: SessionPatch): Promise<{ session: SessionMeta }> {
     return this.openLanes.run(`configure:${sessionId}`, async () => {
       const s = await this.store.require(sessionId)
+      if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
       const deviceFields = patch.permissionMode !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.cwd !== undefined || patch.noProject !== undefined || patch.planMode !== undefined || patch.modeId !== undefined
       if (!deviceFields) {
         let titleMeta: SessionMeta | undefined
@@ -1316,6 +1322,16 @@ export class Hub {
   ): Promise<ResultOf<'node.session.command'>> {
     const s = await this.store.require(sessionId)
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    const cmdTrimLower = input.command.trim().replace(/^\/+/, '').toLowerCase()
+    const isCompact = cmdTrimLower === 'compact'
+      || (s.commands?.some((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === cmdTrimLower && c.modeAction === 'compact') ?? false)
+    if (isCompact && (s.state === 'running' || s.state === 'waiting_user' || s.turn_active === true)) {
+      return {
+        ok: false,
+        handled: true,
+        error: 'Finish the active turn before running /compact',
+      }
+    }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(s.device_id)
     if (input.attachments?.length && this.attachments) {
@@ -2060,6 +2076,28 @@ export class Hub {
     project: { id: string; name: string } | null
     digest?: { entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }
   }> {
+    return this.openLanes.run(`import:${input.deviceId}:${input.agentId}:${input.engineRef}`, async () => {
+      return this.importExternalSessionOnce(input)
+    })
+  }
+
+  private async importExternalSessionOnce(input: {
+    deviceId: string
+    agentId: string
+    engineRef: string
+    cwd?: string
+    title?: string
+    permissionMode?: 'read' | 'write' | 'full'
+    sourceStore?: string
+  }): Promise<{
+    session: SessionMeta
+    importedEvents: number
+    duplicates: number
+    truncated: boolean
+    alreadyImported: boolean
+    project: { id: string; name: string } | null
+    digest?: { entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }
+  }> {
     const dev = await this.auth.getDevice(input.deviceId)
     if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     await this.ensureDeviceOnline(input.deviceId)
@@ -2623,13 +2661,49 @@ export class Hub {
    */
   async forkSession(sourceId: string, upToAt?: number): Promise<{ session: SessionMeta }> {
     const s = await this.store.require(sourceId)
+    if (s.state === 'archived') {
+      throw new ProtocolError('E_CONFLICT', 'archived session cannot be forked')
+    }
+    if (upToAt !== undefined && (!Number.isFinite(upToAt) || upToAt < 0)) {
+      throw new ProtocolError('E_VALIDATION', 'upToAt must be a non-negative finite timestamp')
+    }
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     await this.ensureDeviceOnline(deviceId)
     const dev = await this.auth.getDevice(deviceId)
     const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
+    if (decl && isSingleSessionKind(decl.kind)) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', 'single-session agents cannot be forked', {
+        hint: 'single-session agents have one permanent conversation',
+        fork: 'none',
+      } as never)
+    }
     const fork = decl?.capabilities?.fork ?? 'none'
     if (fork === 'none') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this agent cannot fork', { hint: 'the engine has no native fork; use a snapshot/ask instead', fork } as never)
+    const [lastEndRow, lastStartRow] = await Promise.all([
+      this.db.query<{ seq: string | number; received_at: string | number }>(
+        `SELECT seq, received_at FROM session_events WHERE session_id=$1 AND kind='turn_ended' AND agent_path='[]'::jsonb ORDER BY seq DESC LIMIT 1`,
+        [sourceId],
+      ),
+      this.db.query<{ seq: string | number; received_at: string | number }>(
+        `SELECT seq, received_at FROM session_events WHERE session_id=$1 AND kind='turn_started' AND agent_path='[]'::jsonb ORDER BY seq DESC LIMIT 1`,
+        [sourceId],
+      ),
+    ])
+    const lastEndSeq = lastEndRow.rows[0] ? Number(lastEndRow.rows[0].seq) : 0
+    const lastEndAt = lastEndRow.rows[0] ? Number(lastEndRow.rows[0].received_at) : undefined
+    const lastStartSeq = lastStartRow.rows[0] ? Number(lastStartRow.rows[0].seq) : 0
+    const hasOpenTurn = s.state === 'running' || s.state === 'waiting_user' || s.turn_active === true || lastStartSeq > lastEndSeq
+    let effectiveCopyUpToAt = upToAt
+    if (hasOpenTurn) {
+      if (upToAt !== undefined) {
+        if (lastEndAt === undefined || upToAt > lastEndAt) {
+          throw new ProtocolError('E_CONFLICT', 'cannot fork inside an incomplete running turn; choose a completed turn or wait for the current turn to finish')
+        }
+      } else {
+        effectiveCopyUpToAt = lastEndAt ?? 0
+      }
+    }
     const forkParams = {
       sessionId: sourceId,
       boundary: 'last_turn_end' as const,
@@ -2672,10 +2746,13 @@ export class Hub {
       ...(s.model ? { model: s.model } : {}),
       ...(s.effort ? { effort: s.effort } : {}),
     })
+    if (opened.session.id === sourceId) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', 'fork cannot target the source session')
+    }
     // A native engine fork keeps the model context, but its platform timeline starts empty. Clone the visible source
-    // history (up to the requested message) into the new session inside the session lane so early resume metadata
-    // events never collide with copied sequence numbers.
-    await this.store.copyForkTimeline(sourceId, opened.session.id, upToAt)
+    // history (up to the requested completed turn) into the new session inside the session lane so early resume metadata
+    // events never collide with copied sequence numbers and active incomplete turns are never leaked.
+    await this.store.copyForkTimeline(sourceId, opened.session.id, effectiveCopyUpToAt)
     const meta = (await this.store.getMeta(opened.session.id))!
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
     this.analytics?.recordSessionLifecycle({

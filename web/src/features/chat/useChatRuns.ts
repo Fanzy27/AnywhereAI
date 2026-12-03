@@ -48,6 +48,14 @@ export function normalizeLoadedDraft(d: Draft): Draft {
   }
 }
 
+/** Atomically restore a failed/rejected send into `drafts[sid]` only when the latest draft is still empty. */
+export function restoreDraftInRecord(drafts: Record<string, Draft>, sid: string, fallback: Draft): Record<string, Draft> {
+  if (!fallback.text.trim() && fallback.attachments.length === 0) return drafts
+  const cur = drafts[sid]
+  if (cur && (cur.text.trim().length > 0 || cur.attachments.length > 0)) return drafts
+  return { ...drafts, [sid]: fallback }
+}
+
 function load(): Persisted {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) || '{}') as Partial<Persisted>
@@ -167,6 +175,10 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     if (prev && prev.text === dr.text && prev.attachments === dr.attachments) return d
     return { ...d, drafts: { ...d.drafts, [sid]: dr } }
   }), [])
+  const restoreDraftIfEmpty = useCallback((sid: string, fallback: Draft) => setData((d) => {
+    const nextDrafts = restoreDraftInRecord(d.drafts, sid, fallback)
+    return nextDrafts === d.drafts ? d : { ...d, drafts: nextDrafts }
+  }), [])
   const setPrefs = useCallback((sid: string, writes: boolean, patch: Partial<SessionPrefs>, agentId?: string) => setData((d) => {
     const base = d.prefs[sid] ?? (agentId ? d.agentPrefs[agentId] : undefined) ?? defaultPrefs(writes)
     const next: SessionPrefs = { ...base, ...patch }
@@ -193,5 +205,5 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data.events, o.lang])
 
-  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, setPrefs, markRead, markResult, compact }
+  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, declineQuestion, setQueue, steer, setDraft, restoreDraftIfEmpty, setPrefs, markRead, markResult, compact }
 }

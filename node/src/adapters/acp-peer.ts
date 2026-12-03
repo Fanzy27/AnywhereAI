@@ -61,15 +61,106 @@ interface PendingOutgoing {
   timer?: ReturnType<typeof setTimeout>
 }
 
-/** Extract `"id": <num|string>` from the prefix of an oversized JSON-RPC line so we can settle just that call. */
-function extractJsonRpcIdPrefix(prefix: string): string | number | undefined {
-  const m = /"id"\s*:\s*(?:(\d+)|"([^"\\]{1,128})")/.exec(prefix)
-  if (!m) return undefined
-  if (m[1] !== undefined) {
-    const n = Number(m[1])
-    return Number.isSafeInteger(n) ? n : undefined
+/**
+ * Depth-1 top-level scanner over the prefix of an oversized JSON-RPC line.
+ * Distinguishes top-level `id`, `method`, and `result`/`error` so nested keys inside
+ * `params` (e.g. `{"method":"session/update","params":{"id":1,...}}`) or inside
+ * `result`/`error` (e.g. `{"id":1,"result":{"method":"GET",...}}`) are never misclassified.
+ */
+function parseTopLevelJsonRpcPrefix(prefix: string): {
+  id?: string | number
+  hasMethod: boolean
+  hasResultOrError: boolean
+} {
+  let id: string | number | undefined
+  let hasMethod = false
+  let hasResultOrError = false
+  const start = prefix.indexOf('{')
+  if (start === -1) return { hasMethod, hasResultOrError }
+
+  let i = start + 1
+  const len = prefix.length
+  const skipWs = (): void => { while (i < len && /\s/.test(prefix[i]!)) i++ }
+  const readString = (): string | undefined => {
+    if (prefix[i] !== '"') return undefined
+    i++
+    let out = ''
+    while (i < len) {
+      const ch = prefix[i++]!
+      if (ch === '\\') {
+        if (i >= len) return undefined
+        out += prefix[i++]!
+      } else if (ch === '"') {
+        return out
+      } else {
+        out += ch
+      }
+    }
+    return undefined
   }
-  return m[2]
+  const skipValue = (): boolean => {
+    skipWs()
+    if (i >= len) return false
+    const ch = prefix[i]!
+    if (ch === '"') return readString() !== undefined
+    if (ch === '{' || ch === '[') {
+      let depth = 0
+      let inStr = false
+      while (i < len) {
+        const c = prefix[i++]!
+        if (inStr) {
+          if (c === '\\') { i++; continue }
+          if (c === '"') inStr = false
+        } else {
+          if (c === '"') inStr = true
+          else if (c === '{' || c === '[') depth++
+          else if (c === '}' || c === ']') {
+            depth--
+            if (depth === 0) return true
+          }
+        }
+      }
+      return false
+    }
+    while (i < len && !/[\s,}\]]/.test(prefix[i]!)) i++
+    return true
+  }
+
+  while (i < len) {
+    skipWs()
+    if (i >= len || prefix[i] === '}') break
+    if (prefix[i] === ',') { i++; continue }
+    const key = readString()
+    if (key === undefined) break
+    skipWs()
+    if (prefix[i] !== ':') break
+    i++
+    skipWs()
+    if (key === 'method') {
+      hasMethod = true
+      if (!skipValue()) break
+    } else if (key === 'result' || key === 'error') {
+      hasResultOrError = true
+      if (!skipValue()) break
+    } else if (key === 'id') {
+      if (prefix[i] === '"') {
+        const s = readString()
+        if (s !== undefined && s.length > 0 && s.length <= 128) id = s
+        else break
+      } else {
+        const numStart = i
+        while (i < len && !/[\s,}\]]/.test(prefix[i]!)) i++
+        const rawNum = prefix.slice(numStart, i)
+        if (/^\d+$/.test(rawNum)) {
+          const n = Number(rawNum)
+          if (Number.isSafeInteger(n)) id = n
+        }
+      }
+    } else {
+      if (!skipValue()) break
+    }
+  }
+  return { ...(id !== undefined ? { id } : {}), hasMethod, hasResultOrError }
 }
 
 export class AcpJsonRpcPeer {
@@ -253,8 +344,18 @@ export class AcpJsonRpcPeer {
     }
     if (this.lineBytes + frag.byteLength > this.maxLineBytes) {
       this.droppingOversized = true
-      const head = Buffer.concat([...this.lineChunks, frag.subarray(0, 512)]).subarray(0, 512)
-      this.oversizedPrefix = head.toString('utf8')
+      const headParts: Buffer[] = []
+      let collected = 0
+      for (const chunk of this.lineChunks) {
+        if (collected >= 512) break
+        const slice = chunk.subarray(0, 512 - collected)
+        headParts.push(slice)
+        collected += slice.byteLength
+      }
+      if (collected < 512) {
+        headParts.push(frag.subarray(0, 512 - collected))
+      }
+      this.oversizedPrefix = Buffer.concat(headParts).toString('utf8')
       this.lineChunks = []
       this.lineBytes = 0
       return
@@ -268,18 +369,18 @@ export class AcpJsonRpcPeer {
     this.droppingOversized = false
     this.oversizedPrefix = ''
     this.handlers.onOtherLine?.(prefix, true)
-    const id = extractJsonRpcIdPrefix(prefix)
-    if (typeof id === 'number') {
-      const pending = this.pending.get(id)
+    const parsed = parseTopLevelJsonRpcPrefix(prefix)
+    if (!parsed.hasMethod && typeof parsed.id === 'number') {
+      const pending = this.pending.get(parsed.id)
       if (pending) {
-        this.pending.delete(id)
+        this.pending.delete(parsed.id)
         if (pending.timer) clearTimeout(pending.timer)
         pending.reject(new Error(`ACP response exceeded max line size (${String(this.maxLineBytes)} bytes)`))
         return
       }
     }
-    if (id !== undefined && prefix.includes('"method"')) {
-      this.enqueueWrite({ jsonrpc: '2.0', id, error: { code: -32600, message: 'ACP request exceeded max line size' } })
+    if (parsed.hasMethod && !parsed.hasResultOrError && parsed.id !== undefined) {
+      this.enqueueWrite({ jsonrpc: '2.0', id: parsed.id, error: { code: -32600, message: 'ACP request exceeded max line size' } })
     }
   }
 
@@ -370,6 +471,16 @@ export class AcpJsonRpcPeer {
   }
 
   private readonly onInputEnd = (): void => {
+    if (!this.terminalError) {
+      if (this.droppingOversized) {
+        this.handleOversizedComplete()
+      } else if (this.lineChunks.length > 0) {
+        const raw = Buffer.concat(this.lineChunks).toString('utf8').replace(/\r$/, '').trim()
+        this.lineChunks = []
+        this.lineBytes = 0
+        if (raw) this.handleLine(raw)
+      }
+    }
     this.close(new AcpConnectionClosedError('ACP stdout closed'))
   }
 

@@ -141,26 +141,50 @@ export class AttachmentCache {
   }
 
   private resolveRefUrl(ref: string): string {
-    if (ref.startsWith('/api/v1/attachments/')) {
-      return `${this.hubBaseUrl}${ref}`
-    }
-    let parsed: URL
-    try {
-      parsed = new URL(ref)
-    } catch {
+    if (!ref || /[\u0000-\u001f\u007f\\]/.test(ref)) {
       throw new ProtocolError('E_VALIDATION', 'invalid attachment ref')
     }
     const base = new URL(this.hubBaseUrl)
-    if (parsed.origin !== base.origin || !parsed.pathname.startsWith('/api/v1/attachments/')) {
+    let parsed: URL
+    try {
+      parsed = ref.startsWith('/') ? new URL(ref, base) : new URL(ref)
+    } catch {
+      throw new ProtocolError('E_VALIDATION', 'invalid attachment ref')
+    }
+    if (parsed.origin !== base.origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      throw new ProtocolError('E_VALIDATION', 'attachment ref must target the connected hub')
+    }
+    const rawPath = ref.startsWith('/') ? (ref.split(/[?#]/, 1)[0] ?? '') : parsed.pathname
+    for (const seg of [...rawPath.split('/'), ...parsed.pathname.split('/')]) {
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(seg)
+      } catch {
+        throw new ProtocolError('E_VALIDATION', 'invalid attachment ref encoding')
+      }
+      if (decoded === '..' || decoded === '.' || decoded.includes('/') || decoded.includes('\\')) {
+        throw new ProtocolError('E_VALIDATION', 'attachment ref must not contain path traversal')
+      }
+    }
+    const basePrefix = base.pathname.replace(/\/+$/, '')
+    const expectedPrefix = `${basePrefix}/api/v1/attachments/`
+    if (!parsed.pathname.startsWith(expectedPrefix) && !parsed.pathname.startsWith('/api/v1/attachments/')) {
       throw new ProtocolError('E_VALIDATION', 'attachment ref must target the connected hub')
     }
     return parsed.toString()
   }
 
-  async prepare(sessionId: string, attachments?: readonly InputAttachment[]): Promise<LocalAttachment[]> {
+  async prepare(
+    sessionId: string,
+    attachments?: readonly InputAttachment[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<LocalAttachment[]> {
     if (!attachments || attachments.length === 0) return []
     const out: LocalAttachment[] = []
     for (const att of attachments) {
+      if (opts?.signal?.aborted) {
+        throw new ProtocolError('E_CONFLICT', 'attachment download cancelled', { id: att.id })
+      }
       if (!att.ref) {
         out.push({
           id: att.id,
@@ -175,26 +199,34 @@ export class AttachmentCache {
 
       const dest = this.resolveSafePath(sessionId, att.id, att.name)
       let data: Buffer | undefined
+      let cacheValid = false
+      let cachedSize: number | undefined
 
       if (existsSync(dest)) {
         try {
           const st = await stat(dest)
           if (st.isFile() && st.size <= this.maxBytes && (att.size === undefined || st.size === att.size)) {
+            cacheValid = true
+            cachedSize = st.size
             if ((isRasterImage(att) && st.size <= MAX_BASE64_IMAGE_BYTES) || this.remoteStager !== undefined) {
               data = await readFile(dest)
             }
           }
         } catch {
+          cacheValid = false
           data = undefined
         }
       }
 
-      if (!existsSync(dest) || (att.size !== undefined && (await stat(dest).catch(() => undefined))?.size !== att.size)) {
+      if (!cacheValid) {
         const url = this.resolveRefUrl(att.ref)
         const token = this.getToken()
+        const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+        const signal = opts?.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal
         const res = await fetch(url, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: AbortSignal.timeout(this.timeoutMs),
+          redirect: 'error',
+          signal,
         })
         if (!res.ok) {
           throw new ProtocolError('E_NOT_FOUND', `failed to download attachment (${res.status})`, { id: att.id })
@@ -209,7 +241,7 @@ export class AttachmentCache {
         await mkdir(join(dest, '..'), { recursive: true })
         const tmp = `${dest}.tmp-${randomBytes(6).toString('hex')}`
         try {
-          await this.streamToFile(res, tmp, att.id)
+          cachedSize = await this.streamToFile(res, tmp, att.id, signal)
           await rename(tmp, dest)
         } catch (e) {
           await unlink(tmp).catch(() => undefined)
@@ -217,7 +249,11 @@ export class AttachmentCache {
         }
       }
 
-      const sizeBytes = att.size ?? data?.length ?? (await stat(dest)).size
+      const actualSize = cachedSize ?? (await stat(dest)).size
+      if (actualSize > this.maxBytes) {
+        throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'attachment exceeds maximum allowed size', { id: att.id })
+      }
+      const sizeBytes = actualSize
       let effectiveData = data
       let effectiveMediaType = att.mediaType
       let base64Image: string | undefined
@@ -265,27 +301,45 @@ export class AttachmentCache {
     await this.remoteStager?.cleanupSession?.(sessionId)
   }
 
-  private async streamToFile(res: Response, tmpPath: string, id: string): Promise<number> {
+  private async streamToFile(res: Response, tmpPath: string, id: string, signal?: AbortSignal): Promise<number> {
     const ws = createWriteStream(tmpPath, { mode: 0o600 })
     let closed = false
-    const destroyWs = () => {
+    let streamErr: Error | undefined
+    ws.on('error', (err) => {
+      streamErr = err
+    })
+    const destroyWs = async (): Promise<void> => {
       if (closed) return
       closed = true
-      try { ws.destroy() } catch { /* ignore */ }
+      if (!ws.closed) {
+        const closedPromise = once(ws, 'close').catch(() => undefined)
+        try { ws.destroy() } catch { /* ignore */ }
+        await closedPromise
+      }
     }
     try {
       let total = 0
       if (res.body) {
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          if (signal?.aborted) {
+            await destroyWs()
+            throw (signal.reason instanceof Error ? signal.reason : new Error('attachment download aborted'))
+          }
+          if (streamErr) throw streamErr
           const b = Buffer.from(chunk)
           total += b.length
           if (total > this.maxBytes) {
-            destroyWs()
+            await destroyWs()
             throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'attachment exceeds maximum allowed size', { id })
           }
           if (!ws.write(b)) await once(ws, 'drain')
         }
       }
+      if (signal?.aborted) {
+        await destroyWs()
+        throw (signal.reason instanceof Error ? signal.reason : new Error('attachment download aborted'))
+      }
+      if (streamErr) throw streamErr
       closed = true
       await new Promise<void>((resolve, reject) => {
         ws.once('error', reject)
@@ -293,7 +347,7 @@ export class AttachmentCache {
       })
       return total
     } catch (e) {
-      destroyWs()
+      await destroyWs()
       throw e
     }
   }

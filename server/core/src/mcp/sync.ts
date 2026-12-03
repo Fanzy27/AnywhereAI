@@ -162,7 +162,13 @@ export class McpSyncService {
       for (const row of rows) {
         const allowedTools = Array.isArray(row.allowed_tools_json) ? row.allowed_tools_json : null
         if (row.transport === 'stdio') {
-          const secrets = decryptSecrets(this.vault, row.secrets_enc)
+          let secrets
+          try {
+            secrets = decryptSecrets(this.vault, row.secrets_enc)
+          } catch (err) {
+            this.log.warn({ err, serverId: row.id, agentId: agent.id }, 'skipping stdio MCP mount with undecryptable credentials during sync')
+            continue
+          }
           mounts.push({
             serverId: row.id,
             slug: row.slug,

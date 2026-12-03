@@ -92,13 +92,13 @@ function FileCopyButton({ text }: { text: string }) {
   )
 }
 
-interface DirCacheEntry {
+export interface DirCacheEntry {
   entries: DirEntry[]
   error: string | null
   loading: boolean
 }
 
-interface TreeRow {
+export interface TreeRow {
   path: string
   name: string
   kind: DirEntry['kind']
@@ -106,6 +106,99 @@ interface TreeRow {
   isExpanded: boolean
   isLoading: boolean
   error: string | null
+}
+
+/**
+ * Flatten the loaded Explorer directory cache into display rows.
+ * When `query` is non-empty, preserves every intermediate ancestor folder of a matching descendant
+ * so deeply nested files remain nested at their true depth instead of being orphaned.
+ */
+export function buildFileTreeRows(opts: {
+  dirCache: Readonly<Record<string, DirCacheEntry>>
+  expandedDirs: ReadonlySet<string>
+  rootPath: string
+  showDotfiles: boolean
+  query: string
+}): TreeRow[] {
+  const { dirCache, expandedDirs, rootPath, showDotfiles } = opts
+  const q = opts.query.trim().toLowerCase()
+
+  if (q) {
+    const collectFiltered = (dirPath: string, depth: number): TreeRow[] => {
+      const cached = dirCache[dirPath]
+      if (!cached) return []
+      const matched: TreeRow[] = []
+      for (const entry of cached.entries) {
+        if (!showDotfiles && entry.name.startsWith('.')) continue
+        const fullPath = joinPath(dirPath, entry.name)
+        const isDir = entry.kind === 'dir'
+        const childState = isDir ? dirCache[fullPath] : undefined
+        const selfMatch = entry.name.toLowerCase().includes(q) || fullPath.toLowerCase().includes(q)
+        const descendants = isDir && childState ? collectFiltered(fullPath, depth + 1) : []
+        if (selfMatch || descendants.length > 0) {
+          matched.push({
+            path: fullPath,
+            name: entry.name,
+            kind: entry.kind,
+            depth,
+            isExpanded: isDir && (expandedDirs.has(fullPath) || descendants.length > 0),
+            isLoading: childState?.loading ?? false,
+            error: childState?.error ?? null,
+          })
+          if (descendants.length > 0) matched.push(...descendants)
+        }
+      }
+      return matched
+    }
+    return collectFiltered(rootPath, 0)
+  }
+
+  const rows: TreeRow[] = []
+  const walk = (dirPath: string, depth: number) => {
+    const cached = dirCache[dirPath]
+    if (!cached) return
+    for (const entry of cached.entries) {
+      if (!showDotfiles && entry.name.startsWith('.')) continue
+      const fullPath = joinPath(dirPath, entry.name)
+      const isDir = entry.kind === 'dir'
+      const isExpanded = isDir && expandedDirs.has(fullPath)
+      const childState = isDir ? dirCache[fullPath] : undefined
+      rows.push({
+        path: fullPath,
+        name: entry.name,
+        kind: entry.kind,
+        depth,
+        isExpanded,
+        isLoading: childState?.loading ?? false,
+        error: childState?.error ?? null,
+      })
+      if (isExpanded) walk(fullPath, depth + 1)
+    }
+  }
+  walk(rootPath, 0)
+  return rows
+}
+
+/** Resolve exact session change badge (`A`/`M`) for a file row without false-positive basename collisions or folder tags. */
+export function resolveFileRowChangeStatus(
+  changeByPath: ReadonlyMap<string, 'A' | 'M'>,
+  rootPath: string,
+  row: Pick<TreeRow, 'path' | 'name' | 'kind'>,
+): 'A' | 'M' | undefined {
+  if (row.kind === 'dir') return undefined
+  const cleanRoot = rootPath && rootPath !== '.' ? rootPath.replace(/\/+$/, '') : ''
+  const rel = cleanRoot && row.path.startsWith(`${cleanRoot}/`)
+    ? row.path.slice(cleanRoot.length + 1)
+    : row.path
+  const normPath = row.path.replace(/^\.\//, '')
+  const normRel = rel.replace(/^\.\//, '')
+  return (
+    changeByPath.get(row.path)
+    ?? changeByPath.get(normPath)
+    ?? changeByPath.get(rel)
+    ?? changeByPath.get(normRel)
+    ?? changeByPath.get(`./${normRel}`)
+  )
 }
 
 /** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
@@ -370,7 +463,11 @@ export function FilesTab({
   const [refreshing, setRefreshing] = useState(false)
   const [deliveredOpen, setDeliveredOpen] = useState(() => initialExplorer?.deliveredOpen ?? true)
   const [openEditorsOpen, setOpenEditorsOpen] = useState(() => initialExplorer?.openEditorsOpen ?? true)
-  const seqRef = useRef(0)
+  const sessionGenRef = useRef(0)
+  const rootSeqRef = useRef(0)
+  const dirSeqRef = useRef(new Map<string, number>())
+  const expandedDirsRef = useRef(expandedDirs)
+  expandedDirsRef.current = expandedDirs
   const rootInputRef = useRef<HTMLInputElement>(null)
   const prevSessionKeyRef = useRef<string>(`${sessionId}\u0000${store.cacheKey ?? ''}`)
   const boundCacheKeyRef = useRef<string | null>(store.cacheKey)
@@ -381,20 +478,28 @@ export function FilesTab({
 
   const loadDir = useCallback(async (dirPath: string, opts?: { setAsRoot?: boolean }) => {
     const target = dirPath.trim() || '.'
-    const seq = ++seqRef.current
+    const gen = sessionGenRef.current
+    const rootSeq = opts?.setAsRoot ? ++rootSeqRef.current : 0
+    const dirSeq = (dirSeqRef.current.get(target) ?? 0) + 1
+    dirSeqRef.current.set(target, dirSeq)
     setDirCache((prev) => ({
       ...prev,
       [target]: { entries: prev[target]?.entries ?? [], error: null, loading: true },
     }))
     const res = await store.listDirectory(target)
+    if (gen !== sessionGenRef.current || dirSeqRef.current.get(target) !== dirSeq) return
     if (res.ok) {
       const resolved = res.path || target
+      if (resolved !== target) {
+        dirSeqRef.current.set(resolved, (dirSeqRef.current.get(resolved) ?? 0) + 1)
+      }
+      const sorted = sortEntries(res.entries)
       setDirCache((prev) => ({
         ...prev,
-        [target]: { entries: sortEntries(res.entries), error: null, loading: false },
-        ...(resolved !== target ? { [resolved]: { entries: sortEntries(res.entries), error: null, loading: false } } : {}),
+        [target]: { entries: sorted, error: null, loading: false },
+        ...(resolved !== target ? { [resolved]: { entries: sorted, error: null, loading: false } } : {}),
       }))
-      if (opts?.setAsRoot && seq === seqRef.current) {
+      if (opts?.setAsRoot && rootSeq === rootSeqRef.current) {
         setRootPath(resolved)
         setRootDraft(resolved)
       }
@@ -411,6 +516,9 @@ export function FilesTab({
     const sessionKey = `${sessionId}\u0000${store.cacheKey ?? ''}`
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey
+      sessionGenRef.current += 1
+      rootSeqRef.current += 1
+      dirSeqRef.current.clear()
       boundCacheKeyRef.current = store.cacheKey
       prevCwdRef.current = cwd
       const saved = readSessionInspectorUi(store.cacheKey).explorer
@@ -433,6 +541,9 @@ export function FilesTab({
       prevCwdRef.current = cwd
       const nextRoot = cwd || '.'
       if (rootPathRef.current === '.' || rootPathRef.current === prevDefault) {
+        sessionGenRef.current += 1
+        rootSeqRef.current += 1
+        dirSeqRef.current.clear()
         setRootPath(nextRoot)
         setRootDraft(nextRoot)
         setEditingRoot(false)
@@ -492,7 +603,12 @@ export function FilesTab({
 
   const changeByPath = useMemo(() => {
     const map = new Map<string, 'A' | 'M'>()
-    for (const c of store.changes) map.set(c.path, c.isNew ? 'A' : 'M')
+    for (const c of store.changes) {
+      const status = c.isNew ? 'A' : 'M'
+      map.set(c.path, status)
+      const norm = c.path.replace(/^\.\//, '')
+      if (norm !== c.path) map.set(norm, status)
+    }
     return map
   }, [store.changes])
 
@@ -526,18 +642,16 @@ export function FilesTab({
   }, [store.pendingDir, jumpToRoot])
 
   const handleToggleDir = useCallback((dirPath: string) => {
+    const willExpand = !expandedDirsRef.current.has(dirPath)
     setExpandedDirs((prev) => {
       const next = new Set(prev)
-      if (next.has(dirPath)) {
-        next.delete(dirPath)
-      } else {
-        next.add(dirPath)
-        if (!dirCache[dirPath] || dirCache[dirPath]?.error) {
-          void loadDir(dirPath)
-        }
-      }
+      if (next.has(dirPath)) next.delete(dirPath)
+      else next.add(dirPath)
       return next
     })
+    if (willExpand && (!dirCache[dirPath] || dirCache[dirPath]?.error)) {
+      void loadDir(dirPath)
+    }
   }, [dirCache, loadDir])
 
   const handleRefresh = useCallback(async () => {
@@ -556,73 +670,10 @@ export function FilesTab({
 
   // Flatten expandable tree rows recursively for crisp Orca rendering.
   const query = filterQuery.trim().toLowerCase()
-  const treeRows = useMemo(() => {
-    const rows: TreeRow[] = []
-    const walk = (dirPath: string, depth: number) => {
-      const cached = dirCache[dirPath]
-      if (!cached) return
-      for (const entry of cached.entries) {
-        if (!showDotfiles && entry.name.startsWith('.')) continue
-        const fullPath = joinPath(dirPath, entry.name)
-        const isDir = entry.kind === 'dir'
-        const isExpanded = isDir && expandedDirs.has(fullPath)
-        const childState = isDir ? dirCache[fullPath] : undefined
-        if (query) {
-          // When filtering: include matching files, or dirs whose name or loaded descendants match.
-          const selfMatch = entry.name.toLowerCase().includes(query) || fullPath.toLowerCase().includes(query)
-          const subRows: TreeRow[] = []
-          if (isDir && childState) {
-            const collectMatching = (subPath: string, subDepth: number) => {
-              const subCached = dirCache[subPath]
-              if (!subCached) return
-              for (const sub of subCached.entries) {
-                if (!showDotfiles && sub.name.startsWith('.')) continue
-                const sp = joinPath(subPath, sub.name)
-                if (sub.name.toLowerCase().includes(query) || sp.toLowerCase().includes(query)) {
-                  subRows.push({
-                    path: sp,
-                    name: sub.name,
-                    kind: sub.kind,
-                    depth: subDepth,
-                    isExpanded: sub.kind === 'dir' && expandedDirs.has(sp),
-                    isLoading: false,
-                    error: null,
-                  })
-                }
-                if (sub.kind === 'dir' && dirCache[sp]) collectMatching(sp, subDepth + 1)
-              }
-            }
-            collectMatching(fullPath, depth + 1)
-          }
-          if (selfMatch || subRows.length > 0) {
-            rows.push({
-              path: fullPath,
-              name: entry.name,
-              kind: entry.kind,
-              depth,
-              isExpanded: isDir && (isExpanded || subRows.length > 0),
-              isLoading: childState?.loading ?? false,
-              error: childState?.error ?? null,
-            })
-            rows.push(...subRows)
-          }
-          continue
-        }
-        rows.push({
-          path: fullPath,
-          name: entry.name,
-          kind: entry.kind,
-          depth,
-          isExpanded,
-          isLoading: childState?.loading ?? false,
-          error: childState?.error ?? null,
-        })
-        if (isExpanded) walk(fullPath, depth + 1)
-      }
-    }
-    walk(rootPath, 0)
-    return rows
-  }, [dirCache, expandedDirs, rootPath, showDotfiles, query])
+  const treeRows = useMemo(
+    () => buildFileTreeRows({ dirCache, expandedDirs, rootPath, showDotfiles, query }),
+    [dirCache, expandedDirs, rootPath, showDotfiles, query],
+  )
 
   const filteredPresented = useMemo(() => {
     if (!query) return latestPresented
@@ -937,10 +988,7 @@ export function FilesTab({
             )}
             {treeRows.map((row) => {
               const isDir = row.kind === 'dir'
-              const rel = rootPath && rootPath !== '.' && row.path.startsWith(`${rootPath.replace(/\/+$/, '')}/`)
-                ? row.path.slice(rootPath.replace(/\/+$/, '').length + 1)
-                : row.path
-              const status = changeByPath.get(row.path) ?? changeByPath.get(rel) ?? changeByPath.get(row.name)
+              const status = resolveFileRowChangeStatus(changeByPath, rootPath, row)
               return (
                 <div key={row.path} className="orca-fe-row-wrap">
                   <button

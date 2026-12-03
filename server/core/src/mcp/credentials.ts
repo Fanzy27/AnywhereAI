@@ -145,6 +145,15 @@ export function hasDestinationChanged(prev: McpDestinationShape, next: McpDestin
   return normalizeMcpUrlOrigin(prev.url) !== normalizeMcpUrlOrigin(next.url)
 }
 
+const HEADER_SECRET_FIELDS = new Set(['apiKey', 'bearerToken'])
+const SAFE_AUTH_SCHEME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/
+
+function assertSafeHeaderSecretValue(field: string, value: string): void {
+  if (HEADER_SECRET_FIELDS.has(field) && /[\r\n\0]/.test(value)) {
+    throw new ProtocolError('E_VALIDATION', `${field} value must not contain CR, LF, or NUL`, { field })
+  }
+}
+
 function resolveSingleSecretOnCreate(input: McpSingleSecretInput | undefined, field: string): string | undefined {
   if (!input) return undefined
   if (input.keep === true) {
@@ -153,6 +162,7 @@ function resolveSingleSecretOnCreate(input: McpSingleSecretInput | undefined, fi
   if (input.value === undefined || input.value.length === 0) {
     throw new ProtocolError('E_VALIDATION', `${field} value must not be empty`, { field })
   }
+  assertSafeHeaderSecretValue(field, input.value)
   return input.value
 }
 
@@ -208,6 +218,7 @@ function resolveSingleSecretOnPatch(
   if (input.value === undefined || input.value.length === 0) {
     throw new ProtocolError('E_VALIDATION', `${field} value must not be empty`, { field })
   }
+  assertSafeHeaderSecretValue(field, input.value)
   return input.value
 }
 
@@ -392,8 +403,14 @@ export function buildEffectiveAuthHeaders(
     case 'headers':
       return { ...(secrets.headers ?? {}) }
     case 'oauth2': {
-      if (!oauthTokens.accessToken) return {}
-      const scheme = oauthTokens.tokenType ?? 'Bearer'
+      if (!oauthTokens.accessToken || /[\r\n\0]/.test(oauthTokens.accessToken)) return {}
+      const rawScheme = oauthTokens.tokenType?.trim()
+      const scheme =
+        rawScheme && SAFE_AUTH_SCHEME_RE.test(rawScheme)
+          ? rawScheme.toLowerCase() === 'bearer'
+            ? 'Bearer'
+            : rawScheme
+          : 'Bearer'
       return { Authorization: `${scheme} ${oauthTokens.accessToken}` }
     }
   }

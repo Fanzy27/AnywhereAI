@@ -21,6 +21,7 @@ import type { McpOAuthService } from './oauth.ts'
 import { parseMcpPaste } from './paste.ts'
 import type { McpProbeService } from './probe.ts'
 import type { McpRelayService } from './relay.ts'
+import { isLoopbackHost } from './ssrf.ts'
 import type { McpRegistryService } from './store.ts'
 
 export interface McpRoutesDeps {
@@ -82,8 +83,7 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRoutesDeps): vo
 
   const isLoopbackOrigin = (origin: string): boolean => {
     try {
-      const host = new URL(origin).hostname
-      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+      return isLoopbackHost(new URL(origin).hostname)
     } catch {
       return false
     }
@@ -146,6 +146,8 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRoutesDeps): vo
       .code(out.status)
       .header('content-type', 'text/html; charset=utf-8')
       .header('cache-control', 'no-store')
+      .header('x-content-type-options', 'nosniff')
+      .header('referrer-policy', 'no-referrer')
     return out.html
   })
 

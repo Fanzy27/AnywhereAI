@@ -24,6 +24,7 @@ import type { AgentModeDecl } from '../../lib/api/protocol'
 import { permissionCatalogFor } from '../../../../packages/protocol/src/permission-modes.ts'
 import { AgentLoginModal } from './AgentLoginModal'
 import { Composer } from './Composer'
+import { findMatchingSlashCommand } from './slashCommands'
 import { WorkspaceControl } from './WorkspaceControl'
 import { deriveDraftPermissionTier, resolveInitialDraftConfig } from './agentConfig'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
@@ -193,9 +194,10 @@ export function DraftSession({
   }
 
   const executeDraftCommand = (command: string, args: string) => {
-    const lower = command.toLowerCase()
-    const matched = commands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
-    if (lower === 'plan' || matched?.modeAction === 'plan') {
+    const lower = command.replace(/^\/+/, '').trim().toLowerCase()
+    const matched = findMatchingSlashCommand(commands, lower)
+    const matchedLower = matched?.name.replace(/^\/+/, '').trim().toLowerCase()
+    if (lower === 'plan' || matchedLower === 'plan' || matched?.modeAction === 'plan') {
       if (!deviceOnline) {
         toast(!online ? t('chat.netOffline', { name: agent.name }) : t('live.err.E_DEVICE_OFFLINE'), { tone: 'danger' })
         return

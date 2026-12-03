@@ -343,7 +343,7 @@ export function rewriteClaudeTranscriptForFork(
     if (obj && isClaudeUserTurnStart(obj)) turnStarts.push(i)
   }
 
-  interface TurnSpan { start: number; rawEnd: number; cleanEnd: number; completed: boolean }
+  interface TurnSpan { start: number; rawEnd: number; cleanEnd: number; completedEnd: number; completed: boolean }
   const turns: TurnSpan[] = []
   for (let t = 0; t < turnStarts.length; t++) {
     const start = t === 0 ? 0 : turnStarts[t]!
@@ -352,17 +352,32 @@ export function rewriteClaudeTranscriptForFork(
     while (cleanEnd > start && parsed[cleanEnd]!.obj?.['type'] === 'queue-operation') {
       cleanEnd -= 1
     }
-    let completed = t < turnStarts.length - 1
-    if (!completed) {
-      for (let i = start; i <= rawEnd; i++) {
+    let lastCompletedAssistant = -1
+    for (let i = start; i <= cleanEnd; i++) {
+      const obj = parsed[i]!.obj
+      if (obj && isClaudeCompletedAssistant(obj)) {
+        lastCompletedAssistant = i
+      }
+    }
+    const completed = t < turnStarts.length - 1 || lastCompletedAssistant >= 0
+    // If the turn completed once, then received a wakeup (e.g. `<task-notification>`) and began
+    // an in-flight tool_use continuation that has not reached a completed assistant response yet,
+    // `onlyCompletedTurns` must trim back to `lastCompletedAssistant` to avoid leaving a dangling tool_use.
+    let completedEnd = cleanEnd
+    if (lastCompletedAssistant >= 0 && lastCompletedAssistant < cleanEnd) {
+      let hasInflightContinuation = false
+      for (let i = lastCompletedAssistant + 1; i <= cleanEnd; i++) {
         const obj = parsed[i]!.obj
-        if (obj && isClaudeCompletedAssistant(obj)) {
-          completed = true
+        if (!obj) continue
+        const typ = obj['type']
+        if (typ === 'user' || (typ === 'assistant' && !isClaudeCompletedAssistant(obj))) {
+          hasInflightContinuation = true
           break
         }
       }
+      if (hasInflightContinuation) completedEnd = lastCompletedAssistant
     }
-    turns.push({ start, rawEnd, cleanEnd, completed })
+    turns.push({ start, rawEnd, cleanEnd, completedEnd, completed })
   }
 
   const hasCompletedTurn = turns.length > 0
@@ -394,9 +409,19 @@ export function rewriteClaudeTranscriptForFork(
           if (fallback < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: true }
           selectedTurn = fallback
         }
-        sliceEnd = turns[selectedTurn]!.cleanEnd + 1
+        sliceEnd = (opts.onlyCompletedTurns ? turns[selectedTurn]!.completedEnd : turns[selectedTurn]!.cleanEnd) + 1
+      } else if (opts.onlyCompletedTurns) {
+        let lastCompleted = -1
+        for (let t = turns.length - 1; t >= 0; t--) {
+          if (turns[t]!.completed) { lastCompleted = t; break }
+        }
+        if (lastCompleted < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
+        sliceEnd = turns[lastCompleted]!.completedEnd + 1
       }
     } else {
+      if (opts.onlyCompletedTurns && !hasCompletedTurn) {
+        return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
+      }
       const anyTs = parsed.some((p) => p.ts !== undefined)
       if (anyTs) {
         let lastMatch = -1
@@ -413,7 +438,7 @@ export function rewriteClaudeTranscriptForFork(
         if (turns[t]!.completed) { lastCompleted = t; break }
       }
       if (lastCompleted < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
-      sliceEnd = turns[lastCompleted]!.cleanEnd + 1
+      sliceEnd = turns[lastCompleted]!.completedEnd + 1
     } else if (!hasCompletedTurn) {
       return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
     }
@@ -873,6 +898,10 @@ export class ClaudeSdkSession implements AdapterSession {
   ): Promise<PermissionResult> {
     const path = ctx.agentID ? [ctx.agentID] : []
     const mustAsk = NEVER_AUTO_APPROVE_TOOLS.has(toolName)
+
+    if (ctx.signal.aborted) {
+      return { behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID }
+    }
 
     if (!mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
       return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
@@ -1377,6 +1406,7 @@ export class ClaudeSdkSession implements AdapterSession {
 
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running || this.dead) return false
+    if (/^\/compact(?:\s|$)/i.test(text.trim())) return false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.inbox.push(buildClaudeUserContent(text, attachments), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
@@ -1394,7 +1424,7 @@ export class ClaudeSdkSession implements AdapterSession {
     if (typeof fn !== 'function') return false
     try {
       await fn.call(this.queryHandle, taskId)
-      if (this.activeTaskIds.delete(taskId)) {
+      if (this.activeTaskIds.delete(taskId) || this.fgTaskIds.delete(taskId)) {
         this.emitter.emit({ kind: 'task_ended', taskId, status: 'stopped' })
       }
       return true
@@ -1406,7 +1436,6 @@ export class ClaudeSdkSession implements AdapterSession {
   async answer(requestId: string, input: AnswerInput): Promise<boolean> {
     const entry = this.pending.get(requestId)
     if (!entry) return false
-    this.pending.delete(requestId)
     const allow = input.answers !== undefined ||
       (input.optionId !== undefined
         ? input.optionId === 'allow' || input.optionId === 'always'
@@ -1414,13 +1443,11 @@ export class ClaudeSdkSession implements AdapterSession {
     if (allow) {
       let updatedInput: Record<string, unknown> = entry.input
       if (entry.toolName === 'AskUserQuestion') {
-        try {
-          updatedInput = claudeQuestionInput(entry.input, input.answers)
-        } catch {
-          entry.resolve({ behavior: 'deny', message: 'Invalid question answer', decisionClassification: 'user_reject' })
-          return true
-        }
+        // Validate BEFORE deleting from `this.pending` so an invalid answer rejects cleanly
+        // (`E_CLAUDE_INVALID_ANSWER`) and leaves the pending question intact for retry.
+        updatedInput = claudeQuestionInput(entry.input, input.answers)
       }
+      this.pending.delete(requestId)
       const always = input.decision === 'allow_always' || input.optionId === 'always'
       entry.resolve({
         behavior: 'allow',
@@ -1429,6 +1456,7 @@ export class ClaudeSdkSession implements AdapterSession {
         decisionClassification: always ? 'user_permanent' : 'user_temporary',
       })
     } else {
+      this.pending.delete(requestId)
       const reason = input.message?.trim()
       const isQuestion = entry.toolName === 'AskUserQuestion'
       entry.resolve({
@@ -1616,6 +1644,10 @@ export class ClaudeSdkSession implements AdapterSession {
         modeId: this.modeId,
         output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
       }
+    }
+
+    if (cmd === 'compact' && this.running) {
+      return { ok: false, error: 'Finish the active turn before running /compact' }
     }
 
     if (cmd === 'model' && cleanArgs !== '') {

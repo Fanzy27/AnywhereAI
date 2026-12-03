@@ -17,7 +17,7 @@ import { Check, Copy } from '../../ui/icons'
 import { loadDraftBlob } from './draftBlobStore'
 import { PlainTextWithLinks } from './PlainTextWithLinks'
 
-export interface PendingSend { text: string; at: number; attachments?: UserAttachment[] }
+export interface PendingSend { text: string; at: number; attachments?: UserAttachment[]; inputId?: string }
 
 const calcElapsed = (startAt: number, endAt: number): number => Math.max(1, Math.round((endAt - startAt) / 1000))
 

@@ -45,7 +45,14 @@ import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, SelectField, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
 import { deleteDraftBlob, loadDraftBlob, saveDraftBlob } from './draftBlobStore'
-import { buildSlashEntries, parseSlashInvocation, type SlashEntryDesc } from './slashCommands'
+import {
+  buildSlashEntries,
+  findMatchingSlashCommand,
+  isCompactSlashCommand,
+  parseSlashInvocation,
+  resolveSlashTabCompletion,
+  type SlashEntryDesc,
+} from './slashCommands'
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
 import { ModePicker } from './ModePicker'
@@ -132,14 +139,16 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   const t = useT()
   const isImg = isImageAttachment(att)
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null)
+  const [previewBroken, setPreviewBroken] = useState(false)
   const [imgFailed, setImgFailed] = useState(false)
 
   useEffect(() => {
+    setPreviewBroken(false)
     setImgFailed(false)
   }, [att.id, att.ref, att.preview])
 
   useEffect(() => {
-    if (!isImg || att.preview) {
+    if (!isImg || (att.preview && !previewBroken)) {
       setFallbackUrl(null)
       return
     }
@@ -151,21 +160,23 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
         .catch(() => { if (!dead) setImgFailed(true) })
     } else {
       void loadDraftBlob(att.id).then((rec) => {
-        if (dead || !rec || typeof URL.createObjectURL !== 'function') return
+        if (dead) return
+        if (!rec || typeof URL.createObjectURL !== 'function') { setImgFailed(true); return }
         localCreated = URL.createObjectURL(rec.blob)
         setFallbackUrl(localCreated)
-      })
+      }).catch(() => { if (!dead) setImgFailed(true) })
     }
     return () => {
       dead = true
       if (localCreated && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(localCreated)
     }
-  }, [att.id, isImg, att.preview, att.ref])
+  }, [att.id, isImg, att.preview, att.ref, previewBroken])
 
-  const src = !imgFailed ? (att.preview || fallbackUrl) : null
+  const usePreview = Boolean(att.preview && !previewBroken)
+  const src = !imgFailed ? (usePreview ? att.preview : fallbackUrl) : null
   return (
     <span className={cx('cx-att-chip', att.status === 'uploading' && 'is-uploading', att.status === 'error' && 'is-error')} title={att.error || att.name}>
-      {src ? <img src={src} alt="" onError={() => setImgFailed(true)} /> : <FileText size={13} aria-hidden />}
+      {src ? <img src={src} alt="" onError={() => { if (usePreview) setPreviewBroken(true); else setImgFailed(true) }} /> : <FileText size={13} aria-hidden />}
       <span className="clamp-1">{att.name}</span>
       {att.status === 'uploading' && <span className="cx-att-pct">{att.progress ?? 0}%</span>}
       {att.status === 'error' && (
@@ -821,7 +832,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         }
       }
       sessionDraftsRef.current.delete(activeKey)
-      if (!activeSessionId && typeof URL.revokeObjectURL === 'function') {
+      if (typeof URL.revokeObjectURL === 'function') {
         for (const u of ownedBlobUrls.current) URL.revokeObjectURL(u)
       }
       ownedBlobUrls.current.clear()
@@ -1087,6 +1098,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
   const hasUploading = attachments.some((a) => a.status === 'uploading')
   const hasUploadError = attachments.some((a) => a.status === 'error')
+  const hasUnreadyAttachment = isLiveUpload && attachments.some((a) => !a.ref)
 
   const submit = (when?: 'now' | 'after_turn' | 'interrupt') => {
     const v = text.trim()
@@ -1111,18 +1123,18 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       const inv = parseSlashInvocation(v)
       if (inv) {
         const lower = inv.command.toLowerCase()
-        const matched = commands?.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
+        const matched = findMatchingSlashCommand(commands, inv.command)
         const isSkillCmd = matched?.source === 'skill' || ((includeDocsSkills ?? !runtime) && SKILLS.some((s) => s.id === lower))
         const isBuiltinCmd = lower === 'stop' || (lower === 'new' && allowNew) || lower === 'compact' || lower === 'plan'
         if (lower === 'stop') { set({ text: '' }); onCommand('stop'); return }
         if (lower === 'new' && allowNew) { set({ text: '' }); onCommand('new'); return }
-        if (lower === 'compact' || matched?.modeAction === 'compact') {
+        if (isCompactSlashCommand(inv.command, matched)) {
           if (!allowCompact) {
             toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'), { tone: 'danger' })
             return
           }
           set({ text: '' })
-          if (runtime && onExecuteCommand) void onExecuteCommand(matched?.name ?? inv.command, inv.args, [], v)
+          if (runtime && onExecuteCommand) void onExecuteCommand(matched?.name.replace(/^\/+/, '') ?? inv.command, inv.args, [], v)
           else onCommand('compact')
           return
         }
@@ -1132,7 +1144,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         if (!isSkillCmd && !treatAsPlainMessage) {
           if (onExecuteCommand) {
             const canAttach = matched?.acceptsAttachments === true && attachments.length > 0
-            if (canAttach && (hasUploading || hasUploadError)) return
+            if (canAttach && (hasUploading || hasUploadError || hasUnreadyAttachment)) return
             const passed = canAttach ? attachments : []
             if (canAttach) {
               releaseSentAttachments(passed)
@@ -1140,7 +1152,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             } else {
               set({ text: '' })
             }
-            void onExecuteCommand(matched?.name ?? inv.command, inv.args, passed, v)
+            void onExecuteCommand(matched?.name.replace(/^\/+/, '') ?? inv.command, inv.args, passed, v)
             return
           }
           if (!runtime && lower === 'plan') {
@@ -1156,7 +1168,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       toast(disabledReason || notes[0] || t('live.conn.offline.hint'))
       return
     }
-    if (hasUploading || hasUploadError) return
+    if (hasUploading || hasUploadError || hasUnreadyAttachment) return
     releaseSentAttachments(attachments)
     if (busy) {
       onSend(v, attachments, 'after_turn', { mode: 'queue' })
@@ -1165,7 +1177,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     }
     commitDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && !hasUploading && !hasUploadError && (!!text.trim() || attachments.length > 0)
+  const canSend = !disabled && !hasUploading && !hasUploadError && !hasUnreadyAttachment && (!!text.trim() || attachments.length > 0)
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -1404,12 +1416,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               if (e.key === 'Tab') {
                 e.preventDefault()
                 const chosen = slash[slashIdx] ?? slash[0]!
-                if (chosen.isSkill || chosen.hint) {
-                  set({ text: `/${chosen.key} ` })
-                  ta.current?.focus()
-                } else {
-                  run(chosen)
-                }
+                const completed = resolveSlashTabCompletion(chosen)
+                set({ text: completed.text })
+                ta.current?.focus()
                 return
               }
             }

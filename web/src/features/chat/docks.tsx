@@ -4,7 +4,7 @@
  * decision implementation in `decisionCards.tsx` (kept for the presentation script and older callers);
  * there is no second visual/interaction path here anymore.
  */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { ArrowRight } from 'lucide-react'
 import { Check, ChevronDown, Lock, Pencil, Trash2 } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
@@ -87,6 +87,7 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
   const [editing, setEditing] = useState<string | null>(null)
   const [val, setVal] = useState('')
   const [collapsed, setCollapsed] = useState(false)
+  const editHandledRef = useRef(false)
   if (!items.length) return null
   const interruptLabel = t('cx.queue.interruptNow')
   const interruptHint = supportsDirectSteer ? t('cx.queue.interruptNowHint') : t('cx.queue.stopAndSendHint')
@@ -127,14 +128,22 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                   {editing === q.id && canCancel
                     ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            editHandledRef.current = true
                             const next = val.trim()
                             if (next && next !== q.text) onEdit(q.id, next)
                             setEditing(null)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            editHandledRef.current = true
+                            setEditing(null)
                           }
-                          if (e.key === 'Escape') setEditing(null)
                         }}
                         onBlur={() => {
+                          if (editHandledRef.current) return
+                          editHandledRef.current = true
                           const next = val.trim()
                           if (next && next !== q.text) onEdit(q.id, next)
                           setEditing(null)
@@ -149,7 +158,11 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                           data-queue-action="interrupt"
                           aria-label={interruptLabel}
                           title={interruptHint}
-                          onClick={() => onSteer(q.id)}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (editing === q.id) { editHandledRef.current = true; setEditing(null) }
+                            onSteer(q.id)
+                          }}
                         >
                           <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
                         </button>
@@ -160,7 +173,7 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                         data-queue-action="edit"
                         aria-label={t('cx.queue.edit')}
                         title={t('cx.queue.edit')}
-                        onClick={() => { setEditing(q.id); setVal(q.text) }}
+                        onClick={() => { editHandledRef.current = false; setEditing(q.id); setVal(q.text) }}
                       >
                         <Pencil size={14} strokeWidth={1.7} aria-hidden />
                       </button>
@@ -170,7 +183,11 @@ export function QueueDock({ items, canSteer, supportsDirectSteer = true, onEdit,
                         data-queue-action="remove"
                         aria-label={t('cx.queue.remove')}
                         title={t('cx.queue.remove')}
-                        onClick={() => onRemove(q.id)}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          if (editing === q.id) { editHandledRef.current = true; setEditing(null) }
+                          onRemove(q.id)
+                        }}
                       >
                         <Trash2 size={14} strokeWidth={1.7} aria-hidden />
                       </button>

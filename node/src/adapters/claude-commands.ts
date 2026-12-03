@@ -3,7 +3,7 @@
  * Supports SDK (`initializationResult().commands` / `supportedCommands()`), `system/init` (`slash_commands` / `skills`),
  * local filesystem (`.claude/commands`, `.claude/skills`), and remote SSH filesystem discovery.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, posix, relative } from 'node:path'
 import type { AgentModeDecl, CommandScope, CommandSource, SlashCommandDecl } from '@anywhereai/protocol'
 import { shellQuote } from '../remote/ssh-transport.ts'
@@ -125,6 +125,8 @@ function readBoundedPrefix(filePath: string, maxBytes = 16_384): string {
 
 function walkLocalCommands(dir: string, scope: CommandScope, out: SlashCommandDecl[], limit: number): void {
   if (!existsSync(dir)) return
+  const visited = new Set<string>()
+  try { visited.add(realpathSync(dir)) } catch { return }
   const stack: string[] = [dir]
   while (stack.length > 0 && out.length < limit) {
     const cur = stack.pop()!
@@ -137,9 +139,24 @@ function walkLocalCommands(dir: string, scope: CommandScope, out: SlashCommandDe
     for (const ent of entries) {
       if (out.length >= limit) break
       const full = join(cur, ent.name)
-      if (ent.isDirectory()) {
+      let st
+      try {
+        st = ent.isSymbolicLink() ? statSync(full) : undefined
+      } catch {
+        continue
+      }
+      const isDir = st ? st.isDirectory() : ent.isDirectory()
+      const isFile = st ? st.isFile() : ent.isFile()
+      if (isDir) {
+        try {
+          const real = realpathSync(full)
+          if (visited.has(real)) continue
+          visited.add(real)
+        } catch {
+          continue
+        }
         stack.push(full)
-      } else if (ent.isFile() && ent.name.endsWith('.md')) {
+      } else if (isFile && ent.name.endsWith('.md')) {
         const rel = relative(dir, full).replace(/\\/g, '/').replace(/\.md$/i, '')
         const fallbackName = rel.split('/').filter(Boolean).join(':')
         const parsed = parseClaudeCommandFrontmatter(readBoundedPrefix(full), fallbackName)
@@ -167,8 +184,13 @@ function walkLocalSkills(dir: string, scope: CommandScope, out: SlashCommandDecl
   }
   for (const ent of entries) {
     if (out.length >= limit) break
-    if (!ent.isDirectory()) continue
-    const skillFile = join(dir, ent.name, 'SKILL.md')
+    const entryPath = join(dir, ent.name)
+    let isDir = ent.isDirectory()
+    if (!isDir && ent.isSymbolicLink()) {
+      try { isDir = statSync(entryPath).isDirectory() } catch { isDir = false }
+    }
+    if (!isDir) continue
+    const skillFile = join(entryPath, 'SKILL.md')
     if (!existsSync(skillFile)) continue
     const parsed = parseClaudeCommandFrontmatter(readBoundedPrefix(skillFile), ent.name)
     if (!parsed) continue

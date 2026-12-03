@@ -94,6 +94,7 @@ export class Channel {
     const held = this.held
     this.held = []
     for (const m of held) {
+      if (this.closed) break
       if (m.type === 'event' && m.event.seq <= afterSeq) continue
       this.pushLive(m)
     }
@@ -102,8 +103,13 @@ export class Channel {
   private isBarrier(m: StreamMsg): boolean { return m.type !== 'event' }
 
   private pushLive(msg: StreamMsg): void {
+    if (this.closed) return
     if (this.isBarrier(msg)) { this.flushPending(); this.write(msg); return }
-    if (this.timer === undefined) { this.write(msg); this.arm(); return }
+    if (this.timer === undefined) {
+      this.write(msg)
+      if (!this.closed) this.arm()
+      return
+    }
     const last = this.pending[this.pending.length - 1]
     const merged = last ? coalesceStreamDelta(last, msg) : null
     if (merged !== null) {
@@ -113,14 +119,26 @@ export class Channel {
   }
 
   private arm(): void {
+    if (this.closed) return
     this.timer = setTimeout(() => {
       this.timer = undefined
-      if (this.pending.length > 0) { this.flushPending(); this.arm() }
+      if (this.closed) return
+      if (this.pending.length > 0) {
+        this.flushPending()
+        if (!this.closed) this.arm()
+      }
     }, this.o.coalesceMs)
     this.timer.unref?.()
   }
 
-  private flushPending(): void { const p = this.pending; this.pending = []; for (const m of p) this.write(m) }
+  private flushPending(): void {
+    const p = this.pending
+    this.pending = []
+    for (const m of p) {
+      if (this.closed) break
+      this.write(m)
+    }
+  }
 
   private write(msg: StreamMsg): void {
     if (this.state === 'closed') return

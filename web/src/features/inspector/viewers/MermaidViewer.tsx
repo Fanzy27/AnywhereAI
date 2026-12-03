@@ -24,6 +24,7 @@ export default function MermaidViewer({ text }: { text: string }) {
   useEffect(() => {
     let dead = false
     let createdUrl: string | null = null
+    setSvgUrl(null)
     setLoading(true)
     setError(null)
     setZoom(1)

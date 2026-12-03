@@ -180,7 +180,26 @@ export class HubLink {
     }
     const ws = this.ws
     this.ws = undefined
-    if (ws && ws.readyState === WebSocket.OPEN) await new Promise<void>((r) => { ws.once('close', () => { r() }); ws.close(1000, 'bye') })
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      await new Promise<void>((r) => {
+        let settled = false
+        const finish = (): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          r()
+        }
+        const timer = setTimeout(() => {
+          try { ws.terminate() } catch { /* ignore */ }
+          finish()
+        }, 1_500)
+        timer.unref?.()
+        ws.once('close', finish)
+        try { ws.close(1000, 'bye') } catch { finish() }
+      })
+    } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+      try { ws.terminate() } catch { /* ignore */ }
+    }
   }
 
   /** Test/ops hook: drop the socket without stopping (reconnect logic takes over). */

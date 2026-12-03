@@ -3233,6 +3233,7 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
       const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       // Title sync is non-disruptive and allowed even while a turn runs.
       if (p.title !== undefined && p.title.trim() !== '') {
         r.meta.title = p.title.trim().slice(0, 500)
@@ -3419,6 +3420,25 @@ export class DeviceNode {
       if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       const command = p.command.trim().replace(/^\/+/, '').slice(0, 120)
       if (!command) throw new ProtocolError('E_VALIDATION', 'command must not be empty')
+      const cmdLower = command.toLowerCase()
+      const isCompact = cmdLower === 'compact'
+        || (r.meta.commands?.some((c) => c.name.trim().replace(/^\/+/, '').toLowerCase() === cmdLower && c.modeAction === 'compact') ?? false)
+      if (
+        isCompact
+        && (
+          r.meta.state === 'running'
+          || r.meta.state === 'waiting_user'
+          || r.session?.state() === 'running'
+          || (r.session?.pendingRequests() ?? 0) > 0
+          || r.gate.isHeld()
+        )
+      ) {
+        return {
+          ok: false,
+          handled: true,
+          error: 'Finish the active turn before running /compact',
+        }
+      }
       const s = await this.ensureOpen(r)
       const prevPlanMode = r.meta.planMode
       const prevModeId = r.meta.modeId
@@ -3591,7 +3611,12 @@ export class DeviceNode {
         const owner = p.engineRef !== undefined ? this.lineage.sessionFor(p.engineRef) : undefined
         if (owner !== undefined && owner !== id && [...this.recs.values()].some((r) => r.meta.id === owner && r.session?.state() !== 'closed' && r.session !== undefined)) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'engine session already controlled by another session', { sessionId: owner } as never)
       }
-      if (p.writes) this.leases.acquire(cwd, id) // per-session access; other agents keep their grants
+      if (p.writes) {
+        if (existing?.meta.cwd !== undefined && existing.meta.cwd !== cwd) this.leases.releaseBySession(id)
+        this.leases.acquire(cwd, id) // per-session access; other agents keep their grants
+      } else if (existing !== undefined) {
+        this.leases.releaseBySession(id)
+      }
       const prevModel = existing?.meta.model
       const prevEffort = existing?.meta.effort
       const prevPlanMode = existing?.meta.planMode
@@ -3622,6 +3647,7 @@ export class DeviceNode {
       }
       if (reqModeId) meta.modeId = reqModeId
       if (p.worker === true) meta.worker = true
+      if (p.cwd !== undefined) meta.cwd = cwd
       meta.writes = p.writes
       meta.permissionMode = permissionMode
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
@@ -3904,6 +3930,7 @@ export class DeviceNode {
     /** Native session fork: the runtime copies its own conversation into a new engine session; the hub opens a new row. */
     L.handle('node.session.fork', (async (p: ParamsOf<'node.session.fork'>) => {
       const r = this.rec(p.sessionId)
+      if (r.meta.state === 'archived') throw new ProtocolError('E_CONFLICT', 'the session is archived')
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {
@@ -3976,7 +4003,18 @@ export class DeviceNode {
       } catch (e) { throw this.subagentFailure(e, 'subagent prompt failed') }
     }) as never)
     L.handle('node.lease.acquire', (async (p: ParamsOf<'node.lease.acquire'>) => ({ lease: this.leases.acquire(await this.validateCwd(p.cwd), p.sessionId, p.ttlMs) })) as never)
-    L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => ({ released: this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason }) })) as never)
+    L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => {
+      const affectedSessionId = p.sessionId ?? (p.leaseId ? this.leases.all().find((l) => l.leaseId === p.leaseId)?.sessionId : undefined)
+      const released = this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason })
+      if (released && affectedSessionId !== undefined) {
+        const rec = this.recs.get(affectedSessionId)
+        if (rec && !this.leases.all().some((l) => l.sessionId === affectedSessionId) && rec.meta.writes) {
+          rec.meta.writes = false
+          this.persist()
+        }
+      }
+      return { released }
+    }) as never)
     L.handle('node.tool.call', (async (p: ParamsOf<'node.tool.call'>) => {
       const t = this.tools.get(p.tool)
       // A tool the node did not declare in node.hello is refused with its own registry-backed code (open wire code:
@@ -4163,6 +4201,9 @@ export class DeviceNode {
       filteredAgents[agentId] = [...mounts]
     }
 
+    const prevLastRevision = this._lastMcpRevision
+    const prevLatestSync = this._latestMcpSync
+    const wasSeen = this._seenMcpRevisions.has(revision)
     this._lastMcpRevision = revision
     this._seenMcpRevisions.add(revision)
     if (this._seenMcpRevisions.size > 256) {
@@ -4178,7 +4219,16 @@ export class DeviceNode {
     this._mcpSyncQueue = run.catch((err) => {
       this.o.log?.('warn', 'onMcpSync failed', { error: err instanceof Error ? err.message : String(err) })
     })
-    await run
+    try {
+      await run
+    } catch (err) {
+      if (this._lastMcpRevision === revision) {
+        this._lastMcpRevision = prevLastRevision
+        this._latestMcpSync = prevLatestSync
+      }
+      if (!wasSeen) this._seenMcpRevisions.delete(revision)
+      throw err
+    }
 
     return NodeMcpSyncResultSchema.parse({
       applied: true,

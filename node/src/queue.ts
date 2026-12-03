@@ -37,6 +37,23 @@ export class SessionQueue {
   private revision = 0
   private readonly items: QueueEntry[] = []
   private flushing = false
+  private prompting = 0
+
+  private async promptSession(
+    session: AdapterSession,
+    inputId: string,
+    text: string,
+    origin: InputOrigin | undefined,
+    local: readonly LocalAttachment[] | undefined,
+    hidden?: boolean,
+  ): Promise<void> {
+    if (hidden === true) await session.prompt(inputId, text, origin, local, { hidden: true })
+    else await session.prompt(inputId, text, origin, local)
+  }
+
+  private findFirstFlushableIndex(turnHeld: boolean): number {
+    return this.items.findIndex((i) => !turnHeld || (i.when !== 'after_turn' && i.when !== 'when_idle'))
+  }
 
   /** Idempotent by inputId (same id already there = skip; same client msg id = skip). */
   enqueue(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string; clientMessageId?: string }): { status: 'queued' | 'duplicate' | 'full' } {
@@ -99,34 +116,58 @@ export class SessionQueue {
     const when = entry.when
     const idle = session.state() === 'idle'
     const turnHeld = opts?.isTurnHeld?.() === true
-    const queueEmpty = this.items.length === 0 && !this.flushing
-    const noFlushableAhead = !this.flushing && !this.items.some((i) => !turnHeld || (i.when !== 'after_turn' && i.when !== 'when_idle'))
+    const busyPipeline = this.flushing || this.prompting > 0
+    const queueEmpty = this.items.length === 0 && !busyPipeline
+    const noFlushableAhead = !busyPipeline && this.findFirstFlushableIndex(turnHeld) === -1
     // Immediate (`now` / `interrupt`) prompts fire whenever the foreground model is idle — including during
     // background monitoring so the user can always chat with the agent immediately!
     // Deferred (`after_turn` / `when_idle`) prompts wait until a held monitored turn finishes, and non-interrupt
     // inputs never cut ahead of already-queued flushable items waiting in FIFO order.
     const canPromptNow = idle && (
-      when === 'interrupt'
+      (when === 'interrupt' && this.prompting === 0)
       || (when === 'now' && noFlushableAhead)
       || (queueEmpty && !turnHeld && (when === 'after_turn' || when === 'when_idle'))
     )
+    let preparedLocal: readonly LocalAttachment[] | undefined
+    let hasPrepared = false
     if (canPromptNow) {
-      const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
-      if (entry.hidden === true) await session.prompt(inputId, entry.text, entry.origin, local, { hidden: true })
-      else await session.prompt(inputId, entry.text, entry.origin, local)
-      return {
-        landed: 'prompt',
-        ...(when === 'interrupt' ? { mode: 'interrupt' as const } : (when === 'after_turn' || when === 'when_idle') ? { mode: 'queue' as const } : {}),
+      this.prompting++
+      try {
+        preparedLocal = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+        hasPrepared = true
+        if (session.state() === 'idle') {
+          await this.promptSession(session, inputId, entry.text, entry.origin, preparedLocal, entry.hidden)
+          return {
+            landed: 'prompt',
+            ...(when === 'interrupt' ? { mode: 'interrupt' as const } : (when === 'after_turn' || when === 'when_idle') ? { mode: 'queue' as const } : {}),
+          }
+        }
+      } finally {
+        this.prompting--
       }
     }
-    if (!idle && when === 'interrupt') {
+    const stillIdle = session.state() === 'idle'
+    const getPrepared = async (): Promise<readonly LocalAttachment[] | undefined> => {
+      if (hasPrepared) return preparedLocal
+      preparedLocal = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+      hasPrepared = true
+      return preparedLocal
+    }
+    if (!stillIdle && when === 'interrupt') {
       if (session.canSteer() && session.steer !== undefined) {
-        const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+        const local = await getPrepared()
         const ok = await session.steer(inputId, entry.text, entry.origin, local)
         if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
-        if (session.state() === 'idle') {
-          await session.prompt(inputId, entry.text, entry.origin, local)
-          return { landed: 'prompt', mode: 'interrupt' }
+        if (session.state() === 'idle' && this.prompting === 0) {
+          this.prompting++
+          try {
+            if (session.state() === 'idle') {
+              await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+              return { landed: 'prompt', mode: 'interrupt' }
+            }
+          } finally {
+            this.prompting--
+          }
         }
         if (entry.stopAndSend !== true) {
           return {
@@ -149,20 +190,47 @@ export class SessionQueue {
       if (session.cancel !== undefined) {
         await session.cancel()
       }
-      if (session.state() === 'idle') {
-        const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
-        await session.prompt(inputId, entry.text, entry.origin, local)
-        return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
+      if (session.state() === 'idle' && this.prompting === 0) {
+        this.prompting++
+        try {
+          const local = await getPrepared()
+          if (session.state() === 'idle') {
+            await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+            return { landed: 'prompt', mode: 'interrupt', interrupted: true, stopAndSent: true }
+          }
+        } finally {
+          this.prompting--
+        }
       }
       const r = this.enqueueFront({ ...entry, inputId, when: 'now', interruptRequested: true })
       if (r.status === 'duplicate') return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
       if (r.status === 'full') return { landed: 'rejected', mode: 'interrupt', code: 'queue_full', reason: 'queue limit reached' }
       return { landed: 'queue', mode: 'interrupt', interrupted: true, stopAndSent: true }
     }
-    if (!idle && when === 'now' && session.canSteer() && session.steer !== undefined) {
-      const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+    if (!stillIdle && when === 'now' && session.canSteer() && session.steer !== undefined) {
+      const local = await getPrepared()
       const ok = await session.steer(inputId, entry.text, entry.origin, local)
       if (ok) return { landed: 'steer', mode: 'interrupt', interrupted: true }
+      // Turn may have ended while steer() was in flight: prompt immediately if idle and nothing flushable is ahead.
+      const heldNow = opts?.isTurnHeld?.() === true
+      if (session.state() === 'idle' && !this.flushing && this.prompting === 0 && this.findFirstFlushableIndex(heldNow) === -1) {
+        this.prompting++
+        try {
+          if (session.state() === 'idle') {
+            await this.promptSession(session, inputId, entry.text, entry.origin, local, entry.hidden)
+            return { landed: 'prompt' }
+          }
+        } finally {
+          this.prompting--
+        }
+      }
+    }
+    if (stillIdle && when === 'interrupt') {
+      const r = entry.stopAndSend === true
+        ? this.enqueueFront({ ...entry, inputId, when: 'now', interruptRequested: true })
+        : this.enqueue({ ...entry, inputId, when: 'now', interruptRequested: true })
+      if (r.status === 'full') return { landed: 'rejected', mode: 'interrupt', code: 'queue_full', reason: 'queue limit reached' }
+      return { landed: 'queue', mode: 'interrupt', ...(entry.stopAndSend === true ? { interrupted: true, stopAndSent: true } : {}) }
     }
     if (when === 'now' || when === 'after_turn' || when === 'when_idle') {
       const r = this.enqueue({ ...entry, inputId, when })
@@ -175,20 +243,28 @@ export class SessionQueue {
 
   /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
   async flush(session: AdapterSession, prepare?: AttachmentPreparer, opts?: { isTurnHeld?: () => boolean }): Promise<number> {
-    if (this.flushing) return 0
+    if (this.flushing || this.prompting > 0) return 0
     this.flushing = true
     let count = 0
     try {
       while (session.state() === 'idle') {
-        const next = this.peek()
-        if (next === undefined) break
-        if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
+        const turnHeld = opts?.isTurnHeld?.() === true
+        const idx = this.findFirstFlushableIndex(turnHeld)
+        if (idx === -1) break
+        const next = this.items[idx]!
         const local = next.attachments?.length && prepare ? await prepare(next.attachments) : undefined
         if (session.state() !== 'idle') break
-        if (opts?.isTurnHeld?.() === true && (next.when === 'after_turn' || next.when === 'when_idle')) break
-        this.drain()
-        if (next.hidden === true) await session.prompt(next.inputId, next.text, next.origin, local, { hidden: true })
-        else await session.prompt(next.inputId, next.text, next.origin, local)
+        const turnHeldAfter = opts?.isTurnHeld?.() === true
+        const curIdx = this.findFirstFlushableIndex(turnHeldAfter)
+        if (curIdx === -1) break
+        const curNext = this.items[curIdx]!
+        if (curNext.inputId !== next.inputId) {
+          // Queue was mutated during async prepare (withdrawn or urgent item inserted ahead); re-evaluate cleanly.
+          continue
+        }
+        this.items.splice(curIdx, 1)
+        this.revision++
+        await this.promptSession(session, curNext.inputId, curNext.text, curNext.origin, local, curNext.hidden)
         count++
         // small yield so the session state can update from the synchronous pump
         await Promise.resolve()

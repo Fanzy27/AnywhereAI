@@ -81,6 +81,7 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
     let done = false
     let buf = ''
     let timer: NodeJS.Timeout
+    let kickTimer: NodeJS.Timeout | undefined
     const child = spawn(bin, [...(spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--permission-prompt-tool', 'stdio'], {
       env: cleanEnv(process.env, spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
@@ -88,6 +89,7 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
       if (done) return
       done = true
       clearTimeout(timer)
+      if (kickTimer) clearTimeout(kickTimer)
       try { child.stdin?.end() } catch { /* already closed */ }
       try { child.kill('SIGTERM') } catch { /* already gone */ }
       if (value !== undefined) commandCache.set(key, { at: Date.now(), value })
@@ -116,9 +118,10 @@ function probeCommands(bin: string, spec: LaunchSpec): Promise<RawClaudeSdkComma
         return
       }
     })
-    setTimeout(() => {
+    kickTimer = setTimeout(() => {
       try { child.stdin?.write(JSON.stringify({ type: 'control_request', request_id: 'anywhere-init-cmds', request: { subtype: 'initialize' } }) + '\n') } catch { finish(undefined) }
     }, 400)
+    kickTimer.unref?.()
   })
 }
 
@@ -135,6 +138,7 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
     let done = false
     let buf = ''
     let timer: NodeJS.Timeout
+    let kickTimer: NodeJS.Timeout | undefined
     const child = spawn(bin, [...(spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--permission-prompt-tool', 'stdio'], {
       env: cleanEnv(process.env, spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
@@ -142,12 +146,14 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
       if (done) return
       done = true
       clearTimeout(timer)
+      if (kickTimer) clearTimeout(kickTimer)
       try { child.stdin?.end() } catch { /* already closed */ }
       try { child.kill('SIGTERM') } catch { /* already gone */ }
       if (value !== undefined) modelCache.set(key, { at: Date.now(), value })
       resolve(value)
     }
     timer = setTimeout(() => finish(undefined), 12_000)
+    timer.unref?.()
     child.on('error', () => finish(undefined))
     child.on('exit', () => finish(undefined))
     child.stdout?.setEncoding('utf8')
@@ -170,9 +176,10 @@ function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undef
         return
       }
     })
-    setTimeout(() => {
+    kickTimer = setTimeout(() => {
       try { child.stdin?.write(JSON.stringify({ type: 'control_request', request_id: 'anywhere-list-models', request: { subtype: 'list_models' } }) + '\n') } catch { finish(undefined) }
     }, 600)
+    kickTimer.unref?.()
   })
 }
 
@@ -551,6 +558,7 @@ class ClaudeSession implements AdapterSession {
         if (r?.subtype === 'error') {
           this.modeId = pending.previous
           this.planMode = pending.previous === 'plan'
+          if (!this.planMode) this.lastNonPlanModeId = pending.previous
           const tier = this.planMode ? undefined : tierOfClaudeMode(pending.previous)
           if (tier !== undefined) this.mode = tier
           this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_REJECTED', text: `Claude Code refused permission mode "${pending.target}": ${String(r.error ?? r.error_code ?? 'unknown error').slice(0, 300)}. Still running ${pending.previous}.` })
@@ -562,8 +570,10 @@ class ClaudeSession implements AdapterSession {
     switch (ev.type) {
       case 'system':
         if (ev.subtype === 'init') {
-          this.cliSessionId = String(ev.session_id ?? '')
-          this.resolveIds(this.cliSessionId)
+          if (typeof ev.session_id === 'string' && ev.session_id !== '') {
+            this.cliSessionId = ev.session_id
+          }
+          if (this.cliSessionId) this.resolveIds(this.cliSessionId)
           if (typeof ev.model === 'string') this.emitter.emit({ kind: 'model', model: ev.model })
           const hasSlash = Array.isArray(ev.slash_commands)
           const hasSkills = Array.isArray(ev.skills)
@@ -915,7 +925,9 @@ class ClaudeSession implements AdapterSession {
   /** Idle reclaim: free the process after `idleMs` without a turn, never while background tasks or requests are active. */
   private scheduleIdle(): void {
     clearTimeout(this.idleTimer)
+    if (this.idleMs <= 0 || this.dead) return
     this.idleTimer = setTimeout(() => {
+      if (this.dead) return
       if (this.running || this.tasks.size > 0 || this.pending.size > 0) { this.scheduleIdle(); return }
       void this.close()
     }, this.idleMs)
@@ -923,6 +935,7 @@ class ClaudeSession implements AdapterSession {
   }
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
+    if (this.dead) throw new Error('Claude session is closed')
     clearTimeout(this.idleTimer)
     const trimmed = text.trim()
     const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
@@ -1090,6 +1103,10 @@ class ClaudeSession implements AdapterSession {
       }
     }
 
+    if (cmd === 'compact' && this.running) {
+      return { ok: false, error: 'Finish the active turn before running /compact' }
+    }
+
     if (cmd === 'model' && cleanArgs !== '') {
       await this.setModel(cleanArgs)
       return { ok: true, handled: true, output: `Switched model to ${cleanArgs}` }
@@ -1113,7 +1130,8 @@ class ClaudeSession implements AdapterSession {
   }
 
   steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
-    if (!this.running) return Promise.resolve(false)
+    if (!this.running || this.dead) return Promise.resolve(false)
+    if (/^\/compact(?:\s|$)/i.test(text.trim())) return Promise.resolve(false)
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
@@ -1450,8 +1468,23 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         ?? [...sessions.values()].find((s) => s.state() !== 'closed' && opts.engineRef !== undefined && s.engineRef() === opts.engineRef)
       if (live && live.state() !== 'closed') {
         const wasRunning = live.state() === 'running'
-        const text = await live.askSideQuestion(opts.question, opts.timeoutMs)
-        return { text: text.slice(0, opts.maxReplyChars), includesInflight: wasRunning }
+        try {
+          const text = await live.askSideQuestion(opts.question, opts.timeoutMs)
+          return { text: text.slice(0, opts.maxReplyChars), includesInflight: wasRunning }
+        } catch (err) {
+          const code = (err as { code?: unknown } | null)?.code
+          const fallbackRef = opts.engineRef ?? live.engineRef()
+          if (code !== 'E_FORK_UNSUPPORTED' || wasRunning || !fallbackRef) throw err
+          const text = await runColdClaudeSideQuestion({
+            spec,
+            ...(options.remote ? { remote: options.remote } : {}),
+            cwd: opts.cwd,
+            engineRef: fallbackRef,
+            question: opts.question,
+            timeoutMs: opts.timeoutMs,
+          })
+          return { text: text.slice(0, opts.maxReplyChars), includesInflight: false }
+        }
       }
       if (!opts.engineRef) {
         throw Object.assign(new Error('Claude session is not active and has no engine ref to resume'), { code: 'E_NO_ENGINE_REF' })
@@ -1525,6 +1558,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
         let out = ''
         const finish = (value: string | undefined): void => { if (done) return; done = true; clearTimeout(timer); child.kill(); resolve(value) }
         const timer = setTimeout(() => finish(undefined), 25_000)
+        timer.unref?.()
         child.stdout?.setEncoding('utf8')
         child.stdout?.on('data', (chunk: string) => { out = (out + chunk).slice(-4_000) })
         child.on('error', () => finish(undefined))

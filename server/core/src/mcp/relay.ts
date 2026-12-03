@@ -183,7 +183,7 @@ function filterToolsListPayload(
   }
   if (!isJsonRpcMessage(payload)) return payload
   const idKey = payload['id'] !== undefined && payload['id'] !== null ? String(payload['id']) : undefined
-  if (!idKey || !toolsListIds.has(idKey)) return payload
+  if (idKey === undefined || !toolsListIds.has(idKey)) return payload
   const result = payload['result']
   if (!isJsonRpcMessage(result) || !Array.isArray(result['tools'])) return payload
   const filteredTools = (result['tools'] as unknown[]).filter((t) => {
@@ -197,6 +197,36 @@ function filterToolsListPayload(
       tools: filteredTools,
     },
   }
+}
+
+async function readBoundedUpstreamText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Upstream MCP response exceeded ${maxBytes} bytes`)
+      }
+      chunks.push(value)
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined)
+    throw err
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    merged.set(c, offset)
+    offset += c.byteLength
+  }
+  return new TextDecoder().decode(merged)
 }
 
 function filterSseBlockData(
@@ -826,7 +856,18 @@ export class McpRelayService {
 
       // Buffered JSON transformation when filtering tools/list or merging batch disallowed errors
       if (ct.includes('application/json') && (needsToolsFilter || needsBatchMerge)) {
-        const text = await upstreamRes.text()
+        let text: string
+        try {
+          text = await readBoundedUpstreamText(upstreamRes, RELAY_MAX_BODY_BYTES)
+        } catch (err) {
+          responseFinished = true
+          return reply.status(502).send({
+            error: {
+              code: 'E_CONNECTOR_UNAVAILABLE',
+              message: err instanceof Error ? err.message : 'Upstream MCP response too large',
+            },
+          })
+        }
         if (text.trim().length === 0 && needsBatchMerge) {
           const outHeaders: Record<string, string> = { 'content-type': 'application/json' }
           if (returnedSessionId) outHeaders['mcp-session-id'] = returnedSessionId
@@ -916,6 +957,10 @@ export class McpRelayService {
 
           if (ct.includes('text/event-stream') && needsToolsFilter && allowedSet !== null) {
             sseBuf += dec.decode(value, { stream: true })
+            if (sseBuf.length > RELAY_MAX_BODY_BYTES) {
+              await reader.cancel().catch(() => undefined)
+              break
+            }
             let sepIdx: number
             while ((sepIdx = sseBuf.search(/\r?\n\r?\n/)) >= 0) {
               const sepMatch = /\r?\n\r?\n/.exec(sseBuf.slice(sepIdx))
@@ -929,8 +974,11 @@ export class McpRelayService {
             await writeWithBackpressure(raw, value)
           }
         }
-        if (ct.includes('text/event-stream') && needsToolsFilter && allowedSet !== null && sseBuf.length > 0) {
-          await writeWithBackpressure(raw, filterSseBlockData(sseBuf, toolsListIds, allowedSet))
+        if (ct.includes('text/event-stream') && needsToolsFilter && allowedSet !== null) {
+          sseBuf += dec.decode()
+          if (sseBuf.length > 0 && sseBuf.length <= RELAY_MAX_BODY_BYTES) {
+            await writeWithBackpressure(raw, filterSseBlockData(sseBuf, toolsListIds, allowedSet))
+          }
         }
       } catch {
         await reader.cancel().catch(() => undefined)
@@ -1140,6 +1188,12 @@ export class McpRelayService {
         if (done) break
         if (!value) continue
         buf += dec.decode(value, { stream: true })
+        if (buf.length > RELAY_MAX_BODY_BYTES) {
+          clearTimeout(endpointTimer)
+          await reader.cancel().catch(() => undefined)
+          this.closeSseBridge(bridge, 'sse_buffer_overflow')
+          return { ok: false, kind: 'unavailable', status: 502, message: 'SSE endpoint stream exceeded buffer limit' }
+        }
         let sepIdx: number
         while ((sepIdx = buf.search(/\r?\n\r?\n/)) >= 0) {
           const sepMatch = /\r?\n\r?\n/.exec(buf.slice(sepIdx))
@@ -1149,11 +1203,15 @@ export class McpRelayService {
           const parsed = parseBlock(block)
           if (parsed.event === 'endpoint' && parsed.data) {
             const resolvedUrl = new URL(parsed.data.trim(), row.url!)
-            if (resolvedUrl.origin !== new URL(row.url!).origin) {
+            if (
+              resolvedUrl.username ||
+              resolvedUrl.password ||
+              resolvedUrl.origin !== new URL(row.url!).origin
+            ) {
               clearTimeout(endpointTimer)
               await reader.cancel().catch(() => undefined)
               this.closeSseBridge(bridge, 'cross_origin_endpoint')
-              return { ok: false, kind: 'unavailable', status: 502, message: 'SSE endpoint origin mismatch' }
+              return { ok: false, kind: 'unavailable', status: 502, message: 'SSE endpoint origin or credential mismatch' }
             }
             postEndpointUrl = resolvedUrl.href
             endpointResolved = true
@@ -1208,6 +1266,10 @@ export class McpRelayService {
           if (!value) continue
           bridge.lastActivityAt = Date.now()
           buf += dec.decode(value, { stream: true })
+          if (buf.length > RELAY_MAX_BODY_BYTES) {
+            await reader.cancel().catch(() => undefined)
+            break
+          }
           let sepIdx: number
           while ((sepIdx = buf.search(/\r?\n\r?\n/)) >= 0) {
             const sepMatch = /\r?\n\r?\n/.exec(buf.slice(sepIdx))
@@ -1265,23 +1327,40 @@ export class McpRelayService {
     }
 
     let pendingPromise: Promise<Record<string, unknown>> | undefined
+    let pendingEntry: PendingSseRpc | undefined
     if (idKey !== undefined) {
+      if (bridge.pendingById.has(idKey)) {
+        throw new ProtocolError('E_CONFLICT', `Duplicate in-flight JSON-RPC request id "${idKey}" on SSE bridge`)
+      }
       pendingPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          bridge.pendingById.delete(idKey)
-          reject(new Error(`SSE bridge request timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-        timer.unref?.()
-        bridge.pendingById.set(idKey, { resolve, reject, timer })
+        const entry: PendingSseRpc = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            if (bridge.pendingById.get(idKey) === entry) {
+              bridge.pendingById.delete(idKey)
+            }
+            reject(new Error(`SSE bridge request timed out after ${timeoutMs}ms`))
+          }, timeoutMs),
+        }
+        entry.timer.unref?.()
+        pendingEntry = entry
+        bridge.pendingById.set(idKey, entry)
       })
+      // Attach no-op handler while doPost runs so early abort/close never triggers unhandledRejection before we await.
+      pendingPromise.catch(() => undefined)
     }
 
-    const cleanupPending = () => {
-      if (idKey === undefined) return
-      const entry = bridge.pendingById.get(idKey)
-      if (entry) {
-        clearTimeout(entry.timer)
+    const cleanupPending = (rejectWith?: Error) => {
+      if (idKey === undefined || !pendingEntry) return
+      const entry = pendingEntry
+      pendingEntry = undefined
+      clearTimeout(entry.timer)
+      if (bridge.pendingById.get(idKey) === entry) {
         bridge.pendingById.delete(idKey)
+      }
+      if (rejectWith) {
+        entry.reject(rejectWith)
       }
     }
 
@@ -1335,27 +1414,37 @@ export class McpRelayService {
 
     const ct = (res.headers.get('content-type') ?? '').toLowerCase()
     if (ct.includes('application/json')) {
-      const text = await res.text()
-      cleanupPending()
-      if (!text.trim()) {
-        return { status: hasId ? 200 : 202 }
+      let text: string
+      try {
+        text = await readBoundedUpstreamText(res, RELAY_MAX_BODY_BYTES)
+      } catch (err) {
+        cleanupPending()
+        throw err
       }
-      return { status: 200, body: JSON.parse(text) as unknown }
+      if (text.trim().length > 0) {
+        cleanupPending()
+        return { status: 200, body: JSON.parse(text) as unknown }
+      }
+      // Empty 202/200 JSON body means response will arrive asynchronously over the SSE stream; keep pending waiter alive.
+    } else {
+      await res.body?.cancel().catch(() => undefined)
     }
-
-    await res.body?.cancel().catch(() => undefined)
     if (!hasId || !pendingPromise) {
       return { status: 202 }
     }
 
     const onAbort = () => {
-      cleanupPending()
+      cleanupPending(new Error('SSE bridge request aborted by client'))
       // Best-effort cancellation notification to legacy SSE POST endpoint
       this.sendCancelledNotificationBestEffort({
         url: bridge.postEndpointUrl,
         authHeaders: activeAuthHeaders,
         requestIds: [message['id'] as string | number],
       })
+    }
+    if (signal?.aborted) {
+      onAbort()
+      throw new Error('SSE bridge request aborted by client')
     }
     signal?.addEventListener('abort', onAbort, { once: true })
     try {
@@ -1386,6 +1475,9 @@ export class McpRelayService {
       if (!incomingSessionId) return reply.status(400).send({ error: { code: 'E_VALIDATION', message: 'Mcp-Session-Id required' } })
       const bridge = this.sseBridges.get(incomingSessionId)
       if (!bridge || bridge.agentId !== agentId || bridge.serverId !== row.id || bridge.sessionIdentity !== sessionIdentity) {
+        if (bridge && bridge.agentId === agentId && bridge.serverId === row.id && bridge.sessionIdentity !== sessionIdentity) {
+          this.closeSseBridge(bridge, 'session_identity_changed')
+        }
         return reply.status(404).send({ error: { code: 'E_NOT_FOUND', message: 'Session ended' } })
       }
       this.closeSseBridge(bridge, 'client_delete')
@@ -1396,6 +1488,9 @@ export class McpRelayService {
       if (!incomingSessionId) return reply.status(400).send({ error: { code: 'E_VALIDATION', message: 'Mcp-Session-Id required' } })
       const bridge = this.sseBridges.get(incomingSessionId)
       if (!bridge || bridge.agentId !== agentId || bridge.serverId !== row.id || bridge.sessionIdentity !== sessionIdentity || bridge.closed) {
+        if (bridge && bridge.agentId === agentId && bridge.serverId === row.id && bridge.sessionIdentity !== sessionIdentity) {
+          this.closeSseBridge(bridge, 'session_identity_changed')
+        }
         return reply.status(404).send({ error: { code: 'E_NOT_FOUND', message: 'Session ended' } })
       }
       reply.hijack()
@@ -1424,6 +1519,9 @@ export class McpRelayService {
     if (incomingSessionId) {
       bridge = this.sseBridges.get(incomingSessionId)
       if (!bridge || bridge.agentId !== agentId || bridge.serverId !== row.id || bridge.sessionIdentity !== sessionIdentity || bridge.closed) {
+        if (bridge && bridge.agentId === agentId && bridge.serverId === row.id && bridge.sessionIdentity !== sessionIdentity) {
+          this.closeSseBridge(bridge, 'session_identity_changed')
+        }
         return reply.status(404).send({
           jsonrpc: '2.0',
           error: { code: -32000, message: 'Session ended' },

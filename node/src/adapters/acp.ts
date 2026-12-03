@@ -354,13 +354,27 @@ function clampLongText(text: string): string {
   return text.length <= MAX_PROTOCOL_LONG_TEXT ? text : boundText(text, MAX_PROTOCOL_LONG_TEXT, { mode: 'head-tail' }).text
 }
 
+function serializeAcpRawInput(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed === '{}' || trimmed === 'null') return undefined
+    return boundText(raw, 32_768).text
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw as object).length === 0) return undefined
+  if (Array.isArray(raw) && raw.length === 0) return undefined
+  try {
+    const encoded = JSON.stringify(raw)
+    return encoded ? boundText(encoded, 32_768).text : undefined
+  } catch {
+    return boundText(String(raw), 32_768).text
+  }
+}
+
 function sanitizeAcpToolStart(u: Record<string, unknown>, fallbackCallId: string) {
   const callId = clampId(u['toolCallId'], fallbackCallId)
   const raw = u['rawInput']
-  const rawJson = raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)
-    ? JSON.stringify(raw)
-    : undefined
-  const input = rawJson !== undefined ? boundText(rawJson, 32_768).text : undefined
+  const input = serializeAcpRawInput(raw)
   const locations = extractAcpLocations(u['locations'])
   const rawTitle = typeof u['title'] === 'string' ? u['title'].trim() : ''
   const rawTool = rawTitle || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool')
@@ -505,6 +519,7 @@ class AcpSession implements AdapterSession {
   modeId: string | undefined
   planMode = false
   turnEpoch = 0
+  requestSeq = 0
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private readonly host: AcpHost
 
@@ -547,6 +562,7 @@ class AcpSession implements AdapterSession {
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('ACP session is closed')
+    const rpc = this.host.peer()
     this.cancelIdle()
     this.running = true
     const myEpoch = ++this.turnEpoch
@@ -555,7 +571,7 @@ class AcpSession implements AdapterSession {
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
     const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
-    void this.host.peer().request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
+    void rpc.request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
       (r) => {
         if (!this.running || this.turnEpoch !== myEpoch) return
         this.running = false
@@ -644,6 +660,7 @@ class AcpSession implements AdapterSession {
         try {
           await this.host.applyModeId(this, targetModeId)
           if (!isFlag && cleanArgs) {
+            if (this.running) return { ok: false, error: 'Cannot send /plan prompt during an active turn' }
             await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
           }
           return {
@@ -657,6 +674,7 @@ class AcpSession implements AdapterSession {
           const hasSlashPlan = this.commands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
             || this.host.cachedCommands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
           if (hasSlashPlan) {
+            if (this.running) return { ok: false, error: 'Cannot run /plan during an active turn' }
             const slashText = cleanArgs ? `/plan ${cleanArgs}` : '/plan'
             await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
             this.planMode = nextPlan
@@ -667,6 +685,7 @@ class AcpSession implements AdapterSession {
       }
 
       if (cmd === 'compact' && this.host.compactCommand()) {
+        if (this.running) return { ok: false, error: 'Cannot run /compact during an active turn' }
         const target = this.host.compactCommand()!
         const slashText = cleanArgs ? `${target} ${cleanArgs}` : target
         await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
@@ -676,6 +695,7 @@ class AcpSession implements AdapterSession {
       const advertised = this.commands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
         || this.host.cachedCommands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
       if (advertised) {
+        if (this.running) return { ok: false, error: `Cannot run /${cmd} during an active turn` }
         const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
         await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
         return { ok: true, handled: true }
@@ -912,6 +932,11 @@ class AcpHost {
       await proc.stop({ immediate: true }).catch(() => undefined)
       throw new Error('ACP child process missing stdio pipes')
     }
+    let stderrTail = ''
+    proc.child.stderr?.setEncoding('utf8')
+    proc.child.stderr?.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-4_096)
+    })
 
     const gone = (error: Error): void => {
       if (this.proc !== proc) return
@@ -921,6 +946,7 @@ class AcpHost {
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       for (const s of [...this.sessions]) {
+        s.cancelIdle()
         const wasRunning = s.running
         s.dead = true
         s.running = false
@@ -938,6 +964,9 @@ class AcpHost {
         }
         s.emitter.emit({ kind: 'exited', code: null, reason: error.message })
       }
+      this.sessions.clear()
+      this.historyCaptures.clear()
+      this.sideAskCaptures.clear()
     }
 
     const rpc = new AcpJsonRpcPeer(stdout, stdin, {
@@ -947,7 +976,8 @@ class AcpHost {
     })
 
     proc.child.on('exit', (code) => {
-      const err = new Error(`ACP agent exited${code === null ? '' : ` (${String(code)})`}`)
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-500)}` : ''
+      const err = new Error(`ACP agent exited${code === null ? '' : ` (${String(code)})`}${detail}`)
       rpc.close(err)
       gone(err)
     })
@@ -1208,6 +1238,7 @@ class AcpHost {
       const stdout = proc.child.stdout
       const stdin = proc.child.stdin
       if (!stdout || !stdin) return false
+      proc.child.stderr?.resume()
       let capturedCmds: SlashCommandDecl[] | undefined
       let resolveCmds: (() => void) | undefined
       rpc = new AcpJsonRpcPeer(stdout, stdin, {
@@ -2107,8 +2138,9 @@ class AcpHost {
         s.turnTailText = ''
         const id = clampId(u['toolCallId'], `tc-${randomUUID().slice(0, 8)}`)
         const raw = u['rawInput']
-        if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)) {
-          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: boundText(JSON.stringify(raw), 32_768).text })
+        const serializedInput = serializeAcpRawInput(raw)
+        if (serializedInput !== undefined) {
+          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: serializedInput })
           const desc = extractToolCallDescription(raw)
           if (desc) {
             if (s.toolCallDescriptions.size >= 256) s.toolCallDescriptions.delete(s.toolCallDescriptions.keys().next().value!)
@@ -2353,7 +2385,7 @@ class AcpHost {
           return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
         }
       }
-      if (!isQuestion && s.mode === 'full') {
+      if (!isQuestion && s.mode === 'full' && !s.planMode) {
         if (this.opts.dialect?.autoApproveInFullMode) {
           const allowOpt = options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once')
           if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
@@ -2368,7 +2400,10 @@ class AcpHost {
           })
         }
       }
-      const requestId = `acp-${String(call['toolCallId'] ?? randomUUID().slice(0, 8))}-${String(s.pending.size)}`
+      if (ctx.signal.aborted) {
+        return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      }
+      const requestId = `acp-${String(call['toolCallId'] ?? randomUUID().slice(0, 8))}-${String(++s.requestSeq)}`
       return new Promise((resolve) => {
         const onAbort = (): void => {
           if (!s.pending.delete(requestId)) return
@@ -2399,8 +2434,11 @@ class AcpHost {
 
     // Structured ACP user question / elicitation form (OpenCode 2, Grok, OMP, etc.) — NEVER auto-approved
     if (method === 'elicitation/create' || method === 'session/request_form') {
-      const s = this.byAcpId(reqSid) ?? (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
+      const s = reqSid
+        ? this.byAcpId(reqSid)
+        : (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
       if (!s) return Promise.resolve({ action: 'decline' })
+      if (ctx.signal.aborted) return Promise.resolve({ action: 'cancel' })
       const requestId = `acp-form-${randomUUID().slice(0, 8)}`
       const message = typeof p?.['message'] === 'string' ? p['message'] : 'The agent asks a question'
       const schema = isRec(p?.['requestedSchema']) ? p!['requestedSchema'] : undefined
@@ -2452,9 +2490,11 @@ class AcpHost {
       if (reqSid && this.sideAskCaptures.has(reqSid)) {
         return Promise.resolve({ outcome: { outcome: 'cancelled' } })
       }
-      const s = (reqSid ? this.byAcpId(reqSid) : undefined)
-        ?? (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
+      const s = reqSid
+        ? this.byAcpId(reqSid)
+        : (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
       if (!s) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      if (ctx.signal.aborted) return Promise.resolve({ outcome: { outcome: 'cancelled' } })
       const rawQuestions = Array.isArray(p?.['questions']) ? p!['questions'] : []
       const parsedQuestions = rawQuestions.filter(isRec).slice(0, 50).map((q, idx) => {
         const qId = typeof q['id'] === 'string' && q['id'].trim() ? q['id'].trim().slice(0, 200) : `q_${idx + 1}`
@@ -2479,7 +2519,7 @@ class AcpHost {
       }
       const toolCallId = typeof p?.['toolCallId'] === 'string' && p['toolCallId'].trim() ? p['toolCallId'].trim() : undefined
       const title = typeof p?.['title'] === 'string' && p['title'].trim() ? p['title'].trim() : parsedQuestions[0]!.text
-      const requestId = `acp-cursor-q-${toolCallId ?? randomUUID().slice(0, 8)}-${String(s.pending.size)}`
+      const requestId = `acp-cursor-q-${toolCallId ?? randomUUID().slice(0, 8)}-${String(++s.requestSeq)}`
       return new Promise((resolve) => {
         const onAbort = (): void => {
           if (!s.pending.delete(requestId)) return
@@ -2558,9 +2598,22 @@ class AcpHost {
     this.rpc = undefined
     rpc?.close()
     for (const s of [...this.sessions]) {
+      s.cancelIdle()
+      const wasRunning = s.running
       s.dead = true
-      for (const p of s.pending.values()) p.resolve(null)
+      s.running = false
+      s.turnEpoch++
+      for (const [reqId, p] of s.pending) {
+        s.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+        p.resolve(null)
+      }
       s.pending.clear()
+      s.calls.clear()
+      s.bgTasks.clear()
+      s.toolCallDescriptions.clear()
+      if (wasRunning) {
+        s.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'aborted' } })
+      }
     }
     this.sessions.clear()
     this.historyCaptures.clear()

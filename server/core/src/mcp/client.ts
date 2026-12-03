@@ -124,10 +124,13 @@ async function listAllTools(
 
     for (const t of res.tools ?? []) {
       if (tools.length >= MAX_TOOLS_COUNT) break
+      if (typeof t.name !== 'string' || t.name.length === 0 || t.name.length > 200) continue
       tools.push({
         name: t.name,
-        ...(t.description !== undefined ? { description: t.description } : {}),
-        ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema as Record<string, unknown> } : {}),
+        ...(typeof t.description === 'string' ? { description: t.description.slice(0, 8_000) } : {}),
+        ...(t.inputSchema && typeof t.inputSchema === 'object' && !Array.isArray(t.inputSchema)
+          ? { inputSchema: t.inputSchema as Record<string, unknown> }
+          : {}),
       })
     }
 
@@ -219,7 +222,16 @@ export class RemoteMcpSession {
     this.transport = undefined
     this.client = undefined
     if (transport instanceof StreamableHTTPClientTransport) {
-      await transport.terminateSession().catch(() => undefined)
+      const capMs = Math.min(500, Math.max(100, this.config.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS))
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        transport.terminateSession().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, capMs)
+          timer.unref?.()
+        }),
+      ])
+      if (timer !== undefined) clearTimeout(timer)
     }
     if (client) {
       await client.close().catch(() => undefined)
@@ -240,17 +252,17 @@ export async function probeRemoteMcpServer(config: RemoteMcpConnectConfig): Prom
     const instructions = session.getInstructions()
 
     return {
-      ...(protocolVersion ? { protocolVersion } : {}),
+      ...(protocolVersion ? { protocolVersion: protocolVersion.slice(0, 100) } : {}),
       ...(serverVersion
         ? {
             serverInfo: {
-              ...(serverVersion.name !== undefined ? { name: serverVersion.name } : {}),
-              ...(serverVersion.version !== undefined ? { version: serverVersion.version } : {}),
-              ...(serverVersion.title !== undefined ? { title: serverVersion.title } : {}),
+              ...(typeof serverVersion.name === 'string' ? { name: serverVersion.name.slice(0, 300) } : {}),
+              ...(typeof serverVersion.version === 'string' ? { version: serverVersion.version.slice(0, 120) } : {}),
+              ...(typeof serverVersion.title === 'string' ? { title: serverVersion.title.slice(0, 300) } : {}),
             },
           }
         : {}),
-      ...(instructions !== undefined ? { instructions } : {}),
+      ...(typeof instructions === 'string' ? { instructions: instructions.slice(0, 100_000) } : {}),
       tools,
     }
   } finally {

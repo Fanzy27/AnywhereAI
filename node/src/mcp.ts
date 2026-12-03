@@ -23,6 +23,8 @@ export const MAX_TOOLS_PAGES = 50
 export const MAX_TOOLS_COUNT = 500
 
 const SAFE_LOCALE_TEMP_VARS = ['LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TMP', 'TEMP', 'TZ'] as const
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const MAX_STDIO_TOOL_SCHEMA_BYTES = 32_768
 
 /**
  * Build a scrubbed environment for stdio MCP child processes:
@@ -39,7 +41,16 @@ export function buildScrubbedStdioEnv(userEnv?: Record<string, string>): Record<
   }
   if (userEnv) {
     for (const [k, v] of Object.entries(userEnv)) {
-      if (!k || k.includes('=') || k.includes('\0') || v.includes('\0')) continue
+      if (
+        !k ||
+        FORBIDDEN_ENV_KEYS.has(k) ||
+        k.includes('=') ||
+        k.includes('\0') ||
+        typeof v !== 'string' ||
+        v.includes('\0')
+      ) {
+        continue
+      }
       env[k] = v
     }
   }
@@ -163,6 +174,7 @@ export interface DetachedStdioTransportOptions {
   args: string[]
   env: Record<string, string>
   cwd?: string | undefined
+  onFatalError?: ((err: Error) => void) | undefined
 }
 
 export class DetachedStdioProbeTransport implements Transport {
@@ -238,7 +250,11 @@ export class DetachedStdioProbeTransport implements Transport {
         try {
           this.buffer.append(chunk)
         } catch (err) {
-          this.onerror?.(err instanceof Error ? err : new Error(String(err)))
+          const fatal = err instanceof Error ? err : new Error(String(err))
+          this.exitError = fatal
+          this.buffer.clear()
+          this.onerror?.(fatal)
+          this.opts.onFatalError?.(fatal)
           return
         }
         for (;;) {
@@ -258,6 +274,11 @@ export class DetachedStdioProbeTransport implements Transport {
         this.onerror?.(err)
       })
 
+      let stderrEnded = false
+      const onStderrDone = () => { stderrEnded = true }
+      child.stderr.once('end', onStderrDone)
+      child.stderr.once('close', onStderrDone)
+
       child.once('error', (err) => {
         this.exitError = err
         if (!settled) {
@@ -276,23 +297,44 @@ export class DetachedStdioProbeTransport implements Transport {
       })
 
       child.once('exit', (code, signal) => {
-        const stderr = this.stderrText
-        const msg = signal
-          ? `MCP stdio process exited with signal ${signal}${stderr ? `: ${stderr}` : ''}`
-          : `MCP stdio process exited with code ${String(code ?? 'unknown')}${stderr ? `: ${stderr}` : ''}`
-        if (!this.closed) {
-          this.exitError = new Error(msg)
+        const finalizeExit = () => {
+          const stderr = this.stderrText
+          const msg = signal
+            ? `MCP stdio process exited with signal ${signal}${stderr ? `: ${stderr}` : ''}`
+            : `MCP stdio process exited with code ${String(code ?? 'unknown')}${stderr ? `: ${stderr}` : ''}`
+          if (!this.closed) {
+            this.exitError = new Error(msg)
+          }
+          this.buffer.clear()
+          if (!settled) {
+            settled = true
+            reject(this.exitError ?? new Error(msg))
+            return
+          }
+          if (!this.closed) {
+            this.onerror?.(this.exitError!)
+          }
+          this.onclose?.()
         }
-        this.buffer.clear()
-        if (!settled) {
-          settled = true
-          reject(this.exitError ?? new Error(msg))
-          return
+
+        // Wait briefly (up to 50ms) for stderr pipe to flush after SIGCHLD so crash diagnostics are not lost.
+        if (stderrEnded || this.closed) {
+          finalizeExit()
+        } else {
+          let done = false
+          const fire = () => {
+            if (done) return
+            done = true
+            clearTimeout(drainTimer)
+            child.stderr.off('end', fire)
+            child.stderr.off('close', fire)
+            finalizeExit()
+          }
+          const drainTimer = setTimeout(fire, 50)
+          drainTimer.unref?.()
+          child.stderr.once('end', fire)
+          child.stderr.once('close', fire)
         }
-        if (!this.closed) {
-          this.onerror?.(this.exitError!)
-        }
-        this.onclose?.()
       })
     })
   }
@@ -337,12 +379,35 @@ function clampTimeout(raw?: number): number {
   return Math.min(Math.max(Math.trunc(raw), MIN_STDIO_PROBE_TIMEOUT_MS), MAX_STDIO_PROBE_TIMEOUT_MS)
 }
 
-function formatProbeError(err: unknown, transport: DetachedStdioProbeTransport): string {
+function formatProbeError(
+  err: unknown,
+  transport: DetachedStdioProbeTransport,
+  userEnv?: Record<string, string>,
+): string {
   const base = err instanceof Error ? err.message : String(err ?? 'unknown stdio probe error')
   const stderr = transport.stderrText
-  const combined = stderr && !base.includes(stderr) ? `${base} (${stderr})` : base
+  let combined = stderr && !base.includes(stderr) ? `${base} (${stderr})` : base
+  if (userEnv) {
+    for (const val of Object.values(userEnv)) {
+      if (typeof val === 'string' && val.length >= 4) {
+        combined = combined.replaceAll(val, '[redacted]')
+      }
+    }
+  }
   if (combined.length <= 4_000) return combined
   return `${combined.slice(0, 3_980)}... (truncated)`
+}
+
+function boundStdioToolInputSchema(raw: unknown): McpCachedTool['inputSchema'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  try {
+    if (Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_STDIO_TOOL_SCHEMA_BYTES) {
+      return raw as McpCachedTool['inputSchema']
+    }
+  } catch {
+    // Fall through to minimal schema
+  }
+  return { type: 'object' }
 }
 
 export async function probeStdioMcpServer(
@@ -354,22 +419,33 @@ export async function probeStdioMcpServer(
     if (params.cwd.includes('\0') || !isAbsolute(params.cwd)) {
       return { ok: false, latencyMs: Date.now() - startedAt, error: 'cwd must be an absolute path without NUL bytes' }
     }
-    if (!existsSync(params.cwd) || !statSync(params.cwd).isDirectory()) {
-      return { ok: false, latencyMs: Date.now() - startedAt, error: `cwd does not exist or is not a directory: ${params.cwd}` }
+    try {
+      if (!existsSync(params.cwd) || !statSync(params.cwd).isDirectory()) {
+        return { ok: false, latencyMs: Date.now() - startedAt, error: `cwd does not exist or is not a directory: ${params.cwd}` }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: `cwd is not accessible: ${err instanceof Error ? err.message : String(err)}`,
+      }
     }
   }
 
   const timeoutMs = clampTimeout(params.timeoutMs)
   const env = buildScrubbedStdioEnv(params.env)
+  const ac = new AbortController()
   const transport = new DetachedStdioProbeTransport({
     command: params.command,
     args: params.args ?? [],
     env,
     cwd: params.cwd,
+    onFatalError: (err) => {
+      if (!ac.signal.aborted) ac.abort(err)
+    },
   })
   const client = new Client({ name: 'anywhereai-node', version: '0.1.0' })
 
-  const ac = new AbortController()
   const timer = setTimeout(() => {
     ac.abort(new Error(`stdio MCP probe timed out after ${timeoutMs}ms`))
   }, timeoutMs)
@@ -420,11 +496,13 @@ export async function probeStdioMcpServer(
         )
         for (const t of res.tools ?? []) {
           if (tools.length >= MAX_TOOLS_COUNT) break
+          if (typeof t.name !== 'string' || t.name.length === 0 || t.name.length > 200) continue
+          const boundedSchema = boundStdioToolInputSchema(t.inputSchema)
           tools.push({
             name: t.name,
             publicName: publicMcpToolName('probe', t.name),
-            ...(t.description !== undefined ? { description: t.description.slice(0, 8_000) } : {}),
-            ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema as McpCachedTool['inputSchema'] } : {}),
+            ...(typeof t.description === 'string' ? { description: t.description.slice(0, 8_000) } : {}),
+            ...(boundedSchema !== undefined ? { inputSchema: boundedSchema } : {}),
           })
         }
         if (tools.length >= MAX_TOOLS_COUNT || !res.nextCursor) break
@@ -445,21 +523,21 @@ export async function probeStdioMcpServer(
       ...(version
         ? {
             serverInfo: {
-              ...(version.name !== undefined ? { name: version.name.slice(0, 300) } : {}),
-              ...(version.version !== undefined ? { version: version.version.slice(0, 120) } : {}),
-              ...(version.title !== undefined ? { title: version.title.slice(0, 300) } : {}),
+              ...(typeof version.name === 'string' ? { name: version.name.slice(0, 300) } : {}),
+              ...(typeof version.version === 'string' ? { version: version.version.slice(0, 120) } : {}),
+              ...(typeof version.title === 'string' ? { title: version.title.slice(0, 300) } : {}),
             },
           }
         : {}),
-      ...(resolvedProtocolVersion ? { protocolVersion: resolvedProtocolVersion } : {}),
-      ...(instructions !== undefined ? { instructions: instructions.slice(0, 100_000) } : {}),
+      ...(resolvedProtocolVersion ? { protocolVersion: resolvedProtocolVersion.slice(0, 100) } : {}),
+      ...(typeof instructions === 'string' ? { instructions: instructions.slice(0, 100_000) } : {}),
       tools,
     }
   } catch (err) {
     return {
       ok: false,
       latencyMs: Math.max(0, Date.now() - startedAt),
-      error: formatProbeError(err, transport),
+      error: formatProbeError(err, transport, params.env),
     }
   } finally {
     clearTimeout(timer)

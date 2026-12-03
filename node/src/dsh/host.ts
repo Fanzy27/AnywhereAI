@@ -136,7 +136,10 @@ export class DshHost {
     child.on('exit', (code) => {
       this.o.log?.(this.st === 'stopping' ? 'info' : 'warn', 'dsh host exited', { code })
       if (this.st !== 'stopping') this.st = 'failed'
-      this.child = undefined; this.feedAbort?.abort()
+      this.child = undefined
+      this.base = undefined
+      this.cookie = ''
+      this.feedAbort?.abort()
       for (const [id, p] of this.ipcPending) {
         clearTimeout(p.timer)
         p.reject(new Error('DSH host exited'))
@@ -147,6 +150,7 @@ export class DshHost {
     try {
       url = await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => { reject(new Error('DSH host did not become ready in time')) }, o.startTimeoutMs ?? 120_000)
+        timer.unref?.()
         child.on('message', (m: unknown) => {
           const r = ReadyMessage.safeParse(m)
           if (r.success) { clearTimeout(timer); resolve(r.data.url); return }
@@ -173,6 +177,8 @@ export class DshHost {
     } catch (e) {
       const msg = redactToken(`${e instanceof Error ? e.message : String(e)}${this.stderrTail.trim() ? `\n${this.stderrTail.trim().slice(-1500)}` : ''}`)
       this.st = 'failed'
+      this.base = undefined
+      this.cookie = ''
       await this.killNow()
       throw new Error(msg)
     }
@@ -204,15 +210,35 @@ export class DshHost {
           if (attempt > 0) { const hello = await this.api('hello', { api: [1] }).catch(() => undefined); this.dispatch({ event: 'resync', data: hello }) }
           attempt = 0
           let buf = ''
+          let pendingCr = false
           const dec = new TextDecoder()
           for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-            buf += dec.decode(chunk, { stream: true })
+            let piece = dec.decode(chunk, { stream: true })
+            if (pendingCr) {
+              pendingCr = false
+              if (piece.startsWith('\n')) piece = piece.slice(1)
+            }
+            if (piece.endsWith('\r')) {
+              pendingCr = true
+              piece = `${piece.slice(0, -1)}\n`
+            }
+            buf += piece.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
             let i: number
             while ((i = buf.indexOf('\n\n')) >= 0) {
               const block = buf.slice(0, i); buf = buf.slice(i + 2)
-              const ev = /^event: (.*)$/m.exec(block)?.[1]
+              let ev: string | undefined
+              const dataLines: string[] = []
+              for (const line of block.split('\n')) {
+                if (line === '' || line.startsWith(':')) continue
+                const colon = line.indexOf(':')
+                const field = colon === -1 ? line : line.slice(0, colon)
+                let value = colon === -1 ? '' : line.slice(colon + 1)
+                if (value.startsWith(' ')) value = value.slice(1)
+                if (field === 'event') ev = value
+                else if (field === 'data') dataLines.push(value)
+              }
               if (ev === undefined) continue
-              const raw = /^data: (.*)$/m.exec(block)?.[1]
+              const raw = dataLines.length > 0 ? dataLines.join('\n') : undefined
               let data: unknown = raw
               try { data = raw === undefined ? undefined : JSON.parse(raw) } catch { /* keep raw */ }
               this.dispatch({ event: ev, data })
@@ -221,7 +247,14 @@ export class DshHost {
         } catch { /* reconnect below */ }
         if (ac.signal.aborted) break
         attempt++
-        await new Promise((r) => setTimeout(r, Math.min(10_000, 250 * 2 ** Math.min(attempt, 6))))
+        const delay = Math.min(10_000, 250 * 2 ** Math.min(attempt, 6))
+        await new Promise<void>((resolve) => {
+          if (ac.signal.aborted) { resolve(); return }
+          const onAbort = (): void => { clearTimeout(t); resolve() }
+          const t = setTimeout(() => { ac.signal.removeEventListener('abort', onAbort); resolve() }, delay)
+          t.unref?.()
+          ac.signal.addEventListener('abort', onAbort, { once: true })
+        })
       }
     })()
   }
@@ -231,13 +264,19 @@ export class DshHost {
   /** Clean shutdown: IPC `shutdown`, wait, then SIGTERM, then SIGKILL. */
   async stop(): Promise<void> {
     const child = this.child
-    if (child === undefined) { this.st = 'stopped'; return }
+    if (child === undefined) {
+      this.feedAbort?.abort()
+      this.st = 'stopped'
+      this.base = undefined
+      this.cookie = ''
+      return
+    }
     this.st = 'stopping'
     this.feedAbort?.abort()
     if (child.connected) { try { child.send({ type: 'shutdown' }) } catch { /* gone */ } }
     const grace = this.o.stopGraceMs ?? 10_000
     const exited = this.exitWaiter ?? Promise.resolve()
-    const within = (ms: number): Promise<boolean> => new Promise((r) => { const t = setTimeout(() => { r(false) }, ms); void exited.then(() => { clearTimeout(t); r(true) }) })
+    const within = (ms: number): Promise<boolean> => new Promise((r) => { const t = setTimeout(() => { r(false) }, ms); t.unref?.(); void exited.then(() => { clearTimeout(t); r(true) }) })
     if (!(await within(grace))) { child.kill('SIGTERM'); if (!(await within(5_000))) { child.kill('SIGKILL'); await within(2_000) } }
     this.child = undefined; this.st = 'stopped'; this.base = undefined; this.cookie = ''
   }

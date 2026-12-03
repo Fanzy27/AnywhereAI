@@ -14,7 +14,47 @@ import { cx } from '../../ui'
 import { FileTypeIcon } from './fileIcons'
 import { baseName } from './model'
 import { patchSessionInspectorUi, readSessionInspectorUi } from './fileSessionStore'
+import { classifyFileKind, formatFileBytes, isBinaryViewerKind } from './viewers/fileKind'
 import type { InspectorStore } from './useInspector'
+
+export const MAX_INLINE_DIFF_CHARS = 200_000
+export const MAX_INLINE_DIFF_LINES = 4_000
+
+function hasBinaryControlText(text: string | null | undefined): boolean {
+  if (!text) return false
+  const limit = Math.min(text.length, 8192)
+  let control = 0
+  for (let i = 0; i < limit; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 0) return true
+    if (code < 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12 && code !== 27) control++
+  }
+  return control / limit > 0.05
+}
+
+/** Classify whether a file's inline diff is binary or too large to render eagerly in `DiffBlock`. */
+export function classifyDiffEntries(
+  path: string,
+  diffs: readonly { oldText?: string | null; newText?: string | null }[],
+): { isBinary: boolean; isLarge: boolean; totalChars: number; totalLines: number } {
+  const isBinary =
+    isBinaryViewerKind(classifyFileKind(path).kind)
+    || diffs.some((d) => hasBinaryControlText(d.oldText) || hasBinaryControlText(d.newText))
+  let totalChars = 0
+  let totalLines = 0
+  for (const d of diffs) {
+    if (d.oldText) {
+      totalChars += d.oldText.length
+      totalLines += d.oldText.split('\n').length
+    }
+    if (d.newText) {
+      totalChars += d.newText.length
+      totalLines += d.newText.split('\n').length
+    }
+  }
+  const isLarge = totalChars > MAX_INLINE_DIFF_CHARS || totalLines > MAX_INLINE_DIFF_LINES
+  return { isBinary, isLarge, totalChars, totalLines }
+}
 
 function dirLabel(path: string): string {
   const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
@@ -27,6 +67,10 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => ({
     ...(readSessionInspectorUi(store.cacheKey).expandedDiffs ?? {}),
   }))
+  const [forceShowLarge, setForceShowLarge] = useState<Record<string, boolean>>({})
+  useEffect(() => {
+    setForceShowLarge({})
+  }, [store.cacheKey])
 
   const updateExpanded = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) => {
     setExpanded((prev) => {
@@ -174,14 +218,50 @@ export function ChangesTab({ store }: { store: InspectorStore }) {
                       <ExternalLink size={12} aria-hidden />
                     </button>
                   </div>
-                  {isOpen && (
-                    <div className="orca-sc-diff">
-                      <DiffBlock
-                        diffs={item.diffs.map((d) => ({ ...d, oldText: d.oldText ?? null }))}
-                        labels={labels}
-                      />
-                    </div>
-                  )}
+                  {isOpen && (() => {
+                    const diffMeta = classifyDiffEntries(item.path, item.diffs)
+                    if (diffMeta.isBinary) {
+                      return (
+                        <div className="orca-sc-diff" data-diff-guard="binary">
+                          <div className="orca-pane-empty" style={{ padding: '12px 10px' }}>
+                            <p>{t('wb.preview.binaryUnsupported')}</p>
+                            <button type="button" className="cx-link-btn" onClick={() => store.openFile({ path: item.path })}>
+                              {t('wb.changes.openFile')}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    }
+                    if (diffMeta.isLarge && !forceShowLarge[item.path]) {
+                      return (
+                        <div className="orca-sc-diff" data-diff-guard="large">
+                          <div className="orca-pane-empty" style={{ padding: '12px 10px' }}>
+                            <p>{t('cx.tool.lines', { shown: 0, total: diffMeta.totalLines })} ({formatFileBytes(diffMeta.totalChars)})</p>
+                            <div className="row gap-2">
+                              <button
+                                type="button"
+                                className="cx-link-btn"
+                                onClick={() => setForceShowLarge((prev) => ({ ...prev, [item.path]: true }))}
+                              >
+                                {t('cx.tool.expand')}
+                              </button>
+                              <button type="button" className="cx-link-btn" onClick={() => store.openFile({ path: item.path })}>
+                                {t('wb.changes.openFile')}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    }
+                    return (
+                      <div className="orca-sc-diff">
+                        <DiffBlock
+                          diffs={item.diffs.map((d) => ({ ...d, oldText: d.oldText ?? null }))}
+                          labels={labels}
+                        />
+                      </div>
+                    )
+                  })()}
                 </li>
               )
             })}
