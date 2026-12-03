@@ -290,7 +290,14 @@ jobs:
             BUILD_TOOLS_DIR=$(ls -d "$SDK_ROOT"/build-tools/35.* "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
           fi
 
-          (cd mobile/android && chmod +x gradlew && ./gradlew assembleRelease)
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          VERSION_CODE="$(node -e 'const [a=0,b=0,c=0]=process.argv[1].split(".").map(Number); console.log(Math.max(1, a*10000 + b*100 + c));' "$VERSION")"
+          echo "Building Android release versionName=${VERSION} versionCode=${VERSION_CODE}"
+          (cd mobile/android && chmod +x gradlew && ./gradlew assembleRelease -PaaVersionName="$VERSION" -PaaVersionCode="$VERSION_CODE")
 
           UNSIGNED_APK="mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="$RUNNER_TEMP/anywhereai-aligned.apk"

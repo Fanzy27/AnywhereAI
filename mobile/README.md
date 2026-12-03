@@ -4,7 +4,7 @@ The mobile app is a **client** for a personal AnywhereAI server: it connects wit
 (or URL + token), then reads sessions/documents and chats with agents. It does **not** run local agents, does not
 start the all-in-one server, and cannot read files on a computer.
 
-## What works (Android, build 2.2)
+## What works (Android & iOS, v0.1.0)
 
 - First-run onboarding on a phone: **server only** — connection code (paste or scan) + device name. No model API,
   local agents, data locations or document initialization (the server/desktop owns those). Phone chat is full-width, bubble-style,
@@ -34,7 +34,7 @@ $ANDROID_HOME/build-tools/35.0.0/apksigner sign \
   --out app/build/outputs/apk/release/AnywhereAI-android-signed.apk /tmp/aa.apk
 ```
 
-Current artifact: `mobile/dist/AnywhereAI-android-3.14.apk` (versionCode 35, versionName 3.14,
+Current artifact: `mobile/dist/AnywhereAI-android-0.1.0.apk` (versionCode 1, versionName 0.1.0,
 minSdk 23, targetSdk 35, debug/WebView inspection disabled in release).
 The personal signing keystore lives outside this repository; future updates must use the same key.
 
@@ -59,7 +59,7 @@ connection code is pasted instead of scanned; Android keeps native scanning.
 
 ## Notes / gaps
 
-- iOS has been built for the simulator only; it is not signed for devices or the App Store yet.
+- iOS release archiving & TestFlight upload are automated in `.github/workflows/release.yml` via `mobile/scripts/fetch-ios-profiles.mjs` and `mobile/scripts/prepare-ios-release.mjs`.
 - The phone needs a **valid HTTPS** hub URL. An IP with a valid Let's Encrypt certificate (as the current server has)
   works; a plain-IP self-signed certificate does not.
 - The mobile app is a client; "add local Agent"/server install remain desktop-only.
