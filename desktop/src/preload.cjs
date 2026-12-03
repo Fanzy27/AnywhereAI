@@ -12,6 +12,7 @@ const MAC = process.platform === 'darwin'
 const STRIP_H = 34 // must match main.cjs / shell.css --strip-h
 // Cache fullscreen state in renderer memory to avoid synchronous IPC on every React render.
 let cachedFullscreen = null
+let inFlightDeepLink = null
 ipcRenderer.on('aa:fullscreen', (_e, on) => { cachedFullscreen = !!on })
 
 contextBridge.exposeInMainWorld('aaNative', {
@@ -37,8 +38,8 @@ contextBridge.exposeInMainWorld('aaNative', {
   }),
   notify: (title, body, opts) => ipcRenderer.invoke(
     'aa:notify',
-    String(title).slice(0, 200),
-    String(body).slice(0, 500),
+    title == null ? '' : String(title).slice(0, 200),
+    body == null ? '' : String(body).slice(0, 500),
     typeof opts?.hash === 'string' ? opts.hash.slice(0, 500) : undefined,
     opts && typeof opts === 'object'
       ? {
@@ -47,12 +48,22 @@ contextBridge.exposeInMainWorld('aaNative', {
         }
       : undefined,
   ),
-  setBadge: (n) => ipcRenderer.send('aa:badge', Number(n) | 0),
+  setBadge: (n) => {
+    const v = Number(n)
+    ipcRenderer.send('aa:badge', Number.isFinite(v) && v > 0 ? Math.min(99, Math.floor(v)) : 0)
+  },
   onCapture: (cb) => sub('aa:capture', cb),
   onNavigate: (cb) => sub('aa:navigate', cb),
   onDeepLink: (cb) => sub('aa:deep-link', cb),
   onSystemResume: (cb) => sub('aa:system-resume', cb),
-  consumeDeepLink: () => ipcRenderer.invoke('aa:consume-deep-link'),
+  consumeDeepLink: () => {
+    if (!inFlightDeepLink) {
+      inFlightDeepLink = ipcRenderer.invoke('aa:consume-deep-link').finally(() => {
+        inFlightDeepLink = null
+      })
+    }
+    return inFlightDeepLink
+  },
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
   writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 2000000)),
   downloadFile: (input) => ipcRenderer.invoke('aa:download:start', {

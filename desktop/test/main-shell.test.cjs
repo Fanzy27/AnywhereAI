@@ -1,0 +1,432 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const Module = require('node:module')
+const { EventEmitter } = require('node:events')
+
+const mainShell = require('../src/main.cjs')
+
+// =========================================================================
+// 1. Window Bounds Persistence, Multi-Display Clamping & Titlebar Reachability
+// =========================================================================
+
+test('main-shell: window bounds restoration rejects corrupt JSON primitives, clamps oversized/shrunk monitors, and prevents off-top unreachable titlebar', () => {
+  assert.equal(typeof mainShell.parseWindowState, 'function')
+  assert.equal(typeof mainShell.resolveInitialWindowBounds, 'function')
+  assert.equal(typeof mainShell.clampWindowBoundsToDisplays, 'function')
+
+  // Corrupt / non-object JSON must never crash createWindow
+  assert.deepEqual(mainShell.parseWindowState(null), {})
+  assert.deepEqual(mainShell.parseWindowState('null'), {})
+  assert.deepEqual(mainShell.parseWindowState('123'), {})
+  assert.deepEqual(mainShell.parseWindowState('[]'), {})
+  assert.deepEqual(mainShell.parseWindowState('{bad json'), {})
+
+  const laptop = { id: 1, workArea: { x: 0, y: 25, width: 1440, height: 875 } }
+  const external = { id: 2, workArea: { x: 1440, y: 0, width: 2560, height: 1400 } }
+
+  // Saved 4K external monitor bounds when external monitor is now disconnected -> must drop off-screen coords & clamp size to laptop!
+  const afterUnplug = mainShell.resolveInitialWindowBounds(
+    { x: 1600, y: 80, width: 2200, height: 1200, maximized: false, fullscreen: false },
+    [laptop],
+    laptop,
+  )
+  assert.equal(afterUnplug.x, undefined)
+  assert.equal(afterUnplug.y, undefined)
+  assert.ok(afterUnplug.width <= laptop.workArea.width, `width ${afterUnplug.width} must fit laptop`)
+  assert.ok(afterUnplug.height <= laptop.workArea.height, `height ${afterUnplug.height} must fit laptop`)
+  assert.ok(afterUnplug.width >= 380 && afterUnplug.height >= 560)
+
+  // Titlebar above display top edge (y = -300, height = 800 on workArea y = 25): MUST NOT stay unreachable at y = -300!
+  const offTop = mainShell.resolveInitialWindowBounds(
+    { x: 200, y: -300, width: 1000, height: 700 },
+    [laptop],
+    laptop,
+  )
+  assert.ok(offTop.y === undefined || offTop.y >= laptop.workArea.y, `titlebar y=${offTop.y} must never open above workArea.y=${laptop.workArea.y}`)
+
+  // Non-numeric / negative / tiny saved dimensions fall back safely and enforce minWidth/minHeight
+  const corruptSize = mainShell.resolveInitialWindowBounds(
+    { x: 100, y: 100, width: 'bad', height: -100 },
+    [laptop],
+    laptop,
+  )
+  assert.ok(Number.isFinite(corruptSize.width) && corruptSize.width >= 380)
+  assert.ok(Number.isFinite(corruptSize.height) && corruptSize.height >= 560)
+
+  // Valid bounds on connected external display survive intact
+  const onExt = mainShell.resolveInitialWindowBounds(
+    { x: 1600, y: 80, width: 1400, height: 900 },
+    [laptop, external],
+    laptop,
+  )
+  assert.equal(onExt.x, 1600)
+  assert.equal(onExt.y, 80)
+  assert.equal(onExt.width, 1400)
+  assert.equal(onExt.height, 900)
+
+  // Live window stranded on disconnected external monitor -> clampWindowBoundsToDisplays brings it onto laptop
+  const rescued = mainShell.clampWindowBoundsToDisplays(
+    { x: 1600, y: 100, width: 1800, height: 1100 },
+    [laptop],
+    laptop,
+  )
+  assert.ok(rescued.x >= laptop.workArea.x && rescued.x + rescued.width <= laptop.workArea.x + laptop.workArea.width)
+  assert.ok(rescued.y >= laptop.workArea.y && rescued.y + rescued.height <= laptop.workArea.y + laptop.workArea.height)
+})
+
+test('main-shell: BrowserWindow enables backgroundThrottling: false and titlebar overlay rejects 5/7-digit hex colors', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.cjs'), 'utf8')
+  assert.match(src, /backgroundThrottling\s*:\s*false/, 'main BrowserWindow must explicitly set backgroundThrottling: false')
+
+  assert.equal(typeof mainShell.sanitizeTitleBarOverlay, 'function')
+  const fallback = { color: '#ededed', symbolColor: '#141414' }
+  // Valid 3/6/8-digit hex accepted
+  const ok = mainShell.sanitizeTitleBarOverlay({ color: '#111115', symbolColor: '#fff', height: 40 }, fallback)
+  assert.deepEqual(ok, { color: '#111115', symbolColor: '#fff', height: 40 })
+  // Invalid 5-digit & 7-digit hex rejected back to fallback
+  const bad = mainShell.sanitizeTitleBarOverlay({ color: '#12345', symbolColor: '#1234567', height: 999 }, fallback)
+  assert.equal(bad.color, '#ededed')
+  assert.equal(bad.symbolColor, '#141414')
+  assert.equal(bad.height, 72)
+})
+
+// =========================================================================
+// 2. Global Quick-Capture Shortcut Registration, Fallback, Rebind & Cleanup
+// =========================================================================
+
+test('main-shell: createShortcutManager handles invalid accelerators, conflict fallback, leak-free rebind with rollback, and quit cleanup', () => {
+  assert.equal(typeof mainShell.createShortcutManager, 'function')
+  const active = new Map()
+  const busy = new Set(['CommandOrControl+Shift+Space'])
+  const fakeGs = {
+    register(accel, cb) {
+      if (accel === 'INVALID++KEY' || accel.includes('\n')) throw new TypeError('Invalid accelerator')
+      if (busy.has(accel)) return false
+      active.set(accel, cb)
+      return true
+    },
+    unregister(accel) {
+      active.delete(accel)
+    },
+    unregisterAll() {
+      active.clear()
+    },
+  }
+
+  let triggered = 0
+  const mgr = mainShell.createShortcutManager({
+    globalShortcut: fakeGs,
+    onTrigger: () => { triggered += 1 },
+  })
+
+  // 1. Invalid preferred accelerator does NOT throw; falls back cleanly to non-busy fallback
+  const r1 = mgr.register('INVALID++KEY', ['CommandOrControl+Shift+Space', 'CommandOrControl+Alt+Shift+Space'])
+  assert.equal(r1.ok, true)
+  assert.equal(r1.accelerator, 'CommandOrControl+Alt+Shift+Space')
+  assert.equal(active.size, 1)
+  active.get('CommandOrControl+Alt+Shift+Space')()
+  assert.equal(triggered, 1)
+
+  // 2. Rebinding to a new valid accelerator unregisters old accelerator (zero leak!)
+  const r2 = mgr.rebind('CommandOrControl+Shift+J')
+  assert.equal(r2.ok, true)
+  assert.equal(mgr.current(), 'CommandOrControl+Shift+J')
+  assert.equal(active.has('CommandOrControl+Alt+Shift+Space'), false, 'old shortcut must be unregistered on rebind')
+  assert.equal(active.size, 1)
+
+  // 3. Rebinding to a conflicting/invalid accelerator rolls back cleanly to previous shortcut
+  const r3 = mgr.rebind('CommandOrControl+Shift+Space')
+  assert.equal(r3.ok, false)
+  assert.equal(mgr.current(), 'CommandOrControl+Shift+J', 'failed rebind must restore previous accelerator')
+  assert.equal(active.has('CommandOrControl+Shift+J'), true)
+
+  // 4. dispose cleans up registered shortcut
+  mgr.dispose()
+  assert.equal(mgr.current(), null)
+  assert.equal(active.size, 0)
+})
+
+// =========================================================================
+// 3. `anywhereai://` Deep Link Validation & Cold/Warm Lifecycle
+// =========================================================================
+
+test('main-shell: parseSafeDeepLink accepts valid connect/open links and blocks protocol spoofing, credentials, traversal, and oversized URLs', () => {
+  assert.equal(typeof mainShell.parseSafeDeepLink, 'function')
+  assert.equal(typeof mainShell.extractDeepLinkFromArgv, 'function')
+
+  // Valid pairing & widget deep links
+  const connect = mainShell.parseSafeDeepLink('anywhereai://connect?url=https%3A%2F%2Fhub.example.com&code=ABCD-EFGH')
+  assert.ok(connect && connect.startsWith('anywhereai://connect?'))
+  const openDoc = mainShell.parseSafeDeepLink('anywhereai://open?page=docs&param=inbox%2Ftasks')
+  assert.ok(openDoc && openDoc.startsWith('anywhereai://open?'))
+  const openInbox = mainShell.parseSafeDeepLink('anywhereai://open?page=inbox')
+  assert.equal(openInbox, 'anywhereai://open?page=inbox')
+  // Decoded param containing a literal '%' (e.g. encoded as %25) must be preserved safely
+  const openPercent = mainShell.parseSafeDeepLink('anywhereai://open?page=docs&param=Q1%25-notes')
+  assert.equal(openPercent, 'anywhereai://open?page=docs&param=Q1%25-notes')
+
+  // Malformed, spoofed, credential-bearing, traversal, control-char, or oversized URLs -> MUST BE NULL!
+  const badLinks = [
+    '',
+    'https://hub.example.com',
+    'anywhereai://',
+    'anywhereai://[invalid',
+    'anywhereai://evil-route?foo=bar',
+    'anywhereai://open@evil.com?page=inbox',
+    'anywhereai://connect?url=javascript:alert(1)&code=ABCD-1234',
+    'anywhereai://connect?url=file:///etc/passwd&code=ABCD-1234',
+    'anywhereai://connect?url=https://user:pass@hub.example.com&code=ABCD-1234',
+    'anywhereai://connect?url=https://hub.example.com&code=BAD!CODE',
+    'anywhereai://open?page=../../etc/passwd',
+    'anywhereai://open?page=docs&param=../../etc/passwd',
+    'anywhereai://open?page=docs&param=%252e%252e%252fsecret',
+    'anywhereai://open?page=docs&param=foo%25%252e%252e%2fbar',
+    'anywhereai://open?page=docs&param=foo%25%252e.%2fbar',
+    'anywhereai://open?page=docs&param=javascript:alert(1)',
+    'anywhereai://open?page=docs&param=javascript%253Aalert(1)',
+    'anywhereai://open?page=inbox\r\nX-Inject: 1',
+    `anywhereai://open?page=docs&param=${'a'.repeat(2100)}`,
+  ]
+  for (const raw of badLinks) {
+    assert.equal(mainShell.parseSafeDeepLink(raw), null, `must reject unsafe deep link: ${raw.slice(0, 80)}`)
+  }
+
+  // extractDeepLinkFromArgv skips invalid argv entries and picks valid deep link
+  assert.equal(
+    mainShell.extractDeepLinkFromArgv(['electron', '.', 'anywhereai://evil', 'anywhereai://open?page=inbox']),
+    'anywhereai://open?page=inbox',
+  )
+})
+
+test('main-shell: createDeepLinkCoordinator buffers cold-start links, reopens closed window on warm macOS open-url, and clears pendingDeepLink after live send', () => {
+  assert.equal(typeof mainShell.createDeepLinkCoordinator, 'function')
+
+  let ready = false
+  let win = null
+  let showCalls = 0
+  const sent = []
+
+  const makeWin = (loading) => ({
+    destroyed: false,
+    isDestroyed() { return this.destroyed },
+    webContents: {
+      isLoading: () => loading,
+      send: (ch, val) => sent.push({ ch, val }),
+    },
+  })
+
+  const dl = mainShell.createDeepLinkCoordinator({
+    isAppReady: () => ready,
+    getWindow: () => win,
+    showWindow: () => {
+      showCalls += 1
+      if (!win || win.isDestroyed()) win = makeWin(true)
+    },
+  })
+
+  // 1. Cold start before app ready -> buffers without creating window
+  dl.deliver('anywhereai://open?page=inbox')
+  assert.equal(showCalls, 0)
+  assert.equal(dl.consume(), 'anywhereai://open?page=inbox')
+  assert.equal(dl.consume(), null)
+
+  // 2. Warm macOS open-url when user closed main window (win === null, appReady === true) -> MUST call showWindow() and keep link buffered until consumed!
+  ready = true
+  win = null
+  dl.deliver('anywhereai://connect?url=https%3A%2F%2Fhub.example.com&code=WXYZ-1234')
+  assert.equal(showCalls, 1, 'warm open-url with closed window must reopen main window')
+  assert.equal(sent.length, 0, 'newly created window is still loading, so wait for consume()')
+  assert.equal(dl.consume(), 'anywhereai://connect?url=https%3A%2F%2Fhub.example.com&code=WXYZ-1234')
+
+  // 3. Warm delivery when window is open & loaded -> sends live IPC AND clears pendingDeepLink so reload/remount NEVER replays it!
+  win = makeWin(false)
+  dl.deliver('anywhereai://open?page=calendar')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0], { ch: 'aa:deep-link', val: 'anywhereai://open?page=calendar' })
+  assert.equal(dl.consume(), null, 'pendingDeepLink must be cleared after live IPC delivery to prevent stale replay')
+})
+
+// =========================================================================
+// 4. Main-Window Command Buffering (navigate / capture) while loading
+// =========================================================================
+
+test('main-shell: createMainWindowCommandBuffer delivers navigate/capture immediately when ready and buffers while window is loading', () => {
+  assert.equal(typeof mainShell.createMainWindowCommandBuffer, 'function')
+  const sent = []
+  let loading = true
+  const wc = Object.assign(new EventEmitter(), {
+    isLoading: () => loading,
+    send: (ch, payload) => sent.push({ ch, payload }),
+  })
+  const w = { isDestroyed: () => false, webContents: wc }
+
+  const buf = mainShell.createMainWindowCommandBuffer()
+  buf.bindWindow(w)
+
+  // Called right after createWindow() while page is still loading -> buffered, NOT dropped!
+  buf.sendNavigate(w, '#/inbox/req_42')
+  buf.sendCapture(w)
+  assert.equal(sent.length, 0)
+
+  // Once page finishes loading -> both flush cleanly!
+  loading = false
+  wc.emit('did-finish-load')
+  assert.deepEqual(sent, [
+    { ch: 'aa:navigate', payload: '#/inbox/req_42' },
+    { ch: 'aa:capture', payload: undefined },
+  ])
+
+  // Subsequent calls while loaded send immediately
+  buf.sendNavigate(w, '#/today')
+  assert.equal(sent.length, 3)
+  assert.deepEqual(sent[2], { ch: 'aa:navigate', payload: '#/today' })
+})
+
+// =========================================================================
+// 5. pending-seen.json Atomic Store, Corrupt Recovery, Dock Badge & Preload
+// =========================================================================
+
+test('main-shell: createAsyncJsonStore recovers from corrupt JSON, enforces UTF-8 byte cap, and prevents async/sync temp-file races', async () => {
+  assert.equal(typeof mainShell.createAsyncJsonStore, 'function')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-jsonstore-'))
+  const file = path.join(tmpDir, 'pending-seen.json')
+
+  try {
+    // Corrupt JSON on disk -> get() must recover cleanly by returning null (NOT raw "{broken")
+    fs.writeFileSync(file, '{broken json', 'utf8')
+    const store1 = mainShell.createAsyncJsonStore(() => file, 200000)
+    assert.equal(store1.get(), null, 'corrupt pending-seen.json must recover to null')
+
+    // Valid write + sync flush right after async set -> newer value MUST win with zero temp-file collision
+    const store2 = mainShell.createAsyncJsonStore(() => file, 200000)
+    assert.equal(store2.set(JSON.stringify({ old: 1 })), true)
+    assert.equal(store2.set(JSON.stringify({ fresh: 2 })), true)
+    store2.flushSync()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { fresh: 2 })
+
+    // Multi-byte UTF-8 size limit enforced by byte length, not UTF-16 code units
+    const smallStore = mainShell.createAsyncJsonStore(() => path.join(tmpDir, 'small.json'), 20)
+    const multiByte = JSON.stringify({ k: '你'.repeat(8) }) // 16 chars, 32 UTF-8 bytes > 20
+    assert.throws(() => smallStore.set(multiByte), /invalid/)
+
+    // No stray .tmp files left behind
+    const tmps = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'))
+    assert.deepEqual(tmps, [])
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('main-shell & preload: Dock badge clamps overflow cleanly and notify coerces null/undefined safely', () => {
+  assert.equal(typeof mainShell.normalizeBadgeCount, 'function')
+  assert.equal(mainShell.normalizeBadgeCount(0), 0)
+  assert.equal(mainShell.normalizeBadgeCount(-5), 0)
+  assert.equal(mainShell.normalizeBadgeCount(NaN), 0)
+  assert.equal(mainShell.normalizeBadgeCount(Infinity), 0)
+  assert.equal(mainShell.normalizeBadgeCount(42), 42)
+  assert.equal(mainShell.normalizeBadgeCount(150), 99)
+  assert.equal(mainShell.normalizeBadgeCount(4294967296), 99, '4294967296 must clamp to 99, not wrap to 0')
+  assert.equal(mainShell.normalizeBadgeCount(2147483648), 99, '2147483648 must clamp to 99, not wrap negative')
+
+  assert.equal(typeof mainShell.sanitizeNotificationPayload, 'function')
+  const notif = mainShell.sanitizeNotificationPayload(undefined, null, 'javascript:alert(1)', { key: ' k1 ', tags: ['t1', ''] })
+  assert.equal(notif.title, '')
+  assert.equal(notif.body, '')
+  assert.equal(notif.hash, '#/inbox')
+  assert.equal(notif.key, 'k1')
+  assert.deepEqual(notif.tags, ['t1'])
+
+  // Exercise real preload.cjs with mocked electron Module._load
+  const exposed = {}
+  const sent = []
+  const invoked = []
+  const fakeElectron = {
+    contextBridge: { exposeInMainWorld: (name, obj) => { exposed[name] = obj } },
+    ipcRenderer: {
+      on: () => {},
+      removeListener: () => {},
+      send: (ch, ...args) => sent.push({ ch, args }),
+      sendSync: (ch) => (ch === 'aa:version' ? '0.1.0' : false),
+      invoke: (ch, ...args) => { invoked.push({ ch, args }); return Promise.resolve(true) },
+    },
+  }
+  const origLoad = Module._load
+  const preloadPath = require.resolve('../src/preload.cjs')
+  delete require.cache[preloadPath]
+  Module._load = function (req) {
+    if (req === 'electron') return fakeElectron
+    return origLoad.apply(this, arguments)
+  }
+  try {
+    require(preloadPath)
+  } finally {
+    Module._load = origLoad
+    delete require.cache[preloadPath]
+  }
+
+  // preload setBadge must NOT wrap 4294967296 to 0
+  exposed.aaNative.setBadge(4294967296)
+  assert.deepEqual(sent.at(-1), { ch: 'aa:badge', args: [99] })
+
+  // preload notify must coerce null/undefined to '' rather than 'undefined'/'null'
+  exposed.aaNative.notify(undefined, null)
+  assert.equal(invoked.at(-1).args[0], '')
+  assert.equal(invoked.at(-1).args[1], '')
+})
+
+test('preload: concurrent consumeDeepLink calls on mount coalesce so sibling React consumers both receive cold-start link without replay', async () => {
+  const exposed = {}
+  let invokeCount = 0
+  let resolveFirst
+  const fakeElectron = {
+    contextBridge: { exposeInMainWorld: (name, obj) => { exposed[name] = obj } },
+    ipcRenderer: {
+      on: () => {},
+      removeListener: () => {},
+      send: () => {},
+      sendSync: (ch) => (ch === 'aa:version' ? '0.1.0' : false),
+      invoke: (ch) => {
+        if (ch !== 'aa:consume-deep-link') return Promise.resolve(null)
+        invokeCount += 1
+        if (invokeCount === 1) {
+          return new Promise((r) => { resolveFirst = r })
+        }
+        return Promise.resolve(null)
+      },
+    },
+  }
+  const origLoad = Module._load
+  const preloadPath = require.resolve('../src/preload.cjs')
+  delete require.cache[preloadPath]
+  Module._load = function (req) {
+    if (req === 'electron') return fakeElectron
+    return origLoad.apply(this, arguments)
+  }
+  try {
+    require(preloadPath)
+  } finally {
+    Module._load = origLoad
+    delete require.cache[preloadPath]
+  }
+
+  // Simulate App.tsx (child) and StoreProvider (parent) calling consumeDeepLink() in same mount tick
+  const p1 = exposed.aaNative.consumeDeepLink()
+  const p2 = exposed.aaNative.consumeDeepLink()
+  assert.equal(invokeCount, 1, 'concurrent consumeDeepLink calls must coalesce into one IPC')
+  resolveFirst('anywhereai://open?page=inbox')
+  assert.deepEqual(await Promise.all([p1, p2]), [
+    'anywhereai://open?page=inbox',
+    'anywhereai://open?page=inbox',
+  ])
+
+  // Subsequent call after resolution must invoke IPC again (gets null -> no stale replay!)
+  const p3 = await exposed.aaNative.consumeDeepLink()
+  assert.equal(invokeCount, 2)
+  assert.equal(p3, null)
+})

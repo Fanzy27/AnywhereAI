@@ -88,8 +88,10 @@ export function resolveMobileFallbackUrl(opts: {
 }
 
 export function validateMobileTargetUrl(rawUrl: string, nativeMobile: boolean): 'E_LOOPBACK_URL' | 'E_MOBILE_HTTPS_REQUIRED' | null {
-  if (isLoopbackUrl(rawUrl)) return 'E_LOOPBACK_URL'
-  if (nativeMobile && isPlainHttpUrl(rawUrl)) return 'E_MOBILE_HTTPS_REQUIRED'
+  const trimmed = rawUrl.trim()
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : (trimmed ? `http://${trimmed}` : trimmed)
+  if (isLoopbackUrl(trimmed) || (withScheme !== trimmed && isLoopbackUrl(withScheme))) return 'E_LOOPBACK_URL'
+  if (nativeMobile && isPlainHttpUrl(trimmed)) return 'E_MOBILE_HTTPS_REQUIRED'
   return null
 }
 
@@ -126,6 +128,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
     const initial = consumePendingConnectCode()
     if (initial) { setCode(initial); setError(''); setStage('connect'); setSheet(null) }
     return subscribePendingConnectCode((next) => {
+      consumePendingConnectCode()
       setCode(next)
       setError('')
       setStage('connect')
@@ -382,7 +385,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat')
                   <div className="mobile-detected-host">
                     {parsedCode ? hostLabel(parsedCode.url) : code.trim()}
                   </div>
-                  {parsedUrlIssue && error === '' && (
+                  {parsedUrlIssue && error === '' && sheet !== 'manual' && (
                     <p className="mobile-err-banner" role="alert" style={{ marginTop: 8 }}>
                       {renderErrorText(parsedUrlIssue)}
                     </p>

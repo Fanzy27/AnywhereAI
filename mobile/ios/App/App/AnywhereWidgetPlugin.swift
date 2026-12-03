@@ -94,19 +94,28 @@ public class AnywhereWidgetPlugin: CAPPlugin, CAPBridgedPlugin {
                 _ = self.store.saveConfig(cfg)
             }
 
+            var decodedSnap: WidgetSnapshot?
+            if let snapObj = snapObj,
+               let data = try? JSONSerialization.data(withJSONObject: snapObj),
+               let snap = try? decoder.decode(WidgetSnapshot.self, from: data) {
+                decodedSnap = snap
+            }
+            let isLiveMode = decodedSnap?.mode == "live"
+
             if let hubObj = hubObj,
                let url = hubObj["url"] as? String, !url.isEmpty,
                let token = hubObj["token"] as? String, !token.isEmpty {
                 _ = self.store.saveCredentials(WidgetHubCredentials(url: url, token: token))
+            } else if !isLiveMode {
+                // Wipe stale Keychain credentials when the web layer explicitly syncs a disconnected state.
+                self.store.clearCredentials()
             }
 
             var syncedAt = Date().timeIntervalSince1970 * 1000.0
-            if let snapObj = snapObj,
-               let data = try? JSONSerialization.data(withJSONObject: snapObj),
-               var snap = try? decoder.decode(WidgetSnapshot.self, from: data) {
+            if var snap = decodedSnap {
                 if snap.generatedAt <= 0 { snap.generatedAt = syncedAt }
                 syncedAt = snap.generatedAt
-                _ = self.store.saveSnapshot(snap, clearError: snap.mode == "live")
+                _ = self.store.saveSnapshot(snap, clearError: isLiveMode)
             }
 
             if #available(iOS 14.0, *) {

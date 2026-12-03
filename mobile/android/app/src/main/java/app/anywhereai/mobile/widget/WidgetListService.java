@@ -85,15 +85,17 @@ public class WidgetListService extends RemoteViewsService {
             if (WidgetModels.CAT_TODOS.equals(category)) {
                 for (TodoEntry t : snap.todos) {
                     if (rows.size() >= maxItems) break;
+                    boolean isOverdue = (t.due != null && !t.due.isEmpty()) ? t.due.compareTo(today) < 0 : t.overdue;
+                    if (!cfg.includeOverdueTodos && isOverdue) continue;
                     if (!WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveFilterLabel, t.project, t.projectPath, t.docPath)) {
                         continue;
                     }
-                    int dot = t.overdue
+                    int dot = isOverdue
                             ? R.drawable.widget_dot_danger
                             : ("high".equals(t.priority) ? R.drawable.widget_dot_warn : R.drawable.widget_dot_normal);
                     StringBuilder meta = new StringBuilder();
                     if (t.due != null && !t.due.isEmpty()) {
-                        if (t.overdue) meta.append(zh ? "已逾期 " : "Overdue ").append(t.due);
+                        if (isOverdue) meta.append(zh ? "已逾期 " : "Overdue ").append(t.due);
                         else if (t.due.equals(today)) meta.append(zh ? "今天" : "Today");
                         else meta.append(t.due);
                     } else {
@@ -123,6 +125,8 @@ public class WidgetListService extends RemoteViewsService {
                 for (EventEntry ev : snap.events) {
                     if (rows.size() >= maxItems) break;
                     String startDay = ev.start != null && ev.start.length() >= 10 ? ev.start.substring(0, 10) : "";
+                    String endDay = ev.end != null && ev.end.length() >= 10 ? ev.end.substring(0, 10) : startDay;
+                    if (!endDay.isEmpty() && endDay.compareTo(today) < 0) continue;
                     if (!startDay.isEmpty() && startDay.compareTo(lastDay) > 0) continue;
                     if (!WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveFilterLabel, ev.project, null, null)) {
                         continue;

@@ -77,10 +77,7 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
         if (intent == null || intent.getAction() == null) return;
 
         if (ACTION_OPEN_DEEP_LINK.equals(intent.getAction())) {
-            String link = intent.getStringExtra(EXTRA_DEEP_LINK);
-            if (link == null || link.trim().isEmpty()) {
-                link = defaultDeepLinkForCategory(getCategory());
-            }
+            String link = WidgetModels.sanitizeWidgetDeepLink(intent.getStringExtra(EXTRA_DEEP_LINK), getCategory());
             openDeepLink(context, link);
             return;
         }
@@ -150,8 +147,12 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
             rv.setViewVisibility(R.id.widget_project_chip, View.GONE);
         }
 
-        // Header tap → open matching page
-        String headerDeepLink = !"live".equals(snap.mode)
+        // Error / warning state
+        String errCode = WidgetStore.getLastErrorCode(context);
+        if (errCode == null) errCode = snap.lastErrorCode;
+
+        // Header tap → open matching page (route auth errors directly to server settings)
+        String headerDeepLink = (!"live".equals(snap.mode) || (errCode != null && WidgetHubFetcher.isAuthError(errCode)))
                 ? "anywhereai://open?page=settings&param=server"
                 : (!cfg.isCategoryEnabled(category) ? "anywhereai://open?page=settings&param=widgets" : defaultDeepLinkForCategory(category));
         rv.setOnClickPendingIntent(R.id.widget_header_clickable, deepLinkPendingIntent(context, appWidgetId * 10 + 1, headerDeepLink));
@@ -169,8 +170,6 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
         rv.setOnClickPendingIntent(R.id.widget_refresh_btn, refreshPi);
 
         // Error / warning banner
-        String errCode = WidgetStore.getLastErrorCode(context);
-        if (errCode == null) errCode = snap.lastErrorCode;
         if (refreshing) {
             rv.setViewVisibility(R.id.widget_banner, View.VISIBLE);
             rv.setTextViewText(R.id.widget_banner, zh ? "正在从服务器刷新…" : "Refreshing from server…");
@@ -283,20 +282,44 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
         if (WidgetModels.CAT_INBOX.equals(category)) return snap.inboxTotalCount;
         String effectiveFilter = (ov != null && ov.projectFilter != null) ? ov.projectFilter : cfg.projectFilter;
         String effectiveLabel = (ov != null && ov.projectFilter != null) ? ov.projectFilterLabel : cfg.projectFilterLabel;
+        Date now = new Date();
+        String today = WidgetMarkdownParser.formatYmd(now, 0);
         if (WidgetModels.CAT_TODOS.equals(category)) {
-            if (ov == null || ov.projectFilter == null) return snap.todosTotalOpen;
+            if (ov == null || ov.projectFilter == null) {
+                int dropped = 0;
+                if (!cfg.includeOverdueTodos) {
+                    for (WidgetModels.TodoEntry t : snap.todos) {
+                        boolean isOverdue = (t.due != null && !t.due.isEmpty()) ? t.due.compareTo(today) < 0 : t.overdue;
+                        if (isOverdue) dropped++;
+                    }
+                }
+                return Math.max(0, snap.todosTotalOpen - dropped);
+            }
             int n = 0;
             for (WidgetModels.TodoEntry t : snap.todos) {
+                boolean isOverdue = (t.due != null && !t.due.isEmpty()) ? t.due.compareTo(today) < 0 : t.overdue;
+                if (!cfg.includeOverdueTodos && isOverdue) continue;
                 if (WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveLabel, t.project, t.projectPath, t.docPath)) n++;
             }
             return n;
         }
-        if (ov == null || ov.projectFilter == null) return snap.eventsTotalCount;
-        int n = 0;
+        int scheduleDays = (ov != null && ov.scheduleDays > 0) ? ov.scheduleDays : cfg.scheduleDays;
+        String lastDay = WidgetMarkdownParser.formatYmd(now, Math.max(0, scheduleDays - 1));
+        boolean hasInstanceFilter = ov != null && (ov.projectFilter != null || ov.scheduleDays > 0);
+        int visible = 0;
+        int expired = 0;
         for (WidgetModels.EventEntry e : snap.events) {
-            if (WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveLabel, e.project, null, null)) n++;
+            String startDay = e.start != null && e.start.length() >= 10 ? e.start.substring(0, 10) : "";
+            String endDay = e.end != null && e.end.length() >= 10 ? e.end.substring(0, 10) : startDay;
+            if (!endDay.isEmpty() && endDay.compareTo(today) < 0) {
+                expired++;
+                continue;
+            }
+            if (!startDay.isEmpty() && startDay.compareTo(lastDay) > 0) continue;
+            if (WidgetMarkdownParser.matchesProject(effectiveFilter, effectiveLabel, e.project, null, null)) visible++;
         }
-        return n;
+        if (hasInstanceFilter) return visible;
+        return Math.max(0, snap.eventsTotalCount - expired);
     }
 
     private static String categoryTitle(String category, boolean zh) {
@@ -306,9 +329,7 @@ public abstract class BaseAnywhereWidgetProvider extends AppWidgetProvider {
     }
 
     private static String defaultDeepLinkForCategory(String category) {
-        if (WidgetModels.CAT_INBOX.equals(category)) return "anywhereai://open?page=inbox";
-        if (WidgetModels.CAT_SCHEDULE.equals(category)) return "anywhereai://open?page=calendar";
-        return "anywhereai://open?page=today";
+        return WidgetModels.defaultDeepLinkForCategory(category);
     }
 
     private static PendingIntent deepLinkPendingIntent(Context ctx, int requestCode, String deepLink) {

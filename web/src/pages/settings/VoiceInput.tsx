@@ -56,15 +56,48 @@ import {
   type MicLevelPreviewHandle,
 } from '../../lib/voiceSettings'
 import {
+  getPrefs,
   usePrefs,
   useSaved,
   type VoiceDownloadSource,
+  type VoiceInputPrefs,
   type VoiceLanguage,
   type VoiceServiceId,
 } from './prefs'
 
 const LEVEL_BARS = 14
 const POLL_PREPARING_MS = 450
+
+/** Apply a partial voice preference update optimistically and roll it back if the authoritative backend write fails. */
+export async function applyVoicePrefWithRollback<T>(
+  patch: Partial<VoiceInputPrefs>,
+  persist: () => Promise<T>,
+  flashId?: string,
+): Promise<T> {
+  const prev = getPrefs().voiceInput
+  const rollback: Partial<VoiceInputPrefs> = {}
+  for (const key of Object.keys(patch) as Array<keyof VoiceInputPrefs>) {
+    ;(rollback as Record<string, unknown>)[key] = prev[key]
+  }
+  updateVoicePrefs(patch, flashId)
+  try {
+    return await persist()
+  } catch (err) {
+    updateVoicePrefs(rollback)
+    throw err
+  }
+}
+
+export function shouldRunMicPreview(opts: {
+  effectiveEnabled: boolean
+  selectedUnavailable: boolean
+  micPermission?: string
+  meterAttempt: number
+  pageHidden: boolean
+}): boolean {
+  if (!opts.effectiveEnabled || opts.selectedUnavailable || opts.pageHidden) return false
+  return opts.micPermission === 'granted' || opts.meterAttempt > 0
+}
 
 function sourceDisplayName(src: VoiceDownloadSource, t: (k: string) => string): string {
   if (src === 'huggingface') return t('settings.voice.source.huggingface')
@@ -100,7 +133,8 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
   const [selectedUnavailable, setSelectedUnavailable] = useState(false)
   const [micLevel, setMicLevel] = useState(0)
   const [meterState, setMeterState] = useState<'idle' | 'starting' | 'live' | 'denied' | 'missing' | 'unsupported'>('idle')
-  const [meterRequested, setMeterRequested] = useState(false)
+  const [meterAttempt, setMeterAttempt] = useState(0)
+  const [pageHidden, setPageHidden] = useState(() => (typeof document !== 'undefined' ? Boolean(document.hidden) : false))
   const meterRef = useRef<MicLevelPreviewHandle | null>(null)
 
   // Capacitor mobile native on-device speech capability probe
@@ -249,6 +283,14 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
     return () => navigator.mediaDevices.removeEventListener('devicechange', onChange)
   }, [refreshDevices])
 
+  // Track page visibility so the live mic meter releases immediately on hide and resumes cleanly on return.
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onVis = () => setPageHidden(Boolean(document.hidden))
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
+
   // Live microphone level preview while Voice Input is enabled and page is visible.
   // Auto-starts once permission is already granted (or when user clicks "Test microphone");
   // releases tracks & AudioContext immediately on hide, disable, device switch, or unmount.
@@ -258,19 +300,15 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
       meterRef.current = null
       setMicLevel(0)
     }
-    if (!effectiveEnabled || selectedUnavailable) {
+    if (!shouldRunMicPreview({
+      effectiveEnabled,
+      selectedUnavailable,
+      micPermission: status.micPermission,
+      meterAttempt,
+      pageHidden,
+    })) {
       stopPreview()
       setMeterState('idle')
-      return
-    }
-    const alreadyGranted = status.micPermission === 'granted' || meterRequested
-    if (!alreadyGranted) {
-      stopPreview()
-      setMeterState('idle')
-      return
-    }
-    if (typeof document !== 'undefined' && document.hidden) {
-      stopPreview()
       return
     }
     const handle = startMicLevelPreview({
@@ -281,19 +319,11 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
     })
     meterRef.current = handle
 
-    const onVis = () => {
-      if (document.hidden) {
-        stopPreview()
-        setMeterState('idle')
-      }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
     return () => {
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
       handle.stop()
       if (meterRef.current === handle) meterRef.current = null
     }
-  }, [effectiveEnabled, selectedUnavailable, voiceInput.inputDeviceId, status.micPermission, meterRequested, refreshDevices])
+  }, [effectiveEnabled, selectedUnavailable, voiceInput.inputDeviceId, status.micPermission, meterAttempt, pageHidden, refreshDevices])
 
   // ---------------- Actions ----------------
 
@@ -306,11 +336,13 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
         meterRef.current = null
         setMicLevel(0)
         setMeterState('idle')
-        setMeterRequested(false)
+        setMeterAttempt(0)
       }
-      updateVoicePrefs({ enabled: nextEnabled })
       if (backend) {
-        const snap = await backend.configure({ enabled: nextEnabled })
+        const snap = await applyVoicePrefWithRollback(
+          { enabled: nextEnabled },
+          () => backend.configure({ enabled: nextEnabled }),
+        )
         setStatus(snap)
         mergeBackendStatusToVoicePrefs(snap, { syncEnabled: true })
         if (!dirDirty) setDirInput(snap.modelDir || snap.defaultModelDir || '')
@@ -327,6 +359,7 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
           )
         }
       } else {
+        updateVoicePrefs({ enabled: nextEnabled })
         setStatus((prev) => ({ ...prev, enabled: nextEnabled }))
         toast(nextEnabled ? t('settings.voice.toast.enabledOffline') : t('settings.voice.toast.disabled'))
       }
@@ -356,39 +389,54 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
   }
 
   const handleLanguageChange = async (nextLang: VoiceLanguage) => {
-    updateVoicePrefs({ language: nextLang }, 'voice-lang')
     if (backend) {
       try {
-        const snap = await backend.configure({ language: nextLang })
+        const snap = await applyVoicePrefWithRollback(
+          { language: nextLang },
+          () => backend.configure({ language: nextLang }),
+          'voice-lang',
+        )
         setStatus(snap)
       } catch (err) {
         toast(err instanceof Error ? err.message : t('settings.voice.err.saveFailed'), { tone: 'danger' })
       }
+    } else {
+      updateVoicePrefs({ language: nextLang }, 'voice-lang')
     }
   }
 
   const handleDownloadSourceChange = async (nextSource: VoiceDownloadSource) => {
     if (isPreparing) return
-    updateVoicePrefs({ downloadSource: nextSource }, 'voice-source')
     if (backend) {
       try {
-        const snap = await backend.configure({ downloadSource: nextSource })
+        const snap = await applyVoicePrefWithRollback(
+          { downloadSource: nextSource },
+          () => backend.configure({ downloadSource: nextSource }),
+          'voice-source',
+        )
         setStatus(snap)
       } catch (err) {
         toast(err instanceof Error ? err.message : t('settings.voice.err.saveFailed'), { tone: 'danger' })
       }
+    } else {
+      updateVoicePrefs({ downloadSource: nextSource }, 'voice-source')
     }
   }
 
   const handleAutoPromptChange = async (nextVal: boolean) => {
-    updateVoicePrefs({ autoPromptDownload: nextVal }, 'voice-prompt')
     if (backend) {
       try {
-        const snap = await backend.configure({ autoPromptDownload: nextVal })
+        const snap = await applyVoicePrefWithRollback(
+          { autoPromptDownload: nextVal },
+          () => backend.configure({ autoPromptDownload: nextVal }),
+          'voice-prompt',
+        )
         setStatus(snap)
       } catch (err) {
         toast(err instanceof Error ? err.message : t('settings.voice.err.saveFailed'), { tone: 'danger' })
       }
+    } else {
+      updateVoicePrefs({ autoPromptDownload: nextVal }, 'voice-prompt')
     }
   }
 
@@ -514,15 +562,20 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
     setBusyAction(true)
     setStepsOpen(true)
     try {
-      if (dirDirty && dirInput.trim()) {
-        const v = await backend.validateDir(dirInput.trim())
-        setDirCheck(v)
-        if (!v.ok) {
-          const desc = describeDirValidation(v)
-          toast(t(desc.key, desc.vars), { tone: 'danger' })
-          return
+      if (dirDirty) {
+        const trimmedDir = dirInput.trim()
+        if (trimmedDir) {
+          const v = await backend.validateDir(trimmedDir)
+          setDirCheck(v)
+          if (!v.ok) {
+            const desc = describeDirValidation(v)
+            toast(t(desc.key, desc.vars), { tone: 'danger' })
+            return
+          }
+          await backend.configure({ modelDir: v.path })
+        } else if (status.customModelDir) {
+          await backend.configure({ modelDir: '' })
         }
-        await backend.configure({ modelDir: v.path })
         setDirDirty(false)
       }
       if (overrideSource) {
@@ -585,7 +638,7 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
   }
 
   const handleRequestMic = async () => {
-    setMeterRequested(true)
+    setMeterAttempt((n) => n + 1)
     if (backend?.requestMicPermission) {
       try {
         const res = await backend.requestMicPermission()
@@ -985,9 +1038,12 @@ export function VoiceInputSettings({ go }: { go: PageProps['go'] }) {
                   onChange={(e) => {
                     setDirInput(e.target.value)
                     setDirDirty(true)
+                    if (dirCheck) setDirCheck(null)
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleValidateAndApplyDir()
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      void handleValidateAndApplyDir()
+                    }
                   }}
                 />
                 <div className="row gap-2 wrap">

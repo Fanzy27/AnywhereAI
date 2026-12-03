@@ -32,6 +32,11 @@ const AUTO_DISMISS_MS = 8_000
 const HOVER_RESUME_MS = 2_500
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
+const clampCount = (v, max = 999) => {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(max, Math.floor(n))
+}
 const cutStr = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '')
 const isSafeHash = (h) => typeof h === 'string' && /^#\/[^\s\x00-\x1f]{0,480}$/.test(h)
 
@@ -50,7 +55,7 @@ function computeEffectiveTrayState({ config, petEnabled, unreadCount }) {
   const userEnabled = config?.enabled !== false
   const petSuppressed = Boolean(petEnabled)
   const active = userEnabled && !petSuppressed
-  const rawCount = Math.max(0, Math.min(999, Number(unreadCount) | 0))
+  const rawCount = clampCount(unreadCount, 999)
   const displayCount = active ? rawCount : 0
   const showBadge = active && displayCount > 0
   const suppressedReason = petSuppressed ? 'pet_enabled' : (!userEnabled ? 'user_disabled' : null)
@@ -71,27 +76,37 @@ function computeEffectiveTrayState({ config, petEnabled, unreadCount }) {
  * Compute screen-clamped bounds and upward caret offset for the tray window directly beneath the menu bar icon.
  */
 function computeTrayWindowBounds({ trayBounds, workArea, mode = 'popover', contentHeight = 320 }) {
-  const wa = workArea && typeof workArea.width === 'number'
+  const wa = workArea && typeof workArea.width === 'number' && workArea.width > 0 && typeof workArea.height === 'number' && workArea.height > 0
     ? workArea
     : { x: 0, y: 25, width: 1440, height: 875 }
-  const width = mode === 'alert' ? ALERT_W : POPOVER_W
-  const height = clamp(Math.round(Number(contentHeight) || (mode === 'alert' ? 164 : 340)), MIN_H, Math.min(MAX_H, wa.height - 20))
+  const desiredW = mode === 'alert' ? ALERT_W : POPOVER_W
+  const width = wa.width >= desiredW + MARGIN * 2
+    ? desiredW
+    : Math.max(120, Math.min(desiredW, wa.width - (wa.width >= 160 ? MARGIN * 2 : 0)))
+  const maxH = Math.min(MAX_H, Math.max(60, wa.height - (wa.height >= 160 ? 20 : 0)))
+  const minH = Math.min(MIN_H, maxH)
+  const height = clamp(Math.round(Number(contentHeight) || (mode === 'alert' ? 164 : 340)), minH, maxH)
 
   const hasTrayRect = trayBounds && typeof trayBounds.width === 'number' && trayBounds.width > 0
   const trayCenterX = hasTrayRect
     ? trayBounds.x + trayBounds.width / 2
     : wa.x + wa.width - width / 2 - 20
 
-  const x = clamp(
-    Math.round(trayCenterX - width / 2),
-    wa.x + MARGIN,
-    wa.x + wa.width - width - MARGIN,
-  )
+  const padX = wa.width >= width + MARGIN * 2 ? MARGIN : Math.max(0, Math.floor((wa.width - width) / 2))
+  const minX = wa.x + padX
+  const maxX = Math.max(minX, wa.x + wa.width - width - padX)
+  const x = clamp(Math.round(trayCenterX - width / 2), minX, maxX)
 
+  const trayAtBottom = hasTrayRect && trayBounds.y >= wa.y + wa.height - 2
   const trayBottom = hasTrayRect ? trayBounds.y + trayBounds.height : wa.y
-  const idealY = Math.max(wa.y + 2, trayBottom + GAP_Y)
-  const y = clamp(Math.round(idealY), wa.y + 2, wa.y + wa.height - height - MARGIN)
-  const arrowLeft = clamp(Math.round(trayCenterX - x), 24, width - 24)
+  const idealY = trayAtBottom
+    ? trayBounds.y - height - GAP_Y
+    : Math.max(wa.y + 2, trayBottom + GAP_Y)
+  const minY = wa.y + (wa.height >= height + 4 ? 2 : 0)
+  const maxY = Math.max(minY, wa.y + wa.height - height - (wa.height >= height + MARGIN + 2 ? MARGIN : 0))
+  const y = clamp(Math.round(idealY), minY, maxY)
+  const arrowPad = Math.min(24, Math.floor(width / 2))
+  const arrowLeft = clamp(Math.round(trayCenterX - x), arrowPad, Math.max(arrowPad, width - arrowPad))
 
   return {
     bounds: { x, y, width, height },
@@ -295,7 +310,7 @@ function sanitizeTraySyncPayload(raw) {
   const items = Array.isArray(s.items)
     ? s.items.slice(0, 20).map(sanitizeReminderItem).filter(Boolean)
     : []
-  const unreadCount = Math.max(0, Math.min(999, Number(s.unreadCount) | 0))
+  const unreadCount = clampCount(s.unreadCount, 999)
   const arrivalRaw = s.arrival && typeof s.arrival === 'object' ? s.arrival : null
   const arrivalItems = arrivalRaw && Array.isArray(arrivalRaw.items)
     ? arrivalRaw.items.slice(0, 5).map(sanitizeReminderItem).filter(Boolean)
@@ -357,6 +372,7 @@ function createTrayPopoverManager({
   togglePet,
   loadBuildImage,
   shortcut,
+  getShortcut,
 }) {
   const configFile = () => path.join(app.getPath('userData'), 'menubar-notify.json')
 
@@ -382,6 +398,8 @@ function createTrayPopoverManager({
   let tray = null
   let trayWin = null
   let trayReady = false
+  let winReadyToShow = false
+  let pendingRevealMode = null
   let mode = 'hidden' // 'hidden' | 'alert' | 'popover'
   let lastContentHeight = 320
   let lastBlurHideAt = 0
@@ -578,9 +596,24 @@ function createTrayPopoverManager({
     } catch { /* ignore */ }
   }
 
+  function revealTrayWindow(targetMode) {
+    if (!trayWin || trayWin.isDestroyed() || mode !== targetMode) return
+    pendingRevealMode = null
+    const freshLayout = positionTrayWindow(targetMode, lastContentHeight)
+    pushStateToTrayWindow(freshLayout?.arrowLeft)
+    if (targetMode === 'alert') {
+      try { trayWin.showInactive() } catch { trayWin.show() }
+      scheduleAutoDismiss(AUTO_DISMISS_MS)
+    } else {
+      trayWin.show()
+      trayWin.focus()
+    }
+  }
+
   function ensureTrayWindow() {
     if (trayWin && !trayWin.isDestroyed()) return trayWin
     trayReady = false
+    winReadyToShow = false
     trayWin = new BrowserWindow({
       width: POPOVER_W,
       height: 320,
@@ -619,6 +652,12 @@ function createTrayPopoverManager({
         try { trayWin.webContents.copy() } catch { /* ignore */ }
       }
     })
+    trayWin.once('ready-to-show', () => {
+      winReadyToShow = true
+      if (pendingRevealMode && pendingRevealMode === mode) {
+        revealTrayWindow(pendingRevealMode)
+      }
+    })
     trayWin.on('blur', () => {
       if (mode === 'popover') {
         lastBlurHideAt = Date.now()
@@ -629,6 +668,8 @@ function createTrayPopoverManager({
       clearAutoDismiss()
       trayWin = null
       trayReady = false
+      winReadyToShow = false
+      pendingRevealMode = null
       mode = 'hidden'
     })
     trayWin.loadFile(path.join(__dirname, 'tray', 'tray.html'))
@@ -636,8 +677,10 @@ function createTrayPopoverManager({
   }
 
   function showMode(nextMode) {
-    const winObj = ensureTrayWindow()
+    ensureTrayWindow()
     mode = nextMode
+    pendingRevealMode = nextMode
+    lastBlurHideAt = 0
     alertHovering = false
     clearAutoDismiss()
     const defaultH = nextMode === 'alert' ? 168 : 340
@@ -645,26 +688,15 @@ function createTrayPopoverManager({
     const layout = positionTrayWindow(nextMode, defaultH)
     pushStateToTrayWindow(layout?.arrowLeft)
 
-    const reveal = () => {
-      if (!winObj || winObj.isDestroyed() || mode !== nextMode) return
-      const freshLayout = positionTrayWindow(nextMode, lastContentHeight)
-      pushStateToTrayWindow(freshLayout?.arrowLeft)
-      if (nextMode === 'alert') {
-        try { winObj.showInactive() } catch { winObj.show() }
-        scheduleAutoDismiss(AUTO_DISMISS_MS)
-      } else {
-        winObj.show()
-        winObj.focus()
-      }
+    if (trayReady || winReadyToShow) {
+      revealTrayWindow(nextMode)
     }
-
-    if (trayReady) reveal()
-    else winObj.once('ready-to-show', reveal)
   }
 
   function hideWindow() {
     clearAutoDismiss()
     alertHovering = false
+    pendingRevealMode = null
     mode = 'hidden'
     if (trayWin && !trayWin.isDestroyed() && trayWin.isVisible()) {
       try { trayWin.hide() } catch { /* ignore */ }
@@ -688,9 +720,13 @@ function createTrayPopoverManager({
   function buildContextMenu() {
     const st = effectiveState()
     const isEn = (latestSync.lang || 'zh') === 'en'
+    const rawShortcut = typeof getShortcut === 'function' ? getShortcut() : shortcut
+    const validShortcut = typeof rawShortcut === 'string' && rawShortcut.trim() && !/[\x00-\x1f\x7f]/.test(rawShortcut)
+      ? rawShortcut.trim()
+      : undefined
     return Menu.buildFromTemplate([
       { label: isEn ? 'Open AnywhereAI' : '打开 AnywhereAI', click: () => showWindow() },
-      { label: isEn ? 'Quick capture' : '快速记录', accelerator: shortcut, click: capture },
+      { label: isEn ? 'Quick capture' : '快速记录', ...(validShortcut ? { accelerator: validShortcut } : {}), click: capture },
       { type: 'separator' },
       {
         label: st.petSuppressed
@@ -751,7 +787,7 @@ function createTrayPopoverManager({
   }
 
   function setFallbackBadge(n) {
-    fallbackBadgeCount = Math.max(0, Math.min(999, Number(n) | 0))
+    fallbackBadgeCount = clampCount(n, 999)
     if (hasSyncedReminders) return
     updateTrayAppearance()
     pushStateToTrayWindow()
@@ -794,17 +830,22 @@ function createTrayPopoverManager({
   }
 
   // ---------- Main-window IPC (`window.aaTray`) ----------
-  ipcMain.handle('aa:tray:get-state', (e) => {
+  const registeredHandles = []
+  const registeredOns = []
+  const addHandle = (ch, fn) => { ipcMain.handle(ch, fn); registeredHandles.push(ch) }
+  const addOn = (ch, fn) => { ipcMain.on(ch, fn); registeredOns.push([ch, fn]) }
+
+  addHandle('aa:tray:get-state', (e) => {
     trusted(e)
     return { ok: true, value: publicBridgeState() }
   })
 
-  ipcMain.handle('aa:tray:set-enabled', (e, enabled) => {
+  addHandle('aa:tray:set-enabled', (e, enabled) => {
     trusted(e)
     return { ok: true, value: setEnabled(Boolean(enabled)) }
   })
 
-  ipcMain.on('aa:tray:sync', (e, payload) => {
+  addOn('aa:tray:sync', (e, payload) => {
     try { trusted(e) } catch { return }
     syncReminders(payload)
   })
@@ -816,24 +857,27 @@ function createTrayPopoverManager({
     }
   }
 
-  ipcMain.on('aa:tray-win:ready', (e) => {
+  addOn('aa:tray-win:ready', (e) => {
     try { trustedTray(e) } catch { return }
     trayReady = true
     const layout = mode !== 'hidden' ? positionTrayWindow(mode, lastContentHeight) : null
     pushStateToTrayWindow(layout?.arrowLeft)
+    if (pendingRevealMode && pendingRevealMode === mode && !trayWin.isVisible()) {
+      revealTrayWindow(pendingRevealMode)
+    }
   })
 
-  ipcMain.on('aa:tray-win:set-enabled', (e, enabled) => {
+  addOn('aa:tray-win:set-enabled', (e, enabled) => {
     try { trustedTray(e) } catch { return }
     setEnabled(Boolean(enabled))
   })
 
-  ipcMain.on('aa:tray-win:toggle-pet', (e) => {
+  addOn('aa:tray-win:toggle-pet', (e) => {
     try { trustedTray(e) } catch { return }
     togglePet?.()
   })
 
-  ipcMain.on('aa:tray-win:hover', (e, hovering) => {
+  addOn('aa:tray-win:hover', (e, hovering) => {
     try { trustedTray(e) } catch { return }
     alertHovering = Boolean(hovering)
     if (mode === 'alert') {
@@ -842,7 +886,7 @@ function createTrayPopoverManager({
     }
   })
 
-  ipcMain.on('aa:tray-win:resize', (e, height) => {
+  addOn('aa:tray-win:resize', (e, height) => {
     try { trustedTray(e) } catch { return }
     const h = Number(height)
     if (!Number.isFinite(h) || h < 60 || h > 700) return
@@ -855,13 +899,13 @@ function createTrayPopoverManager({
     }
   })
 
-  ipcMain.on('aa:tray-win:open-popover', (e) => {
+  addOn('aa:tray-win:open-popover', (e) => {
     try { trustedTray(e) } catch { return }
     activeArrival = null
     showMode('popover')
   })
 
-  ipcMain.on('aa:tray-win:action', (e, rawAction) => {
+  addOn('aa:tray-win:action', (e, rawAction) => {
     try { trustedTray(e) } catch { return }
     const action = sanitizeTrayWindowAction(rawAction)
     if (!action) return
@@ -893,7 +937,13 @@ function createTrayPopoverManager({
         if (activeArrival) {
           const rest = activeArrival.items.filter((x) => x.id !== action.id)
           activeArrival = rest.length > 0 ? { ...activeArrival, items: rest } : null
-          if (!activeArrival && mode === 'alert') hideWindow()
+          if (mode === 'alert') {
+            if (!activeArrival) hideWindow()
+            else {
+              pushStateToTrayWindow()
+              if (!alertHovering) scheduleAutoDismiss(AUTO_DISMISS_MS)
+            }
+          }
         }
         return
       case 'markAllRead':
@@ -932,7 +982,14 @@ function createTrayPopoverManager({
     showMode,
     shutdown: () => {
       clearAutoDismiss()
+      pendingRevealMode = null
       try { nativeTheme?.removeListener?.('updated', onThemeUpdated) } catch { /* ignore */ }
+      for (const ch of registeredHandles.splice(0)) {
+        try { ipcMain.removeHandler?.(ch) } catch { /* ignore */ }
+      }
+      for (const [ch, fn] of registeredOns.splice(0)) {
+        try { ipcMain.removeListener?.(ch, fn) } catch { /* ignore */ }
+      }
       if (trayWin && !trayWin.isDestroyed()) {
         try { trayWin.destroy() } catch { /* ignore */ }
       }

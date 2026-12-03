@@ -131,3 +131,47 @@ public struct WidgetErrorState: Codable, Equatable {
     public var message: String
     public var at: Double
 }
+
+// Resilient decoding in extensions preserves Swift's synthesized memberwise initializers.
+extension WidgetConfig {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = WidgetConfig()
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? d.version
+        configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? d.configured
+        promptDismissed = try c.decodeIfPresent(Bool.self, forKey: .promptDismissed) ?? d.promptDismissed
+        enabledCategories = try c.decodeIfPresent([String].self, forKey: .enabledCategories) ?? d.enabledCategories
+        defaultCategory = try c.decodeIfPresent(String.self, forKey: .defaultCategory) ?? d.defaultCategory
+        projectFilter = try c.decodeIfPresent(String.self, forKey: .projectFilter) ?? d.projectFilter
+        projectFilterLabel = try c.decodeIfPresent(String.self, forKey: .projectFilterLabel) ?? d.projectFilterLabel
+        scheduleDays = try c.decodeIfPresent(Int.self, forKey: .scheduleDays) ?? d.scheduleDays
+        maxItems = try c.decodeIfPresent(Int.self, forKey: .maxItems) ?? d.maxItems
+        refreshIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalMinutes) ?? d.refreshIntervalMinutes
+        includeOverdueTodos = try c.decodeIfPresent(Bool.self, forKey: .includeOverdueTodos) ?? d.includeOverdueTodos
+    }
+}
+
+extension WidgetSnapshot {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = WidgetSnapshot()
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? d.version
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? d.mode
+        generatedAt = try c.decodeIfPresent(Double.self, forKey: .generatedAt) ?? d.generatedAt
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? d.source
+        lang = try c.decodeIfPresent(String.self, forKey: .lang) ?? d.lang
+        theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme
+        hubOrigin = try c.decodeIfPresent(String.self, forKey: .hubOrigin)
+        todos = try c.decodeIfPresent([WidgetTodoEntry].self, forKey: .todos) ?? d.todos
+        todosTotalOpen = try c.decodeIfPresent(Int.self, forKey: .todosTotalOpen) ?? todos.count
+        inbox = try c.decodeIfPresent([WidgetInboxEntry].self, forKey: .inbox) ?? d.inbox
+        inboxBlockingCount = try c.decodeIfPresent(Int.self, forKey: .inboxBlockingCount) ?? d.inboxBlockingCount
+        inboxTotalCount = try c.decodeIfPresent(Int.self, forKey: .inboxTotalCount) ?? inbox.count
+        events = try c.decodeIfPresent([WidgetEventEntry].self, forKey: .events) ?? d.events
+        eventsTotalCount = try c.decodeIfPresent(Int.self, forKey: .eventsTotalCount) ?? events.count
+        projects = try c.decodeIfPresent([WidgetProjectOption].self, forKey: .projects) ?? d.projects
+        lastErrorCode = try c.decodeIfPresent(String.self, forKey: .lastErrorCode)
+        lastErrorMessage = try c.decodeIfPresent(String.self, forKey: .lastErrorMessage)
+        lastErrorAt = try c.decodeIfPresent(Double.self, forKey: .lastErrorAt)
+    }
+}

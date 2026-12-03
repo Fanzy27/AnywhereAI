@@ -24,11 +24,25 @@ import { createPortal } from 'react-dom'
 import { Calendar, Clock } from 'lucide-react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Search, X } from './icons'
 import { useLang, useT } from '../lib/i18n'
+import { createImeGuard, isImeEvent, type ImeGuard } from './ime'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
 const isPhoneViewport = (): boolean =>
   typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 719px)').matches
+
+function usePhoneViewport(): boolean {
+  const [phone, setPhone] = useState(isPhoneViewport)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 719px)')
+    const onChange = () => setPhone(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return phone
+}
 
 /* ==========================================================================
  * Shared Floating Surface (Desktop Popover / Phone Lightweight Bottom Sheet)
@@ -38,7 +52,7 @@ function useNestedEscape(open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || isImeEvent(e)) return
       e.preventDefault()
       e.stopPropagation()
       e.stopImmediatePropagation()
@@ -74,7 +88,7 @@ function PickerSurface({
   const t = useT()
   const panelRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<CSSProperties | null>(null)
-  const phone = isPhoneViewport()
+  const phone = usePhoneViewport()
 
   useNestedEscape(open, onClose)
 
@@ -93,11 +107,13 @@ function PickerSurface({
     const spaceBelow = vh - rect.bottom - margin - gap
     const spaceAbove = rect.top - margin - gap
     const openUp = spaceBelow < Math.min(estH, 240) && spaceAbove > spaceBelow
-    const maxHeight = Math.max(160, Math.min(360, (openUp ? spaceAbove : spaceBelow)))
+    const viewportCap = Math.max(80, vh - margin * 2)
+    const avail = Math.max(0, openUp ? spaceAbove : spaceBelow)
+    const maxHeight = Math.min(360, viewportCap, Math.max(Math.min(160, viewportCap), avail))
     const left = Math.max(margin, Math.min(rect.left, vw - width - margin))
     const style: CSSProperties = openUp
-      ? { position: 'fixed', left: Math.round(left), bottom: Math.round(vh - rect.top + gap), width: Math.round(width), maxHeight: Math.round(maxHeight) }
-      : { position: 'fixed', left: Math.round(left), top: Math.round(rect.bottom + gap), width: Math.round(width), maxHeight: Math.round(maxHeight) }
+      ? { position: 'fixed', left: Math.round(left), bottom: Math.round(Math.max(margin, Math.min(vh - rect.top + gap, vh - margin - maxHeight))), width: Math.round(width), maxHeight: Math.round(maxHeight) }
+      : { position: 'fixed', left: Math.round(left), top: Math.round(Math.max(margin, Math.min(rect.bottom + gap, vh - margin - maxHeight))), width: Math.round(width), maxHeight: Math.round(maxHeight) }
     setPos(style)
   }, [phone, anchorRef, minWidth, maxWidth])
 
@@ -298,6 +314,7 @@ export function SelectField({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const searchImeRef = useRef<ImeGuard>(createImeGuard())
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(-1)
@@ -324,6 +341,7 @@ export function SelectField({
     setOpen(false)
     setQuery('')
     setActiveIndex(-1)
+    searchImeRef.current.reset()
     if (refocus) triggerRef.current?.focus()
   }, [])
 
@@ -353,6 +371,7 @@ export function SelectField({
   }, [close, onChange, value])
 
   const onListKeyDown = (e: React.KeyboardEvent) => {
+    if (isImeEvent(e) || searchImeRef.current.shouldIgnore(e)) return
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       const enabled = filtered.map((o, i) => ({ o, i })).filter(({ o }) => !o.disabled)
@@ -433,9 +452,21 @@ export function SelectField({
                   value={query}
                   placeholder={searchPlaceholder ?? t('picker.search')}
                   aria-label={searchPlaceholder ?? t('picker.search')}
+                  onCompositionStart={(e) => searchImeRef.current.onCompositionStart(e.currentTarget)}
+                  onCompositionEnd={() => searchImeRef.current.onCompositionEnd()}
                   onChange={(e) => {
-                    setQuery(e.target.value)
-                    setActiveIndex(0)
+                    const nextQuery = e.target.value
+                    setQuery(nextQuery)
+                    const q = nextQuery.trim().toLowerCase()
+                    const nextFiltered = !q
+                      ? options
+                      : options.filter((o) =>
+                        o.label.toLowerCase().includes(q)
+                        || (o.hint?.toLowerCase().includes(q) ?? false)
+                        || (o.meta?.toLowerCase().includes(q) ?? false)
+                        || (o.keywords?.toLowerCase().includes(q) ?? false)
+                        || o.value.toLowerCase().includes(q))
+                    setActiveIndex(nextFiltered.findIndex((o) => !o.disabled))
                   }}
                 />
                 {query && (

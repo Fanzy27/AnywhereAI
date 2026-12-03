@@ -671,7 +671,10 @@ export class HubSpeechService {
   }
   private prepareAbort: AbortController | null = null
   private preparePromise: Promise<void> | null = null
+  private prepareStarting = false
   private worker: { child: ChildProcess; port: number; token: string } | null = null
+  private bootingWorker: ChildProcess | null = null
+  private workerEpoch = 0
   private workerBootPromise: Promise<{ child: ChildProcess; port: number; token: string }> | null = null
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private serialTail: Promise<void> = Promise.resolve()
@@ -865,14 +868,18 @@ export class HubSpeechService {
     writeConfig(this.configPath, this.config)
 
     if (disabledNow) {
+      const inflight = this.preparePromise
       this.prepareAbort?.abort()
       this.killWorker()
+      if (inflight) await inflight.catch(() => {})
       this.phase = this.installed ? 'standby' : 'unprepared'
       this.progress = undefined
       this.error = undefined
     } else if (dirChanged) {
+      const inflight = this.preparePromise
       this.prepareAbort?.abort()
       this.killWorker()
+      if (inflight) await inflight.catch(() => {})
       this.phase = this.available ? 'unprepared' : 'unavailable'
       this.progress = undefined
       this.error = undefined
@@ -886,103 +893,107 @@ export class HubSpeechService {
     if (!this.available || !this.manifest) {
       throw new HubSpeechError('E_SPEECH_UNAVAILABLE', 'Hub local speech runtime is unavailable', 503)
     }
-    if (this.preparePromise) return this.snapshot()
+    if (this.preparePromise || this.prepareStarting) return this.snapshot()
+    this.prepareStarting = true
+    try {
+      if (opts && (opts.downloadSource !== undefined || opts.modelDir !== undefined)) {
+        await this.configure({
+          ...(opts.downloadSource !== undefined ? { downloadSource: opts.downloadSource } : {}),
+          ...(opts.modelDir !== undefined ? { modelDir: opts.modelDir } : {}),
+        })
+      }
 
-    if (opts && (opts.downloadSource !== undefined || opts.modelDir !== undefined)) {
-      await this.configure({
-        ...(opts.downloadSource !== undefined ? { downloadSource: opts.downloadSource } : {}),
-        ...(opts.modelDir !== undefined ? { modelDir: opts.modelDir } : {}),
-      })
-    }
+      const activeSource = this.config.downloadSource
+      const dirCheck = await this.validateDir(this.activeBaseDir())
+      if (!dirCheck.ok) {
+        const code = dirCheck.errorCode || 'E_SPEECH_DIR_INVALID'
+        const msg = dirCheck.message || 'Selected model directory is invalid'
+        this.phase = 'failed'
+        this.progress = undefined
+        this.error = { code, message: msg, source: activeSource }
+        throw new HubSpeechError(code, msg, 400)
+      }
 
-    const activeSource = this.config.downloadSource
-    const dirCheck = await this.validateDir(this.activeBaseDir())
-    if (!dirCheck.ok) {
-      const code = dirCheck.errorCode || 'E_SPEECH_DIR_INVALID'
-      const msg = dirCheck.message || 'Selected model directory is invalid'
-      this.phase = 'failed'
+      const activeOrigins = originsForSource(activeSource, this.modelOrigins, this.sourceOrigins)
+      const ac = new AbortController()
+      this.prepareAbort = ac
+      const manifest = this.manifest
+      this.phase = 'checking'
       this.progress = undefined
-      this.error = { code, message: msg, source: activeSource }
-      throw new HubSpeechError(code, msg, 400)
-    }
+      this.error = undefined
 
-    const activeOrigins = originsForSource(activeSource, this.modelOrigins, this.sourceOrigins)
-    const ac = new AbortController()
-    this.prepareAbort = ac
-    const manifest = this.manifest
-    this.phase = 'checking'
-    this.progress = undefined
-    this.error = undefined
-
-    this.preparePromise = (async () => {
-      const existing = await this.inspectCache(ac.signal)
-      if (existing) {
+      this.preparePromise = (async () => {
+        const existing = await this.inspectCache(ac.signal)
+        if (existing) {
+          this.installed = true
+          this.installedBytes = await this.measureInstalledBytes()
+          this.phase = this.worker ? 'ready' : 'standby'
+          this.progress = undefined
+          this.error = undefined
+          return
+        }
+        const paths = this.resolvePaths()
+        let baseDone = 0
+        const items = [
+          { asset: manifest.model, dest: paths.model, skip: Boolean(this.modelDirOverride) },
+          { asset: manifest.tokens, dest: paths.tokens, skip: Boolean(this.modelDirOverride) },
+          { asset: manifest.vad, dest: paths.vad, skip: Boolean(this.vadPathOverride) },
+        ]
+        for (const item of items) {
+          if (item.skip) { baseDone += item.asset.bytes; continue }
+          await downloadVerifiedAsset({
+            asset: item.asset,
+            destPath: item.dest,
+            origins: activeOrigins,
+            fetchImpl: this.fetchImpl,
+            signal: ac.signal,
+            onProgress: ({ resource, completedBytes }) => {
+              const overall = Math.min(this.totalModelBytes, baseDone + completedBytes)
+              const pct = this.totalModelBytes > 0 ? Math.min(100, Math.round((overall / this.totalModelBytes) * 100)) : 0
+              this.phase = 'downloading'
+              this.progress = { resource, completedBytes: overall, totalBytes: this.totalModelBytes, pct, source: activeSource }
+            },
+          })
+          baseDone += item.asset.bytes
+        }
+        this.phase = 'verifying'
+        this.progress = undefined
+        const ok = await this.inspectCache(ac.signal)
+        if (!ok) throw new HubSpeechError('E_SPEECH_INTEGRITY', 'Model verification failed', 502)
         this.installed = true
         this.installedBytes = await this.measureInstalledBytes()
-        this.phase = this.worker ? 'ready' : 'standby'
-        this.progress = undefined
+        this.phase = 'standby'
         this.error = undefined
-        return
-      }
-      const paths = this.resolvePaths()
-      let baseDone = 0
-      const items = [
-        { asset: manifest.model, dest: paths.model, skip: Boolean(this.modelDirOverride) },
-        { asset: manifest.tokens, dest: paths.tokens, skip: Boolean(this.modelDirOverride) },
-        { asset: manifest.vad, dest: paths.vad, skip: Boolean(this.vadPathOverride) },
-      ]
-      for (const item of items) {
-        if (item.skip) { baseDone += item.asset.bytes; continue }
-        await downloadVerifiedAsset({
-          asset: item.asset,
-          destPath: item.dest,
-          origins: activeOrigins,
-          fetchImpl: this.fetchImpl,
-          signal: ac.signal,
-          onProgress: ({ resource, completedBytes }) => {
-            const overall = Math.min(this.totalModelBytes, baseDone + completedBytes)
-            const pct = this.totalModelBytes > 0 ? Math.min(100, Math.round((overall / this.totalModelBytes) * 100)) : 0
-            this.phase = 'downloading'
-            this.progress = { resource, completedBytes: overall, totalBytes: this.totalModelBytes, pct, source: activeSource }
-          },
-        })
-        baseDone += item.asset.bytes
-      }
-      this.phase = 'verifying'
-      this.progress = undefined
-      const ok = await this.inspectCache(ac.signal)
-      if (!ok) throw new HubSpeechError('E_SPEECH_INTEGRITY', 'Model verification failed', 502)
-      this.installed = true
-      this.installedBytes = await this.measureInstalledBytes()
-      this.phase = 'standby'
-      this.error = undefined
-      await this.refreshDiskStats()
-    })().catch(async (err: unknown) => {
-      if (ac.signal.aborted) {
-        this.phase = this.installed ? 'standby' : 'unprepared'
+        await this.refreshDiskStats()
+      })().catch(async (err: unknown) => {
+        if (ac.signal.aborted) {
+          this.phase = this.installed ? 'standby' : 'unprepared'
+          this.progress = undefined
+          this.error = undefined
+          await this.refreshDiskStats().catch(() => {})
+          return
+        }
+        const code = err instanceof HubSpeechError ? err.code : 'E_SPEECH_PREPARE_FAILED'
+        const message = err instanceof Error ? err.message.slice(0, 240) : 'Failed to prepare Hub speech model'
+        this.phase = 'failed'
         this.progress = undefined
-        this.error = undefined
+        this.error = {
+          code,
+          message,
+          source: activeSource,
+          ...(err instanceof HubSpeechError && err.resource ? { resource: err.resource } : {}),
+          ...(err instanceof HubSpeechError && err.host ? { host: err.host } : {}),
+          ...(err instanceof HubSpeechError && err.upstreamStatus !== undefined ? { httpStatus: err.upstreamStatus } : {}),
+        }
         await this.refreshDiskStats().catch(() => {})
-        return
-      }
-      const code = err instanceof HubSpeechError ? err.code : 'E_SPEECH_PREPARE_FAILED'
-      const message = err instanceof Error ? err.message.slice(0, 240) : 'Failed to prepare Hub speech model'
-      this.phase = 'failed'
-      this.progress = undefined
-      this.error = {
-        code,
-        message,
-        source: activeSource,
-        ...(err instanceof HubSpeechError && err.resource ? { resource: err.resource } : {}),
-        ...(err instanceof HubSpeechError && err.host ? { host: err.host } : {}),
-        ...(err instanceof HubSpeechError && err.upstreamStatus !== undefined ? { httpStatus: err.upstreamStatus } : {}),
-      }
-      await this.refreshDiskStats().catch(() => {})
-    }).finally(() => {
-      if (this.prepareAbort === ac) this.prepareAbort = null
-      this.preparePromise = null
-    })
-    return this.snapshot()
+      }).finally(() => {
+        if (this.prepareAbort === ac) this.prepareAbort = null
+        this.preparePromise = null
+      })
+      return this.snapshot()
+    } finally {
+      this.prepareStarting = false
+    }
   }
 
   cancelPrepare(): HubSpeechStatus {
@@ -999,8 +1010,10 @@ export class HubSpeechService {
   }
 
   async deleteModels(): Promise<HubSpeechStatus> {
+    const inflight = this.preparePromise
     this.prepareAbort?.abort()
     this.killWorker()
+    if (inflight) await inflight.catch(() => {})
     if (this.manifest) {
       const paths = this.resolvePaths()
       for (const f of [paths.model, paths.tokens, paths.vad]) {
@@ -1027,11 +1040,17 @@ export class HubSpeechService {
   }
 
   private killWorker(): void {
+    this.workerEpoch++
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null }
     const cur = this.worker
     this.worker = null
     if (cur && cur.child.exitCode === null && !cur.child.killed) {
       try { cur.child.kill('SIGKILL') } catch { /* ignore */ }
+    }
+    const booting = this.bootingWorker
+    this.bootingWorker = null
+    if (booting && booting.exitCode === null && !booting.killed) {
+      try { booting.kill('SIGKILL') } catch { /* ignore */ }
     }
   }
 
@@ -1054,6 +1073,7 @@ export class HubSpeechService {
       return this.worker
     }
     if (this.workerBootPromise) return this.workerBootPromise
+    const epoch = this.workerEpoch
     this.phase = 'waking'
     this.workerBootPromise = (async () => {
       const token = crypto.randomBytes(32).toString('hex')
@@ -1063,44 +1083,69 @@ export class HubSpeechService {
         env: { ...process.env, DSH_SPEECH_TOKEN: token, ...(this.electronAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
         stdio: ['ignore', 'pipe', 'pipe'],
       })
+      this.bootingWorker = child
       let stderrTail = ''
       child.stderr?.setEncoding('utf8')
       child.stderr?.on('data', (c: string) => { stderrTail = (stderrTail + c).slice(-4096) })
-      const port = await new Promise<number>((resolve, reject) => {
-        let out = ''
-        let settled = false
-        const done = (err: Error | null, p?: number) => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          child.stdout?.off('data', onData)
-          child.off('exit', onExit)
-          child.off('error', onErr)
-          if (err) reject(err)
-          else resolve(p!)
-        }
-        const onData = (chunk: Buffer) => {
-          out += chunk.toString('utf8')
-          const nl = out.indexOf('\n')
-          if (nl < 0) return
-          try {
-            const parsed = JSON.parse(out.slice(0, nl)) as { port?: unknown }
-            if (typeof parsed.port !== 'number' || !Number.isInteger(parsed.port) || parsed.port < 1) throw new Error('Invalid port')
-            done(null, parsed.port)
-          } catch (e) {
-            done(new HubSpeechError('E_SPEECH_FAILED', `Invalid worker readiness: ${e instanceof Error ? e.message : String(e)}`, 502))
+      let port: number
+      try {
+        port = await new Promise<number>((resolve, reject) => {
+          let out = ''
+          let settled = false
+          const done = (err: Error | null, p?: number) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            child.stdout?.off('data', onData)
+            child.off('exit', onExit)
+            child.off('error', onErr)
+            if (err) {
+              if (child.exitCode === null && !child.killed) {
+                try { child.kill('SIGKILL') } catch { /* ignore */ }
+              }
+              reject(err)
+            } else {
+              resolve(p!)
+            }
           }
+          const onData = (chunk: Buffer) => {
+            out += chunk.toString('utf8')
+            const nl = out.indexOf('\n')
+            if (nl < 0) return
+            try {
+              const parsed = JSON.parse(out.slice(0, nl)) as { port?: unknown }
+              if (typeof parsed.port !== 'number' || !Number.isInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535) throw new Error('Invalid port')
+              done(null, parsed.port)
+            } catch (e) {
+              done(new HubSpeechError('E_SPEECH_FAILED', `Invalid worker readiness: ${e instanceof Error ? e.message : String(e)}`, 502))
+            }
+          }
+          const onExit = (code: number | null) => done(new HubSpeechError('E_SPEECH_FAILED', `Speech worker exited (${String(code)}): ${stderrTail.trim()}`, 502))
+          const onErr = (err: Error) => done(err)
+          const timer = setTimeout(() => {
+            done(new HubSpeechError('E_SPEECH_TIMEOUT', 'Speech worker startup timed out', 504))
+          }, DEFAULT_WORKER_START_TIMEOUT_MS)
+          child.stdout?.on('data', onData)
+          child.once('exit', onExit)
+          child.once('error', onErr)
+        })
+      } catch (err) {
+        if (this.bootingWorker === child) this.bootingWorker = null
+        if (this.phase === 'waking') {
+          this.phase = this.installed ? 'standby' : 'unprepared'
         }
-        const onExit = (code: number | null) => done(new HubSpeechError('E_SPEECH_FAILED', `Speech worker exited (${String(code)}): ${stderrTail.trim()}`, 502))
-        const onErr = (err: Error) => done(err)
-        const timer = setTimeout(() => {
+        throw err
+      }
+      if (this.bootingWorker === child) this.bootingWorker = null
+      if (epoch !== this.workerEpoch || !this.config.enabled) {
+        if (child.exitCode === null && !child.killed) {
           try { child.kill('SIGKILL') } catch { /* ignore */ }
-          done(new HubSpeechError('E_SPEECH_TIMEOUT', 'Speech worker startup timed out', 504))
-        }, DEFAULT_WORKER_START_TIMEOUT_MS)
-        child.stdout?.on('data', onData)
-        child.once('exit', onExit)
-        child.once('error', onErr)
-      })
+        }
+        if (this.phase === 'waking') {
+          this.phase = this.installed ? 'standby' : 'unprepared'
+        }
+        throw new HubSpeechError('E_SPEECH_DISABLED', 'Speech worker boot cancelled', 409)
+      }
       const entry = { child, port, token }
       this.worker = entry
       child.once('exit', () => {
@@ -1123,6 +1168,15 @@ export class HubSpeechService {
 
   private postWav(entry: { port: number; token: string }, wavBuf: Buffer, language: string): Promise<HubSpeechTranscript> {
     return new Promise((resolve, reject) => {
+      let settled = false
+      let ended = false
+      const settle = (err: unknown, val?: HubSpeechTranscript) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) reject(err)
+        else resolve(val!)
+      }
       const req = http.request({
         hostname: '127.0.0.1',
         port: entry.port,
@@ -1141,20 +1195,24 @@ export class HubSpeechService {
           if (total > 2 * 1024 * 1024) { req.destroy(new HubSpeechError('E_SPEECH_FAILED', 'Worker reply too large', 502)); return }
           chunks.push(chunk)
         })
+        res.on('error', (err) => settle(err instanceof HubSpeechError ? err : new HubSpeechError('E_SPEECH_FAILED', `Speech worker error: ${err.message}`, 502)))
+        res.on('close', () => {
+          if (!ended) settle(new HubSpeechError('E_SPEECH_FAILED', 'Speech worker disconnected before completing response', 502))
+        })
         res.on('end', () => {
-          clearTimeout(timer)
+          ended = true
           let parsed: { text?: unknown; audioSeconds?: unknown; inferenceSeconds?: unknown; error?: unknown; code?: unknown }
           try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof parsed }
-          catch { reject(new HubSpeechError('E_SPEECH_FAILED', 'Malformed worker reply', 502)); return }
+          catch { settle(new HubSpeechError('E_SPEECH_FAILED', 'Malformed worker reply', 502)); return }
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300 && typeof parsed.text === 'string') {
-            resolve({
+            settle(null, {
               text: parsed.text.trim(),
               audioSeconds: Number(parsed.audioSeconds) || 0,
               inferenceSeconds: Number(parsed.inferenceSeconds) || 0,
             })
             return
           }
-          reject(new HubSpeechError(
+          settle(new HubSpeechError(
             parsed.code === 'invalid-input' ? 'E_SPEECH_INVALID_AUDIO' : 'E_SPEECH_FAILED',
             typeof parsed.error === 'string' ? parsed.error : `Worker HTTP ${String(res.statusCode)}`,
             parsed.code === 'invalid-input' ? 400 : 502,
@@ -1162,7 +1220,7 @@ export class HubSpeechService {
         })
       })
       const timer = setTimeout(() => req.destroy(new HubSpeechError('E_SPEECH_TIMEOUT', 'Transcription timed out', 504)), DEFAULT_TRANSCRIBE_TIMEOUT_MS)
-      req.on('error', (err) => { clearTimeout(timer); reject(err) })
+      req.on('error', (err) => settle(err instanceof HubSpeechError ? err : new HubSpeechError('E_SPEECH_FAILED', `Speech worker request error: ${err.message}`, 502)))
       req.end(wavBuf)
     })
   }
@@ -1174,10 +1232,13 @@ export class HubSpeechService {
     if (!this.config.enabled) {
       return Promise.reject(new HubSpeechError('E_SPEECH_DISABLED', 'Hub voice input is disabled in settings', 409))
     }
-    const encoded = input.audioBase64
+    const encoded = input.audioBase64.replace(/\s+/g, '')
     if (!encoded) return Promise.reject(new HubSpeechError('E_SPEECH_EMPTY', 'Missing audio payload', 400))
     if (encoded.length > Math.ceil(this.maxAudioBytes / 3) * 4 + 4) {
       return Promise.reject(new HubSpeechError('E_SPEECH_TOO_LARGE', 'Audio payload exceeds maximum byte limit', 413))
+    }
+    if (encoded.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+      return Promise.reject(new HubSpeechError('E_SPEECH_INVALID_AUDIO', 'Audio payload is not valid base64', 400))
     }
     const wavBuf = Buffer.from(encoded, 'base64')
     try {
@@ -1186,8 +1247,11 @@ export class HubSpeechService {
       return Promise.reject(err)
     }
     const reqLang = normalizeSpeechLanguage(input.language)
-    const language = reqLang !== 'auto' ? reqLang : this.config.language
     const run = this.serialTail.then(async () => {
+      if (!this.config.enabled) {
+        throw new HubSpeechError('E_SPEECH_DISABLED', 'Hub voice input is disabled in settings', 409)
+      }
+      const language = reqLang !== 'auto' ? reqLang : this.config.language
       const paths = await this.inspectCache()
       if (!paths) {
         this.installed = false

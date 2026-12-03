@@ -138,14 +138,17 @@ public class AnywhereSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
             lastLevelEmit = 0
 
             inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                guard let self = self, self.active else { return }
-                self.recognitionRequest?.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak request] buffer, _ in
+                guard let self = self, let req = request else { return }
+                req.append(buffer)
                 let now = CACurrentMediaTime()
                 if now - self.lastLevelEmit >= 0.06 {
                     self.lastLevelEmit = now
                     let level = Self.computeRms(buffer: buffer)
-                    self.notifyListeners("speechLevel", data: ["level": level])
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.active else { return }
+                        self.notifyListeners("speechLevel", data: ["level": level])
+                    }
                 }
             }
 
@@ -153,40 +156,42 @@ public class AnywhereSpeechPlugin: CAPPlugin, CAPBridgedPlugin {
             try audioEngine.start()
 
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                guard let self = self, self.active else { return }
-                if let result = result {
-                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty {
-                        self.latestText = text
-                        self.notifyListeners("speechPartial", data: ["text": text])
-                    }
-                    if result.isFinal {
-                        let finalStr = self.latestText
-                        self.cleanupLocked()
-                        if finalStr.isEmpty {
-                            self.notifyListeners("speechError", data: ["code": "silent", "message": "No speech recognized"])
-                        } else {
-                            self.notifyListeners("speechResult", data: ["text": finalStr])
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.active else { return }
+                    if let result = result {
+                        let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            self.latestText = text
+                            self.notifyListeners("speechPartial", data: ["text": text])
                         }
-                        return
+                        if result.isFinal {
+                            let finalStr = self.latestText
+                            self.cleanupLocked()
+                            if finalStr.isEmpty {
+                                self.notifyListeners("speechError", data: ["code": "silent", "message": "No speech recognized"])
+                            } else {
+                                self.notifyListeners("speechResult", data: ["text": finalStr])
+                            }
+                            return
+                        }
                     }
-                }
-                if let error = error {
-                    let fallback = self.latestText
-                    let wasStopped = self.userStopped
-                    self.cleanupLocked()
-                    if !fallback.isEmpty && wasStopped {
-                        self.notifyListeners("speechResult", data: ["text": fallback])
-                        return
+                    if let error = error {
+                        let fallback = self.latestText
+                        let wasStopped = self.userStopped
+                        self.cleanupLocked()
+                        if !fallback.isEmpty && wasStopped {
+                            self.notifyListeners("speechResult", data: ["text": fallback])
+                            return
+                        }
+                        let nsErr = error as NSError
+                        let code: String
+                        if nsErr.code == 1110 || nsErr.code == 203 || nsErr.code == 216 {
+                            code = "silent"
+                        } else {
+                            code = "failed"
+                        }
+                        self.notifyListeners("speechError", data: ["code": code, "message": error.localizedDescription])
                     }
-                    let nsErr = error as NSError
-                    let code: String
-                    if nsErr.code == 1110 || nsErr.code == 203 || nsErr.code == 216 {
-                        code = "silent"
-                    } else {
-                        code = "failed"
-                    }
-                    self.notifyListeners("speechError", data: ["code": code, "message": error.localizedDescription])
                 }
             }
 

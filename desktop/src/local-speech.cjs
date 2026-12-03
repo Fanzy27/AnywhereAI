@@ -336,7 +336,7 @@ async function validateModelDirectory(rawPath, {
 async function orderOrigins(assetUrl, origins, fetchImpl, signal) {
   const pathname = new URL(assetUrl).pathname
   const urls = [...new Set(origins.map((origin) => new URL(pathname, origin).href))]
-  if (urls.length <= 1) return urls
+  if (urls.length <= 1 || signal?.aborted) return urls
   const probeAbort = new AbortController()
   const onOuterAbort = () => probeAbort.abort()
   signal?.addEventListener?.('abort', onOuterAbort, { once: true })
@@ -524,6 +524,7 @@ function createLocalSpeechManager({
   platform = process.platform,
   arch = process.arch,
   systemPreferences,
+  shell,
   modelOrigins = DEFAULT_MODEL_ORIGINS,
   sourceOrigins = null,
   modelDirOverride = process.env.AA_SPEECH_MODEL_DIR || '',
@@ -575,6 +576,8 @@ function createLocalSpeechManager({
   let idleTimer = null
   let activeRequestAbort = null
   let serialTail = Promise.resolve()
+  let transcribeGen = 0
+  let disposed = false
 
   const activeBaseDir = () => (config.modelDir ? path.resolve(config.modelDir) : defaultModelDir)
 
@@ -708,6 +711,9 @@ function createLocalSpeechManager({
   }
 
   const ensureWorker = async (paths, signal) => {
+    if (signal?.aborted || disposed) {
+      throw Object.assign(new Error('Worker start cancelled'), { code: 'E_ABORTED' })
+    }
     if (worker && worker.child.exitCode === null) {
       armIdleTimer()
       return worker
@@ -715,6 +721,9 @@ function createLocalSpeechManager({
     if (workerBootPromise) return workerBootPromise
     setState({ phase: 'waking', error: undefined })
     workerBootPromise = (async () => {
+      if (signal?.aborted || disposed) {
+        throw Object.assign(new Error('Worker start cancelled'), { code: 'E_ABORTED' })
+      }
       const token = crypto.randomBytes(32).toString('hex')
       const workerArg = JSON.stringify({
         model: paths.model,
@@ -748,11 +757,16 @@ function createLocalSpeechManager({
           child.stdout?.off('data', onData)
           child.off('exit', onExit)
           child.off('error', onErr)
-          if (err) reject(err)
-          else resolve(value)
+          if (err) {
+            if (child.exitCode === null && !child.killed) {
+              try { child.kill('SIGKILL') } catch { /* ignore */ }
+            }
+            reject(err)
+          } else {
+            resolve(value)
+          }
         }
         const onAbort = () => {
-          try { child.kill('SIGKILL') } catch { /* ignore */ }
           finish(Object.assign(new Error('Worker start cancelled'), { code: 'E_ABORTED' }))
         }
         const onData = (chunk) => {
@@ -776,9 +790,12 @@ function createLocalSpeechManager({
         const onExit = (code) => finish(new Error(`Speech worker exited (${code}): ${stderrTail.trim() || 'no stderr'}`))
         const onErr = (err) => finish(err)
         const timer = setTimeout(() => {
-          try { child.kill('SIGKILL') } catch { /* ignore */ }
           finish(Object.assign(new Error('Speech worker startup timed out'), { code: 'E_SPEECH_TIMEOUT' }))
         }, workerStartTimeoutMs)
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
         signal?.addEventListener?.('abort', onAbort, { once: true })
         child.stdout?.on('data', onData)
         child.once('exit', onExit)
@@ -806,6 +823,18 @@ function createLocalSpeechManager({
   }
 
   const postWavToWorker = (entry, wavBuf, language, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('Transcription cancelled'), { code: 'E_ABORTED' }))
+      return
+    }
+    let settled = false
+    const settle = (err, val) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (err) reject(err)
+      else resolve(val)
+    }
     const req = http.request({
       hostname: '127.0.0.1',
       port: entry.port,
@@ -827,8 +856,11 @@ function createLocalSpeechManager({
         }
         chunks.push(chunk)
       })
+      res.on('aborted', () => {
+        settle(Object.assign(new Error('Speech worker response aborted'), { code: 'E_SPEECH_FAILED' }))
+      })
+      res.on('error', (err) => settle(err))
       res.on('end', () => {
-        cleanup()
         const body = Buffer.concat(chunks).toString('utf8')
         if (res.statusCode !== 200) {
           let errMsg = `Speech worker HTTP ${res.statusCode}`
@@ -836,18 +868,18 @@ function createLocalSpeechManager({
             const parsed = JSON.parse(body)
             if (parsed?.error) errMsg = String(parsed.error)
           } catch { /* ignore */ }
-          reject(Object.assign(new Error(errMsg), { code: 'E_SPEECH_FAILED' }))
+          settle(Object.assign(new Error(errMsg), { code: 'E_SPEECH_FAILED' }))
           return
         }
         try {
           const parsed = JSON.parse(body)
-          resolve({
+          settle(null, {
             text: typeof parsed?.text === 'string' ? parsed.text.trim() : '',
             audioSeconds: Number(parsed?.audioSeconds) || 0,
             inferenceSeconds: Number(parsed?.inferenceSeconds) || 0,
           })
         } catch (err) {
-          reject(Object.assign(new Error(`Invalid worker JSON: ${err.message}`), { code: 'E_SPEECH_FAILED' }))
+          settle(Object.assign(new Error(`Invalid worker JSON: ${err.message}`), { code: 'E_SPEECH_FAILED' }))
         }
       })
     })
@@ -862,7 +894,7 @@ function createLocalSpeechManager({
       signal?.removeEventListener?.('abort', onAbort)
     }
     signal?.addEventListener?.('abort', onAbort, { once: true })
-    req.on('error', (err) => { cleanup(); reject(err) })
+    req.on('error', (err) => settle(err))
     req.end(wavBuf)
   })
 
@@ -880,6 +912,74 @@ function createLocalSpeechManager({
     })
   }
 
+  const applyConfigure = async (patch = {}, { abortPrepare = true, signal } = {}) => {
+    if (!patch || typeof patch !== 'object') return snapshot()
+    let hasModelDirPatch = false
+    let normalizedModelDir = ''
+    if (typeof patch.modelDir === 'string') {
+      hasModelDirPatch = true
+      const trimmed = patch.modelDir.trim()
+      if (!trimmed) {
+        normalizedModelDir = ''
+      } else {
+        const check = await validateDir(trimmed)
+        if (!check.ok) {
+          throw Object.assign(new Error(check.message || 'Invalid model directory'), { code: check.errorCode || 'E_SPEECH_DIR_INVALID' })
+        }
+        normalizedModelDir = check.path === defaultModelDir ? '' : check.path
+      }
+    }
+    if (signal?.aborted || disposed) {
+      throw Object.assign(new Error('Preparation cancelled'), { code: 'E_ABORTED' })
+    }
+
+    const next = { ...config }
+    let dirChanged = false
+    let disabledNow = false
+
+    if (typeof patch.enabled === 'boolean') {
+      if (config.enabled && !patch.enabled) disabledNow = true
+      next.enabled = patch.enabled
+    }
+    if (typeof patch.downloadSource === 'string') {
+      next.downloadSource = normalizeDownloadSource(patch.downloadSource)
+    }
+    if (typeof patch.language === 'string') {
+      next.language = normalizeLanguage(patch.language)
+    }
+    if (typeof patch.inputDeviceId === 'string') {
+      next.inputDeviceId = patch.inputDeviceId.slice(0, 256)
+    }
+    if (typeof patch.autoPromptDownload === 'boolean') {
+      next.autoPromptDownload = patch.autoPromptDownload
+    }
+    if (hasModelDirPatch) {
+      if (normalizedModelDir !== config.modelDir) dirChanged = true
+      next.modelDir = normalizedModelDir
+    }
+
+    config = next
+    writePersistedConfig(configPath, config)
+
+    if (disabledNow) {
+      transcribeGen += 1
+      if (prepareAbort) prepareAbort.abort()
+      if (activeRequestAbort) activeRequestAbort.abort()
+      killWorker()
+      state = { ...state, phase: state.installed ? 'standby' : 'unprepared', progress: undefined, error: undefined }
+    } else if (dirChanged) {
+      transcribeGen += 1
+      if (abortPrepare && prepareAbort) prepareAbort.abort()
+      if (activeRequestAbort) activeRequestAbort.abort()
+      killWorker()
+      state = { ...state, phase: available ? 'unprepared' : 'unavailable', progress: undefined, error: undefined }
+    }
+
+    await refreshDiskStats()
+    emit()
+    return snapshot()
+  }
+
   return {
     async status() {
       await refreshDiskStats()
@@ -888,97 +988,57 @@ function createLocalSpeechManager({
 
     validateDir,
 
-    async configure(patch = {}) {
-      if (!patch || typeof patch !== 'object') return snapshot()
-      const next = { ...config }
-      let dirChanged = false
-      let disabledNow = false
-
-      if (typeof patch.enabled === 'boolean') {
-        if (config.enabled && !patch.enabled) disabledNow = true
-        next.enabled = patch.enabled
-      }
-      if (typeof patch.downloadSource === 'string') {
-        next.downloadSource = normalizeDownloadSource(patch.downloadSource)
-      }
-      if (typeof patch.language === 'string') {
-        next.language = normalizeLanguage(patch.language)
-      }
-      if (typeof patch.inputDeviceId === 'string') {
-        next.inputDeviceId = patch.inputDeviceId.slice(0, 256)
-      }
-      if (typeof patch.autoPromptDownload === 'boolean') {
-        next.autoPromptDownload = patch.autoPromptDownload
-      }
-      if (typeof patch.modelDir === 'string') {
-        const trimmed = patch.modelDir.trim()
-        if (!trimmed) {
-          if (config.modelDir !== '') dirChanged = true
-          next.modelDir = ''
-        } else {
-          const check = await validateDir(trimmed)
-          if (!check.ok) {
-            throw Object.assign(new Error(check.message || 'Invalid model directory'), { code: check.errorCode || 'E_SPEECH_DIR_INVALID' })
-          }
-          const normalized = check.path === defaultModelDir ? '' : check.path
-          if (normalized !== config.modelDir) dirChanged = true
-          next.modelDir = normalized
-        }
-      }
-
-      config = next
-      writePersistedConfig(configPath, config)
-
-      if (disabledNow) {
-        if (prepareAbort) prepareAbort.abort()
-        if (activeRequestAbort) activeRequestAbort.abort()
-        killWorker()
-        state = { ...state, phase: state.installed ? 'standby' : 'unprepared', progress: undefined, error: undefined }
-      } else if (dirChanged) {
-        if (prepareAbort) prepareAbort.abort()
-        killWorker()
-        state = { ...state, phase: available ? 'unprepared' : 'unavailable', progress: undefined, error: undefined }
-      }
-
-      await refreshDiskStats()
-      emit()
-      return snapshot()
+    configure(patch = {}) {
+      return applyConfigure(patch, { abortPrepare: true })
     },
 
     async requestMicPermission() {
-      const res = await requestMicPermission({ systemPreferences, platform })
+      const res = await requestMicPermission({
+        systemPreferences,
+        platform,
+        shell,
+        openSettingsOnDenied: Boolean(shell),
+      })
       emit()
       return res
     },
 
-    async prepare(opts = {}) {
+    prepare(opts = {}) {
       if (!available) {
-        throw Object.assign(new Error('Local speech runtime is unavailable on this platform'), { code: 'E_SPEECH_UNAVAILABLE' })
+        return Promise.reject(Object.assign(new Error('Local speech runtime is unavailable on this platform'), { code: 'E_SPEECH_UNAVAILABLE' }))
+      }
+      if (disposed) {
+        return Promise.reject(Object.assign(new Error('Preparation cancelled'), { code: 'E_ABORTED' }))
       }
       if (preparePromise) return preparePromise
 
-      // Apply optional source/dir overrides cleanly before validating & downloading.
-      if (opts && typeof opts === 'object' && (opts.downloadSource !== undefined || opts.modelDir !== undefined)) {
-        await this.configure({
-          ...(opts.downloadSource !== undefined ? { downloadSource: opts.downloadSource } : {}),
-          ...(opts.modelDir !== undefined ? { modelDir: opts.modelDir } : {}),
-        })
-      }
-
-      const activeSource = config.downloadSource
-      const targetDir = activeBaseDir()
-      const dirCheck = await validateDir(targetDir)
-      if (!dirCheck.ok) {
-        const errCode = dirCheck.errorCode || 'E_SPEECH_DIR_INVALID'
-        const errMsg = dirCheck.message || 'Selected model directory is invalid'
-        setState({ phase: 'failed', progress: undefined, error: { code: errCode, message: errMsg, source: activeSource } })
-        throw Object.assign(new Error(errMsg), { code: errCode })
-      }
-
-      const activeOrigins = originsForDownloadSource(activeSource, modelOrigins, sourceOrigins)
       const ac = new AbortController()
       prepareAbort = ac
+      let activeSource = config.downloadSource
+      let targetDir = activeBaseDir()
+
       preparePromise = (async () => {
+        // Apply optional source/dir overrides without aborting this prepare's own controller.
+        if (opts && typeof opts === 'object' && (opts.downloadSource !== undefined || opts.modelDir !== undefined)) {
+          await applyConfigure({
+            ...(opts.downloadSource !== undefined ? { downloadSource: opts.downloadSource } : {}),
+            ...(opts.modelDir !== undefined ? { modelDir: opts.modelDir } : {}),
+          }, { abortPrepare: false, signal: ac.signal })
+        }
+        if (ac.signal.aborted || disposed) {
+          throw Object.assign(new Error('Preparation cancelled'), { code: 'E_ABORTED' })
+        }
+        activeSource = config.downloadSource
+        targetDir = activeBaseDir()
+        const dirCheck = await validateDir(targetDir)
+        if (!dirCheck.ok) {
+          const errCode = dirCheck.errorCode || 'E_SPEECH_DIR_INVALID'
+          const errMsg = dirCheck.message || 'Selected model directory is invalid'
+          setState({ phase: 'failed', progress: undefined, error: { code: errCode, message: errMsg, source: activeSource } })
+          throw Object.assign(new Error(errMsg), { code: errCode })
+        }
+
+        const activeOrigins = originsForDownloadSource(activeSource, modelOrigins, sourceOrigins)
         setState({ phase: 'checking', error: undefined, progress: undefined })
         const existing = await inspectCache(ac.signal)
         if (existing) {
@@ -1090,6 +1150,7 @@ function createLocalSpeechManager({
     },
 
     async deleteModels() {
+      transcribeGen += 1
       if (prepareAbort) prepareAbort.abort()
       if (activeRequestAbort) activeRequestAbort.abort()
       killWorker()
@@ -1145,8 +1206,12 @@ function createLocalSpeechManager({
       }
       const requestedLang = typeof language === 'string' && language.trim() ? normalizeLanguage(language) : 'auto'
       const normLang = requestedLang !== 'auto' ? requestedLang : config.language
+      const myGen = transcribeGen
 
       const run = serialTail.then(async () => {
+        if (disposed || !config.enabled || myGen !== transcribeGen) {
+          throw Object.assign(new Error('Transcription cancelled'), { code: !config.enabled ? 'E_SPEECH_DISABLED' : 'E_ABORTED' })
+        }
         const ac = new AbortController()
         activeRequestAbort = ac
         try {
@@ -1154,6 +1219,9 @@ function createLocalSpeechManager({
           if (!paths) {
             setState({ phase: 'unprepared', installed: false, error: undefined })
             throw Object.assign(new Error('Local speech model is not downloaded yet'), { code: 'E_SPEECH_UNPREPARED' })
+          }
+          if (disposed || !config.enabled || myGen !== transcribeGen) {
+            throw Object.assign(new Error('Transcription cancelled'), { code: 'E_ABORTED' })
           }
           const entry = await ensureWorker(paths, ac.signal)
           const res = await postWavToWorker(entry, wavBuf, normLang, ac.signal)
@@ -1177,6 +1245,7 @@ function createLocalSpeechManager({
     },
 
     cancelTranscribe() {
+      transcribeGen += 1
       if (activeRequestAbort) {
         activeRequestAbort.abort()
         killWorker()
@@ -1185,6 +1254,8 @@ function createLocalSpeechManager({
     },
 
     shutdown() {
+      disposed = true
+      transcribeGen += 1
       if (prepareAbort) prepareAbort.abort()
       if (activeRequestAbort) activeRequestAbort.abort()
       killWorker()
@@ -1204,6 +1275,7 @@ function registerLocalSpeechIpc({ app, ipcMain, dialog, shell, trusted, getWindo
     defaultEnabled: false,
     packageDir: pkgDir,
     systemPreferences,
+    shell,
     onStatus: (snap) => {
       const win = getWindow?.()
       if (win && !win.isDestroyed()) {

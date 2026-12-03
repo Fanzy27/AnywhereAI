@@ -10,6 +10,21 @@ public enum WidgetHubFetcher {
         public let errorMessage: String?
     }
 
+    private static let maxBodyBytes = 4 * 1024 * 1024
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // Never auto-follow redirects with Authorization: Bearer attached.
+            completionHandler(nil)
+        }
+    }
+
     public static func isAuthError(_ code: String?) -> Bool {
         code == "E_UNAUTHENTICATED" || code == "E_TOKEN_REVOKED" || code == "E_FORBIDDEN"
     }
@@ -47,26 +62,30 @@ public enum WidgetHubFetcher {
         sessionCfg.timeoutIntervalForRequest = timeoutSeconds
         sessionCfg.timeoutIntervalForResource = timeoutSeconds
         sessionCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: sessionCfg)
+        let session = URLSession(configuration: sessionCfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let finish: (FetchResult) -> Void = { result in
+            session.finishTasksAndInvalidate()
+            completion(result)
+        }
 
         getJson(session: session, urlString: "\(base)/api/v1/docs/sync", token: token) { docsRes in
             if let err = docsRes.errorCode {
-                completion(failPreserving(previousSnapshot, code: err, message: docsRes.errorMessage ?? err, now: now))
+                finish(failPreserving(previousSnapshot, code: err, message: docsRes.errorMessage ?? err, now: now))
                 return
             }
             guard let docsObj = docsRes.json else {
-                completion(failPreserving(previousSnapshot, code: "E_PARSE", message: "Invalid /api/v1/docs/sync response", now: now))
+                finish(failPreserving(previousSnapshot, code: "E_PARSE", message: "Invalid /api/v1/docs/sync response", now: now))
                 return
             }
 
             getJson(session: session, urlString: "\(base)/api/v1/inbox?limit=50", token: token) { inboxRes in
                 if isAuthError(inboxRes.errorCode) {
-                    completion(failPreserving(previousSnapshot, code: inboxRes.errorCode!, message: inboxRes.errorMessage ?? "Unauthorized", now: now))
+                    finish(failPreserving(previousSnapshot, code: inboxRes.errorCode!, message: inboxRes.errorMessage ?? "Unauthorized", now: now))
                     return
                 }
                 getJson(session: session, urlString: "\(base)/api/v1/extraction/inbox", token: token) { extRes in
                     if isAuthError(extRes.errorCode) {
-                        completion(failPreserving(previousSnapshot, code: extRes.errorCode!, message: extRes.errorMessage ?? "Unauthorized", now: now))
+                        finish(failPreserving(previousSnapshot, code: extRes.errorCode!, message: extRes.errorMessage ?? "Unauthorized", now: now))
                         return
                     }
                     let docs = WidgetMarkdownParser.parseDocsSyncObject(docsObj)
@@ -86,7 +105,7 @@ public enum WidgetHubFetcher {
                         snap.lastErrorMessage = inboxRes.errorMessage
                         snap.lastErrorAt = now.timeIntervalSince1970 * 1000.0
                     }
-                    completion(FetchResult(ok: true, snapshot: snap, errorCode: nil, errorMessage: nil))
+                    finish(FetchResult(ok: true, snapshot: snap, errorCode: nil, errorMessage: nil))
                 }
             }
         }
@@ -122,6 +141,10 @@ public enum WidgetHubFetcher {
             }
             guard let http = response as? HTTPURLResponse else {
                 completion(HttpJsonResult(json: nil, errorCode: "E_NETWORK", errorMessage: "No HTTP response"))
+                return
+            }
+            if let data, data.count > maxBodyBytes {
+                completion(HttpJsonResult(json: nil, errorCode: "E_NETWORK", errorMessage: "Response exceeds 4 MiB limit"))
                 return
             }
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }

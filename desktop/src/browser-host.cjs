@@ -6,13 +6,31 @@ const MAX_URL = 4096
 const ID = /^[A-Za-z0-9_-]{1,100}$/
 
 function browserUrl(value, isAppUrl = () => false) {
-  if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_URL) throw new Error('E_BROWSER_URL')
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_URL || /[\x00-\x1f\x7f]/.test(value)) throw new Error('E_BROWSER_URL')
   const input = value.trim()
   const candidate = /^[A-Za-z][A-Za-z\d+.-]*:(?!\d+(?:[/?#]|$))/.test(input) ? input : `https://${input}`
   let url
   try { url = new URL(candidate) } catch { throw new Error('E_BROWSER_URL') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || isAppUrl(url.href)) throw new Error('E_BROWSER_URL')
   return url.href
+}
+
+function isBlockedGuestRequest(rawUrl, isAppUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl || /[\x00-\x1f\x7f]/.test(rawUrl)) return true
+  if (isAppUrl(rawUrl)) return true
+  let parsed
+  try { parsed = new URL(rawUrl) } catch { return true }
+  const protocol = parsed.protocol
+  if (!['http:', 'https:', 'ws:', 'wss:', 'data:', 'blob:'].includes(protocol)) return true
+  if (protocol === 'ws:' || protocol === 'wss:') {
+    const httpEquiv = `${protocol === 'wss:' ? 'https:' : 'http:'}//${parsed.host}${parsed.pathname}${parsed.search}`
+    const altHttpEquiv = `http://${parsed.host}${parsed.pathname}${parsed.search}`
+    if (isAppUrl(httpEquiv) || isAppUrl(altHttpEquiv)) return true
+  }
+  if (protocol === 'blob:' && parsed.origin && parsed.origin !== 'null') {
+    if (isAppUrl(`${parsed.origin}/`)) return true
+  }
+  return false
 }
 
 function createBrowserHost({ WebContentsView, session, getWindow, isAppUrl }) {
@@ -66,15 +84,26 @@ function createBrowserHost({ WebContentsView, session, getWindow, isAppUrl }) {
     partition.setPermissionRequestHandler((_wc, _permission, cb) => cb(false))
     partition.setPermissionCheckHandler(() => false)
     partition.on('will-download', e => e.preventDefault())
-    // Prevent an arbitrary webpage reaching the application's loopback gateway, including in subframes/fetch.
+    // Prevent an arbitrary webpage reaching the application's loopback gateway, including in subframes/fetch/WebSockets.
     partition.webRequest.onBeforeRequest((details, cb) => {
-      let denied = isAppUrl(details.url)
-      try { const protocol = new URL(details.url).protocol; denied ||= !['http:', 'https:', 'ws:', 'wss:', 'data:', 'blob:'].includes(protocol) } catch { denied = true }
-      cb({ cancel: denied })
+      cb({ cancel: isBlockedGuestRequest(details.url, isAppUrl) })
     })
     return partition
   }
-  const find = id => { const tab = tabs.get(validateId(id)); if (!tab) throw new Error('E_BROWSER_CLOSED'); return tab }
+  const find = id => {
+    const tab = tabs.get(validateId(id))
+    if (!tab) throw new Error('E_BROWSER_CLOSED')
+    return tab
+  }
+  const findAlive = id => {
+    const tab = find(id)
+    if (tab.view.webContents.isDestroyed()) {
+      if (attached === tab) detach()
+      tabs.delete(tab.id)
+      throw new Error('E_BROWSER_CLOSED')
+    }
+    return tab
+  }
   const open = input => {
     const id = validateId(input?.id)
     const w = currentWindow()
@@ -126,10 +155,10 @@ function createBrowserHost({ WebContentsView, session, getWindow, isAppUrl }) {
     })
     publish(tab)
   }
-  const navigate = input => { const tab = find(input?.id); load(tab, browserUrl(input?.url, isAppUrl)); return state(tab) }
+  const navigate = input => { const tab = findAlive(input?.id); load(tab, browserUrl(input?.url, isAppUrl)); return state(tab) }
   const action = input => {
-    const tab = find(input?.id), wc = tab.view.webContents
-    switch (input.action) {
+    const tab = findAlive(input?.id), wc = tab.view.webContents
+    switch (input?.action) {
       case 'back': if (wc.navigationHistory.getActiveIndex() > 0) wc.navigationHistory.goToIndex(wc.navigationHistory.getActiveIndex() - 1); break
       case 'forward': if (wc.navigationHistory.getActiveIndex() < wc.navigationHistory.getAllEntries().length - 1) wc.navigationHistory.goToIndex(wc.navigationHistory.getActiveIndex() + 1); break
       case 'reload': if (tab.url) { tab.error = null; wc.reload() }; break
@@ -140,8 +169,8 @@ function createBrowserHost({ WebContentsView, session, getWindow, isAppUrl }) {
     return state(tab)
   }
   const layout = input => {
-    const tab = find(input?.id)
-    if (input.visible !== true) { if (attached === tab) detach(); return }
+    const tab = findAlive(input?.id)
+    if (input?.visible !== true) { if (attached === tab) detach(); return }
     const w = currentWindow(), size = w.getContentBounds(), b = input.bounds
     if (!b || ['x', 'y', 'width', 'height'].some(k => !Number.isFinite(b[k]))) throw new Error('E_BROWSER_BOUNDS')
     const x = Math.max(0, Math.min(size.width, Math.round(b.x))), y = Math.max(44, Math.min(size.height, Math.round(b.y)))

@@ -30,6 +30,40 @@ public final class WidgetModels {
         return CAT_TODOS.equals(cat) || CAT_INBOX.equals(cat) || CAT_SCHEDULE.equals(cat);
     }
 
+    public static String defaultDeepLinkForCategory(String category) {
+        if (CAT_INBOX.equals(category)) return "anywhereai://open?page=inbox";
+        if (CAT_SCHEDULE.equals(category)) return "anywhereai://open?page=calendar";
+        return "anywhereai://open?page=today";
+    }
+
+    /**
+     * Validates an incoming widget deep-link string against the allow-listed internal
+     * `anywhereai://open?page=...` destinations so exported AppWidgetProvider broadcasts
+     * cannot be abused to redirect the user to arbitrary schemes or pairing URLs.
+     */
+    public static String sanitizeWidgetDeepLink(String raw, String fallbackCategory) {
+        String fallback = defaultDeepLinkForCategory(fallbackCategory);
+        if (raw == null) return fallback;
+        String trimmed = raw.trim();
+        if (!trimmed.startsWith("anywhereai://open?")) return fallback;
+        String query = trimmed.substring("anywhereai://open?".length());
+        String page = null;
+        for (String part : query.split("&")) {
+            int eq = part.indexOf('=');
+            String k = eq >= 0 ? part.substring(0, eq) : part;
+            String v = eq >= 0 ? part.substring(eq + 1) : "";
+            if ("page".equals(k)) {
+                page = v;
+                break;
+            }
+        }
+        if ("today".equals(page) || "inbox".equals(page) || "calendar".equals(page)
+                || "docs".equals(page) || "chat".equals(page) || "settings".equals(page)) {
+            return trimmed;
+        }
+        return fallback;
+    }
+
     public static String str(JsonObject obj, String key, String fallback) {
         if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return fallback;
         try {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { Cloud, Monitor, Tablet, Cpu, type LucideIcon } from 'lucide-react'
 import { Bot, Check, Laptop, Smartphone, X, Terminal, Server } from './icons'
@@ -8,9 +8,11 @@ import { useActivePage } from '../lib/active'
 import { BrandIcon, brandOfAgent, PLATFORM_BRAND, type Brand } from './brands'
 import { BotAvatar } from './BotAvatar'
 import { isQuietCatAgent } from './bot-avatars'
+import { isImeEvent } from './ime'
 export { BrandIcon, brandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
 export { BotAvatar, BotCatIcon, BotAvatarPicker, useBotAvatarSpec } from './BotAvatar'
 export { isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, BOT_CAT_POSES, BOT_DOT_TONES, BOT_DOT_TONE_MAP, BOT_USER_POSE_IDS, type BotAvatarSpec, type BotCatPoseId, type BotDotToneId } from './bot-avatars'
+export { createImeGuard, installGlobalImeTracker, isDirectImeEvent, isImeEvent, type ImeGuard, type ImeKeyboardEventLike, type ImeTargetLike } from './ime'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }
@@ -104,6 +106,23 @@ export function SectionHeader({ title, sub, action }: { title: string; sub?: Rea
 }
 
 /* ---------- Overlays ---------- */
+function useIsPhoneViewport(): boolean {
+  const [phone, setPhone] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 719px)').matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 719px)')
+    const onChange = () => setPhone(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return phone
+}
+
 const escStack: Array<() => void> = []
 function useLockAndEsc(onClose: () => void, open: boolean) {
   const closeRef = useRef(onClose)
@@ -113,7 +132,7 @@ function useLockAndEsc(onClose: () => void, open: boolean) {
     const handler = () => closeRef.current()
     escStack.push(handler)
     const k = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (e.key !== 'Escape' || e.defaultPrevented || isImeEvent(e)) return
       if (escStack[escStack.length - 1] !== handler) return
       e.preventDefault()
       e.stopPropagation()
@@ -127,18 +146,38 @@ function useLockAndEsc(onClose: () => void, open: boolean) {
     }
   }, [open])
 }
+function isFocusableVisible(x: HTMLElement): boolean {
+  if (x.hasAttribute('disabled') || x.hasAttribute('hidden') || x.getAttribute('aria-hidden') === 'true') return false
+  if (x instanceof HTMLInputElement && x.type === 'hidden') return false
+  if (x.closest('[hidden], [inert], [aria-hidden="true"]')) return false
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(x)
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false
+  }
+  return true
+}
 function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
   useEffect(() => {
     const el = ref.current; if (!open || !el) return
     const prev = document.activeElement as HTMLElement | null
-    const focusables = () => Array.from(el.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])')).filter((x) => !x.hasAttribute('disabled'))
+    const focusables = () => Array.from(el.querySelectorAll<HTMLElement>('button, [href], input:not([type="hidden"]), textarea, select, [tabindex]:not([tabindex="-1"])')).filter(isFocusableVisible)
     ;(el.querySelector<HTMLElement>('[data-autofocus]') ?? focusables()[0] ?? el).focus()
     const trap = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || e.defaultPrevented) return
-      const f = focusables(); if (!f.length) return
-      const first = f[0], last = f[f.length - 1]
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+      const f = focusables()
+      if (!f.length) { e.preventDefault(); el.focus(); return }
+      const first = f[0]!, last = f[f.length - 1]!
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !el.contains(active) || active === el) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first).focus()
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault()
+        first.focus()
+      }
     }
     el.addEventListener('keydown', trap)
     return () => { el.removeEventListener('keydown', trap); prev?.focus?.() }
@@ -154,7 +193,7 @@ export function Overlay({ open, onClose, title, headerActions, ariaLabel, childr
   const shown = open && pageActive
   useLockAndEsc(onClose, shown)
   useFocusTrap(ref, shown)
-  const isPhone = typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches
+  const isPhone = useIsPhoneViewport()
   if (!shown) return null
   const useSheet = phoneSheet && isPhone
   const desktopStyle = !useSheet

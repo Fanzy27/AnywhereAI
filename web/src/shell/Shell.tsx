@@ -11,12 +11,11 @@ import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useWidgetSync } from '../lib/useWidgetSync'
 import { useDesktopPetSync } from '../lib/useDesktopPetSync'
 import { useT } from '../lib/i18n'
-import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
+import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, createImeGuard, cx, isImeEvent, type ImeGuard } from '../ui'
 import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, onNativeNotificationClick, scheduleReminders, setBadge } from '../lib/native'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
-import { isImeComposing } from '../features/command/commandModel'
 import { FeatureGuide } from '../features/guide/FeatureGuide'
 import { useGuideState } from '../features/guide/guideModel'
 import { TopBarNotifications } from '../features/notifications/TopBarNotifications'
@@ -27,6 +26,14 @@ import { usePrefs } from '../pages/settings/prefs'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export type NavGroup = 'core' | 'library' | 'system'
+
+const isApplePlatform = (): boolean =>
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+
+const SAFE_SW_NAVIGATE_HASH_RE = /^#\/(?!\/)[^\s\x00-\x1f\x7f\\]{0,480}$/
+export function sanitizeSwNavigateHash(raw: unknown): string | null {
+  return typeof raw === 'string' && SAFE_SW_NAVIGATE_HASH_RE.test(raw) ? raw : null
+}
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGroup; shortcut?: string }[] = [
   { id: 'today', icon: House, primary: true, group: 'core', shortcut: '1' },
@@ -74,14 +81,27 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
   useEffect(() => onNativeNotificationClick((h) => { window.location.hash = h }), [])
-  // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js and silently sync granted subscriptions.
+  // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js (strict safe-hash guard) and resync on subscription changes.
+  const liveRef = useRef(live)
+  liveRef.current = live
   useEffect(() => {
     const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
     if (!sw?.addEventListener) return
     const onMsg = (e: MessageEvent) => {
-      const data = e.data as { type?: string; hash?: string } | null
-      if (data?.type === 'aa:navigate' && typeof data.hash === 'string' && data.hash.startsWith('#')) {
-        window.location.hash = data.hash
+      const data = e.data as { type?: string; hash?: unknown } | null
+      if (data?.type === 'aa:navigate') {
+        const safeHash = sanitizeSwNavigateHash(data.hash)
+        if (safeHash) window.location.hash = safeHash
+        return
+      }
+      if (
+        data?.type === 'aa:push-subscription-changed'
+        && liveRef.current
+        && isWebPushSupported()
+        && typeof Notification !== 'undefined'
+        && Notification.permission === 'granted'
+      ) {
+        void syncExistingWebPushSubscription().catch(() => undefined)
       }
     }
     sw.addEventListener('message', onMsg)
@@ -108,19 +128,56 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     void scheduleReminders(rem)
   }, [events, todos, serverReminders, t])
 
+  // Keep browser/PWA <meta name="theme-color"> synced to the active accent + theme + viewport tokens.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    const root = document.documentElement
+    const phoneMq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 719px)') : null
+    const darkMq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
+    const syncMeta = () => {
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+      if (!meta) return
+      const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && Boolean(darkMq?.matches))
+      const cs = window.getComputedStyle(root)
+      const color = dark && phoneMq?.matches
+        ? (cs.getPropertyValue('--surface').trim() || '#070708')
+        : (cs.getPropertyValue('--bg').trim() || (dark ? '#111115' : '#ededed'))
+      if (meta.content !== color) meta.content = color
+    }
+    let raf = 0
+    const schedule = () => {
+      if (raf) window.cancelAnimationFrame(raf)
+      raf = window.requestAnimationFrame(() => { raf = 0; syncMeta() })
+    }
+    syncMeta()
+    const mo = new MutationObserver(schedule)
+    mo.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-accent'] })
+    phoneMq?.addEventListener('change', schedule)
+    darkMq?.addEventListener('change', schedule)
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf)
+      mo.disconnect()
+      phoneMq?.removeEventListener('change', schedule)
+      darkMq?.removeEventListener('change', schedule)
+    }
+  }, [])
+
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
+      if (isImeEvent(e)) return
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
-        if (isImeComposing(e)) return
         e.preventDefault()
         setCaptureOpen(false)
         setCommandOpen(!commandOpenRef.current)
         return
       }
       const tag = (e.target as HTMLElement)?.tagName
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); setCommandOpen(false); setCaptureOpen(true) }
-      else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement)?.isContentEditable
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setCommandOpen(false)
+        setCaptureOpen(true)
+      } else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // A sheet owns the keyboard while it is open: don't switch pages underneath it.
         if (document.querySelector('[role="dialog"]')) return
         const idx = Number(e.key); if (idx >= 1 && idx <= 5) navGo(PAGES[idx - 1])
@@ -139,7 +196,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   }
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
-  const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'
+  const shortcutHint = isApplePlatform() ? '⌘K' : 'Ctrl+K'
   const strip = (
     <TopStrip
       page={page}
@@ -457,20 +514,27 @@ function Overlays({ page, go }: { page: PageId; go: (p: PageId, param?: string) 
 }
 
 /* ---------------- Quick capture (Postel: accept anything, echo understanding back) ---------------- */
-const parseHint = (text: string, zh: boolean) => {
+const parseHint = (text: string, t: (key: string) => string) => {
   const m: string[] = []
-  if (/周[一二三四五六日天]|星期|mon|tue|wed|thu|fri|sat|sun/i.test(text)) m.push(zh ? '识别到日期' : 'date detected')
-  if (/\d{1,2}[:：点]\d{0,2}|下午|上午|\d\s?(am|pm)/i.test(text)) m.push(zh ? '识别到时间' : 'time detected')
-  if (/提醒|记得|别忘|remind|todo|need to|don't forget/i.test(text)) m.push(zh ? '像是待办' : 'looks like a to-do')
+  if (/周[一二三四五六日天]|星期|mon|tue|wed|thu|fri|sat|sun/i.test(text)) m.push(t('capture.hint.date'))
+  if (/\d{1,2}[:：点]\d{0,2}|下午|上午|\d\s?(am|pm)/i.test(text)) m.push(t('capture.hint.time'))
+  if (/提醒|记得|别忘|remind|todo|need to|don't forget/i.test(text)) m.push(t('capture.hint.todo'))
   return m
 }
 function CaptureSheet() {
-  const { captureOpen, setCaptureOpen, addCapture, lang, toast } = useStore(); const t = useT()
+  const { captureOpen, setCaptureOpen, addCapture, toast } = useStore(); const t = useT()
   const live = useLiveMode()
   const demo = useDemoMode()
   const [text, setText] = useState('')
-  useEffect(() => { if (captureOpen) setText('') }, [captureOpen])
-  const hints = parseHint(text, lang === 'zh')
+  const imeRef = useRef<ImeGuard>(createImeGuard())
+  useEffect(() => {
+    if (captureOpen) {
+      setText('')
+      imeRef.current.reset()
+    }
+  }, [captureOpen])
+  const hints = parseHint(text, t)
+  const submitShortcut = isApplePlatform() ? '⌘↵' : 'Ctrl+↵'
   const submit = () => {
     if (!text.trim()) return
     if (!live && !demo) {
@@ -485,14 +549,19 @@ function CaptureSheet() {
     <Overlay open={captureOpen} onClose={() => setCaptureOpen(false)} title={t('capture.title')}>
       <div className="stack gap-3">
         <AutoGrowTextarea className="textarea" data-autofocus value={text} onChange={(e) => setText(e.target.value)} placeholder={t('capture.placeholder')} aria-label={t('capture.title')} minRows={4}
-          onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit() }} />
+          onCompositionStart={(e) => imeRef.current.onCompositionStart(e.currentTarget)}
+          onCompositionEnd={() => imeRef.current.onCompositionEnd()}
+          onKeyDown={(e) => {
+            if (isImeEvent(e) || imeRef.current.shouldIgnore(e)) return
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() }
+          }} />
         <div className="row gap-2 wrap" style={{ minHeight: 22 }} aria-live="polite">
           {hints.map((h) => <span key={h} className="pill pill-agent">{h}</span>)}
           {!hints.length && <span className="field-hint">{t('capture.hint')}</span>}
         </div>
         <div className="row gap-2 between">
           <span />
-          <div className="row gap-2"><Button variant="ghost" onClick={() => setCaptureOpen(false)}>{t('common.cancel')}</Button><Button variant="primary" onClick={submit} disabled={!text.trim()}>{t('capture.save')} <Kbd>⌘↵</Kbd></Button></div>
+          <div className="row gap-2"><Button variant="ghost" onClick={() => setCaptureOpen(false)}>{t('common.cancel')}</Button><Button variant="primary" onClick={submit} disabled={!text.trim()}>{t('capture.save')} <Kbd>{submitShortcut}</Kbd></Button></div>
         </div>
       </div>
     </Overlay>

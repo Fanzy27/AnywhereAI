@@ -1,9 +1,11 @@
 /**
  * RFC 8292 VAPID ES256 keypair management and JWT signing using Node built-in `node:crypto`. Own work.
  */
-import { createPrivateKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
 
 export interface VapidKeys {
   publicKey: string
@@ -27,25 +29,37 @@ export function generateVapidKeyPair(): { publicKey: string; privateKeyPkcs8Base
 }
 
 export function parseVapidKeyPair(publicKey: string, privateKeyRaw: string, subject: string): VapidKeys {
-  const pubBuf = Buffer.from(publicKey.trim(), 'base64url')
+  const pubTrimmed = publicKey.trim()
+  if (!BASE64URL_RE.test(pubTrimmed)) {
+    throw new Error('invalid VAPID public key: expected base64url-encoded P-256 uncompressed point')
+  }
+  const pubBuf = Buffer.from(pubTrimmed, 'base64url')
   if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
     throw new Error('invalid VAPID public key: expected 65-byte uncompressed P-256 base64url point')
   }
   const x = pubBuf.subarray(1, 33)
   const y = pubBuf.subarray(33, 65)
+  const xB64 = x.toString('base64url')
+  const yB64 = y.toString('base64url')
+  // Verify the public key coordinates form a valid point on the P-256 curve
+  try {
+    createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: xB64, y: yB64 }, format: 'jwk' })
+  } catch {
+    throw new Error('invalid VAPID public key: point is not valid on P-256 curve')
+  }
   const raw = privateKeyRaw.trim()
   let privateKey: KeyObject
   if (raw.startsWith('-----BEGIN')) {
     privateKey = createPrivateKey(raw)
   } else {
-    const asUrl = Buffer.from(raw, 'base64url')
+    const asUrl = BASE64URL_RE.test(raw) ? Buffer.from(raw, 'base64url') : Buffer.alloc(0)
     if (asUrl.length === 32) {
       privateKey = createPrivateKey({
         key: {
           kty: 'EC',
           crv: 'P-256',
-          x: x.toString('base64url'),
-          y: y.toString('base64url'),
+          x: xB64,
+          y: yB64,
           d: asUrl.toString('base64url'),
         },
         format: 'jwk',
@@ -54,6 +68,13 @@ export function parseVapidKeyPair(publicKey: string, privateKeyRaw: string, subj
       const der = Buffer.from(raw, 'base64')
       privateKey = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })
     }
+  }
+  if (privateKey.asymmetricKeyType !== 'ec' || privateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+    throw new Error('invalid VAPID private key: expected EC P-256 (prime256v1) key')
+  }
+  const derivedJwk = createPublicKey(privateKey).export({ format: 'jwk' }) as { x?: string; y?: string }
+  if (derivedJwk.x !== xB64 || derivedJwk.y !== yB64) {
+    throw new Error('VAPID public/private key mismatch: keys do not correspond')
   }
   return { publicKey: pubBuf.toString('base64url'), privateKey, subject }
 }
@@ -83,6 +104,18 @@ export async function loadOrInitVapidKeys(db: Db, cfg: Config, now = Date.now())
   return parseVapidKeyPair(stored.vapid_public_key, stored.vapid_private_key, cfg.AA_VAPID_SUBJECT || stored.subject)
 }
 
+function validateVapidSubject(subject: string): string {
+  const trimmed = subject.trim()
+  if (trimmed.startsWith('mailto:') && trimmed.length > 'mailto:'.length && !/\s/.test(trimmed)) {
+    return trimmed
+  }
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol === 'https:' && u.hostname) return trimmed
+  } catch { /* fall through */ }
+  throw new Error('invalid VAPID subject: expected mailto: or https:// URI')
+}
+
 export function createVapidAuthorization(opts: {
   endpoint: string
   subject: string
@@ -91,11 +124,18 @@ export function createVapidAuthorization(opts: {
   ttlSec?: number
   nowMs?: number
 }): string {
-  const aud = new URL(opts.endpoint).origin
-  const nowSec = Math.floor((opts.nowMs ?? Date.now()) / 1000)
-  const exp = nowSec + Math.min(Math.max(opts.ttlSec ?? 43_200, 60), 86_400)
+  const parsedUrl = new URL(opts.endpoint)
+  if ((parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') || !parsedUrl.origin || parsedUrl.origin === 'null') {
+    throw new Error('invalid VAPID endpoint URL: expected http:// or https:// origin')
+  }
+  const aud = parsedUrl.origin
+  const sub = validateVapidSubject(opts.subject)
+  const rawNowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now()
+  const nowSec = Math.floor(rawNowMs / 1000)
+  const rawTtl = typeof opts.ttlSec === 'number' && Number.isFinite(opts.ttlSec) ? opts.ttlSec : 43_200
+  const exp = nowSec + Math.min(Math.max(Math.floor(rawTtl), 60), 86_400)
   const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })).toString('base64url')
-  const claims = Buffer.from(JSON.stringify({ aud, exp, sub: opts.subject })).toString('base64url')
+  const claims = Buffer.from(JSON.stringify({ aud, exp, sub })).toString('base64url')
   const signingInput = `${header}.${claims}`
   const sig = sign('sha256', Buffer.from(signingInput, 'ascii'), {
     key: opts.privateKey,

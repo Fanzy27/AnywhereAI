@@ -32,6 +32,7 @@ export default {
   "projects.menu.archive": "归档项目",
   "projects.menu.moveInto": "移入「{name}」",
   "projects.menu.moveOut": "移出项目",
+  "projects.menu.detachSession": "移出项目",
   "projects.menu.movedIn": "已移入项目",
   "projects.menu.movedOut": "已移出项目",
   "projects.archive.title": "归档项目「{name}」",

@@ -1,5 +1,5 @@
 /** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, Web Push, and diagnostics. */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BellRing, Cloud, Play } from 'lucide-react'
 import { Pencil, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -15,6 +15,7 @@ import {
   listPushSubscriptions,
   sha256Hex,
   subscribeWebPush,
+  syncExistingWebPushSubscription,
   testWebPush,
   unsubscribeWebPush,
   updatePushSubscription,
@@ -115,6 +116,46 @@ export function formatScheduleConditionSummary(
 const EVENT_KINDS = ['task_candidate', 'task_review', 'task_failed', 'approval_waiting', 'agent_stuck', 'doc_written'] as const
 const PUSH_EVENT_KINDS: readonly PushEventKind[] = ['waiting_user', 'task_review', 'proposal', 'reminder_due', 'notice']
 
+export function detectNativePushShell(): boolean {
+  if (typeof window === 'undefined') return false
+  if (isNativeApp()) return true
+  const w = window as unknown as { aaNative?: unknown; aaDevice?: unknown; aaShell?: unknown; Capacitor?: { isNativePlatform?: () => boolean } }
+  return Boolean(w.aaNative || w.aaDevice || w.aaShell || w.Capacitor?.isNativePlatform?.())
+}
+
+export function resolveWebPushUiState(opts: {
+  nativeShell: boolean
+  showIosGuide: boolean
+  pushSupported: boolean
+  notifPerm: NotificationPermission
+  pushEnabledHere: boolean
+}): { canUseWebPush: boolean; pillKey: string; pillTone: 'ok' | 'danger' | undefined } {
+  if (opts.nativeShell) {
+    return { canUseWebPush: false, pillKey: 'settings.notif.webPush.perm.native', pillTone: undefined }
+  }
+  if (opts.showIosGuide) {
+    return { canUseWebPush: false, pillKey: 'settings.notif.webPush.perm.iosInstall', pillTone: undefined }
+  }
+  if (!opts.pushSupported) {
+    return { canUseWebPush: false, pillKey: 'settings.notif.webPush.perm.unsupported', pillTone: undefined }
+  }
+  return {
+    canUseWebPush: true,
+    pillKey: `settings.notif.webPush.perm.${opts.notifPerm}`,
+    pillTone: opts.notifPerm === 'granted' && opts.pushEnabledHere ? 'ok' : opts.notifPerm === 'denied' ? 'danger' : undefined,
+  }
+}
+
+export function canToggleBrowserPush(opts: {
+  next: boolean
+  busy: boolean
+  notifPerm: NotificationPermission
+}): { allowed: true } | { allowed: false; reason: 'busy' | 'denied' } {
+  if (opts.busy) return { allowed: false, reason: 'busy' }
+  if (opts.next && opts.notifPerm === 'denied') return { allowed: false, reason: 'denied' }
+  return { allowed: true }
+}
+
 const wakeTone = (s: WakeStatus): 'ok' | 'warn' | 'danger' | undefined => (s === 'failed' ? 'danger' : s === 'acked' ? 'ok' : s === 'pending' ? 'warn' : undefined)
 
 export function Notifications({ go }: { go?: PageProps['go'] }) {
@@ -162,6 +203,9 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [pushTesting, setPushTesting] = useState(false)
   const [pushTestStatus, setPushTestStatus] = useState<string | null>(null)
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() => (typeof Notification !== 'undefined' ? Notification.permission : 'default'))
+  const pushKindsDraftRef = useRef<Record<string, Record<string, boolean>>>({})
+  const pushKindsInflightRef = useRef<Record<string, number>>({})
+  const pushKindsChainRef = useRef<Promise<void>>(Promise.resolve())
   const [subTab, setSubTab] = useState<'general' | 'rules' | 'history'>('general')
 
   const wakeKindLabel = (kind: string) => {
@@ -218,11 +262,24 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   }
   const loadPushSubs = () => {
     if (!live || !getHub()) { setPushSubs([]); setCurrentEndpointHash(''); return }
-    void listPushSubscriptions().then(setPushSubs).catch(() => undefined)
-    void getCurrentBrowserSubscription()
-      .then((sub) => (sub ? sha256Hex(sub.endpoint) : ''))
-      .then(setCurrentEndpointHash)
-      .catch(() => setCurrentEndpointHash(''))
+    void listPushSubscriptions().then((list) => {
+      const merged = list.map((s) => {
+        if ((pushKindsInflightRef.current[s.id] ?? 0) > 0 && pushKindsDraftRef.current[s.id]) {
+          return { ...s, kinds: pushKindsDraftRef.current[s.id]! }
+        }
+        pushKindsDraftRef.current[s.id] = { ...s.kinds }
+        return s
+      })
+      setPushSubs(merged)
+    }).catch(() => undefined)
+    if (!detectNativePushShell()) {
+      void getCurrentBrowserSubscription()
+        .then((sub) => (sub ? sha256Hex(sub.endpoint) : ''))
+        .then(setCurrentEndpointHash)
+        .catch(() => setCurrentEndpointHash(''))
+    } else {
+      setCurrentEndpointHash('')
+    }
     if (typeof Notification !== 'undefined') setNotifPerm(Notification.permission)
   }
 
@@ -231,6 +288,26 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   useEffect(loadWatchers, [live])
   useEffect(loadWakes, [live])
   useEffect(loadPushSubs, [live])
+
+  useEffect(() => {
+    if (!live || detectNativePushShell()) return
+    const refreshPerm = () => {
+      if (typeof Notification !== 'undefined') setNotifPerm(Notification.permission)
+    }
+    window.addEventListener('focus', refreshPerm)
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
+    const onSwMsg = (e: MessageEvent) => {
+      const data = e.data as { type?: string } | null
+      if (data?.type === 'aa:push-subscription-changed') {
+        void syncExistingWebPushSubscription().catch(() => undefined).finally(() => loadPushSubs())
+      }
+    }
+    sw?.addEventListener?.('message', onSwMsg)
+    return () => {
+      window.removeEventListener('focus', refreshPerm)
+      sw?.removeEventListener?.('message', onSwMsg)
+    }
+  }, [live])
 
   useEffect(() => {
     if (!pro) return
@@ -425,11 +502,18 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     catch { toast(t('settings.notif.wake.retryFailed'), { tone: 'danger' }) }
   }
 
-  const pushSupported = isWebPushSupported()
-  const showIosGuide = isIosSafariInstallRequired()
-  const nativeShell = isNativeApp()
+  const nativeShell = detectNativePushShell()
+  const showIosGuide = !nativeShell && isIosSafariInstallRequired()
+  const pushSupported = !nativeShell && isWebPushSupported()
   const currentPushSub = currentEndpointHash ? pushSubs.find((s) => s.endpointHash === currentEndpointHash) : undefined
   const pushEnabledHere = Boolean(currentPushSub?.enabled)
+  const webPushUi = resolveWebPushUiState({
+    nativeShell,
+    showIosGuide,
+    pushSupported,
+    notifPerm,
+    pushEnabledHere,
+  })
 
   const toggleBrowserPush = async (next: boolean) => {
     if (pushBusy) return
@@ -441,7 +525,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
         setNotifPerm(typeof Notification !== 'undefined' ? Notification.permission : 'granted')
         toast(t('settings.notif.webPush.enabledOk'), { tone: 'ok' })
       } else {
-        await unsubscribeWebPush()
+        await unsubscribeWebPush().catch(() => undefined)
         if (currentPushSub) await deletePushSubscription(currentPushSub.id).catch(() => undefined)
         setCurrentEndpointHash('')
         toast(t('settings.notif.webPush.disabledOk'))
@@ -456,17 +540,30 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     }
   }
 
-  const togglePushKind = async (kind: PushEventKind, enabled: boolean) => {
+  const togglePushKind = (kind: PushEventKind, enabled: boolean) => {
     if (!currentPushSub) return
-    const nextKinds = { ...currentPushSub.kinds, [kind]: enabled }
-    setPushSubs((prev) => prev.map((s) => (s.id === currentPushSub.id ? { ...s, kinds: nextKinds } : s)))
-    try {
-      const updated = await updatePushSubscription(currentPushSub.id, { kinds: nextKinds })
-      setPushSubs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
-    } catch {
-      toast(t('settings.notif.webPush.fail'), { tone: 'danger' })
-      loadPushSubs()
-    }
+    const subId = currentPushSub.id
+    const baseKinds = pushKindsDraftRef.current[subId] ?? currentPushSub.kinds
+    const nextKinds = { ...baseKinds, [kind]: enabled }
+    pushKindsDraftRef.current[subId] = nextKinds
+    pushKindsInflightRef.current[subId] = (pushKindsInflightRef.current[subId] ?? 0) + 1
+    setPushSubs((prev) => prev.map((s) => (s.id === subId ? { ...s, kinds: nextKinds } : s)))
+    const run = pushKindsChainRef.current.then(async () => {
+      const payloadKinds = pushKindsDraftRef.current[subId] ?? nextKinds
+      try {
+        const updated = await updatePushSubscription(subId, { kinds: payloadKinds })
+        if ((pushKindsInflightRef.current[subId] ?? 0) <= 1) {
+          pushKindsDraftRef.current[subId] = { ...updated.kinds }
+          setPushSubs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+        }
+      } catch {
+        toast(t('settings.notif.webPush.fail'), { tone: 'danger' })
+        loadPushSubs()
+      } finally {
+        pushKindsInflightRef.current[subId] = Math.max(0, (pushKindsInflightRef.current[subId] ?? 1) - 1)
+      }
+    })
+    pushKindsChainRef.current = run.catch(() => undefined)
   }
 
   const sendTestPush = async () => {
@@ -706,7 +803,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 value={maxDraft}
                 onChange={(e) => setMaxDraft(e.target.value)}
                 onBlur={commitMaxWakes}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
               />
             </div>
           </div>
@@ -727,7 +824,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 value={leadDraft}
                 onChange={(e) => setLeadDraft(e.target.value)}
                 onBlur={commitLeadMin}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
               />
             </div>
           </div>
@@ -765,7 +862,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   value={replyTimeoutDraft}
                   onChange={(e) => setReplyTimeoutDraft(e.target.value)}
                   onBlur={commitReplyTimeout}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); commitReplyTimeout(); (e.target as HTMLInputElement).blur() } }}
                 />
               </div>
             </div>
@@ -1173,14 +1270,8 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             title={t('settings.notif.webPush.title')}
             sub={t('settings.notif.webPush.sub')}
             action={
-              <Pill tone={notifPerm === 'granted' && pushEnabledHere ? 'ok' : notifPerm === 'denied' ? 'danger' : undefined}>
-                {nativeShell
-                  ? t('settings.notif.webPush.perm.native')
-                  : showIosGuide
-                    ? t('settings.notif.webPush.perm.iosInstall')
-                    : !pushSupported
-                      ? t('settings.notif.webPush.perm.unsupported')
-                      : t(`settings.notif.webPush.perm.${notifPerm}`)}
+              <Pill tone={webPushUi.pillTone}>
+                {t(webPushUi.pillKey)}
               </Pill>
             }
           />
@@ -1190,7 +1281,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                 <span className="tile tile-info" aria-hidden><Smartphone size={18} strokeWidth={1.75} /></span>
                 <div className="grow stack gap-1">
                   <h3>{t('settings.notif.ios.title')}</h3>
-                  <p className="muted">{t('settings.notif.webPush.perm.iosInstall')}</p>
+                  <p className="muted">{t('settings.notif.ios.body')}</p>
                 </div>
               </div>
               <ol className="settings-steps">
@@ -1198,7 +1289,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               </ol>
             </div>
           )}
-          {pushSupported && (
+          {webPushUi.canUseWebPush && (
             <>
               <div className="settings-row">
                 <div className="settings-row-text">
@@ -1209,15 +1300,18 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   <Switch
                     checked={pushEnabledHere}
                     onChange={(v) => {
-                      if (pushBusy) return
-                      if (notifPerm === 'denied') { toast(t('settings.notif.webPush.deniedErr'), { tone: 'danger' }); return }
+                      const check = canToggleBrowserPush({ next: v, busy: pushBusy, notifPerm })
+                      if (!check.allowed) {
+                        if (check.reason === 'denied') toast(t('settings.notif.webPush.deniedErr'), { tone: 'danger' })
+                        return
+                      }
                       void toggleBrowserPush(v)
                     }}
                     label={t('settings.notif.webPush.enable')}
                   />
                 </div>
               </div>
-              {currentPushSub && (
+              {currentPushSub && pushEnabledHere && (
                 <div className="stack gap-2">
                   <span className="settings-hint">{t('settings.notif.webPush.kindsTitle')}</span>
                   {PUSH_EVENT_KINDS.map((k) => (
@@ -1241,7 +1335,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   <span className="settings-row-label">{t('settings.notif.webPush.test')}</span>
                   {pushTestStatus !== null && <span className="settings-hint" role="status">{pushTestStatus}</span>}
                 </div>
-                <Button size="sm" icon={BellRing} disabled={pushTesting} onClick={() => void sendTestPush()}>
+                <Button size="sm" icon={BellRing} disabled={pushTesting || pushBusy} onClick={() => void sendTestPush()}>
                   {pushTesting ? t('settings.notif.webPush.testing') : t('settings.notif.webPush.test')}
                 </Button>
               </div>
