@@ -29,6 +29,23 @@ test('WeFlow probe, scoped sync, uint64 serverId preservation, and SSE real-time
         isSend: true,
         parsedContent: 'Confirmed, I will update roadmap',
       },
+      {
+        serverId: '0',
+        localId: 0,
+        createTime: 1764150070,
+        isSend: false,
+        senderName: 'Dave',
+        quote: { accountName: 'Alice', content: 'Release moved to Friday' },
+        parsedContent: 'WeFlow 5.x placeholder serverId 0 message A',
+      },
+      {
+        serverId: '0',
+        localId: 0,
+        createTime: 1764150075,
+        isSend: false,
+        senderName: 'Dave',
+        parsedContent: 'WeFlow 5.x placeholder serverId 0 message B',
+      },
     ],
     wxid_unselected: [
       {
@@ -120,11 +137,16 @@ test('WeFlow probe, scoped sync, uint64 serverId preservation, and SSE real-time
       cursors: { 'wechat:group:123456@chatroom': '1764140000' },
       maxPerTarget: 100,
     })
-    assert.equal(syncRes.events.length, 2)
+    assert.equal(syncRes.events.length, 4)
     assert.equal(syncRes.events[0]!.externalId, 'weflow:123456@chatroom:9007199254740993123')
     assert.equal(syncRes.events[0]!.actor, 'Alice')
     assert.equal(syncRes.events[1]!.actor, '我')
-    assert.equal(syncRes.cursors['wechat:group:123456@chatroom'], '1764150060')
+    // Placeholder serverId "0" messages must not collide on ":0" and quote.content is preserved
+    assert.ok(syncRes.events[2]!.externalId.includes(':h_'))
+    assert.ok(syncRes.events[3]!.externalId.includes(':h_'))
+    assert.notEqual(syncRes.events[2]!.externalId, syncRes.events[3]!.externalId)
+    assert.ok(syncRes.events[2]!.text.startsWith('> Alice: Release moved to Friday\n'))
+    assert.equal(syncRes.cursors['wechat:group:123456@chatroom'], '1764150075')
 
     // LocalSourceManager SSE push -> triggers real-time incremental sync + core.source.push
     const pushes: CoreSourcePushParams[] = []

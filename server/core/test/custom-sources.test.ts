@@ -8,6 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeEnv, stopShared, type Env } from './helpers.ts'
+import { buildWindows, windowEvents, type WindowRow } from '../src/extract/windows.ts'
 
 let env: Env
 let temp: string
@@ -314,4 +315,122 @@ test('Chief MCP custom_source tool manages bridge sources end-to-end and enforce
 
   await env.http('DELETE', `/api/v1/sources/${bridgeId}`)
   await env.http('DELETE', `/api/v1/sources/${manualId}`)
+})
+
+test('universal meeting/note sources: semantic meeting subject, per-subject window isolation, fast meeting debounce, and long transcript + title in MCP drilldown', async () => {
+  const T0 = Date.parse('2026-12-03T10:00:00Z')
+  // Create a universal meeting source in mode="all" with cloudAnalysis enabled
+  const created = await env.http('POST', '/api/v1/sources', {
+    body: {
+      kind: 'meeting',
+      name: 'Local Meeting Notes',
+      connectionMode: 'bridge',
+      placement: 'bridge',
+      provider: 'external_bridge',
+      cloudAnalysis: true,
+      monitoring: { mode: 'all', targets: [] },
+    },
+  })
+  assert.equal(created.status, 201, JSON.stringify(created.body))
+  const sourceId = created.body.source.id as string
+  const token = created.body.token as string
+
+  // 1) Push a chat-style event on Subject A (T0), then a long meeting transcript on Subject B (T0 + 2m),
+  //    then another event on Subject A (T0 + 3m). Subject B has an event ID strictly between/after Subject A.
+  const longMarker = 'END_OF_LONG_MEETING_DECISION_Q4_ROADMAP'
+  const longTranscript = `${'架构评审讨论记录与决策细则：'.repeat(380)}\n最终结论：${longMarker}`
+  assert.ok(longTranscript.length > 5_000)
+
+  const pushA1 = await env.http('POST', '/api/v1/ingest/push', {
+    token,
+    body: {
+      externalId: 'chat-a-1',
+      kind: 'message',
+      actor: 'Alice',
+      conversation: 'Design Channel',
+      subject: { id: 'chat:design', kind: 'group', label: 'Design Channel' },
+      occurredAt: new Date(T0).toISOString(),
+      text: 'Subject A first message',
+    },
+  })
+  assert.equal(pushA1.status, 200, JSON.stringify(pushA1.body))
+
+  // Subject omitted on meeting source -> auto-creates semantic `meeting:<title>` subject
+  const pushB = await env.http('POST', '/api/v1/ingest/push', {
+    token,
+    body: {
+      externalId: 'mtg-b-1',
+      kind: 'meeting',
+      title: '2026-Q4 架构评审纪要',
+      actor: '纪要整理',
+      occurredAt: new Date(T0 + 2 * 60_000).toISOString(),
+      text: longTranscript,
+    },
+  })
+  assert.equal(pushB.status, 200, JSON.stringify(pushB.body))
+  assert.equal(pushB.body.accepted, 1)
+
+  const pushA2 = await env.http('POST', '/api/v1/ingest/push', {
+    token,
+    body: {
+      externalId: 'chat-a-2',
+      kind: 'message',
+      actor: 'Bob',
+      conversation: 'Design Channel',
+      subject: { id: 'chat:design', kind: 'group', label: 'Design Channel' },
+      occurredAt: new Date(T0 + 3 * 60_000).toISOString(),
+      text: 'Subject A second message',
+    },
+  })
+  assert.equal(pushA2.status, 200, JSON.stringify(pushA2.body))
+
+  // Verify semantic meeting subject was auto-cataloged
+  const cat = await env.http('GET', `/api/v1/sources/${sourceId}/catalog`)
+  assert.ok(
+    cat.body.subjects.some((s: { id: string; kind: string }) => s.id === 'meeting:2026-Q4 架构评审纪要' && s.kind === 'meeting'),
+    `expected semantic meeting subject in catalog, got ${JSON.stringify(cat.body.subjects)}`,
+  )
+
+  // 2) At T0 + 5m: Subject B (meeting) closes via 1-minute fast debounce; Subject A (message, 10m idle) remains open.
+  const b1 = await buildWindows(env.db, { idleMinutes: 10, maxEvents: 50 }, T0 + 5 * 60_000)
+  assert.equal(b1.created, 1)
+  const wins1 = (await env.db.query<WindowRow>(
+    `SELECT * FROM source_windows WHERE source_id = $1 ORDER BY closed_at, from_event_id`,
+    [sourceId],
+  )).rows
+  assert.equal(wins1.length, 1)
+  assert.equal(wins1[0]!.subject_id, 'meeting:2026-Q4 架构评审纪要')
+  assert.equal(wins1[0]!.closed_reason, 'meeting_end')
+  const meetingWinId = wins1[0]!.id
+
+  // 3) At T0 + 20m: Subject A must STILL be windowed even though Subject B's closed window has an event ID after chat-a-1.
+  const b2 = await buildWindows(env.db, { idleMinutes: 10, maxEvents: 50 }, T0 + 20 * 60_000)
+  assert.equal(b2.created, 1)
+  const wins2 = (await env.db.query<WindowRow>(
+    `SELECT * FROM source_windows WHERE source_id = $1 ORDER BY from_event_id`,
+    [sourceId],
+  )).rows
+  assert.equal(wins2.length, 2)
+  const chatWin = wins2.find((w) => w.subject_id === 'chat:design')
+  assert.ok(chatWin, 'expected chat:design window to be created without being skipped by higher-ID meeting window')
+  assert.equal(chatWin!.event_count, 2)
+
+  // windowEvents for chat:design must NOT leak the interleaved meeting event even though its ID sits between chat-a-1 and chat-a-2!
+  const chatEvents = await windowEvents(env.db, chatWin!)
+  assert.deepEqual(chatEvents.map((e) => e.external_id), ['chat-a-1', 'chat-a-2'])
+
+  // 4) MCP drilldown: Monitor Bot's source_window_get preserves title and full >5,000-char meeting transcript without 2,000-char cutoff
+  const monProv = await env.http('POST', '/api/v1/chief/monitor-bot', { body: { agentId: 'bot_mon_meeting_drilldown' } })
+  assert.equal(monProv.status, 200, JSON.stringify(monProv.body))
+  const winDetail = await mcpCall(monProv.body.token as string, 'source_window_get', { window: meetingWinId })
+  assert.equal(winDetail.events.length, 1, JSON.stringify(winDetail))
+  assert.equal(winDetail.events[0].title, '2026-Q4 架构评审纪要')
+  assert.ok(winDetail.events[0].text.includes(longMarker), 'expected long meeting transcript to keep tail content past 2,000 chars')
+
+  // 5) MCP source_query searches by title and returns title field
+  const queried = await mcpCall(chiefToken, 'source_query', { source: sourceId, q: '架构评审纪要' })
+  assert.ok(Array.isArray(queried.events), JSON.stringify(queried))
+  assert.ok(queried.events.some((e: { title?: string }) => e.title === '2026-Q4 架构评审纪要'))
+
+  await env.http('DELETE', `/api/v1/sources/${sourceId}`)
 })

@@ -53,7 +53,8 @@ interface RawWeFlowSession {
   remark?: string
   name?: string
   title?: string
-  type?: string
+  type?: string | number
+  sessionType?: string
   isGroup?: boolean
   isChatRoom?: boolean
 }
@@ -64,6 +65,7 @@ function normalizeSession(s: RawWeFlowSession): SourceSubjectWire | null {
   const isGroup =
     Boolean(s.isGroup || s.isChatRoom) ||
     s.type === 'group' ||
+    s.sessionType === 'group' ||
     talker.endsWith('@chatroom')
   const label = String(s.remark || s.displayName || s.nickName || s.name || s.title || talker).trim().slice(0, 200)
   return {
@@ -96,7 +98,7 @@ async function fetchWeFlowSessions(
   fetchFn: typeof fetch,
   signal?: AbortSignal,
 ): Promise<SourceSubjectWire[]> {
-  const res = await fetchFn(`${baseUrl}/api/v1/sessions`, {
+  const res = await fetchFn(`${baseUrl}/api/v1/sessions?limit=500`, {
     headers: authHeaders(token),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
   })
@@ -206,6 +208,7 @@ interface RawWeFlowMessage {
   mediaType?: string
   type?: string | number
   replyToContent?: string
+  quote?: { accountName?: string; sender?: string; content?: string }
 }
 
 function talkerOfSubjectId(subjectId: string): string {
@@ -229,8 +232,14 @@ function parseTimestampMs(raw: number | string | undefined): number {
 
 function messageText(m: RawWeFlowMessage): string {
   const parts: string[] = []
-  if (typeof m.replyToContent === 'string' && m.replyToContent.trim()) {
-    parts.push(`> ${m.replyToContent.trim().slice(0, 160)}`)
+  const quoteText =
+    typeof m.replyToContent === 'string' && m.replyToContent.trim()
+      ? m.replyToContent.trim()
+      : (m.quote && typeof m.quote.content === 'string' && m.quote.content.trim()
+          ? `${m.quote.accountName ? `${m.quote.accountName}: ` : ''}${m.quote.content.trim()}`
+          : '')
+  if (quoteText) {
+    parts.push(`> ${quoteText.slice(0, 160)}`)
   }
   const body = (m.parsedContent || m.content || m.text || '').trim()
   if (body) parts.push(body)
@@ -238,11 +247,21 @@ function messageText(m: RawWeFlowMessage): string {
   return parts.join('\n').trim().slice(0, 90_000)
 }
 
+function nonZeroIdToken(v: string | number | undefined): string {
+  if (v === undefined || v === null) return ''
+  const s = String(v).trim()
+  return s !== '' && !/^0+$/.test(s) ? s : ''
+}
+
 function stableWeFlowId(talker: string, m: RawWeFlowMessage, tsMs: number, text: string): string {
-  // Always stringify serverId to avoid 64-bit precision loss.
-  const rawId = m.serverId ?? m.platformMessageId ?? m.localId ?? m.id
-  if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
-    return `weflow:${talker}:${String(rawId).trim()}`
+  // Always stringify serverId to avoid 64-bit precision loss; ignore placeholder "0" emitted by WeFlow 5.x.
+  const rawId =
+    nonZeroIdToken(m.serverId) ||
+    nonZeroIdToken(m.platformMessageId) ||
+    nonZeroIdToken(m.localId) ||
+    nonZeroIdToken(m.id)
+  if (rawId) {
+    return `weflow:${talker}:${rawId}`
   }
   const digest = createHash('sha256').update(`${talker}:${tsMs}:${m.senderUsername ?? ''}:${text}`).digest('hex').slice(0, 24)
   return `weflow:${talker}:h_${digest}`
@@ -276,53 +295,68 @@ export async function syncWeFlow(
     const talker = talkerOfSubjectId(target.id)
     const prevSec = Number(cursors[target.id] || 0)
     const startSec = prevSec > 0 ? Math.max(prevSec - 1, 0) : defaultStartSec
-    const qs = new URLSearchParams({
-      talker,
-      limit: String(limit),
-      offset: '0',
-      start: String(startSec),
-    })
-    const res = await fetchFn(`${baseUrl}/api/v1/messages?${qs}`, {
-      headers: authHeaders(token),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
-    })
-    if (res.status === 401 || res.status === 403) {
-      throw new ProtocolError('E_CONNECTOR_AUTH', 'WeFlow API token rejected')
-    }
-    if (!res.ok) continue
-    const body = await res.json()
-    const list = extractArray(body, ['messages', 'items', 'data'])
     let maxSec = prevSec
+    let offset = 0
+    const seenIds = new Set<string>()
+    let targetTruncated = false
 
-    for (const raw of list) {
-      if (!raw || typeof raw !== 'object') continue
-      const m = raw as RawWeFlowMessage
-      const tsMs = parseTimestampMs(m.createTime ?? m.timestamp)
-      const tsSec = Math.floor(tsMs / 1000)
-      if (tsSec > maxSec) maxSec = tsSec
-      const text = messageText(m)
-      if (!text) continue
-      const isSelf = m.isSend === true || m.isSend === 1
-      const actor = isSelf
-        ? '我'
-        : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
-
-      events.push({
-        externalId: stableWeFlowId(talker, m, tsMs, text),
-        occurredAt: new Date(tsMs).toISOString(),
-        kind: 'message',
-        actor,
-        conversation: target.label,
-        title: '',
-        text,
-        subject: target,
+    for (let page = 0; page < 5; page++) {
+      if (signal?.aborted) break
+      const qs = new URLSearchParams({
+        talker,
+        limit: String(limit),
+        offset: String(offset),
+        start: String(startSec),
       })
-      if (events.length >= 500) {
-        truncated = true
-        break
+      const res = await fetchFn(`${baseUrl}/api/v1/messages?${qs}`, {
+        headers: authHeaders(token),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+      })
+      if (res.status === 401 || res.status === 403) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', 'WeFlow API token rejected')
       }
+      if (!res.ok) break
+      const body = await res.json()
+      const list = extractArray(body, ['messages', 'items', 'data'])
+      if (list.length === 0) break
+
+      for (const raw of list) {
+        if (!raw || typeof raw !== 'object') continue
+        const m = raw as RawWeFlowMessage
+        const tsMs = parseTimestampMs(m.createTime ?? m.timestamp)
+        const tsSec = Math.floor(tsMs / 1000)
+        if (tsSec > maxSec) maxSec = tsSec
+        const text = messageText(m)
+        if (!text) continue
+        const externalId = stableWeFlowId(talker, m, tsMs, text)
+        if (seenIds.has(externalId)) continue
+        seenIds.add(externalId)
+        const isSelf = m.isSend === true || m.isSend === 1
+        const actor = isSelf
+          ? '我'
+          : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
+
+        events.push({
+          externalId,
+          occurredAt: new Date(tsMs).toISOString(),
+          kind: 'message',
+          actor,
+          conversation: target.label,
+          title: '',
+          text,
+          subject: target,
+        })
+        if (events.length >= 500) {
+          truncated = true
+          targetTruncated = true
+          break
+        }
+      }
+      const hasMore = Boolean(body && typeof body === 'object' && (body as { hasMore?: unknown }).hasMore === true)
+      if (targetTruncated || !hasMore || list.length < limit) break
+      offset += list.length
     }
-    if (maxSec > 0) cursors[target.id] = String(maxSec)
+    if (maxSec > 0 && !targetTruncated) cursors[target.id] = String(maxSec)
     if (truncated) break
   }
 

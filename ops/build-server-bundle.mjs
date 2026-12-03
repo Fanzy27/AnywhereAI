@@ -196,6 +196,9 @@ try {
   if (includeWeb) {
     cpSync(join(platform, 'web', 'dist'), join(stage, 'web'), { recursive: true })
   }
+  if (existsSync(join(platform, 'skills'))) {
+    cpSync(join(platform, 'skills'), join(stage, 'skills'), { recursive: true })
+  }
 
   const opsDest = join(stage, 'ops')
   mkdirSync(opsDest, { recursive: true })

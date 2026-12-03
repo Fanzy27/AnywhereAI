@@ -25,12 +25,18 @@ import { displayLabel } from '../../lib/labels'
 import { copyText } from '../../lib/clipboard'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
 import { MonitorCard } from '../../features/extraction/MonitorCard'
-import { scopeImport } from './importScope'
+import {
+  buildTextImportPayload,
+  extractDocumentTitle,
+  scopeImport,
+  subjectForTextDocument,
+} from './importScope'
 import { SourceSetup, KIND_ICONS } from './SourceSetup'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
 import { OAuthConnectCard } from './OAuthConnectCard'
 import {
+  buildFolderBridgeCommand,
   buildQuickPushCurl,
   buildQuickPushNode,
   buildQuickPushPython,
@@ -378,6 +384,7 @@ function SourceDetails({
   const [remove, setRemove] = useState(false)
   const [rotate, setRotate] = useState(false)
   const [text, setText] = useState('')
+  const [pickedFileName, setPickedFileName] = useState('')
   const [format, setFormat] = useState(source.kind === 'wechat' ? 'chatlab' : 'text')
   const [manualSubject, setManualSubject] = useState('')
   const [dirty, setDirty] = useState(false)
@@ -550,35 +557,30 @@ function SourceDetails({
 
   const importRecords = async () =>
     run(async () => {
+      const mode = source.monitoring?.mode ?? 'selected'
       let payload: unknown
       if (format === 'text') {
-        const subject = targets.find((v) => v.id === manualSubject && v.enabled)
-        if (!subject || !text.trim()) throw new Error('E_SUBJECT_REQUIRED')
-        const key = JSON.stringify([subject.id, text])
+        if (!text.trim()) throw new Error('E_VALIDATION')
+        const pickedTarget = targets.find((v) => v.id === manualSubject && v.enabled)
+        const docTitle = extractDocumentTitle(text, pickedFileName || source.name)
+        const subject =
+          pickedTarget ??
+          (mode === 'all' ? subjectForTextDocument(source.kind, docTitle, pickedFileName || undefined) : undefined)
+        if (!subject) throw new Error('E_SUBJECT_REQUIRED')
+        const key = JSON.stringify([subject.id, docTitle, text])
         if (draft.current?.key !== key) {
           draft.current = {
             key,
-            input: {
-              format: 'normalized',
-              events: [
-                {
-                  externalId: 'manual-' + crypto.randomUUID(),
-                  occurredAt: new Date().toISOString(),
-                  kind:
-                    source.kind === 'email'
-                      ? 'email'
-                      : source.kind === 'meeting'
-                        ? 'meeting'
-                        : 'note',
-                  text: text.trim(),
-                  subject: {
-                    id: subject.id,
-                    kind: subject.kind,
-                    label: subject.label,
-                  },
-                },
-              ],
-            },
+            input: buildTextImportPayload({
+              raw: text,
+              sourceKind: source.kind,
+              subject: {
+                id: subject.id,
+                kind: subject.kind,
+                label: subject.label,
+              },
+              title: docTitle,
+            }),
           }
         }
         payload = draft.current.input
@@ -597,7 +599,7 @@ function SourceDetails({
                 events: Array.isArray(data) ? data : data.events,
               }
       }
-      const scoped = scopeImport(payload, source.monitoring?.targets ?? [])
+      const scoped = scopeImport(payload, source.monitoring?.targets ?? [], mode)
       const out = scoped.input
         ? await sourcesApi.import(source.id, scoped.input)
         : { accepted: 0, duplicates: 0, filtered: 0 }
@@ -605,6 +607,7 @@ function SourceDetails({
       if (valid()) {
         toast(imported(t, out))
         setText('')
+        setPickedFileName('')
         draft.current = null
         await loadEvents()
         await onChanged()
@@ -1109,7 +1112,13 @@ function SourceDetails({
                   }
                   try {
                     const value = await f.text()
-                    if (valid()) setText(value)
+                    if (valid()) {
+                      setText(value)
+                      setPickedFileName(f.name)
+                      if (f.name.toLowerCase().endsWith('.md') || f.name.toLowerCase().endsWith('.markdown') || f.name.toLowerCase().endsWith('.txt')) {
+                        setFormat('text')
+                      }
+                    }
                   } catch {
                     setError('E_EXPORT_READ')
                   }
@@ -1370,12 +1379,17 @@ function CredentialDialog({
           ))}
         </div>
         <pre className="sources-token">{activeSnippet}</pre>
-        {(snippetTab === 'config' || value.source.kind === 'wechat') && (
+        {value.source.kind === 'wechat' ? (
           <div className="sources-weflow-cli-hint">
             <p className="sources-calm-note">{t('sources.custom.weflowHint')}</p>
             <code className="sources-cmd">{buildWeflowCliCommand()}</code>
           </div>
-        )}
+        ) : snippetTab === 'config' ? (
+          <div className="sources-weflow-cli-hint">
+            <p className="sources-calm-note">{t('sources.custom.folderHint')}</p>
+            <code className="sources-cmd">{buildFolderBridgeCommand('./anywhereai-source.json', value.source.kind)}</code>
+          </div>
+        ) : null}
         <div className="sources-actions">
           <Button icon={Copy} onClick={copyActive}>
             {snippetTab === 'config' ? t('sources.copyConfig') : t('sources.custom.copySnippet')}

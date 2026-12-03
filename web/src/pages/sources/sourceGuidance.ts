@@ -134,6 +134,16 @@ export function buildWeflowCliCommand(configPath = './anywhereai-source.json'): 
   return `AA_SOURCE_CONFIG_FILE=${configPath} node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031`
 }
 
+export function buildFolderBridgeCommand(
+  configPath = './anywhereai-source.json',
+  kind: SourceKind = 'meeting',
+): string {
+  const eventKind = kind === 'meeting' ? 'meeting' : 'note'
+  const subjectKind = kind === 'meeting' ? 'meeting' : 'feed'
+  const sampleDir = kind === 'meeting' ? '~/Documents/Meetings' : '~/Documents/Notes'
+  return `AA_SOURCE_CONFIG_FILE=${configPath} node bridges/folder-bridge.mjs --path ${sampleDir} --kind ${eventKind} --subject-kind ${subjectKind} --state ~/.anywhereai-folder.json`
+}
+
 const ALL_MODE_PROVIDERS = new Set<string>([
   'wechat_clawbot',
   'telegram_bot',

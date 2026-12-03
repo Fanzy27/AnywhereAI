@@ -30,7 +30,14 @@ import { Button, Overlay, SelectField, cx } from '../../ui'
 import { ClawbotQrCard, type ClawbotConfirmedPayload } from './ClawbotQrCard'
 import { OAuthConnectCard, type OAuthCompletedPayload } from './OAuthConnectCard'
 import { TargetEditor, mergeTargets } from './TargetEditor'
-import { chatMetadata, scopeImport } from './importScope'
+import {
+  buildTextImportPayload,
+  chatMetadata,
+  extractDocumentTitle,
+  extractNormalizedSubjects,
+  scopeImport,
+  subjectForTextDocument,
+} from './importScope'
 import { KIND_ICONS, defaultProviderFor } from './SourceSetup'
 import {
   customSourcesDocUrl,
@@ -46,7 +53,10 @@ import {
 
 interface QueuedFile {
   name: string
+  format: 'chatlab' | 'normalized' | 'text'
   data: unknown
+  rawText?: string
+  title?: string
   subjects: SourceSubject[]
 }
 
@@ -433,11 +443,46 @@ export function SourceSetupModal({
           setError('E_EXPORT_SIZE_LIMIT')
           continue
         }
-        const data = JSON.parse(await f.text())
-        const preview = await sourcesApi.preview(chatMetadata(data))
-        if (!alive.current || getHub() !== hub) return
-        setFiles((cur) => [...cur, { name: f.name, data, subjects: preview.subjects }])
-        setTargets((cur) => mergeTargets(cur, preview.subjects, true))
+        const raw = await f.text()
+        const lower = f.name.toLowerCase()
+        if (lower.endsWith('.json')) {
+          let data: unknown
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            throw new Error('E_EXPORT_JSON')
+          }
+          const isChatLab = Boolean(data && typeof data === 'object' && 'chatlab' in data && 'meta' in data)
+          if (isChatLab) {
+            const preview = await sourcesApi.preview(chatMetadata(data))
+            if (!alive.current || getHub() !== hub) return
+            setFiles((cur) => [...cur, { name: f.name, format: 'chatlab', data, subjects: preview.subjects }])
+            setTargets((cur) => mergeTargets(cur, preview.subjects, true))
+          } else {
+            const events = Array.isArray(data)
+              ? data
+              : (data && typeof data === 'object' && Array.isArray((data as { events?: unknown }).events)
+                  ? (data as { events: unknown[] }).events
+                  : null)
+            if (!events || events.length === 0) throw new Error('E_VALIDATION')
+            const subjects = extractNormalizedSubjects(events)
+            const fallbackSubj = subjectForTextDocument(kind, f.name.replace(/\.json$/i, ''), f.name)
+            const resolvedSubjects = subjects.length > 0 ? subjects : [fallbackSubj]
+            const normalizedEvents = events.map((ev) =>
+              ev && typeof ev === 'object' && !('subject' in ev)
+                ? { ...(ev as Record<string, unknown>), subject: fallbackSubj }
+                : ev,
+            )
+            setFiles((cur) => [...cur, { name: f.name, format: 'normalized', data: normalizedEvents, subjects: resolvedSubjects }])
+            setTargets((cur) => mergeTargets(cur, resolvedSubjects, true))
+          }
+        } else {
+          if (!raw.trim()) continue
+          const title = extractDocumentTitle(raw, f.name)
+          const subject = subjectForTextDocument(kind, title, f.name)
+          setFiles((cur) => [...cur, { name: f.name, format: 'text', data: null, rawText: raw, title, subjects: [subject] }])
+          setTargets((cur) => mergeTargets(cur, [subject], true))
+        }
       }
     } catch (e) {
       if (alive.current && getHub() === hub) setError(errorCode(e))
@@ -536,7 +581,18 @@ export function SourceSetupModal({
         const done = [...current.done]
         for (const f of files) {
           if (done.includes(f.name)) continue
-          const scoped = scopeImport({ format: 'chatlab', data: f.data }, targets)
+          const rawInput =
+            f.format === 'chatlab'
+              ? { format: 'chatlab', data: f.data }
+              : f.format === 'normalized'
+                ? { format: 'normalized', events: f.data }
+                : buildTextImportPayload({
+                    raw: f.rawText ?? '',
+                    sourceKind: kind,
+                    subject: f.subjects[0]!,
+                    title: f.title,
+                  })
+          const scoped = scopeImport(rawInput, targets, monitoring.mode)
           if (scoped.input) {
             const r = await sourcesApi.import(current.source.id, scoped.input)
             total.accepted += r.accepted
@@ -1209,7 +1265,7 @@ export function SourceSetupModal({
                     hidden
                     multiple
                     ref={fileRef}
-                    accept=".json"
+                    accept=".json,.md,.markdown,.txt"
                     onChange={(e) => {
                       void addFiles(e.target.files)
                       e.target.value = ''
@@ -1282,9 +1338,10 @@ export function SourceSetupModal({
                   <details className="sources-collapse">
                     <summary>{t('sources.custom.examplesTitle')}</summary>
                     <ul className="sources-custom-examples">
-                      <li>{t('sources.custom.ex.weflow')}</li>
+                      <li>{t('sources.custom.ex.meeting')}</li>
                       <li>{t('sources.custom.ex.im')}</li>
                       <li>{t('sources.custom.ex.auto')}</li>
+                      <li>{t('sources.custom.ex.weflow')}</li>
                     </ul>
                   </details>
                 </div>

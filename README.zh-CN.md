@@ -53,7 +53,7 @@
 
 | 平时常见的麻烦 | 用 AnywhereAI 之后 |
 | --- | --- |
-| 微信、飞书、邮件里随时冒出新任务和约定，全靠脑子记、手动抄待办 | **自动盯着选定的信息源**，滤掉群聊闲聊，日程和待办记进文档，要动手的任务自动派给对应项目 |
+| 微信、飞书、邮件、会议纪要里随时冒出新任务和约定，全靠脑子记、手动抄待办 | **自动盯着选定的内置与自定义信息源**，滤掉群聊闲聊，日程和待办记进文档，要动手的任务自动派给对应项目 |
 | 同时开好几个 Claude Code / Codex 会话，得自己记每个窗口在干什么、手抄上下文 | **只用跟管家说话**：日常找总管，集中项目只跟项目管家聊，它自己查历史会话、续聊和搬运背景 |
 | Agent 跑完后，得挨个切回窗口翻终端、看截图、核对结果 | **收件箱统一验收**：Agent 不能私自勾掉待办，做完后带着报告、截图或文件进收件箱，你在一个地方看完拍板 |
 | 笔记在 Obsidian，日程在日历，对话散在终端，上下文各管各的 | **多端同步的 Markdown 文档库**：待办、日程、项目、人物和知识都在同一套纯文本文件里，你和 Agent 共享上下文 |
@@ -88,7 +88,7 @@
 
 ## 2. 自动盯着外部信息源，把任务送到该去的地方
 
-接入那些真正会产生待办、日程和需求的消息渠道。把服务端跑在服务器上后，合上笔记本也会 7×24 小时在后台替你看着。
+接入那些真正会产生待办、日程和需求的消息渠道——无论是内置的邮箱与聊天平台，还是你自己保存的会议记录、本地笔记目录或外部脚本。把服务端跑在服务器上后，合上笔记本也会 7×24 小时在后台替你看着。
 
 <p align="center">
   <a href="docs/guide/sources.md">
@@ -100,7 +100,8 @@
 </p>
 
 - **只看你勾选的范围。** Gmail、Outlook / M365 和通用 IMAP 全部只读，不改动未读状态；飞书、Slack、Discord、Telegram 和微信只读取你显式开启的会话和频道，范围在服务端强制过滤，未勾选的内容不会存储。
-- **按完整对话理解，减少零碎打扰。** 系统会把同一段讨论合成窗口（静默 10 分钟、满 50 条或会议结束）再处理，结合你的文档库去重，过滤群里的闲聊、广告和无关广播。
+- **开放通用自定义信息源，不止内置平台。** 提供开放摄入接口（`POST /api/v1/ingest/push`，最小只需 `{"text": "..."}`）、零依赖本地目录桥（`bridges/folder-bridge.mjs`）与 `.md`/`.txt`/JSON 导入——你自己保存的会议纪要与录音转写文件夹、Obsidian/本地笔记、钉钉/企业微信/iMessage/QQ/WhatsApp 等任意平台聊天记录，以及 Webhook/RSS/自动化脚本，接入后立即享有同等的按对象分窗（会议与笔记支持 1 分钟快速防抖）、长文与标题完整透传、文档库去重、项目路由与收件箱验收。每台设备公共目录（`~/.anywhereai/skills/custom-source/SKILL.md`）同步纯 Markdown 技能文件，直接让总管或本机任意 Agent 帮你配好并跑通测试。
+- **按完整对话理解，减少零碎打扰。** 系统会把同一对象的讨论合成窗口（静默 10 分钟、满 50 条或会议结束）再处理，结合你的文档库去重，过滤群里的闲聊、广告和无关广播。
 - **该记的记，该做的直接派下去。** 日程和简单备忘整理进日历与待办；涉及某个项目的需求、Bug 或跟进事项，自动路由给对应的项目管家或总管处理；无关噪音静默归档。
 - **自主程度按信息源自己定。** 默认每次都先问你确认（L1）；熟悉之后可以按渠道放开纯追加记录（L2）或结构化更新（L3）。发邮件、跑脚本等对外或高风险操作，永远要先经过你同意。
 
@@ -114,10 +115,11 @@
   <kbd><img src="web/src/ui/brands/telegram.svg" alt="" width="15" valign="middle" /> Telegram</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> 微信（ClawBot / WeFlow）</kbd> &nbsp;
   <kbd>CalDAV / ICS 日历</kbd> &nbsp;
-  <kbd>CLI 桥接与 Webhook</kbd>
+  <kbd>本地会议纪要 / Markdown 文件夹</kbd> &nbsp;
+  <kbd>自定义信息源 API / 任意聊天平台 / Webhook</kbd>
 </p>
 
-[查看信息源接入说明 →](docs/guide/sources.md)
+[查看信息源接入说明 →](docs/guide/sources.md) · [自定义信息源接入指南 →](docs/guide/custom-sources.zh-CN.md)
 
 ---
 
@@ -302,13 +304,14 @@ cd AnywhereAI/web && npm install && npm run dev
 | --- | --- |
 | **[快速开始与自托管指南](docs/guide/getting-started.md)** | 服务端与客户端部署、多端配对与起步模板 |
 | **[核心功能](docs/guide/features.md)** | 今日工作台、总管与项目管家、收件箱验收、LiveDoc 与日历 |
-| **[信息源接入与监控](docs/guide/sources.md)** | 云端连接器、微信桥接、只读监控员与 L1/L2/L3 自主级别 |
+| **[信息源接入与监控](docs/guide/sources.md)** | 云端连接器、自定义源、只读监控员与 L1/L2/L3 自主级别 |
+| **[自定义信息源接入指南](docs/guide/custom-sources.zh-CN.md)** | 通用 `POST /api/v1/ingest/push`、会议纪要/本地文件夹桥接、各类聊天平台与设备公共 Markdown 技能目录（`~/.anywhereai/skills/`） |
 | **[多 Agent 与多设备](docs/guide/agents-and-devices.md)** | Claude Code / Codex / Cursor / Antigravity / DSH / CodeBuddy、ACP 扩展与检查器 |
 | **[Markdown 文档库](docs/guide/documents.md)** | 五层校验、`AGENTS.md` 写作指南、三方合并与 Obsidian 导入 |
 | **[系统架构与安全设计](docs/guide/architecture.md)** | 拓扑、写入管线、审批机制与权限边界 |
 | **[构建与打包说明](BUILD.md)** | 桌面端打包公证、移动端正式打包说明 |
 | **[移动端说明（Android / iOS）](mobile/README.md)** | Android APK、iOS 构建与扫码配对 |
-| **[CLI 桥接](bridges/README.md)** | 无界面环境下的 `source-feed.mjs` 与 `weflow-bridge.mjs` |
+| **[CLI 桥接](bridges/README.md)** | 零依赖 `folder-bridge.mjs`、`source-feed.mjs` 与 `weflow-bridge.mjs` |
 
 > 目前各篇进阶指南为英文版。
 

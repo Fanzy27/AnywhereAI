@@ -124,8 +124,8 @@ function extractArray(body, keys) {
   return []
 }
 
-async function aaFetch(baseUrl, token, path, opts = {}) {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
+async function aaFetch(baseUrl, token, path, opts = {}, fetchFn = fetch) {
+  const res = await fetchFn(`${baseUrl.replace(/\/+$/, '')}${path}`, {
     method: opts.method || 'GET',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -141,23 +141,23 @@ async function aaFetch(baseUrl, token, path, opts = {}) {
 export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, weflowToken, cursors, fetchFn = fetch }) {
   const wfBase = assertLoopback(weflowUrl)
   const wfHeaders = weflowToken ? { Authorization: `Bearer ${weflowToken}` } : {}
-  const cfg = await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/config')
+  const cfg = await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/config', {}, fetchFn)
   if (cfg.paused) return { paused: true, discovered: 0, accepted: 0 }
 
-  const sessRes = await fetchFn(`${wfBase}/api/v1/sessions`, { headers: wfHeaders, signal: AbortSignal.timeout(10_000) })
+  const sessRes = await fetchFn(`${wfBase}/api/v1/sessions?limit=500`, { headers: wfHeaders, signal: AbortSignal.timeout(10_000) })
   if (!sessRes.ok) throw new Error(`WeFlow /api/v1/sessions HTTP ${sessRes.status}`)
   const rawSessions = extractArray(await sessRes.json(), ['sessions', 'items', 'list', 'data'])
   const subjects = []
   for (const s of rawSessions) {
     const talker = String(s.talker ?? s.username ?? s.wxid ?? s.id ?? '').trim()
     if (!talker) continue
-    const isGroup = Boolean(s.isGroup || s.isChatRoom) || s.type === 'group' || talker.endsWith('@chatroom')
+    const isGroup = Boolean(s.isGroup || s.isChatRoom) || s.type === 'group' || s.sessionType === 'group' || talker.endsWith('@chatroom')
     const label = String(s.remark || s.displayName || s.nickName || s.name || talker).trim().slice(0, 200)
     subjects.push({ id: `${isGroup ? 'wechat:group' : 'wechat:private'}:${talker}`, kind: isGroup ? 'group' : 'person', label })
   }
 
   if (subjects.length > 0) {
-    await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/catalog', { method: 'POST', body: { subjects } })
+    await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/catalog', { method: 'POST', body: { subjects } }, fetchFn)
   }
 
   const monitoring = cfg.monitoring || { mode: 'selected', targets: [] }
@@ -167,41 +167,63 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
 
   const defaultStartSec = Math.floor((Date.now() - 24 * 3600_000) / 1000)
   const events = []
+  const nonZeroId = (v) => {
+    if (v === undefined || v === null) return ''
+    const s = String(v).trim()
+    return s && !/^0+$/.test(s) ? s : ''
+  }
   for (const target of targets) {
     const talker = target.id.replace(/^wechat:(group|private):/, '')
     const prevSec = Number(cursors[target.id] || 0)
     const startSec = prevSec > 0 ? Math.max(prevSec - 1, 0) : defaultStartSec
-    const qs = new URLSearchParams({ talker, limit: '100', offset: '0', start: String(startSec) })
-    const msgRes = await fetchFn(`${wfBase}/api/v1/messages?${qs}`, { headers: wfHeaders, signal: AbortSignal.timeout(15_000) })
-    if (!msgRes.ok) continue
-    const list = extractArray(await msgRes.json(), ['messages', 'items', 'data'])
+    const pageLimit = 100
+    let offset = 0
     let maxSec = prevSec
-    for (const m of list) {
-      const rawTs = Number(m.createTime ?? m.timestamp ?? 0)
-      const tsMs = rawTs > 1e12 ? Math.floor(rawTs) : rawTs > 0 ? Math.floor(rawTs * 1000) : Date.now()
-      const tsSec = Math.floor(tsMs / 1000)
-      if (tsSec > maxSec) maxSec = tsSec
-      const text = String(m.parsedContent || m.content || m.text || '').trim().slice(0, 90_000)
-      if (!text) continue
-      const rawId = m.serverId ?? m.platformMessageId ?? m.localId ?? m.id
-      const extId = rawId != null && String(rawId).trim()
-        ? `weflow:${talker}:${String(rawId).trim()}`
-        : `weflow:${talker}:h_${createHash('sha256').update(`${talker}:${tsMs}:${text}`).digest('hex').slice(0, 24)}`
-      const actor = (m.isSend === true || m.isSend === 1)
-        ? '我'
-        : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
-      events.push({
-        externalId: extId,
-        occurredAt: new Date(tsMs).toISOString(),
-        kind: 'message',
-        actor,
-        conversation: target.label,
-        title: '',
-        text,
-        subject: { id: target.id, kind: target.kind, label: target.label },
-      })
+    const seenIds = new Set()
+    let targetTruncated = false
+    for (let page = 0; page < 5; page++) {
+      const qs = new URLSearchParams({ talker, limit: String(pageLimit), offset: String(offset), start: String(startSec) })
+      const msgRes = await fetchFn(`${wfBase}/api/v1/messages?${qs}`, { headers: wfHeaders, signal: AbortSignal.timeout(15_000) })
+      if (!msgRes.ok) break
+      const msgBody = await msgRes.json()
+      const list = extractArray(msgBody, ['messages', 'items', 'data'])
+      if (list.length === 0) break
+      for (const m of list) {
+        const rawTs = Number(m.createTime ?? m.timestamp ?? 0)
+        const tsMs = rawTs > 1e12 ? Math.floor(rawTs) : rawTs > 0 ? Math.floor(rawTs * 1000) : Date.now()
+        const tsSec = Math.floor(tsMs / 1000)
+        if (tsSec > maxSec) maxSec = tsSec
+        const quoteText = typeof m.replyToContent === 'string' && m.replyToContent.trim()
+          ? m.replyToContent.trim()
+          : (m.quote && typeof m.quote === 'object' && typeof m.quote.content === 'string' ? m.quote.content.trim() : '')
+        const mainText = String(m.parsedContent || m.content || m.text || '').trim()
+        const text = (quoteText && mainText ? `> ${quoteText.slice(0, 160)}\n${mainText}` : mainText).slice(0, 90_000)
+        if (!text) continue
+        const stableId = nonZeroId(m.serverId) || nonZeroId(m.platformMessageId) || nonZeroId(m.localId) || nonZeroId(m.id)
+        const extId = stableId
+          ? `weflow:${talker}:${stableId}`
+          : `weflow:${talker}:h_${createHash('sha256').update(`${talker}:${tsMs}:${m.senderUsername ?? ''}:${text}`).digest('hex').slice(0, 24)}`
+        if (seenIds.has(extId)) continue
+        seenIds.add(extId)
+        const actor = (m.isSend === true || m.isSend === 1)
+          ? '我'
+          : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
+        events.push({
+          externalId: extId,
+          occurredAt: new Date(tsMs).toISOString(),
+          kind: 'message',
+          actor,
+          conversation: target.label,
+          title: '',
+          text,
+          subject: { id: target.id, kind: target.kind, label: target.label },
+        })
+      }
+      if (!msgBody?.hasMore || list.length < pageLimit) break
+      offset += list.length
+      if (page === 4) targetTruncated = true
     }
-    if (maxSec > 0) cursors[target.id] = String(maxSec)
+    if (maxSec > 0 && !targetTruncated) cursors[target.id] = String(maxSec)
   }
 
   let accepted = 0
@@ -209,10 +231,10 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
     const r = await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/events', {
       method: 'POST',
       body: { events: events.slice(i, i + 500) },
-    })
+    }, fetchFn)
     accepted += r.accepted || 0
   }
-  await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/heartbeat', { method: 'POST', body: { status: 'ok' } })
+  await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/heartbeat', { method: 'POST', body: { status: 'ok' } }, fetchFn)
   return { paused: false, discovered: subjects.length, accepted }
 }
 

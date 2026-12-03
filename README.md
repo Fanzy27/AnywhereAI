@@ -53,7 +53,7 @@ Once you run several AI tools alongside your email, chats, and notes, most of yo
 
 | Everyday friction | With AnywhereAI |
 | --- | --- |
-| Tasks and commitments pop up across email, Feishu, Slack, and WeChat, leaving you to copy them by hand | **Watches the sources you pick** — filters chat noise, logs calendar events and to-dos, and routes real work to the right project |
+| Tasks and commitments pop up across email, Feishu, Slack, WeChat, and meeting notes, leaving you to copy them by hand | **Watches built-in and custom sources** — filters chat noise, logs calendar events and to-dos, and routes real work to the right project |
 | Running half a dozen Claude Code / Codex sessions means remembering which tab does what and pasting context yourself | **Talk to your chief or project bot** — daily requests go to Chief, project work goes to that project's bot, which finds past sessions and carries context forward |
 | When agents finish, you hunt through terminals, screenshots, and diffs across windows to verify results | **Centralized Inbox review** — agents cannot tick off your to-dos; finished work arrives in Inbox with reports, screenshots, and files to preview and approve in one place |
 | Notes live in Obsidian, schedules in Calendar, and agent context in scattered terminals | **Synced Markdown vault** — projects, to-dos, calendar, people, and notes are plain Markdown files shared between you and your agents |
@@ -88,7 +88,7 @@ Most of the time you want to hand off a goal and check the result when it is rea
 
 ## 2. Watch your sources. Route work automatically.
 
-Connect the channels where commitments, schedules, and project requests actually show up. With the server running on a 24/7 host, monitoring continues even while your laptop is closed.
+Connect the channels where commitments, schedules, and project requests actually show up — from built-in email and chat connectors to your own meeting transcripts, notes folders, or custom scripts. With the server running on a 24/7 host, monitoring continues even while your laptop is closed.
 
 <p align="center">
   <a href="docs/guide/sources.md">
@@ -100,7 +100,8 @@ Connect the channels where commitments, schedules, and project requests actually
 </p>
 
 - **Watches only what you select.** Gmail, Outlook / M365, and IMAP are strictly read-only and leave your unread flags untouched. Feishu / Lark, Slack, Discord, Telegram, and WeChat read only the chats and channels you enable; that scope is enforced on the server so unselected messages are never stored.
-- **Reads whole conversations before acting.** Messages are grouped into windows (10 minutes of quiet, 50 messages, or end of a meeting), deduplicated against your Markdown vault, and filtered to drop small talk and broadcasts.
+- **Bring any custom source — not just built-in platforms.** An open HTTP ingest endpoint (`POST /api/v1/ingest/push`, minimal payload `{"text": "..."}`), a zero-dependency local folder bridge (`bridges/folder-bridge.mjs`), and `.md`/`.txt`/JSON uploads let you plug in your own meeting notes and transcript folders, chat logs from any other platform (DingTalk, WeCom, iMessage, QQ, WhatsApp, internal IM), or webhooks, RSS, and scripts — unlocking the exact same per-subject windowing (with fast 1-minute debounce for meetings and notes), long-document pass-through, Vault deduplication, project routing, and Inbox review. A plain-Markdown Agent skill synced to every device's shared folder (`~/.anywhereai/skills/custom-source/SKILL.md`) lets Chief or any local agent wire up and test new sources for you.
+- **Reads whole conversations before acting.** Messages are grouped into per-subject windows (10 minutes of quiet, 50 messages, or end of a meeting), deduplicated against your Markdown vault, and filtered to drop small talk and broadcasts.
 - **Files notes and routes actionable work.** Events and simple reminders go into Calendar and to-dos; bugs, feature requests, and project follow-ups route to the right Project Bot or Chief; noise is archived quietly.
 - **Set autonomy per source.** Ask every time by default (L1), or opt into append-only logging (L2) and structured updates (L3) per channel. Sending email, running scripts, and other external or risky actions always ask for confirmation.
 
@@ -114,10 +115,11 @@ Connect the channels where commitments, schedules, and project requests actually
   <kbd><img src="web/src/ui/brands/telegram.svg" alt="" width="15" valign="middle" /> Telegram</kbd> &nbsp;
   <kbd><img src="web/src/ui/brands/wechat.svg" alt="" width="15" valign="middle" /> WeChat (ClawBot / WeFlow)</kbd> &nbsp;
   <kbd>CalDAV / ICS</kbd> &nbsp;
-  <kbd>CLI Bridges &amp; Webhooks</kbd>
+  <kbd>Meeting Notes &amp; Markdown Folders</kbd> &nbsp;
+  <kbd>Custom Ingest API / Any Chat / Webhooks</kbd>
 </p>
 
-[Information sources &amp; monitoring →](docs/guide/sources.md)
+[Information sources &amp; monitoring →](docs/guide/sources.md) · [Custom information sources guide →](docs/guide/custom-sources.md)
 
 ---
 
@@ -302,13 +304,14 @@ See [Architecture &amp; Security →](docs/guide/architecture.md) for the `commi
 | --- | --- |
 | **[Getting Started &amp; Self-Hosting](docs/guide/getting-started.md)** | Server &amp; client deployment, multi-device pairing, starter packs |
 | **[Core Features](docs/guide/features.md)** | Today workbench, Chief &amp; Project Bots, Inbox review, LiveDoc, Calendar |
-| **[Information Sources &amp; Monitoring](docs/guide/sources.md)** | Cloud connectors, WeChat WeFlow bridge, read-only Monitor Bot, L1/L2/L3 autonomy |
+| **[Information Sources &amp; Monitoring](docs/guide/sources.md)** | Cloud connectors, custom sources, read-only Monitor Bot, L1/L2/L3 autonomy |
+| **[Custom Information Sources](docs/guide/custom-sources.md)** | Universal `POST /api/v1/ingest/push`, meeting notes/Markdown folder bridge, any chat platform, shared Markdown skills (`~/.anywhereai/skills/`) |
 | **[Agents &amp; Devices](docs/guide/agents-and-devices.md)** | Claude Code, Codex, Cursor, Antigravity, DSH, CodeBuddy, ACP support, Inspector |
 | **[Markdown Vault &amp; Starter Packs](docs/guide/documents.md)** | 5-layer validation, `AGENTS.md` guides, 3-way merge, Obsidian import |
 | **[Architecture &amp; Security](docs/guide/architecture.md)** | Server/client topology, write pipeline, approval boundaries |
 | **[Desktop &amp; Mobile Builds](BUILD.md)** | Electron packaging, macOS notarization, native mobile builds |
 | **[Mobile App (Android / iOS)](mobile/README.md)** | Android APK, iOS native build, QR pairing |
-| **[CLI Bridges](bridges/README.md)** | Headless `source-feed.mjs` and `weflow-bridge.mjs` setup |
+| **[CLI Bridges](bridges/README.md)** | Standalone `folder-bridge.mjs`, `source-feed.mjs`, and `weflow-bridge.mjs` setup |
 
 ---
 

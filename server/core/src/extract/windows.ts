@@ -36,7 +36,11 @@ function split(events: EventRow[], idleMs: number, maxEvents: number, now: numbe
   }
   if (cur.length === 0) return { closed, openRemainder: 0 }
   const last = cur[cur.length - 1] as EventRow
-  const idleReached = now - last.occurred_at >= idleMs
+  // Meeting transcripts and standalone notes are complete documents rather than ongoing chat threads,
+  // so close their trailing window after a short 1-minute debounce (still grouping chunks pushed in a batch).
+  const isDocumentBatch = cur.every((e) => e.kind === 'meeting' || e.kind === 'note')
+  const trailingIdleMs = isDocumentBatch ? Math.min(idleMs, 60_000) : idleMs
+  const idleReached = now - last.occurred_at >= trailingIdleMs
   const full = cur.length >= maxEvents
   if (idleReached || full) flush()
   else return { closed, openRemainder: cur.length }
@@ -55,11 +59,18 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
       ORDER BY s.created_at LIMIT $1`, [opts.maxSources ?? 50])).rows
   let created = 0
   for (const s of sources) {
-    const checkpoint = (await db.query<{ max: string | null }>(`SELECT MAX(to_event_id)::text AS max FROM source_windows WHERE source_id=$1`, [s.id])).rows[0]?.max
-    const after = checkpoint === null || checkpoint === undefined ? 0 : Number(checkpoint)
+    // Track watermark per (source_id, subject_id) so closing a window on subject B never skips open events of subject A.
     const events = (await db.query<EventRow>(
-      `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
-         FROM source_events WHERE source_id=$1 AND id > $2 ORDER BY id LIMIT $3`, [s.id, after, scanEvents])).rows
+      `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
+         FROM source_events e
+         LEFT JOIN (
+           SELECT COALESCE(subject_id, '') AS subject_key, MAX(to_event_id) AS max_id
+             FROM source_windows
+            WHERE source_id = $1
+            GROUP BY COALESCE(subject_id, '')
+         ) w ON w.subject_key = COALESCE(e.subject_id, '')
+        WHERE e.source_id = $1 AND e.id > COALESCE(w.max_id, 0)
+        ORDER BY e.id LIMIT $2`, [s.id, scanEvents])).rows
     if (events.length === 0) continue
     const groups = new Map<string, Group>()
     for (const e of events) {
@@ -74,7 +85,7 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
       for (const win of closed) {
         const first = win[0] as EventRow
         const last = win[win.length - 1] as EventRow
-        const reason = g.subjectKind === 'meeting' ? 'meeting_end' : win.length >= maxEvents ? 'size' : 'idle'
+        const reason = g.subjectKind === 'meeting' || win.every((e) => e.kind === 'meeting') ? 'meeting_end' : win.length >= maxEvents ? 'size' : 'idle'
         const r = await db.query(
           `INSERT INTO source_windows(id, source_id, subject_id, subject_kind, from_event_id, to_event_id, event_count, first_occurred_at, last_occurred_at, closed_reason, state, closed_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'closed',$11) ON CONFLICT (source_id, subject_id, from_event_id) DO NOTHING`,
@@ -88,17 +99,25 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
 
 /** Close the newest open tail of one source (the `分析` button / API "process now"). */
 export async function closePendingTail(db: Db, sourceId: string, now = Date.now()): Promise<{ created: number }> {
-  const checkpoint = (await db.query<{ max: string | null }>(`SELECT MAX(to_event_id)::text AS max FROM source_windows WHERE source_id=$1`, [sourceId])).rows[0]?.max
-  const after = checkpoint === null || checkpoint === undefined ? 0 : Number(checkpoint)
   const events = (await db.query<EventRow>(
-    `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
-       FROM source_events WHERE source_id=$1 AND id > $2 ORDER BY id LIMIT 20000`, [sourceId, after])).rows
+    `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
+       FROM source_events e
+       LEFT JOIN (
+         SELECT COALESCE(subject_id, '') AS subject_key, MAX(to_event_id) AS max_id
+           FROM source_windows
+          WHERE source_id = $1
+          GROUP BY COALESCE(subject_id, '')
+       ) w ON w.subject_key = COALESCE(e.subject_id, '')
+      WHERE e.source_id = $1 AND e.id > COALESCE(w.max_id, 0)
+      ORDER BY e.id LIMIT 20000`, [sourceId])).rows
   let created = 0
   const groups = new Map<string, Group>()
   for (const e of events) {
     const key = e.subject_id ?? ''
     const g = groups.get(key) ?? { subjectId: e.subject_id, subjectKind: e.subject_kind, events: [] }
-    g.events.push(e); groups.set(key, g)
+    g.events.push(e)
+    if (g.subjectKind === null && e.subject_kind !== null) g.subjectKind = e.subject_kind
+    groups.set(key, g)
   }
   for (const g of groups.values()) {
     const first = g.events[0] as EventRow
@@ -137,12 +156,20 @@ export async function completeWindow(db: Db, id: string, state: 'done' | 'skippe
     [id, state, state === 'done' || state === 'skipped' ? now : null, o.error === undefined ? null : o.error.slice(0, 2000), o.retryAt ?? null])
 }
 
-/** Events of one window, in core order. */
-export async function windowEvents(db: Db, w: WindowRow, limit = 200): Promise<EventRow[]> {
+/** Events of one window, scoped strictly to the window's subject in core order. */
+export async function windowEvents(
+  db: Db,
+  w: Pick<WindowRow, 'source_id' | 'subject_id' | 'from_event_id' | 'to_event_id'>,
+  limit = 200,
+): Promise<EventRow[]> {
   return (await db.query<EventRow>(
     `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
-       FROM source_events WHERE source_id=$1 AND id BETWEEN $2 AND $3 ORDER BY id LIMIT $4`,
-    [w.source_id, w.from_event_id, w.to_event_id, limit])).rows
+       FROM source_events
+      WHERE source_id=$1
+        AND id BETWEEN $2 AND $3
+        AND (($4::text IS NULL AND subject_id IS NULL) OR subject_id = $4)
+      ORDER BY id LIMIT $5`,
+    [w.source_id, w.from_event_id, w.to_event_id, w.subject_id, limit])).rows
 }
 
 /** Queue depth for the source page. */

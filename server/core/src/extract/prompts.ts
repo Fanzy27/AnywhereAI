@@ -6,7 +6,7 @@
 import type { DedupeHit, CandidateDraft, AssessmentDraft, ProposalTarget } from '@anywhereai/protocol'
 import { LIMITS } from '@anywhereai/protocol'
 
-export interface PacketEvent { id: number; externalId: string; at: string; actor: string; text: string; kind: string }
+export interface PacketEvent { id: number; externalId: string; at: string; actor: string; title?: string; text: string; kind: string }
 export interface WindowPacket {
   windowId: string
   source: { id: string; kind: string; name: string }
@@ -78,7 +78,10 @@ const iso = (ms: number | null | undefined): string => (ms === null || ms === un
 /** Build the extraction call: system rules + one window packet + the doc structure/similarity context. */
 export function buildExtractMessages(p: WindowPacket): { role: 'system' | 'user'; content: string }[] {
   const today = new Date().toISOString().slice(0, 10)
-  const events = p.events.map((e) => `- [${e.id}] ${iso(Date.parse(e.at) || 0)} ${e.actor || '(未知)'}（${e.kind}）：${clip(e.text, LIMITS.extract.eventChars)}`).join('\n')
+  const events = p.events.map((e) => {
+    const titlePrefix = e.title && e.title.trim() ? `【${clip(e.title.trim(), 120)}】` : ''
+    return `- [${e.id}] ${iso(Date.parse(e.at) || 0)} ${e.actor || '(未知)'}（${e.kind}）：${titlePrefix}${clip(e.text, LIMITS.extract.eventChars)}`
+  }).join('\n')
   const similar = p.similar.length === 0 ? '（无）'
     : p.similar.map((h) => `- ${h.path}${h.section ? ' · ' + h.section : ''} · 相似度 ${h.score.toFixed(2)}${h.excerpt ? '：' + clip(h.excerpt, 160) : ''}`).join('\n')
   const todoDocs = p.todoDocs.length === 0 ? '（无，可新建 type: tasks 文档）' : p.todoDocs.map((t) => `- ${t}`).join('\n')
@@ -110,7 +113,10 @@ export function buildExtractMessages(p: WindowPacket): { role: 'system' | 'user'
 
 /** Build the cheap screening call (design §2 step ②). */
 export function buildScreenMessages(p: WindowPacket): { role: 'system' | 'user'; content: string }[] {
-  const head = p.events.slice(0, 12).map((e) => `- ${e.actor || '?'}: ${clip(e.text, 200)}`).join('\n')
+  const head = p.events.slice(0, 12).map((e) => {
+    const titlePrefix = e.title && e.title.trim() ? `[${clip(e.title.trim(), 80)}] ` : ''
+    return `- ${e.actor || '?'}: ${titlePrefix}${clip(e.text, 400)}`
+  }).join('\n')
   const subj = `${p.subject.label ?? '?'}${p.subject.kind ? `（${p.subject.kind}）` : ''}`
   const note = p.subject.note ? `\n对象备注：${clip(p.subject.note, 300)}` : ''
   const ctxParts: string[] = []

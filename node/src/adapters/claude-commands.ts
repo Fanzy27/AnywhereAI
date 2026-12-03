@@ -185,18 +185,26 @@ function walkLocalSkills(dir: string, scope: CommandScope, out: SlashCommandDecl
 
 export async function discoverClaudeFilesystemCommands(opts: {
   claudeConfigDir?: string | undefined
+  sharedSkillsDir?: string | undefined
   cwd?: string | undefined
   remote?: RemoteSpawnTransport | undefined
   env?: Record<string, string> | undefined
 }): Promise<SlashCommandDecl[]> {
   const maxFiles = 200
+  const envSharedSkillsDir =
+    opts.sharedSkillsDir ??
+    opts.env?.['AA_SKILLS_DIR']?.trim() ??
+    (opts.env?.['AA_HOME']?.trim() ? join(opts.env['AA_HOME'].trim(), 'skills') : undefined)
   if (opts.remote) {
     const qCwd = opts.cwd ? shellQuote(opts.cwd) : ''
     const qCfg = opts.claudeConfigDir ? shellQuote(opts.claudeConfigDir) : '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"'
+    const qShared = envSharedSkillsDir ? shellQuote(envSharedSkillsDir) : '"${AA_SKILLS_DIR:-${AA_HOME:-$HOME/.anywhereai}/skills}"'
     const script = [
       `cfg=${qCfg}`,
+      `shared=${qShared}`,
       `emit_cmds() { d="$1"; sc="$2"; [ -d "$d" ] || return 0; find "$d" -type f -name '*.md' 2>/dev/null | head -n ${String(maxFiles)} | while IFS= read -r f; do rel="\${f#"$d"/}"; printf '__AA_FILE__\\tcustom\\t%s\\t%s\\n' "$sc" "$rel"; head -c 4096 "$f" 2>/dev/null; printf '\\n__AA_END__\\n'; done; }`,
       `emit_skills() { d="$1"; sc="$2"; [ -d "$d" ] || return 0; find "$d" -maxdepth 2 -type f -name 'SKILL.md' 2>/dev/null | head -n ${String(maxFiles)} | while IFS= read -r f; do rel="\${f#"$d"/}"; printf '__AA_FILE__\\tskill\\t%s\\t%s\\n' "$sc" "$rel"; head -c 4096 "$f" 2>/dev/null; printf '\\n__AA_END__\\n'; done; }`,
+      `emit_skills "$shared" user`,
       `emit_cmds "$cfg/commands" user`,
       `emit_skills "$cfg/skills" user`,
       ...(qCwd ? [`emit_cmds ${qCwd}/.claude/commands project`, `emit_skills ${qCwd}/.claude/skills project`] : []),
@@ -216,10 +224,14 @@ export async function discoverClaudeFilesystemCommands(opts: {
   }
 
   const byName = new Map<string, SlashCommandDecl>()
+  const sharedSkillDecls: SlashCommandDecl[] = []
   const userCmdDecls: SlashCommandDecl[] = []
   const userSkillDecls: SlashCommandDecl[] = []
   const projectCmdDecls: SlashCommandDecl[] = []
   const projectSkillDecls: SlashCommandDecl[] = []
+  if (envSharedSkillsDir) {
+    walkLocalSkills(envSharedSkillsDir, 'user', sharedSkillDecls, maxFiles)
+  }
   if (opts.claudeConfigDir) {
     walkLocalCommands(join(opts.claudeConfigDir, 'commands'), 'user', userCmdDecls, maxFiles)
     walkLocalSkills(join(opts.claudeConfigDir, 'skills'), 'user', userSkillDecls, maxFiles)
@@ -228,8 +240,8 @@ export async function discoverClaudeFilesystemCommands(opts: {
     walkLocalCommands(join(opts.cwd, '.claude', 'commands'), 'project', projectCmdDecls, maxFiles)
     walkLocalSkills(join(opts.cwd, '.claude', 'skills'), 'project', projectSkillDecls, maxFiles)
   }
-  // Project entries override user entries of the same name
-  for (const d of [...userCmdDecls, ...userSkillDecls, ...projectCmdDecls, ...projectSkillDecls]) {
+  // Project entries override user entries, which override shared device skills of the same name
+  for (const d of [...sharedSkillDecls, ...userCmdDecls, ...userSkillDecls, ...projectCmdDecls, ...projectSkillDecls]) {
     byName.set(d.name, d)
   }
   return [...byName.values()]

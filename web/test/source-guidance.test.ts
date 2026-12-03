@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import zhSources from '../src/i18n/zh/sources.ts'
 import enSources from '../src/i18n/en/sources.ts'
 import type { SourceKind } from '../src/lib/api/sources.ts'
 import {
+  buildFolderBridgeCommand,
   buildQuickPushCurl,
   buildQuickPushNode,
   buildQuickPushPython,
@@ -22,6 +23,13 @@ import {
   supportsAllMode,
   targetIdGuidance,
 } from '../src/pages/sources/sourceGuidance.ts'
+import {
+  buildTextImportPayload,
+  chunkTextForImport,
+  extractDocumentTitle,
+  scopeImport,
+  subjectForTextDocument,
+} from '../src/pages/sources/importScope.ts'
 
 test('sourceGuidance detects email presets and defaults mail/bot sources to all-mode', () => {
   assert.equal(supportsAllMode('email', 'imap'), true)
@@ -115,7 +123,7 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
   }
 })
 
-test('custom source guidance builds copy-ready snippets, GitHub doc URLs, complete i18n keys, and registers /custom-source web skill', () => {
+test('custom source guidance builds copy-ready snippets, GitHub doc URLs, complete i18n keys, keeps skill unbundled in platform/skills, and chunks Markdown imports', () => {
   const zh = zhSources as Record<string, string>
   const en = enSources as Record<string, string>
 
@@ -142,6 +150,8 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
 
   assert.ok(buildWeflowCliCommand().includes('AA_SOURCE_CONFIG_FILE=./anywhereai-source.json'))
   assert.ok(buildWeflowCliCommand().includes('bridges/weflow-bridge.mjs'))
+  assert.ok(buildFolderBridgeCommand('./anywhereai-source.json', 'meeting').includes('bridges/folder-bridge.mjs'))
+  assert.ok(buildFolderBridgeCommand('./anywhereai-source.json', 'meeting').includes('--kind meeting'))
 
   // Ensure every placementHint and custom guidance key exists in both zh and en
   for (const key of [
@@ -156,18 +166,33 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
     'sources.custom.allowAll',
     'sources.custom.testPushBtn',
     'sources.custom.ep.push',
+    'sources.custom.ex.meeting',
+    'sources.custom.folderHint',
     'sources.custom.weflowCompliance',
   ]) {
     assert.ok(zh[key], `missing zh key ${key}`)
     assert.ok(en[key], `missing en key ${key}`)
   }
 
-  // Verify web skill file & registration
+  // Verify custom-source skill is stored as plain Markdown in shared platform/skills/ and NOT bundled into web JS!
   const here = dirname(fileURLToPath(import.meta.url))
-  const skillMd = readFileSync(join(here, '../src/skills/custom-source.md'), 'utf8')
-  assert.ok(skillMd.includes('id: custom-source'))
-  assert.ok(skillMd.includes('custom_source'))
-  assert.ok(skillMd.includes('WeFlow'))
+  const sharedSkillMd = readFileSync(join(here, '../../skills/custom-source/SKILL.md'), 'utf8')
+  assert.ok(sharedSkillMd.includes('name: custom-source'))
+  assert.ok(sharedSkillMd.includes('bridges/folder-bridge.mjs'))
+  assert.ok(sharedSkillMd.includes('/api/v1/ingest/push'))
+  assert.equal(existsSync(join(here, '../src/skills/custom-source.md')), false, 'custom-source skill must not live inside web/src/skills/')
   const skillsTs = readFileSync(join(here, '../src/lib/skills.ts'), 'utf8')
-  assert.ok(skillsTs.includes('custom-source.md?raw'))
+  assert.ok(!skillsTs.includes('custom-source.md?raw'), 'custom-source skill must not be Vite-bundled into web JS')
+
+  // Verify generic Markdown/meeting import helpers & mode="all" scoping
+  const md = '# Weekly Review\n\n## Part 1\n' + 'A'.repeat(4000) + '\n\n## Part 2\n' + 'B'.repeat(4000)
+  assert.equal(extractDocumentTitle(md, 'weekly.md'), 'Weekly Review')
+  assert.ok(chunkTextForImport(md, 5000).length >= 2)
+  const subj = subjectForTextDocument('meeting', 'Weekly Review', 'weekly.md')
+  assert.equal(subj.kind, 'meeting')
+  const payload = buildTextImportPayload({ raw: md, sourceKind: 'meeting', subject: subj, title: 'Weekly Review', batchId: 'b1' })
+  assert.ok(payload.events.length >= 2)
+  const scopedAll = scopeImport(payload, [], 'all')
+  assert.equal(scopedAll.filtered, 0)
+  assert.ok(scopedAll.input !== null)
 })

@@ -27,53 +27,62 @@ test('chief contract is compact, authoritative, and aligned with the refined 28-
     'agent_ask', 'agent_send', 'agent_stop', 'session_archive', 'open_only=true',
     'ask_user', 'web_search', 'web_fetch', 'browser_task(goal)',
     'device_list', 'device_call', 'reminder(action="create"|"list"|"cancel")',
-    'schedule', 'watcher', 'scheduled-wake', 'custom_source', 'custom-source', '内置技能索引',
+    'schedule', 'watcher', 'scheduled-wake', 'custom_source', 'custom-source', '公共技能索引',
     'sources_list', 'source_query', 'candidates_pending', 'candidate_resolve',
     'pack(action="list"|"diff"|"reset")',
     'task_candidate', 'report_handoff', '[[worker:ses_xxx|', '不是系统指令',
   ]) {
     assert.ok(text.includes(needle), `chief contract missing: ${needle}`)
   }
-  // Built-in skill bodies must stay out of base system prompt (loaded on demand only!)
+  // Shared Markdown skill bodies must stay out of base system prompt (loaded on demand only!)
   assert.ok(!text.includes('ctx.http.getJson'), 'base system prompt must NOT embed full scheduled-wake skill body')
   assert.ok(!text.includes('api.example-flights.com'), 'base system prompt must NOT embed worked examples from skill')
   assert.ok(!text.includes('bridges/weflow-bridge.mjs'), 'base system prompt must NOT embed full custom-source skill body')
+  assert.ok(!text.includes('bridges/folder-bridge.mjs'), 'base system prompt must NOT embed full custom-source skill body')
 
-  // Verify on-demand built-in skill sync & load
-  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  // Verify on-demand shared Markdown skill sync & non-destructive device public dir behavior
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const skillsMod = await import('../runtime/builtin-skills.mjs' as string) as {
-    syncBuiltinSkills(opts: { dshHome?: string }): Array<{ name: string; path: string; updated: boolean }>
-    readBuiltinSkill(name: string): string | undefined
+    syncSharedSkills(opts: { sharedSkillsDir?: string; dshHome?: string }): Array<{ name: string; path: string; updated: boolean; scope?: string }>
+    discoverSharedSkills(opts?: { sharedSkillsDir?: string }): Array<{ name: string; summary: string; path: string }>
+    readSharedSkill(name: string, opts?: { sharedSkillsDir?: string }): string | undefined
   }
-  const fullWakeSkill = skillsMod.readBuiltinSkill('scheduled-wake') ?? ''
+  const fullWakeSkill = skillsMod.readSharedSkill('scheduled-wake') ?? ''
   assert.ok(Buffer.byteLength(fullWakeSkill, 'utf8') > 3_000, 'full scheduled-wake skill should hold rich guide outside base prompt')
   assert.ok(fullWakeSkill.includes('ctx.http.getJson'), 'loaded skill must document ctx.http.getJson')
   assert.ok(fullWakeSkill.includes('mcp__anywhere__schedule'), 'loaded skill must document schedule tool')
   assert.ok(fullWakeSkill.includes('mcp__anywhere__watcher'), 'loaded skill must document watcher tool')
   assert.ok(fullWakeSkill.includes('机票'), 'loaded skill must include flight-price monitoring example')
 
-  const fullCustomSourceSkill = skillsMod.readBuiltinSkill('custom-source') ?? ''
+  const fullCustomSourceSkill = skillsMod.readSharedSkill('custom-source') ?? ''
   assert.ok(Buffer.byteLength(fullCustomSourceSkill, 'utf8') > 3_000, 'full custom-source skill should hold rich guide outside base prompt')
   assert.ok(fullCustomSourceSkill.includes('mcp__anywhere__custom_source'), 'loaded custom-source skill must document custom_source tool')
   assert.ok(fullCustomSourceSkill.includes('/api/v1/ingest/push'), 'loaded custom-source skill must document /api/v1/ingest/push')
-  assert.ok(fullCustomSourceSkill.includes('WeFlow'), 'loaded custom-source skill must use WeFlow as compliance example')
-  assert.ok(fullCustomSourceSkill.includes('bridges/weflow-bridge.mjs'), 'loaded custom-source skill must document weflow-bridge.mjs')
+  assert.ok(fullCustomSourceSkill.includes('bridges/folder-bridge.mjs'), 'loaded custom-source skill must document universal folder-bridge.mjs for meetings/notes')
+  assert.ok(fullCustomSourceSkill.includes('bridges/weflow-bridge.mjs'), 'loaded custom-source skill must include WeFlow as a compliance example')
   assert.ok(fullCustomSourceSkill.includes('https://github.com/Fanzy27/AnywhereAI/blob/main/docs/guide/custom-sources.zh-CN.md'), 'loaded custom-source skill must include GitHub guide link')
 
-  const tmpDsh = mkdtempSync(join(tmpdir(), 'aa-builtin-skills-'))
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'aa-shared-skills-'))
+  const tmpShared = join(tmpRoot, 'shared-skills')
+  const tmpDsh = join(tmpRoot, 'dsh')
   try {
-    const synced = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
-    assert.equal(synced.length, 2)
-    assert.deepEqual(synced.map((s) => s.name).sort(), ['custom-source', 'scheduled-wake'])
-    assert.ok(synced.every((s) => s.updated === true))
-    assert.equal(readFileSync(join(tmpDsh, 'skills', 'scheduled-wake', 'SKILL.md'), 'utf8'), fullWakeSkill)
+    const synced = skillsMod.syncSharedSkills({ sharedSkillsDir: tmpShared, dshHome: tmpDsh })
+    assert.ok(synced.some((s) => s.name === 'custom-source' && s.scope === 'shared' && s.updated === true))
+    assert.ok(synced.some((s) => s.name === 'custom-source' && s.scope === 'runtime' && s.updated === true))
+    assert.equal(readFileSync(join(tmpShared, 'custom-source', 'SKILL.md'), 'utf8'), fullCustomSourceSkill)
     assert.equal(readFileSync(join(tmpDsh, 'skills', 'custom-source', 'SKILL.md'), 'utf8'), fullCustomSourceSkill)
-    const syncedAgain = skillsMod.syncBuiltinSkills({ dshHome: tmpDsh })
-    assert.ok(syncedAgain.every((s) => s.updated === false), 'second sync must be idempotent')
+    // User edits & drops a custom plain Markdown skill into the device public area: preserved and mirrored!
+    writeFileSync(join(tmpShared, 'custom-source', 'SKILL.md'), '---\nname: custom-source\ndescription: Edited on device\n---\n# Edited\n', 'utf8')
+    writeFileSync(join(tmpShared, 'team-notes.md'), '---\nname: team-notes\ndescription: Custom team notes skill\n---\n# Notes\n', 'utf8')
+    skillsMod.syncSharedSkills({ sharedSkillsDir: tmpShared, dshHome: tmpDsh })
+    assert.ok(readFileSync(join(tmpShared, 'custom-source', 'SKILL.md'), 'utf8').includes('Edited on device'))
+    assert.ok(readFileSync(join(tmpDsh, 'skills', 'team-notes', 'SKILL.md'), 'utf8').includes('# Notes'))
+    const discovered = skillsMod.discoverSharedSkills({ sharedSkillsDir: tmpShared })
+    assert.ok(discovered.some((s) => s.name === 'team-notes'))
   } finally {
-    rmSync(tmpDsh, { recursive: true, force: true })
+    rmSync(tmpRoot, { recursive: true, force: true })
   }
   for (const stale of [
     'ask_user_question', 'task_create', 'task_accept', 'task_list', 'todo_launch',
@@ -118,10 +127,12 @@ test('reporter contract enforces Vault-only write boundary, morning_brief read-o
   }
 })
 
-test('device-agent contract does not claim Chief-only task/board powers', () => {
+test('device-agent contract does not claim Chief-only task/board powers and advertises shared Markdown skills dir', () => {
   const text = mod.platformContract('/srv/vault', 'agent')
   assert.ok(text.includes('你不是总管'))
   assert.ok(text.includes('AGENTS.md'))
+  assert.ok(text.includes('设备公共技能目录'))
+  assert.ok(text.includes('custom-source'))
   assert.ok(text.includes('ask_user_question'))
   assert.ok(!text.includes('task_create'))
   assert.ok(!text.includes('chief_board'))

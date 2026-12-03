@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { loadBridgeConfig } from '../weflow-bridge.mjs'
+import { loadBridgeConfig, runWeFlowSyncCycle } from '../weflow-bridge.mjs'
 
 test('weflow-bridge loadBridgeConfig reads downloaded anywhereai-source.json via AA_SOURCE_CONFIG_FILE and --config', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aa-weflow-cfg-'))
@@ -54,4 +54,73 @@ test('weflow-bridge loadBridgeConfig reads downloaded anywhereai-source.json via
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('weflow-bridge runWeFlowSyncCycle ignores placeholder serverId "0", preserves quote.content, and detects sessionType="group"', async () => {
+  const pushedBatches = []
+  const discoveredCatalogs = []
+  const fakeFetch = async (url, opts = {}) => {
+    const u = String(url)
+    if (u.endsWith('/api/v1/ingest/config')) {
+      return new Response(JSON.stringify({ paused: false, monitoring: { mode: 'all', targets: [] } }), { status: 200 })
+    }
+    if (u.endsWith('/api/v1/sessions?limit=500')) {
+      return new Response(JSON.stringify({
+        sessions: [{ talker: 'room_1', displayName: 'Release Sync', sessionType: 'group' }],
+      }), { status: 200 })
+    }
+    if (u.endsWith('/api/v1/ingest/catalog')) {
+      discoveredCatalogs.push(JSON.parse(opts.body))
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    if (u.includes('/api/v1/messages?')) {
+      return new Response(JSON.stringify({
+        messages: [
+          {
+            serverId: '0',
+            createTime: 1764150010,
+            isSend: false,
+            senderName: 'Alice',
+            quote: { content: 'Original question' },
+            parsedContent: 'First reply with serverId 0',
+          },
+          {
+            serverId: '0',
+            createTime: 1764150012,
+            isSend: false,
+            senderName: 'Alice',
+            parsedContent: 'Second reply with serverId 0',
+          },
+        ],
+        hasMore: false,
+      }), { status: 200 })
+    }
+    if (u.endsWith('/api/v1/ingest/events')) {
+      const body = JSON.parse(opts.body)
+      pushedBatches.push(body.events)
+      return new Response(JSON.stringify({ accepted: body.events.length }), { status: 200 })
+    }
+    if (u.endsWith('/api/v1/ingest/heartbeat')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const cursors = {}
+  const res = await runWeFlowSyncCycle({
+    baseUrl: 'https://hub.example.invalid',
+    sourceToken: 'aai_tok',
+    weflowUrl: 'http://127.0.0.1:5031',
+    weflowToken: 'wf_tok',
+    cursors,
+    fetchFn: fakeFetch,
+  })
+  assert.equal(res.discovered, 1)
+  assert.equal(res.accepted, 2)
+  assert.equal(discoveredCatalogs[0].subjects[0].id, 'wechat:group:room_1')
+  assert.equal(pushedBatches[0].length, 2)
+  assert.ok(pushedBatches[0][0].externalId.includes(':h_'))
+  assert.notEqual(pushedBatches[0][0].externalId, pushedBatches[0][1].externalId)
+  assert.ok(pushedBatches[0][0].text.startsWith('> Original question\n'))
+  assert.equal(cursors['wechat:group:room_1'], '1764150012')
 })

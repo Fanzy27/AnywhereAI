@@ -696,10 +696,17 @@ export class SourcesService {
           )
         }
       } else {
-        const conv = item.conversation.trim()
-        const sid = conv ? `feed:${conv.slice(0, 120)}` : 'feed:default'
+        const conv = item.conversation.trim() || item.title.trim()
+        const skind =
+          item.kind === 'meeting'
+            ? 'meeting'
+            : item.kind === 'email'
+              ? 'mailbox'
+              : 'feed'
+        const prefix = skind === 'meeting' ? 'meeting' : skind === 'mailbox' ? 'mailbox' : 'feed'
+        const sid = conv ? `${prefix}:${conv.slice(0, 120)}` : `${prefix}:default`
         const slabel = (conv || row.name || 'Default').slice(0, 200)
-        subject = { id: sid, kind: 'feed', label: slabel }
+        subject = { id: sid, kind: skind, label: slabel }
       }
 
       if (!discoveredMap.has(subject.id)) {

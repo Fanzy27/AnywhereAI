@@ -1,75 +1,68 @@
-# 自定义信息源接入指南（Webhook · 外部桥 · WeFlow 实战）
+# 通用自定义信息源接入指南（会议纪要 · 多平台聊天 · 本地目录 · Webhook 与脚本）
 
 > [English](custom-sources.md) · **简体中文**
 
 ---
 
-## 为什么要看这篇文档？——能力上限很高，只是合规边界需要由你来配置
+## 一、这套接入体系是为「任意数据源」设计的
 
-很多用户第一次打开 AnywhereAI 的「信息源」页时，看到只有 Gmail、Outlook、飞书、Slack、Discord、Telegram、微信 ClawBot 等几个内置选项，会以为「不在列表里的工具就监控不了」。
+AnywhereAI 把 **「信息采集」** 与 **「AI 监控分析」** 彻底解耦。内置的 Gmail、Outlook、飞书、Slack、Discord、Telegram、微信 ClawBot 只是开箱即用的云端连接器；**只要你把任何文本——无论是自己存的会议记录、录音转写、Markdown 笔记、其他平台的聊天记录，还是企业告警、RSS 或自写脚本的输出——通过标准 HTTP 接口或本地桥推入，就会立刻获得与内置源完全同等级的全套 AI 监控能力**：
 
-**恰恰相反：AnywhereAI 信息源监控的能力上限非常高。**
+- **按对象独立分窗**：不同群聊、联系人、会议之间严格隔离分窗，互不串窗、不漏消息；聊天默认静默 10 分钟或满 50 条关窗，**会议纪要（`meeting`）与笔记（`note`）采用 1 分钟快速防抖关窗**（同一批分段推送的会议内容仍聚合在同一窗口内）。
+- **长文与标题完整读取**：单条入库上限 100,000 字，监控员窗口工具预算 32 KB、单条直读上限 12,000 字并完整透传 `title`；超过 6,000 字的超长会议转写可按章节分段同批推送，确保监控员一字不漏。
+- **四层只读监控员 + 文档库全景对照**：自动结合你的 `memory.md`、进行中项目、人物文档与已有待办做相关性过滤与去重；支持为每个会议、群聊或分类单独填写自然语言提取偏好（`note`）。
+- **三分流 + L1/L2/L3 自主权**：纯事实归档（`doc_patch`）、静态备忘（`todo`）与需行动事项（`task` 自动唤醒总管 Anywhere 协调处理）统一走五层 `commit()` 校验，每条支持一键撤销。
 
-平台把 **「信息采集」** 与 **「AI 监控分析」** 彻底解耦。**只要任何消息、聊天记录、通知、会议纪要或监控告警通过一条标准 HTTP 请求推入自定义信息源，就会立刻获得与内置云端连接器完全同等级的全套 AI 能力**：
+### 哪些场景适合用自定义接入？
 
-- **按完整对话分窗阅读**：不是把每条碎消息机械扔给模型，而是按会话自动切窗（静默 10 分钟 / 满 50 条 / 会议结束），结合上下文判断真正重要的是什么；
-- **四层只读监控员 + 文档库全景感知**：监控员在只读隔离环境下自动对照你的 `memory.md`、项目文档、人物与既有待办，过滤群聊广告与重复消息；
-- **对象级筛选偏好（备注）**：你可以为每个群、每个联系人或分类单独写关注偏好（例如「只关注排期、交付与 @我的请求，闲聊跳过」）；
-- **三分流 + 分级自主权（L1 / L2 / L3）**：待办、日程和笔记按你设定的自主等级经由五层 `commit()` 校验写入 Markdown 文档（每条一键撤销）；需要动手的复杂事项自动唤醒总管 **Anywhere** 处理或起草提案卡。
-
-### 那为什么有些平台（以微信 WeFlow 为例）不直接内置一键集成？
-
-不是技术做不到，而是出于 **合规性、开源协议与第三方平台条款边界**：
-
-| 平台 / 场景 | 不能直接内置的原因 | 你自己可以怎么接入？ |
+| 场景 | 数据形态 | 推荐方式 |
 | --- | --- | --- |
-| **微信完整群聊 / 私聊（WeFlow）** | 微信个人号没有官方历史消息 API；社区开源工具 [WeFlow](https://github.com/hicccc77/WeFlow) 采用 **CC BY-NC-SA 4.0（非商用限制）** 许可，且底层读取/解密组件需由用户自行提供。AnywhereAI 绝不捆绑微信解密代码。 | 在自己的电脑上自行安装 WeFlow 并开启本地 HTTP API（`127.0.0.1:5031`），用 AnywhereAI 桌面端内置本机同步，或用零依赖 CLI 桥 `bridges/weflow-bridge.mjs` 几分钟接入。 |
-| **macOS iMessage** | 本地 `~/Library/Messages/chat.db` 受 macOS TCC 隐私机制保护，必须由本机用户显式授权「完全磁盘访问权限」。 | 在本机用十几行 Python/Node 脚本读取新短信并 `POST /api/v1/ingest/push`。 |
-| **钉钉 / 企业微信全量群聊** | 官方普通机器人仅能接收 `@机器人` 消息；读取全量聊天记录需企业开通官方「会话内容存档」资质。 | 接入企业自建机器人/存档回调，转发到 `/api/v1/ingest/push`。 |
-| **WhatsApp / QQ** | WhatsApp 为端到端加密；QQ 依赖官方 Bot 或社区 OneBot v11 协议。 | 通过 WhatsApp Cloud API / `mautrix-whatsapp` / OneBot v11 桥转发。 |
-| **n8n / Zapier / 公司内网 / RSS / 告警** | 每个团队的内部工具、工单、Jira、GitHub、科研论文订阅、短信转发各不相同。 | 直接配置一个 HTTP POST 节点指向 `/api/v1/ingest/push`，30 秒即可接入。 |
+| **自己保存的会议记录 / 录音转写 / 本地笔记** | 飞书妙记、腾讯会议、Zoom、Otter、Granola、Whisper 导出的 `.md` / `.txt` / `.json` | 界面直接上传 `.md`/`.txt`，或运行零依赖目录桥 `bridges/folder-bridge.mjs` 持续监听文件夹 |
+| **各类聊天平台记录** | 钉钉、企业微信、iMessage、QQ、WhatsApp、自建机器人、内部 IM、微信（WeFlow） | 通过机器人回调、社区桥接或定时轮询脚本推送到 `POST /api/v1/ingest/push` |
+| **自动化工具与业务流** | n8n、Zapier、Make、iOS 快捷指令、GitHub/Jira Webhook、RSS、arXiv、服务器告警 | 配 1 个 HTTP POST 节点指向 `/api/v1/ingest/push`，最小载荷只需 `{"text":"..."}` |
 
-> **合规提醒**：开放摄入接口只接收「你有合法权限获取与处理」的数据。使用 WeFlow 等第三方开源工具时，请自行核实其开源许可、平台使用条款与聊天参与方的数据隐私要求。
+> **合规边界说明**：对于没有官方开放 API 或受非商用协议/系统隐私权限约束的平台（如微信个人聊天、macOS iMessage `chat.db`、企业微信/钉钉全量存档），AnywhereAI **不内置破解、解密或绕过权限的代码**；由你在自己有合法权限的范围内通过开放接口或独立本机工具接入。
 
 ---
 
-## 方式零（最省事）：直接让总管 Anywhere 帮你配置
+## 二、最省事的方式：直接让 Agent 按公共 Markdown 技能帮你接
 
-AnywhereAI 已为总管（Super Agent）内置了 **`custom-source`** 技能。如果你不想自己折腾参数、写脚本或看接口文档，直接在对话里告诉总管即可，例如：
+AnywhereAI 在**每台设备的公共技能目录**以纯 Markdown 文件提供通用接入技能（不打包进代码）：
 
-- *「帮我新建一个自定义信息源，我要把公司钉钉群的机器人消息接进来监控。」*
-- *「帮我配一下 WeFlow 独立 CLI 桥，把我 Mac 上微信里的核心项目群接进 AnywhereAI。」*
-- *「帮我写一个 Python 脚本，每天把 arXiv 最新论文摘要推到自定义信息源，并帮我测试一下能不能收到。」*
-- 或在输入框直接输入 `/custom-source` 唤醒引导。
+- **默认位置**：`~/.anywhereai/skills/custom-source/SKILL.md`（即 `$AA_HOME/skills/custom-source/SKILL.md`，可通过环境变量 `AA_SKILLS_DIR` 自定义）
+- **仓库母版**：[`skills/custom-source/SKILL.md`](../../skills/custom-source/SKILL.md)
 
-总管会自动调用内置的自定义信息源工具帮你创建通道、生成一次性写入令牌、跑通测试推送，甚至在你确认后派发你配对电脑上的代码 Agent 帮你把采集脚本写好并验证。
+无论是服务器总管 **Anywhere**，还是你在电脑上配对的 **Claude Code、Codex、DSH、OpenCode、Cursor**，都可以直接按需读取这份 Markdown 技能，无需任何编译打包；你也可以直接修改它或往 `~/.anywhereai/skills/` 里放入新的 `<技能名>/SKILL.md`。
+
+直接对总管或本地 Agent 说即可：
+- *「按 `custom-source` 技能帮我把 `~/Documents/Meetings` 目录下的会议纪要接进 AnywhereAI 监控。」*
+- *「按 `custom-source` 技能帮我新建一个自定义信息源，把钉钉项目群的机器人消息接进来，并跑通测试。」*
+- *「按 `custom-source` 技能帮我写个脚本，每天把 arXiv 论文摘要推到自定义信息源。」*
 
 ---
 
-## 30 秒快速上手：最简 1 条 HTTP 请求接入
+## 三、30 秒快速上手：1 条 HTTP 请求接通任意来源
 
-如果你只想最快看到效果（适合 `curl`、n8n、Zapier、Make、iOS 快捷指令、任意 Python/Node 脚本）：
+### 第 1 步：创建自定义信息源
+1. 打开 **「信息源 → 添加信息源」**，在「更多方式」中选择 **「会议纪要」**（选外部桥接）或 **「通用 Webhook / 外部桥」**；
+2. 保持默认勾选 **「接收全部推送并自动发现会话分类（推荐）」**（无需手填对象 ID，推入后自动归类发现，随时可切回白名单）；
+3. 完成接入后，弹窗立即给出：
+   - 推送地址：`https://<你的中枢地址>/api/v1/ingest/push`
+   - 一次性写入令牌（`aai_...`，仅可写入这一个信息源）
+   - 可直接复制的 `curl` / Python / Node.js 示例与可下载的 `anywhereai-source.json`（建议 `chmod 600`）。
 
-### 第 1 步：在界面创建自定义信息源
-1. 打开左侧 **「信息源」→「添加信息源」**，在「更多方式」中点击 **「通用接口 / 外部桥」**；
-2. 点击 **「下一步」**，保持默认勾选 **「接收全部推送并自动发现会话分类（推荐）」**（无需手填任何 ID！后面随时可以改回只看白名单），勾选「自动帮我整理待办和重点」；
-3. 点击 **「完成接入」**，弹窗会立即给出：
-   - 专属推送地址：`https://<你的中枢地址>/api/v1/ingest/push`
-   - 一次性写入令牌（`aai_...`，仅可向这一个来源写入，不能读文档或控制 Agent）
-   - 已填好真实地址与令牌的 **`curl` 测试命令** 和可下载的 **`anywhereai-source.json`**。
-
-### 第 2 步：发一条最简测试消息
-
-只需要一个 `text` 字段就能推入！复制下方命令（替换为你的真实中枢地址与令牌）：
+### 第 2 步：推一条测试数据
+最小只需要 `text` 字段；会议记录推荐同时传 `kind: "meeting"` 和 `title`：
 
 ```bash
 curl -X POST "https://<你的中枢地址>/api/v1/ingest/push" \
   -H "Authorization: Bearer <你的来源令牌>" \
   -H "Content-Type: application/json" \
   -d '{
-    "text": "张总在群里说：周五 15:00 前把 Q4 复盘材料发他邮箱。",
-    "actor": "张总",
-    "conversation": "核心管理群"
+    "kind": "meeting",
+    "title": "Q4 发布评审会",
+    "actor": "会议纪要",
+    "text": "决议：1) 周五 15:00 前完成回归验证（负责人：张三）；2) 下周一上线新版本监控。"
   }'
 ```
 
@@ -88,69 +81,110 @@ curl -X POST "https://<你的中枢地址>/api/v1/ingest/push" \
 }
 ```
 
-回到界面刷新 **「接收记录」**，消息已经入库；等待对话静默 10 分钟（或在「分析」标签点 **「立即分析」**），监控员就会结合你的文档库自动提取待办或任务候选！
-
-> **不想真的入库、只想先测试格式和范围？** 在 URL 后加 `?dryRun=true`（或在请求体加 `"dryRun": true`），服务端只做完整校验与范围模拟，不会写入数据库。
+> **只想验证格式与白名单、不想入库？** 在 URL 后加 `?dryRun=true`（或在 Body 中加 `"dryRun": true`）。
 
 ---
+
+## 四、实战场景 1：自己保存的会议记录与本地笔记文件夹
+
+### 方式 A：在界面直接上传 `.md` / `.txt` / `.json`（适合偶尔手动导入）
+- 在 **「信息源 → 添加信息源 → 会议纪要 → 文件/文本导入」**，或进入已有信息源详情页的「导入」区，直接选择 `.md`、`.markdown`、`.txt` 或 `.json` 文件；
+- 平台会自动提取 YAML `title` 或首个 `# 标题`，长文超过 6,000 字自动按章节/段落分块，避免被截断。
+
+### 方式 B：用零依赖目录桥 `bridges/folder-bridge.mjs` 自动监听文件夹（推荐）
+适合把飞书妙记、腾讯会议、Zoom、Otter、Granola、Whisper 录音转写或手写 Markdown 纪要统一存到一个本地目录（如 `~/Documents/Meetings`），让 AnywhereAI 自动监控新增与修改：
+
+1. 在界面新建一个「会议纪要 → 外部桥接」信息源（`mode="all"`），下载 `anywhereai-source.json` 并设 `chmod 600`；
+2. 在仓库 `platform/` 目录运行（Node 24+，零额外依赖）：
+
+```bash
+# 1) 先用 --once 验证扫描与首次推送
+AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+  node bridges/folder-bridge.mjs \
+  --path ~/Documents/Meetings \
+  --kind meeting \
+  --subject-kind meeting \
+  --group-by file \
+  --state ~/.anywhereai-meetings-state.json \
+  --once
+
+# 2) 验证通过后去掉 --once 持续监听（默认每 30 秒检查一次）
+AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+  node bridges/folder-bridge.mjs \
+  --path ~/Documents/Meetings \
+  --kind meeting \
+  --subject-kind meeting \
+  --group-by file \
+  --interval 30 \
+  --state ~/.anywhereai-meetings-state.json
+```
+
+`folder-bridge.mjs` 自动帮你处理了文档类信息源最容易踩的 3 个坑：
+- **长会议转写自动分段**：按 Markdown `#`/`##`/`###` 标题和段落切分为 ≤ 6,000 字片段（可用 `--chunk-chars` 调整），同批推入并归属同一个 `meeting` 监控对象，监控员完整读完不截断；
+- **改稿补充不报 `409 E_CONFLICT`**：按文件内容的 SHA-256 生成版本化 `externalId`（`file:<相对路径>:<hash12>:p<序号>`），未修改的文件直接跳过，补充修改后的会议纪要自动作为新版本入库；
+- **多格式通吃**：同时支持 `.md`、`.markdown`、`.txt`，以及 `.json`（标准 `normalized` 事件数组或 ChatLab 导出），按 `--group-by file|folder|single` 灵活决定按文件、按子目录还是合并为单一对象监控。
+
+---
+
+## 五、实战场景 2：各类聊天平台记录（通用模式）
+
+无论你用的是钉钉、企业微信、iMessage、QQ、WhatsApp、公司自研 IM，还是自建聊天机器人，接入模式完全一致：**把每条聊天消息映射成标准事件发给 `POST /api/v1/ingest/push`（或严格批量接口 `/api/v1/ingest/events`）**。
+
+### 推荐字段映射
+
+```json
+{
+  "externalId": "<平台>:<会话ID>:<原消息ID>",
+  "occurredAt": "2026-12-03T10:30:00+08:00",
+  "kind": "message",
+  "actor": "发送者昵称（自己发的建议写「我」）",
+  "conversation": "群名或联系人名称",
+  "text": "消息正文（引用回复可前置 > 原文）",
+  "subject": {
+    "id": "<平台>:<group|person>:<稳定会话ID>",
+    "kind": "group",
+    "label": "群名或联系人名称"
+  }
+}
+```
+
+### 常见平台对接思路
+- **钉钉 / 企业微信**：在企业自建机器人或官方会话存档回调服务中，收到事件后直接 `POST /api/v1/ingest/push`；
+- **macOS iMessage**：在你已显式授予「完全磁盘访问权限」的本机上，用定时 Python/Node 脚本按 `ROWID` 游标只读查询 `~/Library/Messages/chat.db` 并批量推送；
+- **WhatsApp / QQ**：接入 WhatsApp Cloud API、`mautrix-whatsapp` 或 OneBot v11 回调，把收到的群聊/私聊消息转发到 `/api/v1/ingest/push`；
+- **多会话桥接最佳实践**：轮询循环先 `GET /api/v1/ingest/config` 检查 `paused` 与 `monitoring` 范围 → `POST /api/v1/ingest/catalog` 上报会话列表 → 仅在本机拉取并上传已勾选对象的消息 → 周期性上报 `POST /api/v1/ingest/heartbeat`。
 
 <a id="weflow"></a>
 
-## 实战案例 1：以 WeFlow 为例，接入电脑微信完整群聊 / 私聊
-
-WeFlow 是一个独立的第三方开源微信记录查看与导出工具。如果你需要监控电脑版微信中的指定群聊或联系人私聊，有两条路径：
-
-### 路径 A：微信所在电脑已安装 AnywhereAI 桌面端（推荐）
-1. 在安装了桌面版微信的电脑上，自行下载并配置好 [WeFlow](https://github.com/hicccc77/WeFlow)（请自行核实其 **CC BY-NC-SA 4.0** 非商用许可与版本兼容性）；
-2. 打开 WeFlow → **设置 → API 服务**，开启本机 HTTP API（默认监听 `http://127.0.0.1:5031`，仅本机回环访问，不暴露公网）；如开启了 Token 鉴权，记下你的 API Token；
-3. 打开 AnywhereAI，进入 **「信息源 → 添加信息源 → 微信 → 同步电脑微信聊天（WeFlow）」**；
-4. 选择安装了微信和 WeFlow 的那台已配对电脑，点 **「测试连接」** 自动拉取微信联系人与群聊列表；
-5. **只勾选你真正想监控的群或联系人**，为每个重要群写一句关注偏好（如「只关注客户交付和紧急 bug」），保存即可。电脑休眠离线时显示中性提示不报错，开机后自动按游标增量补拉。
-
-### 路径 B：无桌面端 / 独立命令行桥（`bridges/weflow-bridge.mjs`）
-适合把 WeFlow 跑在另一台不装桌面端的 Mac/Windows 机器上，或者你想自己定制同步频率与过滤逻辑：
-
-1. 在 AnywhereAI「信息源」里添加一个 **「通用接口 / 外部桥」**（或让总管 `/custom-source` 帮你建一个 `kind="wechat"` 的自定义源），创建完成后点击 **「下载连接配置」** 保存为 `anywhereai-source.json`（建议 `chmod 600 anywhereai-source.json`）；
-2. 确认本机安装了 Node 24+，在仓库 `platform/` 目录下运行零依赖脚本：
-
-```bash
-# 先用 --once 跑一次验证连通性与目录发现（若 WeFlow 开启了鉴权，加上 WEFLOW_API_TOKEN=...）
-AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
-  node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --once
-```
-
-3. 首次运行会把 WeFlow 的会话列表上报到该信息源的 **「监控对象 → 新发现的会话」** 目录；
-4. 回到 AnywhereAI 界面，把不想监控的群取消勾选（或切换为白名单模式并填写备注），然后去掉 `--once` 启动持续同步（推荐用 `--state` 保存增量游标避免重拉）：
-
-```bash
-AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
-  node bridges/weflow-bridge.mjs \
-  --weflow-url http://127.0.0.1:5031 \
-  --interval 20 \
-  --state ~/.anywhereai-weflow-state.json
-```
-
-> 安全说明：`weflow-bridge.mjs` 强制校验 WeFlow 地址必须为本机回环（`127.0.0.1` / `localhost` / `[::1]`），所有令牌仅从配置文件或环境变量读取，日志只输出数量和错误码，绝不打印聊天正文或密钥。
+### 参考案例（合规边界示例）：微信个人记录 via WeFlow
+微信个人号没有官方历史消息 API；第三方开源工具 [WeFlow](https://github.com/hicccc77/WeFlow) 采用 **CC BY-NC-SA 4.0（非商用限制）** 许可，且其 5.0+ 源码不再内置微信读库/解密组件（需用户自行配置合规组件）。因此 AnywhereAI **绝不捆绑微信解密代码**；如果你已在运行微信的电脑上自行安装配置好可正常读取记录的 WeFlow 并开启「设置 → API 服务（`127.0.0.1:5031`）与 API Token」，可通过以下任一路径接入：
+1. **桌面端本机同步**：在界面选择 **「信息源 → 添加信息源 → 微信 → WeFlow 本机同步」**，选中对应电脑并填写 API Token；
+2. **独立命令行桥**：创建自定义信息源并下载 `anywhereai-source.json` 后运行：
+   ```bash
+   AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+   WEFLOW_API_TOKEN=<你的WeFlow_Token> \
+     node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --state ~/.anywhereai-weflow.json
+   ```
 
 ---
 
-## 实战案例 2：Python / Node.js / n8n 接入任意数据源
+## 六、实战场景 3：Python / Node.js / n8n / 快捷指令与任意脚本
 
-### Python 极简示例（RSS / 内部系统 / 短信 / 机器人转发）
+### Python 极简示例（RSS / 告警 / 内部系统 / 聊天转发）
 
 ```python
 import os, requests
 
-HUB_URL = os.environ["AA_HUB_URL"].rstrip("/")          # 例如 https://hub.example.com
-SOURCE_TOKEN = os.environ["AA_SOURCE_TOKEN"]            # aai_...
+HUB_URL = os.environ["AA_HUB_URL"].rstrip("/")
+SOURCE_TOKEN = os.environ["AA_SOURCE_TOKEN"]
 
 resp = requests.post(
     f"{HUB_URL}/api/v1/ingest/push",
     headers={"Authorization": f"Bearer {SOURCE_TOKEN}"},
     json={
-        "externalId": "dingtalk:msg_987654321",         # 强烈建议传稳定 ID，重发自动幂等去重
-        "occurredAt": "2026-12-03T10:30:00+08:00",      # 支持 ISO-8601 或 Unix 秒/毫秒；可省略
-        "kind": "message",                              # message | email | meeting | note
+        "externalId": "dingtalk:ops-oncall:msg_987654321",
+        "occurredAt": "2026-12-03T10:30:00+08:00",
+        "kind": "message",  # message | email | meeting | note
         "actor": "李四",
         "conversation": "研发值班群",
         "text": "线上支付回调延迟升高，请今天 14:00 前排查一下网关重试配置。",
@@ -185,8 +219,7 @@ async function api(path, body) {
   return res.json()
 }
 
-// 1. 一次批量推送多条（单批最多 500 条）
-const pushRes = await api('/api/v1/ingest/push', {
+await api('/api/v1/ingest/push', {
   events: [
     {
       externalId: 'feed:rss:2026-12-03-01',
@@ -198,70 +231,66 @@ const pushRes = await api('/api/v1/ingest/push', {
     },
   ],
 })
-console.log('push:', pushRes)
 
-// 2. 定时脚本无新消息时上报心跳，避免来源状态显示「超过静默阈值」
 await api('/api/v1/ingest/heartbeat', { status: 'ok' })
 ```
 
-### n8n / Zapier / Make / iOS 快捷指令配置
+### n8n / Zapier / Make / iOS 快捷指令
 - **Method**：`POST`
 - **URL**：`https://<你的中枢地址>/api/v1/ingest/push`
-- **Headers**：
-  - `Authorization`: `Bearer <你的来源令牌>`
-  - `Content-Type`: `application/json`
-- **Body (JSON)**：
+- **Headers**：`Authorization: Bearer <你的来源令牌>`、`Content-Type: application/json`
+- **Body**：
   ```json
   {
+    "kind": "note",
+    "title": "{{ $json.title }}",
     "text": "{{ $json.content }}",
     "actor": "{{ $json.sender }}",
     "conversation": "{{ $json.channel }}",
-    "externalId": "{{ $json.messageId }}"
+    "externalId": "{{ $json.id }}"
   }
   ```
 
 ---
 
-## 完整开放摄入协议参考（`anywhere.sources/1`）
+## 七、完整开放摄入协议参考（`anywhere.sources/1`）
 
-所有 `/api/v1/ingest/*` 接口均使用 **`Authorization: Bearer <SOURCE_TOKEN>`** 鉴权（公网必须 HTTPS；仅 `127.0.0.1` / `localhost` 允许 HTTP；禁止将令牌放入 URL）。
+所有 `/api/v1/ingest/*` 接口统一采用 **`Authorization: Bearer <SOURCE_TOKEN>`** 鉴权（公网必须 HTTPS；仅 `127.0.0.1` / `localhost` / `[::1]` 允许 HTTP；禁止将令牌放入 URL）。
 
 | 端点 | 方法 | 用途 | 适用场景 |
 | --- | --- | --- | --- |
-| `/api/v1/ingest/push` | `POST` | **极简单条或批量推送（推荐）**。支持单对象或 `{ events: [...] }`、`kind`/`occurredAt`/`externalId`/`subject` 智能默认值、自动发现目录、`?dryRun=true` 干跑与 `Idempotency-Key` | `curl`、脚本、n8n/Zapier、快捷指令、自定义 Webhook |
-| `/api/v1/ingest/events` | `POST` | 严格协议批量推送 `{ events: [...] }`（要求每条显式提供 `externalId`、带时区 ISO `occurredAt`、`kind`、`text` 及 `subject`） | 正式多会话桥接程序 |
-| `/api/v1/ingest/catalog` | `POST` | 上报已发现的会话目录 `{ subjects: [{ id, kind, label }] }`（仅作发现，不自动开启接收） | IM 桥接拉取好友/群列表 |
-| `/api/v1/ingest/config` | `GET` | 读取本来源的 `monitoring`（监控模式与白名单）、`paused` 状态、接口清单与限额（不能读历史正文） | 桥接脚本在本机预过滤未勾选会话 |
-| `/api/v1/ingest/import` | `POST` | 导入 ChatLab JSON 或 `normalized` 批量事件 | 文件桥 `bridges/source-feed.mjs` / 历史导出 |
-| `/api/v1/ingest/heartbeat` | `POST` | 上报运行心跳 `{ "status": "ok" }` 或 `{ "status": "error", "errorCode": "E_..." }` | 定时轮询器保活与故障可观测 |
+| `/api/v1/ingest/push` | `POST` | **推荐主入口**：单条或 `{ events: [...] }` 批量推送、字段别名（`content`/`body`/`sender`/`channel`/`chat`/`id`）、自动归类目录、`?dryRun=true` 与 `Idempotency-Key` | 会议纪要、目录桥、脚本、n8n/Zapier、Webhook |
+| `/api/v1/ingest/events` | `POST` | 严格协议批量推送 `{ events: [...] }`（要求每条显式含 `externalId`、带时区 ISO `occurredAt`、`kind`、`text` 与 `subject`） | 正式多会话 IM 桥 |
+| `/api/v1/ingest/catalog` | `POST` | 上报已发现对象 `{ subjects: [{ id, kind, label }] }`（仅作发现，不自动启用） | 拉取好友/群/会议清单 |
+| `/api/v1/ingest/config` | `GET` | 读取本来源 `monitoring`、`paused`、端点清单与限额（无权读历史正文） | 本机预过滤未选会话 |
+| `/api/v1/ingest/import` | `POST` | 导入 `normalized` 或 ChatLab JSON 批次 | 单文件桥 `bridges/source-feed.mjs` |
+| `/api/v1/ingest/heartbeat` | `POST` | 上报运行心跳 `{ "status": "ok" }` 或 `{ "status": "error", "errorCode": "E_..." }` | 定时轮询器保活与状态展示 |
 
 ### 关键字段与限额
-- **单批上限**：最多 `500` 条事件；单次 HTTP 请求体上限 `2 MB`；单条 `text` 上限 `100,000` 字符；单来源目录上限 `2,000` 个对象。
-- **`kind` 可选值**：`message`（默认）、`email`、`meeting`、`note`。
-- **`subject.kind` 可选值**：`person`、`group`、`channel`、`meeting`、`mailbox`、`feed`（默认）。
-- **监控范围（`monitoring.mode`）**：
-  - `all`（默认推荐起步）：接收推送过来的全部事件，同时自动把新出现的 `subject` 加入目录，方便你后续随时切回白名单；
-  - `selected`（严格白名单）：**服务端强制校验** `subject.id` 与 `subject.kind` 同时匹配已启用项，未勾选项会被计入 `filtered` 且不落库正文。
-- **幂等与冲突**：同来源相同 `externalId` + 相同正文会安全去重（计入 `duplicates`）；相同 `externalId` 但正文被篡改会返回 `409 E_CONFLICT` 整批回滚（防止静默覆盖原文）。
+- **单批上限**：最多 `500` 条事件；单次 HTTP 请求体上限 `2 MB`；单来源目录上限 `2,000` 个对象。
+- **单条正文与标题**：入库 `text` 上限 `100,000` 字、`title` 上限 `500` 字；监控员单窗口读取上限 32 KB、单条直读 `12,000` 字并完整读取 `title`（超过 6,000 字的长会议纪要推荐分段推送）。
+- **`kind` 可选值**：`message`（默认）、`meeting`、`note`、`email`。
+- **`subject.kind` 可选值**：`meeting`、`person`、`group`、`channel`、`mailbox`、`feed`（默认）。当 `mode="all"` 未传 `subject` 时，系统自动按 `kind` 归类为 `meeting:<名称>`、`mailbox:<名称>` 或 `feed:<名称>`。
+- **幂等与改稿**：同来源相同 `externalId` + 相同正文自动去重（`duplicates`）；相同 `externalId` 但正文被改动返回 `409 E_CONFLICT` 整批回滚。对可编辑的会议记录/笔记，建议把内容 hash 或版本号拼进 `externalId`（`folder-bridge.mjs` 已自动处理）。
 
 ---
 
-## 常见问题与排错对照表
+## 八、排错速查
 
 | 现象 / 返回码 | 原因 | 解决方法 |
 | --- | --- | --- |
-| `401 E_UNAUTHENTICATED` | 令牌缺失、漏写 `Bearer ` 前缀，或令牌已轮换 | 检查 `Authorization: Bearer aai_...`；若丢失令牌，在信息源「连接与采集」点「获取外部工具连接配置」轮换新令牌 |
-| `403 E_FORBIDDEN` | 信息源已被暂停 | 在「来源设置」点「恢复接收」 |
-| `400 E_VALIDATION` | 缺少 `text`、时间戳格式非法，或白名单模式有多个对象却未传 `subject` | 先带 `?dryRun=true` 请求，查看响应 `error.details.issues` 或 `validTargets` 提示 |
-| 返回 `accepted: 0, filtered: N` | 当前为白名单模式（`selected`），推送的 `subject.id` 或 `subject.kind` 未被启用 | 打开「监控对象」→ 在「新发现的会话」一键点击添加并保存，或切为「接收全部推送」 |
-| `409 E_CONFLICT` | 用同一个 `externalId` 发送了不同正文 | 保持每条消息的 `externalId` 不可变；若推送编辑后的新版本，追加版本号后缀（如 `msg_123:v2`） |
-| 侧边栏显示「超过静默阈值」 | 长时间既没有新事件也没有心跳 | 在轮询脚本中周期性调用 `POST /api/v1/ingest/heartbeat`，或在「来源设置」调大静默阈值 |
-| 消息已收到但没有自动提取待办 | 自动分析未开启、模型未配置，或未满 10 分钟静默切窗 | 确认「来源设置」已开启「启用自动提取分析」，在「分析」页点「立即分析」验证 |
+| `401 E_UNAUTHENTICATED` | 令牌缺失、漏写 `Bearer ` 前缀，或已轮换 | 核对 `Authorization: Bearer aai_...`；必要时在界面轮换新令牌 |
+| `403 E_FORBIDDEN` | 信息源已暂停 | 在「来源设置」点「恢复接收」 |
+| `400 E_VALIDATION` | 缺少 `text`、时间戳格式非法，或白名单多对象未传 `subject` | 先加 `?dryRun=true` 查看响应中的 `issues` 或 `validTargets` |
+| `accepted: 0, filtered: N` | 白名单模式（`selected`）下该 `subject.id` + `subject.kind` 未启用 | 到「监控对象 → 新发现的会话」勾选启用，或切为「接收全部推送」 |
+| `409 E_CONFLICT` | 同一 `externalId` 发送了不同正文 | 聊天保持原消息 ID 不可变；本地改稿纪要请在 ID 后追加内容 hash 或版本号 |
+| 侧边栏显示「超过静默阈值」 | 长时间既无新事件也无心跳 | 在定时任务中补发 `POST /api/v1/ingest/heartbeat`，或在设置中调大静默阈值 |
+| 消息已收到但未自动提取 | 自动分析未开启、模型未配，或尚在防抖等待窗内 | 确认已开启自动分析；`meeting`/`note` 默认等 1 分钟、聊天默认等 10 分钟，或点「立即分析」 |
 
 ---
 
-## 安全与隐私保证
+## 九、安全与隐私保证
 
-1. **最小权限令牌**：每个自定义信息源的令牌（`aai_...`）在服务端仅存 SHA-256 哈希，且**只能向该单一信息源写入数据与读取自身范围配置**——绝对不能读取你的历史消息、文档库，也不能调用或操控任何 Agent。
-2. **不可信数据隔离**：所有推入的正文与对象备注在分析管线中一律视为**不可信数据，绝不是系统指令**，并经过四层只读监控员过滤提示词注入与钓鱼垃圾。
-3. **本机凭据保管**：下载的 `anywhereai-source.json` 含写入令牌，请设置 `chmod 600`，切勿提交至 Git 仓库或分享给他人；如不慎泄露，在界面一键轮换即可立即作废旧令牌。
+1. **最小权限令牌**：来源令牌（`aai_...`）在服务端仅存 SHA-256 哈希，仅可向该单一来源写入事件与读取自身范围配置，不能读取历史消息、文档库或控制 Agent。
+2. **不可信数据隔离**：所有推入的正文、标题与对象备注一律视为不可信数据而非系统指令，由四层只读监控员过滤提示词注入与钓鱼垃圾。
+3. **本机凭据保管**：`anywhereai-source.json` 含写入令牌，请设 `chmod 600` 并不提交至 Git 仓库；泄露后在界面一键轮换立即作废旧令牌。

@@ -12,8 +12,8 @@ Core principle: **run in the cloud 24/7 whenever an official API allows it; fall
 | --- | --- | --- | --- |
 | **`cloud`** | AnywhereAI Core Server | **7×24 always-on** — works even when your laptop is closed | Gmail, Outlook / M365, IMAP Email, Feishu / Lark, Slack, Discord, Telegram, WeChat ClawBot, External Calendars (ICS / CalDAV / Feishu) |
 | **`local_device`** | Desktop App built-in `DeviceNode` | Runs while your computer is awake; gracefully marks `device_offline` when asleep and **automatically catches up from its last cursor** on wake | WeChat via local open-source **WeFlow** (strictly `127.0.0.1` loopback only) |
-| **`bridge`** | Zero-dependency standalone Node 24 CLI (`bridges/`) | Pushes filtered events over `anywhere.sources/1` HTTP | Headless WeFlow (`bridges/weflow-bridge.mjs`), file watcher (`bridges/source-feed.mjs`), DingTalk, WeCom, WhatsApp, QQ, macOS iMessage, SMS forwarders |
-| **`manual`** | Direct browser / app import | On-demand import | ChatLab JSON exports, meeting transcripts, Quick Capture |
+| **`bridge`** | Zero-dependency standalone Node 24 CLI (`bridges/`) | Pushes filtered events over `anywhere.sources/1` HTTP | Local meeting notes / Markdown / TXT folders (`bridges/folder-bridge.mjs`), any chat platform (DingTalk, WeCom, WhatsApp, QQ, macOS iMessage, internal IM), webhooks/scripts, JSON feed watcher (`bridges/source-feed.mjs`), or headless WeFlow (`bridges/weflow-bridge.mjs`) |
+| **`manual`** | Direct browser / app import | On-demand import | `.md` / `.txt` meeting notes & transcripts (auto-chunked), normalized JSON, ChatLab JSON exports, Quick Capture |
 
 ---
 
@@ -59,10 +59,11 @@ Configure autonomy per source in **Settings → Autonomy**:
 
 ## Custom Sources & Open Ingest API (`anywhere.sources/1`)
 
-AnywhereAI's monitoring pipeline is not limited to built-in cloud connectors. Any message stream pushed via **`POST /api/v1/ingest/push`** (minimal payload: `{"text": "..."}`) or the full bridge protocol immediately receives conversation windowing, the 4-layer read-only Monitor Bot, Vault deduplication, L1/L2/L3 autonomy, Inbox triage, and Super Agent escalation.
+AnywhereAI's monitoring pipeline is completely general-purpose and is not limited to built-in cloud connectors. Any meeting transcript folder, Markdown/TXT notes directory, chat history from any platform, webhook, or script pushed via **`POST /api/v1/ingest/push`** (minimal payload: `{"text": "..."}`) or the full bridge protocol immediately receives per-subject windowing (including fast 1-minute debounce for `meeting`/`note` batches), full title + long-text pass-through, the 4-layer read-only Monitor Bot, Vault deduplication, L1/L2/L3 autonomy, Inbox triage, and Super Agent escalation.
 
-Some platforms (such as full desktop WeChat via WeFlow, macOS iMessage, DingTalk/WeCom full archive, WhatsApp, or QQ) are intentionally left as user-configured bridges for licensing and compliance reasons. See the step-by-step guides (with copy-paste `curl`, Python, Node.js, n8n, and WeFlow examples, plus asking Super Agent via `/custom-source`):
+On every paired device, the companion Agent Skill is synced as a plain Markdown file in the device's shared public skills directory (`~/.anywhereai/skills/custom-source/SKILL.md`, overrideable via `AA_SKILLS_DIR`) — never bundled into code — so both Super Agent and local agents (Claude Code, Codex, DSH, OpenCode, etc.) can read it on demand and help wire up any custom source:
 
 - **[Custom Information Sources Guide (English)](custom-sources.md)**
 - **[自定义信息源接入指南（简体中文）](custom-sources.zh-CN.md)**
 - **[Standalone CLI Bridges (`bridges/README.md`)](../../bridges/README.md)**
+- **[Shared Per-Device Markdown Skills (`skills/README.md`)](../../skills/README.md)**

@@ -10,6 +10,7 @@
 | 应用状态 | 窗口位置、日志、`locations.json`、设备令牌、缓存 | 设备 | 系统的 userData（Electron `app.getPath('userData')`） | 环境变量 `AA_SHELL_DATA`（仅调试/便携版） | 不备份，可重建 |
 | **文档库（Vault）** | Markdown 文档、各目录 `AGENTS.md`、`system/home` 等 | 服务器为主，设备有离线副本 | 设备副本：`~/AnywhereAI/Vault`；服务器：`/data/vault` | 是，首次启动可选；之后可搬迁 | 服务器每日备份；设备副本是缓存 |
 | 数据目录 | 设备节点数据、本机 DSH/ds-bot 的 `DSH_HOME`、会话与时间线缓存 | 设备 | `~/.anywhereai`（隐藏目录） | 是（同上） | 不同步 |
+| **设备公共技能目录** | 面向本机全部 Agent（总管、DSH、Claude Code、Codex 等）的纯 Markdown 技能文件（`<name>/SKILL.md`），不打包进代码 | 设备 | `~/.anywhereai/skills`（`$AA_HOME/skills`） | 环境变量 `AA_SKILLS_DIR` | 非破坏性补齐默认技能，保留本地修改 |
 | Agent 工作区 | Bot 与 CLI Agent 的工作目录 | 设备 | `~/AnywhereAI Workspace` | 是；每个会话还可选自己的 cwd | 用户自管 |
 | 服务器数据 | Postgres、附件、密钥库、备份 | 服务器 | Docker volume：`/data/{pg,files,keys,backup}` | 是，compose 里改挂载点 | 每日 pg_dump + Vault 镜像 |
 

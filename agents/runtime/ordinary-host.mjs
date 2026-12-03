@@ -16,6 +16,7 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
+import { resolveSharedSkillsDir, syncSharedSkills } from './builtin-skills.mjs'
 import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
 import { askDshSideQuestion } from './host-side-ask.mjs'
 import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
@@ -87,6 +88,10 @@ try {
     providerPlugin,
   ]),{mode:0o600})
   stage='run-profile'
+  syncSharedSkills({
+    sharedSkillsDir: resolveSharedSkillsDir(process.env),
+    dshHome: process.env.DSH_HOME || (process.env.AA_HOME ? join(process.env.AA_HOME, 'dsh') : undefined),
+  })
   const ripgrepStatus=ensureRipgrepSupport({anchorPath:ANCHOR})
   app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
   const {ctx}=app,controller=ctx.get('sessionController')

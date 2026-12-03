@@ -989,6 +989,17 @@ CENV
       upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
     fi
 
+    # Seed plain Markdown skills into the server's shared skills directory without overwriting local edits.
+    if [ -d "$ROOT/skills" ]; then
+      install -d -m 750 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/skills"
+      for skill_src in "$ROOT"/skills/*; do
+        [ -e "$skill_src" ] || continue
+        skill_name="$(basename "$skill_src")"
+        [ -e "$CHIEF_HOME/skills/$skill_name" ] || cp -a "$skill_src" "$CHIEF_HOME/skills/$skill_name"
+      done
+      chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME/skills"
+    fi
+
     if [ "$SERVICE_MANAGER" = "systemd" ]; then
       cat > "$CHIEF_UNIT" <<CUNIT
 [Unit]

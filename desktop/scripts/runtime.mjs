@@ -43,6 +43,10 @@ for (const [name, rel] of [
       recursive: true,
     });
 }
+rmSync(join(root, "skills"), { recursive: true, force: true });
+if (existsSync(join(platform, "skills"))) {
+  cpSync(join(platform, "skills"), join(root, "skills"), { recursive: true });
+}
 cpSync(join(desktop, "runtime-package.json"), join(root, "package.json"));
 const lock = join(desktop, "runtime-package-lock.json");
 const runNpm = (args, cwd) => {

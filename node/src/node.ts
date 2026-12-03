@@ -61,6 +61,7 @@ import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { TerminalRegistry } from './terminal.ts'
 import { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
 import { LocalSourceManager } from './sources/manager.ts'
+import { ensureSharedSkillsDir, resolveSharedSkillsDir } from './skills.ts'
 import { probeStdioMcpServer } from './mcp.ts'
 import { readLocalFileChunk, resolveDeviceFilePath, statLocalFile } from './file-access.ts'
 
@@ -451,6 +452,7 @@ export class DeviceNode {
   readonly terminals: TerminalController
   readonly ownership: ProviderOwnershipJournal
   readonly localSources: LocalSourceManager
+  readonly sharedSkillsDir: string
   readonly attachments: AttachmentCache
   private readonly sessionsFile: string
   private readonly workspaceFile: string
@@ -519,6 +521,10 @@ export class DeviceNode {
         this.link.notify('core.outbox.drained', { sessionIds: sessionIds.slice(0, 500), at: Date.now() })
       },
     })
+    this.sharedSkillsDir = resolveSharedSkillsDir(o.locations, process.env)
+    if (!o.remoteFs) {
+      ensureSharedSkillsDir({ skillsDir: this.sharedSkillsDir })
+    }
     this.localSources = new LocalSourceManager({
       push: (params) => this.link.request('core.source.push', params),
       isOnline: () => this.link.state() === 'online',

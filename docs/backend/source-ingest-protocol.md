@@ -1,6 +1,6 @@
 # 信息源接入协议 v1
 
-日期：2026-11-22。自写协议，复用现有 HTTPS/JSON/Core 身份与去重机制；不引入另一套服务器或第三方提取软件。
+日期：2026-11-22（2026-12-03 增补：极简 `POST /api/v1/ingest/push`、通用目录桥 `bridges/folder-bridge.mjs`、按对象独立分窗与长会议纪要读取）。自写协议，复用现有 HTTPS/JSON/Core 身份与去重机制；不引入另一套服务器或第三方提取软件。面向用户的完整通用接入实战手册见 [`docs/guide/custom-sources.zh-CN.md`](../guide/custom-sources.zh-CN.md)。
 
 ## 用户配置流程
 
@@ -46,6 +46,7 @@ AA_SOURCE_CONFIG_FILE=<CONFIG_JSON> node bridges/source-feed.mjs <EXPORT_JSON> -
 | GET `/api/v1/sources/:id/catalog` | client read | 返回这个来源已发现的目录 `{subjects}`；发现不等于允许摄入 |
 | GET `/api/v1/ingest/config` | source token | 仅自己来源的 `{protocolVersion:"1",sourceId,connectionMode,monitoring,paused}`；不能读正文、其他来源或模型凭据 |
 | POST `/api/v1/ingest/catalog` | source token | `{subjects:[...]}`，有界目录元数据，不自动启用目标 |
+| POST `/api/v1/ingest/push` | source token | 推荐通用入口：单条或 `{events:[...]}` 批量推送（支持别名、自动归类 `meeting:`/`mailbox:`/`feed:`、`?dryRun=true`、`Idempotency-Key` 与自动目录发现） |
 | POST `/api/v1/ingest/events` | source token | 统一事件批次，严格范围校验 |
 | POST `/api/v1/ingest/import` | source token | ChatLab/统一事件导入；回执 accepted/duplicates/filtered |
 | POST `/api/v1/ingest/heartbeat` | source token | 桥的 ok/error 心跳，与最近消息时间分开 |

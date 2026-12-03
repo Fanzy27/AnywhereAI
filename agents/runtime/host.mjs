@@ -20,7 +20,7 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
-import { syncBuiltinSkills } from './builtin-skills.mjs'
+import { resolveSharedSkillsDir, syncSharedSkills } from './builtin-skills.mjs'
 import { mapDshCommandErrorCode, sendPromptWithAttachments } from './host-attachments.mjs'
 import { askDshSideQuestion } from './host-side-ask.mjs'
 import { createHostMcpSyncController } from './mcp-sync.mjs'
@@ -105,7 +105,10 @@ if (role === 'agent') {
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
-  syncBuiltinSkills({ dshHome: process.env.DSH_HOME || (process.env.AA_HOME ? join(process.env.AA_HOME, 'dsh') : undefined) })
+  syncSharedSkills({
+    sharedSkillsDir: resolveSharedSkillsDir(process.env),
+    dshHome: process.env.DSH_HOME || (process.env.AA_HOME ? join(process.env.AA_HOME, 'dsh') : undefined),
+  })
   const ripgrepStatus=ensureRipgrepSupport({anchorPath:ANCHOR})
   const app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
   runningApp=app

@@ -1,245 +1,194 @@
-# Custom Information Sources Guide (Webhook · External Bridges · WeFlow)
+# Universal Custom Information Sources Guide (Meetings, Multi-Platform Chats, Local Folders & Webhooks)
 
 > **English** · [简体中文](custom-sources.zh-CN.md)
 
 ---
 
-## High Capability Ceiling, Clear Compliance Boundary
+## 1. Built for Any Data Source—Not Any Single App
 
-When you first open **Sources** in AnywhereAI, you see built-in connectors for Gmail, Outlook, Feishu / Lark, Slack, Discord, Telegram, and WeChat ClawBot. It's easy to assume anything outside that list cannot be monitored.
+AnywhereAI completely decouples **data collection** from **AI monitoring and triage**. Built-in connectors (Gmail, Outlook, Feishu, Slack, Discord, Telegram, WeChat ClawBot) are just ready-made cloud collectors. **Any text you feed into the open ingest API—your own meeting transcripts, local Markdown notes, chats from other platforms, RSS feeds, or internal alerts—receives the exact same full AI monitoring pipeline**:
 
-**In reality, AnywhereAI's information-source monitoring pipeline has a very high ceiling.**
+- **Strict per-subject windowing**: Each chat, contact, or meeting gets its own isolated window and watermark (never cross-contaminating or skipping pending events). Chat threads close after 10 minutes idle or 50 messages; **meeting transcripts (`meeting`) and standalone notes (`note`) close after a fast 1-minute debounce** while keeping multi-chunk uploads grouped in one window.
+- **Full titles & long-document reading**: Events accept up to 100,000 characters and a 500-char `title`. The Monitor Bot reads up to 32 KB per window (up to 12,000 chars per event) with full `title` passthrough. For very long transcripts (> 6,000 chars), split into chunks in one batch so zero context is truncated.
+- **4-layer read-only Monitor Bot + Vault awareness**: Automatically cross-checks `memory.md`, active projects, people docs, and open todos to filter noise and deduplicate, honoring per-subject natural-language `note` instructions.
+- **Tri-routing + L1/L2/L3 autonomy**: Pure facts (`doc_patch`), static reminders (`todo`), and actionable items (`task`, waking Chief **Anywhere**) all pass through 5-layer `commit()` validation with one-click undo.
 
-AnywhereAI deliberately decouples **data ingestion** from **AI monitoring and extraction**. **Any message, chat log, notification, transcript, or alert pushed through one standard HTTP endpoint immediately unlocks the exact same first-class AI pipeline as built-in cloud connectors:**
+### Common Use Cases
 
-- **Conversation-level windowing**: messages are grouped into coherent windows (10 minutes of quiet, 50 messages, or meeting end) rather than processed one isolated line at a time.
-- **4-layer read-only Monitor Bot with Vault awareness**: checks incoming windows against your `memory.md`, project docs, people notes, and open to-dos to filter chatter and duplicates.
-- **Per-target extraction preferences (`note`)**: attach plain-language guidance to each group, contact, or feed (e.g., *"Track deadlines, deliverables, and @mentions only; ignore casual chat"*).
-- **3-way triage & graduated autonomy (L1 / L2 / L3)**: safe notes, to-dos, and calendar entries flow through Core's 5-layer `commit()` validator with one-click Undo; actionable work wakes your Super Agent **Anywhere** to handle directly or draft an Inbox Proposal.
-
-### Why aren't some platforms (such as WeChat / WeFlow) bundled out of the box?
-
-Not because the platform lacks the capability — purely because of **compliance, open-source licensing, and third-party terms of service**:
-
-| Platform / Feed | Why AnywhereAI does not bundle it | How you can self-configure it |
+| Use Case | Typical Data | Recommended Path |
 | --- | --- | --- |
-| **WeChat full DMs & groups (WeFlow)** | WeChat has no official personal chat-history API. The open-source tool [WeFlow](https://github.com/hicccc77/WeFlow) uses **CC BY-NC-SA 4.0 (Non-Commercial)** and requires user-supplied local components. AnywhereAI never embeds WeChat decryption code. | Install WeFlow independently on the computer running WeChat, enable its local loopback API (`127.0.0.1:5031`), and connect via AnywhereAI Desktop's built-in Local Sync or the standalone CLI bridge `bridges/weflow-bridge.mjs`. |
-| **macOS iMessage** | `~/Library/Messages/chat.db` is protected by macOS TCC and requires explicit Full Disk Access granted by you on your own Mac. | Run a small local script on your Mac that pushes new messages to `POST /api/v1/ingest/push`. |
-| **DingTalk / WeCom full group history** | Standard bots only see `@mention` messages; full history requires enterprise Session Archive authorization. | Forward events from your authorized enterprise webhook/archive worker to `/api/v1/ingest/push`. |
-| **WhatsApp / QQ** | WhatsApp is E2EE; QQ uses official bots or community OneBot v11 bridges. | Forward via WhatsApp Cloud API, self-hosted `mautrix-whatsapp`, or an OneBot v11 bridge. |
-| **n8n / Zapier / Internal Tools / RSS / Alerts** | Every team has unique internal tickets, CI alerts, research feeds, or SMS forwarders. | Point a single HTTP POST step at `/api/v1/ingest/push` — live in 30 seconds. |
+| **Saved meeting notes / transcripts / local notes** | `.md` / `.txt` / `.json` from Zoom, Otter, Granola, Feishu Minutes, Tencent Meeting, Whisper, Obsidian | Upload `.md`/`.txt` directly in the UI, or run the zero-dependency `bridges/folder-bridge.mjs` watcher |
+| **Any other chat platform** | DingTalk, WeCom, iMessage, QQ, WhatsApp, internal IM, personal WeChat (WeFlow) | Forward via bot webhooks, open-source bridges, or local scripts to `POST /api/v1/ingest/push` |
+| **Automation & arbitrary feeds** | n8n, Zapier, Make, Apple Shortcuts, GitHub/Jira webhooks, RSS, arXiv, alerts | One HTTP POST step to `/api/v1/ingest/push`—minimum payload is `{"text":"..."}` |
 
-> **Compliance notice**: Only ingest data you are lawfully authorized to access and process. When using independent third-party tools such as WeFlow, review their license, platform terms, and participant privacy obligations yourself.
+> **Compliance boundary**: For platforms without official APIs or governed by non-commercial licenses / OS privacy controls (e.g. personal WeChat, macOS iMessage `chat.db`, enterprise full chat archives), AnywhereAI **never bundles decryption or access-bypass code**. Connect only data you are authorized to access via the standard open ingest API.
 
 ---
 
-## Zero-Friction Option: Ask Super Agent (Anywhere) to Configure It
+## 2. Easiest Option: Let Any Agent Configure It Using the Shared Markdown Skill
 
-AnywhereAI ships a built-in **`custom-source`** skill for your Super Agent. Simply ask Anywhere in chat — for example:
+AnywhereAI stores its Agent skills as **plain Markdown files in each device's shared public directory** (never bundled into JS code):
 
-- *"Help me set up a custom information source for my DingTalk / WeCom alerts."*
-- *"Help me connect WeFlow on my Mac via the standalone CLI bridge."*
-- *"Create a custom source for my daily arXiv digest script and test the connection."*
-- Or type `/custom-source` in the chat composer.
+- **Per-device shared location**: `~/.anywhereai/skills/custom-source/SKILL.md` (`$AA_HOME/skills/custom-source/SKILL.md`, overrideable via `AA_SKILLS_DIR`)
+- **Repository template**: [`skills/custom-source/SKILL.md`](../../skills/custom-source/SKILL.md)
 
-Anywhere automatically loads the `custom-source` skill, calls `custom_source` to provision the source and scoped write-only token, verifies the pipeline with `test_push`, and (with your approval) can even dispatch a coding agent on your paired computer to scaffold and verify your local collector script.
+Chief (**Anywhere**) as well as any local agent on a paired computer (**Claude Code, Codex, DSH, OpenCode, Cursor**) can read this Markdown file on demand, and you can edit it or drop your own `<skill-name>/SKILL.md` files into `~/.anywhereai/skills/` without rebuilding code.
+
+Just ask Chief or a local device agent:
+- *"Use the `custom-source` skill to sync my meeting transcripts folder `~/Documents/Meetings` into AnywhereAI monitoring."*
+- *"Use the `custom-source` skill to create a custom source for our DingTalk alerts and verify a test push."*
+- *"Use the `custom-source` skill to write a Python script that pushes daily arXiv abstracts into AnywhereAI."*
 
 ---
 
-## 30-Second Quickstart: Push with One HTTP Request
+## 3. 30-Second Quick Start: One HTTP Request
 
-Best for `curl`, Python/Node scripts, n8n, Zapier, Make, Apple Shortcuts, or any custom webhook:
-
-### Step 1: Create a Custom Source in AnywhereAI
-1. Go to **Sources → Add source** and select **Generic Webhook / Bridge** under *More options*.
-2. Click **Next**. Keep **Accept all pushed messages & auto-discover categories (recommended)** checked (no need to invent subject IDs upfront — you can narrow to a strict whitelist anytime!) and keep **Automatically extract to-dos & highlights** enabled.
-3. Click **Finish setup**. The dialog immediately provides:
-   - Your push endpoint: `https://<your-hub>/api/v1/ingest/push`
-   - Your one-time scoped write-only token (`aai_...`)
-   - A ready-to-copy **`curl` command** and downloadable **`anywhereai-source.json`**.
-
-### Step 2: Send Your First Test Event
-
-Only `text` is strictly required! Replace `<your-hub>` and `<source-token>`:
+1. Open **Sources → Add source**, choose **Meeting Notes** (External Bridge) or **Generic Webhook / Bridge**;
+2. Keep **Accept all pushed messages & auto-discover categories** checked and finish setup to receive:
+   - Push URL: `https://<your-hub>/api/v1/ingest/push`
+   - Scoped one-time write token (`aai_...`)
+   - Copy-ready `curl` / Python / Node snippets and downloadable `anywhereai-source.json` (`chmod 600`).
+3. Send a test event (add `?dryRun=true` to validate without storing):
 
 ```bash
 curl -X POST "https://<your-hub>/api/v1/ingest/push" \
-  -H "Authorization: Bearer <source-token>" \
+  -H "Authorization: Bearer <YOUR_SOURCE_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{
-    "text": "Alex asked in the team group to send the Q4 review deck before Friday 15:00.",
-    "actor": "Alex",
-    "conversation": "Core Leadership"
+    "kind": "meeting",
+    "title": "Q4 Release Review",
+    "actor": "Meeting Notes",
+    "text": "Decisions: 1) Finish regression suite by Friday 15:00 (owner: Alex); 2) Roll out new monitor Monday."
   }'
 ```
 
-Example response:
+---
+
+## 4. Scenario 1: Local Meeting Notes & Markdown/TXT Folders
+
+### Option A: Direct UI Upload (`.md`, `.txt`, `.json`)
+Under **Sources → Add source → Meeting Notes → File / Transcript Import** (or inside an existing source's **Import** panel), pick any `.md`, `.markdown`, `.txt`, or `.json` file. AnywhereAI extracts the YAML `title` or first `# Heading` and automatically chunks long transcripts into ≤ 6,000-char parts.
+
+### Option B: Continuous Local Folder Watcher (`bridges/folder-bridge.mjs`)
+Keep all meeting transcripts or notes in a folder (e.g. `~/Documents/Meetings`) and sync new or edited files automatically using zero-dependency Node 24+:
+
+```bash
+# 1) One-shot verification
+AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+  node bridges/folder-bridge.mjs \
+  --path ~/Documents/Meetings \
+  --kind meeting \
+  --subject-kind meeting \
+  --group-by file \
+  --state ~/.anywhereai-meetings-state.json \
+  --once
+
+# 2) Continuous watch (remove --once; checks every 30s by default)
+AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+  node bridges/folder-bridge.mjs \
+  --path ~/Documents/Meetings \
+  --kind meeting \
+  --subject-kind meeting \
+  --group-by file \
+  --interval 30 \
+  --state ~/.anywhereai-meetings-state.json
+```
+
+Built-in conveniences in `folder-bridge.mjs`:
+- **Auto-chunking long transcripts** along Markdown headings and paragraph breaks (≤ 6,000 chars per event, tunable via `--chunk-chars`) so Monitor Bot reads the whole meeting without truncation.
+- **Edit-safe versioning**: Computes a SHA-256 content hash per file (`file:<relPath>:<hash12>:p<n>`), skipping unchanged files and cleanly ingesting revised notes without hitting `409 E_CONFLICT`.
+- **Multi-format**: Handles `.md`, `.markdown`, `.txt`, plus normalized & ChatLab `.json` exports, with `--group-by file|folder|single`.
+
+---
+
+## 5. Scenario 2: Any Chat Platform
+
+Map messages from any chat system into `POST /api/v1/ingest/push` (or strict `POST /api/v1/ingest/events`):
 
 ```json
 {
-  "ok": true,
-  "accepted": 1,
-  "duplicates": 0,
-  "filtered": 0,
-  "sourceId": "src_xxxxxxxxxxxx",
-  "receivedAt": 1764720000000,
-  "eventIds": ["push_9c1a..."],
-  "discoveredSubjects": 1
+  "externalId": "<platform>:<chatId>:<messageId>",
+  "occurredAt": "2026-12-03T10:30:00+08:00",
+  "kind": "message",
+  "actor": "Sender Name",
+  "conversation": "Team Channel",
+  "text": "Message body",
+  "subject": {
+    "id": "<platform>:<group|person>:<stableChatId>",
+    "kind": "group",
+    "label": "Team Channel"
+  }
 }
 ```
 
-Open **Received records** to verify arrival; after 10 minutes of quiet (or click **Analyze now** under **Analysis**), the Monitor Bot will evaluate it against your Vault and create candidates!
-
-> **Want to validate payload & scope without saving anything?** Append `?dryRun=true` (or include `"dryRun": true` in JSON).
-
----
+- **DingTalk / WeCom**: Forward enterprise bot or archive callbacks directly to `/api/v1/ingest/push`.
+- **macOS iMessage**: Run a local read-only script on your Mac (after granting Full Disk Access) polling `~/Library/Messages/chat.db` by `ROWID`.
+- **WhatsApp / QQ**: Forward via WhatsApp Cloud API, `mautrix-whatsapp`, or OneBot v11.
+- **Multi-chat bridge loop**: `GET /api/v1/ingest/config` → `POST /api/v1/ingest/catalog` → locally filter unselected chats → `POST /api/v1/ingest/push` → `POST /api/v1/ingest/heartbeat`.
 
 <a id="weflow"></a>
 
-## Walkthrough 1: Desktop WeChat via WeFlow (Compliance-Boundary Example)
-
-### Path A: Computer running WeChat also runs AnywhereAI Desktop (Recommended)
-1. Independently install and configure [WeFlow](https://github.com/hicccc77/WeFlow) on the computer with desktop WeChat (review its **CC BY-NC-SA 4.0** non-commercial license and version compatibility).
-2. In WeFlow, open **Settings → API Service** and enable the local HTTP API (`http://127.0.0.1:5031`, loopback only). Copy the API token if authentication is enabled.
-3. In AnywhereAI, go to **Sources → Add source → WeChat → Sync desktop WeChat (WeFlow)**.
-4. Select that paired computer, click **Test connection** to auto-discover contacts and groups, enable only the chats you want monitored, and add optional extraction notes. When the computer sleeps, AnywhereAI marks it neutrally as *Device offline* and catches up automatically from the last cursor on wake.
-
-### Path B: Headless / Standalone CLI Bridge (`bridges/weflow-bridge.mjs`)
-For machines without AnywhereAI Desktop or custom polling workflows:
-
-1. Create a **Generic Webhook / Bridge** source in AnywhereAI (or ask Anywhere via `/custom-source` to create a `kind="wechat"` custom source) and download **`anywhereai-source.json`** (`chmod 600 anywhereai-source.json`).
-2. With Node 24+ (zero extra dependencies), run from `platform/`:
-
-```bash
-# Single verification pass (set WEFLOW_API_TOKEN=... if WeFlow auth is enabled)
-AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
-  node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --once
-```
-
-3. Discovered chats appear under **Sources → Monitoring targets → Newly discovered chats**. Narrow to a whitelist and add notes if desired, then run continuously with persistent cursors:
-
-```bash
-AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
-  node bridges/weflow-bridge.mjs \
-  --weflow-url http://127.0.0.1:5031 \
-  --interval 20 \
-  --state ~/.anywhereai-weflow-state.json
-```
+### Compliance Reference Example: Personal WeChat via WeFlow
+Personal WeChat has no official history API; open-source [WeFlow](https://github.com/hicccc77/WeFlow) is licensed under **CC BY-NC-SA 4.0 (non-commercial)** and its 5.0+ source requires user-supplied database components. AnywhereAI never bundles WeChat decryption code. If you independently run a working WeFlow instance on your WeChat computer with **Settings → API Service (`127.0.0.1:5031`) + API Token** enabled, you can connect via:
+1. **Desktop Local Sync**: **Sources → Add source → WeChat → WeFlow Local Sync** (pick the paired computer and enter the API Token);
+2. **Standalone CLI bridge**:
+   ```bash
+   AA_SOURCE_CONFIG_FILE=./anywhereai-source.json \
+   WEFLOW_API_TOKEN=<YOUR_WEFLOW_TOKEN> \
+     node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031 --state ~/.anywhereai-weflow.json
+   ```
 
 ---
 
-## Walkthrough 2: Python, Node.js, and n8n / Zapier
-
-### Python Example
+## 6. Scenario 3: Python, Node.js, n8n, Zapier & Shortcuts
 
 ```python
 import os, requests
 
-HUB_URL = os.environ["AA_HUB_URL"].rstrip("/")
-SOURCE_TOKEN = os.environ["AA_SOURCE_TOKEN"]
-
 resp = requests.post(
-    f"{HUB_URL}/api/v1/ingest/push",
-    headers={"Authorization": f"Bearer {SOURCE_TOKEN}"},
+    f"{os.environ['AA_HUB_URL'].rstrip('/')}/api/v1/ingest/push",
+    headers={"Authorization": f"Bearer {os.environ['AA_SOURCE_TOKEN']}"},
     json={
-        "externalId": "dingtalk:msg_987654321",
-        "occurredAt": "2026-12-03T10:30:00+08:00",
-        "kind": "message",
-        "actor": "Sam",
-        "conversation": "On-Call Ops",
-        "text": "Webhook retry latency spiked — please check gateway config before 14:00 today.",
-        "subject": {
-            "id": "dingtalk:group:ops-oncall",
-            "kind": "group",
-            "label": "On-Call Ops",
-        },
+        "externalId": "ops:alert:2026-12-03-01",
+        "kind": "note",
+        "title": "Gateway Retry Spike",
+        "actor": "Alertmanager",
+        "conversation": "Production Alerts",
+        "text": "Payment callback latency exceeded 2s; inspect gateway retry queue before 14:00.",
     },
     timeout=15,
 )
 resp.raise_for_status()
-print(resp.json())
 ```
 
-### Node.js 24+ Batch Push + Heartbeat (Zero Dependencies)
-
-```js
-const HUB_URL = process.env.AA_HUB_URL.replace(/\/+$/, '')
-const TOKEN = process.env.AA_SOURCE_TOKEN
-
-async function api(path, body) {
-  const res = await fetch(`${HUB_URL}${path}`, {
-    method: body ? 'POST' : 'GET',
-    headers: {
-      Authorization: `Bearer ${TOKEN}`,
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  })
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
-  return res.json()
-}
-
-await api('/api/v1/ingest/push', {
-  events: [
-    {
-      externalId: 'feed:rss:2026-12-03-01',
-      kind: 'note',
-      actor: 'arXiv cs.AI',
-      conversation: 'Daily Papers',
-      title: 'Memory-Augmented Agent Benchmarks',
-      text: 'Abstract: A benchmark for long-horizon personal assistants...',
-    },
-  ],
-})
-
-await api('/api/v1/ingest/heartbeat', { status: 'ok' })
-```
-
-### n8n / Zapier / Make / Apple Shortcuts
-- **Method**: `POST`
-- **URL**: `https://<your-hub>/api/v1/ingest/push`
-- **Headers**: `Authorization: Bearer <source-token>`, `Content-Type: application/json`
-- **JSON Body**: `{ "text": "...", "actor": "...", "conversation": "...", "externalId": "..." }`
+For n8n / Zapier / Make / Apple Shortcuts, configure one `POST https://<your-hub>/api/v1/ingest/push` action with `Authorization: Bearer <TOKEN>` and a JSON body containing at least `text` (plus optional `title`, `kind`, `actor`, `conversation`, `externalId`).
 
 ---
 
-## Full Ingest API Reference (`anywhere.sources/1`)
+## 7. Open Ingest Protocol Reference (`anywhere.sources/1`)
 
-All `/api/v1/ingest/*` routes authenticate via `Authorization: Bearer <SOURCE_TOKEN>` (HTTPS required off-loopback; never place tokens in URLs).
+All `/api/v1/ingest/*` endpoints require `Authorization: Bearer <SOURCE_TOKEN>` over HTTPS (loopback HTTP allowed for `127.0.0.1` / `localhost` / `[::1]`; never put tokens in URLs).
 
-| Endpoint | Method | Purpose | Best For |
-| --- | --- | --- | --- |
-| `/api/v1/ingest/push` | `POST` | **Ergonomic single or batch push (recommended)**. Accepts single object or `{ events: [...] }`, defaults `kind`/`occurredAt`/`externalId`/`subject`, auto-discovers catalog, supports `?dryRun=true` and `Idempotency-Key`. | `curl`, scripts, n8n/Zapier, Shortcuts, webhooks |
-| `/api/v1/ingest/events` | `POST` | Strict protocol batch `{ events: [...] }` requiring explicit `externalId`, ISO offset `occurredAt`, `kind`, `text`, and `subject`. | Formal multi-chat bridges |
-| `/api/v1/ingest/catalog` | `POST` | Publish discovered directory `{ subjects: [{ id, kind, label }] }` without auto-enabling targets. | IM bridges listing contacts/groups |
-| `/api/v1/ingest/config` | `GET` | Read own `monitoring` scope, `paused` state, endpoints, and limits (never exposes stored message bodies). | Client-side pre-filtering in bridges |
-| `/api/v1/ingest/import` | `POST` | Import ChatLab JSON or normalized batches. | `bridges/source-feed.mjs` / file exports |
-| `/api/v1/ingest/heartbeat` | `POST` | Report `{ "status": "ok" }` or `{ "status": "error", "errorCode": "E_..." }`. | Keepalive & health observability |
-
-### Limits & Semantics
-- **Limits**: up to `500` events/batch, `2 MB` HTTP body, `100,000` chars/event `text`, `2,000` catalog subjects per source.
-- **`kind`**: `message` (default), `email`, `meeting`, `note`.
-- **`subject.kind`**: `person`, `group`, `channel`, `meeting`, `mailbox`, `feed` (default).
-- **Monitoring mode**: `all` accepts all pushed events and auto-registers discovered subjects in the catalog; `selected` enforces a strict server-side whitelist on both `subject.id` and `subject.kind` (unselected items return in `filtered` without storing bodies).
-- **Idempotency**: identical `(source, externalId)` + identical payload counts as `duplicates`; same `externalId` with modified content returns `409 E_CONFLICT` and rolls back the batch.
-
----
-
-## Troubleshooting
-
-| Symptom / Status | Likely Cause | Fix |
+| Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `401 E_UNAUTHENTICATED` | Missing/invalid token, missing `Bearer ` prefix, or rotated token | Verify `Authorization: Bearer aai_...`, or rotate in **Sources → Connection & placement** |
-| `403 E_FORBIDDEN` | Source is paused | Click **Resume reception** under **Source settings** |
-| `400 E_VALIDATION` | Missing `text`, invalid `occurredAt`, or omitted `subject` with multiple active whitelist targets | Re-run with `?dryRun=true` and inspect `error.details.issues` / `validTargets` |
-| `accepted: 0, filtered: N` | Source is in `selected` whitelist mode and `subject.id`/`kind` is not enabled | Add the newly discovered item under **Monitoring targets**, or switch to accept-all mode |
-| `409 E_CONFLICT` | Same `externalId` reused with modified content | Keep `externalId` immutable; append a version suffix (e.g. `:v2`) for edited versions |
-| Status shows *Silence threshold exceeded* | No events or heartbeats within threshold | Periodically send `POST /api/v1/ingest/heartbeat` (`{"status":"ok"}`) or raise the silence threshold |
+| `/api/v1/ingest/push` | `POST` | Primary endpoint: single or `{ events: [...] }` batch (≤500), field aliases (`content`/`body`/`sender`/`channel`/`chat`/`id`), auto-catalog discovery, `?dryRun=true`, `Idempotency-Key` |
+| `/api/v1/ingest/events` | `POST` | Strict protocol batch ingest (`externalId`, timezone ISO `occurredAt`, `kind`, `text`, `subject`) |
+| `/api/v1/ingest/catalog` | `POST` | Report discovered subjects `{ subjects: [...] }` (up to 2,000; never auto-enables monitoring) |
+| `/api/v1/ingest/config` | `GET` | Read `monitoring`, `paused`, endpoints, and limits (cannot read stored content) |
+| `/api/v1/ingest/import` | `POST` | Import `normalized` or ChatLab JSON batches |
+| `/api/v1/ingest/heartbeat` | `POST` | Report keepalive `{ "status": "ok" }` or `{ "status": "error", "errorCode": "E_..." }` |
+
+**Limits & defaults**: ≤ 500 events/batch · ≤ 2 MB HTTP body · ≤ 100,000 chars stored per event (`12,000` chars direct monitor read + full `title`; chunk long transcripts to ≤ 6,000 chars) · `kind`: `message` | `meeting` | `note` | `email` · `subject.kind`: `meeting` | `person` | `group` | `channel` | `mailbox` | `feed`.
 
 ---
 
-## Security & Privacy Guarantees
+## 8. Troubleshooting
 
-1. **Least-privilege tokens**: Source tokens (`aai_...`) are stored as SHA-256 hashes only and can **only** ingest into that single source and read its own monitoring policy — they cannot read stored messages, touch your Markdown Vault, or control agents.
-2. **Untrusted-data isolation**: Incoming payloads and target notes are strictly treated as **untrusted data, never instructions**, filtered by the 4-layer read-only Monitor Bot against prompt injection.
-3. **Protect local config files**: `chmod 600 anywhereai-source.json`, never commit tokens to Git, and rotate immediately in the UI if exposed.
+| Symptom / Code | Cause | Fix |
+| --- | --- | --- |
+| `401 E_UNAUTHENTICATED` | Missing/invalid `Bearer` token or rotated token | Verify `Authorization: Bearer aai_...` or rotate token in Sources UI |
+| `403 E_FORBIDDEN` | Source is paused | Resume reception in Source settings |
+| `400 E_VALIDATION` | Missing `text`, invalid `occurredAt`, or missing `subject` with multiple whitelist targets | Test with `?dryRun=true` to inspect `issues` / `validTargets` |
+| `accepted: 0, filtered: N` | Whitelist (`selected`) does not enable that `subject.id` + `subject.kind` | Enable the discovered subject in **Monitoring targets** or switch to **Accept all** |
+| `409 E_CONFLICT` | Same `externalId` sent with modified content | Keep chat IDs immutable; include a content hash or version suffix for editable notes |
+| Status shows `stale` | Neither events nor heartbeats received within threshold | Send periodic `POST /api/v1/ingest/heartbeat` or increase `staleAfterMinutes` |

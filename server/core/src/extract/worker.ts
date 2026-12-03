@@ -380,7 +380,7 @@ export class ExtractionWorker {
       monitorAgentId: this.d.cfg.AA_MONITOR_AGENT_ID,
       reporterAgentId: this.d.cfg.AA_REPORTER_AGENT_ID,
     }).catch(() => '')
-    const allText = events.map((e) => e.text).join('\n').slice(0, 1_000)
+    const allText = events.map((e) => (e.title ? `${e.title}\n${e.text}` : e.text)).join('\n').slice(0, 1_500)
     const similar = allText.trim() !== ''
       ? await findSimilarDocs(this.d.db, allText, { ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), limit: 5 })
       : []
@@ -457,7 +457,7 @@ export class ExtractionWorker {
     if (forceSource !== undefined && forceSource !== win.source_id) { await completeWindow(db, win.id, 'closed', {}, now); return { candidates: 0, proposals: 0, autoApplied: 0 } }
     const target = sourceRow.monitoring.targets?.find((t) => t.id === win.subject_id)
     const structure = await loadStructure(db, {})
-    const allText = events.map((e) => e.text).join('\n').slice(0, 1_000)
+    const allText = events.map((e) => (e.title ? `${e.title}\n${e.text}` : e.text)).join('\n').slice(0, 1_500)
     const similar = await findSimilarDocs(db, allText, { ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), limit: 5 })
     const sessionContext = await buildMonitorSessionContext(db, {
       maxChars: 600,
@@ -489,7 +489,7 @@ export class ExtractionWorker {
       source: { id: sourceRow.id, kind: sourceRow.kind, name: sourceRow.name },
       subject: { ...(win.subject_id !== null ? { id: win.subject_id } : {}), ...(win.subject_kind !== null ? { kind: win.subject_kind } : {}), ...(target ? { label: target.label, note: target.note ?? '' } : {}) },
       range: { from: new Date(win.first_occurred_at ?? now).toISOString(), to: new Date(win.last_occurred_at ?? now).toISOString() },
-      events: events.map((e) => ({ id: e.id, externalId: e.external_id, at: new Date(e.occurred_at).toISOString(), actor: e.actor, text: e.text, kind: e.kind })),
+      events: events.map((e) => ({ id: e.id, externalId: e.external_id, at: new Date(e.occurred_at).toISOString(), actor: e.actor, ...(e.title ? { title: e.title } : {}), text: e.text, kind: e.kind })),
       structure: structureText(structure),
       similar,
       todoDocs: structure.todoDocs.map((t) => t.path),

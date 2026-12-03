@@ -30,10 +30,10 @@ export const LIMITS = {
     maxCandidatesPerWindow: 20,
     /** candidates accepted by one `candidate_write` call */
     maxDraftsPerCall: 20,
-    /** characters of one source event put into the prompt */
-    eventChars: 2_000,
+    /** characters of one source event put into the prompt (supports long meeting transcripts/notes) */
+    eventChars: 12_000,
     /** characters of the whole window packet */
-    packetChars: 40_000,
+    packetChars: 48_000,
     /** window closing rules (matches information-sources §健康监控 defaults) */
     idleMinutes: 10,
     maxEventsPerWindow: 50,
