@@ -611,17 +611,42 @@ function ProcessList({ nodes, ...links }: { nodes: TNode[] } & SidebarLinks) {
   )
 }
 
+const liveClockListeners = new Set<(now: number) => void>()
+let liveClockTimer: number | null = null
+
+function subscribeLiveClock(listener: (now: number) => void): () => void {
+  liveClockListeners.add(listener)
+  if (liveClockTimer === null && typeof window !== 'undefined') {
+    liveClockTimer = window.setInterval(() => {
+      const ts = Date.now()
+      for (const fn of liveClockListeners) fn(ts)
+    }, 1000)
+  }
+  return () => {
+    liveClockListeners.delete(listener)
+    if (liveClockListeners.size === 0 && liveClockTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(liveClockTimer)
+      liveClockTimer = null
+    }
+  }
+}
+
+function useSharedSecondTick(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    return subscribeLiveClock(setNow)
+  }, [active])
+  return now
+}
+
 export const AgentRow = memo(function AgentRow({ n, ...links }: { n: AgentGroupNode } & SidebarLinks) {
   const t = useT()
   const running = n.status === 'running'
   const [open, setOpen] = useState<boolean | null>(null)
   const isOpen = open ?? running
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!running) return
-    const id = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(id)
-  }, [running])
+  const now = useSharedSecondTick(running)
   const elapsed = secs(n.at, n.endAt ?? now)
   const state = t(`cx.agent.${n.status}`)
   const tail = running && n.lastTool ? t('cx.agent.last', { tool: n.lastTool }) : ''

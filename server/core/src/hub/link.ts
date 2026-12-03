@@ -41,10 +41,12 @@ export class DeviceLink {
   private readonly pending = new Map<string, Pending>()
   private seq = 1
   private closed = false
+  private closing = false
   private closeCode: number | undefined
   private frames = 0
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private helloTimer: ReturnType<typeof setTimeout> | undefined
+  private closeTimer: ReturnType<typeof setTimeout> | undefined
   private transportAlive = true
   private transportMissedProbes = 0
   private lastBeatTickAt = 0
@@ -75,20 +77,37 @@ export class DeviceLink {
 
   get isOpen(): boolean { return !this.closed }
 
+  /**
+   * Mark this link as revoked before sending `node.auth.revoked` so if the device closes its WS
+   * immediately upon receiving the notification (before the fallback `close()` timer fires), `onClose()`
+   * still treats the disconnect as immediate and bypasses `AA_DEVICE_OFFLINE_GRACE_MS`.
+   */
+  markRevoked(): void {
+    this.closeCode = CLOSE.revoked
+  }
+
   close(code: number, reason: string): void {
     if (this.closed) return
     this.closeCode = code
+    if (this.closing) return
+    this.closing = true
     this.log.info({ code, reason }, 'closing link')
     try { this.ws.close(code, reason.slice(0, 120)) } catch { /* already closing */ }
     // make sure pending calls settle even if the peer never completes the close handshake
-    setTimeout(() => { try { this.ws.terminate() } catch { /* gone */ } this.onClose() }, 1_000).unref()
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = undefined
+      try { this.ws.terminate() } catch { /* gone */ }
+      this.onClose()
+    }, 1_000)
+    this.closeTimer.unref()
   }
 
   private onClose(): void {
     if (this.closed) return
     this.closed = true
-    if (this.heartbeat) clearInterval(this.heartbeat)
-    if (this.helloTimer) clearTimeout(this.helloTimer)
+    if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = undefined }
+    if (this.helloTimer) { clearTimeout(this.helloTimer); this.helloTimer = undefined }
+    if (this.closeTimer) { clearTimeout(this.closeTimer); this.closeTimer = undefined }
     for (const [, p] of this.pending) {
       clearTimeout(p.timer)
       p.reject(p.sideEffects
@@ -296,19 +315,29 @@ export class DeviceLink {
 
   private dev(): string { if (!this.deviceId) throw new ProtocolError('E_UNAUTHENTICATED', 'not authenticated'); return this.deviceId }
 
+  private assertOpenDuringHello(): void {
+    if (this.closed || this.ws.readyState !== 1) {
+      throw new ProtocolError('E_DEVICE_OFFLINE', 'connection closed during hello')
+    }
+  }
+
   private async hello(p: ParamsOf<'core.hello'>): Promise<ResultOf<'core.hello'>> {
     if (this.deviceId) throw new ProtocolError('E_CONFLICT', 'already authenticated on this connection')
+    this.assertOpenDuringHello()
     const who = await this.hub.auth.authenticate(p.deviceToken, this.ip)
+    this.assertOpenDuringHello()
     if (who.kind !== 'token' || who.role !== 'device') throw new ProtocolError('E_FORBIDDEN', 'a device token is required on the device link')
     // Read the PREVIOUS declaration before it is overwritten: `meta.bootId` identifies the device runtime process.
     const prevRow = (await this.hub.db.query<{ node_hello: unknown }>(`SELECT node_hello FROM devices WHERE id=$1`, [who.deviceId])).rows[0]
+    this.assertOpenDuringHello()
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
     // A fresh connection's hello is authoritative: a restarted node starts its revision counter over.
     // Presence is emitted by `emitDeviceOnline` after `attach()` + `sendOk`, not here (before attach, the device isn't online yet).
     this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true, skipMcpSync: true, emitPresence: false })
+    this.assertOpenDuringHello()
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
-    if (this.helloTimer) clearTimeout(this.helloTimer)
+    if (this.helloTimer) { clearTimeout(this.helloTimer); this.helloTimer = undefined }
     this.hub.attach(this, who.deviceId, { emitOnline: false })
     // A device that reconnects with a DIFFERENT runtime boot cannot still be running an old in-flight live turn
     // (even if the previous socket had not yet timed out and `wasOnline` was still true!).
@@ -322,7 +351,10 @@ export class DeviceLink {
     if (bootChanged && p.node.activeSessions === undefined) {
       const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted', { skipSessionIds: pendingOutboxSet })
       if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
+      this.assertOpenDuringHello()
     }
+    const cursors = await this.hub.store.cursorsFor(who.deviceId)
+    this.assertOpenDuringHello()
     const hbStartedAt = Date.now()
     this.transportAlive = true
     this.transportMissedProbes = 0
@@ -331,7 +363,6 @@ export class DeviceLink {
     this.lastBeatTickAt = hbStartedAt
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
     this.heartbeat.unref()
-    const cursors = await this.hub.store.cursorsFor(who.deviceId)
     this.pendingConnectReconcile = {
       deviceId: who.deviceId,
       bootChanged,

@@ -62,7 +62,7 @@ export interface HubLinkOptions {
   staleConnectMs?: number
 }
 
-interface Pending { method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
+interface Pending { method: string; ws: WebSocket; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
 interface Settled { id: string; method: string; idempotencyKey?: string | undefined; ok: boolean; result?: unknown; error?: ErrorObject; at: number }
 
 const LEDGER_MAX = 500
@@ -141,14 +141,30 @@ export class HubLink {
   /** Exchange a one-time pairing code for a device token and store it. Opens its own short-lived socket. */
   async pair(pairingCode: string): Promise<PairResult> {
     const ws = await this.open()
+    const failPairPending = (err: ProtocolError): void => {
+      for (const [id, p] of [...this.pending]) {
+        if (p.ws !== ws) continue
+        clearTimeout(p.timer)
+        this.pending.delete(id)
+        p.reject(err)
+      }
+    }
     ws.on('message', (data) => { this.onMessage(ws, typeof data === 'string' ? data : (data as Buffer).toString('utf8')) })
+    ws.on('error', () => { failPairPending(new ProtocolError('E_DEVICE_OFFLINE', 'pair socket error')) })
+    ws.on('close', () => { failPairPending(new ProtocolError('E_DEVICE_OFFLINE', 'pair socket closed')) })
     try {
       const res = await this.rawRequest(ws, 'core.pair', { protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS], pairingCode, device: this.o.device, client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' } })
       const parsed = parseResult('core.pair', res)
       if (!parsed.ok) throw new ProtocolError('E_VALIDATION', 'invalid pair result')
       this.o.store.save({ deviceId: parsed.value.deviceId, deviceToken: parsed.value.deviceToken, tokenId: parsed.value.tokenId, hubUrl: this.o.url })
       return parsed.value
-    } finally { ws.close() }
+    } finally {
+      failPairPending(new ProtocolError('E_DEVICE_OFFLINE', 'pair closed'))
+      try {
+        if (ws.readyState === WebSocket.OPEN) ws.close(1000, 'paired')
+        else ws.terminate()
+      } catch { /* already gone */ }
+    }
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -180,7 +196,28 @@ export class HubLink {
     }
     const ws = this.ws
     this.ws = undefined
-    if (ws && ws.readyState === WebSocket.OPEN) await new Promise<void>((r) => { ws.once('close', () => { r() }); ws.close(1000, 'bye') })
+    if (ws) {
+      if (ws.readyState === WebSocket.OPEN) {
+        await new Promise<void>((r) => {
+          let settled = false
+          const finish = (): void => {
+            if (settled) return
+            settled = true
+            clearTimeout(t)
+            r()
+          }
+          const t = setTimeout(() => {
+            try { ws.terminate() } catch { /* ignore */ }
+            finish()
+          }, 1_000)
+          t.unref()
+          ws.once('close', finish)
+          try { ws.close(1000, 'bye') } catch { try { ws.terminate() } catch { /* ignore */ } finish() }
+        })
+      } else if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.CLOSING) {
+        try { ws.terminate() } catch { /* ignore */ }
+      }
+    }
   }
 
   /** Test/ops hook: drop the socket without stopping (reconnect logic takes over). */
@@ -498,12 +535,13 @@ export class HubLink {
 
   // ── requests (device -> hub) ─────────────────────────────────────────────────────────────────────────────────────
   private rawRequest(ws: WebSocket, method: MethodName, params: unknown, idempotencyKey?: string, timeoutMs?: number): Promise<unknown> {
+    if (ws.readyState !== WebSocket.OPEN) return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'socket is not open'))
     const id = `n${String(++this.nextId)}`
     return new Promise((resolve, reject) => {
       const sideEffects = METHODS[method].sideEffects
       const timer = setTimeout(() => { this.pending.delete(id); reject(new ProtocolError(sideEffects ? 'E_OUTCOME_UNKNOWN' : 'E_TIMEOUT', `${method} timed out`)) }, timeoutMs ?? this.o.requestTimeoutMs ?? 30_000)
       timer.unref()
-      this.pending.set(id, { method, resolve, reject, timer, sideEffects })
+      this.pending.set(id, { method, ws, resolve, reject, timer, sideEffects })
       try {
         ws.send(encodeFrame({ type: 'request', id, method, params: params as never, ...(idempotencyKey ? { idempotencyKey } : {}) }))
       } catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e) }
@@ -893,6 +931,7 @@ export class HubLink {
     if (ws.readyState === WebSocket.OPEN && ws === this.ws) { if (settled.ok) this.respond(ws, f.id, true, settled.result); else this.respond(ws, f.id, false, settled.error!) }
     else if (METHODS[method].sideEffects) { // connection died while we worked: report the REAL result on the (re)connected socket
       this.unsent.push(settled)
+      while (this.unsent.length > LEDGER_MAX) this.unsent.shift()
       if (this.ws !== undefined && this.st === 'online') void this.announceSettled(this.ws)
     }
   }

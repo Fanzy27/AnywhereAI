@@ -15,7 +15,8 @@ import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { uploadDocAsset } from '../../lib/api/docAssets'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
-import { caretFromRendered, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
+import { caretFromRendered, joinHidden, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
+import { merge3 } from '../../../../packages/docs/src/merge3.ts'
 import { validate, type Issue } from './validate'
 
 import { isConcreteTargetPath } from '../../lib/api/docBackend'
@@ -27,6 +28,51 @@ const HIDES = new Set(['p', 'li', 'quote', 'table', 'image', 'h1', 'h2', 'h3', '
 
 export interface LiveDocHandle {
   insertImages: (files: File[]) => Promise<void>
+}
+
+export interface ActiveEdges {
+  hasBefore: boolean
+  before: string
+  hasAfter: boolean
+  after: string
+}
+
+export function computeActiveEdges(ls: readonly string[], from: number, len: number): ActiveEdges {
+  return {
+    hasBefore: from > 0,
+    before: from > 0 ? ls.slice(0, from).join('\n') : '',
+    hasAfter: from + len < ls.length,
+    after: from + len < ls.length ? ls.slice(from + len).join('\n') : '',
+  }
+}
+
+/**
+ * Pure state transition for toggling a rendered todo checkbox while an inline block editor may be open.
+ * Translates frozen rendered line coordinates (`post` lines shifted by `active.len - active.origLen`),
+ * flips the exact task line, and recomputes `activeEdges` + `origLen` so subsequent typing never
+ * reverts the checkbox toggle and `post` never duplicates active textarea lines.
+ */
+export function applyLiveToggleTask(
+  draft: string,
+  renderedLine: number,
+  active: { from: number; len: number; origLen: number } | null,
+): { changed: false } | { changed: true; nextDraft: string; targetLine: number; nextEdges: ActiveEdges | null; nextOrigLen: number | null } {
+  const targetLine = active && renderedLine >= active.from + active.origLen
+    ? renderedLine + (active.len - active.origLen)
+    : renderedLine
+  const ls = draft.split('\n')
+  const cur = ls[targetLine]
+  if (cur === undefined) return { changed: false }
+  const next = toggleTaskLine(cur)
+  if (next === cur) return { changed: false }
+  ls[targetLine] = next
+  return {
+    changed: true,
+    nextDraft: ls.join('\n'),
+    targetLine,
+    nextEdges: active ? computeActiveEdges(ls, active.from, active.len) : null,
+    nextOrigLen: active ? active.len : null,
+  }
 }
 
 interface Active {
@@ -144,12 +190,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
   const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
   const captureActiveEdges = useCallback((ls: readonly string[], from: number, len: number) => {
-    activeEdgesRef.current = {
-      hasBefore: from > 0,
-      before: from > 0 ? ls.slice(0, from).join('\n') : '',
-      hasAfter: from + len < ls.length,
-      after: from + len < ls.length ? ls.slice(from + len).join('\n') : '',
-    }
+    activeEdgesRef.current = computeActiveEdges(ls, from, len)
   }, [])
 
   /* ---------- saving ---------- */
@@ -509,12 +550,15 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   }
 
   const toggleTask = useCallback((line: number) => {
-    const ls = draftRef.current.split('\n')
-    const next = toggleTaskLine(ls[line] ?? '')
-    if (next === ls[line]) return
-    ls[line] = next
-    change(ls.join('\n'), true)
-  }, [change])
+    const a = activeRef.current
+    const res = applyLiveToggleTask(draftRef.current, line, a)
+    if (!res.changed) return
+    if (a) {
+      activeEdgesRef.current = res.nextEdges
+      if (res.nextOrigLen !== null && a.origLen !== res.nextOrigLen) setAct({ ...a, origLen: res.nextOrigLen })
+    }
+    change(res.nextDraft, true)
+  }, [change, setAct])
 
   /* ---------- keyboard inside the block editor ---------- */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {

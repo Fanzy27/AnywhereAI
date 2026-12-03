@@ -106,6 +106,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     core,
     pg,
     gateway,
+    gatewayStarting,
     target,
     origin,
     starting,
@@ -276,8 +277,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   });
   const wsUrl = (base) => base.replace(/^http/, "ws") + "/api/v1/link";
   async function startGateway() {
-    if (gateway) return origin;
-    gateway = http.createServer((req, res) => {
+    if (gateway && origin) return origin;
+    if (gatewayStarting) return gatewayStarting;
+    gatewayStarting = (async () => {
+      const srv = http.createServer((req, res) => {
       if (req.headers.host !== new URL(origin).host) {
         res.writeHead(403);
         res.end();
@@ -339,6 +342,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           if (isSse) res.flushHeaders?.();
           r.on("aborted", () => { if (!res.writableEnded) res.destroy(); });
           r.on("error", () => { if (!res.writableEnded) res.destroy(); });
+          r.on("close", () => { if (!r.complete && !res.writableEnded) res.destroy(); });
           r.pipe(res);
         });
         proxy.on("socket", (sock) => {
@@ -351,8 +355,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           proxy.setTimeout(60_000, () => { proxy.destroy(new Error("E_UPSTREAM_TIMEOUT")); });
         }
         proxy.on("error", () => {
-          if (!res.headersSent) res.writeHead(502);
-          if (!res.writableEnded) res.end();
+          if (!res.headersSent) {
+            res.writeHead(502);
+            res.end();
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
         });
         req.on("aborted", () => proxy.destroy());
         res.on("close", () => {
@@ -420,15 +428,25 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         res.end(b);
       });
     });
-    gateway.requestTimeout = 0;
-    gateway.keepAliveTimeout = 65_000;
-    gateway.headersTimeout = 70_000;
-    await new Promise((r, j) => {
-      gateway.once("error", j);
-      gateway.listen(0, "127.0.0.1", r);
+      srv.requestTimeout = 0;
+      srv.keepAliveTimeout = 65_000;
+      srv.headersTimeout = 70_000;
+      try {
+        await new Promise((r, j) => {
+          srv.once("error", j);
+          srv.listen(0, "127.0.0.1", r);
+        });
+      } catch (err) {
+        try { srv.close(); } catch { /* ignore */ }
+        throw err;
+      }
+      gateway = srv;
+      origin = "http://127.0.0.1:" + srv.address().port;
+      return origin;
+    })().finally(() => {
+      gatewayStarting = undefined;
     });
-    origin = "http://127.0.0.1:" + gateway.address().port;
-    return origin;
+    return gatewayStarting;
   }
   const hub = () => ({ url: origin, token: data.clientToken });
   // Only use the local embedded-core adminToken while in local mode; remote servers must receive clientToken.
@@ -1255,7 +1273,18 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           await manager.start();
           // Let the device register before the page's first /agents fetch, otherwise the UI paints "本机离线" for
           // up to one poll interval even though the node is still connecting. Bounded so a real outage still loads.
-          await Promise.race([waitOnline(manager), new Promise((resolve) => setTimeout(resolve, 4000))]).catch(() => undefined);
+          let onlineWaitTimer;
+          try {
+            await Promise.race([
+              waitOnline(manager),
+              new Promise((resolve) => {
+                onlineWaitTimer = setTimeout(resolve, 4000);
+                onlineWaitTimer.unref?.();
+              }),
+            ]).catch(() => undefined);
+          } finally {
+            clearTimeout(onlineWaitTimer);
+          }
           void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
         }
         if (data.model?.url && data.model?.model && data.clientToken) {
@@ -2055,6 +2084,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       }
     }
     target = undefined;
+    restHttpAgent.destroy();
+    restHttpsAgent.destroy();
     delete managerEnv.AA_HUB_URL;
     delete data.mode;
     delete data.target;
@@ -2149,10 +2180,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         async () => dshAdapter?.dispose(), async () => core?.stop(), async () => pg?.stop()]) {
         try { await stop(); } catch (e) { failures.push(e); }
       }
+      if (gatewayStarting) {
+        await gatewayStarting.catch(() => undefined);
+      }
       if (gateway) {
         gateway.closeAllConnections();
         await new Promise((r) => gateway.close(r));
         gateway = undefined;
+        origin = undefined;
       }
       restHttpAgent.destroy();
       restHttpsAgent.destroy();

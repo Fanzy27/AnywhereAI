@@ -19,6 +19,7 @@ export const EVENT_BYS = BYS, EVENT_TAGS = TAGS, EVENT_META_KEYS = ['status', 'b
 const D = '\\d{4}-\\d{2}-\\d{2}', T = '\\d{2}:\\d{2}'
 const LINE_RE = new RegExp(`^(\\s*[-*+]\\s+)(${D})(?:\\.\\.(${D}))?(\\s+)(all-day|全天|${T}(?:-(?:${D}\\s+)?${T})?)(\\s+)(\\S.*)$`)
 const LOOSE_RE = new RegExp(`^\\s*[-*+]\\s+${D}\\b`)
+const TIME_RANGE_RE = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`)
 
 export const eventDocPath = (e: Pick<CalEvent, 'start'>) => `calendar/${e.start.slice(0, 7)}`
 export const isCalendarPath = (p: string) => p === 'calendar' || p.startsWith('calendar/')
@@ -64,7 +65,7 @@ function parseLine(raw: string, docPath: string, line: number, seen: Map<string,
   let start: string, end: string, allDay: boolean | undefined
   if (time === 'all-day' || time === '全天') { allDay = true; start = `${d0}T00:00:00`; end = `${d1 || d0}T23:59:00` }
   else {
-    const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
+    const tm = TIME_RANGE_RE.exec(time)!
     if (!validTime(tm[1]) || (tm[3] && !validTime(tm[3]))) return null
     start = `${d0}T${tm[1]}:00`
     if (tm[3]) end = `${tm[2] || d0}T${tm[3]}:00`
@@ -174,7 +175,7 @@ export function validateEvents(md: string, isCalendar: boolean): MdIssue[] {
     const [, , d0, d1, , time, , rest] = m
     for (const [w, d] of [['start', d0], ['end', d1]] as const) if (d && !isRealDate(d)) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: w, value: d }, expected: 'YYYY-MM-DD, a real calendar date', fix: 'Write the date as 2026-11-20' })
     if (time !== 'all-day' && time !== '全天') {
-      const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
+      const tm = TIME_RANGE_RE.exec(time)!
       const bad = !validTime(tm[1]) || (tm[3] && !validTime(tm[3]))
       const endDay = tm[2] || d0
       if (bad) out.push({ code: 'E_EVENT_TIME', line: ln, params: { value: time }, expected: 'HH:MM between 00:00 and 23:59', fix: 'Use 24-hour times such as 09:30' })

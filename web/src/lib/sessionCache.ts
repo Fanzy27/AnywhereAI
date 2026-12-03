@@ -29,9 +29,39 @@ export interface CachedSession {
   updatedAt: number
 }
 
+/** Fallback in-memory LRU cap (only used when neither Desktop JSONL nor IndexedDB is available). */
+const MEMORY_FALLBACK_LRU = 32
+/** Max desktop session seq-dedupe tables retained in memory (aligned with sessionStore STORE_LRU). */
+const PERSISTED_SEQS_LRU = 48
+
 const memory = new Map<string, CachedSession>()
 /** Seqs already present in the device JSONL, per space+session (`seq -> isCoalesced`): append-only, so only new seqs or raw upgrades over coalesced seqs are written. */
 const persistedSeqs = new Map<string, Map<number, boolean>>()
+
+function setMemoryFallback(key: string, value: CachedSession): void {
+  memory.delete(key)
+  memory.set(key, value)
+  while (memory.size > MEMORY_FALLBACK_LRU) {
+    const oldest = memory.keys().next().value
+    if (oldest === undefined) break
+    memory.delete(oldest)
+  }
+}
+
+function setPersistedSeqs(key: string, seen: Map<number, boolean>): void {
+  persistedSeqs.delete(key)
+  persistedSeqs.set(key, seen)
+  while (persistedSeqs.size > PERSISTED_SEQS_LRU) {
+    const oldest = persistedSeqs.keys().next().value
+    if (oldest === undefined) break
+    persistedSeqs.delete(oldest)
+  }
+}
+
+/** Diagnostic/test hook exposing in-memory fallback map sizes. */
+export function __sessionCacheDebugStats(): { memoryEntries: number; persistedSeqSessions: number } {
+  return { memoryEntries: memory.size, persistedSeqSessions: persistedSeqs.size }
+}
 
 const isCoalescedEvent = (e: SessionEvent): boolean => {
   const from = (e as { coalescedFromSeq?: unknown }).coalescedFromSeq
@@ -68,8 +98,12 @@ function open(): Promise<IDBDatabase | null> {
   return dbPromise
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
-  return new Promise((resolve) => { tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve() })
+function txDone(tx: IDBTransaction): Promise<boolean> {
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve(true)
+    tx.onerror = () => resolve(false)
+    tx.onabort = () => resolve(false)
+  })
 }
 
 export async function cacheLoad(hub: string, id: string): Promise<CachedSession | undefined> {
@@ -81,7 +115,7 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
       if (list.length > 0) {
         const seen = new Map<number, boolean>()
         for (const e of list) seen.set(e.seq, isCoalescedEvent(e))
-        persistedSeqs.set(keyOf(hub, id), seen)
+        setPersistedSeqs(keyOf(hub, id), seen)
         const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; windowStartSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
         const clipped = list.length > MAX_CACHED_EVENTS
         const sliced = clipped ? list.slice(list.length - MAX_CACHED_EVENTS) : list
@@ -102,12 +136,18 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
       }
     } catch { /* fall through to IndexedDB */ }
   }
+  const key = keyOf(hub, id)
+  const mem = memory.get(key)
+  if (mem) {
+    setMemoryFallback(key, mem)
+    return mem
+  }
   const db = await open()
-  if (!db) return memory.get(keyOf(hub, id))
+  if (!db) return undefined
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE, 'readonly')
-      const req = tx.objectStore(STORE).get(keyOf(hub, id))
+      const req = tx.objectStore(STORE).get(key)
       req.onsuccess = () => resolve(req.result as CachedSession | undefined)
       req.onerror = () => resolve(undefined)
     } catch { resolve(undefined) }
@@ -138,7 +178,7 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
         for (const e of batch) seen.set(e.seq, isCoalescedEvent(e))
       }
       if (ok) {
-        persistedSeqs.set(key, seen)
+        setPersistedSeqs(key, seen)
         await native.setMeta(rec.hub, rec.id, {
           lastSeq: rec.lastSeq,
           beforeSeq: rec.beforeSeq,
@@ -146,7 +186,7 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
           hasMoreBefore: rec.hasMoreBefore,
           updatedAt: rec.updatedAt,
         })
-        memory.set(keyOf(rec.hub, rec.id), rec)
+        memory.delete(key)
         return
       }
     } catch { /* fall back to IndexedDB */ }
@@ -164,14 +204,26 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
     windowStartSeq,
     hasMoreBefore: rec.hasMoreBefore || clipped,
   }
-  memory.set(keyOf(rec.hub, rec.id), value)
+  const key = keyOf(rec.hub, rec.id)
   const db = await open()
-  if (!db) return
+  if (!db) {
+    setMemoryFallback(key, value)
+    return
+  }
   try {
     const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).put(value, keyOf(rec.hub, rec.id))
-    await txDone(tx)
-  } catch { /* cache is best-effort */ }
+    tx.objectStore(STORE).put(value, key)
+    const ok = await txDone(tx)
+    if (ok) {
+      // Durable IndexedDB succeeded: never duplicate the full 50k-event snapshot in RAM (which would defeat sessionStore's LRU eviction).
+      memory.delete(key)
+    } else {
+      // Async transaction abort/error (e.g. QuotaExceededError): keep bounded in-memory fallback so reload/switch doesn't lose data.
+      setMemoryFallback(key, value)
+    }
+  } catch {
+    setMemoryFallback(key, value)
+  }
 }
 
 export async function cacheDrop(hub: string, id: string): Promise<void> {

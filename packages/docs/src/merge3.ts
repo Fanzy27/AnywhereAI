@@ -87,7 +87,8 @@ export function diffHunks(a: readonly string[], b: readonly string[]): LineHunk[
   const trace: Int32Array[] = []
   let found = false
   for (let d = 0; d <= maxD; d++) {
-    trace.push(v.slice())
+    // Store only the active diagonal window [-d..d] instead of copying the entire 2*maxD+1 buffer each step.
+    trace.push(v.slice(maxD - d, maxD + d + 1))
     for (let k = -d; k <= d; k += 2) {
       let x = (k === -d || (k !== d && v[k - 1 + maxD]! < v[k + 1 + maxD]!))
         ? v[k + 1 + maxD]!
@@ -106,16 +107,22 @@ export function diffHunks(a: readonly string[], b: readonly string[]): LineHunk[
   const matches: [number, number][] = []
   let x = N, y = M
   for (let d = trace.length - 1; d >= 0; d--) {
+    if (d === 0) {
+      while (x > 0 && y > 0) {
+        x--; y--
+        matches.push([x, y])
+      }
+      break
+    }
     const vd = trace[d]!
     const k = x - y
-    const prevK = (k === -d || (k !== d && vd[k - 1 + maxD]! < vd[k + 1 + maxD]!)) ? k + 1 : k - 1
-    const prevX = vd[prevK + maxD]!
+    const prevK = (k === -d || (k !== d && vd[k - 1 + d]! < vd[k + 1 + d]!)) ? k + 1 : k - 1
+    const prevX = vd[prevK + d]!
     const prevY = prevX - prevK
     while (x > prevX && y > prevY) {
       x--; y--
       matches.push([x, y])
     }
-    if (d === 0) break
     x = prevX; y = prevY
   }
   matches.reverse()

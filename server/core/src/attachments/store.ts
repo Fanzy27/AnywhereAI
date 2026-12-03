@@ -2,9 +2,8 @@
  * Content-addressed binary attachment storage (`${AA_DATA_DIR}/attachments/<prefix>/<sha256>`). Own work.
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { createReadStream, createWriteStream, existsSync, type ReadStream } from 'node:fs'
-import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { once } from 'node:events'
+import { createReadStream, existsSync, type ReadStream } from 'node:fs'
+import { mkdir, open, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { ATTACHMENT_LIMITS, ATTACHMENT_RETENTION_LIMITS, ProtocolError, type DeliverParams } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
@@ -313,7 +312,7 @@ function withShaLock<T>(sha256: string, fn: () => Promise<T>): Promise<T> {
   return run
 }
 
-async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<void> {
+async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<boolean> {
   let haveBlob = false
   try {
     const st = await stat(dest)
@@ -325,11 +324,30 @@ async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<void> {
     try {
       await writeFile(tmp, data, { mode: 0o600 })
       await rename(tmp, dest)
+      return true
     } catch (e) {
       await unlink(tmp).catch(() => undefined)
       throw e
     }
   }
+  return false
+}
+
+/**
+ * Safely unlink an unreferenced blob ONLY AFTER its DB delete has committed (or an insert rolled back),
+ * serialized by both PostgreSQL advisory xact lock and in-process per-SHA mutex so concurrent saves
+ * can never see a vanished blob.
+ */
+async function unlinkBlobIfUnreferenced(db: Db, rootDir: string, sha256: string): Promise<void> {
+  await db.tx(async (tx) => {
+    await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+    await withShaLock(sha256, async () => {
+      const stillUsed = await tx.query(`SELECT 1 FROM attachments WHERE sha256=$1 LIMIT 1`, [sha256])
+      if ((stillUsed.rowCount ?? 0) === 0) {
+        await unlink(attachmentBlobPath(rootDir, sha256)).catch(() => undefined)
+      }
+    })
+  })
 }
 
 export interface AttachmentRetentionStats {
@@ -457,39 +475,41 @@ export async function updateAttachmentRetention(
  */
 export async function purgeExpiredAttachments(db: Db, dataDir: string, now = Date.now()): Promise<number> {
   const rootDir = join(dataDir, 'attachments')
-  return db.tx(async (tx) => {
+  const { count, uniqueHashes } = await db.tx(async (tx) => {
     const policy = await readRetentionRow(tx, true)
-    if (policy.retention_days === null) return 0
+    if (policy.retention_days === null) return { count: 0, uniqueHashes: [] as string[] }
     const cutoff = now - policy.retention_days * MS_PER_DAY
-    const expired = (await tx.query<{ sha256: string }>(
-      `SELECT DISTINCT sha256 FROM attachments
+    const expired = (await tx.query<{ sha256: string; lock_key: number }>(
+      `SELECT DISTINCT sha256, hashtext(sha256) AS lock_key FROM attachments
        WHERE created_at < $1 OR (expires_at IS NOT NULL AND expires_at < $2)
-       ORDER BY sha256`,
+       ORDER BY lock_key, sha256`,
       [cutoff, now],
     )).rows
-    if (expired.length === 0) return 0
-    for (const { sha256 } of expired) {
+    if (expired.length === 0) return { count: 0, uniqueHashes: [] as string[] }
+    const lockedShas = expired.map((r) => r.sha256)
+    for (const sha256 of lockedShas) {
       await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
     }
+    // Restrict DELETE strictly to the locked sha256 set so concurrently committed expired rows
+    // are never deleted without holding their advisory lock.
     const del = await tx.query<{ sha256: string }>(
       `DELETE FROM attachments
-       WHERE created_at < $1 OR (expires_at IS NOT NULL AND expires_at < $2)
+       WHERE (created_at < $1 OR (expires_at IS NOT NULL AND expires_at < $2))
+         AND sha256 = ANY($3::text[])
        RETURNING sha256`,
-      [cutoff, now],
+      [cutoff, now, lockedShas],
     )
-    const count = del.rowCount ?? 0
-    if (count === 0) return 0
-    const uniqueHashes = [...new Set(del.rows.map((r) => r.sha256))].sort()
-    for (const sha of uniqueHashes) {
-      await withShaLock(sha, async () => {
-        const stillUsed = await tx.query(`SELECT 1 FROM attachments WHERE sha256=$1 LIMIT 1`, [sha])
-        if ((stillUsed.rowCount ?? 0) === 0) {
-          await unlink(attachmentBlobPath(rootDir, sha)).catch(() => undefined)
-        }
-      })
-    }
-    return count
+    const deletedCount = del.rowCount ?? 0
+    if (deletedCount === 0) return { count: 0, uniqueHashes: [] as string[] }
+    return { count: deletedCount, uniqueHashes: [...new Set(del.rows.map((r) => r.sha256))].sort() }
   })
+
+  // Unlink unreferenced blobs ONLY AFTER the DELETE transaction committed: a rolled-back tx
+  // can never leave surviving DB rows pointing at already-deleted files on disk.
+  for (const sha of uniqueHashes) {
+    await unlinkBlobIfUnreferenced(db, rootDir, sha).catch(() => undefined)
+  }
+  return count
 }
 
 export class AttachmentStore {
@@ -523,6 +543,28 @@ export class AttachmentStore {
 
   openReadStream(sha256: string, opts?: { start?: number; end?: number }): ReadStream {
     return createReadStream(this.blobPath(sha256), opts)
+  }
+
+  /**
+   * Open the blob file descriptor eagerly BEFORE sending HTTP headers so concurrent GC unlinks
+   * either surface as a clean 404 (`null`) or leave the opened fd readable for the full response.
+   */
+  async openReadStreamSafe(sha256: string, opts?: { start?: number; end?: number }): Promise<ReadStream | null> {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) return null
+    let fh: FileHandle
+    try {
+      fh = await open(this.blobPath(sha256), 'r')
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null
+      throw e
+    }
+    try {
+      return fh.createReadStream({ ...(opts ?? {}), autoClose: true })
+    } catch (e) {
+      await fh.close().catch(() => undefined)
+      throw e
+    }
   }
 
   private validateMeta(input: { name?: string | undefined; kind?: AttachmentKind | undefined; mediaType?: string | undefined }): {
@@ -582,20 +624,13 @@ export class AttachmentStore {
     const tmpPath = join(this.rootDir, `.incoming-${randomBytes(8).toString('hex')}.tmp`)
     const hash = createHash('sha256')
     let sizeBytes = 0
-    const ws = createWriteStream(tmpPath, { mode: 0o600 })
-    let wsClosed = false
-    const closeWs = async (): Promise<void> => {
-      if (wsClosed) return
-      wsClosed = true
-      await new Promise<void>((resolve, reject) => {
-        ws.once('error', reject)
-        ws.end(() => resolve())
-      }).catch(() => undefined)
-    }
-    const destroyWs = (): void => {
-      if (wsClosed) return
-      wsClosed = true
-      try { ws.destroy() } catch { /* ignore */ }
+    let fh: FileHandle | null = null
+    let tmpCreated = false
+    const closeFh = async (): Promise<void> => {
+      if (!fh) return
+      const handle = fh
+      fh = null
+      await handle.close().catch(() => undefined)
     }
     try {
       for await (const rawChunk of input.stream) {
@@ -603,19 +638,25 @@ export class AttachmentStore {
         if (chunk.length === 0) continue
         sizeBytes += chunk.length
         if (sizeBytes > ATTACHMENT_LIMITS.maxBytes) {
-          destroyWs()
           throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`, {
             maxBytes: ATTACHMENT_LIMITS.maxBytes,
             sizeBytes,
             reason: 'exceeds_max_bytes',
           })
         }
+        if (!fh) {
+          fh = await open(tmpPath, 'wx', 0o600)
+          tmpCreated = true
+        }
         hash.update(chunk)
-        if (!ws.write(chunk)) {
-          await once(ws, 'drain')
+        let offset = 0
+        while (offset < chunk.length) {
+          const { bytesWritten } = await fh.write(chunk, offset, chunk.length - offset)
+          if (bytesWritten <= 0) throw new Error('short write while streaming attachment')
+          offset += bytesWritten
         }
       }
-      await closeWs()
+      await closeFh()
       if (sizeBytes === 0) {
         throw new ProtocolError('E_VALIDATION', 'empty attachment body is not allowed', { reason: 'empty_body' })
       }
@@ -625,37 +666,44 @@ export class AttachmentStore {
       const now = this.now()
       let tmpConsumed = false
 
-      await this.db.tx(async (tx) => {
-        const policy = await readRetentionRow(tx, true)
-        const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
-        await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
-        await withShaLock(sha256, async () => {
-          let haveBlob = false
-          try {
-            const st = await stat(dest)
-            haveBlob = st.isFile() && st.size === sizeBytes
-          } catch { /* move temp blob into place below */ }
-          if (!haveBlob) {
-            await mkdir(dirname(dest), { recursive: true })
-            await rename(tmpPath, dest)
-            tmpConsumed = true
-          }
+      try {
+        await this.db.tx(async (tx) => {
+          const policy = await readRetentionRow(tx, true)
+          const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
+          await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+          await withShaLock(sha256, async () => {
+            let haveBlob = false
+            try {
+              const st = await stat(dest)
+              haveBlob = st.isFile() && st.size === sizeBytes
+            } catch { /* move temp blob into place below */ }
+            if (!haveBlob) {
+              await mkdir(dirname(dest), { recursive: true })
+              await rename(tmpPath, dest)
+              tmpConsumed = true
+            }
 
-          let boundSessionId: string | null = null
-          if (input.sessionId) {
-            const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
-            if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
-          }
+            let boundSessionId: string | null = null
+            if (input.sessionId) {
+              const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
+              if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
+            }
 
-          await tx.query(
-            `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-            [id, sha256, name, kind, mediaType, sizeBytes, boundSessionId, input.createdBy ?? null, now, expiresAt],
-          )
+            await tx.query(
+              `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [id, sha256, name, kind, mediaType, sizeBytes, boundSessionId, input.createdBy ?? null, now, expiresAt],
+            )
+          })
         })
-      })
+      } catch (txErr) {
+        if (tmpConsumed) {
+          await unlinkBlobIfUnreferenced(this.db, this.rootDir, sha256).catch(() => undefined)
+        }
+        throw txErr
+      }
 
-      if (!tmpConsumed) {
+      if (tmpCreated && !tmpConsumed) {
         await unlink(tmpPath).catch(() => undefined)
       }
       return {
@@ -668,8 +716,8 @@ export class AttachmentStore {
         ref: `/api/v1/attachments/${id}`,
       }
     } catch (e) {
-      destroyWs()
-      await unlink(tmpPath).catch(() => undefined)
+      await closeFh()
+      if (tmpCreated) await unlink(tmpPath).catch(() => undefined)
       throw e
     }
   }
@@ -721,30 +769,38 @@ export class AttachmentStore {
     const id = newId('att')
     const now = this.now()
 
-    await this.db.tx(async (tx) => {
-      const policy = await readRetentionRow(tx, true)
-      const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
-      await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
-      await withShaLock(sha256, async () => {
-        await ensureBlobOnDisk(dest, input.data)
+    let wroteBlob = false
+    try {
+      await this.db.tx(async (tx) => {
+        const policy = await readRetentionRow(tx, true)
+        const expiresAt = policy.retention_days === null ? null : now + policy.retention_days * MS_PER_DAY
+        await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+        await withShaLock(sha256, async () => {
+          if (await ensureBlobOnDisk(dest, input.data)) wroteBlob = true
 
-        let boundSessionId: string | null = null
-        if (input.sessionId) {
-          const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
-          if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
-        }
+          let boundSessionId: string | null = null
+          if (input.sessionId) {
+            const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
+            if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
+          }
 
-        await tx.query(
-          `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [id, sha256, name, kind, mediaType, input.data.length, boundSessionId, input.createdBy ?? null, now, expiresAt],
-        )
+          await tx.query(
+            `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            [id, sha256, name, kind, mediaType, input.data.length, boundSessionId, input.createdBy ?? null, now, expiresAt],
+          )
 
-        if (!this.blobExists(sha256)) {
-          await ensureBlobOnDisk(dest, input.data)
-        }
+          if (!this.blobExists(sha256)) {
+            if (await ensureBlobOnDisk(dest, input.data)) wroteBlob = true
+          }
+        })
       })
-    })
+    } catch (txErr) {
+      if (wroteBlob) {
+        await unlinkBlobIfUnreferenced(this.db, this.rootDir, sha256).catch(() => undefined)
+      }
+      throw txErr
+    }
 
     return {
       id,
@@ -778,22 +834,29 @@ export class AttachmentStore {
     }
     if (ids.length === 0) return
 
-    const uniqueIds = [...new Set(ids)]
-    const rows = (await this.db.query<{ id: string; sha256: string }>(
-      `SELECT id, sha256 FROM attachments WHERE id = ANY($1::text[])`,
-      [uniqueIds],
-    )).rows
-    const byId = new Map(rows.map((r) => [r.id, r.sha256]))
-    for (const id of uniqueIds) {
-      const sha = byId.get(id)
-      if (!sha || !this.blobExists(sha)) {
-        throw new ProtocolError('E_NOT_FOUND', 'referenced attachment not found', { id, reason: 'attachment_not_found' })
+    const uniqueIds = [...new Set(ids)].sort()
+    await this.db.tx(async (tx) => {
+      // Lock attachment rows in canonical id order so concurrent purgeExpiredAttachments cannot delete
+      // an attachment between existence check and pin update, and concurrent verifyAndPin calls never deadlock.
+      const rows = (await tx.query<{ id: string; sha256: string }>(
+        `SELECT id, sha256 FROM attachments WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`,
+        [uniqueIds],
+      )).rows
+      const byId = new Map(rows.map((r) => [r.id, r.sha256]))
+      for (const id of uniqueIds) {
+        const sha = byId.get(id)
+        if (!sha || !this.blobExists(sha)) {
+          throw new ProtocolError('E_NOT_FOUND', 'referenced attachment not found', { id, reason: 'attachment_not_found' })
+        }
       }
-    }
 
-    await this.db.query(
-      `UPDATE attachments SET session_id = COALESCE(session_id, $2) WHERE id = ANY($1::text[])`,
-      [uniqueIds, sessionId],
-    )
+      const upd = await tx.query(
+        `UPDATE attachments SET session_id = COALESCE(session_id, $2) WHERE id = ANY($1::text[])`,
+        [uniqueIds, sessionId],
+      )
+      if ((upd.rowCount ?? 0) !== uniqueIds.length) {
+        throw new ProtocolError('E_NOT_FOUND', 'referenced attachment not found', { reason: 'attachment_not_found' })
+      }
+    })
   }
 }

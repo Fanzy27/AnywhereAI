@@ -111,7 +111,68 @@ export interface TurnDiffRollup {
   totalRemoved: number
 }
 
-const toolDiffCache = new WeakMap<ToolNode, { sig: string; diffs: DiffFile[]; added: number; removed: number }>()
+const toolDiffCache = new WeakMap<
+  ToolNode,
+  {
+    status: ToolNode['status']
+    diff: ToolNode['diff']
+    input: ToolNode['input']
+    inputPartial: boolean | undefined
+    diffs: DiffFile[]
+    added: number
+    removed: number
+  }
+>()
+
+/** WeakMap cache keyed on the first DiffFile in a per-file edit chain so streaming non-edit tools never re-run composeFileDiffs/Myers diff. */
+const composedFileSummaryCache = new WeakMap<
+  DiffFile,
+  Array<{ diffs: readonly DiffFile[]; summary: FileDiffSummary | null }>
+>()
+
+function cachedComposeFileSummary(path: string, diffs: readonly DiffFile[], edits: number): FileDiffSummary | null {
+  const firstRef = diffs[0]
+  if (!firstRef) return null
+  const bucket = composedFileSummaryCache.get(firstRef)
+  if (bucket) {
+    for (let i = 0; i < bucket.length; i++) {
+      const item = bucket[i]!
+      if (item.diffs.length !== diffs.length) continue
+      let match = true
+      for (let j = 0; j < diffs.length; j++) {
+        if (item.diffs[j] !== diffs[j]) { match = false; break }
+      }
+      if (match) return item.summary
+    }
+  }
+  const composed = composeFileDiffs(diffs as DiffFile[])
+  let added = 0
+  let removed = 0
+  for (const d of composed) {
+    const c = countDiffLines(d)
+    added += c.added
+    removed += c.removed
+  }
+  const first = composed[0]
+  const summary: FileDiffSummary | null =
+    added === 0 && removed === 0 && first?.oldText !== null
+      ? null
+      : {
+          path,
+          added,
+          removed,
+          edits,
+          isNew: first !== undefined && (first.oldText === null || (first.oldText === '' && first.newText.length > 0)),
+        }
+  const entry = { diffs: diffs.slice(), summary }
+  if (bucket) {
+    if (bucket.length >= 8) bucket.shift()
+    bucket.push(entry)
+  } else {
+    composedFileSummaryCache.set(firstRef, [entry])
+  }
+  return summary
+}
 
 /** True when a finished tool call ended with an error or non-zero exit code. */
 export function isToolCallFailed(n: Pick<ToolNode, 'status' | 'exitCode'>): boolean {
@@ -145,9 +206,16 @@ export function cachedToolDiffStats(
   n: ToolNode,
   deriveDiffsFn?: (node: ToolNode) => DiffFile[],
 ): { diffs: DiffFile[]; added: number; removed: number } {
-  const sig = `${n.status}:${n.diff?.length ?? 0}:${n.inputPartial ? 'p' : 'f'}`
   const hit = toolDiffCache.get(n)
-  if (hit && hit.sig === sig) return hit
+  if (
+    hit
+    && hit.status === n.status
+    && hit.diff === n.diff
+    && hit.input === n.input
+    && hit.inputPartial === n.inputPartial
+  ) {
+    return hit
+  }
   const diffs = n.diff?.length ? n.diff : (deriveDiffsFn ? deriveDiffsFn(n) : [])
   let added = 0
   let removed = 0
@@ -156,7 +224,7 @@ export function cachedToolDiffStats(
     added += c.added
     removed += c.removed
   }
-  const val = { sig, diffs, added, removed }
+  const val = { status: n.status, diff: n.diff, input: n.input, inputPartial: n.inputPartial, diffs, added, removed }
   toolDiffCache.set(n, val)
   return val
 }
@@ -194,26 +262,11 @@ export function buildTurnDiffRollup(
   let totalAdded = 0
   let totalRemoved = 0
   for (const [path, entry] of rawByPath) {
-    const composed = composeFileDiffs(entry.diffs)
-    let added = 0
-    let removed = 0
-    for (const d of composed) {
-      const c = countDiffLines(d)
-      added += c.added
-      removed += c.removed
-    }
-    const first = composed[0]
-    if (added === 0 && removed === 0 && first?.oldText !== null) continue
-    const isNew = first !== undefined && (first.oldText === null || (first.oldText === '' && first.newText.length > 0))
-    files.push({
-      path,
-      added,
-      removed,
-      edits: entry.edits,
-      isNew,
-    })
-    totalAdded += added
-    totalRemoved += removed
+    const summary = cachedComposeFileSummary(path, entry.diffs, entry.edits)
+    if (!summary) continue
+    files.push(summary)
+    totalAdded += summary.added
+    totalRemoved += summary.removed
   }
   return { files, totalAdded, totalRemoved }
 }

@@ -2,8 +2,17 @@
  * Durable Postgres-backed SSE replay log & pruning watermark store for `/api/v1/client/events` and `/api/v1/chief/events`.
  * Own work. Ensures strictly monotonic per-stream cursors across Core restarts and explicit `gap`/`reset` signaling on pruned/stale cursors.
  */
+import { sanitizePgText, sanitizePgValue } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
+
+const MAX_PENDING_PER_KIND = 50_000
+const isPgEncodingError = (err: unknown): boolean => {
+  const code = err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : undefined
+  return code === '22P05' || code === '22021' || code === '22P02'
+}
 
 export type SseStreamKind = 'client' | 'chief'
 
@@ -73,6 +82,7 @@ export class SseReplayStore {
   private readonly prunedBefore: Record<SseStreamKind, number> = { client: 0, chief: 0 }
   private readonly pending: Record<SseStreamKind, QueuedEntry[]> = { client: [], chief: [] }
   private readonly scheduled: Record<SseStreamKind, boolean> = { client: false, chief: false }
+  private readonly lastDrainFailed: Record<SseStreamKind, boolean> = { client: false, chief: false }
   private readonly lanes: Record<SseStreamKind, Promise<void>> = {
     client: Promise.resolve(),
     chief: Promise.resolve(),
@@ -119,13 +129,19 @@ export class SseReplayStore {
   ): number {
     const streamSeq = this.nextSeq[kind]++
     const payload = typeof payloadOrFactory === 'function' ? (payloadOrFactory as (seq: number) => unknown)(streamSeq) : payloadOrFactory
-    this.pending[kind].push({
+    const queue = this.pending[kind]
+    if (queue.length >= MAX_PENDING_PER_KIND) {
+      queue.splice(0, queue.length - MAX_PENDING_PER_KIND + 1)
+      this.log?.warn({ kind, cap: MAX_PENDING_PER_KIND }, 'sse replay pending queue exceeded cap; dropping oldest buffered entries')
+    }
+    queue.push({
       streamSeq,
-      eventType: eventType.slice(0, 64) || 'unknown',
-      sessionId: sessionId ?? null,
+      eventType: sanitizePgText(eventType).slice(0, 64) || 'unknown',
+      sessionId: sessionId !== undefined ? sanitizePgText(sessionId) : null,
       payload,
       createdAt,
     })
+    this.lastDrainFailed[kind] = false
     this.scheduleFlush(kind)
     return streamSeq
   }
@@ -148,10 +164,12 @@ export class SseReplayStore {
     this.lanes[kind] = this.lanes[kind]
       .then(async () => {
         this.scheduled[kind] = false
+        this.lastDrainFailed[kind] = false
         await this.drainKind(kind)
       })
       .catch((err: unknown) => {
         this.scheduled[kind] = false
+        this.lastDrainFailed[kind] = true
         this.log?.warn({ kind, err: (err as Error).message }, 'sse replay batch persist failed')
       })
   }
@@ -160,20 +178,43 @@ export class SseReplayStore {
     while (this.pending[kind].length > 0) {
       const batch = this.pending[kind].splice(0, 200)
       if (batch.length === 0) break
+      const prepared = batch.map((item) => ({
+        item,
+        json: JSON.stringify(sanitizePgValue(item.payload)),
+      }))
       const values: unknown[] = []
       const tuples: string[] = []
       let idx = 1
-      for (const item of batch) {
+      for (const { item, json } of prepared) {
         tuples.push(`($${String(idx)}, $${String(idx + 1)}, $${String(idx + 2)}, $${String(idx + 3)}, $${String(idx + 4)}::jsonb, $${String(idx + 5)})`)
-        values.push(kind, item.streamSeq, item.eventType, item.sessionId, JSON.stringify(item.payload), item.createdAt)
+        values.push(kind, item.streamSeq, item.eventType, item.sessionId, json, item.createdAt)
         idx += 6
       }
-      await this.db.query(
-        `INSERT INTO sse_replay_events(stream_kind, stream_seq, event_type, session_id, payload, created_at)
-         VALUES ${tuples.join(', ')}
-         ON CONFLICT (stream_kind, stream_seq) DO NOTHING`,
-        values,
-      )
+      try {
+        await this.db.query(
+          `INSERT INTO sse_replay_events(stream_kind, stream_seq, event_type, session_id, payload, created_at)
+           VALUES ${tuples.join(', ')}
+           ON CONFLICT (stream_kind, stream_seq) DO NOTHING`,
+          values,
+        )
+      } catch (err) {
+        if (!isPgEncodingError(err)) throw err
+        // Defense-in-depth: isolate any poison row so sibling events in the batch still persist.
+        this.log?.warn({ kind, batchSize: prepared.length, err: (err as Error).message }, 'sse replay batch hit encoding error; falling back to per-row insert')
+        for (const { item, json } of prepared) {
+          try {
+            await this.db.query(
+              `INSERT INTO sse_replay_events(stream_kind, stream_seq, event_type, session_id, payload, created_at)
+               VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+               ON CONFLICT (stream_kind, stream_seq) DO NOTHING`,
+              [kind, item.streamSeq, item.eventType, item.sessionId, json, item.createdAt],
+            )
+          } catch (rowErr) {
+            if (!isPgEncodingError(rowErr)) throw rowErr
+            this.log?.warn({ kind, streamSeq: item.streamSeq, eventType: item.eventType, err: (rowErr as Error).message }, 'dropping unserializable sse replay row')
+          }
+        }
+      }
     }
   }
 
@@ -181,8 +222,12 @@ export class SseReplayStore {
     const kinds: SseStreamKind[] = kind ? [kind] : ['client', 'chief']
     for (const k of kinds) {
       while (this.pending[k].length > 0 || this.scheduled[k]) {
-        if (this.pending[k].length > 0 && !this.scheduled[k]) this.scheduleFlush(k)
+        if (this.pending[k].length > 0 && !this.scheduled[k]) {
+          if (this.lastDrainFailed[k]) break
+          this.scheduleFlush(k)
+        }
         await this.lanes[k]
+        if (this.lastDrainFailed[k]) break
       }
       await this.lanes[k]
     }

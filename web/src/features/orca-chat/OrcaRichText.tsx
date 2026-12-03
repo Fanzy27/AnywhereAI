@@ -2,13 +2,17 @@
  * Orca-style memoized Markdown renderer with block-split streaming stability (`remend` on trailing active block only),
  * AnywhereAI `[[Wikilink]]` document linking, and Orca `file://` / local file-citation link normalization.
  */
-import { memo, useMemo } from 'react'
+import { memo, useMemo, useRef } from 'react'
 import { MarkdownText, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
 import { encodeInternalMarkdownLinks, linkifyDocRefs } from '../chat/wikilinks'
 import { normalizeMarkdownFileLinks } from '../chat/fileLinks'
 import { normalizeMarkdownBareUrls } from '../chat/urlLinks'
-import { splitStableMarkdownBlocks } from '../chat/engine/markdownBlocks'
+import { IncrementalMarkdownBlocks } from '../chat/engine/markdownBlocks'
+
+function normalizeMarkdownChunk(chunk: string): string {
+  return normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(chunk))))
+}
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   text,
@@ -38,17 +42,24 @@ export const Rich = memo(function Rich({
   const copied = t('cx.copied')
   const footnotes = t('cx.footnotes')
   const labels = useMemo(() => ({ code: { copyLabel: copy, copiedLabel: copied }, footnotes }), [copy, copied, footnotes])
+  const splitterRef = useRef<IncrementalMarkdownBlocks | null>(null)
+
+  // Orca incremental block-split pipeline: completed prefix blocks are normalized & split ONCE (true O(1) amortized
+  // per streaming delta, zero O(N²) re-regexing/re-parsing), while only the active tail runs through `remend()`.
+  const segments = useMemo(() => {
+    if (!streaming || !text.includes('\n\n')) {
+      splitterRef.current?.reset()
+      return null
+    }
+    const splitter = (splitterRef.current ??= new IncrementalMarkdownBlocks())
+    return splitter.update(text, true, normalizeMarkdownChunk)
+  }, [text, streaming])
+
   const rendered = useMemo(
-    () => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(encodeInternalMarkdownLinks(linkifyDocRefs(text)))),
-    [text],
+    () => (segments && segments.length > 1 ? null : normalizeMarkdownChunk(text)),
+    [segments, text],
   )
 
-  // Orca block-split pipeline: completed prefix blocks stay memoized (0 reparses per token delta),
-  // while only the trailing active block runs through `remend()` so unclosed code fences/links never flicker.
-  const segments = useMemo(
-    () => (streaming && rendered.includes('\n\n') ? splitStableMarkdownBlocks(rendered, true) : null),
-    [rendered, streaming],
-  )
   if (segments && segments.length > 1) {
     return (
       <div className="cx-md-blocks">
@@ -64,7 +75,7 @@ export const Rich = memo(function Rich({
       </div>
     )
   }
-  return <MarkdownText text={rendered} streaming={streaming} labels={labels} fileMentions={streaming ? undefined : fileMentions} />
+  return <MarkdownText text={rendered ?? ''} streaming={streaming} labels={labels} fileMentions={streaming ? undefined : fileMentions} />
 })
 
 /* ---------- line diff (LCS, bounded for UI responsiveness) ---------- */

@@ -121,6 +121,7 @@ export function llmFromConfig(cfg: Config, fetchImpl?: typeof fetch): LlmClient 
 export class ExtractionWorker {
   private readonly d: WorkerDeps
   private timer: ReturnType<typeof setInterval> | undefined
+  private startTimer: ReturnType<typeof setTimeout> | undefined
   private running = false
   private readonly now: () => number
 
@@ -158,11 +159,18 @@ export class ExtractionWorker {
     const tick = (): void => { void this.runOnce().catch((e: unknown) => this.d.log.warn({ err: (e as Error).message }, 'monitor tick failed')) }
     this.timer = setInterval(tick, this.d.cfg.AA_EXTRACT_INTERVAL_MS)
     this.timer.unref()
-    setTimeout(tick, 2_000).unref()
+    this.startTimer = setTimeout(() => {
+      this.startTimer = undefined
+      tick()
+    }, 2_000)
+    this.startTimer.unref()
     void this.status().then((st) => this.d.log.info({ mode: st.mode, requested: st.requested, botAvailable: st.botAvailable, llm: this.d.llm?.configured === true }, 'monitor started')).catch(() => undefined)
   }
 
-  stop(): void { if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
+  stop(): void {
+    if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined }
+    if (this.startTimer !== undefined) { clearTimeout(this.startTimer); this.startTimer = undefined }
+  }
 
   /** One pass: build windows, process up to `maxWindows`, assess task candidates, sweep deliveries. Exposed for tests/API. */
   async runOnce(o: { maxWindows?: number; forceSource?: string | undefined } = {}): Promise<{ windows: number; candidates: number; proposals: number; autoApplied: number; errors: number }> {
@@ -278,22 +286,18 @@ export class ExtractionWorker {
     if (bot === undefined) { this.d.log.debug('monitor bot is not online; windows stay queued'); return { windows: 0, errors: 0 } }
     const deps = this.sessionDeps()
     const concurrency = Math.max(1, this.d.cfg.AA_MONITOR_WORKER_CONCURRENCY)
-    let remaining = Math.max(1, maxWindows ?? concurrency)
-    const out = { windows: 0, errors: 0 }
-    while (remaining > 0) {
-      const batch: WindowRow[] = []
-      for (let i = 0; i < Math.min(concurrency, remaining); i++) {
-        const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000)
-        if (win === undefined) break
-        batch.push(win)
-      }
-      if (batch.length === 0) break
-      out.windows += batch.length
-      remaining -= batch.length
-      const results = await Promise.all(batch.map((win) => this.handToBotInWorkerSession(win, bot, deps)))
-      for (const ok of results) if (!ok) out.errors++
+    const batchLimit = Math.min(concurrency, Math.max(1, maxWindows ?? concurrency))
+    const batch: WindowRow[] = []
+    for (let i = 0; i < batchLimit; i++) {
+      const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000, { maxProcessing: concurrency })
+      if (win === undefined) break
+      batch.push(win)
     }
-    return out
+    if (batch.length === 0) return { windows: 0, errors: 0 }
+    const results = await Promise.all(batch.map((win) => this.handToBotInWorkerSession(win, bot, deps)))
+    let errors = 0
+    for (const ok of results) if (!ok) errors++
+    return { windows: batch.length, errors }
   }
 
   /**

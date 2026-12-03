@@ -19,14 +19,22 @@ const KEYS = new Set(['home', 'vault', 'workspace', 'shellData'])
 function registerDeviceIpc(deps) {
   const { app, ipcMain, dialog, shell, getWindow, isAppUrl } = deps
   let managerPromise
-  const manager = () => (managerPromise ??= (async () => {
-    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged))
-    return mod.createDeviceManager({
-      userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
-      homeDir: app.getPath('home'),
-      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
-    })
-  })())
+  const manager = () => {
+    if (!managerPromise) {
+      managerPromise = (async () => {
+        const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged))
+        return mod.createDeviceManager({
+          userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
+          homeDir: app.getPath('home'),
+          env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
+        })
+      })().catch((err) => {
+        managerPromise = undefined
+        throw err
+      })
+    }
+    return managerPromise
+  }
 
   // Main window, top frame, our own origin only (patterned on DS-Bot's assertWindow).
   const assertWindow = (e) => {
@@ -67,7 +75,16 @@ function registerDeviceIpc(deps) {
     return { revealed: true }
   })
 
-  return { CHANNELS, manager, shutdown: async () => { if (managerPromise) await (await managerPromise).stop().catch(() => undefined) } }
+  return {
+    CHANNELS,
+    manager,
+    shutdown: async () => {
+      const p = managerPromise
+      if (!p) return
+      const m = await p.catch(() => undefined)
+      await m?.stop?.().catch(() => undefined)
+    },
+  }
 }
 
 module.exports = { registerDeviceIpc, CHANNELS }

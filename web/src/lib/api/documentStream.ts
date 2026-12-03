@@ -2,7 +2,7 @@
  *  Liveness: the hub sends `event: ping` every 15s. A stream that stays silent for STALL_MS
  *  is treated as dead (mobile sleep / network switch leave sockets open but mute) and reopened from the cursor.
  *  Coming back online or to the foreground reconnects at once instead of waiting out the backoff. */
-import { isApiError, type HubClient } from './client'
+import { AUTH_CODES, isApiError, type HubClient } from './client'
 import { fetchSseSource, type SseSource } from './stream'
 import { onNativeAppState, onNativeNetworkChange, onSystemResume } from '../native'
 import { createSleepClock, type SleepClock } from './streamClock'
@@ -208,6 +208,10 @@ export class DocumentStream {
       },
       (err: unknown) => {
         if (this.stopped || gen !== this.generation || this.activeProbeNonce !== nonce) return
+        if (isApiError(err) && AUTH_CODES.has(err.code)) {
+          this.stopOnAuthError()
+          return
+        }
         if (isApiError(err) && (err.status === 404 || err.status === 405)) {
           this.probeUnsupported = true
           this.clearProbe()
@@ -387,7 +391,27 @@ export class DocumentStream {
         } catch { this.reconnect() }
       })
       source.onerror = () => { if (gen === this.generation) this.reconnect() }
-    } catch { if (!this.stopped && gen === this.generation) this.reconnect() }
+    } catch (err: unknown) {
+      if (!this.stopped && gen === this.generation) {
+        if (isApiError(err) && AUTH_CODES.has(err.code)) {
+          this.stopOnAuthError()
+        } else {
+          this.reconnect()
+        }
+      }
+    }
+  }
+  private stopOnAuthError(): void {
+    this.generation++
+    this.live = false
+    this.streamId = undefined
+    this.clearWatchdog()
+    this.clearProbe()
+    this.abortConnect()
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    this.source?.close()
+    this.source = undefined
+    this.o.onError?.()
   }
   private reconnect(immediate = false): void {
     this.generation++; this.live = false; this.streamId = undefined; this.clearWatchdog(); this.clearProbe(); this.abortConnect(); this.source?.close(); this.source = undefined; this.o.onError?.()

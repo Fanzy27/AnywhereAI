@@ -52,7 +52,15 @@ export async function lockPaths(c: Tx, paths: string[]): Promise<void> {
   // Acquire before any path lock: the library cursor must follow commit order,
   // and mixed multi-document transactions must share one lock order.
   await c.query('SELECT pg_advisory_xact_lock(727003)')
-  for (const p of [...new Set(paths)].sort()) await c.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_LOCK_NS, p])
+  const sorted = [...new Set(paths)].sort()
+  if (sorted.length === 1) {
+    await c.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_LOCK_NS, sorted[0]])
+  } else if (sorted.length > 1) {
+    await c.query(
+      'SELECT pg_advisory_xact_lock($1::int, hashtext(s.p)) FROM (SELECT p FROM unnest($2::text[]) WITH ORDINALITY AS u(p, ord) ORDER BY ord) s',
+      [DOC_LOCK_NS, sorted],
+    )
+  }
 }
 
 export async function currentOf(c: Tx, paths: string[]): Promise<{ cur: Map<string, Cur>; lastRev: Map<string, number> }> {
@@ -254,7 +262,9 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     const csId = newId('cs')
     await c.query('INSERT INTO changesets (id, session, description, created_at) VALUES ($1,$2,$3,$4)', [csId, input.session, input.description, now])
     const revisions: { path: string; revision: number; change: 'create' | 'update' | 'delete' }[] = []
-    for (const w of changed) {
+    const SQL_CHUNK = 250
+    if (changed.length === 1) {
+      const w = changed[0]!
       const before = cur.get(w.path)
       const prev = before?.revision ?? lastRev.get(w.path) ?? 0
       const rev = prev + 1
@@ -278,8 +288,112 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now])
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)', [csId, w.path, before?.body ?? null, w.body])
       revisions.push({ path: w.path, revision: rev, change: before ? 'update' : 'create' })
+    } else if (changed.length > 1) {
+      interface PreparedWrite {
+        path: string
+        rev: number
+        prev: number | null
+        body: string
+        prevBody: string | null
+        hash: string
+        tokenized: string
+        change: 'create' | 'update'
+        explicitAccess: AgentAccess | undefined
+      }
+      const prepared: PreparedWrite[] = changed.map((w) => {
+        const before = cur.get(w.path)
+        const prev = before?.revision ?? lastRev.get(w.path) ?? 0
+        const rev = prev + 1
+        const hash = sha256hex(w.body)
+        const ftsText = isHtmlDocPath(w.path) ? stripHtmlToText(w.body) : w.body
+        const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(w.path) ? ftsText.slice(0, 65_536) : '')
+        const change: 'create' | 'update' = before ? 'update' : 'create'
+        revisions.push({ path: w.path, revision: rev, change })
+        return {
+          path: w.path,
+          rev,
+          prev: prev === 0 ? null : prev,
+          body: w.body,
+          prevBody: before?.body ?? null,
+          hash,
+          tokenized,
+          change,
+          explicitAccess: internalOpts?.agentAccessByPath?.get(w.path),
+        }
+      })
+      for (let off = 0; off < prepared.length; off += SQL_CHUNK) {
+        const slice = prepared.slice(off, off + SQL_CHUNK)
+        const withAccess = slice.filter((r) => r.explicitAccess !== undefined)
+        const withoutAccess = slice.filter((r) => r.explicitAccess === undefined)
+        if (withoutAccess.length > 0) {
+          await c.query(
+            `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at)
+             SELECT t.path, $1, $2, t.rev, t.body, t.hash, t.tok, $3, $3
+               FROM unnest($4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[]) AS t(path, rev, body, hash, tok)
+             ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
+            [
+              input.session,
+              input.lang,
+              now,
+              withoutAccess.map((r) => r.path),
+              withoutAccess.map((r) => r.rev),
+              withoutAccess.map((r) => r.body),
+              withoutAccess.map((r) => r.hash),
+              withoutAccess.map((r) => r.tokenized),
+            ],
+          )
+        }
+        if (withAccess.length > 0) {
+          await c.query(
+            `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access)
+             SELECT t.path, $1, $2, t.rev, t.body, t.hash, t.tok, $3, $3, t.access
+               FROM unnest($4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::text[]) AS t(path, rev, body, hash, tok, access)
+             ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at, agent_access = EXCLUDED.agent_access`,
+            [
+              input.session,
+              input.lang,
+              now,
+              withAccess.map((r) => r.path),
+              withAccess.map((r) => r.rev),
+              withAccess.map((r) => r.body),
+              withAccess.map((r) => r.hash),
+              withAccess.map((r) => r.tokenized),
+              withAccess.map((r) => r.explicitAccess!),
+            ],
+          )
+        }
+        await c.query(
+          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
+           SELECT t.path, $1, $2, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $3, $4
+             FROM unnest($5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[]) AS t(path, rev, body, hash, prev_rev, change_type)`,
+          [
+            input.session,
+            input.lang,
+            csId,
+            now,
+            slice.map((r) => r.path),
+            slice.map((r) => r.rev),
+            slice.map((r) => r.body),
+            slice.map((r) => r.hash),
+            slice.map((r) => r.prev),
+            slice.map((r) => r.change),
+          ],
+        )
+        await c.query(
+          `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
+           SELECT $1, t.path, t.prev_body, t.next_body
+             FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, prev_body, next_body)`,
+          [
+            csId,
+            slice.map((r) => r.path),
+            slice.map((r) => r.prevBody),
+            slice.map((r) => r.body),
+          ],
+        )
+      }
     }
-    for (const d of input.deletes) {
+    if (input.deletes.length === 1) {
+      const d = input.deletes[0]!
       const before = cur.get(d.path)!
       const rev = before.revision + 1
       await c.query('DELETE FROM documents WHERE path = $1', [d.path])
@@ -288,6 +402,39 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         [d.path, input.session, before.lang, rev, sha256hex(''), before.revision, csId, now])
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,NULL)', [csId, d.path, before.body])
       revisions.push({ path: d.path, revision: rev, change: 'delete' })
+    } else if (input.deletes.length > 1) {
+      const emptyHash = sha256hex('')
+      const preparedDel = input.deletes.map((d) => {
+        const before = cur.get(d.path)!
+        const rev = before.revision + 1
+        revisions.push({ path: d.path, revision: rev, change: 'delete' })
+        return { path: d.path, lang: before.lang, rev, prev: before.revision, prevBody: before.body }
+      })
+      for (let off = 0; off < preparedDel.length; off += SQL_CHUNK) {
+        const slice = preparedDel.slice(off, off + SQL_CHUNK)
+        await c.query('DELETE FROM documents WHERE path = ANY($1::text[])', [slice.map((r) => r.path)])
+        await c.query(
+          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
+           SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4
+             FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[]) AS t(path, lang, rev, prev_rev)`,
+          [
+            input.session,
+            emptyHash,
+            csId,
+            now,
+            slice.map((r) => r.path),
+            slice.map((r) => r.lang),
+            slice.map((r) => r.rev),
+            slice.map((r) => r.prev),
+          ],
+        )
+        await c.query(
+          `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
+           SELECT $1, t.path, t.prev_body, NULL
+             FROM unnest($2::text[], $3::text[]) AS t(path, prev_body)`,
+          [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody)],
+        )
+      }
     }
     written = revisions
     return {

@@ -96,31 +96,51 @@ function groupShards(dir: DocNode, kids: DocNode[], lang: Lang): DocNode[] {
 
 function shape(nodes: DocNode[], parent: DocNode | null, lang: Lang, o: Required<Pick<ShapeOpts, 'shardDirs'>> & ShapeOpts): DocNode[] {
   // 1. owners adopt their same-named directory's content when both sit side by side (including coalescing a real folder with the exact same path)
-  const owners = nodes.filter((n) => n.type !== 'folder')
-  const ownerByPath = new Map(owners.map((x) => [x.path, x]))
-  const adopt = (n: DocNode) => owners.filter((x) => x !== n && n.path.startsWith(x.path + '/')).sort((a, b) => a.path.length - b.path.length)[0]   // shallowest owner takes the whole subtree; the recursion re-adopts deeper levels
+  const ownerByPath = new Map<string, DocNode>()
+  for (const n of nodes) if (n.type !== 'folder') ownerByPath.set(n.path, n)
+  // Walk ancestor prefixes left-to-right (O(depth) instead of O(N)): the first match is the shallowest owner,
+  // which takes the whole subtree and lets recursion re-adopt deeper levels.
+  const adopt = (n: DocNode): DocNode | undefined => {
+    let idx = n.path.indexOf('/')
+    while (idx >= 0) {
+      const own = ownerByPath.get(n.path.slice(0, idx))
+      if (own && own !== n) return own
+      idx = n.path.indexOf('/', idx + 1)
+    }
+    return undefined
+  }
   const mine = new Map<DocNode, DocNode[]>()
   const top: DocNode[] = []
   for (const n of nodes) {
     if (n.type === 'folder' && ownerByPath.has(n.path)) {
       const own = ownerByPath.get(n.path)!
-      if (n.children?.length) mine.set(own, [...(mine.get(own) ?? []), ...n.children])
+      if (n.children?.length) {
+        const list = mine.get(own)
+        if (list) list.push(...n.children)
+        else mine.set(own, [...n.children])
+      }
       continue
     }
     const own = adopt(n)
-    if (own) mine.set(own, [...(mine.get(own) ?? []), n])
-    else top.push(n)
+    if (own) {
+      const list = mine.get(own)
+      if (list) list.push(n)
+      else mine.set(own, [n])
+    } else top.push(n)
   }
   // 2. recurse, derive folder fields
   let out = top.map((n) => {
-    const kids = [...(n.children ?? []), ...(mine.get(n) ?? [])]
+    const adopted = mine.get(n)
+    const kids = n.children?.length && adopted?.length
+      ? [...n.children, ...adopted]
+      : (n.children?.length ? n.children : adopted)
     const next: DocNode = { ...n }
-    if (kids.length) next.children = shape(kids, n, lang, o)
+    if (kids && kids.length) next.children = shape(kids, n, lang, o)
     if (n.type === 'folder') {
       const names = new Map((next.children ?? []).map((c) => [nameOf(c.path), c.path]))
       if (names.has('AGENTS.md')) next.guide = names.get('AGENTS.md')
       if (names.has('_module.md')) next.module = names.get('_module.md')
-      if (names.has('index') && !nodes.some((x) => x.path === n.path && x.type !== 'folder')) next.landing = names.get('index')
+      if (names.has('index') && !ownerByPath.has(n.path)) next.landing = names.get('index')
     }
     const ord = n.order ?? o.orderOf?.(n.path)
     if (ord !== undefined) next.order = ord
@@ -130,7 +150,10 @@ function shape(nodes: DocNode[], parent: DocNode | null, lang: Lang, o: Required
   if (parent && parent.type === 'folder' && o.shardDirs.includes(parent.path)) out = groupShards(parent, out, lang)
   // 4. depth fold
   const deep = out.filter((n) => segs(n.path) > MAX_SEGMENTS)
-  if (deep.length) out = [...out.filter((n) => !deep.includes(n)), { id: 'v:more:' + (parent?.path ?? ''), title: lang === 'zh' ? '…更深层' : '… deeper', path: (parent?.path ?? '') + '/…', type: 'folder', zone: parent?.zone ?? 'open', virtual: true, children: deep }]
+  if (deep.length) {
+    const deepSet = new Set(deep)
+    out = [...out.filter((n) => !deepSet.has(n)), { id: 'v:more:' + (parent?.path ?? ''), title: lang === 'zh' ? '…更深层' : '… deeper', path: (parent?.path ?? '') + '/…', type: 'folder', zone: parent?.zone ?? 'open', virtual: true, children: deep }]
+  }
   // 5. order
   if (parent) {
     const shard = o.shardDirs.includes(parent.path)

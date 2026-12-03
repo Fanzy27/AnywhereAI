@@ -68,6 +68,7 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
 
   const rawEntries: { path: string; isText: boolean; content?: string; sizeBytes: number }[] = []
   let totalUncompressed = 0
+  let actualUncompressed = 0
   let ptr = cdOffset
 
   for (let idx = 0; idx < entryCount; idx++) {
@@ -132,6 +133,10 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
       }
     } else {
       throw new ProtocolError('E_VALIDATION', `unsupported zip compression method (${String(method)}) for "${name}"`)
+    }
+    actualUncompressed += raw.length
+    if (actualUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new ProtocolError('E_VALIDATION', 'archive uncompressed size exceeds 64 MiB limit')
     }
     rawEntries.push({ path: name, isText: true, content: raw.toString('utf8'), sizeBytes: raw.length })
   }

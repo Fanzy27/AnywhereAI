@@ -36,6 +36,7 @@ import {
   isProcessNode,
   toolDiffs,
   type TNode,
+  type ToolNode,
   type Transcript as FoldedTranscript,
 } from '../../lib/agentEvents'
 import { commandFilePath, toolFilePaths, type FileOpenRequest } from '../inspector/model'
@@ -86,6 +87,46 @@ function validAt(t: number | undefined): number | undefined {
 
 function isTimeBreak(prev: number, cur: number): boolean {
   return cur - prev >= CHAT_BUBBLE_GAP_MS || !sameLocalDay(prev, cur)
+}
+
+const toolPathsCache = new WeakMap<ToolNode, {
+  input: ToolNode['input']
+  locations: ToolNode['locations']
+  diff: ToolNode['diff']
+  inputPartial: boolean | undefined
+  paths: readonly string[]
+}>()
+
+function pathsOfToolNode(x: ToolNode): readonly string[] {
+  const cached = toolPathsCache.get(x)
+  if (
+    cached
+    && cached.input === x.input
+    && cached.locations === x.locations
+    && cached.diff === x.diff
+    && cached.inputPartial === x.inputPartial
+  ) {
+    return cached.paths
+  }
+  const paths: string[] = []
+  for (const p of toolFilePaths(x.input, x.locations)) {
+    const clean = p?.trim()
+    if (clean) paths.push(clean)
+  }
+  const cmdPath = commandFilePath(x.input)?.trim()
+  if (cmdPath) paths.push(cmdPath)
+  for (const d of toolDiffs(x)) {
+    const clean = d.path?.trim()
+    if (clean) paths.push(clean)
+  }
+  toolPathsCache.set(x, {
+    input: x.input,
+    locations: x.locations,
+    diff: x.diff,
+    inputPartial: x.inputPartial,
+    paths,
+  })
+  return paths
 }
 
 function blockTimeRange(b: Block): { start: number; end: number } | undefined {
@@ -855,23 +896,119 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
   }, [])
 
+  const jumpingToBottom = useRef(false)
+  const jumpLastScrollTop = useRef(0)
+  const jumpDeadline = useRef(0)
+  const jumpSettleFrame = useRef(0)
+  const useVirtualRef = useRef(useVirtual); useVirtualRef.current = useVirtual
+  const renderGroupCountRef = useRef(renderGroups.length); renderGroupCountRef.current = renderGroups.length
+  const virtualizerRef = useRef(virtualizer); virtualizerRef.current = virtualizer
+
+  const cancelJumpToBottom = useCallback(() => {
+    jumpingToBottom.current = false
+    if (jumpSettleFrame.current) {
+      cancelAnimationFrame(jumpSettleFrame.current)
+      jumpSettleFrame.current = 0
+    }
+  }, [])
+
   const toBottom = useCallback((smooth = false) => {
     cancelSnapBack()
+    cancelJumpToBottom()
     const el = scroller.current
     if (!el) return
-    const target = Math.max(0, el.scrollHeight - el.clientHeight)
-    progMarks.mark(target)
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto',
-    })
+    const geo = geometryOf(el)
+    const dist = distanceFromBottom(geo)
+    const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const isVirtual = useVirtualRef.current
+    const groupCount = renderGroupCountRef.current
+    // In virtualized mode, smooth-scrolling across unmeasured rows causes scrollHeight drift as bottom rows mount;
+    // jump straight to the last index and run a brief rAF settle pass so newly measured tail rows land cleanly at dist=0.
+    const wantSmooth = smooth && !reducedMotion && (!isVirtual || dist <= el.clientHeight * 1.5)
+
     stick.current = true
     view.current = null
     prevDistRef.current = 0
     topLoadArmed.current = true
     setAway(false)
     setFresh(0)
-  }, [cancelSnapBack, progMarks])
+
+    if (wantSmooth) {
+      const target = Math.max(0, el.scrollHeight - el.clientHeight)
+      jumpingToBottom.current = true
+      jumpLastScrollTop.current = el.scrollTop
+      jumpDeadline.current = Date.now() + 900
+      progMarks.mark(target)
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+      let framesLeft = 60
+      const settleSmooth = () => {
+        jumpSettleFrame.current = 0
+        const s = scroller.current
+        if (!s || !stick.current || !jumpingToBottom.current) return
+        const d = distanceFromBottom(geometryOf(s))
+        if (d <= 4) {
+          jumpingToBottom.current = false
+          return
+        }
+        framesLeft--
+        if (framesLeft <= 0 || Date.now() >= jumpDeadline.current) {
+          jumpingToBottom.current = false
+          const finalTarget = Math.max(0, s.scrollHeight - s.clientHeight)
+          progMarks.mark(finalTarget)
+          s.scrollTop = s.scrollHeight
+          return
+        }
+        jumpSettleFrame.current = requestAnimationFrame(settleSmooth)
+      }
+      jumpSettleFrame.current = requestAnimationFrame(settleSmooth)
+      return
+    }
+
+    jumpingToBottom.current = true
+    jumpLastScrollTop.current = el.scrollTop
+    jumpDeadline.current = Date.now() + 600
+    if (isVirtual && groupCount > 0) {
+      try {
+        virtualizerRef.current.scrollToIndex(groupCount - 1, { align: 'end', behavior: 'auto' })
+      } catch {
+        // Fallback to native scrollTop below if virtualizer hasn't measured yet
+      }
+    }
+    const target = Math.max(0, el.scrollHeight - el.clientHeight)
+    progMarks.mark(target)
+    el.scrollTop = el.scrollHeight
+    jumpLastScrollTop.current = el.scrollTop
+
+    let framesLeft = isVirtual ? 20 : 6
+    let stableAtBottom = 0
+    const settleInstant = () => {
+      jumpSettleFrame.current = 0
+      const s = scroller.current
+      if (!s || !stick.current || !jumpingToBottom.current) return
+      const d = distanceFromBottom(geometryOf(s))
+      if (d > 2) {
+        stableAtBottom = 0
+        const nextTarget = Math.max(0, s.scrollHeight - s.clientHeight)
+        progMarks.mark(nextTarget)
+        s.scrollTop = s.scrollHeight
+        jumpLastScrollTop.current = s.scrollTop
+      } else {
+        stableAtBottom++
+        if (stableAtBottom >= 2) {
+          jumpingToBottom.current = false
+          return
+        }
+      }
+      framesLeft--
+      if (framesLeft > 0 && Date.now() < jumpDeadline.current) {
+        jumpSettleFrame.current = requestAnimationFrame(settleInstant)
+      } else {
+        jumpingToBottom.current = false
+      }
+    }
+    jumpSettleFrame.current = requestAnimationFrame(settleInstant)
+  }, [cancelJumpToBottom, cancelSnapBack, progMarks])
 
   const loadOlderNow = useCallback(() => {
     lastOlderLoad.current = Date.now()
@@ -884,7 +1021,9 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     cancelSnapBack()
     const el = scroller.current
     if (!el) return
+    if (e.deltaY < 0) cancelJumpToBottom()
     if (stick.current && readerGestureLeavesEnd({ kind: 'wheel', deltaY: e.deltaY, zoom: e.ctrlKey }, geometryOf(el))) {
+      cancelJumpToBottom()
       stick.current = false
       setAway(true)
     }
@@ -895,10 +1034,11 @@ export const OrcaTranscript = memo(function OrcaTranscript({
         loadOlderNow()
       }
     }
-  }, [cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
+  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
 
   const onTouchStart = useCallback(() => {
     touchActive.current = true
+    cancelJumpToBottom()
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'touch-drag' }, geometryOf(el))) {
@@ -908,7 +1048,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (!loadingHistory && Date.now() - lastOlderLoad.current > 600) {
       topLoadArmed.current = true
     }
-  }, [loadingHistory])
+  }, [cancelJumpToBottom, loadingHistory])
 
   const onTouchEnd = useCallback(() => {
     touchActive.current = false
@@ -919,17 +1059,19 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'key', key: e.key, shift: e.shiftKey }, geometryOf(el))) {
+      cancelJumpToBottom()
       stick.current = false
       setAway(true)
     }
     if ((e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') && !loadingHistory && Date.now() - lastOlderLoad.current > 600) {
+      cancelJumpToBottom()
       topLoadArmed.current = true
       if (el.scrollHeight <= el.clientHeight + 4 && hasMoreHistory && onLoadOlder !== undefined) {
         stick.current = false
         loadOlderNow()
       }
     }
-  }, [cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
+  }, [cancelJumpToBottom, cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
 
   const railItemsRef = useRef(railItems); railItemsRef.current = railItems
 
@@ -940,7 +1082,18 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const dist = distanceFromBottom(geo)
     const programmatic = progMarks.consume(geo.scrollTop)
     if (stick.current) {
-      if (!programmatic && (dist > 80 || (geo.scrollTop <= 32 && hasMoreHistory && geo.scrollHeight > geo.clientHeight))) {
+      if (jumpingToBottom.current) {
+        // Explicit upward drag (e.g. native scrollbar thumb) away from bottom cancels the jump immediately.
+        if (!programmatic && dist > 80 && geo.scrollTop < jumpLastScrollTop.current - 16) {
+          cancelJumpToBottom()
+          stick.current = false
+        } else {
+          jumpLastScrollTop.current = Math.max(jumpLastScrollTop.current, geo.scrollTop)
+          if (dist <= 4 && !jumpSettleFrame.current) {
+            jumpingToBottom.current = false
+          }
+        }
+      } else if (!programmatic && (dist > 80 || (geo.scrollTop <= 32 && hasMoreHistory && geo.scrollHeight > geo.clientHeight))) {
         stick.current = false
       }
     } else {
@@ -982,15 +1135,17 @@ export const OrcaTranscript = memo(function OrcaTranscript({
       && Date.now() - lastOlderLoad.current > 600) {
       loadOlderNow()
     }
-  }, [hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder, progMarks, remember])
+  }, [cancelJumpToBottom, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder, progMarks, remember])
 
   useEffect(() => () => {
     if (railTimer.current !== null) window.clearTimeout(railTimer.current)
     cancelSnapBack()
-  }, [cancelSnapBack])
+    cancelJumpToBottom()
+  }, [cancelJumpToBottom, cancelSnapBack])
 
   const onSelectRail = useCallback((item: RailTurnItem) => {
     cancelSnapBack()
+    cancelJumpToBottom()
     const sc = scroller.current
     if (!sc) return
     stick.current = false
@@ -1001,13 +1156,16 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     }
     const target = sc.querySelector(`[data-orca-gidx="${item.groupIndex}"]`)
     if (target) target.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-  }, [cancelSnapBack, useVirtual, virtualizer])
+  }, [cancelJumpToBottom, cancelSnapBack, useVirtual, virtualizer])
 
   // Land at tail ONCE per mounted conversation
   const landed = useRef(false)
   useLayoutEffect(() => {
     if (!landed.current && !loading && nodes.length > 0) { landed.current = true; toBottom() }
   }, [loading, nodes.length, toBottom])
+
+  const prevCollapsedTurns = useRef(collapsedTurns)
+  const prevExpandedTurns = useRef(expandedTurns)
 
   // Anchor compensation ONLY on layout-changing commits when detached.
   // Uses a multi-anchor 3-tier strategy so prepends NEVER leave the reader stranded at `scrollTop = 0`:
@@ -1039,11 +1197,14 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     const loadJustFinished = prevLoadingHistory.current && !loadingHistory
     const tailPreservedGrowth = oldCount > 0 && renderGroups.length > oldCount && oldLastKey !== null && curLastKey === oldLastKey
     const didPrepend = prependedCount > 0 || tailPreservedGrowth || (loadJustFinished && renderGroups.length > oldCount)
+    const foldChanged = prevCollapsedTurns.current !== collapsedTurns || prevExpandedTurns.current !== expandedTurns
 
     prevHeadKeys.current = curHeadKeys
     prevGroupCount.current = renderGroups.length
     prevLastGroupKey.current = curLastKey
     prevLoadingHistory.current = loadingHistory
+    prevCollapsedTurns.current = collapsedTurns
+    prevExpandedTurns.current = expandedTurns
 
     if (didPrepend || loadJustFinished) {
       lastOlderLoad.current = Date.now()
@@ -1051,6 +1212,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
     const v = view.current
     if (!sc || !inn || !v || stick.current) return
+
+    // Fast path while scrolled up in virtualized mode during pure tail streaming:
+    // nothing above the viewport prepended or folded and scrollTop didn't move — avoid forced layout reads every delta.
+    if (useVirtual && !didPrepend && !loadJustFinished && !foldChanged && Math.abs(sc.scrollTop - v.scrollTop) <= 0.5) {
+      v.scrollHeight = sc.scrollHeight
+      return
+    }
 
     const scTop = sc.getBoundingClientRect().top
     const heightGrowth = sc.scrollHeight - v.scrollHeight
@@ -1227,35 +1395,49 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const prevSubagentNamesRef = useRef<Map<string, string>>(new Map())
   const subagentNames = useMemo(() => {
     const m = new Map<string, string>()
     const walk = (list: TNode[]): void => {
       for (const x of list) if (x.k === 'agent') { m.set(x.path[x.path.length - 1] ?? x.id, x.name); walk(x.nodes) }
     }
     walk(nodes)
+    const prev = prevSubagentNamesRef.current
+    if (m.size === prev.size) {
+      let same = true
+      for (const [k, v] of m) {
+        if (prev.get(k) !== v) { same = false; break }
+      }
+      if (same) return prev
+    }
+    prevSubagentNamesRef.current = m
     return m
   }, [nodes])
 
   // Collect every file path touched in tool calls / diffs so relative or bare citations in chat resolve accurately.
+  const prevKnownPathsRef = useRef<string[]>([])
   const knownPaths = useMemo(() => {
     const out: string[] = []
     const seen = new Set<string>()
-    const add = (p: string | undefined) => {
-      const clean = p?.trim()
-      if (!clean || seen.has(clean)) return
-      seen.add(clean)
-      out.push(clean)
-    }
     const walk = (list: readonly TNode[]) => {
       for (const x of list) {
         if (x.k === 'agent') { walk(x.nodes); continue }
         if (x.k !== 'tool') continue
-        for (const p of toolFilePaths(x.input, x.locations)) add(p)
-        add(commandFilePath(x.input))
-        for (const d of toolDiffs(x)) add(d.path)
+        for (const clean of pathsOfToolNode(x)) {
+          if (!seen.has(clean)) { seen.add(clean); out.push(clean) }
+        }
       }
     }
     walk(nodes)
+    const prev = prevKnownPathsRef.current
+    if (out.length === prev.length) {
+      let same = true
+      for (let i = 0; i < out.length; i++) {
+        if (out[i] !== prev[i]) { same = false; break }
+      }
+      if (same) return prev
+    }
+    prevKnownPathsRef.current = out
     return out
   }, [nodes])
 
