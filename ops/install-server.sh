@@ -40,12 +40,14 @@ DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
 RUN_DIR=${AA_RUN_DIR:-/var/lib/anywhereai/run}
 LOG_DIR=${AA_LOG_DIR:-/var/log/anywhereai}
 CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
+BIN_DIR=${AA_BIN_DIR:-/usr/local/bin}
 SERVICE_USER=${AA_SERVICE_USER:-anywhereai}
 CHIEF_USER=${AA_CHIEF_USER:-anywhereai-chief}
 NODE_VERSION=${AA_NODE_VERSION:-24.22.3}
 MIRROR_PREFIX=${AA_MIRROR_PREFIX:-}
 MIRROR_FALLBACKS=${AA_MIRROR_FALLBACKS:-"https://ghfast.top/ https://gh-proxy.com/"}
 NODE_MIRROR_BASE=${AA_NODE_MIRROR_BASE:-https://npmmirror.com/mirrors/node}
+HEALTH_TIMEOUT_SECONDS=${AA_HEALTH_TIMEOUT_SECONDS:-60}
 
 BUNDLE=""
 CHIEF_BUNDLE=""
@@ -107,6 +109,12 @@ case "$TUNNEL" in none|tailscale|cloudflare) ;; *) die "--tunnel must be none|ta
 case "$SERVICE_MANAGER_OPT" in auto|systemd|supervisor) ;; *) die "--service-manager must be auto|systemd|supervisor";; esac
 if ! printf '%s' "$CORE_PORT" | grep -Eq '^[0-9]+$' || [ "$CORE_PORT" -lt 1 ] || [ "$CORE_PORT" -gt 65535 ]; then
   die "--port must be an integer between 1 and 65535"
+fi
+if ! printf '%s' "$CODE_TTL" | grep -Eq '^[0-9]+$' || [ "$CODE_TTL" -lt 60 ] || [ "$CODE_TTL" -gt 86400 ]; then
+  die "--code-ttl must be an integer between 60 and 86400"
+fi
+if ! printf '%s' "$HEALTH_TIMEOUT_SECONDS" | grep -Eq '^[0-9]+$' || [ "$HEALTH_TIMEOUT_SECONDS" -lt 1 ]; then
+  HEALTH_TIMEOUT_SECONDS=60
 fi
 
 detect_container_type() {
@@ -189,10 +197,11 @@ download_url() {
       ;;
     https://nodejs.org/dist/*)
       local rel=${url#https://nodejs.org/dist/}
+      local nm_base=${NODE_MIRROR_BASE%/}
       if [ -n "$MIRROR_PREFIX" ]; then
-        candidates+=("${NODE_MIRROR_BASE}/${rel}" "$url")
+        candidates+=("${nm_base}/${rel}" "$url")
       else
-        candidates+=("$url" "${NODE_MIRROR_BASE}/${rel}")
+        candidates+=("$url" "${nm_base}/${rel}")
       fi
       ;;
     *)
@@ -288,6 +297,16 @@ svc_restart() {
   fi
 }
 
+svc_stop() {
+  local name=$1
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    systemctl stop "$name" >/dev/null 2>&1 || true
+  else
+    local short="${name#anywhereai-}"
+    [ -x "$ROOT/bin/anywhereai-ctl" ] && "$ROOT/bin/anywhereai-ctl" stop "$short" >/dev/null 2>&1 || true
+  fi
+}
+
 svc_reload_caddy() {
   if [ "$SERVICE_MANAGER" = "systemd" ]; then
     systemctl enable --now caddy >/dev/null 2>&1 || true
@@ -303,261 +322,387 @@ install_supervisor_scripts() {
     return 0
   fi
   install -d -m 0755 "$ROOT/bin" "$RUN_DIR" "$LOG_DIR"
-  cat > "$ROOT/bin/anywhereai-supervise" <<SUPBIN
-#!/usr/bin/env bash
-set -u
-SVC=\${1:?service name required}
-ROOT=${ROOT}
-STATE_DIR=${STATE_DIR}
-DATA_DIR=${DATA_DIR}
-RUN_DIR=${RUN_DIR}
-LOG_DIR=${LOG_DIR}
-CHIEF_HOME=${CHIEF_HOME}
-SERVICE_USER=${SERVICE_USER}
-CHIEF_USER=${CHIEF_USER}
-NODE_BIN=${NODE_BIN}
-CHIEF_WORKDIR=${CHIEF_WORKDIR:-$ROOT/current}
-CHIEF_ENTRYPOINT=${CHIEF_ENTRYPOINT:-packages/agents/runtime/device.mjs}
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -u\n'
+    printf 'SVC=${1:?service name required}\n'
+    printf 'ROOT=%q\n' "$ROOT"
+    printf 'STATE_DIR=%q\n' "$STATE_DIR"
+    printf 'DATA_DIR=%q\n' "$DATA_DIR"
+    printf 'RUN_DIR=%q\n' "$RUN_DIR"
+    printf 'LOG_DIR=%q\n' "$LOG_DIR"
+    printf 'CHIEF_HOME=%q\n' "$CHIEF_HOME"
+    printf 'SERVICE_USER=%q\n' "$SERVICE_USER"
+    printf 'CHIEF_USER=%q\n' "$CHIEF_USER"
+    printf 'NODE_BIN=%q\n' "$NODE_BIN"
+    printf 'CHIEF_WORKDIR=%q\n' "${CHIEF_WORKDIR:-$ROOT/current}"
+    printf 'CHIEF_ENTRYPOINT=%q\n' "${CHIEF_ENTRYPOINT:-packages/agents/runtime/device.mjs}"
+    cat <<'SUPBIN'
 
-mkdir -p "\$RUN_DIR" "\$LOG_DIR"
-echo "\$\$" > "\$RUN_DIR/\$SVC.sup.pid"
+case "$SVC" in
+  core|chief|caddy|ip-renew) ;;
+  *)
+    printf 'unknown service: %s\n' "$SVC" >&2
+    exit 2
+    ;;
+esac
+
+mkdir -p "$RUN_DIR" "$LOG_DIR"
+echo "$$" > "$RUN_DIR/$SVC.sup.pid"
 
 STOPPING=0
 CHILD_PID=""
+SLEEP_PID=""
+
+reap_child_group() {
+  local pgid=$1
+  [ -n "$pgid" ] || return 0
+  if kill -0 -- -"$pgid" 2>/dev/null; then
+    kill -TERM -- -"$pgid" 2>/dev/null || true
+    for _ in $(seq 1 10); do
+      kill -0 -- -"$pgid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL -- -"$pgid" 2>/dev/null || true
+  fi
+}
 
 cleanup() {
   STOPPING=1
-  if [ -n "\$CHILD_PID" ] && kill -0 "\$CHILD_PID" 2>/dev/null; then
-    kill -TERM -- -"\$CHILD_PID" 2>/dev/null || kill -TERM "\$CHILD_PID" 2>/dev/null || true
-    for _ in \$(seq 1 20); do
-      kill -0 "\$CHILD_PID" 2>/dev/null || break
-      sleep 0.5
-    done
-    kill -KILL -- -"\$CHILD_PID" 2>/dev/null || kill -KILL "\$CHILD_PID" 2>/dev/null || true
+  if [ -n "$SLEEP_PID" ] && kill -0 "$SLEEP_PID" 2>/dev/null; then
+    kill -TERM "$SLEEP_PID" 2>/dev/null || true
   fi
-  rm -f "\$RUN_DIR/\$SVC.pid" "\$RUN_DIR/\$SVC.sup.pid"
+  if [ -n "$CHILD_PID" ]; then
+    if kill -0 "$CHILD_PID" 2>/dev/null; then
+      # Signal direct child first so Core/Chief perform graceful shutdown (Postgres / DSH host).
+      kill -TERM "$CHILD_PID" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$CHILD_PID" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+    # Clean up any surviving grandchildren in the child's process group (created via setsid).
+    reap_child_group "$CHILD_PID"
+    kill -KILL "$CHILD_PID" 2>/dev/null || true
+  fi
+  rm -f "$RUN_DIR/$SVC.pid" "$RUN_DIR/$SVC.sup.pid"
   exit 0
 }
 trap cleanup TERM INT HUP
 
-run_as_target() {
-  local target_user=\$1 target_home=\$2 workdir=\$3
-  shift 3
-  cd "\$workdir" || exit 1
-  umask 0007
-  if [ "\$(id -u)" != 0 ] || [ "\$(id -un)" = "\$target_user" ] || [ "\$target_user" = "root" ]; then
-    exec "\$@"
-  fi
-  export HOME="\$target_home" USER="\$target_user" LOGNAME="\$target_user"
-  local uid gid
-  uid=\$(id -u "\$target_user" 2>/dev/null || true)
-  gid=\$(id -g "\$target_user" 2>/dev/null || true)
-  if [ -n "\$uid" ] && [ -n "\$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="\$uid" --regid="\$gid" --init-groups true >/dev/null 2>&1; then
-    exec setpriv --reuid="\$uid" --regid="\$gid" --init-groups -- "\$@"
-  elif command -v runuser >/dev/null 2>&1; then
-    exec runuser -u "\$target_user" -- "\$@"
-  elif command -v su >/dev/null 2>&1; then
-    exec su -s /bin/sh "\$target_user" -c 'exec "\$@"' -- sh "\$@"
+interruptible_sleep() {
+  local secs=$1
+  sleep "$secs" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID" 2>/dev/null || true
+  SLEEP_PID=""
+}
+
+exec_in_new_group() {
+  if command -v setsid >/dev/null 2>&1; then
+    exec setsid "$@"
   else
-    exec sudo -E -u "\$target_user" -- "\$@"
+    exec "$@"
   fi
 }
 
-while [ "\$STOPPING" = 0 ]; do
-  case "\$SVC" in
+run_as_target() {
+  local target_user=$1 target_home=$2 workdir=$3
+  shift 3
+  cd "$workdir" || exit 1
+  umask 0007
+  if [ "$(id -u)" != 0 ] || [ "$(id -un)" = "$target_user" ] || [ "$target_user" = "root" ]; then
+    exec_in_new_group "$@"
+  fi
+  export HOME="$target_home" USER="$target_user" LOGNAME="$target_user"
+  local uid gid
+  uid=$(id -u "$target_user" 2>/dev/null || true)
+  gid=$(id -g "$target_user" 2>/dev/null || true)
+  if [ -n "$uid" ] && [ -n "$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$uid" --regid="$gid" --init-groups true >/dev/null 2>&1; then
+    exec_in_new_group setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    exec_in_new_group runuser -u "$target_user" -- "$@"
+  elif command -v su >/dev/null 2>&1; then
+    exec_in_new_group su -s /bin/sh "$target_user" -c 'exec "$@"' -- sh "$@"
+  else
+    exec_in_new_group sudo -E -u "$target_user" -- "$@"
+  fi
+}
+
+while [ "$STOPPING" = 0 ]; do
+  case "$SVC" in
     core)
       (
         set -a
-        [ -f "\$STATE_DIR/core.env" ] && . "\$STATE_DIR/core.env"
+        [ -f "$STATE_DIR/core.env" ] && . "$STATE_DIR/core.env"
         set +a
-        run_as_target "\$SERVICE_USER" "\$ROOT" "\$ROOT/current" "\$NODE_BIN" packages/core/dist/main.js
+        run_as_target "$SERVICE_USER" "$ROOT" "$ROOT/current" "$NODE_BIN" packages/core/dist/main.js
       ) &
-      CHILD_PID=\$!
-      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
-      wait "\$CHILD_PID" || true
-      rm -f "\$RUN_DIR/\$SVC.pid"
-      [ "\$STOPPING" = 1 ] && break
-      printf '[%s] anywhereai-core exited; restarting in 3s...\n' "\$(date -u +%FT%TZ)"
-      sleep 3
+      CHILD_PID=$!
+      echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
+      wait "$CHILD_PID" || true
+      # Reap orphaned grandchildren (e.g. embedded postgres after Core OOM/SIGKILL) before restarting,
+      # matching systemd KillMode=control-group so restart never deadlocks on stale postmaster.pid.
+      reap_child_group "$CHILD_PID"
+      rm -f "$RUN_DIR/$SVC.pid"
+      [ "$STOPPING" = 1 ] && break
+      printf '[%s] anywhereai-core exited; restarting in 3s...\n' "$(date -u +%FT%TZ)"
+      interruptible_sleep 3
       ;;
     chief)
       (
         set -a
-        [ -f "\$STATE_DIR/chief.env" ] && . "\$STATE_DIR/chief.env"
+        [ -f "$STATE_DIR/chief.env" ] && . "$STATE_DIR/chief.env"
         set +a
-        run_as_target "\$CHIEF_USER" "\$CHIEF_HOME" "\$CHIEF_WORKDIR" "\$NODE_BIN" "\$CHIEF_ENTRYPOINT"
+        run_as_target "$CHIEF_USER" "$CHIEF_HOME" "$CHIEF_WORKDIR" "$NODE_BIN" "$CHIEF_ENTRYPOINT"
       ) &
-      CHILD_PID=\$!
-      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
-      wait "\$CHILD_PID" || true
-      rm -f "\$RUN_DIR/\$SVC.pid"
-      [ "\$STOPPING" = 1 ] && break
-      printf '[%s] anywhereai-chief exited; restarting in 5s...\n' "\$(date -u +%FT%TZ)"
-      sleep 5
+      CHILD_PID=$!
+      echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
+      wait "$CHILD_PID" || true
+      reap_child_group "$CHILD_PID"
+      rm -f "$RUN_DIR/$SVC.pid"
+      [ "$STOPPING" = 1 ] && break
+      printf '[%s] anywhereai-chief exited; restarting in 5s...\n' "$(date -u +%FT%TZ)"
+      interruptible_sleep 5
       ;;
     caddy)
-      CADDY_BIN=\$(command -v caddy || echo /usr/local/bin/caddy)
+      CADDY_BIN=$(command -v caddy || echo /usr/local/bin/caddy)
       (
         cd /etc/caddy 2>/dev/null || true
-        exec "\$CADDY_BIN" run --environ --config /etc/caddy/Caddyfile
+        exec_in_new_group "$CADDY_BIN" run --environ --config /etc/caddy/Caddyfile
       ) &
-      CHILD_PID=\$!
-      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
-      wait "\$CHILD_PID" || true
-      rm -f "\$RUN_DIR/\$SVC.pid"
-      [ "\$STOPPING" = 1 ] && break
-      printf '[%s] caddy exited; restarting in 5s...\n' "\$(date -u +%FT%TZ)"
-      sleep 5
+      CHILD_PID=$!
+      echo "$CHILD_PID" > "$RUN_DIR/$SVC.pid"
+      wait "$CHILD_PID" || true
+      reap_child_group "$CHILD_PID"
+      rm -f "$RUN_DIR/$SVC.pid"
+      [ "$STOPPING" = 1 ] && break
+      printf '[%s] caddy exited; restarting in 5s...\n' "$(date -u +%FT%TZ)"
+      interruptible_sleep 5
       ;;
     ip-renew)
-      while [ "\$STOPPING" = 0 ]; do
-        sleep 21600 &
-        CHILD_PID=\$!
-        wait "\$CHILD_PID" || true
-        [ "\$STOPPING" = 1 ] && break
-        if [ -x "\$ROOT/acme/acme.sh" ]; then
-          "\$ROOT/acme/acme.sh" --cron --home "\$ROOT/acme" --config-home "\$ROOT/acme/config" --cert-home "\$ROOT/acme/certs" || true
+      while [ "$STOPPING" = 0 ]; do
+        interruptible_sleep 21600
+        [ "$STOPPING" = 1 ] && break
+        if [ -x "$ROOT/acme/acme.sh" ]; then
+          "$ROOT/acme/acme.sh" --cron --home "$ROOT/acme" --config-home "$ROOT/acme/config" --cert-home "$ROOT/acme/certs" || true
         fi
       done
-      ;;
-    *)
-      printf 'unknown service: %s\n' "\$SVC" >&2
-      exit 2
       ;;
   esac
 done
 SUPBIN
+  } > "$ROOT/bin/anywhereai-supervise"
   chmod 0755 "$ROOT/bin/anywhereai-supervise"
 
-  cat > "$ROOT/bin/anywhereai-ctl" <<CTLBIN
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT=${ROOT}
-RUN_DIR=${RUN_DIR}
-LOG_DIR=${LOG_DIR}
-SUP_BIN="\$ROOT/bin/anywhereai-supervise"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'ROOT=%q\n' "$ROOT"
+    printf 'STATE_DIR=%q\n' "$STATE_DIR"
+    printf 'RUN_DIR=%q\n' "$RUN_DIR"
+    printf 'LOG_DIR=%q\n' "$LOG_DIR"
+    cat <<'CTLBIN'
+SUP_BIN="$ROOT/bin/anywhereai-supervise"
 
-mkdir -p "\$RUN_DIR" "\$LOG_DIR"
+mkdir -p "$RUN_DIR" "$LOG_DIR"
+
+validate_svc() {
+  case "$1" in
+    core|chief|caddy|ip-renew) return 0 ;;
+    *)
+      printf 'unknown service: %s (expected core|chief|caddy|ip-renew)\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+}
 
 is_running() {
-  local svc=\$1
-  local pf="\$RUN_DIR/\$svc.sup.pid"
-  [ -s "\$pf" ] && kill -0 "\$(cat "\$pf" 2>/dev/null)" 2>/dev/null
+  local svc=$1
+  local pf="$RUN_DIR/$svc.sup.pid"
+  [ -s "$pf" ] && kill -0 "$(cat "$pf" 2>/dev/null)" 2>/dev/null
 }
 
 start_one() {
-  local svc=\$1
-  if is_running "\$svc"; then
+  local svc=$1
+  validate_svc "$svc"
+  if is_running "$svc"; then
     return 0
   fi
   if command -v setsid >/dev/null 2>&1; then
-    setsid bash "\$SUP_BIN" "\$svc" </dev/null >>"\$LOG_DIR/\$svc.log" 2>&1 &
+    setsid bash "$SUP_BIN" "$svc" </dev/null >>"$LOG_DIR/$svc.log" 2>&1 &
   else
-    nohup bash "\$SUP_BIN" "\$svc" </dev/null >>"\$LOG_DIR/\$svc.log" 2>&1 &
+    nohup bash "$SUP_BIN" "$svc" </dev/null >>"$LOG_DIR/$svc.log" 2>&1 &
   fi
   disown 2>/dev/null || true
-  for _ in \$(seq 1 20); do
-    [ -s "\$RUN_DIR/\$svc.sup.pid" ] && break
+  for _ in $(seq 1 20); do
+    [ -s "$RUN_DIR/$svc.sup.pid" ] && break
     sleep 0.1
   done
 }
 
 stop_one() {
-  local svc=\$1
+  local svc=$1
+  validate_svc "$svc"
   local sup_pid="" child_pid=""
-  [ -s "\$RUN_DIR/\$svc.sup.pid" ] && sup_pid=\$(cat "\$RUN_DIR/\$svc.sup.pid" 2>/dev/null || true)
-  [ -s "\$RUN_DIR/\$svc.pid" ] && child_pid=\$(cat "\$RUN_DIR/\$svc.pid" 2>/dev/null || true)
-  if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null; then
-    kill -TERM "\$sup_pid" 2>/dev/null || true
+  [ -s "$RUN_DIR/$svc.sup.pid" ] && sup_pid=$(cat "$RUN_DIR/$svc.sup.pid" 2>/dev/null || true)
+  [ -s "$RUN_DIR/$svc.pid" ] && child_pid=$(cat "$RUN_DIR/$svc.pid" 2>/dev/null || true)
+  if [ -n "$sup_pid" ] && kill -0 "$sup_pid" 2>/dev/null; then
+    # Let the supervisor handle graceful child + process-group teardown without racing its restart loop.
+    kill -TERM "$sup_pid" 2>/dev/null || true
+  elif [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
+    kill -TERM "$child_pid" 2>/dev/null || true
   fi
-  if [ -n "\$child_pid" ] && kill -0 "\$child_pid" 2>/dev/null; then
-    kill -TERM "\$child_pid" 2>/dev/null || true
-  fi
-  for _ in \$(seq 1 30); do
+  for _ in $(seq 1 30); do
     local alive=0
-    [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null && alive=1
-    [ -n "\$child_pid" ] && kill -0 "\$child_pid" 2>/dev/null && alive=1
-    [ "\$alive" = 0 ] && break
+    [ -n "$sup_pid" ] && kill -0 "$sup_pid" 2>/dev/null && alive=1
+    [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null && alive=1
+    [ -n "$child_pid" ] && kill -0 -- -"$child_pid" 2>/dev/null && alive=1
+    [ "$alive" = 0 ] && break
     sleep 0.5
   done
-  [ -n "\$child_pid" ] && kill -KILL "\$child_pid" 2>/dev/null || true
-  [ -n "\$sup_pid" ] && kill -KILL "\$sup_pid" 2>/dev/null || true
-  rm -f "\$RUN_DIR/\$svc.pid" "\$RUN_DIR/\$svc.sup.pid"
+  [ -n "$child_pid" ] && kill -KILL -- -"$child_pid" 2>/dev/null || true
+  [ -n "$child_pid" ] && kill -KILL "$child_pid" 2>/dev/null || true
+  [ -n "$sup_pid" ] && kill -KILL "$sup_pid" 2>/dev/null || true
+  rm -f "$RUN_DIR/$svc.pid" "$RUN_DIR/$svc.sup.pid"
 }
 
 reload_one() {
-  local svc=\$1
-  if [ "\$svc" = "caddy" ] && is_running caddy; then
-    CADDY_BIN=\$(command -v caddy || echo /usr/local/bin/caddy)
-    "\$CADDY_BIN" reload --config /etc/caddy/Caddyfile --force
+  local svc=$1
+  validate_svc "$svc"
+  if [ "$svc" = "caddy" ] && is_running caddy; then
+    CADDY_BIN=$(command -v caddy || echo /usr/local/bin/caddy)
+    "$CADDY_BIN" reload --config /etc/caddy/Caddyfile --force
   else
-    stop_one "\$svc"
-    start_one "\$svc"
+    stop_one "$svc"
+    start_one "$svc"
   fi
 }
 
 status_one() {
-  local svc=\$1
+  local svc=$1
+  validate_svc "$svc"
   local sup_pid="" child_pid=""
-  [ -s "\$RUN_DIR/\$svc.sup.pid" ] && sup_pid=\$(cat "\$RUN_DIR/\$svc.sup.pid" 2>/dev/null || true)
-  [ -s "\$RUN_DIR/\$svc.pid" ] && child_pid=\$(cat "\$RUN_DIR/\$svc.pid" 2>/dev/null || true)
-  if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null; then
-    printf '%-18s active (supervisor=%s, pid=%s)  log=%s/%s.log\n' "anywhereai-\$svc" "\$sup_pid" "\${child_pid:-starting}" "\$LOG_DIR" "\$svc"
+  [ -s "$RUN_DIR/$svc.sup.pid" ] && sup_pid=$(cat "$RUN_DIR/$svc.sup.pid" 2>/dev/null || true)
+  [ -s "$RUN_DIR/$svc.pid" ] && child_pid=$(cat "$RUN_DIR/$svc.pid" 2>/dev/null || true)
+  if [ -n "$sup_pid" ] && kill -0 "$sup_pid" 2>/dev/null; then
+    printf '%-18s active (supervisor=%s, pid=%s)  log=%s/%s.log\n' "anywhereai-$svc" "$sup_pid" "${child_pid:-starting}" "$LOG_DIR" "$svc"
   else
-    printf '%-18s inactive  log=%s/%s.log\n' "anywhereai-\$svc" "\$LOG_DIR" "\$svc"
+    printf '%-18s inactive  log=%s/%s.log\n' "anywhereai-$svc" "$LOG_DIR" "$svc"
   fi
 }
 
 default_targets() {
   local list=(core)
-  [ -f /etc/anywhereai/chief.env ] && list+=(chief)
+  [ -f "$STATE_DIR/chief.env" ] && list+=(chief)
   [ -s /etc/caddy/Caddyfile ] && list+=(caddy)
-  [ -x "\$ROOT/acme/acme.sh" ] && list+=(ip-renew)
-  printf '%s\n' "\${list[@]}"
+  [ -x "$ROOT/acme/acme.sh" ] && list+=(ip-renew)
+  printf '%s\n' "${list[@]}"
 }
 
-ACTION=\${1:-status}
-TARGET=\${2:-all}
+do_rollback() {
+  local requested=${1:-}
+  local cur_real="" target_dir=""
+  [ -L "$ROOT/current" ] && cur_real=$(readlink -f "$ROOT/current" 2>/dev/null || true)
+  if [ -n "$requested" ]; then
+    case "$requested" in
+      */*|*..*)
+        echo "Invalid release name: $requested" >&2
+        exit 2
+        ;;
+    esac
+    target_dir="$ROOT/releases/$requested"
+    if [ ! -d "$target_dir" ]; then
+      echo "Release not found: $target_dir" >&2
+      exit 1
+    fi
+  else
+    local cand=""
+    for cand in $(ls -1r "$ROOT/releases" 2>/dev/null || true); do
+      local full="$ROOT/releases/$cand"
+      [ -d "$full" ] || continue
+      local full_real
+      full_real=$(readlink -f "$full" 2>/dev/null || printf '%s' "$full")
+      if [ "$full_real" != "$cur_real" ]; then
+        target_dir="$full"
+        break
+      fi
+    done
+    if [ -z "$target_dir" ]; then
+      echo "No previous release available in $ROOT/releases" >&2
+      exit 1
+    fi
+  fi
+  ln -sfn "$target_dir" "$ROOT/current"
+  stop_one chief 2>/dev/null || true
+  stop_one core 2>/dev/null || true
+  start_one core
+  if [ -f "$STATE_DIR/chief.env" ]; then
+    start_one chief
+  fi
+  printf 'Rolled back %s/current -> %s\n' "$ROOT" "$target_dir"
+}
 
-case "\$ACTION" in
+ACTION=${1:-status}
+TARGET=${2:-all}
+
+case "$ACTION" in
   start)
-    if [ "\$TARGET" = "all" ]; then
-      for s in \$(default_targets); do start_one "\$s"; done
+    if [ "$TARGET" = "all" ]; then
+      for s in $(default_targets); do start_one "$s"; done
     else
-      start_one "\$TARGET"
+      start_one "$TARGET"
     fi
     ;;
   stop)
-    if [ "\$TARGET" = "all" ]; then
-      for s in ip-renew caddy chief core; do stop_one "\$s"; done
+    if [ "$TARGET" = "all" ]; then
+      for s in ip-renew caddy chief core; do stop_one "$s"; done
     else
-      stop_one "\$TARGET"
+      stop_one "$TARGET"
     fi
     ;;
   restart)
-    if [ "\$TARGET" = "all" ]; then
-      for s in \$(default_targets); do stop_one "\$s"; start_one "\$s"; done
+    if [ "$TARGET" = "all" ]; then
+      for s in $(default_targets); do stop_one "$s"; start_one "$s"; done
     else
-      stop_one "\$TARGET"
-      start_one "\$TARGET"
+      stop_one "$TARGET"
+      start_one "$TARGET"
     fi
     ;;
   reload)
-    reload_one "\$TARGET"
+    if [ "$TARGET" = "all" ]; then
+      for s in $(default_targets); do reload_one "$s"; done
+    else
+      reload_one "$TARGET"
+    fi
     ;;
   status)
-    for s in \$(default_targets); do status_one "\$s"; done
+    if [ "$TARGET" = "all" ]; then
+      for s in $(default_targets); do status_one "$s"; done
+    else
+      status_one "$TARGET"
+    fi
     ;;
   logs)
-    SVC_LOG="\${2:-core}"
-    tail -n 80 "\$LOG_DIR/\$SVC_LOG.log"
+    SVC_LOG="${2:-core}"
+    validate_svc "$SVC_LOG"
+    if [ -f "$LOG_DIR/$SVC_LOG.log" ]; then
+      tail -n 80 "$LOG_DIR/$SVC_LOG.log"
+    else
+      echo "No log file yet at $LOG_DIR/$SVC_LOG.log" >&2
+      exit 1
+    fi
+    ;;
+  rollback)
+    do_rollback "${2:-}"
     ;;
   *)
-    echo "Usage: \$0 {start|stop|restart|reload|status|logs} [core|chief|caddy|ip-renew|all]" >&2
+    echo "Usage: $0 {start|stop|restart|reload|status|logs|rollback} [core|chief|caddy|ip-renew|all|<release>]" >&2
     exit 2
     ;;
 esac
 CTLBIN
+  } > "$ROOT/bin/anywhereai-ctl"
   chmod 0755 "$ROOT/bin/anywhereai-ctl"
 }
 
@@ -643,7 +788,7 @@ write_caddy_site() {
   cat <<SITE
 $site_header {
 ${tls_directive:+	$tls_directive}
-	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/stream /api/v1/chief/events /api/v1/sessions/*/stream
+	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/stream /api/v1/chief/events /api/v1/sessions/*/stream /api/v1/mcp/*
 	encode @compressible gzip
 $acme_block
 $web_block
@@ -659,12 +804,23 @@ SITE
 is_stock_caddyfile() {
   local f=$1
   [ ! -s "$f" ] && return 0
-  grep -q '/usr/share/caddy' "$f" || return 1
-  # Stock Debian/Ubuntu Caddyfile only defines a single `:80 { ... }` placeholder block.
-  if grep -E '^[[:space:]]*[^#[:space:]][^{]*\{' "$f" | grep -qvE '^[[:space:]]*:80[[:space:]]*\{'; then
-    return 1
-  fi
-  return 0
+  # Pipe-free check (immune to SIGPIPE under `set -o pipefail`):
+  # A stock Debian/Ubuntu Caddyfile has an uncommented `/usr/share/caddy` directive and ONLY `:80 {` block(s).
+  awk '
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || line ~ /^#/) next
+      if (index(line, "/usr/share/caddy") > 0) has_stock_root = 1
+      if (line ~ /^[^#{]*\{/) {
+        if (line !~ /^:80[[:space:]]*\{/) has_custom_site = 1
+      }
+    }
+    END {
+      if (has_stock_root && !has_custom_site) exit 0
+      exit 1
+    }
+  ' "$f"
 }
 
 apply_caddyfile() {
@@ -731,6 +887,8 @@ if [ "$DRY_RUN" = 0 ]; then
   usermod -aG "$SERVICE_USER" "$CHIEF_USER" 2>/dev/null || true
 fi
 run install -d -m 0750 "$STATE_DIR"
+DATA_PARENT=$(dirname "$DATA_DIR")
+[ "$DATA_PARENT" != "/" ] && [ "$DATA_PARENT" != "." ] && run install -d -m 0755 "$DATA_PARENT"
 run install -d -m 0750 "$DATA_DIR" "$DATA_DIR/vault"
 run install -d -m 0700 "$CHIEF_HOME"
 if [ "$DRY_RUN" = 0 ]; then
@@ -781,12 +939,27 @@ run mkdir -p "$ROOT/runtime"
 run ln -sfn "$(dirname "$NODE_BIN")" "$ROOT/runtime/current-bin" 2>/dev/null || true
 
 # ── 3. Unpack unified server bundle (zero npm ci when preinstalled!) ─────────────────────────────────────────
+PREV_RELEASE=""
+PREV_CHIEF_RELEASE=""
+if [ "$DRY_RUN" = 0 ] && [ -L "$ROOT/current" ]; then
+  PREV_RELEASE=$(readlink -f "$ROOT/current" 2>/dev/null || true)
+fi
+if [ "$DRY_RUN" = 0 ] && [ -L "$ROOT/chief/current" ]; then
+  PREV_CHIEF_RELEASE=$(readlink -f "$ROOT/chief/current" 2>/dev/null || true)
+fi
+
 STAMP=$(date +%Y%m%d%H%M%S)
 CORE_DIR="$ROOT/releases/$STAMP"
+if [ "$DRY_RUN" = 0 ] && [ -e "$CORE_DIR" ]; then
+  CORE_DIR="$ROOT/releases/${STAMP}-$$"
+fi
 run install -d -m 0755 "$ROOT/releases" "$CORE_DIR"
 
 if [ -d "$BUNDLE" ]; then
   run cp -a "$BUNDLE"/. "$CORE_DIR"/
+elif [ "$DRY_RUN" = 1 ]; then
+  fetch_bundle "$BUNDLE" "<tmp-bundle.tar.gz>"
+  say "DRY: tar -xzf <tmp-bundle.tar.gz> -C $CORE_DIR"
 else
   CORE_TGZ=$(mktemp)
   fetch_bundle "$BUNDLE" "$CORE_TGZ"
@@ -814,7 +987,7 @@ install_native_addon_isolated() {
     npm_reg_args+=(--registry=https://registry.npmmirror.com)
   fi
   local ok=0
-  if ( cd "$tmp_nb" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --no-audit --no-fund "$pkg_spec" "${npm_reg_args[@]}" >/dev/null 2>&1 ); then
+  if ( cd "$tmp_nb" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --ignore-scripts --no-audit --no-fund "$pkg_spec" ${npm_reg_args[@]+"${npm_reg_args[@]}"} >/dev/null 2>&1 ); then
     ok=1
   elif [ "${#npm_reg_args[@]}" -eq 0 ]; then
     say "retrying $pkg_spec via https://registry.npmmirror.com..."
@@ -905,7 +1078,7 @@ ensure_chief_native_bindings() {
     parent_json="$nm_dir/$parent_pkg/package.json"
     [ -f "$parent_json" ] || continue
     child_dir="$nm_dir/$child_pkg"
-    if [ -d "$child_dir" ] && find "$child_dir" -type f -name '*.node' 2>/dev/null | grep -q .; then
+    if [ -d "$child_dir" ] && [ -n "$(find "$child_dir" -type f -name '*.node' 2>/dev/null)" ]; then
       continue
     fi
     ver=$("$NODE_BIN" -e '
@@ -917,7 +1090,7 @@ ensure_chief_native_bindings() {
     spec="${child_pkg}${ver:+@${ver}}"
     say "native addon ${child_pkg} missing from bundle; auto-installing ${spec} in isolated staging..."
     if install_native_addon_isolated "$spec" "$child_pkg" "$nm_dir" \
-      && find "$child_dir" -type f -name '*.node' 2>/dev/null | grep -q .; then
+      && [ -n "$(find "$child_dir" -type f -name '*.node' 2>/dev/null)" ]; then
       say "installed missing native addon: ${spec}"
     elif [ "$severity" = "required" ]; then
       die "Chief native binding ${spec} is missing and could not be installed automatically. Check npm registry connectivity or upgrade to a fixed AnywhereAI server release."
@@ -925,6 +1098,55 @@ ensure_chief_native_bindings() {
       say "WARNING: optional native addon ${spec} could not be installed; continuing"
     fi
   done
+}
+
+run_chief_preflight() {
+  local target_dir=${1:?preflight workdir required}
+  local preflight_script=""
+  if [ -f "$target_dir/packages/agents/runtime/preflight.mjs" ]; then
+    preflight_script="$target_dir/packages/agents/runtime/preflight.mjs"
+  elif [ -f "$target_dir/runtime/preflight.mjs" ]; then
+    preflight_script="$target_dir/runtime/preflight.mjs"
+  else
+    return 0
+  fi
+  say "running Chief DSH runtime preflight (verifying all Cordis plugins & ds-bot initialize cleanly)..."
+  local uid gid preflight_out preflight_rc=0
+  if [ "$(id -u)" != 0 ] || [ "$(id -un)" = "$CHIEF_USER" ] || [ "$CHIEF_USER" = "root" ]; then
+    preflight_out=$(cd "$target_dir" && AA_DSH_INSTALL_ANCHOR="$target_dir/package.json" "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+  else
+    uid=$(id -u "$CHIEF_USER" 2>/dev/null || true)
+    gid=$(id -g "$CHIEF_USER" 2>/dev/null || true)
+    if [ -n "$uid" ] && [ -n "$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$uid" --regid="$gid" --init-groups true >/dev/null 2>&1; then
+      preflight_out=$(cd "$target_dir" && AA_DSH_INSTALL_ANCHOR="$target_dir/package.json" setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    elif command -v runuser >/dev/null 2>&1; then
+      preflight_out=$(cd "$target_dir" && AA_DSH_INSTALL_ANCHOR="$target_dir/package.json" runuser -u "$CHIEF_USER" -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    elif command -v su >/dev/null 2>&1; then
+      preflight_out=$(cd "$target_dir" && AA_DSH_INSTALL_ANCHOR="$target_dir/package.json" su -s /bin/sh "$CHIEF_USER" -c 'exec "$@"' -- sh "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    else
+      preflight_out=$(cd "$target_dir" && AA_DSH_INSTALL_ANCHOR="$target_dir/package.json" "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    fi
+  fi
+  if [ "$preflight_rc" != 0 ]; then
+    printf '%s\n' "$preflight_out" >&2
+    die "Chief DSH runtime preflight failed (exit $preflight_rc); refusing to switch current release or mark server installation as succeeded."
+  fi
+  say "Chief DSH runtime preflight passed: $(printf '%s' "$preflight_out" | tail -n 1)"
+}
+
+rollback_release_on_failure() {
+  if [ "$DRY_RUN" != 0 ] || [ -z "$PREV_RELEASE" ] || [ ! -d "$PREV_RELEASE" ] || [ "$PREV_RELEASE" = "$CORE_DIR" ]; then
+    return 0
+  fi
+  say "rolling back $ROOT/current -> $PREV_RELEASE after failed upgrade..."
+  ln -sfn "$PREV_RELEASE" "$ROOT/current"
+  if [ -n "$PREV_CHIEF_RELEASE" ] && [ -d "$PREV_CHIEF_RELEASE" ]; then
+    ln -sfn "$PREV_CHIEF_RELEASE" "$ROOT/chief/current"
+  fi
+  svc_restart anywhereai-core >/dev/null 2>&1 || true
+  if [ -f "$STATE_DIR/chief.env" ]; then
+    svc_restart anywhereai-chief >/dev/null 2>&1 || true
+  fi
 }
 
 if [ "$DRY_RUN" = 0 ]; then
@@ -939,9 +1161,9 @@ if [ "$DRY_RUN" = 0 ]; then
       NPM_REG_ARGS+=(--registry=https://registry.npmmirror.com)
     fi
     if [ -f "$CORE_DIR/package-lock.json" ]; then
-      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --include=optional --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --include=optional --ignore-scripts --omit=dev --no-audit --no-fund ${NPM_REG_ARGS[@]+"${NPM_REG_ARGS[@]}"} >/dev/null )
     else
-      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --include=optional --ignore-scripts --omit=dev --no-audit --no-fund "${NPM_REG_ARGS[@]}" >/dev/null )
+      ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm install --include=optional --ignore-scripts --omit=dev --no-audit --no-fund ${NPM_REG_ARGS[@]+"${NPM_REG_ARGS[@]}"} >/dev/null )
     fi
   fi
   [ -d "$PG_PKG" ] || die "embedded Postgres for linux-$ARCH was not installed"
@@ -962,16 +1184,48 @@ if [ "$DRY_RUN" = 0 ]; then
   fi
   chown -R "$SERVICE_USER:$SERVICE_USER" "$CORE_DIR"
   chmod -R g+rX "$CORE_DIR"
+  # Run offline Chief preflight against the staged release BEFORE atomically swapping `$ROOT/current`
+  # so a broken bundle never disrupts or bricks an already-running server.
+  if [ -z "$CHIEF_BUNDLE" ] && [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]; then
+    run_chief_preflight "$CORE_DIR"
+  fi
 fi
 run ln -sfn "$CORE_DIR" "$ROOT/current"
 
 # ── 4. Core owner credentials & core.env ─────────────────────────────────────────────────────────────────────
+read_env_val() {
+  local file=$1 key=$2
+  [ -f "$file" ] || return 0
+  AA_ENV_K="$key" awk '
+    BEGIN { k = ENVIRON["AA_ENV_K"] "="; klen = length(k) }
+    substr($0, 1, klen) == k { print substr($0, klen + 1); exit }
+  ' "$file" 2>/dev/null || true
+}
+
+preserve_file_mode() {
+  local ref=$1 dst=$2 fallback=${3:-600}
+  if chmod --reference="$ref" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  local mode=""
+  mode=$(stat -c '%a' "$ref" 2>/dev/null || stat -f '%Lp' "$ref" 2>/dev/null || true)
+  if [ -n "$mode" ]; then
+    chmod "$mode" "$dst" 2>/dev/null || chmod "$fallback" "$dst"
+  else
+    chmod "$fallback" "$dst"
+  fi
+}
+
 upsert_env() {
   local file=$1 key=$2 val=$3
   if grep -q "^${key}=" "$file" 2>/dev/null; then
     local tmp="${file}.tmp.$$"
-    awk -v k="$key" -v v="$val" 'BEGIN{FS=OFS="="} $1==k{$0=k"="v} {print}' "$file" > "$tmp"
-    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 640 "$tmp"
+    AA_ENV_K="$key" AA_ENV_V="$val" awk '
+      BEGIN { k = ENVIRON["AA_ENV_K"]; v = ENVIRON["AA_ENV_V"]; kprefix = k "="; klen = length(kprefix) }
+      substr($0, 1, klen) == kprefix { print kprefix v; next }
+      { print }
+    ' "$file" > "$tmp"
+    preserve_file_mode "$file" "$tmp" 600
     chown --reference="$file" "$tmp" 2>/dev/null || true
     mv "$tmp" "$file"
   else
@@ -1014,14 +1268,14 @@ else
     if [ "$PORT_EXPLICIT" = 1 ]; then
       upsert_env "$ENV_FILE" "AA_PORT" "$CORE_PORT"
     else
-      EXISTING_PORT=$(sed -n 's/^AA_PORT=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+      EXISTING_PORT=$(read_env_val "$ENV_FILE" "AA_PORT")
       [ -n "$EXISTING_PORT" ] && CORE_PORT="$EXISTING_PORT"
     fi
     if [ "$LAN_BIND" = 1 ] || [ "$INTRANET_MODE" = 1 ]; then
       upsert_env "$ENV_FILE" "AA_HOST" "0.0.0.0"
       CORE_HOST="0.0.0.0"
     else
-      EXISTING_HOST=$(sed -n 's/^AA_HOST=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+      EXISTING_HOST=$(read_env_val "$ENV_FILE" "AA_HOST")
       [ -n "$EXISTING_HOST" ] && CORE_HOST="$EXISTING_HOST"
       if [ "$CORE_HOST" = "127.0.0.1" ]; then
         grep -q '^AA_TRUST_PROXY=' "$ENV_FILE" || printf 'AA_TRUST_PROXY=true\n' >> "$ENV_FILE"
@@ -1075,23 +1329,26 @@ else
 fi
 
 wait_health() {
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 "$HEALTH_TIMEOUT_SECONDS"); do
     if curl -fsS --noproxy '*' "http://127.0.0.1:${CORE_PORT}/healthz" >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   return 1
 }
 if [ "$DRY_RUN" = 0 ]; then
-  if [ "$SERVICE_MANAGER" = "systemd" ]; then
-    wait_health || die "core did not become healthy (inspect: journalctl -u anywhereai-core -n 60)"
-  else
-    wait_health || die "core did not become healthy (inspect: $ROOT/bin/anywhereai-ctl logs core)"
+  if ! wait_health; then
+    rollback_release_on_failure
+    if [ "$SERVICE_MANAGER" = "systemd" ]; then
+      die "core did not become healthy (inspect: journalctl -u anywhereai-core -n 60)"
+    else
+      die "core did not become healthy (inspect: $ROOT/bin/anywhereai-ctl logs core)"
+    fi
   fi
 fi
 
 ADMIN_TOKEN=""
 if [ "$DRY_RUN" = 0 ]; then
-  ADMIN_TOKEN=$(sed -n 's/^AA_ADMIN_TOKEN=//p' "$ENV_FILE" 2>/dev/null | head -1)
+  ADMIN_TOKEN=$(read_env_val "$ENV_FILE" "AA_ADMIN_TOKEN")
 fi
 api() { curl -fsS --noproxy '*' -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' "$@"; }
 
@@ -1103,11 +1360,21 @@ CHIEF_ENTRYPOINT=""
 
 if [ -n "$CHIEF_BUNDLE" ]; then
   CHIEF_DIR="$ROOT/chief/releases/$STAMP"
+  if [ "$DRY_RUN" = 0 ] && [ -e "$CHIEF_DIR" ]; then
+    CHIEF_DIR="$ROOT/chief/releases/${STAMP}-$$"
+  fi
   run install -d -m 0755 "$ROOT/chief/releases" "$CHIEF_DIR"
   if [ -d "$CHIEF_BUNDLE" ]; then
     run cp -a "$CHIEF_BUNDLE"/. "$CHIEF_DIR"/
+  elif [ "$DRY_RUN" = 1 ]; then
+    fetch_bundle "$CHIEF_BUNDLE" "<tmp-chief.tar.gz>"
+    say "DRY: tar -xzf <tmp-chief.tar.gz> -C $CHIEF_DIR"
   else
     T=$(mktemp); fetch_bundle "$CHIEF_BUNDLE" "$T"; run tar -xzf "$T" -C "$CHIEF_DIR"; rm -f "$T"
+  fi
+  if [ "$DRY_RUN" = 0 ]; then
+    chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_DIR" 2>/dev/null || true
+    run_chief_preflight "$CHIEF_DIR"
   fi
   run ln -sfn "$CHIEF_DIR" "$ROOT/chief/current"
   [ "$DRY_RUN" = 1 ] || chown -R "$CHIEF_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
@@ -1199,7 +1466,7 @@ chief_device_token_valid() {
 
 chief_agent_token_valid() {
   local tok http_code
-  tok=$(sed -n 's/^ANYWHERE_AGENT_TOKEN=//p' "$CHIEF_ENV" 2>/dev/null | head -1 || true)
+  tok=$(read_env_val "$CHIEF_ENV" "ANYWHERE_AGENT_TOKEN")
   [ -n "$tok" ] || return 1
   http_code=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' \
     -H "authorization: Bearer $tok" "http://127.0.0.1:${CORE_PORT}/api/v1/chief/runtime-model" 2>/dev/null || echo "000")
@@ -1211,7 +1478,7 @@ strip_env_key() {
   if grep -q "^${key}=" "$file" 2>/dev/null; then
     local tmp="${file}.tmp.$$"
     grep -v "^${key}=" "$file" > "$tmp" || true
-    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+    preserve_file_mode "$file" "$tmp" 600
     chown --reference="$file" "$tmp" 2>/dev/null || true
     mv "$tmp" "$file"
   fi
@@ -1241,6 +1508,7 @@ wait_chief_ready() {
       fi
     elif [ "$state" = "error" ]; then
       dump_chief_logs
+      rollback_release_on_failure
       die "anywhereai-chief failed during startup (${code:-E_CHIEF_RUNTIME_START}: ${err:-unknown error})"
     fi
 
@@ -1250,17 +1518,20 @@ wait_chief_ready() {
         svc_state=$(systemctl is-active anywhereai-chief 2>/dev/null || echo "inactive")
         if [ "$svc_state" != "active" ]; then
           dump_chief_logs
+          rollback_release_on_failure
           die "anywhereai-chief service is $svc_state (did not reach ready state; inspect logs above)"
         fi
       fi
       if [ "$elapsed" -ge 30 ]; then
         dump_chief_logs
+        rollback_release_on_failure
         die "anywhereai-chief did not report ready state within 30s (last state: ${state:-none})"
       fi
     fi
     sleep 1
   done
   dump_chief_logs
+  rollback_release_on_failure
   die "anywhereai-chief did not become ready within ${max_wait}s (last state: ${state:-none})"
 }
 
@@ -1357,36 +1628,8 @@ CUNIT
   else
     install_supervisor_scripts
   fi
-  run_chief_preflight() {
-    local preflight_script=""
-    if [ -f "$CHIEF_WORKDIR/packages/agents/runtime/preflight.mjs" ]; then
-      preflight_script="$CHIEF_WORKDIR/packages/agents/runtime/preflight.mjs"
-    elif [ -f "$CHIEF_WORKDIR/runtime/preflight.mjs" ]; then
-      preflight_script="$CHIEF_WORKDIR/runtime/preflight.mjs"
-    else
-      return 0
-    fi
-    say "running Chief DSH runtime preflight (verifying all Cordis plugins & ds-bot initialize cleanly)..."
-    local uid gid preflight_out preflight_rc=0
-    uid=$(id -u "$CHIEF_USER" 2>/dev/null || true)
-    gid=$(id -g "$CHIEF_USER" 2>/dev/null || true)
-    if [ -n "$uid" ] && [ -n "$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$uid" --regid="$gid" --init-groups true >/dev/null 2>&1; then
-      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
-    elif command -v runuser >/dev/null 2>&1; then
-      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" runuser -u "$CHIEF_USER" -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
-    elif command -v su >/dev/null 2>&1; then
-      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" su -s /bin/sh "$CHIEF_USER" -c 'exec "$@"' -- sh "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
-    else
-      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
-    fi
-    if [ "$preflight_rc" != 0 ]; then
-      printf '%s\n' "$preflight_out" >&2
-      die "Chief DSH runtime preflight failed (exit $preflight_rc); refusing to mark server installation as succeeded."
-    fi
-    say "Chief DSH runtime preflight passed: $(printf '%s' "$preflight_out" | tail -n 1)"
-  }
-
-  run_chief_preflight
+  # Stop old Chief before removing status.json so a shutting-down process cannot race a stale status/error entry.
+  svc_stop anywhereai-chief
   rm -f "$CHIEF_STATUS_FILE"
   svc_restart anywhereai-chief
   say "verifying Chief (7x24 Super Agent) startup health..."
@@ -1421,7 +1664,7 @@ detect_port80_owner() {
   [ "$DRY_RUN" = 0 ] || return 0
   local out="" proc=""
   if command -v ss >/dev/null 2>&1; then
-    out=$(ss -tlnp 2>/dev/null | awk 'NR>1 && ($3 ~ /:80$/ || $4 ~ /:80$/) {print}' || true)
+    out=$(ss -tlnp 2>/dev/null | awk 'NR>1 && ($3 ~ /:(80|443)$/ || $4 ~ /:(80|443)$/) {print}' || true)
     if [ -n "$out" ]; then
       proc=$(printf '%s\n' "$out" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | grep -vx 'caddy' | head -n 1 || true)
       if [ -z "$proc" ] && ! printf '%s\n' "$out" | grep -q '"caddy"'; then
@@ -1429,7 +1672,7 @@ detect_port80_owner() {
       fi
     fi
   elif command -v netstat >/dev/null 2>&1; then
-    out=$(netstat -tlnp 2>/dev/null | awk 'NR>2 && $4 ~ /:80$/ {print}' || true)
+    out=$(netstat -tlnp 2>/dev/null | awk 'NR>2 && $4 ~ /:(80|443)$/ {print}' || true)
     if [ -n "$out" ]; then
       proc=$(printf '%s\n' "$out" | awk '{print $7}' | sed 's/^[0-9]*\///; s/:.*//' | grep -vx 'caddy' | head -n 1 || true)
       if [ -z "$proc" ] && ! printf '%s\n' "$out" | grep -q '/caddy'; then
@@ -1540,7 +1783,7 @@ cleanup_temp_caddy_block() {
 extract_acme_error() {
   printf '%s\n' "$1" \
     | sed -E $'s/\x1B\\[[0-9;]*[A-Za-z]//g' \
-    | grep -Ei 'error|invalid|timeout|refused|firewall|detail|status|forbidden|failed|cannot|unable|rate' \
+    | { grep -Ei 'error|invalid|timeout|refused|firewall|detail|status|forbidden|failed|cannot|unable|rate' || true; } \
     | tail -n 3 \
     | tr '\r\n' ' ' \
     | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' \
@@ -1630,7 +1873,7 @@ TMPSITE
     if ( download_url "$acme_tar_url" "$acme_tmp/acme.tar.gz" ); then
       tar -xzf "$acme_tmp/acme.tar.gz" -C "$acme_tmp"
       local acme_src
-      acme_src=$(find "$acme_tmp" -maxdepth 1 -type d -name 'acme.sh-*' | head -n 1)
+      acme_src=$(find "$acme_tmp" -maxdepth 1 -type d -name 'acme.sh-*' | head -n 1 || true)
       if [ -n "$acme_src" ] && [ -f "$acme_src/acme.sh" ]; then
         ( cd "$acme_src" && ./acme.sh --install --nocron --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" >/dev/null 2>&1 ) || true
       fi
@@ -1647,7 +1890,7 @@ TMPSITE
   local email_args=()
   [ -n "$EMAIL" ] && email_args=(--accountemail "$EMAIL")
   "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
-    --register-account --server letsencrypt "${email_args[@]}" >/dev/null 2>&1 || true
+    --register-account --server letsencrypt ${email_args[@]+"${email_args[@]}"} >/dev/null 2>&1 || true
 
   # Issue shortlived (~6 days) Let's Encrypt IP cert with --days 3 renewal threshold and world-readable challenge files.
   local acme_rc=0
@@ -1760,15 +2003,31 @@ RENEWTMR
   return 0
 }
 
+EXISTING_PUBLIC_URL=""
+EXISTING_ADVERTISE_URL=""
+if [ "$DRY_RUN" = 0 ] && [ -f "$ENV_FILE" ]; then
+  EXISTING_PUBLIC_URL=$(read_env_val "$ENV_FILE" "AA_PUBLIC_URL")
+  EXISTING_ADVERTISE_URL=$(read_env_val "$ENV_FILE" "AA_ADVERTISE_URL")
+  if printf '%s' "$EXISTING_PUBLIC_URL" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then
+    EXISTING_PUBLIC_URL=""
+  fi
+  if printf '%s' "$EXISTING_ADVERTISE_URL" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then
+    EXISTING_ADVERTISE_URL=""
+  fi
+fi
+EXISTING_EXTERNAL_URL="${EXISTING_PUBLIC_URL:-$EXISTING_ADVERTISE_URL}"
+
 if [ "$BEHIND_PROXY" = 1 ]; then
   [ "$DRY_RUN" = 0 ] && upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
   PORT80_OWNER=$(detect_port80_owner)
   if [ -n "$PUBLIC_URL" ]; then
-    EXTERNAL_URL="${PUBLIC_URL%/}"
+    EXTERNAL_URL="$PUBLIC_URL"
   elif [ -n "$DOMAIN" ]; then
     if [ "$NO_TLS" = 1 ]; then EXTERNAL_URL="http://$DOMAIN"; else EXTERNAL_URL="https://$DOMAIN"; fi
   elif [ -n "$ADVERTISE_HOST" ]; then
     EXTERNAL_URL="http://${ADVERTISE_HOST}"
+  elif [ -n "$EXISTING_EXTERNAL_URL" ]; then
+    EXTERNAL_URL="$EXISTING_EXTERNAL_URL"
   else
     EXTERNAL_URL="http://$(detect_public_ip)"
   fi
@@ -1782,17 +2041,16 @@ elif [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
     upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
     write_nginx_proxy_snippet "$DOMAIN"
     EXTERNAL_URL="${PUBLIC_URL:-https://$DOMAIN}"
-    EXTERNAL_URL="${EXTERNAL_URL%/}"
     TLS_MODE="behind-existing-proxy"
     TLS_WARNING="port_80_occupied_by_${PORT80_OWNER}"
-    say "WARNING: port 80 is already occupied by '${PORT80_OWNER}'; skipped Caddy so existing web services are untouched."
+    say "WARNING: port 80/443 is already occupied by '${PORT80_OWNER}'; skipped Caddy so existing web services are untouched."
     say "Core listens on ${CORE_HOST}:${CORE_PORT}. Ready-to-use Nginx reverse-proxy config written to: ${NGINX_SNIPPET_PATH}"
   else
     if [ "$DRY_RUN" = 1 ]; then
       say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:$CORE_PORT"
     else
       install_caddy
-      SITE=$(write_caddy_site "$DOMAIN" "" "")
+      SITE=$(write_caddy_site "$DOMAIN" "${EMAIL:+tls $EMAIL}" "")
       apply_caddyfile "$DOMAIN" "$SITE"
     fi
     EXTERNAL_URL="https://$DOMAIN"
@@ -1853,9 +2111,9 @@ elif [ "$INTRANET_MODE" = 1 ]; then
   say "intranet direct HTTP ready: $EXTERNAL_URL (listening on 0.0.0.0:$CORE_PORT; no SSH tunnel or VPN used)"
 elif [ "$NO_TLS" = 1 ]; then
   if [ "$LAN_BIND" = 1 ]; then
-    HOST_ADDR="${ADVERTISE_HOST:-$(detect_local_ip)}"
+    HOST_ADDR="${ADVERTISE_HOST:-${DOMAIN:-$(detect_local_ip)}}"
   else
-    HOST_ADDR="${ADVERTISE_HOST:-$(detect_public_ip)}"
+    HOST_ADDR="${ADVERTISE_HOST:-${DOMAIN:-$(detect_public_ip)}}"
   fi
   EXTERNAL_URL="http://${HOST_ADDR:-127.0.0.1}:${CORE_PORT}"
   TLS_MODE="http-no-tls"
@@ -1867,28 +2125,34 @@ else
   # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (or reuse existing reverse proxy / intranet HTTP)
   DETECTED_IP=$(detect_public_ip)
   PORT80_OWNER=$(detect_port80_owner)
-  if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h renewal"
-    EXTERNAL_URL="https://$DETECTED_IP"
-    TLS_MODE="ip-https"
-  elif ! is_public_ipv4 "$DETECTED_IP"; then
+  if ! is_public_ipv4 "$DETECTED_IP"; then
     # Private / intranet host (no public IPv4): auto-configure direct intranet HTTP with zero tunnels/VPN
     ensure_core_bind_all
-    HOST_ADDR="${ADVERTISE_HOST:-$(detect_local_ip)}"
+    HOST_ADDR="${ADVERTISE_HOST:-${PUBLIC_IP_OVERRIDE:-$(detect_local_ip)}}"
     EXTERNAL_URL="http://${HOST_ADDR}:${CORE_PORT}"
     TLS_MODE="intranet-http"
     IS_INTRANET="true"
     say "private/intranet network detected (no public IPv4); configured direct intranet HTTP at $EXTERNAL_URL (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
+  elif [ "$DRY_RUN" = 1 ]; then
+    say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h renewal"
+    EXTERNAL_URL="https://$DETECTED_IP"
+    TLS_MODE="ip-https"
   elif [ -n "$PORT80_OWNER" ]; then
-    # Port 80 already owned by nginx/apache/etc.: do NOT install Caddy or disrupt existing web services.
+    # Port 80/443 already owned by nginx/apache/etc.: do NOT install Caddy or disrupt existing web services.
     upsert_env "$ENV_FILE" "AA_TRUST_PROXY" "true"
     write_nginx_proxy_snippet "_"
-    HOST_ADDR="${ADVERTISE_HOST:-$DETECTED_IP}"
-    EXTERNAL_URL="${PUBLIC_URL:-http://${HOST_ADDR}}"
-    EXTERNAL_URL="${EXTERNAL_URL%/}"
+    if [ -n "$PUBLIC_URL" ]; then
+      EXTERNAL_URL="$PUBLIC_URL"
+    elif [ -n "$ADVERTISE_HOST" ]; then
+      EXTERNAL_URL="http://${ADVERTISE_HOST}"
+    elif [ -n "$EXISTING_EXTERNAL_URL" ]; then
+      EXTERNAL_URL="$EXISTING_EXTERNAL_URL"
+    else
+      EXTERNAL_URL="http://${DETECTED_IP}"
+    fi
     TLS_MODE="behind-existing-proxy"
     TLS_WARNING="port_80_occupied_by_${PORT80_OWNER}"
-    say "WARNING: port 80 is already occupied by '${PORT80_OWNER}'; skipped Caddy/ACME so existing web services are untouched."
+    say "WARNING: port 80/443 is already occupied by '${PORT80_OWNER}'; skipped Caddy/ACME so existing web services are untouched."
     say "Core listens on ${CORE_HOST}:${CORE_PORT}. Ready-to-use Nginx reverse-proxy snippet written to: ${NGINX_SNIPPET_PATH}"
     say "Apply ${NGINX_SNIPPET_PATH} to your existing ${PORT80_OWNER} (test with 'sudo nginx -t' before reload) to expose AnywhereAI at ${EXTERNAL_URL}."
   elif setup_ip_shortlived_https "$DETECTED_IP"; then
@@ -1916,13 +2180,18 @@ else
   fi
 fi
 
+# Strip any trailing slash(es) from EXTERNAL_URL consistently across all networking modes.
+while [[ "$EXTERNAL_URL" == */ ]]; do
+  EXTERNAL_URL="${EXTERNAL_URL%/}"
+done
+
 # Keep AA_ADVERTISE_URL in sync so `anywhereai-code` and `/api/v1/pairing` always know the resolved address;
 # keep AA_PUBLIC_URL strictly for https:// origins so OAuth callbacks work cleanly.
 # Never persist loopback 127.0.0.1/localhost as an advertised server URL.
 if [ "$DRY_RUN" = 0 ] && [ -n "$EXTERNAL_URL" ]; then
   if ! printf '%s' "$EXTERNAL_URL" | grep -Eqi '^https?://(127\.0\.0\.1|localhost|\[::1\])(:|/|$)'; then
-    PREV_ADV=$(sed -n 's/^AA_ADVERTISE_URL=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
-    PREV_PUB=$(sed -n 's/^AA_PUBLIC_URL=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+    PREV_ADV=$(read_env_val "$ENV_FILE" "AA_ADVERTISE_URL")
+    PREV_PUB=$(read_env_val "$ENV_FILE" "AA_PUBLIC_URL")
     NEED_CORE_RELOAD=0
     if [ "$PREV_ADV" != "$EXTERNAL_URL" ]; then
       upsert_env "$ENV_FILE" "AA_ADVERTISE_URL" "$EXTERNAL_URL"
@@ -1942,10 +2211,11 @@ fi
 # ── 7b. Install permanent `anywhereai-code` CLI (works on both systemd and supervisor) ──────────────────────
 install_code_cli() {
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: install $ROOT/bin/anywhereai-code and symlink /usr/local/bin/anywhereai-code"
+    say "DRY: install $ROOT/bin/anywhereai-code and symlink ${BIN_DIR:+$BIN_DIR/anywhereai-code}"
     return 0
   fi
-  install -d -m 0755 "$ROOT/bin" /usr/local/bin
+  install -d -m 0755 "$ROOT/bin"
+  [ -n "$BIN_DIR" ] && install -d -m 0755 "$BIN_DIR"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
@@ -1976,20 +2246,23 @@ HELP
 }
 
 MODE="both"
+MODE_SET=0
 TTL=3600
 LABEL="anywhereai-code"
 URL_OVERRIDE=""
 JSON_OUT=0
 
-if [ $# -gt 0 ]; then
-  case "$1" in
-    desktop|mobile|both|token) MODE="$1"; shift ;;
-    -h|--help) usage; exit 0 ;;
-  esac
-fi
-
 while [ $# -gt 0 ]; do
   case "$1" in
+    desktop|mobile|both|token)
+      if [ "$MODE_SET" = 1 ]; then
+        echo "Duplicate mode argument: $1 (already set to $MODE)" >&2
+        exit 2
+      fi
+      MODE="$1"
+      MODE_SET=1
+      shift
+      ;;
     --ttl) TTL="${2:?missing value for --ttl}"; shift 2 ;;
     --label) LABEL="${2:?missing value for --label}"; shift 2 ;;
     --url) URL_OVERRIDE="${2:?missing value for --url}"; shift 2 ;;
@@ -2006,6 +2279,12 @@ if [ "$TTL" -lt 60 ] || [ "$TTL" -gt 86400 ]; then
   echo "Invalid --ttl: $TTL (must be between 60 and 86400)" >&2
   exit 2
 fi
+if [ -n "$URL_OVERRIDE" ]; then
+  case "$URL_OVERRIDE" in
+    http://*|https://*) ;;
+    *) echo "Invalid --url: $URL_OVERRIDE (must start with http:// or https://)" >&2; exit 2 ;;
+  esac
+fi
 
 if [ ! -f "$ENV_FILE" ]; then
   echo "AnywhereAI server config not found at $ENV_FILE." >&2
@@ -2017,14 +2296,14 @@ if [ ! -r "$ENV_FILE" ]; then
 fi
 
 NODE_BIN=""
-for cand in "$DEFAULT_NODE_BIN" "$ROOT/node/bin/node" "$(command -v node 2>/dev/null || true)"; do
+for cand in "$DEFAULT_NODE_BIN" "$ROOT/runtime/current-bin/node" "$ROOT/node/bin/node" "$(command -v node 2>/dev/null || true)"; do
   if [ -n "$cand" ] && [ -x "$cand" ]; then
     NODE_BIN="$cand"
     break
   fi
 done
 if [ -z "$NODE_BIN" ]; then
-  echo "Node.js runtime not found (checked $DEFAULT_NODE_BIN and PATH)." >&2
+  echo "Node.js runtime not found (checked $DEFAULT_NODE_BIN, $ROOT/runtime/current-bin/node, and PATH)." >&2
   exit 1
 fi
 
@@ -2048,7 +2327,11 @@ function readEnv(file) {
     if (!line || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
     if (eq <= 0) continue;
-    out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("\x27") && val.endsWith("\x27"))) {
+      val = val.slice(1, -1);
+    }
+    out[line.slice(0, eq).trim()] = val;
   }
   return out;
 }
@@ -2183,7 +2466,7 @@ function postJson(port, path, body, bearer) {
 CODEEOF
   } > "$ROOT/bin/anywhereai-code"
   chmod 0755 "$ROOT/bin/anywhereai-code"
-  ln -sfn "$ROOT/bin/anywhereai-code" /usr/local/bin/anywhereai-code
+  [ -n "$BIN_DIR" ] && ln -sfn "$ROOT/bin/anywhereai-code" "$BIN_DIR/anywhereai-code"
 }
 
 install_code_cli
@@ -2207,8 +2490,26 @@ if [ "$DRY_RUN" = 0 ]; then
   [ -n "$CLIENT_CODE" ] || die "failed to create the client connection code"
 fi
 
-URL_ENCODED=$("${NODE_BIN:-node}" -e 'process.stdout.write(encodeURIComponent(process.argv[1]||""))' "$EXTERNAL_URL" 2>/dev/null || printf '%s' "$EXTERNAL_URL")
-DEEP_LINK="anywhereai://connect?url=${URL_ENCODED}&code=${DEVICE_CODE}"
+JSON_NODE_BIN=""
+if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ]; then
+  JSON_NODE_BIN="$NODE_BIN"
+elif command -v node >/dev/null 2>&1; then
+  JSON_NODE_BIN=$(command -v node)
+fi
+
+uri_encode() {
+  if [ -n "$JSON_NODE_BIN" ]; then
+    "$JSON_NODE_BIN" -e 'process.stdout.write(encodeURIComponent(process.argv[1]||""))' "$1" 2>/dev/null || printf '%s' "$1"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys,urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe=""))' "$1" 2>/dev/null || printf '%s' "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+URL_ENCODED=$(uri_encode "$EXTERNAL_URL")
+CODE_ENCODED=$(uri_encode "$DEVICE_CODE")
+DEEP_LINK="anywhereai://connect?url=${URL_ENCODED}&code=${CODE_ENCODED}"
 
 MANAGE_CMD="systemctl status anywhereai-core anywhereai-chief"
 LOG_HINT="journalctl -u anywhereai-core -n 60"
@@ -2232,37 +2533,75 @@ NOTICES_CSV=$(IFS=,; echo "${NOTICES_LIST[*]:-}")
 
 print_json() {
   local u=${EXTERNAL_URL:-"http://127.0.0.1:${CORE_PORT}"}
-  "${NODE_BIN:-node}" -e '
-    const notices = (process.argv[17] || "").split(",").filter(Boolean);
-    const out = {
-      ok: true,
-      url: process.argv[1],
-      deviceCode: process.argv[2],
-      clientCode: process.argv[3],
-      deepLink: process.argv[4],
-      tlsMode: process.argv[5],
-      ...(process.argv[6] ? { tlsWarning: process.argv[6] } : {}),
-      ...(process.argv[21] ? { tlsError: process.argv[21] } : {}),
-      chiefInstalled: process.argv[7] === "true",
-      chiefStatus: process.argv[18] || "unknown",
-      dataDir: process.argv[8],
-      installRoot: process.argv[9],
-      serviceManager: process.argv[10],
-      containerType: process.argv[11],
-      isIntranet: process.argv[12] === "true",
-      listenHost: process.argv[13],
-      listenPort: Number(process.argv[14] || "8787"),
-      manageCommand: process.argv[15],
-      logPath: process.argv[16],
-      codeCommand: "sudo anywhereai-code",
-      ...(process.argv[19] ? { nginxSnippetPath: process.argv[19] } : {}),
-      ...(process.argv[20] ? { port80Owner: process.argv[20] } : {}),
-      ...(notices.length ? { notices } : {}),
-    };
-    process.stdout.write(JSON.stringify(out) + "\n");
-  ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
-    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
-    "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
+  if [ -n "$JSON_NODE_BIN" ]; then
+    "$JSON_NODE_BIN" -e '
+      const notices = (process.argv[17] || "").split(",").filter(Boolean);
+      const out = {
+        ok: true,
+        url: process.argv[1],
+        deviceCode: process.argv[2],
+        clientCode: process.argv[3],
+        deepLink: process.argv[4],
+        tlsMode: process.argv[5],
+        ...(process.argv[6] ? { tlsWarning: process.argv[6] } : {}),
+        ...(process.argv[21] ? { tlsError: process.argv[21] } : {}),
+        chiefInstalled: process.argv[7] === "true",
+        chiefStatus: process.argv[18] || "unknown",
+        dataDir: process.argv[8],
+        installRoot: process.argv[9],
+        serviceManager: process.argv[10],
+        containerType: process.argv[11],
+        isIntranet: process.argv[12] === "true",
+        listenHost: process.argv[13],
+        listenPort: Number(process.argv[14] || "8787"),
+        manageCommand: process.argv[15],
+        logPath: process.argv[16],
+        codeCommand: "sudo anywhereai-code",
+        ...(process.argv[19] ? { nginxSnippetPath: process.argv[19] } : {}),
+        ...(process.argv[20] ? { port80Owner: process.argv[20] } : {}),
+        ...(notices.length ? { notices } : {}),
+      };
+      process.stdout.write(JSON.stringify(out) + "\n");
+    ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
+      "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
+      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+a = sys.argv
+notices = [x for x in (a[17] or "").split(",") if x]
+out = {
+  "ok": True,
+  "url": a[1],
+  "deviceCode": a[2],
+  "clientCode": a[3],
+  "deepLink": a[4],
+  "tlsMode": a[5],
+  "chiefInstalled": a[7] == "true",
+  "chiefStatus": a[18] or "unknown",
+  "dataDir": a[8],
+  "installRoot": a[9],
+  "serviceManager": a[10],
+  "containerType": a[11],
+  "isIntranet": a[12] == "true",
+  "listenHost": a[13],
+  "listenPort": int(a[14] or "8787"),
+  "manageCommand": a[15],
+  "logPath": a[16],
+  "codeCommand": "sudo anywhereai-code",
+}
+if a[6]: out["tlsWarning"] = a[6]
+if a[21]: out["tlsError"] = a[21]
+if a[19]: out["nginxSnippetPath"] = a[19]
+if a[20]: out["port80Owner"] = a[20]
+if notices: out["notices"] = notices
+sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
+      "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS" \
+      "$NGINX_SNIPPET_PATH" "$PORT80_OWNER" "$TLS_ERROR"
+  else
+    die "neither node nor python3 is available to render --print-json output"
+  fi
 }
 
 print_card() {

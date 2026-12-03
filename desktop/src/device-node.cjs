@@ -12,19 +12,33 @@ const CHANNELS = Object.freeze([
 ])
 const KEYS = new Set(['home', 'vault', 'workspace', 'shellData'])
 
+const BUILTIN_DSH_IDS = new Set(['dsh', 'ds-bot'])
+function sanitizeConfiguredAgents(list) {
+  if (!Array.isArray(list)) return list
+  return list.filter((entry) => {
+    if (!entry || typeof entry !== 'object') return false
+    const normId = typeof entry.id === 'string' ? entry.id.trim().toLowerCase() : ''
+    if (BUILTIN_DSH_IDS.has(normId) && entry.kind !== 'super') return false
+    return true
+  })
+}
+
 /**
  * @param {{ app: import('electron').App, ipcMain: import('electron').IpcMain, dialog: import('electron').Dialog, shell: import('electron').Shell,
  *           getWindow: () => import('electron').BrowserWindow | null, isAppUrl: (url: string) => boolean, dshInstallDir?: string }} deps
  */
 function registerDeviceIpc(deps) {
   const { app, ipcMain, dialog, shell, getWindow, isAppUrl } = deps
+  const safeConfiguredAgents = typeof deps.setup?.configuredAgents === 'function'
+    ? () => sanitizeConfiguredAgents(deps.setup.configuredAgents())
+    : undefined
   let managerPromise
   const manager = () => (managerPromise ??= (async () => {
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged))
     return mod.createDeviceManager({
       userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
       homeDir: app.getPath('home'),
-      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
+      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: safeConfiguredAgents, ...(deps.setup?.botHost ? { botHost: deps.setup.botHost } : {}), ...(deps.setup?.onMcpSync ? { onMcpSync: deps.setup.onMcpSync } : {}), ...(deps.setup?.capabilities ? { capabilities: deps.setup.capabilities } : {}), discovery: () => deps.setup?.discoveryConfig?.(), ...(deps.setup?.nodeMeta ? { nodeMeta: deps.setup.nodeMeta } : {}), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
     })
   })())
 
@@ -70,4 +84,4 @@ function registerDeviceIpc(deps) {
   return { CHANNELS, manager, shutdown: async () => { if (managerPromise) await (await managerPromise).stop().catch(() => undefined) } }
 }
 
-module.exports = { registerDeviceIpc, CHANNELS }
+module.exports = { registerDeviceIpc, CHANNELS, sanitizeConfiguredAgents }

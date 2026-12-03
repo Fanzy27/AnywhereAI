@@ -118,12 +118,39 @@ export const GATEWAY_PRESETS: readonly GatewayPreset[] = [
   },
 ]
 
-export const normGatewayUrl = (raw: string): string =>
-  raw
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/\/(chat\/completions|completions|responses|messages|models)$/i, '')
-    .replace(/\/+$/, '')
+const ENDPOINT_SUFFIX_RE = /\/+(chat\/completions|completions|responses|messages|models)(\?[^#]*)?(#.*)?$/i
+
+export function normGatewayUrl(raw: string, protocol?: ModelInput['protocol']): string {
+  let s = String(raw ?? '').trim().replace(/\/+$/, '')
+  if (!s) return ''
+  if (ENDPOINT_SUFFIX_RE.test(s)) {
+    s = s.replace(ENDPOINT_SUFFIX_RE, '')
+  } else {
+    s = s.replace(/#.*$/, '')
+  }
+  s = s.replace(/\/+$/, '')
+  if (protocol === 'anthropic' && /\/v1$/i.test(s)) {
+    s = s.replace(/\/v1$/i, '').replace(/\/+$/, '')
+  }
+  return s
+}
+
+export function canonicalGatewayKey(raw: string, protocol?: ModelInput['protocol']): string {
+  const norm = normGatewayUrl(raw, protocol)
+  if (!norm) return ''
+  try {
+    const u = new URL(norm)
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}${u.search}`
+  } catch {
+    return norm.toLowerCase()
+  }
+}
+
+export function sameGatewayUrl(a: string, b: string, protocol?: ModelInput['protocol']): boolean {
+  const ka = canonicalGatewayKey(a, protocol)
+  const kb = canonicalGatewayKey(b, protocol)
+  return Boolean(ka && kb && ka === kb)
+}
 
 /** True once the input looks like a real http(s) URL with a valid host (safe to trigger debounced auto-fetch). */
 export function isValidGatewayUrl(raw: string): boolean {
@@ -143,11 +170,11 @@ export function isValidGatewayUrl(raw: string): boolean {
 }
 
 export function detectPresetForUrl(url: string, protocol: ModelInput['protocol']): string {
-  const norm = normGatewayUrl(url).toLowerCase()
+  const norm = canonicalGatewayKey(url, protocol).toLowerCase()
   if (!norm) return 'custom'
   for (const p of GATEWAY_PRESETS) {
     if (p.id === 'custom') continue
-    const pNorm = normGatewayUrl(p.url).toLowerCase()
+    const pNorm = canonicalGatewayKey(p.url, p.protocol).toLowerCase()
     if (norm === pNorm && p.protocol === protocol) return p.id
     // Also match bare host without `/v1` (e.g. `https://api.anthropic.com/v1` -> anthropic, `https://api.deepseek.com` -> deepseek)
     const strippedInput = norm.replace(/\/v\d+$/i, '')

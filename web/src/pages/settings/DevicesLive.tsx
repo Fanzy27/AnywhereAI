@@ -5,7 +5,7 @@
  *    connects via pure `ssh -T` stdio with ZERO port forwarding and ZERO remote daemon installation)
  *  - One-time pairing codes (with QR), folded web/API tokens, and device revoke
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import { ChevronDown, Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
@@ -29,8 +29,11 @@ import type { Device } from '../../data/types'
 type Role = 'device' | 'client'
 const TIERS = new Set(['read', 'act', 'control', 'never'])
 
-function classifyDevice(d: Device, raw: HubDevice | undefined): 'internal' | 'computer' | 'mobile' | 'token' {
-  if (d.id === 'dev_monitor_internal' || d.name === 'Monitor Bot Internal') return 'internal'
+const INTERNAL_DEVICE_IDS = new Set(['dev_monitor_internal', 'dev_project_bot_internal'])
+const INTERNAL_DEVICE_NAMES = new Set(['Monitor Bot Internal', 'Project Bot Internal'])
+
+export function classifyDevice(d: Device, raw: HubDevice | undefined): 'internal' | 'computer' | 'mobile' | 'token' {
+  if (INTERNAL_DEVICE_IDS.has(d.id) || INTERNAL_DEVICE_NAMES.has(d.name)) return 'internal'
   const hasAgents = Array.isArray(raw?.agents) && raw.agents.length > 0
   const hasTools = Array.isArray(raw?.tools) && raw.tools.length > 0
   const isNode = raw?.role === 'device' || raw?.online === true || hasAgents || hasTools
@@ -48,6 +51,7 @@ export function DevicesLive() {
   const [relayModalOpen, setRelayModalOpen] = useState(false)
   const [editingRelay, setEditingRelay] = useState<SshRelayStatus | null>(null)
   const [revoke, setRevoke] = useState<Device | null>(null)
+  const [revokingId, setRevokingId] = useState<string | null>(null)
   const [removeRelayTarget, setRemoveRelayTarget] = useState<SshRelayStatus | null>(null)
   const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
   const [tokensOpen, setTokensOpen] = useState(false)
@@ -93,6 +97,8 @@ export function DevicesLive() {
   const otherTokens = classified.filter((x) => x.kind === 'token')
 
   const doRevoke = async (d: Device) => {
+    if (revokingId) return
+    setRevokingId(d.id)
     try {
       await hubClient.post(`/api/v1/devices/${encodeURIComponent(d.id)}/revoke`, {})
       if (window.aaRemote) {
@@ -105,9 +111,15 @@ export function DevicesLive() {
         }
       }
       toast(t('settings.dev.revoked', { name: d.name }))
-      await Promise.all([devs.refresh(), refreshRelays()])
+      // Post-revoke refresh is best-effort: revoking the current device also invalidates its own clientToken.
+      await Promise.all([devs.refresh().catch(() => undefined), refreshRelays().catch(() => undefined)])
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      toast(
+        isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'),
+        { tone: 'danger' },
+      )
+    } finally {
+      setRevokingId(null)
     }
   }
 
@@ -158,8 +170,9 @@ export function DevicesLive() {
           <Button icon={Smartphone} onClick={() => { setPairRole('client'); setPairOpen(true) }}>{t('settings.dev.pair.phone')}</Button>
         </div>
       </div>
-      {devs.error && <p className="settings-err" role="alert">{errText(t, devs.error.code)}</p>}
+      {devs.error && <p className="settings-err" role="alert">{errText(t, devs.error.code, devs.error.details, devs.error.message)}</p>}
       {devs.loading ? <Card><p className="muted">{t('common.loading')}</p></Card>
+        : devs.error && realDevices.length === 0 ? null
         : realDevices.length === 0 ? <Card><EmptyState icon={Smartphone} title={t('settings.dev.empty.title')} body={t('settings.dev.empty.body')} action={<Button variant="primary" onClick={() => { setPairRole('device'); setPairOpen(true) }}>{t('settings.dev.pair')}</Button>} /></Card>
         : realDevices.map(({ device: d, raw, kind }) => {
           const isThisDevice = !!localDeviceId && d.id === localDeviceId
@@ -207,7 +220,7 @@ export function DevicesLive() {
                       {t('settings.relay.manageAgents')}
                     </Button>
                   )}
-                  <Button variant="danger" size="sm" icon={ShieldOff} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
+                  <Button variant="danger" size="sm" icon={ShieldOff} disabled={revokingId === d.id} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
                 </div>
               </div>
             </Card>
@@ -290,7 +303,7 @@ export function DevicesLive() {
                         {ts ? <span>{t('settings.dev.lastSeen', { when: relTime(new Date(ts).toISOString(), lang) })}</span> : null}
                       </span>
                     </div>
-                    <Button variant="danger" size="sm" icon={ShieldOff} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
+                    <Button variant="danger" size="sm" icon={ShieldOff} disabled={revokingId === d.id} onClick={() => setRevoke(d)}>{t('settings.dev.revoke')}</Button>
                   </div>
                 )
               })}
@@ -384,17 +397,31 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
   const [err, setErr] = useState<string | null>(null)
   const [code, setCode] = useState<{ pairingCode: string; expiresAt: number; serverUrl?: string } | null>(null)
   const [now, setNow] = useState(Date.now())
+  const createSeqRef = useRef(0)
   useEffect(() => { if (!code) return; const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id) }, [code])
-  useEffect(() => { if (!open) { setCode(null); setErr(null) } }, [open])
+  // Invalidate any in-flight code creation and clear stale state whenever modal closes or role changes.
+  useEffect(() => { createSeqRef.current += 1; setCode(null); setErr(null); setBusy(false) }, [open, role])
   const create = async () => {
+    if (busy) return
+    const seq = ++createSeqRef.current
     setBusy(true); setErr(null)
-    try { setCode(await hubClient.post<{ pairingCode: string; expiresAt: number; serverUrl?: string }>('/api/v1/pairing', { role, scope: 'full', ttlSeconds: 600 })); setNow(Date.now()) }
-    catch (e) { setErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK')) } finally { setBusy(false) }
+    try {
+      const next = await hubClient.post<{ pairingCode: string; expiresAt: number; serverUrl?: string }>('/api/v1/pairing', { role, scope: 'full', ttlSeconds: 600 })
+      if (seq !== createSeqRef.current) return
+      setCode(next)
+      setNow(Date.now())
+    } catch (e) {
+      if (seq !== createSeqRef.current) return
+      setErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : errText(t, 'E_NETWORK'))
+    } finally {
+      if (seq === createSeqRef.current) setBusy(false)
+    }
   }
   const copy = (value: string) => {
     void copyText(value).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }))
   }
   const left = code ? Math.max(0, Math.round((code.expiresAt - now) / 1000)) : 0
+  const expired = Boolean(code && left <= 0)
   // Prefer the authoritative non-loopback serverUrl returned by `/api/v1/pairing`, then desktop's `serverUrl`.
   // Never fall back to Electron's local `127.0.0.1:<gateway>` proxy URL while `window.aaSetup.status()` is resolving.
   const webFallbackUrl = !isDesktop
@@ -409,7 +436,7 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
   const resolvingDesktopUrl = isDesktop && !resolvedUrl && !statusLoaded
   const isLoopback = !resolvingDesktopUrl && (!resolvedUrl || isLoopbackUrl(resolvedUrl))
   const isPlainHttp = !resolvingDesktopUrl && !isLoopback && isPlainHttpUrl(resolvedUrl)
-  const payload = !resolvingDesktopUrl && !isLoopback && code ? `${resolvedUrl}|${code.pairingCode}` : ''
+  const payload = !expired && !resolvingDesktopUrl && !isLoopback && code ? `${resolvedUrl}|${code.pairingCode}` : ''
   return (
     <Overlay open={open} onClose={onClose} title={t(`live.pair.title.${role}`)}>
       <div className="stack gap-3">
@@ -431,7 +458,9 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
           </div>
           <p className="settings-hint">{t('live.pair.once')}</p>
           <output className="pair-code">{code.pairingCode}</output>
-          {resolvingDesktopUrl ? (
+          {expired ? (
+            err ? <p className="settings-err" role="alert">{err}</p> : null
+          ) : resolvingDesktopUrl ? (
             <div className="pair-qr-block">
               <p className="settings-hint">{t('common.loading')}</p>
             </div>
@@ -455,7 +484,11 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
             </div>
           ) : null}
           <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-            <Button variant="ghost" icon={Copy} onClick={() => copy(code.pairingCode)}>{t('live.pair.copy')}</Button>
+            {expired ? (
+              <Button variant="secondary" disabled={busy} onClick={() => void create()}>{t('live.pair.create')}</Button>
+            ) : (
+              <Button variant="ghost" icon={Copy} onClick={() => copy(code.pairingCode)}>{t('live.pair.copy')}</Button>
+            )}
             <Button variant="primary" onClick={onClose}>{t('common.close')}</Button>
           </div>
         </>}

@@ -220,9 +220,13 @@ function scrubSecrets(text, secrets = []) {
       out = out.split(trimmed).join("[REDACTED]");
     }
   }
-  // Always strip PEM/OpenSSH private key blocks and admin/bearer tokens if any ever appear.
+  // Always strip PEM/OpenSSH private key blocks (closed or truncated) and admin/bearer tokens if any ever appear.
   out = out.replace(
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]",
+  );
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g,
     "[REDACTED_PRIVATE_KEY]",
   );
   out = out.replace(/AA_ADMIN_TOKEN=[^\s'"]+/g, "AA_ADMIN_TOKEN=[REDACTED]");
@@ -367,7 +371,7 @@ function validateServerInput(input, homeDir = os.homedir()) {
     }
   }
 
-  if (user && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user)) {
+  if (user && !/^(root|[A-Za-z_][A-Za-z0-9._-]{0,63})$/.test(user)) {
     throw makeError("E_SSH_USER");
   }
   if (
@@ -478,7 +482,7 @@ function validateServerInput(input, homeDir = os.homedir()) {
     keyEncrypted,
     password,
     passphrase,
-    sudoPassword: sudoPassword || (authMode === "password" ? password : ""),
+    sudoPassword: sudoPassword || password || "",
     installerUrl,
     bundleUrl,
     domain,
@@ -532,7 +536,9 @@ function createEphemeralSshContext(cfg) {
   const askpassSecret =
     cfg.authMode === "password"
       ? cfg.password
-      : cfg.passphrase || "";
+      : cfg.authMode === "alias" && cfg.password
+        ? cfg.password
+        : cfg.passphrase || "";
 
   if (askpassSecret) {
     const dir = ensureDir();
@@ -555,6 +561,9 @@ function createEphemeralSshContext(cfg) {
   }
 
   const sshConfigPath = path.join(cfg.homeDir, ".ssh", "config");
+  const knownHostsPath = path.join(cfg.homeDir, ".ssh", "known_hosts");
+  const customHome = path.resolve(cfg.homeDir) !== path.resolve(os.homedir());
+  const knownHostsOpt = /\s/.test(knownHostsPath) ? `"${knownHostsPath}"` : knownHostsPath;
   const identityFile = tempKeyPath || cfg.resolvedKey;
   const sshArgs = [
     ...(cfg.authMode === "alias" && fs.existsSync(sshConfigPath)
@@ -563,6 +572,13 @@ function createEphemeralSshContext(cfg) {
     ...(identityFile ? ["-i", identityFile] : []),
     ...(cfg.port !== undefined ? ["-p", String(cfg.port)] : []),
     ...(cfg.authMode === "alias" && cfg.user ? ["-l", cfg.user] : []),
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ControlPersist=no",
+    ...(customHome ? ["-o", `UserKnownHostsFile=${knownHostsOpt}`] : []),
     "-o",
     "StrictHostKeyChecking=accept-new",
     "-o",
@@ -581,6 +597,15 @@ function createEphemeralSshContext(cfg) {
       "PubkeyAuthentication=no",
       "-o",
       "PreferredAuthentications=password,keyboard-interactive",
+      "-o",
+      "NumberOfPasswordPrompts=1",
+    );
+  } else if (cfg.authMode === "alias" && cfg.password) {
+    sshArgs.push(
+      "-o",
+      "BatchMode=no",
+      "-o",
+      "PreferredAuthentications=publickey,password,keyboard-interactive",
       "-o",
       "NumberOfPasswordPrompts=1",
     );
@@ -646,6 +671,52 @@ function createEphemeralSshContext(cfg) {
   };
 }
 
+function createBoundedOutput(headLimit = 256 * 1024, tailLimit = 1536 * 1024) {
+  let head = "";
+  let tail = "";
+  let overflowed = false;
+  let dropped = 0;
+
+  return {
+    append(chunk) {
+      const text = String(chunk || "");
+      if (!text) return;
+      if (!overflowed) {
+        if (head.length + text.length <= headLimit) {
+          head += text;
+          return;
+        }
+        const need = Math.max(0, headLimit - head.length);
+        head += text.slice(0, need);
+        overflowed = true;
+        tail = text.slice(need);
+      } else {
+        tail += text;
+      }
+      if (tail.length > tailLimit) {
+        const excess = tail.length - tailLimit;
+        dropped += excess;
+        tail = tail.slice(excess);
+      }
+    },
+    toString() {
+      if (!overflowed) return head;
+      if (dropped === 0) return head + tail;
+      return `${head}\n... [truncated ${dropped} chars] ...\n${tail}`;
+    },
+  };
+}
+
+function isProcessGroupAlive(pid) {
+  if (!pid || process.platform === "win32") return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
 function runCommand(bin, args, opts = {}) {
   const {
     env = process.env,
@@ -670,8 +741,8 @@ function runCommand(bin, args, opts = {}) {
       stdio: [stdinData !== null ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutAcc = createBoundedOutput();
+    const stderrAcc = createBoundedOutput();
     let outBuf = "";
     let errBuf = "";
     let settled = false;
@@ -688,7 +759,9 @@ function runCommand(bin, args, opts = {}) {
           /* ignore */
         }
       }
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       killFallbackTimer = setTimeout(() => {
+        killFallbackTimer = null;
         try {
           if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
           else child.kill("SIGKILL");
@@ -697,6 +770,14 @@ function runCommand(bin, args, opts = {}) {
         }
       }, 1200);
       killFallbackTimer.unref?.();
+    };
+
+    const maybeClearKillFallback = () => {
+      if (!killFallbackTimer) return;
+      // Keep the SIGKILL fallback armed if any grandchild in the process group survived SIGTERM.
+      if (useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) return;
+      clearTimeout(killFallbackTimer);
+      killFallbackTimer = null;
     };
 
     const cleanupListeners = () => {
@@ -732,14 +813,14 @@ function runCommand(bin, args, opts = {}) {
       killChild();
       reject(
         makeError("E_SSH_TIMEOUT", {
-          detail: scrubSecrets(stderr.slice(-800), secrets),
+          detail: scrubSecrets(stderrAcc.toString(), secrets).slice(-800),
         }),
       );
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => {
       const text = String(chunk);
-      stdout += text;
+      stdoutAcc.append(text);
       if (onStdoutLine) {
         outBuf += text;
         let idx;
@@ -753,7 +834,7 @@ function runCommand(bin, args, opts = {}) {
 
     child.stderr.on("data", (chunk) => {
       const text = String(chunk);
-      stderr += text;
+      stderrAcc.append(text);
       if (onStderrLine) {
         errBuf += text;
         let idx;
@@ -766,7 +847,7 @@ function runCommand(bin, args, opts = {}) {
     });
 
     child.on("error", (err) => {
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      maybeClearKillFallback();
       if (settled) return;
       settled = true;
       cleanupListeners();
@@ -778,7 +859,7 @@ function runCommand(bin, args, opts = {}) {
     });
 
     child.on("close", (code) => {
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      maybeClearKillFallback();
       if (settled) return;
       settled = true;
       cleanupListeners();
@@ -786,8 +867,8 @@ function runCommand(bin, args, opts = {}) {
       if (errBuf && onStderrLine) onStderrLine(scrubSecrets(errBuf, secrets));
       resolve({
         code: typeof code === "number" ? code : 1,
-        stdout: scrubSecrets(stdout, secrets),
-        stderr: scrubSecrets(stderr, secrets),
+        stdout: scrubSecrets(stdoutAcc.toString(), secrets),
+        stderr: scrubSecrets(stderrAcc.toString(), secrets),
       });
     });
 
@@ -881,10 +962,17 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
     return { status: "unknown", host: cfg.target, port: scanPort };
   }
 
-  const lookupHost = scanPort === 22 ? scanHost : `[${scanHost}]:${scanPort}`;
+  const cleanScanHost = String(scanHost).replace(/^\[|\]$/g, "");
+  const lookupHost = scanPort === 22 ? cleanScanHost : `[${cleanScanHost}]:${scanPort}`;
+  const knownHostsPath = path.join(cfg.homeDir, ".ssh", "known_hosts");
+  const customHome = path.resolve(cfg.homeDir) !== path.resolve(os.homedir());
+  const keygenLookupArgs = ["-F", lookupHost, "-l"];
+  if (customHome || fs.existsSync(knownHostsPath)) {
+    keygenLookupArgs.push("-f", knownHostsPath);
+  }
   let knownFingerprints = [];
   try {
-    const known = await runCommand(keygenBin, ["-F", lookupHost, "-l"], {
+    const known = await runCommand(keygenBin, keygenLookupArgs, {
       timeoutMs: 5000,
       signal: hooks.signal,
     });
@@ -902,7 +990,7 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
   try {
     const scanned = await runCommand(
       keyscanBin,
-      ["-T", "5", "-p", String(scanPort), scanHost],
+      ["-T", "5", "-p", String(scanPort), cleanScanHost],
       { timeoutMs: 8000, signal: hooks.signal },
     );
     const keyLines = scanned.stdout
@@ -1750,6 +1838,7 @@ function scrubDiagnosticText(text, secrets = []) {
 
 const DIAGNOSE_SCRIPT = [
   "sh -c '",
+  "if [ \"$(id -u)\" != 0 ] && ! sudo -n true >/dev/null 2>&1; then sudo -S -p \"\" -v >/dev/null 2>&1 || true; fi;",
   "RUN_PRIV() { if [ \"$(id -u)\" = 0 ]; then \"$@\"; elif sudo -n true >/dev/null 2>&1; then sudo -n \"$@\"; else \"$@\"; fi; };",
   "HAS_SYS=$(command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system && echo 1 || echo 0);",
   "SM=$([ \"$HAS_SYS\" = 1 ] && echo systemd || echo supervisor);",
@@ -1836,6 +1925,7 @@ async function diagnoseServer(input, hooks = {}) {
     const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, DIAGNOSE_SCRIPT], {
       env: ctx.env,
       detached: ctx.detached,
+      stdinData: cfg.sudoPassword ? cfg.sudoPassword + "\n" : null,
       timeoutMs: hooks.diagnoseTimeoutMs || 35_000,
       secrets: cfg.secrets,
       signal: hooks.signal,
@@ -1998,7 +2088,7 @@ async function mintServerCode(input, hooks = {}) {
       `if [ -x /usr/local/bin/anywhereai-code ]; then ${sudoPrefix}/usr/local/bin/anywhereai-code ${cliFlags};`,
       `elif [ -x /opt/anywhereai/bin/anywhereai-code ]; then ${sudoPrefix}/opt/anywhereai/bin/anywhereai-code ${cliFlags};`,
       `else`,
-      `  NBIN=$([ -x /opt/anywhereai/node/bin/node ] && echo /opt/anywhereai/node/bin/node || command -v node);`,
+      `  NBIN=$(if [ -x /opt/anywhereai/node/bin/node ]; then echo /opt/anywhereai/node/bin/node; else ls -1 /opt/anywhereai/runtime/node-*/bin/node 2>/dev/null | head -n 1 || true; fi); [ -x "$NBIN" ] || NBIN=$(command -v node);`,
       `  LIP=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\\./ && $i ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/) {print $i; exit}}' || echo 127.0.0.1);`,
       `  ${sudoPrefix}env AA_MINT_MODE=${shellQuote(mode)} AA_MINT_TTL=${shellQuote(String(ttlSeconds))} AA_MINT_URL=${shellQuote(urlOverride)} AA_MINT_IP="$LIP" "$NBIN" -e ${shellQuote(fallbackScript)};`,
       `fi`,
@@ -2063,10 +2153,11 @@ async function runSshCommand(input, hooks = {}) {
 
   const cfg = validateServerInput(input, homeDir);
   const hostCheck = await checkHostKeyFingerprint(cfg, hooks);
-  if (hostCheck.changed) {
+  if (hostCheck.status === "changed") {
     throw makeError("E_SSH_HOST_KEY_CHANGED", {
       phase: "ssh",
-      detail: hostCheck.detail,
+      detail: hostCheck.resetCommand,
+      hostKey: hostCheck,
     });
   }
 
@@ -2078,7 +2169,7 @@ async function runSshCommand(input, hooks = {}) {
     let stdinData = null;
     if (useSudo) {
       if (cfg.sudoPassword) {
-        remoteCmd = `if [ "$(id -u)" -eq 0 ]; then sh -c ${shellQuote(command)}; else sudo -S -p '' sh -c ${shellQuote(command)}; fi`;
+        remoteCmd = `if [ "$(id -u)" -eq 0 ]; then sh -c ${shellQuote(command)} </dev/null; elif sudo -n true >/dev/null 2>&1; then sudo -n sh -c ${shellQuote(command)} </dev/null; else sudo -S -p '' sh -c ${shellQuote(command)}; fi`;
         stdinData = cfg.sudoPassword + "\n";
       } else {
         remoteCmd = `if [ "$(id -u)" -eq 0 ]; then sh -c ${shellQuote(command)}; else sudo -n sh -c ${shellQuote(command)}; fi`;
@@ -2132,10 +2223,11 @@ async function uploadFileToServer(input, hooks = {}) {
 
   const cfg = validateServerInput(input, homeDir);
   const hostCheck = await checkHostKeyFingerprint(cfg, hooks);
-  if (hostCheck.changed) {
+  if (hostCheck.status === "changed") {
     throw makeError("E_SSH_HOST_KEY_CHANGED", {
       phase: "scp",
-      detail: hostCheck.detail,
+      detail: hostCheck.resetCommand,
+      hostKey: hostCheck,
     });
   }
 
@@ -2155,7 +2247,14 @@ async function uploadFileToServer(input, hooks = {}) {
       }
     }
 
-    const res = await runCommand(scpBin, [...scpArgs, localPath, `${cfg.target}:${remotePath}`], {
+    const scpTarget =
+      cfg.authMode === "alias"
+        ? cfg.sshAlias
+        : cfg.host.includes(":") && !cfg.host.startsWith("[")
+          ? `${cfg.user}@[${cfg.host}]`
+          : cfg.target;
+
+    const res = await runCommand(scpBin, [...scpArgs, localPath, `${scpTarget}:${remotePath}`], {
       env: ctx.env,
       detached: ctx.detached,
       timeoutMs: hooks.uploadTimeoutMs || timeoutSec * 1000,

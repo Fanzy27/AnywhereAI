@@ -11,9 +11,10 @@
  *   `@deepseek-ai/node-addon-system-linux-<arch>`, `@img/sharp-linux-<arch>`, `@vscode/ripgrep-linux-<arch>`, `node-pty`),
  * - broken symlinks or leftover wrong-OS native binaries / Windows `.pdb` files.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import { builtinModules } from 'node:module'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const BUILTINS = new Set(builtinModules)
 
@@ -200,23 +201,77 @@ export function pruneServerNodeModules(nmDir, targetArch) {
   walk(nmDir, 0, false)
 }
 
-function findNodeAddon(dir) {
-  if (!existsSync(dir)) return false
+function findNodeAddons(dir, out = []) {
+  if (!existsSync(dir)) return out
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, ent.name)
-    if (ent.isFile() && ent.name.endsWith('.node')) return true
-    if (ent.isDirectory() && findNodeAddon(full)) return true
+    if (ent.isFile() && ent.name.endsWith('.node')) out.push(full)
+    else if (ent.isDirectory()) findNodeAddons(full, out)
   }
-  return false
+  return out
+}
+
+function validateNativeBinary(filePath, targetArch, { requireExec = false } = {}) {
+  let fd
+  const buf = Buffer.alloc(20)
+  let bytesRead = 0
+  try {
+    fd = openSync(filePath, 'r')
+    bytesRead = readSync(fd, buf, 0, 20, 0)
+  } catch (err) {
+    return `unreadable binary (${err instanceof Error ? err.message : String(err)})`
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch {}
+    }
+  }
+  if (bytesRead >= 4) {
+    const u32le = buf.readUInt32LE(0)
+    // Reject macOS Mach-O / Universal fat binaries
+    if (
+      u32le === 0xfeedfacf ||
+      u32le === 0xfeedface ||
+      u32le === 0xcffaedfe ||
+      u32le === 0xcefaedfe ||
+      u32le === 0xbebafeca ||
+      u32le === 0xcafebabe
+    ) {
+      return `wrong-OS Mach-O binary (expected Linux ${targetArch} ELF)`
+    }
+    // Reject Windows PE/MZ binaries
+    if (buf[0] === 0x4d && buf[1] === 0x5a) {
+      return `wrong-OS Windows PE binary (expected Linux ${targetArch} ELF)`
+    }
+  }
+  // If this is a real ELF binary, enforce target architecture and (for helper executables) +x bit.
+  if (bytesRead >= 20 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+    const machine = buf[5] === 2 ? buf.readUInt16BE(18) : buf.readUInt16LE(18)
+    const expected = targetArch === 'arm64' ? 183 : 62
+    if (machine !== expected) {
+      const detected = machine === 62 ? 'x64' : machine === 183 ? 'arm64' : `e_machine=${machine}`
+      return `wrong-arch ELF binary (${detected}, expected linux-${targetArch})`
+    }
+    if (requireExec && process.platform !== 'win32') {
+      const mode = statSync(filePath).mode
+      if ((mode & 0o111) === 0) {
+        return `ELF binary is not executable (mode 0${(mode & 0o777).toString(8)})`
+      }
+    }
+  }
+  return null
 }
 
 function canResolvePkg(stageRoot, fromDir, pkgName) {
-  let cur = fromDir
+  const root = resolve(stageRoot)
+  const rootPrefix = root.endsWith(sep) ? root : root + sep
+  let cur = resolve(fromDir)
+  if (cur !== root && !cur.startsWith(rootPrefix)) return null
   while (true) {
     const cand = join(cur, 'node_modules', pkgName, 'package.json')
     if (existsSync(cand)) return cand
+    if (cur === root) break
     const parent = dirname(cur)
-    if (parent === cur || !cur.startsWith(stageRoot)) break
+    if (parent === cur || (parent !== root && !parent.startsWith(rootPrefix))) break
     cur = parent
   }
   return null
@@ -252,44 +307,78 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
     }
   }
 
-  // 2. Check required Linux native binaries/addons
+  // 2. Check required Linux native binaries/addons (presence, OS/arch ELF match, and +x bit)
+  const checkBinary = (filePath, label, opts = {}) => {
+    const issue = validateNativeBinary(filePath, targetArch, opts)
+    if (issue) errors.push(`invalid ${label} (${relative(root, filePath)}): ${issue}`)
+  }
+
   const pgBin = join(nmDir, '@embedded-postgres', `linux-${targetArch}`, 'native', 'bin', 'postgres')
   if (!existsSync(pgBin)) {
     errors.push(`missing embedded-postgres binary for linux-${targetArch}: ${relative(root, pgBin)}`)
+  } else {
+    checkBinary(pgBin, 'embedded-postgres binary', { requireExec: true })
   }
   const requireBuiltinNative = join(nmDir, `node-addon-require-builtin-linux-${targetArch}-gnu`)
-  if (existsSync(join(nmDir, 'node-addon-require-builtin')) && !findNodeAddon(requireBuiltinNative)) {
-    errors.push(`missing Chief native addon: ${relative(root, requireBuiltinNative)} (*.node)`)
+  if (existsSync(join(nmDir, 'node-addon-require-builtin'))) {
+    const addons = findNodeAddons(requireBuiltinNative)
+    if (addons.length === 0) {
+      errors.push(`missing Chief native addon: ${relative(root, requireBuiltinNative)} (*.node)`)
+    } else {
+      for (const a of addons) checkBinary(a, 'Chief native addon')
+    }
   }
   const sysNative = join(nmDir, '@deepseek-ai', `node-addon-system-linux-${targetArch}`)
   if (existsSync(join(nmDir, '@deepseek-ai', 'node-addon-system'))) {
-    if (!findNodeAddon(sysNative)) {
+    const addons = findNodeAddons(sysNative)
+    if (addons.length === 0) {
       errors.push(`missing @deepseek-ai/node-addon-system native addon: ${relative(root, sysNative)} (*.node)`)
+    } else {
+      for (const a of addons) checkBinary(a, '@deepseek-ai/node-addon-system native addon')
     }
     const landlockBin = join(sysNative, 'bin', 'landlock-run')
     if (!existsSync(landlockBin)) {
       errors.push(`missing landlock-run helper binary: ${relative(root, landlockBin)}`)
+    } else {
+      checkBinary(landlockBin, 'landlock-run helper binary', { requireExec: true })
     }
   }
   const sharpNative = join(nmDir, '@img', `sharp-linux-${targetArch}`)
-  if (existsSync(join(nmDir, 'sharp')) && !findNodeAddon(sharpNative)) {
-    errors.push(`missing sharp native addon: ${relative(root, sharpNative)} (*.node)`)
+  if (existsSync(join(nmDir, 'sharp'))) {
+    const addons = findNodeAddons(sharpNative)
+    if (addons.length === 0) {
+      errors.push(`missing sharp native addon: ${relative(root, sharpNative)} (*.node)`)
+    } else {
+      for (const a of addons) checkBinary(a, 'sharp native addon')
+    }
   }
   const rgBin = join(nmDir, '@vscode', `ripgrep-linux-${targetArch}`, 'bin', 'rg')
-  if (existsSync(join(nmDir, '@vscode', 'ripgrep')) && !existsSync(rgBin)) {
-    errors.push(`missing ripgrep binary: ${relative(root, rgBin)}`)
+  if (existsSync(join(nmDir, '@vscode', 'ripgrep'))) {
+    if (!existsSync(rgBin)) {
+      errors.push(`missing ripgrep binary: ${relative(root, rgBin)}`)
+    } else {
+      checkBinary(rgBin, 'ripgrep binary', { requireExec: true })
+    }
   }
   const ptyNode = join(nmDir, 'node-pty', 'prebuilds', `linux-${targetArch}`, 'pty.node')
-  if (existsSync(join(nmDir, 'node-pty')) && !existsSync(ptyNode)) {
-    errors.push(`missing node-pty native addon: ${relative(root, ptyNode)}`)
+  if (existsSync(join(nmDir, 'node-pty'))) {
+    if (!existsSync(ptyNode)) {
+      errors.push(`missing node-pty native addon: ${relative(root, ptyNode)}`)
+    } else {
+      checkBinary(ptyNode, 'node-pty native addon')
+    }
+    const spawnHelper = join(nmDir, 'node-pty', 'prebuilds', `linux-${targetArch}`, 'spawn-helper')
+    if (existsSync(spawnHelper)) {
+      checkBinary(spawnHelper, 'node-pty spawn-helper', { requireExec: true })
+    }
   }
 
-  // 3. Walk all package.json files & check every direct dependency + dangling symlinks
+  // 3. Walk all package.json files & check every direct dependency + dangling symlinks (including .bin)
   let pkgCount = 0
   let danglingSymlinks = 0
   const missingDeps = new Map()
 
-  const walkTree = (dir) => {
+  const walkTree = (dir, inBin = false) => {
     if (!existsSync(dir)) return
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, ent.name)
@@ -308,9 +397,8 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
         continue
       }
       if (st.isDirectory()) {
-        if (ent.name === '.bin') continue
-        walkTree(full)
-      } else if (st.isFile() && ent.name === 'package.json') {
+        walkTree(full, inBin || ent.name === '.bin')
+      } else if (!inBin && st.isFile() && ent.name === 'package.json') {
         if (isNonRuntimeSubdir(rel)) continue
         let pkg
         try {
@@ -337,8 +425,8 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
     errors.push(`missing direct dependency ${dep} (required by: ${[...parents].slice(0, 5).join(', ')})`)
   }
 
-  // 4. Static ESM/CJS import audit across `packages/*`, `@deepseek-ai/*`, and `ds-bot`
-  const staticRe = /(?:^|[;\n])\s*(?:import|export)\s+(?:[^"';]*?\s+from\s+)?["']([^"'\n]+)["']|(?<![.\w$])require\(\s*["']([^"'\n]+)["']\s*\)/gm
+  // 4. Static ESM/CJS import audit across `packages/*`, `@deepseek-ai/*`, and `ds-bot` (supports minified ESM)
+  const staticRe = /(?:^|[;\n])\s*(?:import(?:\s+[^"';()]*?\bfrom\s*|\s*(?:\*[^"';()]*?\bfrom\s*|\{[^"';()]*?\}\s*from\s*)|\s*)|export(?:\s*\*[^"';()]*?\bfrom\s*|\s*\{[^"';()]*?\}\s*from\s*))["']([^"'\n]+)["']|(?<![.\w$])require\(\s*["']([^"'\n]+)["']\s*\)/gm
   const missingStatic = new Map()
   let scannedJsFiles = 0
 
@@ -378,18 +466,23 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
     errors.push(`unresolved static import ${pkgName} (in: ${[...files].slice(0, 5).join(', ')})`)
   }
 
-  // 5. Verify Cordis bundle patches in dsh-base / dsh-web-app / ds-bot reference resolvable packages
-  for (const bundle of ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'ds-bot']) {
-    const bdir = join(nmDir, bundle)
+  // 5. Verify Cordis bundle patches in dsh-base / dsh-web-app / ds-bot / packages/agents reference resolvable packages
+  const cordisPatchTargets = [
+    { label: '@deepseek-ai/dsh-base', dir: join(nmDir, '@deepseek-ai/dsh-base') },
+    { label: '@deepseek-ai/dsh-web-app', dir: join(nmDir, '@deepseek-ai/dsh-web-app') },
+    { label: 'ds-bot', dir: join(nmDir, 'ds-bot') },
+    { label: 'packages/agents', dir: join(root, 'packages', 'agents') },
+  ]
+  for (const { label, dir: bdir } of cordisPatchTargets) {
     const patchPath = join(bdir, 'cordis.patch.yml')
     if (!existsSync(patchPath)) continue
     const lines = readFileSync(patchPath, 'utf8').split('\n')
     for (const line of lines) {
-      const m = /^\s*(?:-\s*)?name:\s*["']?(@deepseek-ai\/[a-z0-9._-]+|ds-bot)["']?/i.exec(line)
+      const m = /^\s*(?:-\s*)?name:\s*["']?(@(?:deepseek-ai|anywhereai)\/[a-z0-9._-]+|ds-bot)["']?/i.exec(line)
       if (!m) continue
       const pkgName = m[1]
       if (!canResolvePkg(root, bdir, pkgName)) {
-        errors.push(`missing Cordis bundle plugin ${pkgName} (declared in ${bundle}/cordis.patch.yml)`)
+        errors.push(`missing Cordis bundle plugin ${pkgName} (declared in ${label}/cordis.patch.yml)`)
       }
     }
   }
@@ -402,11 +495,11 @@ export function verifyServerBundleIntegrity(stageDir, targetArch) {
 }
 
 // CLI entrypoint for standalone checks
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const targetDir = process.argv[2]
   const archIdx = process.argv.indexOf('--arch')
-  const arch = archIdx >= 0 && process.argv[archIdx + 1] ? process.argv[archIdx + 1] : (process.arch === 'arm64' ? 'arm64' : 'x64')
-  if (!targetDir) {
+  const arch = archIdx >= 0 ? (process.argv[archIdx + 1] || '') : (process.arch === 'arm64' ? 'arm64' : 'x64')
+  if (!targetDir || !['x64', 'arm64'].includes(arch)) {
     console.error('Usage: node ops/verify-server-bundle.mjs <bundle-dir> [--arch x64|arm64]')
     process.exit(2)
   }

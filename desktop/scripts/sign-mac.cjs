@@ -15,13 +15,11 @@ const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
 
-const MACHO_MAGICS = new Set([
+const THIN_MACHO_MAGICS = new Set([
   0xfeedface, // MH_MAGIC
   0xcefaedfe, // MH_CIGAM
   0xfeedfacf, // MH_MAGIC_64
   0xcffaedfe, // MH_CIGAM_64
-  0xcafebabe, // FAT_MAGIC (universal binary; .class filtered out below)
-  0xbebafeca, // FAT_CIGAM
 ]);
 
 const SKIP_EXTS = new Set([
@@ -49,7 +47,11 @@ const BUNDLE_EXTS = new Set([
   ".mdimporter",
 ]);
 
-const LIB_EXTS = new Set([".dylib", ".so", ".node"]);
+const SHARED_LIB_PATH_RE = /\.(?:dylib|node)$|\.so(?:\.\d+)*$/i;
+
+function isSharedLibraryPath(filePath) {
+  return SHARED_LIB_PATH_RE.test(path.basename(filePath));
+}
 
 function isMachO(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -57,19 +59,23 @@ function isMachO(filePath) {
   let fd = -1;
   try {
     fd = fs.openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(4);
-    const bytes = fs.readSync(fd, buf, 0, 4, 0);
+    const buf = Buffer.allocUnsafe(8);
+    const bytes = fs.readSync(fd, buf, 0, 8, 0);
     if (bytes < 4) return false;
     const magicBE = buf.readUInt32BE(0);
-    if (magicBE === 0xcafebabe) {
+    if (THIN_MACHO_MAGICS.has(magicBE)) return true;
+    if (magicBE === 0xcafebabe || magicBE === 0xcafebabf) {
       // Distinguish Mach-O universal binary (nfat_arch is small, < 20) from Java class file (version >= 45)
-      const buf2 = Buffer.allocUnsafe(8);
-      const b2 = fs.readSync(fd, buf2, 0, 8, 0);
-      if (b2 < 8) return false;
-      const nfat = buf2.readUInt32BE(4);
+      if (bytes < 8) return false;
+      const nfat = buf.readUInt32BE(4);
       return nfat > 0 && nfat < 20;
     }
-    return MACHO_MAGICS.has(magicBE);
+    if (magicBE === 0xbebafeca || magicBE === 0xbfbabefa) {
+      if (bytes < 8) return false;
+      const nfat = buf.readUInt32LE(4);
+      return nfat > 0 && nfat < 20;
+    }
+    return false;
   } catch {
     return false;
   } finally {
@@ -138,25 +144,33 @@ function buildCodesignArgs(target, { identity, keychain, entitlements, hardenedR
   return args;
 }
 
-function runCodesign(target, opts) {
-  execFileSync("codesign", buildCodesignArgs(target, opts), { stdio: "inherit" });
-}
-
-async function runCodesignAsync(target, opts) {
-  // Retry transient Apple TSA timestamp server blips up to 3 times
+async function runCodesignWithRetry(target, opts, retryOpts = {}) {
+  const maxAttempts = retryOpts.maxAttempts ?? 3;
+  const delayMs = retryOpts.delayMs ?? 1500;
+  const execFn = retryOpts.execFn ?? execFileAsync;
+  const args = buildCodesignArgs(target, opts);
   let lastErr;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await execFileAsync("codesign", buildCodesignArgs(target, opts));
+      await execFn("codesign", args);
       return;
     } catch (err) {
       lastErr = err;
-      if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, delayMs * attempt));
       }
     }
   }
-  throw lastErr;
+  const stderr =
+    lastErr && lastErr.stderr
+      ? Buffer.isBuffer(lastErr.stderr)
+        ? lastErr.stderr.toString("utf8").trim()
+        : String(lastErr.stderr).trim()
+      : "";
+  const detail = stderr || (lastErr && lastErr.message ? String(lastErr.message) : String(lastErr));
+  const wrapped = new Error(`[sign-mac] codesign failed for ${target}: ${detail}`);
+  wrapped.cause = lastErr;
+  throw wrapped;
 }
 
 async function runPool(items, concurrency, worker) {
@@ -170,7 +184,7 @@ async function runPool(items, concurrency, worker) {
   await Promise.all(runners);
 }
 
-module.exports = async function customMacSign(opts) {
+async function customMacSign(opts) {
   const appPath = opts.app;
   const identity = opts.identity;
   if (!identity) {
@@ -186,9 +200,9 @@ module.exports = async function customMacSign(opts) {
 
   const getOpts = (targetPath, isBundle) => {
     const ext = path.extname(targetPath).toLowerCase();
-    const isLib = LIB_EXTS.has(ext);
+    const isLib = !isBundle && isSharedLibraryPath(targetPath);
     const perFile = typeof opts.optionsForFile === "function" ? opts.optionsForFile(targetPath) : {};
-    // Dynamic libraries (.dylib/.so/.node) and .framework wrappers should not carry app entitlements
+    // Dynamic libraries (.dylib/.so/.so.*/.node) and .framework wrappers should not carry app entitlements
     const entitlements =
       isLib || ext === ".framework"
         ? undefined
@@ -218,17 +232,24 @@ module.exports = async function customMacSign(opts) {
   });
 
   // Sign independent Mach-O leaf files with bounded concurrency (8) so timestamp calls stay fast without EMFILE
-  await runPool(leafFiles, 8, (file) => runCodesignAsync(file, getOpts(file, false)));
+  await runPool(leafFiles, 8, (file) => runCodesignWithRetry(file, getOpts(file, false)));
 
-  // Sign nested bundles strictly sequentially, deepest first
+  // Sign nested bundles strictly sequentially, deepest first, with the same TSA retry resilience
   for (const bundle of bundles) {
-    runCodesign(bundle, getOpts(bundle, true));
+    await runCodesignWithRetry(bundle, getOpts(bundle, true));
   }
 
-  runCodesign(appPath, getOpts(appPath, true));
+  await runCodesignWithRetry(appPath, getOpts(appPath, true));
 
   console.log(`[sign-mac] signed ${appPath} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s; verifying...`);
   execFileSync("codesign", ["--verify", "--deep", "--strict", "--verbose=1", appPath], {
     stdio: "inherit",
   });
-};
+}
+
+customMacSign.isMachO = isMachO;
+customMacSign.isSharedLibraryPath = isSharedLibraryPath;
+customMacSign.collectSignTargets = collectSignTargets;
+customMacSign.buildCodesignArgs = buildCodesignArgs;
+customMacSign.runCodesignWithRetry = runCodesignWithRetry;
+module.exports = customMacSign;

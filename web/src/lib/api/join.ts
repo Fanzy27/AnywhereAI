@@ -21,6 +21,50 @@ export interface JoinResult {
 }
 
 const CODE_RE = /^[A-Za-z0-9-]{4,64}$/
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g
+const OUTER_WRAP_PAIRS: ReadonlyArray<[string, string]> = [
+  ['"', '"'],
+  ["'", "'"],
+  ['`', '`'],
+  ['“', '”'],
+  ['‘', '’'],
+  ['「', '」'],
+  ['『', '』'],
+  ['<', '>'],
+  ['(', ')'],
+  ['（', '）'],
+  ['[', ']'],
+  ['【', '】'],
+]
+
+function stripOuterWrappers(raw: string): string {
+  let s = raw.trim()
+  let changed = true
+  while (changed && s.length > 0) {
+    changed = false
+    for (const [open, close] of OUTER_WRAP_PAIRS) {
+      if (s.startsWith(open) && s.endsWith(close) && s.length >= open.length + close.length) {
+        s = s.slice(open.length, s.length - close.length).trim()
+        changed = true
+      }
+    }
+    const trimmed = s.replace(/^[`"'“‘「『<]+/, '').replace(/[`"'”’」』>。,，;；]+$/, '').trim()
+    if (trimmed !== s) {
+      s = trimmed
+      changed = true
+    }
+  }
+  return s
+}
+
+function stripLabelPrefix(line: string): string {
+  const s = stripOuterWrappers(line)
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s)) return s
+  // Strip common list markers / markdown bold / short label prefixes like "URL: " or "电脑连接码："
+  // Negative lookahead `(?!\/\/)` guarantees URL schemes (`http://`, `ftp://`, etc.) are never stripped as labels.
+  const m = /^(?:[-*•]\s*)?(?:\*{1,2})?[^:：/\n]{1,28}(?:\*{1,2})?\s*(?::(?!\/\/)|：)\s*(.+)$/.exec(s)
+  return m ? m[1].trim() : s
+}
 
 /** True when a URL points to a loopback / local-only host (127.x.x.x, localhost, ::1, 0.0.0.0) unreachable from another device or phone. */
 export function isLoopbackUrl(rawUrl: string | null | undefined): boolean {
@@ -46,31 +90,72 @@ export function isPlainHttpUrl(rawUrl: string | null | undefined): boolean {
 }
 
 export function parseConnectionCode(raw: string, fallbackUrl?: string): ConnectionCode | null {
-  const text = String(raw ?? '').trim()
-  if (text === '') return null
+  const cleaned = String(raw ?? '').replace(ZERO_WIDTH_RE, '').replace(/\r\n?/g, '\n').trim()
+  if (cleaned === '') return null
+
+  const normalizedPipe = cleaned.replace(/｜/g, '|')
+  const unwrapped = stripOuterWrappers(normalizedPipe)
   let url = ''
   let code = ''
-  if (/^anywhereai:\/\//i.test(text)) {
+
+  const embeddedDeepLink = /(anywhereai:\/\/[^\s"'`<>“”‘’「」『』]+)/i.exec(normalizedPipe)?.[1]
+  if (/^anywhereai:\/\//i.test(unwrapped) || embeddedDeepLink) {
+    const target = /^anywhereai:\/\//i.test(unwrapped) ? unwrapped : stripOuterWrappers(embeddedDeepLink!)
     try {
-      const u = new URL(text)
+      const u = new URL(target)
       url = u.searchParams.get('url') ?? u.searchParams.get('hub') ?? ''
       code = u.searchParams.get('code') ?? u.searchParams.get('join') ?? ''
     } catch { return null }
-  } else if (text.includes('|')) {
-    const [left, right] = text.split('|', 2).map((x) => x.trim())
-    if (/^https?:\/\//i.test(left)) { url = left; code = right }
-    else { code = left; url = right }
-  } else if (text.includes('\n')) {
-    const parts = text.split('\n').map((x) => x.trim()).filter(Boolean)
-    const urlPart = parts.find((x) => /^https?:\/\//i.test(x))
-    const codePart = parts.find((x) => CODE_RE.test(x) && !/^https?:\/\//i.test(x))
-    if (urlPart) url = urlPart
-    if (codePart) code = codePart
-  } else if (CODE_RE.test(text)) {
-    code = text
+  } else if (normalizedPipe.includes('|')) {
+    const firstPipe = normalizedPipe.indexOf('|')
+    const leftRaw = stripLabelPrefix(normalizedPipe.slice(0, firstPipe))
+    const rightRaw = normalizedPipe.slice(firstPipe + 1)
+    const left = stripOuterWrappers(leftRaw)
+    const right = stripOuterWrappers(rightRaw)
+    if (/^https?:\/\//i.test(left)) {
+      url = left
+      code = right
+    } else if (/^https?:\/\//i.test(right)) {
+      code = left
+      url = right
+    } else {
+      // Preserve non-http scheme (e.g. ftp://) so normalizeHubUrl rejects it cleanly.
+      url = left
+      code = right
+    }
+  } else if (normalizedPipe.includes('\n')) {
+    const lines = normalizedPipe.split('\n').map((x) => x.trim()).filter(Boolean)
+    for (const line of lines) {
+      const candidate = stripOuterWrappers(stripLabelPrefix(line))
+      if (!candidate) continue
+      if (!url && /^https?:\/\//i.test(candidate)) {
+        url = candidate
+      } else if (!code && CODE_RE.test(candidate) && !/^https?:\/\//i.test(candidate)) {
+        code = candidate
+      }
+    }
   } else {
-    return null
+    const labeled = stripOuterWrappers(stripLabelPrefix(unwrapped))
+    const wsParts = labeled.split(/\s+/).filter(Boolean)
+    if (wsParts.length === 2) {
+      const a = stripOuterWrappers(wsParts[0])
+      const b = stripOuterWrappers(wsParts[1])
+      if (/^https?:\/\//i.test(a) && CODE_RE.test(b)) {
+        url = a
+        code = b
+      } else if (/^https?:\/\//i.test(b) && CODE_RE.test(a)) {
+        code = a
+        url = b
+      } else {
+        return null
+      }
+    } else if (CODE_RE.test(labeled)) {
+      code = labeled
+    } else {
+      return null
+    }
   }
+
   url = (url || fallbackUrl || '').trim()
   const normalized = normalizeHubUrl(url)
   code = code.trim().toUpperCase()

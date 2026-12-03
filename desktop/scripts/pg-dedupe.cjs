@@ -20,11 +20,11 @@ function isFatMachO(filePath) {
     const buf = Buffer.allocUnsafe(8);
     if (fs.readSync(fd, buf, 0, 8, 0) < 8) return false;
     const magic = buf.readUInt32BE(0);
-    if (magic === 0xcafebabe) {
+    if (magic === 0xcafebabe || magic === 0xcafebabf) {
       const nfat = buf.readUInt32BE(4);
       return nfat >= 2 && nfat < 20;
     }
-    if (magic === 0xbebafeca) {
+    if (magic === 0xbebafeca || magic === 0xbfbabefa) {
       const nfat = buf.readUInt32LE(4);
       return nfat >= 2 && nfat < 20;
     }
@@ -35,6 +35,22 @@ function isFatMachO(filePath) {
     if (fd >= 0) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
+  }
+}
+
+/**
+ * Atomically replaces `targetPath` with a relative symlink pointing to `linkTarget`.
+ * Creates the symlink at a sibling temporary path first and renames over `targetPath`,
+ * so `targetPath` is never deleted if symlink creation fails (e.g. EPERM or interrupt).
+ */
+function replaceWithSymlinkAtomic(linkTarget, targetPath) {
+  const tmpLink = `${targetPath}.aa-link-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.symlinkSync(linkTarget, tmpLink);
+    fs.renameSync(tmpLink, targetPath);
+  } catch (err) {
+    try { fs.rmSync(tmpLink, { force: true }); } catch { /* ignore */ }
+    throw err;
   }
 }
 
@@ -112,8 +128,7 @@ function dedupeEmbeddedPgLibs(nodeModulesDir, opts = {}) {
         const canonical = dupes[0];
         for (let i = 1; i < dupes.length; i++) {
           const dup = dupes[i];
-          fs.unlinkSync(dup.full);
-          fs.symlinkSync(canonical.name, dup.full);
+          replaceWithSymlinkAtomic(canonical.name, dup.full);
           linked++;
           savedBytes += dup.size;
         }
@@ -126,7 +141,7 @@ function dedupeEmbeddedPgLibs(nodeModulesDir, opts = {}) {
 
 /**
  * Strips the unused architecture slice from macOS universal (x86_64 + arm64) binaries inside
- * `@embedded-postgres/darwin-*\/native` via Apple's `lipo -thin`.
+ * `@embedded-postgres/darwin-<arch>/native` via Apple's `lipo -thin`.
  * Run AFTER `dedupeEmbeddedPgLibs` so symlinks are skipped and each canonical binary is thinned once.
  */
 function thinEmbeddedPgBinaries(nodeModulesDir, opts = {}) {
@@ -134,18 +149,20 @@ function thinEmbeddedPgBinaries(nodeModulesDir, opts = {}) {
   const arch = opts.arch ?? process.arch;
   const lipoBin = opts.lipoBin ?? "lipo";
   if (platform !== "darwin") {
-    return { thinned: 0, savedBytes: 0 };
+    return { thinned: 0, savedBytes: 0, failed: 0, errors: [] };
   }
   const lipoArch = arch === "arm64" ? "arm64" : arch === "x64" ? "x86_64" : null;
-  if (!lipoArch) return { thinned: 0, savedBytes: 0 };
+  if (!lipoArch) return { thinned: 0, savedBytes: 0, failed: 0, errors: [] };
 
   const pgScopeDir = path.join(nodeModulesDir, "@embedded-postgres");
   if (!fs.existsSync(pgScopeDir)) {
-    return { thinned: 0, savedBytes: 0 };
+    return { thinned: 0, savedBytes: 0, failed: 0, errors: [] };
   }
 
   let thinned = 0;
   let savedBytes = 0;
+  let failed = 0;
+  const errors = [];
 
   const walk = (dir) => {
     let entries;
@@ -180,8 +197,19 @@ function thinEmbeddedPgBinaries(nodeModulesDir, opts = {}) {
           } else {
             fs.rmSync(tmp, { force: true });
           }
-        } catch {
+        } catch (err) {
           try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+          failed++;
+          const stderrText =
+            err && err.stderr
+              ? Buffer.isBuffer(err.stderr)
+                ? err.stderr.toString("utf8").trim()
+                : String(err.stderr).trim()
+              : "";
+          errors.push({
+            file: full,
+            message: stderrText || (err && err.message ? String(err.message) : String(err)),
+          });
         }
       }
     }
@@ -191,15 +219,16 @@ function thinEmbeddedPgBinaries(nodeModulesDir, opts = {}) {
   try {
     pkgEntries = fs.readdirSync(pgScopeDir);
   } catch {
-    return { thinned: 0, savedBytes: 0 };
+    return { thinned: 0, savedBytes: 0, failed: 0, errors: [] };
   }
+  const allowedPkgs = new Set([`darwin-${arch}`, "darwin-universal"]);
   for (const pkgName of pkgEntries) {
-    if (!pkgName.startsWith("darwin-")) continue;
+    if (!allowedPkgs.has(pkgName)) continue;
     const nativeDir = path.join(pgScopeDir, pkgName, "native");
     if (fs.existsSync(nativeDir)) walk(nativeDir);
   }
 
-  return { thinned, savedBytes };
+  return { thinned, savedBytes, failed, errors };
 }
 
 module.exports = { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries, isFatMachO };

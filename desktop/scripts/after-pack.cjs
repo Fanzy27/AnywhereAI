@@ -6,6 +6,21 @@ const fs = require("node:fs");
 const { Arch } = require("builder-util");
 const { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries } = require("./pg-dedupe.cjs");
 
+function shouldAdHocSignMac(context, env = process.env) {
+  const explicitIdentityNull =
+    context?.packager?.platformSpecificBuildOptions?.identity === null;
+  const hasCert = Boolean(
+    (env.CSC_LINK && env.CSC_LINK.trim()) ||
+      (env.CSC_NAME && env.CSC_NAME.trim()),
+  );
+  const explicitUnsigned =
+    explicitIdentityNull || env.CSC_IDENTITY_AUTO_DISCOVERY === "false";
+
+  if (explicitIdentityNull) return true;
+  if (hasCert || !explicitUnsigned) return false;
+  return true;
+}
+
 /**
  * Post-pack hook (runs BEFORE electron-builder's macOS Developer ID signing phase):
  * 1. Deduplicates byte-identical `@embedded-postgres/*\/native/lib` `.dylib`/`.so` copies into
@@ -16,7 +31,7 @@ const { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries } = require("./pg-dedupe.cj
  *    indicates they must be present"). Signed Developer ID builds skip ad-hoc signing and let
  *    electron-builder perform full Developer ID signing + Apple notarization.
  */
-module.exports = async (context) => {
+async function afterPack(context) {
   const platform = context.electronPlatformName;
 
   if (platform === "darwin" || platform === "linux") {
@@ -46,20 +61,16 @@ module.exports = async (context) => {
           `[afterPack] thinned ${pgThin.thinned} universal @embedded-postgres Mach-O file(s) to ${targetArch} (saved ${(pgThin.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
         );
       }
+      if (pgThin.failed > 0) {
+        console.warn(
+          `[afterPack] warning: lipo failed on ${pgThin.failed} Mach-O file(s): ${pgThin.errors[0]?.message || "unknown error"}`,
+        );
+      }
     }
   }
 
   if (platform !== "darwin") return;
-
-  const hasCert = Boolean(
-    (process.env.CSC_LINK && process.env.CSC_LINK.trim()) ||
-      (process.env.CSC_NAME && process.env.CSC_NAME.trim()),
-  );
-  const explicitUnsigned =
-    process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false" ||
-    context.packager?.platformSpecificBuildOptions?.identity === null;
-
-  if (hasCert || !explicitUnsigned) return;
+  if (!shouldAdHocSignMac(context, process.env)) return;
 
   const appFilename = `${context.packager.appInfo.productFilename}.app`;
   const appPath = path.join(context.appOutDir, appFilename);
@@ -69,4 +80,7 @@ module.exports = async (context) => {
   execFileSync("codesign", ["--force", "--deep", "--sign", "-", appPath], {
     stdio: "inherit",
   });
-};
+}
+
+afterPack.shouldAdHocSignMac = shouldAdHocSignMac;
+module.exports = afterPack;

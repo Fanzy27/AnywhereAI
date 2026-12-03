@@ -24,6 +24,7 @@ import {
   normGatewayUrl,
   parseCustomModelIds,
   pickInitialGatewaySelection,
+  sameGatewayUrl,
   type GatewayPreset,
 } from './modelGateways'
 
@@ -45,6 +46,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   const bridge = window.aaSetup
 
   const [protocol, setProtocol] = useState<ModelInput['protocol']>('anthropic')
+  const [savedProtocol, setSavedProtocol] = useState<ModelInput['protocol'] | ''>('')
   const [url, setUrl] = useState('')
   const [savedUrl, setSavedUrl] = useState('')
   const [key, setKey] = useState('')
@@ -66,6 +68,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   const fetchSeqRef = useRef(0)
   const lastFetchSigRef = useRef('')
   const lastFetchedUrlRef = useRef('')
+  const lastFetchedProtoRef = useRef<ModelInput['protocol'] | ''>('')
   const selectedRef = useRef(selected)
   selectedRef.current = selected
   const primaryRef = useRef(primaryModel)
@@ -85,6 +88,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
         const savedModels = Array.isArray(s.model.models) && s.model.models.length ? s.model.models : [s.model.model]
         setConfigured(true)
         setProtocol(nextProto)
+        setSavedProtocol(nextProto)
         setUrl(s.model.url)
         setSavedUrl(s.model.url)
         setPrimaryModel(s.model.model)
@@ -102,6 +106,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
     fetchSeqRef.current += 1
     lastFetchSigRef.current = ''
     lastFetchedUrlRef.current = ''
+    lastFetchedProtoRef.current = ''
     setFetching(false)
     setGatewayModels([])
     setSearch('')
@@ -111,7 +116,11 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   }
 
   const switchProtocol = (next: ModelInput['protocol']) => {
+    if (next === protocol) return
     setProtocol(next)
+    setCustomModels([])
+    setSelected([])
+    setPrimaryModel('')
     resetCatalog()
   }
 
@@ -124,7 +133,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
       resetCatalog()
       return
     }
-    const changed = normGatewayUrl(p.url) !== normGatewayUrl(url) || p.protocol !== protocol
+    const changed = !sameGatewayUrl(p.url, url, p.protocol) || p.protocol !== protocol
     setProtocol(p.protocol)
     setUrl(p.url)
     if (changed) {
@@ -135,7 +144,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
     }
   }
 
-  const canReuseSavedKey = configured && savedUrl !== '' && normGatewayUrl(url) === normGatewayUrl(savedUrl)
+  const canReuseSavedKey = configured && savedUrl !== '' && sameGatewayUrl(url, savedUrl, protocol)
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const urlValid = isValidGatewayUrl(url)
 
@@ -144,9 +153,9 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
       if (force) setFetchInfo({ kind: 'fail', reason: errText(t, 'E_MODELS_UNSUPPORTED') })
       return
     }
-    const cleanUrl = normGatewayUrl(url)
+    const cleanUrl = normGatewayUrl(url, protocol)
     const cleanKey = key.trim()
-    const reuse = configured && savedUrl !== '' && cleanUrl === normGatewayUrl(savedUrl)
+    const reuse = configured && savedUrl !== '' && sameGatewayUrl(cleanUrl, savedUrl, protocol)
     if (!isValidGatewayUrl(cleanUrl) || (cleanKey.length < 8 && !reuse)) return
     const sig = `${protocol}|${cleanUrl}|${cleanKey ? `k:${cleanKey.length}:${cleanKey.slice(0, 6)}:${cleanKey.slice(-4)}` : 'saved'}`
     if (!force && sig === lastFetchSigRef.current) return
@@ -166,11 +175,14 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
       setGatewayModels(r.models)
       setFetchInfo({ kind: 'ok', count: r.models.length })
       const fetchedIds = new Set(r.models.map((m) => m.id))
-      const sameGateway = cleanUrl === lastFetchedUrlRef.current || (configured && cleanUrl === normGatewayUrl(savedUrl))
+      const sameGateway =
+        (sameGatewayUrl(cleanUrl, lastFetchedUrlRef.current, protocol) && lastFetchedProtoRef.current === protocol)
+        || (configured && savedProtocol === protocol && sameGatewayUrl(cleanUrl, savedUrl, protocol))
       const retainedSelected = sameGateway
         ? selectedRef.current
         : selectedRef.current.filter((id) => fetchedIds.has(id))
       lastFetchedUrlRef.current = cleanUrl
+      lastFetchedProtoRef.current = protocol
       const picked = pickInitialGatewaySelection(
         r.models,
         presetRef.current,
@@ -186,7 +198,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
     } finally {
       if (seq === fetchSeqRef.current) setFetching(false)
     }
-  }, [bridge, configured, key, protocol, savedUrl, t, url])
+  }, [bridge, configured, key, protocol, savedProtocol, savedUrl, t, url])
 
   // Auto-fetch supported models once URL + API key are available (or immediately on load for saved gateways).
   useEffect(() => {
@@ -300,7 +312,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
     const activeDefault = primaryModel && effectiveSelected.includes(primaryModel) ? primaryModel : (effectiveSelected[0] ?? '')
     if (!activeDefault) { setError('E_NEED_MODEL'); return }
     const orderedModels = [activeDefault, ...effectiveSelected.filter((id) => id !== activeDefault)].slice(0, MAX_ENABLED_MODELS)
-    const cleanUrl = normGatewayUrl(url)
+    const cleanUrl = normGatewayUrl(url, protocol)
     setBusy(true); setError(''); setResult(null)
     try {
       const r = await setupValue(bridge.configureModel({
@@ -309,17 +321,24 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
         model: activeDefault,
         models: orderedModels,
         ...(key.trim() ? { key: key.trim() } : {}),
-      }))
+      })) as { latencyMs: number; models?: string[]; wireApi?: string; url?: string; chiefSync?: { synced?: boolean; reason?: string; error?: string } }
       const effectiveUrl = r.url || cleanUrl
       const finalModels = Array.isArray(r.models) && r.models.length ? r.models : orderedModels
       invalidateAllCatalogs()
       setPrimaryModel(activeDefault)
       setSelected(finalModels)
       setConfigured(true)
+      setSavedProtocol(protocol)
       setUrl(effectiveUrl)
       setSavedUrl(effectiveUrl)
       setKey('')
       setResult({ latencyMs: r.latencyMs, count: finalModels.length, model: activeDefault })
+      if (r.chiefSync && r.chiefSync.synced === false && r.chiefSync.reason !== 'not_ready') {
+        const syncCode = typeof r.chiefSync.error === 'string' && /^E_[A-Z_]+$/.test(r.chiefSync.error)
+          ? r.chiefSync.error
+          : 'E_NETWORK'
+        setError(syncCode)
+      }
       setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: effectiveUrl, keySet: true } } })
       await onConfigured?.({ latencyMs: r.latencyMs, model: activeDefault, models: finalModels })
     } catch (e) {
@@ -380,10 +399,14 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
             value={url}
             disabled={busy}
             onChange={(e) => {
-              setUrl(e.target.value)
+              const nextUrl = e.target.value
+              setUrl(nextUrl)
               lastFetchSigRef.current = ''
               setResult(null)
               setFetchInfo({ kind: 'idle' })
+              if (lastFetchedUrlRef.current && !sameGatewayUrl(nextUrl, lastFetchedUrlRef.current, protocol)) {
+                setGatewayModels([])
+              }
             }}
           />
         </div>

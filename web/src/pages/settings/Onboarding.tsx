@@ -71,10 +71,16 @@ type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' |
 type SetupStepId = 'ai' | 'look' | 'workspace'
 
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
-const resolveConnectFallbackUrl = (candidateUrl?: string, origin?: string, protocol?: string): string | undefined => {
+const resolveConnectFallbackUrl = (
+  candidateUrl?: string,
+  origin?: string,
+  protocol?: string,
+  desktop = false,
+): string | undefined => {
   const trimmed = candidateUrl?.trim() ?? ''
-  if (trimmed && trimmed !== '/') return trimmed
-  if (protocol && protocol.startsWith('http') && origin) return origin
+  if (trimmed && trimmed !== '/' && (!desktop || !isLoopbackUrl(trimmed))) return trimmed
+  if (desktop) return undefined
+  if (protocol && protocol.startsWith('http') && origin && !isLoopbackUrl(origin)) return origin
   return undefined
 }
 const localTimeZone = () => {
@@ -115,8 +121,17 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'remote') : 'remote')
   const [connectMethod, setConnectMethod] = useState<ConnectMethod>('code')
   const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
-  const [serverUrl, setServerUrl] = useState(
-    p.setup.serverUrl || getHub()?.url || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? '/' : ''),
+  const initialRemoteUrl = (() => {
+    const saved = p.setup.serverUrl?.trim() ?? ''
+    if (saved && saved !== '/' && (!desktop || !isLoopbackUrl(saved))) return saved
+    const hubUrl = getHub()?.url?.trim() ?? ''
+    if (hubUrl && hubUrl !== '/' && (!desktop || !isLoopbackUrl(hubUrl))) return hubUrl
+    if (!desktop && typeof window !== 'undefined' && window.location.protocol.startsWith('http')) return '/'
+    return ''
+  })()
+  const [serverUrl, setServerUrl] = useState(initialRemoteUrl)
+  const [remoteServerUrl, setRemoteServerUrl] = useState(
+    initialRemoteUrl && initialRemoteUrl !== '/' && !isLoopbackUrl(initialRemoteUrl) ? initialRemoteUrl : '',
   )
   const [token, setToken] = useState('')
   const [code, setCode] = useState('')
@@ -146,10 +161,16 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   // Shared Quick API & Bootstrap Setup Agent modal state (launched from Deploy or Local overlay)
   const [quickApiOpen, setQuickApiOpen] = useState(false)
   const [setupAgentOpen, setSetupAgentOpen] = useState(false)
+  const setupAgentOpenRef = useRef(false)
+  setupAgentOpenRef.current = setupAgentOpen
   const [setupAgentMode, setSetupAgentMode] = useState<BootstrapAgentMode>('install-remote')
   const [setupAgentEngine, setSetupAgentEngine] = useState<'api' | 'cli'>('api')
   const [setupAgentCliId, setSetupAgentCliId] = useState<'claude' | 'codex'>('claude')
-  const pendingSetupTargetRef = useRef<{ mode: 'local' | 'remote'; checked: { hub: HubConfig; devices: number; documents: number; latencyMs?: number } } | null>(null)
+  const pendingSetupTargetRef = useRef<{
+    mode: 'local' | 'remote'
+    checked: { hub: HubConfig; devices: number; documents: number; latencyMs?: number }
+    remoteUrl?: string
+  } | null>(null)
 
   const root = useRef<HTMLDivElement>(null)
   const head = useRef<HTMLHeadingElement>(null)
@@ -161,15 +182,33 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     try { await fn() } catch (e) { setError(errorCode(e)) } finally { setBusy(false) }
   }
 
-  const enterSetupStage = (nextMode: 'local' | 'remote', checked: { hub: HubConfig; devices: number; documents: number; latencyMs?: number }) => {
+  const enterSetupStage = (
+    nextMode: 'local' | 'remote',
+    checked: { hub: HubConfig; devices: number; documents: number; latencyMs?: number },
+    nextRemoteUrl?: string,
+  ) => {
+    const cleanRemote = nextMode === 'remote'
+      ? (nextRemoteUrl && !isLoopbackUrl(nextRemoteUrl)
+          ? nextRemoteUrl
+          : (remoteServerUrl && !isLoopbackUrl(remoteServerUrl)
+              ? remoteServerUrl
+              : (!isLoopbackUrl(checked.hub.url) ? (checked.hub.url || '') : '')))
+      : ''
     setMode(nextMode)
     setConnection(checked)
+    setRemoteServerUrl(cleanRemote)
+    if (cleanRemote) setServerUrl(cleanRemote)
     setSheet(null)
     setPaused(false)
     setError('')
     setStage('setup')
     setSetupIdx(0)
-    patch({ version: 4, step: 3, mode: nextMode, serverUrl: checked.hub.url || '/' })
+    patch({
+      version: 4,
+      step: 3,
+      mode: nextMode,
+      serverUrl: nextMode === 'local' ? '' : (cleanRemote || (desktop ? '' : '/')),
+    })
   }
 
   // Consume deep-link / `?connect=` code on cold start -> open Connect overlay prefilled
@@ -201,6 +240,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         if (status.mode && !deepLinkConnectRef.current) {
           setMode(status.mode)
           patch({ mode: status.mode })
+        }
+        if (status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
+          setRemoteServerUrl(status.serverUrl)
+          setServerUrl(status.serverUrl)
         }
         if (status.hub) {
           const checked = await checkServer(status.hub)
@@ -277,14 +320,18 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
 
   const connectExisting = () => act(async () => {
     let hub: HubConfig
-    if (connectMethod === 'code' && joinInput.trim() !== '') {
+    let nextRemoteUrl = ''
+    if (connectMethod === 'code') {
+      if (joinInput.trim() === '') throw new Error('E_CONNECTION_CODE')
       const fallbackUrl = resolveConnectFallbackUrl(
-        serverUrl,
+        remoteServerUrl || serverUrl,
         typeof window !== 'undefined' ? window.location.origin : undefined,
         typeof window !== 'undefined' ? window.location.protocol : undefined,
+        desktop,
       )
       const parsed = parseConnectionCode(joinInput, fallbackUrl)
       if (parsed === null) throw new Error('E_CONNECTION_CODE')
+      nextRemoteUrl = parsed.url
       if (bridge) {
         if (!bridge.joinRemote) throw new Error('E_DESKTOP_REQUIRED')
         hub = (await setupValue(bridge.joinRemote({
@@ -298,8 +345,9 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         hub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
       }
     } else {
-      const candidate = { url: serverUrl, token: token || getHub()?.token || '' }
-      if (!candidate.url.trim() || !candidate.token.trim()) throw new Error('E_VALIDATION')
+      const candidate = { url: serverUrl.trim(), token: (token || getHub()?.token || '').trim() }
+      if (!candidate.url || !candidate.token) throw new Error('E_VALIDATION')
+      nextRemoteUrl = candidate.url
       if (bridge) {
         hub = (await setupValue(bridge.connectRemote({
           url: candidate.url,
@@ -315,7 +363,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     docSync.reset()
     setHub(checked.hub)
     setToken(''); setCode(''); setJoinInput('')
-    enterSetupStage('remote', checked)
+    enterSetupStage('remote', checked, nextRemoteUrl)
   })
 
   const startLocalEdition = () => act(async () => {
@@ -440,7 +488,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const connectionBadgeLabel = connection
     ? (mode === 'local'
       ? t('first.landing.localConnected')
-      : hostLabel(connection.hub.url || (typeof window !== 'undefined' ? window.location.origin : 'server')))
+      : hostLabel(
+          (remoteServerUrl && !isLoopbackUrl(remoteServerUrl) ? remoteServerUrl : '')
+          || (connection.hub.url && (!desktop || !isLoopbackUrl(connection.hub.url)) ? connection.hub.url : '')
+          || (!desktop && typeof window !== 'undefined' ? window.location.origin : 'server'),
+        ))
     : ''
 
   const showModelForm = modelExpanded || !modelSaved
@@ -1125,12 +1177,12 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
           view="ssh"
           go={go}
           onOpenAssistant={(sid) => { setSheet(null); setAssistantSession(sid) }}
-          onConnected={async (nextHub, verified) => {
+          onConnected={async (nextHub, verified, nextRemoteUrl) => {
             try {
               const checked = verified ? { hub: nextHub, ...verified } : await checkServer(nextHub)
               docSync.reset()
               setHub(checked.hub)
-              enterSetupStage('remote', checked)
+              enterSetupStage('remote', checked, nextRemoteUrl)
             } catch (e) {
               setError(errorCode(e))
             }
@@ -1186,7 +1238,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       </Overlay>
 
       {/* ================= OVERLAY: CONNECT EXISTING SERVER ================= */}
-      <Overlay open={sheet === 'connect'} onClose={() => setSheet(null)} title={t('first.landing.connectExisting')}>
+      <Overlay open={sheet === 'connect'} onClose={() => { if (!busy) setSheet(null) }} title={t('first.landing.connectExisting')}>
         <div className="stack gap-3">
           <div className="ssh-auth-tabs" role="tablist" aria-label={t('first.connect.methodLabel')}>
             <button
@@ -1291,7 +1343,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               <input
                 type="checkbox"
                 checked={allowInsecureHttp}
-                onChange={(e) => setAllowInsecureHttp(e.target.checked)}
+                onChange={(e) => { setAllowInsecureHttp(e.target.checked); setError('') }}
               />
               <span>{t('first.server.allowHttpConfirm')}</span>
             </label>
@@ -1311,7 +1363,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       </Overlay>
 
       {/* ================= OVERLAY: LOCAL EDITION (HONEST DISCLOSURE — NOT A "TRIAL") ================= */}
-      <Overlay open={sheet === 'local'} onClose={() => setSheet(null)} title={t('first.localSheet.title')}>
+      <Overlay open={sheet === 'local'} onClose={() => { if (!busy) setSheet(null) }} title={t('first.localSheet.title')}>
         <div className="stack gap-4">
           <p className="settings-hint" style={{ margin: 0 }}>{t('first.localSheet.lead')}</p>
 
@@ -1415,25 +1467,37 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         engine={setupAgentEngine}
         cliId={setupAgentCliId}
         onClose={() => {
+          setupAgentOpenRef.current = false
           setSetupAgentOpen(false)
           const pending = pendingSetupTargetRef.current
           if (pending) {
             pendingSetupTargetRef.current = null
-            enterSetupStage(pending.mode, pending.checked)
+            enterSetupStage(pending.mode, pending.checked, pending.remoteUrl)
           }
         }}
-        onConnected={async (nextHub, nextMode, remoteServerUrl) => {
+        onConnected={async (nextHub, nextMode, nextRemoteUrl) => {
           try {
             const checked = await checkServer(nextHub)
             docSync.reset()
             setHub(checked.hub)
             setMode(nextMode)
             setConnection(checked)
-            const persistedUrl = remoteServerUrl && !isLoopbackUrl(remoteServerUrl)
-              ? remoteServerUrl
-              : (isLoopbackUrl(checked.hub.url) ? '' : (checked.hub.url || '/'))
+            const persistedUrl = nextMode === 'local'
+              ? ''
+              : (nextRemoteUrl && !isLoopbackUrl(nextRemoteUrl)
+                  ? nextRemoteUrl
+                  : (isLoopbackUrl(checked.hub.url) ? '' : (checked.hub.url || (desktop ? '' : '/'))))
+            if (persistedUrl && persistedUrl !== '/') {
+              setRemoteServerUrl(persistedUrl)
+              setServerUrl(persistedUrl)
+            }
             patch({ version: 4, step: 3, mode: nextMode, serverUrl: persistedUrl })
-            pendingSetupTargetRef.current = { mode: nextMode, checked }
+            if (!setupAgentOpenRef.current) {
+              pendingSetupTargetRef.current = null
+              enterSetupStage(nextMode, checked, persistedUrl)
+            } else {
+              pendingSetupTargetRef.current = { mode: nextMode, checked, remoteUrl: persistedUrl }
+            }
           } catch (e) {
             setError(errorCode(e))
           }

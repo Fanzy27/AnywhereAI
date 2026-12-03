@@ -22,7 +22,7 @@ const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { scrubSecrets } = require("./server-provisioner.cjs");
 const { buildLocalTerminalEnv, shellFor, resolveTerminalCwd } = require("./local-terminal.cjs");
-const { normalizeGatewayBaseUrl, ANTHROPIC_VERSION } = require("./model-gateway.cjs");
+const { normalizeGatewayBaseUrl, hasVersionedOrCompatPath, ANTHROPIC_VERSION } = require("./model-gateway.cjs");
 const {
   GITHUB_REPO,
   RELEASE_TAG,
@@ -443,7 +443,95 @@ function makeAbortError() {
 }
 
 function isAbortError(err, signal) {
-  return Boolean(signal?.aborted || err?.code === "E_ABORTED" || err?.name === "AbortError");
+  if (err?.code === "E_ABORTED") return true;
+  if (signal) return Boolean(signal.aborted);
+  return err?.name === "AbortError";
+}
+
+function isProcessGroupAlive(pid) {
+  if (!pid || process.platform === "win32") return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function createBoundedOutput(headLimit = 256 * 1024, tailLimit = 1536 * 1024) {
+  let head = "";
+  let tail = "";
+  let overflowed = false;
+  let dropped = 0;
+
+  return {
+    append(chunk) {
+      const text = String(chunk || "");
+      if (!text) return;
+      if (!overflowed) {
+        if (head.length + text.length <= headLimit) {
+          head += text;
+          return;
+        }
+        const need = Math.max(0, headLimit - head.length);
+        head += text.slice(0, need);
+        overflowed = true;
+        tail = text.slice(need);
+      } else {
+        tail += text;
+      }
+      if (tail.length > tailLimit) {
+        const excess = tail.length - tailLimit;
+        dropped += excess;
+        tail = tail.slice(excess);
+      }
+    },
+    toString() {
+      if (!overflowed) return head;
+      if (dropped === 0) return head + tail;
+      return `${head}\n... [truncated ${dropped} chars] ...\n${tail}`;
+    },
+  };
+}
+
+function parseToolCallArgs(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) {
+    return { ok: true, args: {}, normalizedRaw: "{}" };
+  }
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return { ok: true, args: {}, normalizedRaw: "{}" };
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          args: {},
+          normalizedRaw: "{}",
+          error: "Tool arguments must be a JSON object.",
+        };
+      }
+      return { ok: true, args: parsed, normalizedRaw: trimmed };
+    } catch (err) {
+      return {
+        ok: false,
+        args: {},
+        normalizedRaw: "{}",
+        error: `Malformed JSON tool arguments: ${err?.message || "parse error"}`,
+      };
+    }
+  }
+  if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    let serialized = "{}";
+    try { serialized = JSON.stringify(rawArgs); } catch { /* ignore */ }
+    return { ok: true, args: rawArgs, normalizedRaw: serialized };
+  }
+  return {
+    ok: false,
+    args: {},
+    normalizedRaw: "{}",
+    error: "Tool arguments must be a JSON object.",
+  };
 }
 
 function combineAbortSignals(signal, timeoutMs) {
@@ -505,8 +593,8 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutAcc = createBoundedOutput();
+    const stderrAcc = createBoundedOutput();
     let settled = false;
     let timedOut = false;
     let killFallbackTimer = null;
@@ -518,7 +606,9 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
       } catch {
         try { child.kill("SIGTERM"); } catch { /* ignore */ }
       }
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       killFallbackTimer = setTimeout(() => {
+        killFallbackTimer = null;
         try {
           if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
           else child.kill("SIGKILL");
@@ -527,6 +617,13 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
         }
       }, 1200);
       killFallbackTimer.unref?.();
+    };
+
+    const maybeClearKillFallback = () => {
+      if (!killFallbackTimer) return;
+      if (useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) return;
+      clearTimeout(killFallbackTimer);
+      killFallbackTimer = null;
     };
 
     const cleanupListeners = () => {
@@ -556,10 +653,10 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
       killTree();
     }, timeoutMs);
 
-    child.stdout.on("data", (c) => { stdout += String(c); });
-    child.stderr.on("data", (c) => { stderr += String(c); });
+    child.stdout.on("data", (c) => { stdoutAcc.append(c); });
+    child.stderr.on("data", (c) => { stderrAcc.append(c); });
     child.on("error", (err) => {
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      maybeClearKillFallback();
       if (settled) return;
       settled = true;
       cleanupListeners();
@@ -573,10 +670,12 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
       });
     });
     child.on("close", (code) => {
-      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      maybeClearKillFallback();
       if (settled) return;
       settled = true;
       cleanupListeners();
+      const stdout = stdoutAcc.toString();
+      const stderr = stderrAcc.toString();
       const out = truncateMiddle(stdout, 16_000);
       const err = truncateMiddle(
         timedOut ? `${stderr}\n[command timed out after ${Math.round(timeoutMs / 1000)}s]`.trim() : stderr,
@@ -594,23 +693,23 @@ function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
   });
 }
 
-function summarizeToolStart(name, args) {
+function summarizeToolStart(name, args, scrub = (s) => s) {
   if (!args || typeof args !== "object") return "";
   if (name === "run_local_shell") {
-    return String(args.command || "").replace(/\s+/g, " ").trim().slice(0, 72);
+    return scrub(String(args.command || "").replace(/\s+/g, " ").trim()).slice(0, 72);
   }
   if (name === "run_ssh_command") {
     const tgt = args.sshAlias || (args.host ? `${args.user || "root"}@${args.host}` : "");
-    const cmd = String(args.command || "").replace(/\s+/g, " ").trim().slice(0, 56);
+    const cmd = scrub(String(args.command || "").replace(/\s+/g, " ").trim()).slice(0, 56);
     return tgt ? `${tgt}: ${cmd}` : cmd;
   }
   if (name === "upload_file_to_server") {
     const tgt = args.sshAlias || (args.host ? `${args.user || "root"}@${args.host}` : "");
     const base = path.basename(String(args.localPath || ""));
-    return `${base} → ${tgt}:${args.remotePath || ""}`.slice(0, 72);
+    return scrub(`${base} → ${tgt}:${args.remotePath || ""}`).slice(0, 72);
   }
   if (name === "read_local_file" || name === "write_local_file") {
-    return String(args.path || "").slice(0, 72);
+    return scrub(String(args.path || "")).slice(0, 72);
   }
   return "";
 }
@@ -632,12 +731,16 @@ function createBootstrapAgentManager({
     } catch { /* renderer closed */ }
   }
 
+  function trackSecretValue(session, val, minLen = 4) {
+    if (typeof val === "string" && val.length >= minLen && !session.secretList.includes(val)) {
+      session.secretList.push(val);
+    }
+  }
+
   function trackSecretsFromArgs(session, args) {
     if (!args || typeof args !== "object") return;
     for (const k of ["password", "sudoPassword", "passphrase", "keyContent"]) {
-      if (typeof args[k] === "string" && args[k].length >= 4 && !session.secretList.includes(args[k])) {
-        session.secretList.push(args[k]);
-      }
+      trackSecretValue(session, args[k], 4);
     }
   }
 
@@ -659,6 +762,7 @@ function createBootstrapAgentManager({
       ...(typeof args.passphrase === "string" && args.passphrase ? { passphrase: args.passphrase } : {}),
       ...(typeof args.sudoPassword === "string" && args.sudoPassword ? { sudoPassword: args.sudoPassword } : {}),
       ...(args.domain ? { domain: String(args.domain).trim() } : {}),
+      ...(args.publicIp ? { publicIp: String(args.publicIp).trim() } : {}),
       ...(args.tunnel ? { tunnel: String(args.tunnel).trim() } : {}),
       ...(args.publicUrl ? { publicUrl: String(args.publicUrl).trim() } : {}),
       ...(args.mirror ? { mirror: String(args.mirror).trim() } : {}),
@@ -752,7 +856,7 @@ function createBootstrapAgentManager({
 
   async function executeTool(session, name, rawArgs, { signal } = {}) {
     if (signal?.aborted) throw makeAbortError();
-    const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
     trackSecretsFromArgs(session, args);
 
     if (name === "update_setup_progress") {
@@ -770,7 +874,7 @@ function createBootstrapAgentManager({
       return { ok: true, ...(next || {}) };
     }
 
-    const startDetail = scrubForUi(session, summarizeToolStart(name, args));
+    const startDetail = summarizeToolStart(name, args, (s) => scrubForUi(session, s));
     emit(session.id, { type: "tool_start", tool: name, ...(startDetail ? { detail: startDetail } : {}) });
 
     try {
@@ -1304,18 +1408,38 @@ function createBootstrapAgentManager({
     }
     const j = await raceWithAbort(r.json(), signal);
     const content = Array.isArray(j?.content) ? j.content : [];
+    const normalizedContent = [];
     const textParts = [];
     const toolCalls = [];
     for (const block of content) {
-      if (block?.type === "text" && typeof block.text === "string") textParts.push(block.text);
-      else if (block?.type === "tool_use") {
-        toolCalls.push({ id: block.id, name: block.name, args: block.input || {} });
+      if (block?.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+        normalizedContent.push(block);
+      } else if (block?.type === "tool_use") {
+        const callId = block.id || ("tu_" + randomBytes(4).toString("hex"));
+        const parsed = parseToolCallArgs(block.input);
+        normalizedContent.push({
+          ...block,
+          id: callId,
+          input: parsed.args,
+        });
+        toolCalls.push({
+          id: callId,
+          name: block.name || "",
+          args: parsed.args,
+          ...(parsed.ok ? {} : { parseError: parsed.error }),
+        });
+      } else if (block && typeof block === "object") {
+        normalizedContent.push(block);
       }
     }
     return {
       text: textParts.join("\n").trim(),
       toolCalls,
-      rawAssistantMessage: { role: "assistant", content },
+      rawAssistantMessage: {
+        role: "assistant",
+        content: normalizedContent.length > 0 ? normalizedContent : [{ type: "text", text: "(empty)" }],
+      },
     };
   }
 
@@ -1353,32 +1477,44 @@ function createBootstrapAgentManager({
   async function callOpenAiResponses(modelCfg, systemPrompt, messages, signal) {
     if (signal?.aborted) throw makeAbortError();
     const bare = normalizeGatewayBaseUrl(modelCfg.url);
-    const endpoint = `${bare}/responses`;
+    const endpoints = [`${bare}/responses`];
+    if (!hasVersionedOrCompatPath(bare)) {
+      endpoints.push(`${bare}/v1/responses`);
+    }
     const tools = TOOL_SPECS.map((t) => ({
       type: "function",
       name: t.name,
       description: t.description,
       parameters: t.parameters,
     }));
-    const r = await raceWithAbort(
-      fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${modelCfg.key}`,
-        },
-        body: JSON.stringify({
-          model: modelCfg.model,
-          instructions: systemPrompt,
-          input: toResponsesInput(messages),
-          tools,
-          max_output_tokens: 2048,
+    const reqBody = JSON.stringify({
+      model: modelCfg.model,
+      instructions: systemPrompt,
+      input: toResponsesInput(messages),
+      tools,
+      max_output_tokens: 2048,
+    });
+    let r;
+    for (let i = 0; i < endpoints.length; i++) {
+      r = await raceWithAbort(
+        fetchImpl(endpoints[i], {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${modelCfg.key}`,
+          },
+          body: reqBody,
+          signal: combineAbortSignals(signal, 90_000),
+          redirect: "error",
         }),
-        signal: combineAbortSignals(signal, 90_000),
-        redirect: "error",
-      }),
-      signal,
-    );
+        signal,
+      );
+      if ((r.status === 404 || r.status === 405 || r.status === 501) && i < endpoints.length - 1) {
+        await r.body?.cancel?.().catch(() => {});
+        continue;
+      }
+      break;
+    }
     if (!r.ok) {
       const body = await r.text().catch(() => "");
       throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
@@ -1396,15 +1532,18 @@ function createBootstrapAgentManager({
         }
       } else if (item.type === "function_call") {
         const callId = item.call_id || item.id || ("tc_" + randomBytes(4).toString("hex"));
-        const rawArgs = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});
-        let parsedArgs = {};
-        try { parsedArgs = JSON.parse(rawArgs || "{}"); } catch { parsedArgs = {}; }
+        const parsed = parseToolCallArgs(item.arguments);
         rawToolCalls.push({
           id: callId,
           type: "function",
-          function: { name: item.name || "", arguments: rawArgs },
+          function: { name: item.name || "", arguments: parsed.normalizedRaw },
         });
-        toolCalls.push({ id: callId, name: item.name || "", args: parsedArgs });
+        toolCalls.push({
+          id: callId,
+          name: item.name || "",
+          args: parsed.args,
+          ...(parsed.ok ? {} : { parseError: parsed.error }),
+        });
       }
     }
     const text = (textParts.join("\n").trim() || (typeof j?.output_text === "string" ? j.output_text.trim() : ""));
@@ -1425,12 +1564,15 @@ function createBootstrapAgentManager({
       return callOpenAiResponses(modelCfg, systemPrompt, messages, signal);
     }
     const bare = normalizeGatewayBaseUrl(modelCfg.url);
-    const endpoint = `${bare}/chat/completions`;
+    const endpoints = [`${bare}/chat/completions`];
+    if (!hasVersionedOrCompatPath(bare)) {
+      endpoints.push(`${bare}/v1/chat/completions`);
+    }
     const tools = TOOL_SPECS.map((t) => ({
       type: "function",
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
-    const sendChat = (tokenField) =>
+    const sendChat = (endpoint, tokenField) =>
       raceWithAbort(
         fetchImpl(endpoint, {
           method: "POST",
@@ -1449,7 +1591,17 @@ function createBootstrapAgentManager({
         }),
         signal,
       );
-    let r = await sendChat("max_tokens");
+    let endpoint = endpoints[0];
+    let r;
+    for (let i = 0; i < endpoints.length; i++) {
+      endpoint = endpoints[i];
+      r = await sendChat(endpoint, "max_tokens");
+      if ((r.status === 404 || r.status === 405 || r.status === 501) && i < endpoints.length - 1) {
+        await r.body?.cancel?.().catch(() => {});
+        continue;
+      }
+      break;
+    }
     if (r.status === 404 || r.status === 405 || r.status === 501) {
       await r.body?.cancel?.().catch(() => {});
       return callOpenAiResponses(modelCfg, systemPrompt, messages, signal);
@@ -1457,7 +1609,7 @@ function createBootstrapAgentManager({
     if (r.status === 400) {
       const errBody = await r.text().catch(() => "");
       if (/max_completion_tokens|max_tokens/i.test(errBody)) {
-        r = await sendChat("max_completion_tokens");
+        r = await sendChat(endpoint, "max_completion_tokens");
       } else {
         throw new Error(`Model API error (400): ${errBody.slice(0, 200)}`);
       }
@@ -1470,10 +1622,25 @@ function createBootstrapAgentManager({
     const msg = j?.choices?.[0]?.message || {};
     const text = typeof msg.content === "string" ? msg.content.trim() : "";
     const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const normalizedToolCalls = [];
     const toolCalls = rawToolCalls.map((tc) => {
-      let parsedArgs = {};
-      try { parsedArgs = JSON.parse(tc?.function?.arguments || "{}"); } catch { parsedArgs = {}; }
-      return { id: tc.id || ("tc_" + randomBytes(4).toString("hex")), name: tc?.function?.name || "", args: parsedArgs };
+      const callId = tc?.id || ("tc_" + randomBytes(4).toString("hex"));
+      const fnName = tc?.function?.name || "";
+      const parsed = parseToolCallArgs(tc?.function?.arguments);
+      normalizedToolCalls.push({
+        id: callId,
+        type: tc?.type || "function",
+        function: {
+          name: fnName,
+          arguments: parsed.normalizedRaw,
+        },
+      });
+      return {
+        id: callId,
+        name: fnName,
+        args: parsed.args,
+        ...(parsed.ok ? {} : { parseError: parsed.error }),
+      };
     });
     return {
       text,
@@ -1481,7 +1648,7 @@ function createBootstrapAgentManager({
       rawAssistantMessage: {
         role: "assistant",
         content: msg.content ?? null,
-        ...(rawToolCalls.length ? { tool_calls: rawToolCalls } : {}),
+        ...(normalizedToolCalls.length ? { tool_calls: normalizedToolCalls } : {}),
       },
     };
   }
@@ -1546,7 +1713,9 @@ function createBootstrapAgentManager({
             } catch {
               try { child.kill("SIGTERM"); } catch { /* ignore */ }
             }
+            if (killTimer) clearTimeout(killTimer);
             killTimer = setTimeout(() => {
+              killTimer = null;
               try {
                 if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
                 else child.kill("SIGKILL");
@@ -1555,6 +1724,12 @@ function createBootstrapAgentManager({
               }
             }, 1200);
             killTimer.unref?.();
+          };
+          const maybeClearCliKillTimer = () => {
+            if (!killTimer) return;
+            if (useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) return;
+            clearTimeout(killTimer);
+            killTimer = null;
           };
           const cleanup = () => {
             clearTimeout(timeoutTimer);
@@ -1588,14 +1763,14 @@ function createBootstrapAgentManager({
             if (stderr.length < 512 * 1024) stderr += String(c);
           });
           child.on("error", (err) => {
-            if (killTimer) clearTimeout(killTimer);
+            maybeClearCliKillTimer();
             if (settled) return;
             settled = true;
             cleanup();
             reject(new Error((err?.message || "CLI failed").slice(0, 300)));
           });
           child.on("close", (code) => {
-            if (killTimer) clearTimeout(killTimer);
+            maybeClearCliKillTimer();
             if (settled) return;
             settled = true;
             cleanup();
@@ -1627,20 +1802,28 @@ function createBootstrapAgentManager({
     }
 
     const trimmed = String(rawOut ?? "").trim();
-    const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      return { text: trimmed, toolCalls: [] };
+    const candidates = [];
+    const fenceRe = /```(?:json)?[ \t]*\r?\n([\s\S]*?)```/gi;
+    let fm;
+    while ((fm = fenceRe.exec(trimmed)) !== null) {
+      if (fm[1] && fm[1].trim().startsWith("{")) candidates.push(fm[1].trim());
     }
-    try {
-      const parsed = JSON.parse(jsonMatch[0]);
-      const text = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
-      const tc = parsed.tool_call && typeof parsed.tool_call.name === "string"
-        ? [{ id: "cli_" + randomBytes(4).toString("hex"), name: parsed.tool_call.name, args: parsed.tool_call.args || {} }]
-        : [];
-      return { text, toolCalls: tc };
-    } catch {
-      return { text: trimmed, toolCalls: [] };
+    const greedyMatch = trimmed.match(/\{[\s\S]*\}/);
+    if (greedyMatch) candidates.push(greedyMatch[0]);
+    for (const rawJson of candidates) {
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const text = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
+        const tc = parsed.tool_call && typeof parsed.tool_call.name === "string"
+          ? [{ id: "cli_" + randomBytes(4).toString("hex"), name: parsed.tool_call.name, args: parsed.tool_call.args || {} }]
+          : [];
+        return { text, toolCalls: tc };
+      } catch {
+        /* try next candidate */
+      }
     }
+    return { text: trimmed, toolCalls: [] };
   }
 
   async function runAgentTurn(session) {
@@ -1662,6 +1845,7 @@ function createBootstrapAgentManager({
         } else {
           const modelCfg = setup.getModelConfigInternal();
           if (!modelCfg) throw new Error("E_MODEL_REQUIRED");
+          trackSecretValue(session, modelCfg.key, 8);
           res = modelCfg.protocol === "anthropic"
             ? await callAnthropic(modelCfg, session.systemPrompt, session.messages, signal)
             : await callOpenAi(modelCfg, session.systemPrompt, session.messages, signal);
@@ -1691,6 +1875,18 @@ function createBootstrapAgentManager({
         };
         let abortedMidTools = false;
 
+        const runOrRejectTool = async (tc) => {
+          if (tc.parseError) {
+            emit(session.id, { type: "tool_done", tool: tc.name, ok: false, error: "E_INVALID_TOOL_ARGS" });
+            return {
+              ok: false,
+              error: "E_INVALID_TOOL_ARGS",
+              detail: scrubForUi(session, tc.parseError).slice(0, 400),
+            };
+          }
+          return executeTool(session, tc.name, tc.args, { signal });
+        };
+
         if (session.engine === "cli") {
           if (res.text) session.cliHistory.push({ role: "assistant", text: res.text });
           for (const tc of res.toolCalls) {
@@ -1703,7 +1899,7 @@ function createBootstrapAgentManager({
               continue;
             }
             try {
-              const out = await executeTool(session, tc.name, tc.args, { signal });
+              const out = await runOrRejectTool(tc);
               session.cliHistory.push({
                 role: "tool",
                 text: `${tc.name} => ${JSON.stringify(out)}`,
@@ -1737,7 +1933,7 @@ function createBootstrapAgentManager({
                 continue;
               }
               try {
-                const out = await executeTool(session, tc.name, tc.args, { signal });
+                const out = await runOrRejectTool(tc);
                 toolResults.push({
                   type: "tool_result",
                   tool_use_id: tc.id,
@@ -1770,7 +1966,7 @@ function createBootstrapAgentManager({
                 continue;
               }
               try {
-                const out = await executeTool(session, tc.name, tc.args, { signal });
+                const out = await runOrRejectTool(tc);
                 session.messages.push({
                   role: "tool",
                   tool_call_id: tc.id,
@@ -1823,6 +2019,20 @@ function createBootstrapAgentManager({
         }
       } else if (!session.closed) {
         const safeMsg = scrubForUi(session, err?.message || "Setup assistant error").slice(0, 300);
+        const errNote = session.lang === "en"
+          ? `(Previous request failed: ${safeMsg})`
+          : `（上一步请求失败：${safeMsg}）`;
+        if (session.engine === "cli") {
+          const last = session.cliHistory[session.cliHistory.length - 1];
+          if (!last || last.role !== "assistant") {
+            session.cliHistory.push({ role: "assistant", text: errNote });
+          }
+        } else {
+          const last = session.messages[session.messages.length - 1];
+          if (!last || last.role !== "assistant") {
+            session.messages.push({ role: "assistant", content: errNote });
+          }
+        }
         emit(session.id, { type: "error", message: safeMsg });
       }
     } finally {

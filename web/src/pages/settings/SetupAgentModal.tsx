@@ -23,6 +23,7 @@ import {
 } from '../../lib/setup'
 import type { HubConfig } from '../../lib/api'
 import { isLoopbackUrl, isPlainHttpUrl } from '../../lib/api/join'
+import { errText } from '../../features/live/errors'
 
 interface SetupProgressState {
   phase: ServerProvisionProgress['phase'] | 'done'
@@ -212,19 +213,20 @@ function AssistantBubbleBody({ text }: { text: string }) {
   const t = useT()
   const { toast } = useStore()
   const segments: Array<{ kind: 'text'; body: string } | { kind: 'code'; lang: string; body: string }> = []
-  const fenceRe = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g
+  const fenceRe = /```([^\r\n`]*)\r?\n?([\s\S]*?)```/g
   let last = 0
   let m: RegExpExecArray | null
   while ((m = fenceRe.exec(text)) !== null) {
     if (m.index > last) {
-      const before = text.slice(last, m.index).replace(/\n+$/, '')
+      const before = text.slice(last, m.index).replace(/\r?\n+$/, '')
       if (before) segments.push({ kind: 'text', body: before })
     }
-    segments.push({ kind: 'code', lang: m[1] || '', body: m[2].replace(/\n$/, '') })
+    const langToken = (m[1] || '').trim().split(/\s+/)[0] || ''
+    segments.push({ kind: 'code', lang: langToken, body: m[2].replace(/\r?\n$/, '') })
     last = m.index + m[0].length
   }
   if (last < text.length) {
-    const rest = text.slice(last).replace(/^\n+/, '')
+    const rest = text.slice(last).replace(/^\r?\n+/, '')
     if (rest) segments.push({ kind: 'text', body: rest })
   }
   if (segments.length === 0) return <>{renderBubbleInline(text)}</>
@@ -258,9 +260,11 @@ function AssistantBubbleBody({ text }: { text: string }) {
 function ConnectedCardInline({
   item,
   onDone,
+  onMediaReady,
 }: {
   item: Extract<FeedItem, { kind: 'connected' }>
   onDone: () => void
+  onMediaReady?: () => void
 }) {
   const t = useT()
   const { toast } = useStore()
@@ -273,10 +277,15 @@ function ConnectedCardInline({
     if (!mobilePayload) return
     let live = true
     void QRCode.toDataURL(mobilePayload, { width: 176, margin: 1 })
-      .then((dataUrl) => { if (live) setQrUrl(dataUrl) })
+      .then((dataUrl) => {
+        if (live) {
+          setQrUrl(dataUrl)
+          requestAnimationFrame(() => onMediaReady?.())
+        }
+      })
       .catch(() => undefined)
     return () => { live = false }
-  }, [mobilePayload])
+  }, [mobilePayload, onMediaReady])
 
   return (
     <div className="bs-card bs-connected-card">
@@ -345,7 +354,9 @@ function ConnectedCardInline({
 
       {mobilePayload && (
         <div className="bs-qr-row">
-          {qrUrl && <img src={qrUrl} alt={t('live.pair.qr')} className="bs-qr-img" width={132} height={132} />}
+          <div className="bs-qr-slot">
+            {qrUrl && <img src={qrUrl} alt={t('live.pair.qr')} className="bs-qr-img" width={132} height={132} />}
+          </div>
           <div className="stack gap-2 grow">
             <div className="row gap-1" style={{ alignItems: 'center' }}>
               <Smartphone size={14} aria-hidden />
@@ -397,6 +408,10 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   const scrollRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sidRef = useRef<string | null>(null)
+  const closedSessionIdsRef = useRef<Set<string>>(new Set())
+  const sendingRef = useRef(false)
+  const onConnectedRef = useRef(onConnected)
+  onConnectedRef.current = onConnected
   const seqRef = useRef(0)
   const nextId = () => `bsi_${++seqRef.current}`
 
@@ -577,7 +592,9 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
     }
 
     const offEvt = bridge.onBootstrapEvent?.((evt: BootstrapAgentEvent) => {
-      if (!active || (sidRef.current && evt.sessionId !== sidRef.current)) return
+      if (!active) return
+      if (evt.sessionId && closedSessionIdsRef.current.has(evt.sessionId)) return
+      if (sidRef.current && evt.sessionId !== sidRef.current) return
       if (evt.type === 'thinking') {
         setThinking(evt.active)
         if (!evt.active) setStopping(false)
@@ -640,7 +657,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
           notices: evt.notices,
         }])
         if (evt.hub) {
-          void onConnected?.(evt.hub, evt.mode, evt.url)
+          void onConnectedRef.current?.(evt.hub, evt.mode, evt.url)
         }
       } else if (evt.type === 'error') {
         setStopping(false)
@@ -674,7 +691,9 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
         if (!active) return
         setThinking(false)
         setStopping(false)
-        setFeed([{ id: nextId(), kind: 'error', text: e instanceof Error ? e.message : 'Failed to start setup assistant' }])
+        const rawMsg = e instanceof Error ? e.message : ''
+        const displayMsg = /^E_[A-Z_]+$/.test(rawMsg) ? errText(t, rawMsg) : (rawMsg || errText(t, 'E_SETUP_FAILED'))
+        setFeed([{ id: nextId(), kind: 'error', text: displayMsg }])
       })
 
     return () => {
@@ -682,16 +701,26 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
       offEvt?.()
       offProg?.()
       if (sidRef.current) {
+        closedSessionIdsRef.current.add(sidRef.current)
+        if (closedSessionIdsRef.current.size > 32) {
+          const oldest = closedSessionIdsRef.current.values().next().value
+          if (oldest) closedSessionIdsRef.current.delete(oldest)
+        }
         void bridge.bootstrapClose?.({ sessionId: sidRef.current })
         sidRef.current = null
       }
+      sendingRef.current = false
     }
   }, [open, mode, engine, cliId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
+  const scrollFeedToBottom = useCallback(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [feed, thinking, installProgress])
+  }, [])
+
+  useEffect(() => {
+    scrollFeedToBottom()
+  }, [feed, thinking, installProgress, scrollFeedToBottom])
 
   useEffect(() => {
     const el = textareaRef.current
@@ -703,7 +732,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !thinking && installProgress?.status !== 'running') {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !thinking && installProgress?.status !== 'running') {
         e.stopImmediatePropagation()
         onClose()
       }
@@ -716,13 +745,25 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
 
   const sendText = async () => {
     const text = input.trim()
-    if (!text || !sessionId || thinking || !bridge?.bootstrapSend) return
+    if (!text || !sessionId || thinking || sendingRef.current || !bridge?.bootstrapSend) return
+    sendingRef.current = true
+    const optimisticId = nextId()
     setInput('')
-    setFeed((prev) => [...prev, { id: nextId(), kind: 'user', text }])
+    setThinking(true)
+    setFeed((prev) => [...prev, { id: optimisticId, kind: 'user', text }])
     try {
       await setupValue(bridge.bootstrapSend({ sessionId, text }))
     } catch (e) {
-      setFeed((prev) => [...prev, { id: nextId(), kind: 'error', text: e instanceof Error ? e.message : 'Send failed' }])
+      setThinking(false)
+      setInput((cur) => (cur.trim() === '' ? text : cur))
+      const rawMsg = e instanceof Error ? e.message : ''
+      const displayMsg = /^E_[A-Z_]+$/.test(rawMsg) ? errText(t, rawMsg) : (rawMsg || errText(t, 'E_SETUP_FAILED'))
+      setFeed((prev) => [
+        ...prev.filter((item) => item.id !== optimisticId),
+        { id: nextId(), kind: 'error', text: displayMsg },
+      ])
+    } finally {
+      sendingRef.current = false
     }
   }
 
@@ -863,7 +904,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
               )
             }
             if (item.kind === 'connected') {
-              return <ConnectedCardInline key={item.id} item={item} onDone={onClose} />
+              return <ConnectedCardInline key={item.id} item={item} onDone={onClose} onMediaReady={scrollFeedToBottom} />
             }
             return <div key={item.id} className="onb-result is-bad" role="alert">{item.text}</div>
           })}
@@ -946,7 +987,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', errorCon
             placeholder={t('setupAgent.inputPh')}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault()
                 if (!thinking) void sendText()
               }

@@ -166,6 +166,12 @@ try {
       join(nmDir, 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
       join(nmDir, '@deepseek-ai', 'dsh-subprocess-local', 'node_modules', 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
     ]
+    const pgBinDir = join(nmDir, '@embedded-postgres', `linux-${arch}`, 'native', 'bin')
+    if (existsSync(pgBinDir)) {
+      for (const ent of readdirSync(pgBinDir, { withFileTypes: true })) {
+        if (ent.isFile()) execCandidates.push(join(pgBinDir, ent.name))
+      }
+    }
     for (const binPath of execCandidates) {
       if (existsSync(binPath)) chmodSync(binPath, 0o755)
     }

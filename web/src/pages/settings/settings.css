@@ -2927,6 +2927,14 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   align-items: center;
   flex-wrap: wrap;
 }
+.bs-qr-slot {
+  flex: none;
+  width: 132px;
+  height: 132px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .bs-qr-img {
   border-radius: 8px;
   border: 1px solid var(--line);

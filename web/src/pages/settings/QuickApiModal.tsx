@@ -74,7 +74,18 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
   presetRef.current = presetId
 
   useEffect(() => {
-    if (!open || !bridge) return
+    if (!open) {
+      fetchSeqRef.current += 1
+      lastFetchSigRef.current = ''
+      setKey('')
+      setError('')
+      setFetching(false)
+      setFetchInfo({ kind: 'idle' })
+      setSearch('')
+      setCustomInput('')
+      return
+    }
+    if (!bridge) return
     let live = true
     lastFetchSigRef.current = ''
     void setupValue(bridge.scanAgents())
@@ -111,7 +122,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && !busy) {
         e.stopImmediatePropagation()
         onClose()
       }
@@ -455,7 +466,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
                 lastFetchSigRef.current = ''
                 setError('')
               }}
-              onKeyDown={(e) => { if (e.key === 'Enter' && canSubmit) void submit() }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && canSubmit) void submit() }}
             />
           </div>
 
@@ -597,7 +608,7 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
                 placeholder={t('first.model.customPh')}
                 aria-label={t('first.model.customPh')}
                 onChange={(e) => { setCustomInput(e.target.value); setError('') }}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomModel() } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); addCustomModel() } }}
               />
               <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
                 {t('first.model.addCustom')}

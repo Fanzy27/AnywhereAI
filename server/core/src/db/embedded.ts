@@ -66,6 +66,15 @@ export async function startEmbedded(opts: { dir?: string; port?: number; keep?: 
 
   let stopped = false
   let stopPromise: Promise<void> | undefined
+  const isPostmasterAlive = (): boolean => {
+    if (postmasterPid === undefined || process.platform === 'win32') return true
+    try {
+      process.kill(postmasterPid, 0)
+      return true
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== 'ESRCH'
+    }
+  }
   // Synchronous fallback: if the Node process exits without awaiting stop() (e.g. a test file omitted stopShared()
   // or process.exit() bypassed embedded-postgres's async exit-hook), send SIGINT (Postgres Fast Shutdown) so the
   // postmaster cleanly detaches and releases its SysV shared memory segment instead of leaking an orphan daemon.
@@ -82,14 +91,49 @@ export async function startEmbedded(opts: { dir?: string; port?: number; keep?: 
       stopPromise ??= (async () => {
         stopped = true
         process.off('exit', onProcessExit)
-        try {
-          await pg.stop()
-        } catch {
-          if (postmasterPid !== undefined && process.platform !== 'win32') {
-            try { process.kill(postmasterPid, 'SIGINT') } catch { /* already gone */ }
+        // Upstream embedded-postgres never clears `this.process` on unexpected exit (SIGKILL/OOM), so awaiting
+        // `pg.stop()` directly after postgres already died registers `process.on('exit')` on a dead ChildProcess
+        // and hangs forever. Guard against both pre-dead PIDs and mid-shutdown crashes.
+        if (isPostmasterAlive()) {
+          let stopTimer: ReturnType<typeof setTimeout> | undefined
+          let pollTimer: ReturnType<typeof setInterval> | undefined
+          try {
+            await Promise.race([
+              pg.stop(),
+              new Promise<void>((resolve) => {
+                pollTimer = setInterval(() => {
+                  if (!isPostmasterAlive()) resolve()
+                }, 100)
+                pollTimer.unref?.()
+                stopTimer = setTimeout(() => {
+                  if (postmasterPid !== undefined && process.platform !== 'win32') {
+                    try { process.kill(postmasterPid, 'SIGINT') } catch { /* already gone */ }
+                  }
+                  resolve()
+                }, 10_000)
+                stopTimer.unref?.()
+              }),
+            ])
+          } catch {
+            if (postmasterPid !== undefined && process.platform !== 'win32') {
+              try { process.kill(postmasterPid, 'SIGINT') } catch { /* already gone */ }
+            }
+          } finally {
+            if (pollTimer !== undefined) clearInterval(pollTimer)
+            if (stopTimer !== undefined) clearTimeout(stopTimer)
           }
         }
-        if (opts.dir === undefined && opts.keep !== true) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+        if (!isPostmasterAlive()) {
+          // Clear upstream EmbeddedPostgres.process so its asyncExitHook does not hang waiting on a dead child.
+          ;(pg as unknown as { process?: unknown }).process = undefined
+        }
+        if (opts.keep !== true) {
+          if (opts.dir === undefined) {
+            await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+          } else {
+            await rm(dataDir, { recursive: true, force: true }).catch(() => undefined)
+          }
+        }
       })()
       return stopPromise
     },

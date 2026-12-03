@@ -314,6 +314,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     if (!raw || connectBusy) return
     setConnectError('')
     setLastErrorCode('')
+    const nonLoopback = (v?: string | null) => {
+      const s = (v ?? '').trim()
+      return s && s !== '/' && !isLoopbackUrl(s) ? s : ''
+    }
     const fallbackUrl = phoneUi
       ? resolveMobileFallbackUrl({
           url,
@@ -322,10 +326,12 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           origin: typeof window !== 'undefined' ? window.location.origin : undefined,
           protocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
         })
-      : ((url.trim() && url.trim() !== '/' ? url.trim() : '')
-        || (hub?.url && hub.url !== '/' ? hub.url : '')
-        || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
-        || undefined)
+      : desktop
+        ? (nonLoopback(url) || nonLoopback(publicUrl) || nonLoopback(hub?.url) || undefined)
+        : ((url.trim() && url.trim() !== '/' ? url.trim() : '')
+          || (hub?.url && hub.url !== '/' ? hub.url : '')
+          || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
+          || undefined)
     const parsed = parseConnectionCode(raw, fallbackUrl)
     if (parsed === null) {
       setLastErrorCode('E_CONNECTION_CODE')

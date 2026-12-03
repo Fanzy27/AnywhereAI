@@ -96,10 +96,35 @@ function isConcreteAlias(pat) {
   return /^[A-Za-z0-9._-]+$/.test(pat);
 }
 
+function matchesHostPatterns(alias, patterns) {
+  let matchedPositive = false;
+  for (const pat of patterns) {
+    if (!pat) continue;
+    if (pat.startsWith('!')) {
+      const neg = pat.slice(1);
+      if (neg && globToRegExp(neg).test(alias)) return false;
+    } else if (globToRegExp(pat).test(alias)) {
+      matchedPositive = true;
+    }
+  }
+  return matchedPositive;
+}
+
+function expandHostNameTokens(rawHostName, alias) {
+  return rawHostName.replace(/%%|%h/g, (m) => (m === '%%' ? '%' : alias));
+}
+
+function isUnconditionalMatchAll(val) {
+  const args = splitArgs(val);
+  return args.length === 1 && args[0].toLowerCase() === 'all';
+}
+
 /**
- * Scan `~/.ssh/config` (and top-level `Include`d files) for concrete SSH host entries.
+ * Scan `~/.ssh/config` (and unconditional `Include`d files) for concrete SSH host entries.
+ * Follows OpenSSH first-match-wins inheritance across concrete `Host`, wildcard `Host`
+ * (including `!negated` patterns), `Host *`, and `Match all` blocks.
  * Primary `~/.ssh/config` entries appear first in file order, followed by included hosts.
- * Wildcards, `Match` blocks, and git-only hosts (github.com/gitlab.com/user=git) are skipped.
+ * Wildcards, conditional `Match` blocks, and git-only hosts (github.com/gitlab.com/user=git) are skipped.
  */
 function scanSshHosts(homeDir = os.homedir(), opts = {}) {
   const maxHosts = Math.max(1, Math.min(500, opts.maxHosts ?? 150));
@@ -108,18 +133,18 @@ function scanSshHosts(homeDir = os.homedir(), opts = {}) {
   if (!fs.existsSync(rootConfig)) return [];
 
   const visited = new Set();
-  const byAlias = new Map();
+  const discovered = new Map();
+  const rules = [];
   let filesRead = 0;
 
-  function ensureEntry(alias, source) {
-    let entry = byAlias.get(alias);
-    if (!entry) {
-      entry = { alias, source };
-      byAlias.set(alias, entry);
-    } else if (entry.source !== 'config' && source === 'config') {
-      entry.source = 'config';
+  function registerAlias(alias, source) {
+    let meta = discovered.get(alias);
+    if (!meta) {
+      meta = { alias, source };
+      discovered.set(alias, meta);
+    } else if (meta.source !== 'config' && source === 'config') {
+      meta.source = 'config';
     }
-    return entry;
   }
 
   function parseFile(filePath, source, depth) {
@@ -135,9 +160,10 @@ function scanSshHosts(homeDir = os.homedir(), opts = {}) {
     try { content = fs.readFileSync(real, 'utf8'); } catch { return; }
     filesRead++;
 
-    // activeAliases === null => top-level (before any Host/Match); [] => Match or wildcard-only block
-    let activeAliases = null;
-    let inWildcardStar = false;
+    // Start in top-level unconditional scope (applies to all hosts, like `Host *`).
+    let currentRule = { patterns: ['*'], directives: {} };
+    let unconditionalScope = true;
+    rules.push(currentRule);
 
     for (const rawLine of content.split(/\r?\n/)) {
       const line = stripComment(rawLine);
@@ -147,8 +173,8 @@ function scanSshHosts(homeDir = os.homedir(), opts = {}) {
       const [key, val] = parsed;
 
       if (key === 'include') {
-        // Only follow unconditional top-level or `Host *` includes; skip conditional host-scoped includes.
-        if (activeAliases === null || inWildcardStar) {
+        // Follow unconditional includes (top-level, `Host *`, or `Match all`); skip conditional host-scoped includes.
+        if (unconditionalScope) {
           for (const pat of splitArgs(val)) {
             for (const target of expandInclude(pat, homeDir, sshDir)) {
               const rel = path.relative(sshDir, target);
@@ -156,41 +182,54 @@ function scanSshHosts(homeDir = os.homedir(), opts = {}) {
               parseFile(target, src, depth + 1);
             }
           }
+          // Any directives after an inline Include continue in the caller's scope as a fresh ordered rule.
+          currentRule = { patterns: ['*'], directives: {} };
+          rules.push(currentRule);
         }
         continue;
       }
 
       if (key === 'match') {
-        activeAliases = [];
-        inWildcardStar = false;
+        if (isUnconditionalMatchAll(val)) {
+          unconditionalScope = true;
+          currentRule = { patterns: ['*'], directives: {} };
+          rules.push(currentRule);
+        } else {
+          unconditionalScope = false;
+          currentRule = null;
+        }
         continue;
       }
 
       if (key === 'host') {
         const patterns = splitArgs(val);
-        inWildcardStar = patterns.length === 1 && patterns[0] === '*';
-        activeAliases = patterns.filter(isConcreteAlias);
-        for (const alias of activeAliases) ensureEntry(alias, source);
+        unconditionalScope = patterns.length === 1 && patterns[0] === '*';
+        for (const pat of patterns) {
+          if (isConcreteAlias(pat)) registerAlias(pat, source);
+        }
+        currentRule = patterns.length > 0 ? { patterns, directives: {} } : null;
+        if (currentRule) rules.push(currentRule);
         continue;
       }
 
-      if (!activeAliases || activeAliases.length === 0) continue;
+      if (!currentRule) continue;
 
-      for (const alias of activeAliases) {
-        const entry = ensureEntry(alias, source);
-        if (key === 'hostname' && !entry.hostName) {
-          entry.hostName = unquote(val);
-        } else if (key === 'user' && !entry.user) {
-          entry.user = unquote(val);
-        } else if (key === 'port' && entry.port === undefined) {
-          const p = Number(unquote(val));
-          if (Number.isInteger(p) && p >= 1 && p <= 65535) entry.port = p;
-        } else if (key === 'identityfile' && !entry.identityFile) {
-          const idFile = toTildePath(val, homeDir);
-          if (idFile) entry.identityFile = idFile;
-        } else if (key === 'proxyjump' || key === 'proxycommand') {
-          if (unquote(val).toLowerCase() !== 'none') entry.hasProxy = true;
-        }
+      const d = currentRule.directives;
+      if (key === 'hostname' && d.hostName === undefined) {
+        const hn = unquote(val);
+        if (hn) d.hostName = hn;
+      } else if (key === 'user' && d.user === undefined) {
+        const u = unquote(val);
+        if (u) d.user = u;
+      } else if (key === 'port' && d.port === undefined) {
+        const p = Number(unquote(val));
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) d.port = p;
+      } else if (key === 'identityfile' && d.identityFile === undefined) {
+        const idFile = toTildePath(val, homeDir);
+        if (idFile) d.identityFile = idFile;
+      } else if ((key === 'proxyjump' || key === 'proxycommand') && d.proxy === undefined) {
+        const pv = unquote(val);
+        if (pv) d.proxy = pv;
       }
     }
   }
@@ -199,20 +238,42 @@ function scanSshHosts(homeDir = os.homedir(), opts = {}) {
 
   const primary = [];
   const included = [];
-  for (const entry of byAlias.values()) {
-    const hostName = entry.hostName || entry.alias;
-    if (entry.user === 'git') continue;
-    if (GIT_HOST_RE.test(entry.alias) || GIT_HOST_RE.test(hostName)) continue;
+  for (const meta of discovered.values()) {
+    const resolved = {};
+    for (const rule of rules) {
+      if (!matchesHostPatterns(meta.alias, rule.patterns)) continue;
+      const d = rule.directives;
+      if (resolved.hostName === undefined && d.hostName !== undefined) {
+        resolved.hostName = expandHostNameTokens(d.hostName, meta.alias);
+      }
+      if (resolved.user === undefined && d.user !== undefined) {
+        resolved.user = d.user;
+      }
+      if (resolved.port === undefined && d.port !== undefined) {
+        resolved.port = d.port;
+      }
+      if (resolved.identityFile === undefined && d.identityFile !== undefined) {
+        resolved.identityFile = d.identityFile;
+      }
+      if (resolved.proxy === undefined && d.proxy !== undefined) {
+        resolved.proxy = d.proxy;
+      }
+    }
+
+    const hostName = resolved.hostName || meta.alias;
+    if (resolved.user === 'git') continue;
+    if (GIT_HOST_RE.test(meta.alias) || GIT_HOST_RE.test(hostName)) continue;
+    const hasProxy = Boolean(resolved.proxy && resolved.proxy.toLowerCase() !== 'none');
     const item = {
-      alias: entry.alias,
+      alias: meta.alias,
       hostName,
-      ...(entry.user ? { user: entry.user } : {}),
-      ...(entry.port ? { port: entry.port } : {}),
-      ...(entry.identityFile ? { identityFile: entry.identityFile } : {}),
-      ...(entry.hasProxy ? { hasProxy: true } : {}),
-      source: entry.source,
+      ...(resolved.user ? { user: resolved.user } : {}),
+      ...(resolved.port ? { port: resolved.port } : {}),
+      ...(resolved.identityFile ? { identityFile: resolved.identityFile } : {}),
+      ...(hasProxy ? { hasProxy: true } : {}),
+      source: meta.source,
     };
-    if (entry.source === 'config') primary.push(item);
+    if (meta.source === 'config') primary.push(item);
     else included.push(item);
   }
 

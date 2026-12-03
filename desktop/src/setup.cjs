@@ -25,6 +25,7 @@ const {
 } = require('./release-config.cjs');
 const {
   normalizeGatewayBaseUrl,
+  sameGatewayUrl,
   listGatewayModels,
   verifyGatewayModel,
 } = require('./model-gateway.cjs');
@@ -77,6 +78,7 @@ function sameServerHost(a, b) {
     const ua = new URL(a);
     const ub = new URL(b);
     if (ua.hostname.toLowerCase() !== ub.hostname.toLowerCase()) return false;
+    if (ua.pathname.replace(/\/+$/, "") !== ub.pathname.replace(/\/+$/, "")) return false;
     const pa = ua.port || (ua.protocol === "https:" ? "443" : "80");
     const pb = ub.port || (ub.protocol === "https:" ? "443" : "80");
     return pa === pb || ((pa === "80" || pa === "443") && (pb === "80" || pb === "443"));
@@ -85,7 +87,45 @@ function sameServerHost(a, b) {
   }
 }
 
-const stripBuiltinDsh = (ids) => (Array.isArray(ids) ? ids.filter((id) => id !== "dsh") : []);
+const BUILTIN_DSH_NAMES = new Set(["dsh", "ds-bot"]);
+function baseExecutableName(rawCmd) {
+  const s = String(rawCmd ?? "").trim();
+  if (!s) return "";
+  const parts = s.split(/[\\/]+/).filter(Boolean);
+  const base = (parts[parts.length - 1] || "").toLowerCase();
+  return base.replace(/\.(exe|cmd|bat|com|sh|mjs|cjs)$/i, "");
+}
+function isBuiltinDshAgentId(id) {
+  const norm = typeof id === "string" ? id.trim().toLowerCase() : "";
+  if (!norm) return false;
+  return BUILTIN_DSH_NAMES.has(norm) || BUILTIN_DSH_NAMES.has(baseExecutableName(norm));
+}
+function isBuiltinDshCommand(rawCmd, mod, searchDirs) {
+  const cmd = String(rawCmd ?? "").trim();
+  if (!cmd) return false;
+  if (BUILTIN_DSH_NAMES.has(baseExecutableName(cmd))) return true;
+  const candidates = [];
+  if (path.isAbsolute(cmd) || /[\\/]/.test(cmd)) {
+    candidates.push(cmd);
+  } else if (mod && typeof mod.findExecutable === "function") {
+    const found = mod.findExecutable(cmd, "", searchDirs);
+    if (found) candidates.push(found);
+  }
+  for (const cand of candidates) {
+    if (BUILTIN_DSH_NAMES.has(baseExecutableName(cand))) return true;
+    try {
+      const real = fs.realpathSync(cand);
+      if (BUILTIN_DSH_NAMES.has(baseExecutableName(real))) return true;
+    } catch { /* missing or unreadable target */ }
+  }
+  return false;
+}
+const stripBuiltinDsh = (ids) =>
+  Array.isArray(ids)
+    ? [...new Set(ids.map((id) => (typeof id === "string" ? id.trim() : "")).filter((id) => Boolean(id) && !isBuiltinDshAgentId(id)))]
+    : [];
+const hasLegacyDshIds = (ids) =>
+  Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
 function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, machineFingerprint }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
@@ -666,7 +706,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
     if (!fs.existsSync(runtimeEntry())) throw new Error('E_DSH_RUNTIME_MISSING');
     const manager = await getManager(), locations = manager.storage.resolve(), m = data.model;
-    const signature = JSON.stringify([m.protocol,m.url,m.model,m.models ?? [],data.mode,locations.home.path,locations.vault.path,target]);
+    const effectiveBaseUrl = normalizeGatewayBaseUrl(m.url, m.protocol) || m.url;
+    const keyHash = m.key ? createHash("sha256").update(String(m.key)).digest("hex").slice(0, 16) : "";
+    const signature = JSON.stringify([m.protocol, m.wireApi || "", effectiveBaseUrl, m.model, m.models ?? [], keyHash, data.mode, locations.home.path, locations.vault.path, target]);
     if (dshAdapter && !dshAdapter.channel?.dead && dshSignature === signature) return dshAdapter;
     if (dshBotSyncTimer) {
       clearTimeout(dshBotSyncTimer);
@@ -684,8 +726,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     for (const d of [root, isolatedHome, dshHome, locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
     ensureServerSetupSkill(dshHome);
     const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
-    const wireProtocol = m.wireApi || (m.protocol === 'anthropic' ? 'anthropic-messages' : (/^https:\/\/api\.openai\.com(\/|$)/i.test(m.url) ? 'openai-responses' : 'openai-completions'));
-    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    const wireProtocol = m.wireApi || (m.protocol === 'anthropic' ? 'anthropic-messages' : (/^https:\/\/api\.openai\.com(\/|$)/i.test(effectiveBaseUrl) ? 'openai-responses' : 'openai-completions'));
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: wireProtocol, AA_MODEL_BASE_URL: effectiveBaseUrl, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
     delete env.AA_PAIR_CODE;
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
@@ -866,9 +908,24 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     try {
       const res = await request(baseUrl, "/api/v1/devices", null, token);
       const list = Array.isArray(res?.devices) ? res.devices : [];
-      const isProtected = (d) =>
-        Boolean(d?.meta?.transport === "ssh-relay") ||
-        (Array.isArray(d?.agents) && d.agents.some((a) => a && a.kind === "super"));
+      const isProtected = (d) => {
+        if (!d || typeof d !== "object") return false;
+        if (d.role === "client") return true;
+        if (d.meta?.transport === "ssh-relay") return true;
+        if (
+          Array.isArray(d.meta?.capabilities) &&
+          d.meta.capabilities.some((c) => c === "chief" || c === "dsh-host")
+        ) {
+          return true;
+        }
+        if (
+          Array.isArray(d.agents) &&
+          d.agents.some((a) => a && (a.kind === "super" || a.kind === "server-bot"))
+        ) {
+          return true;
+        }
+        return false;
+      };
       for (const d of list) {
         if (!d || typeof d.id !== "string" || d.id === keepDeviceId) continue;
         if (d.revoked === true) {
@@ -928,7 +985,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
 
     await startGateway();
     const urlChanged = data.target !== url;
-    const hadLegacyDsh = Array.isArray(data.agentIds) && data.agentIds.includes("dsh");
+    const hadLegacyDsh = hasLegacyDshIds(data.agentIds);
     if (urlChanged || hadLegacyDsh) {
       data.target = url;
       if (hadLegacyDsh) data.agentIds = stripBuiltinDsh(data.agentIds);
@@ -970,8 +1027,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       { session: "ui", items: [{ path: "system/home", body: null }] },
       input.clientToken,
     );
+    await startGateway();
+    const prevSnapshot = JSON.parse(JSON.stringify(data));
     const prevMode = data.mode,
       prevTarget = data.target,
+      prevTargetVar = target,
+      prevHubEnv = managerEnv.AA_HUB_URL,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
     await stopManager();
@@ -980,21 +1041,32 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await pg.stop();
       core = pg = undefined;
     }
-    if (data.target !== url) {
-      credentials.clear();
-    }
-    data.mode = "remote";
-    data.target = url;
-    data.clientToken = input.clientToken;
-    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
-      data.agentIds = stripBuiltinDsh(data.agentIds);
-    }
-    save();
-    target = url;
-    managerEnv.AA_HUB_URL = wsUrl(url);
-    currentAdapters = await adapters();
+    const switchingServer = !sameServerHost(prevTarget, url);
     if (input.pairingCode) {
-      const paired = await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
+      // Pair BEFORE committing mutated target/clientToken/credentials so an invalid or expired
+      // pairing code leaves the user's previous working credentials intact.
+      managerEnv.AA_HUB_URL = wsUrl(url);
+      currentAdapters = await adapters();
+      let paired;
+      try {
+        paired = await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
+      } catch (err) {
+        data = prevSnapshot;
+        target = prevTargetVar;
+        if (prevHubEnv === undefined) delete managerEnv.AA_HUB_URL;
+        else managerEnv.AA_HUB_URL = prevHubEnv;
+        save();
+        throw err;
+      }
+      load();
+      data.mode = "remote";
+      data.target = url;
+      data.clientToken = input.clientToken;
+      if (hasLegacyDshIds(data.agentIds)) {
+        data.agentIds = stripBuiltinDsh(data.agentIds);
+      }
+      save();
+      target = url;
       await revokeSupersededDevices(url, input.clientToken, {
         keepDeviceId: paired?.deviceId || data.device?.deviceId,
         prevDeviceId,
@@ -1004,10 +1076,32 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await manager.start();
       await waitOnline(manager);
       void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
-    } else if (data.device) {
-      await manager.start();
-      await waitOnline(manager);
-      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    } else {
+      if (switchingServer) {
+        credentials.clear();
+      }
+      data.mode = "remote";
+      data.target = url;
+      data.clientToken = input.clientToken;
+      if (hasLegacyDshIds(data.agentIds)) {
+        data.agentIds = stripBuiltinDsh(data.agentIds);
+      }
+      save();
+      target = url;
+      managerEnv.AA_HUB_URL = wsUrl(url);
+      currentAdapters = await adapters();
+      if (data.device) {
+        if (prevTarget !== url) {
+          await manager.adoptDevice({
+            hubUrl: wsUrl(url),
+            deviceId: data.device.deviceId,
+            deviceToken: data.device.deviceToken,
+          });
+        }
+        await manager.start();
+        await waitOnline(manager);
+        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      }
     }
     void syncModelToServer().catch(() => undefined);
     return { hub: hub(), deviceId: data.device?.deviceId };
@@ -1093,18 +1187,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           : "Pairing code did not return desktop device + client tokens.",
       );
     }
+    await startGateway();
     const prevMode = data.mode,
       prevTarget = data.target,
       prevDeviceId = data.device?.deviceId;
     const manager = await getManager();
     await stopManager();
     if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
-    if (data.target !== url) credentials.clear();
+    if (!sameServerHost(prevTarget, url)) credentials.clear();
     data.mode = "remote";
     data.target = url;
     data.clientToken = body.clientToken;
     data.device = { deviceId: body.deviceId, deviceToken: body.deviceToken, hubUrl: wsUrl(url) };
-    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+    if (hasLegacyDshIds(data.agentIds)) {
       data.agentIds = stripBuiltinDsh(data.agentIds);
     }
     save();
@@ -1244,7 +1339,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       await startGateway();
       if (data.mode === "local") await local();
       else if (data.mode === "remote") {
-        if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+        if (hasLegacyDshIds(data.agentIds)) {
           data.agentIds = stripBuiltinDsh(data.agentIds);
           save();
         }
@@ -1336,11 +1431,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         };
       }),
     );
+    const customSpecs = safeCustomAcpSpecs(mod);
     const acpList = typeof mod.scanInstalledAcpAgents === 'function'
       ? await mod.scanInstalledAcpAgents({
           homeDir: app.getPath('home'),
           includeMissing: true,
-          customSpecs: Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [],
+          customSpecs,
         })
       : [];
     const acpCards = acpList.map((a) => ({
@@ -1368,6 +1464,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       ...cli,
       ...acpCards,
     ];
+  }
+  function safeCustomAcpSpecs(mod) {
+    const raw = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+    if (raw.length === 0) return [];
+    const dirs = localSearchDirs(mod);
+    return raw.filter((c) => c && !isBuiltinDshAgentId(c.id) && !isBuiltinDshCommand(c.command, mod, dirs));
   }
   function localSearchDirs(mod, preferred = []) {
     const home = app.getPath("home");
@@ -1459,13 +1561,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   }
   async function listModels(i) {
     if (!i || !["anthropic", "openai"].includes(i.protocol)) throw new Error("E_VALIDATION");
-    const cleaned = normalizeGatewayBaseUrl(i.url);
+    const cleaned = normalizeGatewayBaseUrl(i.url, i.protocol);
     const url = validateUrl(cleaned);
     load();
     const rawKey = typeof i.key === "string" ? i.key.trim() : "";
-    const savedUrl = data.model?.url ? normalizeGatewayBaseUrl(data.model.url) : "";
-    const key = rawKey || (data.model && savedUrl === url && data.model.key ? data.model.key : "");
-    if (!key || key.length < 8 || key.length > 512) throw new Error("E_MODEL_AUTH");
+    const key = rawKey || (data.model && sameGatewayUrl(data.model.url, url, i.protocol) && data.model.key ? data.model.key : "");
+    if (!key || key.length < 8 || key.length > 1000) throw new Error("E_MODEL_AUTH");
     const res = await listGatewayModels({
       protocol: i.protocol,
       url,
@@ -1478,13 +1579,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const base = target || data.target;
     const token = hubAuthToken();
     if (!base || !token || !data.model?.url || !data.model?.protocol) return;
+    const normalizedBaseUrl = normalizeGatewayBaseUrl(data.model.url, data.model.protocol) || data.model.url;
     try {
       await request(
         base,
         "/api/v1/digest/settings/gateway-sync",
         {
           protocol: data.model.protocol,
-          baseUrl: data.model.url,
+          baseUrl: normalizedBaseUrl,
           ...(data.model.key ? { apiKey: data.model.key } : {}),
           ...(data.model.model ? { primaryModel: data.model.model } : {}),
           ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
@@ -1536,7 +1638,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (!base || !token || !data.model?.url || !data.model?.protocol || !data.model?.model) {
       return { synced: false, reason: "not_ready" };
     }
-    const wireApi = data.model.wireApi || (data.model.protocol === "anthropic" ? "anthropic-messages" : (/^https:\/\/api\.openai\.com(\/|$)/i.test(data.model.url) ? "openai-responses" : "openai-completions"));
+    const normalizedBaseUrl = normalizeGatewayBaseUrl(data.model.url, data.model.protocol) || data.model.url;
+    const wireApi = data.model.wireApi || (data.model.protocol === "anthropic" ? "anthropic-messages" : (/^https:\/\/api\.openai\.com(\/|$)/i.test(normalizedBaseUrl) ? "openai-responses" : "openai-completions"));
     let chiefResult = null;
     let syncError = null;
     let httpStatus = 0;
@@ -1550,7 +1653,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         body: JSON.stringify({
           protocol: data.model.protocol,
           wireApi,
-          baseUrl: data.model.url,
+          baseUrl: normalizedBaseUrl,
           ...(data.model.key ? { apiKey: data.model.key } : {}),
           primaryModel: data.model.model,
           ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
@@ -1586,9 +1689,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function configureModel(i) {
     load();
     const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
-    const url = i ? validateUrl(normalizeGatewayBaseUrl(i.url)) : "";
-    const savedPrevUrl = data.model?.url ? normalizeGatewayBaseUrl(data.model.url) : "";
-    const effectiveKey = rawKey || (data.model && savedPrevUrl === url && data.model.key ? data.model.key : "");
+    const url = i ? validateUrl(normalizeGatewayBaseUrl(i.url, i.protocol)) : "";
+    const effectiveKey = rawKey || (data.model && sameGatewayUrl(data.model.url, url, i.protocol) && data.model.key ? data.model.key : "");
     const rawModels = Array.isArray(i?.models)
       ? [...new Set(i.models.map((m) => (typeof m === "string" ? m.trim() : "")).filter((m) => m && m.length <= 200))]
       : [];
@@ -1597,7 +1699,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       !i ||
       !["anthropic", "openai"].includes(i.protocol) ||
       effectiveKey.length < 8 ||
-      effectiveKey.length > 512 ||
+      effectiveKey.length > 1000 ||
       !primaryModel ||
       primaryModel.length > 200
     )
@@ -1611,25 +1713,56 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       model: primaryModel,
     });
     const verifiedWireApi = verified.wireApi;
-    const savedUrl = verified.effectiveUrl ? validateUrl(verified.effectiveUrl) : url;
+    const savedUrl = verified.effectiveUrl
+      ? validateUrl(normalizeGatewayBaseUrl(verified.effectiveUrl, i.protocol))
+      : url;
 
     load();
     data.model = { protocol: i.protocol, wireApi: verifiedWireApi, url: savedUrl, key: effectiveKey, model: primaryModel, models };
     dshSignature = undefined;
-    if (Array.isArray(data.agentIds) && data.agentIds.includes("dsh")) {
+    if (hasLegacyDshIds(data.agentIds)) {
       data.agentIds = stripBuiltinDsh(data.agentIds);
     }
     save();
+    let chiefSync;
     if (!data.mode) {
       if (i?.skipAutoLocal !== true) {
         await startGateway();
         await local();
       }
+    } else if (data.mode === "local") {
+      const manager = await getManager();
+      await stopManager();
+      currentAdapters = await adapters();
+      if (data.device) {
+        await manager.start();
+        await waitOnline(manager);
+        await replayCachedMcpSync(manager);
+      }
+      chiefSync = await syncModelToServer();
     } else {
-      const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); await replayCachedMcpSync(manager); }
-      await syncModelToServer();
+      // Remote mode: always push model config to the 24/7 Server Chief over HTTP first — never block or
+      // fail saving Model API just because the local desktop WebSocket link is momentarily offline.
+      chiefSync = await syncModelToServer();
+      const needsLocalAdapterReload = (data.agentIds ?? []).some((id) => id === "claude" || id === "codex");
+      if (needsLocalAdapterReload) {
+        const manager = await getManager();
+        await stopManager();
+        currentAdapters = await adapters();
+        if (data.device) {
+          await manager.start();
+          await Promise.race([waitOnline(manager), new Promise((resolve) => setTimeout(resolve, 4000))]).catch(() => undefined);
+          await replayCachedMcpSync(manager);
+        }
+      }
     }
-    return { latencyMs: Date.now() - started, models, wireApi: verifiedWireApi, url: savedUrl };
+    return {
+      latencyMs: Date.now() - started,
+      models,
+      wireApi: verifiedWireApi,
+      url: savedUrl,
+      ...(chiefSync ? { chiefSync } : {}),
+    };
   }
   async function adapters() {
     load();
@@ -1662,16 +1795,17 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         dsh.syncReady = true;
       }
     }
-    for (const id of data.agentIds ?? []) {
-      if (id === "dsh") continue;
+    const customSpecs = safeCustomAcpSpecs(mod);
+    for (const id of stripBuiltinDsh(data.agentIds)) {
       // Generic ACP dialect agents (22+ built-in dialects + user-defined custom ACP agents).
-      const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
       const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
         const adapter = mod.createDialectAcpAdapter(id, { customSpecs });
         result.push({ id: acpSpec.id, name: acpSpec.name, adapter });
         continue;
       }
+      // Strict allow-list: never fall through to Codex for stale/unknown/tampered agent IDs.
+      if (id !== 'claude' && id !== 'codex') continue;
       const m = data.model;
       // Codex runs the user's own entrypoint verbatim (no copied CODEX_HOME, no -c overrides): the real CLI decides gateway,
       // model, model catalogue, auth and even its tunnel. Also use the user's real CODEX_HOME when a vendor Codex Desktop binary
@@ -1726,9 +1860,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       };
       fs.mkdirSync(spec.env.HOME, { recursive: true, mode: 0o700 });
       if (configured) {
+        const canonicalModelUrl = normalizeGatewayBaseUrl(m.url, m.protocol) || m.url;
         if (id === "claude") {
           spec.args = ["--model", m.model];
-          spec.env = { ...spec.env, ANTHROPIC_BASE_URL: m.url, ANTHROPIC_API_KEY: m.key };
+          spec.env = { ...spec.env, ANTHROPIC_BASE_URL: canonicalModelUrl, ANTHROPIC_API_KEY: m.key };
         } else {
           spec.env = { ...spec.env, OPENAI_API_KEY: m.key };
           spec.args = [
@@ -1739,7 +1874,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
             "-c",
             'model_providers.anywhereai.name="AnywhereAI"',
             "-c",
-            "model_providers.anywhereai.base_url=" + JSON.stringify(m.url),
+            "model_providers.anywhereai.base_url=" + JSON.stringify(canonicalModelUrl),
             "-c",
             'model_providers.anywhereai.env_key="OPENAI_API_KEY"',
             "-c",
@@ -1762,19 +1897,21 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function enableAgents(i) {
     load();
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
-    const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
-    const allowed = (id) => ["claude", "codex"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
+    const customSpecs = safeCustomAcpSpecs(mod);
+    const allowed = (id) =>
+      ["claude", "codex"].includes(id) ||
+      (!isBuiltinDshAgentId(id) && typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
     if (!i || !Array.isArray(i.ids)) throw new Error("E_VALIDATION");
-    // Silently drop legacy `'dsh'` selections persisted by earlier builds: DSH is the platform's
-    // built-in Super Agent, never a user-selected local CLI agent.
-    const requestedIds = [...new Set(i.ids.filter((id) => id !== "dsh"))];
+    // Silently drop legacy `'dsh'` selections (any case/whitespace) persisted by earlier builds:
+    // DSH is the platform's built-in Super Agent, never a user-selected local CLI agent.
+    const requestedIds = stripBuiltinDsh(i.ids);
     if (requestedIds.some((id) => !allowed(id))) throw new Error("E_VALIDATION");
     const scans = await scanAgents();
     if (requestedIds.some((id) => !scans.find((s) => s.id === id && s.installed)))
       throw new Error("E_AGENT_UNAVAILABLE");
-    const prevIds = Array.isArray(data.agentIds) ? [...data.agentIds] : [];
+    const prevIds = stripBuiltinDsh(data.agentIds);
     data.agentIds = requestedIds;
-    const removedIds = prevIds.filter((id) => id !== "dsh" && !data.agentIds.includes(id));
+    const removedIds = prevIds.filter((id) => !data.agentIds.includes(id));
     data.nativeAgents ??= {};
     for (const id of requestedIds.filter(id => id === 'claude' || id === 'codex')) {
       const native = nativeAgentConfig(app.getPath('home'), id);
@@ -1799,7 +1936,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function disconnectAgent(input) {
     const id = typeof input?.id === "string" ? input.id.trim() : "";
     load();
-    if (!id || (id === "dsh" && data.mode === "local")) throw new Error("E_VALIDATION");
+    if (!id || (isBuiltinDshAgentId(id) && data.mode === "local")) throw new Error("E_VALIDATION");
     if (!(data.agentIds ?? []).includes(id)) throw new Error("E_NOT_CONNECTED");
     data.agentIds = (data.agentIds ?? []).filter((entry) => entry !== id);
     if (data.nativeAgents) delete data.nativeAgents[id];
@@ -1818,11 +1955,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   }
   async function listCustomAcp() {
     load();
-    return Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
+    return safeCustomAcpSpecs(mod);
   }
   async function saveCustomAcp(input) {
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
     const clean = mod.validateCustomAcpAgent(input);
+    if (isBuiltinDshAgentId(clean.id) || isBuiltinDshCommand(clean.command, mod, localSearchDirs(mod))) {
+      throw makeSetupError("E_VALIDATION", "Built-in DSH runtime cannot be registered as a custom CLI agent");
+    }
     load();
     const prev = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
     const idx = prev.findIndex((x) => x.id === clean.id);
@@ -1923,7 +2064,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       },
       getCustomAcpSpecs: () => {
         load();
-        return Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+        return safeCustomAcpSpecs(mod);
       },
       getAutoSync: () => discoveryConfig().autoSync,
       requestPairingCode: async (deviceName) => {

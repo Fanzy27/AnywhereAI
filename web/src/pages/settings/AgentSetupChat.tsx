@@ -56,7 +56,7 @@ export interface AgentSetupChatProps {
   go?: (p: PageId, param?: string) => void
   onOpenAssistant?: (sessionId: string) => void
   onConfigureModel?: () => void
-  onConnected?: (hub: HubConfig, verified?: { devices: number; documents: number; latencyMs: number }) => void | Promise<void>
+  onConnected?: (hub: HubConfig, verified?: { devices: number; documents: number; latencyMs: number }, serverUrl?: string) => void | Promise<void>
   agentMode?: BootstrapAgentMode
   /** `'full'` (default, Settings › Server) shows Agent hero + guide + folded SSH form; `'ssh'` renders the guided SSH installer directly open inside an overlay. */
   view?: 'full' | 'ssh'
@@ -415,9 +415,10 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
 
   const validateClientInput = (): string | null => {
     const usingAlias = authMode === 'alias' && Boolean(selectedAlias)
+    const trimmedHost = host.trim()
     if (authMode === 'alias' && !usingAlias) return 'E_SERVER_ADDRESS'
-    if (!usingAlias && !/^[A-Za-z0-9.:[\]-]{1,253}$/.test(host.trim())) return 'E_SERVER_ADDRESS'
-    if (user.trim() && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user.trim())) return 'E_SSH_USER'
+    if (!usingAlias && (!/^[A-Za-z0-9.:[\]-]{1,253}$/.test(trimmedHost) || trimmedHost.startsWith('-'))) return 'E_SERVER_ADDRESS'
+    if (user.trim() && !/^(root|[A-Za-z_][A-Za-z0-9._-]{0,63})$/.test(user.trim())) return 'E_SSH_USER'
     const portNum = port.trim() ? Number(port.trim()) : 22
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return 'E_VALIDATION'
     const svcPortNum = servicePort.trim() ? Number(servicePort.trim()) : 8787
@@ -484,7 +485,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         devices: checked.devices,
         documents: checked.documents,
         latencyMs: checked.latencyMs,
-      })
+      }, targetUrl)
     } catch (e) {
       setFailure(extractFailure(e, 'E_NETWORK'))
     } finally {
