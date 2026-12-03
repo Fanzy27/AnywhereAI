@@ -2672,16 +2672,21 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 
 /* ================= Desktop Scheme 1 Airy Landing & Focused Overlays ================= */
 .onb.is-landing {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
   background: var(--surface);
   display: flex;
-  justify-content: center;
-  position: relative;
+  flex-direction: column;
+  align-items: stretch;
+  padding-top: 0;
+  overflow-y: auto;
 }
 .onb.is-landing::before {
   content: "";
   position: fixed;
   inset: 0 0 auto 0;
-  height: 360px;
+  height: 380px;
   pointer-events: none;
   background: radial-gradient(60% 70% at 50% 10%, color-mix(in srgb, var(--accent-soft) 72%, transparent) 0%, transparent 100%);
   opacity: .75;
@@ -2691,29 +2696,51 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .desktop-onb-shell {
   position: relative;
   z-index: 1;
-  width: min(560px, 100%);
+  width: 100%;
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  padding: max(18px, var(--safe-top)) 24px max(34px, var(--safe-bottom));
+  align-items: center;
+  padding: 0 0 max(28px, var(--safe-bottom));
 }
 
 .desktop-onb-top {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  min-height: 44px;
+  min-height: max(54px, var(--strip-h, 44px));
+  padding-top: max(10px, var(--safe-top));
+  padding-left: calc(max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px)) + 16px);
+  padding-right: calc(var(--strip-inset-right, 0px) + 20px);
   flex: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.desktop-onb-top button,
+.desktop-onb-top a {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.desktop-onb-center {
+  flex: 1 0 auto;
+  width: min(448px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 32px;
+  padding: 16px 24px 56px;
 }
 
 .desktop-onb-hero {
-  flex: 1 0 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 24px 8px 32px;
 }
 
 .desktop-onb-title {
@@ -2750,12 +2777,11 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 
 .desktop-onb-dock {
   flex: none;
-  width: min(400px, 100%);
+  width: min(392px, 100%);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 8px;
 }
 
 /* Deploy option cards inside Overlay */

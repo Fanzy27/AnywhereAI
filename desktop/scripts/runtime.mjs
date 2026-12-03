@@ -11,7 +11,11 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const { dedupeEmbeddedPgLibs } = require("./pg-dedupe.cjs");
 const desktop = fileURLToPath(new URL("../", import.meta.url)),
   platform = join(desktop, ".."),
   root = join(desktop, "runtime");
@@ -96,6 +100,21 @@ if (existsSync(hydrate))
 // Scheme A slimming: strip unused heavy native extras and dev/doc/map files from packaged runtime
 // while preserving @embedded-postgres, dsh, dsh-web-app, ds-bot, sherpa-onnx, node-pty and @anywhereai/*.
 const nmRoot = join(root, "node_modules");
+
+// 1) Deduplicate byte-identical versioned shared libraries inside @embedded-postgres/*/native/lib
+// (upstream ships physical duplicates such as 3×55MB libicudata*.dylib); after-pack.cjs re-runs this
+// inside the assembled app bundle in case electron-builder dereferences symlinks when copying extraResources.
+const pgDedupe = dedupeEmbeddedPgLibs(nmRoot);
+if (pgDedupe.linked > 0) {
+  console.log(
+    `[runtime] deduplicated ${pgDedupe.linked} @embedded-postgres shared lib(s) (saved ${(pgDedupe.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
+  );
+}
+
+// 2) Strip unused heavy optional native binaries:
+// - @deepseek-ai/libreoffice-kit* & @trycua: unused desktop extras
+// - @anthropic-ai/claude-agent-sdk-{darwin,linux,win32}-*: 196MB bundled standalone `claude` CLI binary;
+//   node/src/adapters/claude-sdk.ts always resolves the user's local `claude` CLI and passes pathToClaudeCodeExecutable.
 for (const unused of [
   join(nmRoot, "@deepseek-ai", "libreoffice-kit"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-darwin-arm64"),
@@ -103,6 +122,14 @@ for (const unused of [
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-x64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-arm64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-win32-x64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-darwin-arm64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-darwin-x64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-linux-x64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-linux-arm64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-linux-x64-musl"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-linux-arm64-musl"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-win32-x64"),
+  join(nmRoot, "@anthropic-ai", "claude-agent-sdk-win32-arm64"),
   join(nmRoot, "@trycua"),
 ]) {
   if (existsSync(unused)) rmSync(unused, { recursive: true, force: true });

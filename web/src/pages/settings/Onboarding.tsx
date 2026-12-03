@@ -566,113 +566,115 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
             </div>
           </header>
 
-          <section className="desktop-onb-hero" aria-labelledby="onb-h">
-            <div className="mobile-hero-mark-wrap" aria-hidden>
-              <span className="mobile-hero-halo" />
-              <span className="mobile-hero-emblem">
-                <AiMark size={38} strokeWidth={1.85} />
-              </span>
-            </div>
-            <span className="mobile-hero-brand">ANYWHEREAI</span>
-            <h1 id="onb-h" ref={head} tabIndex={-1} className="desktop-onb-title">
-              {t('first.landing.title')}
-            </h1>
-            <p className="desktop-onb-sub">{t('first.landing.sub')}</p>
-
-            {connection && (
-              <div className="desktop-onb-resume">
-                <div className="mobile-existing-copy">
-                  <span className="mobile-existing-dot" aria-hidden />
-                  <span className="mobile-existing-url">
-                    {t('first.landing.connectedSummary', { target: connectionBadgeLabel })}
-                  </span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={ArrowRight}
-                  onClick={() => { setStage('setup'); setSetupIdx(0); setError('') }}
-                >
-                  {t('first.landing.continueSetup')}
-                </Button>
+          <div className="desktop-onb-center">
+            <section className="desktop-onb-hero" aria-labelledby="onb-h">
+              <div className="mobile-hero-mark-wrap" aria-hidden>
+                <span className="mobile-hero-halo" />
+                <span className="mobile-hero-emblem">
+                  <AiMark size={38} strokeWidth={1.85} />
+                </span>
               </div>
-            )}
+              <span className="mobile-hero-brand">ANYWHEREAI</span>
+              <h1 id="onb-h" ref={head} tabIndex={-1} className="desktop-onb-title">
+                {t('first.landing.title')}
+              </h1>
+              <p className="desktop-onb-sub">{t('first.landing.sub')}</p>
 
-            {error && !sheet && (
-              <p className="mobile-err-banner" style={{ maxWidth: 420 }} role="alert">{humanError(error)}</p>
-            )}
-          </section>
-
-          <footer className="desktop-onb-dock">
-            {desktop ? (
-              <>
-                <Button
-                  variant="primary"
-                  size="lg"
-                  block
-                  icon={ServerCog}
-                  disabled={busy}
-                  className="mobile-primary-cta"
-                  onClick={() => { setError(''); setSheet('deploy') }}
-                >
-                  {t('first.landing.deployPrimary')}
-                </Button>
-                <div className="mobile-dock-sub">
-                  <button
-                    type="button"
-                    className="mobile-soft-cta"
-                    disabled={busy}
-                    onClick={() => { setError(''); setSheet('connect') }}
+              {connection && (
+                <div className="desktop-onb-resume">
+                  <div className="mobile-existing-copy">
+                    <span className="mobile-existing-dot" aria-hidden />
+                    <span className="mobile-existing-url">
+                      {t('first.landing.connectedSummary', { target: connectionBadgeLabel })}
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={ArrowRight}
+                    onClick={() => { setStage('setup'); setSetupIdx(0); setError('') }}
                   >
-                    <Link2 size={16} strokeWidth={1.9} aria-hidden />
-                    <span>{t('first.landing.connectExisting')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="mobile-soft-cta"
-                    disabled={busy}
-                    onClick={() => { setError(''); setSheet('local') }}
-                  >
-                    <Laptop size={16} strokeWidth={1.9} aria-hidden />
-                    <span>{t('first.landing.localEdition')}</span>
-                  </button>
+                    {t('first.landing.continueSetup')}
+                  </Button>
                 </div>
-              </>
-            ) : (
-              <>
-                <Button
-                  variant="primary"
-                  size="lg"
-                  block
-                  icon={Link2}
-                  disabled={busy}
-                  className="mobile-primary-cta"
-                  onClick={() => { setError(''); setSheet('connect') }}
-                >
-                  {t('first.landing.connectExisting')}
-                </Button>
-                <div className="mobile-dock-sub is-single">
-                  <button
-                    type="button"
-                    className="mobile-soft-cta"
+              )}
+
+              {error && !sheet && (
+                <p className="mobile-err-banner" style={{ maxWidth: 420 }} role="alert">{humanError(error)}</p>
+              )}
+            </section>
+
+            <footer className="desktop-onb-dock">
+              {desktop ? (
+                <>
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    block
+                    icon={ServerCog}
                     disabled={busy}
+                    className="mobile-primary-cta"
                     onClick={() => { setError(''); setSheet('deploy') }}
                   >
-                    <ServerCog size={16} strokeWidth={1.9} aria-hidden />
-                    <span>{t('first.landing.deployPrimary')}</span>
-                  </button>
-                </div>
-              </>
-            )}
+                    {t('first.landing.deployPrimary')}
+                  </Button>
+                  <div className="mobile-dock-sub">
+                    <button
+                      type="button"
+                      className="mobile-soft-cta"
+                      disabled={busy}
+                      onClick={() => { setError(''); setSheet('connect') }}
+                    >
+                      <Link2 size={16} strokeWidth={1.9} aria-hidden />
+                      <span>{t('first.landing.connectExisting')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="mobile-soft-cta"
+                      disabled={busy}
+                      onClick={() => { setError(''); setSheet('local') }}
+                    >
+                      <Laptop size={16} strokeWidth={1.9} aria-hidden />
+                      <span>{t('first.landing.localEdition')}</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    block
+                    icon={Link2}
+                    disabled={busy}
+                    className="mobile-primary-cta"
+                    onClick={() => { setError(''); setSheet('connect') }}
+                  >
+                    {t('first.landing.connectExisting')}
+                  </Button>
+                  <div className="mobile-dock-sub is-single">
+                    <button
+                      type="button"
+                      className="mobile-soft-cta"
+                      disabled={busy}
+                      onClick={() => { setError(''); setSheet('deploy') }}
+                    >
+                      <ServerCog size={16} strokeWidth={1.9} aria-hidden />
+                      <span>{t('first.landing.deployPrimary')}</span>
+                    </button>
+                  </div>
+                </>
+              )}
 
-            <button
-              type="button"
-              className="mobile-guide-link"
-              onClick={() => { setError(''); setSheet('cli') }}
-            >
-              {t('first.landing.cliLink')}
-            </button>
-          </footer>
+              <button
+                type="button"
+                className="mobile-guide-link"
+                onClick={() => { setError(''); setSheet('cli') }}
+              >
+                {t('first.landing.cliLink')}
+              </button>
+            </footer>
+          </div>
         </div>
       )}
 
