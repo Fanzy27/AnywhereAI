@@ -93,8 +93,8 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   const tasks = (await db.query<{ id: string; title: string; state: string }>(
     `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
   // Durable delivery summaries survive the in-memory wake feed's restart gap (excluding archived sessions).
-  const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
-    `SELECT r.request_id,r.agent_id,r.session_id,r.completion
+  const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;session_privacy:string|null;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
+    `SELECT r.request_id,r.agent_id,r.session_id,s.privacy AS session_privacy,r.completion
        FROM agent_dispatch_receipts r
        LEFT JOIN sessions s ON s.id = r.session_id
       WHERE r.completed_at IS NOT NULL AND r.reply_to='chief' AND COALESCE(s.state, 'idle') <> 'archived'
@@ -131,7 +131,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     return `${s.id}${s.privacy === 'normal' ? ` "${truncateText(s.title, 24)}"` : ''}${projTag}`
   }).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
   head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => `${t.id} ${t.state} "${truncateText(t.title, 28)}"`).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
-  if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
+  if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${(r.session_privacy??r.completion.privacy)==='normal'&&r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
   // Durable one-way notices from the monitor bot and Project Bot escalations; show newest first so
   // older unread notices can never starve fresh escalations behind LIMIT 5.
   const notices = (await db.query<{ id: string; from_agent: string; kind: string; subject: string; text: string; created_at: number }>(
@@ -260,9 +260,19 @@ export interface MonitorSessionContextOpts {
 export async function buildMonitorSessionContext(db: Db, opts: MonitorSessionContextOpts = {}): Promise<string> {
   const max = Math.max(200, opts.maxChars ?? 1_200)
   const now = opts.now ?? Date.now()
-  const excludedAgents = new Set<string>(['chief', 'ag_monitor', 'ag_reporter'])
-  if (opts.monitorAgentId) excludedAgents.add(opts.monitorAgentId)
-  if (opts.reporterAgentId) excludedAgents.add(opts.reporterAgentId)
+  const excludedAgents = new Set<string>(['chief', BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID])
+  if (opts.monitorAgentId && opts.monitorAgentId !== 'auto') excludedAgents.add(opts.monitorAgentId)
+  if (opts.reporterAgentId && opts.reporterAgentId !== 'auto') excludedAgents.add(opts.reporterAgentId)
+  const devRows = (await db.query<{ node_hello: { agents?: { id: string; name?: string; kind?: string }[] } | null }>(
+    `SELECT node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`,
+  )).rows
+  for (const d of devRows) {
+    for (const a of d.node_hello?.agents ?? []) {
+      if (a.kind === 'super' || a.id === BUILTIN_MONITOR_AGENT_ID || a.id === BUILTIN_REPORTER_AGENT_ID || (a.kind === 'server-bot' && isBuiltinWorkerBotName(a.name))) {
+        excludedAgents.add(a.id)
+      }
+    }
+  }
 
   const projects = (await db.query<{
     id: string; name: string; slug: string; status: string; device_id: string; root_path: string; doc_path: string | null

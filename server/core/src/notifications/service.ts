@@ -111,16 +111,28 @@ export class Notifications {
   }
 
   async read(id: number): Promise<boolean> {
-    const r = await this.db.query(`UPDATE user_notifications SET read_at=COALESCE(read_at,$1) WHERE id=$2 AND dismissed_at IS NULL`, [this.now(), id])
-    const changed = (r.rowCount ?? 0) > 0
-    if (changed) inboxBus.emit()
-    return changed
+    const r = await this.db.query(
+      `UPDATE user_notifications SET read_at=$1 WHERE id=$2 AND dismissed_at IS NULL AND read_at IS NULL`,
+      [this.now(), id],
+    )
+    if ((r.rowCount ?? 0) > 0) {
+      inboxBus.emit()
+      return true
+    }
+    const existing = await this.db.query(`SELECT 1 FROM user_notifications WHERE id=$1 AND dismissed_at IS NULL`, [id])
+    return (existing.rowCount ?? 0) > 0
   }
   async dismiss(id: number): Promise<boolean> {
-    const r = await this.db.query(`UPDATE user_notifications SET dismissed_at=$1, read_at=COALESCE(read_at,$1) WHERE id=$2`, [this.now(), id])
-    const changed = (r.rowCount ?? 0) > 0
-    if (changed) inboxBus.emit()
-    return changed
+    const r = await this.db.query(
+      `UPDATE user_notifications SET dismissed_at=$1, read_at=COALESCE(read_at,$1) WHERE id=$2 AND dismissed_at IS NULL`,
+      [this.now(), id],
+    )
+    if ((r.rowCount ?? 0) > 0) {
+      inboxBus.emit()
+      return true
+    }
+    const existing = await this.db.query(`SELECT 1 FROM user_notifications WHERE id=$1`, [id])
+    return (existing.rowCount ?? 0) > 0
   }
   async readAll(): Promise<number> {
     const r = await this.db.query(`UPDATE user_notifications SET read_at=$1 WHERE read_at IS NULL AND dismissed_at IS NULL`, [this.now()])

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+// @ts-expect-error production runtime is plain ESM
 import { ensurePairedBeforeStandby, writeChiefStatus } from '../runtime/chief-lifecycle.mjs'
 
 describe('chief runtime lifecycle helpers', () => {

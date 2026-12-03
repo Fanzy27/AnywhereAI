@@ -114,6 +114,12 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       throw new ProtocolError('E_FORBIDDEN', `project bot token cannot access ${what}`)
     }
   }
+  const assertChiefRuntimeOnly = (p: Principal, what: string): void => {
+    assertNotProjectBot(p, what)
+    if (p.kind === 'token' && p.agentId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', `sub-bot token cannot access ${what}`)
+    }
+  }
 
   app.get('/api/v1/digest', async (req) => {
     await userAuth(req)
@@ -190,7 +196,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
   app.get('/api/v1/chief/runtime-model', async (req) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief runtime model config')
+    assertChiefRuntimeOnly(p, 'chief runtime model config')
     return chief.modelConfig.getRuntime()
   })
   app.get('/api/v1/digest/weekly', async (req) => {
@@ -335,7 +341,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   // The Chief runtime polls this; Core claims the run atomically, so duplicate ticks/restarts cannot produce two reports.
   app.post('/api/v1/daily-digest/run', async (req) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'daily-digest/run')
+    assertChiefRuntimeOnly(p, 'daily-digest/run')
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
     // When Super Agent is connected via DeviceNode, route due daily digests through the unified WakeDispatcher -> SessionQueue
@@ -371,6 +377,16 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
     }
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
+    if (b.agentId === 'chief' || b.agentId === 'ag_reporter' || (hub.cfg.AA_REPORTER_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_REPORTER_AGENT_ID)) {
+      throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as monitor bot', { agentId: b.agentId })
+    }
+    const projCollision = (await hub.db.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_agent_id = $1 AND status <> 'archived' LIMIT 1`,
+      [b.agentId],
+    )).rows[0]
+    if (projCollision) {
+      throw new ProtocolError('E_CONFLICT', 'agent is already bound to an active project bot', { agentId: b.agentId, projectId: projCollision.id })
+    }
     const now = Date.now()
     await hub.db.tx(async (c) => {
       await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
@@ -390,6 +406,16 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
     }
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
+    if (b.agentId === 'chief' || b.agentId === 'ag_monitor' || (hub.cfg.AA_MONITOR_AGENT_ID !== 'auto' && b.agentId === hub.cfg.AA_MONITOR_AGENT_ID)) {
+      throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as reporter bot', { agentId: b.agentId })
+    }
+    const projCollision = (await hub.db.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_agent_id = $1 AND status <> 'archived' LIMIT 1`,
+      [b.agentId],
+    )).rows[0]
+    if (projCollision) {
+      throw new ProtocolError('E_CONFLICT', 'agent is already bound to an active project bot', { agentId: b.agentId, projectId: projCollision.id })
+    }
     const now = Date.now()
     await hub.db.tx(async (c) => {
       await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
@@ -704,17 +730,14 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
   app.get('/api/v1/chief/board', async (req) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief/board')
+    assertChiefRuntimeOnly(p, 'chief/board')
     const b = await buildChiefBoard(hub.db, { maxChars: hub.cfg.AA_CHIEF_BOARD_CHARS, isOnline: (id) => hub.isOnline(id), offlineSince: (id) => hub.offlineSinceOf(id) })
     return b
   })
 
   app.get('/api/v1/chief/bot-org', async (req) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief/bot-org')
-    if (p.kind === 'token' && p.agentId !== undefined) {
-      throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot read chief bot-org endpoint')
-    }
+    assertChiefRuntimeOnly(p, 'chief/bot-org')
     if (!hub.botOrg) {
       return {
         orgDocPath: 'bots/org',
@@ -728,7 +751,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
 
   app.get('/api/v1/chief/vault-overview', async (req, reply) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief/vault-overview')
+    assertChiefRuntimeOnly(p, 'chief/vault-overview')
     const botTeamSummary = await hub.botOrg?.buildChiefTeamOverview().catch(() => undefined)
     const v = await buildVaultOverview(hub.db, {
       maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS,
@@ -748,7 +771,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   /** Wake-up feed. SSE by default; `?wait=false` returns the retained events after `after` as JSON (polling clients). Resume with Last-Event-ID or ?after=. */
   app.get('/api/v1/chief/events', async (req, reply) => {
     const p = await chiefAuth(req)
-    assertNotProjectBot(p, 'chief/events')
+    assertChiefRuntimeOnly(p, 'chief/events')
     const q = parse(EventsQ, req.query)
     const kinds = q.kinds ? new Set(q.kinds.split(',').map((k) => ChiefEventKindSchema.parse(k.trim())) as ChiefEventKind[]) : undefined
     const le = req.headers['last-event-id']

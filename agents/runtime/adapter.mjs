@@ -310,6 +310,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }
       await channel.ready
       try{
+        const askBudgetMs=Number.isFinite(opts.timeoutMs)&&opts.timeoutMs>0?Math.floor(opts.timeoutMs):45_000
         const r=await channel.request('ask.side',{
           ...(typeof opts.sessionId==='string'&&opts.sessionId!==''?{platformSessionId:opts.sessionId}:{}),
           ...(typeof opts.engineRef==='string'&&opts.engineRef!==''?{engineRef:opts.engineRef}:{}),
@@ -317,7 +318,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           timeoutMs:opts.timeoutMs,
           maxReplyChars:opts.maxReplyChars,
           ...botParam,
-        })
+        },{timeoutMs:Math.max(60_000,askBudgetMs+5_000)})
         if(!r||typeof r.text!=='string'||r.text.trim()===''){
           throw Object.assign(new Error('DSH side question returned no answer'),{code:'E_AGENT_UNAVAILABLE'})
         }

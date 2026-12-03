@@ -169,6 +169,8 @@ function resolveCalendarLinkedDocs(ev: CalEvent, docs: Array<{ path: string; bod
 export class ProactiveScheduler {
   private timer: ReturnType<typeof setInterval> | undefined
   private busy = false
+  private inflight: Promise<void> | undefined
+  private pendingRerun = false
   private stopped = false
   private readonly db: Db
   private readonly log: Log
@@ -190,18 +192,42 @@ export class ProactiveScheduler {
   start(): void {
     if (this.timer !== undefined) return
     this.stopped = false
-    this.timer = setInterval(() => void this.tick().catch((err: unknown) => this.log.warn({ err: (err as Error).message }, 'proactive tick failed')), 30_000)
+    this.timer = setInterval(() => {
+      if (this.busy) return
+      void this.tick().catch((err: unknown) => this.log.warn({ err: (err as Error).message }, 'proactive tick failed'))
+    }, 30_000)
     this.timer.unref?.()
     void this.tick().catch(() => undefined)
   }
-  stop(): void { this.stopped = true; if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
+  stop(): void { this.stopped = true; this.pendingRerun = false; if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
 
-  /** Idempotent: dedupe keys make repeated ticks harmless. */
+  /** Idempotent: dedupe keys make repeated ticks harmless; explicit calls while busy coalesce into one follow-up pass. */
   async tick(): Promise<void> {
-    if (this.busy || this.stopped) return
-    this.busy = true
-    try {
-      const settings = await this.policy?.get()
+    if (this.stopped) return
+    if (this.inflight) {
+      this.pendingRerun = true
+      await this.inflight
+      return
+    }
+    const loop = (async () => {
+      this.busy = true
+      try {
+        do {
+          this.pendingRerun = false
+          await this.runOnce()
+        } while (this.pendingRerun && !this.stopped)
+      } finally {
+        this.busy = false
+        this.inflight = undefined
+      }
+    })()
+    this.inflight = loop
+    await loop
+  }
+
+  private async runOnce(): Promise<void> {
+    if (this.stopped) return
+    const settings = await this.policy?.get()
       if (this.stopped) return
       const tz = settings?.timezone ?? (await this.daily?.get())?.timezone ?? 'Asia/Shanghai'
       if (this.stopped) return
@@ -260,31 +286,64 @@ export class ProactiveScheduler {
           this.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'watchers tick failed')
         })
       }
-    } finally { this.busy = false }
   }
 
   private async remindersTick(): Promise<void> {
     if (!this.reminders) return
-    for (const r of await this.reminders.due(50)) {
-      await this.wakes.enqueue({
-        kind: 'reminder_due', priority: 85, dedupeKey: `reminder:${r.id}`, hidden: true,
-        expiresAt: Math.max(this.now(), r.dueAt) + 2 * 3_600_000,
-        text: `提醒到期：${r.title}${r.body ? `｜${r.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
-        payload: { reminderId: r.id, title: r.title, body: r.body ?? null, dueAt: r.dueAt },
-      })
-      this.push?.dispatchAsync({
-        payload: {
-          title: `提醒到期：${r.title}`.slice(0, 120),
-          body: (r.body || r.title).slice(0, 180),
-          kind: 'reminder_due',
-          tag: `rem:${r.id}`,
-          url: '#/today',
-          priority: 85,
-          ts: this.now(),
-        },
-        dedupeKey: `push:rem:${r.id}`,
-        urgency: 'high',
-      })
+    const now = this.now()
+    const batchSize = 50
+    let cursorDueAt: number | undefined
+    let cursorId: string | undefined
+    for (let page = 0; page < 40 && !this.stopped; page++) {
+      const rows = (
+        cursorDueAt === undefined
+          ? await this.db.query<{ id: string; title: string; body: string; due_at: string | number }>(
+              `SELECT r.id, r.title, r.body, r.due_at
+                 FROM reminders r
+                WHERE r.status = 'pending' AND r.due_at <= $1
+                  AND NOT EXISTS (SELECT 1 FROM chief_wakes w WHERE w.dedupe_key = 'reminder:' || r.id)
+                ORDER BY r.due_at ASC, r.id ASC
+                LIMIT $2`,
+              [now, batchSize],
+            )
+          : await this.db.query<{ id: string; title: string; body: string; due_at: string | number }>(
+              `SELECT r.id, r.title, r.body, r.due_at
+                 FROM reminders r
+                WHERE r.status = 'pending' AND r.due_at <= $1
+                  AND (r.due_at > $2 OR (r.due_at = $2 AND r.id > $3))
+                  AND NOT EXISTS (SELECT 1 FROM chief_wakes w WHERE w.dedupe_key = 'reminder:' || r.id)
+                ORDER BY r.due_at ASC, r.id ASC
+                LIMIT $4`,
+              [now, cursorDueAt, cursorId, batchSize],
+            )
+      ).rows
+      if (rows.length === 0) break
+      for (const row of rows) {
+        const dueAt = Number(row.due_at)
+        await this.wakes.enqueue({
+          kind: 'reminder_due', priority: 85, dedupeKey: `reminder:${row.id}`, hidden: true,
+          expiresAt: Math.max(this.now(), dueAt) + 2 * 3_600_000,
+          text: `提醒到期：${row.title}${row.body ? `｜${row.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
+          payload: { reminderId: row.id, title: row.title, body: row.body || null, dueAt },
+        })
+        this.push?.dispatchAsync({
+          payload: {
+            title: `提醒到期：${row.title}`.slice(0, 120),
+            body: (row.body || row.title).slice(0, 180),
+            kind: 'reminder_due',
+            tag: `rem:${row.id}`,
+            url: '#/today',
+            priority: 85,
+            ts: this.now(),
+          },
+          dedupeKey: `push:rem:${row.id}`,
+          urgency: 'high',
+        })
+      }
+      if (rows.length < batchSize) break
+      const last = rows[rows.length - 1]!
+      cursorDueAt = Number(last.due_at)
+      cursorId = last.id
     }
   }
 
@@ -296,9 +355,12 @@ export class ProactiveScheduler {
     const mins = Number(p.time.slice(0, 2)) * 60 + Number(p.time.slice(3, 5))
     const briefs = settings?.briefs ?? {}
     const due = (time: string, window = 180): boolean => {
-      const [h, m] = time.split(':').map(Number)
-      const at = (h ?? 0) * 60 + (m ?? 0)
-      return at > 0 && mins >= at && mins <= at + window
+      const m = /^(\d{1,2}):(\d{2})$/.exec(time.trim())
+      if (!m) return false
+      const h = Number(m[1]), min = Number(m[2])
+      if (h < 0 || h > 23 || min < 0 || min > 59) return false
+      const at = h * 60 + min
+      return mins >= at && mins <= at + window
     }
     const useWorkers = this.reports?.enabled === true
 
@@ -521,7 +583,7 @@ export class ProactiveScheduler {
     const rows = (await this.db.query<{ path: string; body: string }>(
       `SELECT path, body FROM documents WHERE body LIKE '%@due(%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 500`)).rows
     const leadDays = Math.max(0, Math.ceil((settings?.kinds['todo_due']?.leadMin ?? 1440) / 1440))
-    const tomorrow = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
+    const upcomingCutoff = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
     const overdue: Array<{ text: string; due: string; path: string; project?: string }> = []
     const dueToday: Array<{ text: string; due: string; path: string; project?: string }> = []
     const upcoming: Array<{ text: string; due: string; path: string; project?: string }> = []
@@ -530,7 +592,7 @@ export class ProactiveScheduler {
         if (todo.done || !todo.due) continue
         if (todo.due < today) overdue.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
         else if (todo.due === today) dueToday.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
-        else if (leadDays > 0 && todo.due === tomorrow) upcoming.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
+        else if (leadDays > 0 && todo.due > today && todo.due <= upcomingCutoff) upcoming.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
       }
     }
     const total = overdue.length + dueToday.length + upcoming.length

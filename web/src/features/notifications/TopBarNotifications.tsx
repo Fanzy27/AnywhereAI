@@ -131,7 +131,7 @@ export function TopBarNotifications({
       setOpen(false)
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       e.stopPropagation()
       setOpen(false)

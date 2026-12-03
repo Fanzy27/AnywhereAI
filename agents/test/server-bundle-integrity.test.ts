@@ -7,6 +7,7 @@ import {
   pruneServerNodeModules,
   REQUIRED_SERVER_PACKAGES,
   verifyServerBundleIntegrity,
+  // @ts-expect-error ops verifier script is plain ESM
 } from '../../ops/verify-server-bundle.mjs'
 
 function makePkg(nmDir: string, pkgName: string, manifest: Record<string, unknown> = {}, files: Record<string, string> = {}) {

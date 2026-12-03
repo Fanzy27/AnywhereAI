@@ -590,7 +590,7 @@ export class PeriodicReportRunner {
       .filter((d) => typeof d.path === 'string' && d.path.trim() !== '')
       .slice(0, 30)
       .map((d) => ({
-        path: d.path.trim().replace(/\.md$/i, ''),
+        path: d.path.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.md$/i, ''),
         ...(d.title ? { title: d.title.trim().slice(0, 200) } : {}),
         ...(d.change_summary ? { change_summary: d.change_summary.trim().slice(0, 400) } : {}),
       }))
@@ -603,13 +603,30 @@ export class PeriodicReportRunner {
       needs_user_decision: needsUserDecision,
     }
 
-    await this.d.db.query(
+    const claimedDelivery = await this.d.db.query<{ id: string }>(
       `UPDATE periodic_report_runs
           SET state='delivered', headline=$2, handoff_markdown=$3, docs_updated=$4::jsonb, meta=$5::jsonb,
               delivered_at=$6, updated_at=$6, error=NULL
-        WHERE id=$1`,
+        WHERE id=$1 AND state <> 'delivered'
+        RETURNING id`,
       [row.id, headline, handoffMarkdown, JSON.stringify(docsUpdated), JSON.stringify(meta), now],
     )
+    if ((claimedDelivery.rowCount ?? 0) === 0) {
+      const latest = (await this.d.db.query<{ meta: Record<string, unknown> | null; worker_session_id: string | null }>(
+        `SELECT meta, worker_session_id FROM periodic_report_runs WHERE id=$1`,
+        [row.id],
+      )).rows[0]
+      const prevHandoff = readHandoffMeta(latest?.meta ?? row.meta)
+      return {
+        ok: true,
+        run_id: row.id,
+        report_kind: row.report_kind,
+        period_key: row.period_key,
+        worker_session_id: latest?.worker_session_id ?? row.worker_session_id,
+        wake_id: typeof prevHandoff?.wake_id === 'number' ? prevHandoff.wake_id : null,
+        already_delivered: true,
+      }
+    }
 
     let primaryDoc = docsUpdated[0]?.path ?? null
     if (primaryDoc === null && row.report_kind !== 'morning_brief') {
@@ -869,6 +886,8 @@ export class PeriodicReportRunner {
           workerSessionId: row.worker_session_id,
           headline: headline || `${REPORT_KIND_LABEL[row.report_kind]}（${row.period_key}）`,
           docsUpdated,
+          ...(docsUpdated[0]?.path ? { primaryDocPath: docsUpdated[0].path } : {}),
+          ...(typeof prevHandoff?.notification_id === 'number' ? { notificationId: prevHandoff.notification_id } : {}),
           bypassQuiet: true,
           forceRetry: true,
           retriedFromRunId: row.id,
@@ -933,9 +952,13 @@ export class PeriodicReportRunner {
         LIMIT 20`,
     )).rows
 
+    const hardFailMs = timeoutMs + 5 * 60_000
     for (const run of running) {
       const startedAt = Number(run.started_at)
       const updatedAt = Number(run.updated_at)
+      let shouldFail = false
+      let failError = 'timeout waiting for report_deliver'
+
       if (!run.nudge_sent && now - startedAt >= timeoutMs) {
         if (run.worker_session_id) {
           try {
@@ -945,17 +968,32 @@ export class PeriodicReportRunner {
               clientMessageId: `report-nudge:${run.id}`,
               origin: { kind: 'automation', source: 'report_runner' },
             })
-            await this.d.db.query(`UPDATE periodic_report_runs SET nudge_sent=true, updated_at=$2 WHERE id=$1`, [run.id, now])
-            nudged++
+            const nudgedRes = await this.d.db.query(
+              `UPDATE periodic_report_runs SET nudge_sent=true, updated_at=$2 WHERE id=$1 AND state='running'`,
+              [run.id, now],
+            )
+            if ((nudgedRes.rowCount ?? 0) > 0) nudged++
           } catch (e) {
             this.d.log.debug({ runId: run.id, err: (e as Error).message }, 'report timeout nudge skipped')
+            if (now - startedAt >= hardFailMs) {
+              shouldFail = true
+              failError = `timeout waiting for report_deliver (nudge failed: ${(e as Error).message.slice(0, 200)})`
+            }
           }
+        } else if (now - startedAt >= hardFailMs) {
+          shouldFail = true
+          failError = 'timeout waiting for report_deliver (worker session missing)'
         }
       } else if (run.nudge_sent && now - updatedAt >= 5 * 60_000) {
-        await this.d.db.query(
-          `UPDATE periodic_report_runs SET state='failed', error='timeout waiting for report_deliver', updated_at=$2 WHERE id=$1`,
-          [run.id, now],
+        shouldFail = true
+      }
+
+      if (shouldFail) {
+        const failRes = await this.d.db.query(
+          `UPDATE periodic_report_runs SET state='failed', error=$2, updated_at=$3 WHERE id=$1 AND state='running'`,
+          [run.id, failError, now],
         )
+        if ((failRes.rowCount ?? 0) === 0) continue
         const label = REPORT_KIND_LABEL[run.report_kind]
         const reporterSupervisor = await this.resolveReporterSupervisorTarget()
         const chip = run.worker_session_id ? ` [[worker:${run.worker_session_id}|查看本次工作过程]]` : ''

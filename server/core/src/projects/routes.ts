@@ -137,6 +137,7 @@ export function registerProjectRoutes(app: FastifyInstance, d: ProjectRoutesDeps
     const { id } = parse(IdParam, req.params)
     const raw = (req.body ?? {}) as Record<string, unknown>
     const normalized = pickDefined(raw, [
+      ['rootPath', 'root_path'],
       ['docPath', 'doc_path'],
       ['defaultAgentId', 'default_agent_id'],
       ['defaultPermission', 'default_permission'],

@@ -36,7 +36,10 @@ export function trimToolBoundary(messages) {
   let index = messages.length
   while (index > 0 && messages[index - 1]?.role === 'tool') index -= 1
   const calls = callIdsOf(messages[index - 1])
-  if (calls.length === 0) return messages
+  if (calls.length === 0) {
+    // Strip any orphan trailing tool messages that have no preceding assistant tool-call
+    return index < messages.length ? messages.slice(0, index) : messages
+  }
   const answered = new Set()
   for (const message of messages.slice(index)) {
     if (typeof message?.toolCallId === 'string') answered.add(message.toolCallId)
@@ -79,8 +82,34 @@ async function resolveBlockAssemblerClass(override) {
 
 async function runSingleAsideAttempt({ llm, BlockAssembler, callOptions }) {
   const assembler = new BlockAssembler()
-  for await (const chunk of llm.stream(callOptions)) {
-    assembler.push(chunk)
+  const signal = callOptions?.signal
+  const iterable = llm.stream(callOptions)
+  const iterator = iterable?.[Symbol.asyncIterator]?.()
+  if (!iterator || typeof iterator.next !== 'function') {
+    throw Object.assign(new Error('llm.stream did not return an async iterable'), { code: 'E_AGENT_UNAVAILABLE' })
+  }
+  let onAbort
+  const abortPromise = signal
+    ? new Promise((_resolve, reject) => {
+        const rejectAbort = () => reject(signal.reason ?? Object.assign(new Error('DSH side question aborted'), { code: 'E_ASK_TIMEOUT' }))
+        if (signal.aborted) { rejectAbort(); return }
+        onAbort = rejectAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    : undefined
+  try {
+    while (true) {
+      const nextStep = abortPromise ? await Promise.race([iterator.next(), abortPromise]) : await iterator.next()
+      if (!nextStep || nextStep.done) break
+      assembler.push(nextStep.value)
+    }
+  } catch (err) {
+    if (typeof iterator.return === 'function') {
+      await Promise.resolve(iterator.return()).catch(() => undefined)
+    }
+    throw err
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
   }
   const finish = assembler.finish ?? { kind: 'stop' }
   if (finish.kind === 'error' || finish.kind === 'aborted') {
@@ -182,7 +211,11 @@ export async function askDshSideQuestion({
     if (timedOut || error?.code === 'E_ASK_TIMEOUT' || error?.code === 'TIMEOUT') {
       throw Object.assign(new Error('DSH side question timed out'), { code: 'E_ASK_TIMEOUT' })
     }
-    throw error
+    if (typeof error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(error.code)) {
+      throw error
+    }
+    const msg = error instanceof Error && error.message ? error.message.slice(0, 500) : 'DSH side question failed'
+    throw Object.assign(new Error(msg), { code: 'E_AGENT_UNAVAILABLE' })
   } finally {
     clearTimeout(timer)
   }

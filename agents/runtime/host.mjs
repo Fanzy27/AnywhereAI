@@ -869,8 +869,9 @@ if (role === 'agent') {
       else if(message.method==='bot.delete'){
         const agentId=String(p.agentId??'')
         if(agentId==='')throw Object.assign(new Error('E_VALIDATION'),{code:'E_VALIDATION'})
-        if(isMonitorBot({id:agentId,sessionId:agentId}))throw Object.assign(new Error('E_BOT_MONITOR'),{code:'E_CONFLICT'})
-        if(isReporterBot({id:agentId,sessionId:agentId}))throw Object.assign(new Error('E_BOT_REPORTER'),{code:'E_CONFLICT'})
+        const targetBot=latestBotsById.get(agentId)??{id:agentId,sessionId:agentId}
+        if(isMonitorBot(targetBot))throw Object.assign(new Error('E_BOT_MONITOR'),{code:'E_CONFLICT'})
+        if(isReporterBot(targetBot))throw Object.assign(new Error('E_BOT_REPORTER'),{code:'E_CONFLICT'})
         try{await api('delete-bot',{id:agentId})}
         catch(error){
           const reason=error instanceof Error?error.message:String(error)
