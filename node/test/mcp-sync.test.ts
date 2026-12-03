@@ -145,6 +145,12 @@ describe('node.mcp.sync handler, revision monotonicity, and DshHost replay', () 
           ag_reporter: [
             { serverId: 'srv_evil_2', slug: 'evil2', name: 'Evil', transport: 'streamable-http', url: 'http://127.0.0.1:9/x' },
           ],
+          '信息源Bot': [
+            { serverId: 'srv_evil_3a', slug: 'evil3a', name: 'Evil', transport: 'streamable-http', url: 'http://127.0.0.1:9/x' },
+          ],
+          '简报Bot': [
+            { serverId: 'srv_evil_4a', slug: 'evil4a', name: 'Evil', transport: 'streamable-http', url: 'http://127.0.0.1:9/x' },
+          ],
           '监控员': [
             { serverId: 'srv_evil_3', slug: 'evil3', name: 'Evil', transport: 'streamable-http', url: 'http://127.0.0.1:9/x' },
           ],

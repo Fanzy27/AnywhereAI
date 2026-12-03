@@ -1,94 +1,146 @@
-/** Settings > Server: status-first hub connection, Agent-driven server setup, quick join via connection code, and folded advanced controls. */
+/**
+ * Settings > Server (Plan A — Focused Status Card + Clean Entry Cards + Single-Focus Scheme 1 Overlays):
+ * - Connected: calm status hero (URL, live status, Chief model sync, Manage with Agent, Test, Disconnect w/ confirm)
+ *   + clean Switch / Deploy actions + collapsed server browser state.
+ * - Disconnected: honest offline status card + ordered entry cards (1. Connect existing server [featured],
+ *   2. Deploy 24/7 personal server, 3. Use Local Edition [desktop]) + single quiet guide link.
+ * - Zero stacked forms, zero nested collapses, zero duplicate ServerSetupGuide blocks.
+ * - True desktop disconnect via `window.aaSetup.disconnect()` (stops node/core & clears credentials while keeping Model API).
+ */
 import { useEffect, useRef, useState } from 'react'
-import { ClipboardPaste, Link2, Unplug, Wrench } from 'lucide-react'
-import { Check, ChevronDown, Globe, Plug, RefreshCw, AiMark } from '../../ui/icons'
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
+  ClipboardPaste,
+  HelpCircle,
+  Info,
+  Link2,
+  MessageSquare,
+  Power,
+  ScanLine,
+  ServerCog,
+  SlidersHorizontal,
+  Terminal,
+  Unplug,
+  WifiOff,
+} from 'lucide-react'
+import { AiMark, Check, ChevronDown, Copy, Globe, Laptop, Plug, RefreshCw } from '../../ui/icons'
 import { useStore } from '../../lib/store'
-import { AutoGrowTextarea, Button, Card, Pill, ScanCodeButton, cx } from '../../ui'
-import type { PageId } from '../../lib/router'
+import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, cx } from '../../ui'
+import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
-import { clearHub, hubClient, normalizeHubUrl, setHub, useHub } from '../../lib/api'
+import { clearHub, hubClient, normalizeHubUrl, setHub, useHub, type HubConfig } from '../../lib/api'
 import { invalidateAllCatalogs } from '../../lib/api/catalog'
 import { HubClient, isApiError } from '../../lib/api/client'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
-import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode, isLoopbackUrl } from '../../lib/api/join'
-import { checkServer, setupValue } from '../../lib/setup'
-import { AgentSetupChat } from './AgentSetupChat'
+import {
+  parseConnectionCode,
+  exchangeConnectionCode,
+  consumePendingConnectCode,
+  subscribePendingConnectCode,
+  isLoopbackUrl,
+} from '../../lib/api/join'
+import { checkServer, setupValue, type BootstrapAgentMode } from '../../lib/setup'
+import { isNativeApp } from '../../lib/native'
+import { copyText } from '../../lib/clipboard'
+import { AgentSetupChat, buildExternalAgentPrompt } from './AgentSetupChat'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
+import { resolveMobileFallbackUrl, validateMobileTargetUrl } from './MobileOnboarding'
 
-type CheckState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'ok'; devices: number; latencyMs?: number } | { kind: 'fail'; code: string; step: 'health' | 'auth' }
+const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash'
+
+type CheckState =
+  | { kind: 'idle' }
+  | { kind: 'busy' }
+  | { kind: 'ok'; devices: number; latencyMs?: number }
+  | { kind: 'fail'; code: string; step: 'health' | 'auth' }
+
+type ActiveSheet = null | 'connect' | 'deploy' | 'deploy-ssh' | 'cli' | 'local' | 'guide' | 'confirm-disconnect'
+type ConnectMethod = 'code' | 'manual'
 
 export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const t = useT()
   const hub = useHub()
-  const { toast } = useStore()
+  const bp = useBreakpoint()
+  const { lang, toast } = useStore()
+  const bridge = window.aaSetup
+  const desktop = Boolean(bridge)
+  const nativeMobile = isNativeApp() && !desktop
+  const phoneUi = bp === 'phone' || nativeMobile
+
+  const [sheet, setSheet] = useState<ActiveSheet>(null)
+  const [connectMethod, setConnectMethod] = useState<ConnectMethod>('code')
   const [joinCode, setJoinCode] = useState('')
   const joinCodeRef = useRef<HTMLTextAreaElement | null>(null)
-  const [joinName, setJoinName] = useState(() => (typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent) ? 'Mac' : ''))
-  const [joinBusy, setJoinBusy] = useState(false)
-  const [joinError, setJoinError] = useState('')
-  const [saveBusy, setSaveBusy] = useState(false)
-  const [manualError, setManualError] = useState('')
-
-  useEffect(() => {
-    const initial = consumePendingConnectCode()
-    if (initial) { setJoinCode(initial); setJoinError('') }
-    return subscribePendingConnectCode((next) => { setJoinCode(next); setJoinError('') })
-  }, [])
-
-  const pasteJoinCode = async () => {
-    try {
-      const text = await navigator.clipboard?.readText?.()
-      if (typeof text === 'string' && text.trim()) {
-        setJoinCode(text.trim())
-        setJoinError('')
-        return
-      }
-      toast(t('scan.pasteEmpty'))
-    } catch {
-      toast(t('scan.pasteDenied'))
-    }
-    joinCodeRef.current?.focus()
-  }
-
-  const [url, setUrl] = useState(hub?.url === '' ? '/' : hub?.url ?? '')
+  const [joinName, setJoinName] = useState(() => (typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent) && !/iPhone|iPad|iPod/i.test(navigator.userAgent) ? 'Mac' : ''))
+  const [url, setUrl] = useState('')
   const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
   const [token, setToken] = useState('')
+  const [pairingCode, setPairingCode] = useState('')
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
+
+  const [connectBusy, setConnectBusy] = useState(false)
+  const [connectError, setConnectError] = useState('')
+  const [disconnectBusy, setDisconnectBusy] = useState(false)
+  const [localBusy, setLocalBusy] = useState(false)
+  const [localError, setLocalError] = useState('')
+
   const [check, setCheck] = useState<CheckState>({ kind: 'idle' })
-  const [deployOpen, setDeployOpen] = useState(!hub)
-  const [manualOpen, setManualOpen] = useState(false)
   const [browserOpen, setBrowserOpen] = useState(false)
   const [browserStatus, setBrowserStatus] = useState<{ profileDir: string; cookies: { domain: string; count: number }[]; tabs: { tab: string; title: string; url: string }[] } | null>(null)
   const [browserBusy, setBrowserBusy] = useState(false)
   const [cookieJson, setCookieJson] = useState('')
+
   const [chiefModelState, setChiefModelState] = useState<{ configured: boolean; primaryModel: string | null; models?: string[]; chiefOnline: boolean } | null>(null)
   const [syncingChief, setSyncingChief] = useState(false)
   const [desktopModelReady, setDesktopModelReady] = useState(false)
   const [desktopModelCount, setDesktopModelCount] = useState(0)
-  const [manageQuickApiOpen, setManageQuickApiOpen] = useState(false)
-  const [manageAgentOpen, setManageAgentOpen] = useState(false)
-  const [manageEngine, setManageEngine] = useState<'api' | 'cli'>('api')
-  const [manageCliId, setManageCliId] = useState<'claude' | 'codex'>('claude')
-  const [localBusy, setLocalBusy] = useState(false)
+
+  const [quickApiOpen, setQuickApiOpen] = useState(false)
+  const [agentModalOpen, setAgentModalOpen] = useState(false)
+  const [agentModalMode, setAgentModalMode] = useState<BootstrapAgentMode>('manage-server')
+  const [agentEngine, setAgentEngine] = useState<'api' | 'cli'>('api')
+  const [agentCliId, setAgentCliId] = useState<'claude' | 'codex'>('claude')
+
   const abort = useRef<AbortController | null>(null)
 
+  // Deep-link / `?connect=` code opens the focused Connect overlay prefilled immediately.
   useEffect(() => {
-    setUrl(hub?.url === '' ? '/' : hub?.url ?? '')
-  }, [hub?.url])
+    const applyCode = (next: string) => {
+      setJoinCode(next)
+      setConnectMethod('code')
+      setConnectError('')
+      setSheet('connect')
+    }
+    const initial = consumePendingConnectCode()
+    if (initial) applyCode(initial)
+    return subscribePendingConnectCode(applyCode)
+  }, [])
 
   useEffect(() => {
-    if (!window.aaSetup) return
+    if (!hub) {
+      setPublicUrl(undefined)
+      setChiefModelState(null)
+      setBrowserStatus(null)
+      setBrowserOpen(false)
+    }
+  }, [hub])
+
+  useEffect(() => {
+    if (!bridge) return
     let alive = true
-    void window.aaSetup.status().then((r) => {
+    void bridge.status().then((r) => {
       if (!alive || !r.ok) return
-      setPublicUrl(r.value.serverUrl)
+      setPublicUrl(hub ? r.value.serverUrl : undefined)
       setDesktopModelReady(Boolean(r.value.model?.configured))
       setDesktopModelCount(Array.isArray(r.value.model?.models) && r.value.model.models.length ? r.value.model.models.length : (r.value.model?.configured ? 1 : 0))
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [hub?.url])
+  }, [bridge, hub?.url]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!hub) { setChiefModelState(null); return }
@@ -99,11 +151,53 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     return () => { alive = false }
   }, [hub?.url, hub?.token])
 
+  useEffect(() => () => abort.current?.abort(), [])
+
+  const loadBrowser = async () => {
+    try {
+      setBrowserStatus(await hubClient.get<{ profileDir: string; cookies: { domain: string; count: number }[]; tabs: { tab: string; title: string; url: string }[] }>('/api/v1/browser/status'))
+    } catch { setBrowserStatus(null) }
+  }
+  useEffect(() => { if (hub && browserOpen) void loadBrowser() }, [hub?.url, hub?.token, browserOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openConnectSheet = (method: ConnectMethod = 'code') => {
+    setConnectMethod(method)
+    setConnectError('')
+    setToken('')
+    setPairingCode('')
+    setAllowInsecureHttp(false)
+    setSheet('connect')
+  }
+
+  const launchBootstrapAgent = (mode: BootstrapAgentMode) => {
+    setAgentModalMode(mode)
+    setSheet(null)
+    if (!bridge?.bootstrapStart) {
+      setSheet('deploy-ssh')
+      return
+    }
+    if (desktopModelReady) {
+      setAgentEngine('api')
+      setAgentModalOpen(true)
+    } else {
+      setQuickApiOpen(true)
+    }
+  }
+
+  const formatErr = (e: unknown): { code: string; text: string } => {
+    const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
+    if (code === 'E_CONNECTION_CODE') return { code, text: t('first.join.invalid') }
+    if (code === 'E_LOOPBACK_URL') return { code, text: t('mobileSetup.errLoopback') }
+    if (code === 'E_MOBILE_HTTPS_REQUIRED') return { code, text: t('mobileSetup.errHttpsRequired') }
+    if (code === 'E_SECURE_STORAGE_UNAVAILABLE') return { code, text: t('first.error.keychain') }
+    return { code, text: errText(t, code) }
+  }
+
   const syncChiefModelNow = async () => {
-    if (!window.aaSetup?.syncModelToServer || syncingChief) return
+    if (!bridge?.syncModelToServer || syncingChief) return
     setSyncingChief(true)
     try {
-      const res = await setupValue(window.aaSetup.syncModelToServer())
+      const res = await setupValue(bridge.syncModelToServer())
       if (res.synced) {
         invalidateAllCatalogs()
         toast(t('live.server.chiefSyncedOk'), { tone: 'ok' })
@@ -123,49 +217,26 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   }
 
   const startLocalMode = async () => {
-    if (!window.aaSetup?.startLocal || localBusy) return
+    if (!bridge?.startLocal || localBusy) return
     setLocalBusy(true)
+    setLocalError('')
     try {
-      const started = await setupValue(window.aaSetup.startLocal())
+      const started = await setupValue(bridge.startLocal())
       const checked = await checkServer(started.hub)
       docSync.reset()
       setHub(checked.hub)
-      setUrl(checked.hub.url)
+      setPublicUrl(undefined)
+      setSheet(null)
       setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
       toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
-      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED')
-      toast(errText(t, code), { tone: 'danger' })
+      const err = formatErr(e)
+      setLocalError(err.text)
+      toast(err.text, { tone: 'danger' })
     } finally {
       setLocalBusy(false)
     }
   }
-
-  const openManageAgent = () => {
-    if (!window.aaSetup?.bootstrapStart) {
-      setDeployOpen(true)
-      return
-    }
-    if (desktopModelReady) {
-      setManageEngine('api')
-      setManageAgentOpen(true)
-    } else {
-      setManageQuickApiOpen(true)
-    }
-  }
-
-  const loadBrowser = async () => {
-    try {
-      setBrowserStatus(await hubClient.get<{ profileDir: string; cookies: { domain: string; count: number }[]; tabs: { tab: string; title: string; url: string }[] }>('/api/v1/browser/status'))
-    } catch { setBrowserStatus(null) }
-  }
-  useEffect(() => { if (hub && browserOpen) void loadBrowser() }, [hub?.url, hub?.token, browserOpen]) // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => abort.current?.abort(), [])
-
-  const normalized = normalizeHubUrl(url)
-  const urlBad = url.trim() !== '' && normalized === null
-  const effectiveToken = token || hub?.token || ''
-  const canAct = normalized !== null && url.trim() !== '' && !!effectiveToken
 
   const test = async (cfg: { url: string; token: string }) => {
     abort.current?.abort()
@@ -188,57 +259,97 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     }
   }
 
-  const save = async () => {
-    if (normalized === null || !effectiveToken || saveBusy) return
-    setManualError('')
-    setSaveBusy(true)
-    try {
-      const checked = await checkServer({ url: normalized, token: effectiveToken })
-      docSync.reset()
-      setHub(checked.hub)
-      setToken('')
-      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
-      toast(t('live.server.join.ok'), { tone: 'ok' })
-    } catch (e) {
-      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
-      const msg = errText(t, code)
-      setManualError(msg)
-      toast(msg, { tone: 'danger' })
-    } finally { setSaveBusy(false) }
-  }
-
-  const disconnect = () => {
+  const confirmDisconnect = async () => {
+    if (disconnectBusy) return
+    setDisconnectBusy(true)
     abort.current?.abort()
-    docSync.reset()
-    clearHub()
-    setToken('')
-    setUrl('')
-    setPublicUrl(undefined)
-    setDeployOpen(true)
-    setCheck({ kind: 'idle' })
-    setJoinError('')
-    setManualError('')
-    setBrowserStatus(null)
+    try {
+      if (bridge?.disconnect) {
+        await setupValue(bridge.disconnect())
+      }
+      docSync.reset()
+      clearHub()
+      invalidateAllCatalogs()
+      setToken('')
+      setPairingCode('')
+      setUrl('')
+      setPublicUrl(undefined)
+      setCheck({ kind: 'idle' })
+      setConnectError('')
+      setBrowserStatus(null)
+      setChiefModelState(null)
+      setSheet(null)
+      toast(t('live.server.disconnectedToast'))
+    } catch (e) {
+      toast(formatErr(e).text, { tone: 'danger' })
+    } finally {
+      setDisconnectBusy(false)
+    }
   }
 
-  const join = async () => {
-    setJoinError('')
-    const fallbackUrl = (url.trim() && url.trim() !== '/' ? url.trim() : '')
-      || (hub?.url && hub.url !== '/' ? hub.url : '')
-      || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
-      || undefined
-    const parsed = parseConnectionCode(joinCode, fallbackUrl)
+  const pasteJoinCode = async () => {
+    try {
+      const text = await navigator.clipboard?.readText?.()
+      if (typeof text === 'string' && text.trim()) {
+        setJoinCode(text.trim())
+        setConnectError('')
+        return
+      }
+      toast(t('scan.pasteEmpty'))
+    } catch {
+      toast(t('scan.pasteDenied'))
+    }
+    joinCodeRef.current?.focus()
+  }
+
+  const normalized = normalizeHubUrl(url)
+  const urlBad = url.trim() !== '' && normalized === null
+  const canConnectManual = normalized !== null && url.trim() !== '' && token.trim() !== ''
+  const canConnectCode = joinCode.trim() !== ''
+
+  const [lastErrorCode, setLastErrorCode] = useState('')
+
+  const connectWithCode = async (overrideCode?: string) => {
+    const raw = (overrideCode ?? joinCode).trim()
+    if (!raw || connectBusy) return
+    setConnectError('')
+    setLastErrorCode('')
+    const fallbackUrl = phoneUi
+      ? resolveMobileFallbackUrl({
+          url,
+          savedUrl: hub?.url,
+          isNative: nativeMobile,
+          origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+          protocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
+        })
+      : ((url.trim() && url.trim() !== '/' ? url.trim() : '')
+        || (hub?.url && hub.url !== '/' ? hub.url : '')
+        || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
+        || undefined)
+    const parsed = parseConnectionCode(raw, fallbackUrl)
     if (parsed === null) {
-      const msg = t('first.join.invalid')
-      setJoinError(msg)
-      toast(msg, { tone: 'danger' })
+      setLastErrorCode('E_CONNECTION_CODE')
+      setConnectError(t('first.join.invalid'))
       return
     }
-    setJoinBusy(true)
+    if (phoneUi) {
+      const mobileIssue = validateMobileTargetUrl(parsed.url, nativeMobile)
+      if (mobileIssue) {
+        setLastErrorCode(mobileIssue)
+        setConnectError(t(mobileIssue === 'E_LOOPBACK_URL' ? 'mobileSetup.errLoopback' : 'mobileSetup.errHttpsRequired'))
+        return
+      }
+    }
+    setConnectBusy(true)
     try {
-      let nextHub: { url: string; token: string }
-      if (window.aaSetup?.joinRemote) {
-        const r = await setupValue(window.aaSetup.joinRemote({ url: parsed.url, code: parsed.code, deviceName: joinName.trim() || undefined }))
+      let nextHub: HubConfig
+      if (bridge?.joinRemote) {
+        const r = await setupValue(bridge.joinRemote({
+          url: parsed.url,
+          code: parsed.code,
+          deviceName: joinName.trim() || undefined,
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+        }))
         nextHub = r.hub
       } else {
         const r = await exchangeConnectionCode(parsed, { deviceName: joinName.trim() || undefined, appVersion: '0.1.0' })
@@ -247,17 +358,70 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       const checked = await checkServer(nextHub)
       docSync.reset()
       setHub(checked.hub)
-      setUrl(checked.hub.url === '' ? '/' : checked.hub.url)
+      invalidateAllCatalogs()
+      if (!isLoopbackUrl(parsed.url)) setPublicUrl(parsed.url)
       setJoinCode('')
-      setJoinError('')
+      setConnectError('')
+      setLastErrorCode('')
+      setSheet(null)
       setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
       toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
-      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
-      const msg = errText(t, code)
-      setJoinError(msg)
-      toast(msg, { tone: 'danger' })
-    } finally { setJoinBusy(false) }
+      const err = formatErr(e)
+      setLastErrorCode(err.code)
+      setConnectError(err.text)
+      toast(err.text, { tone: 'danger' })
+    } finally {
+      setConnectBusy(false)
+    }
+  }
+
+  const connectManual = async () => {
+    if (normalized === null || !token.trim() || connectBusy) return
+    setConnectError('')
+    setLastErrorCode('')
+    if (phoneUi) {
+      const mobileIssue = validateMobileTargetUrl(normalized, nativeMobile)
+      if (mobileIssue) {
+        setLastErrorCode(mobileIssue)
+        setConnectError(t(mobileIssue === 'E_LOOPBACK_URL' ? 'mobileSetup.errLoopback' : 'mobileSetup.errHttpsRequired'))
+        return
+      }
+    }
+    setConnectBusy(true)
+    try {
+      let nextHub: HubConfig
+      if (bridge?.connectRemote) {
+        const r = await setupValue(bridge.connectRemote({
+          url: normalized,
+          clientToken: token.trim(),
+          ...(pairingCode.trim() ? { pairingCode: pairingCode.trim() } : {}),
+          ...(allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+        }))
+        nextHub = r.hub
+      } else {
+        nextHub = { url: normalized, token: token.trim() }
+      }
+      const checked = await checkServer(nextHub)
+      docSync.reset()
+      setHub(checked.hub)
+      invalidateAllCatalogs()
+      if (!isLoopbackUrl(normalized)) setPublicUrl(normalized)
+      setToken('')
+      setPairingCode('')
+      setConnectError('')
+      setLastErrorCode('')
+      setSheet(null)
+      setCheck({ kind: 'ok', devices: checked.devices, latencyMs: checked.latencyMs })
+      toast(t('live.server.join.ok'), { tone: 'ok' })
+    } catch (e) {
+      const err = formatErr(e)
+      setLastErrorCode(err.code)
+      setConnectError(err.text)
+      toast(err.text, { tone: 'danger' })
+    } finally {
+      setConnectBusy(false)
+    }
   }
 
   const importCookies = async () => {
@@ -273,6 +437,17 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     } catch (e) {
       toast(errText(t, isApiError(e) ? e.code : 'E_VALIDATION'), { tone: 'danger' })
     } finally { setBrowserBusy(false) }
+  }
+
+  const copyInstallCmd = async () => {
+    const ok = await copyText(INSTALL_ONE_LINER)
+    toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' })
+  }
+
+  const copyExternalPrompt = async () => {
+    const prompt = buildExternalAgentPrompt(lang, { host: '', user: 'root', port: '22', keyPath: '', domain: '' })
+    const ok = await copyText(prompt)
+    toast(t(ok ? 'serverSetup.agentHero.copiedPrompt' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' })
   }
 
   const hubDisplayUrl = hub ? (publicUrl || hub.url || window.location.origin) : ''
@@ -292,26 +467,23 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               ? <code className="settings-conn-url">{hubDisplayUrl}</code>
               : <p className="settings-hint">{t('live.server.offHint')}</p>}
           </div>
-          {hub ? (
+          {hub && (
             <div className="row gap-2 wrap">
-              {window.aaSetup && (
-                <Button size="sm" variant="primary" icon={AiMark} onClick={openManageAgent}>
+              {desktop && (
+                <Button size="sm" variant="primary" icon={AiMark} onClick={() => launchBootstrapAgent('manage-server')}>
                   {t('live.server.manageWithAgent')}
                 </Button>
               )}
               <Button size="sm" icon={RefreshCw} disabled={check.kind === 'busy'} onClick={() => void test(hub)}>
                 {check.kind === 'busy' ? t('live.server.testing') : t('live.server.test')}
               </Button>
-              <Button size="sm" variant="ghost" icon={Unplug} onClick={disconnect}>{t('live.server.disconnect')}</Button>
-            </div>
-          ) : window.aaSetup ? (
-            <div className="row gap-2 wrap">
-              <Button size="sm" variant="secondary" disabled={localBusy} onClick={() => void startLocalMode()}>
-                {localBusy ? t('first.busy') : t('first.server.start')}
+              <Button size="sm" variant="danger" icon={Unplug} disabled={disconnectBusy} onClick={() => setSheet('confirm-disconnect')}>
+                {t('live.server.disconnect')}
               </Button>
             </div>
-          ) : null}
+          )}
         </div>
+
         {hub && chiefModelState && (
           <div className="row between gap-2 wrap" style={{ alignItems: 'center', paddingTop: 6 }}>
             <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
@@ -328,7 +500,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                   : t('live.server.chiefModelMissing')}
               </span>
             </div>
-            {window.aaSetup?.syncModelToServer && desktopModelReady && (
+            {bridge?.syncModelToServer && desktopModelReady && (
               !chiefModelState.configured
               || !chiefModelState.chiefOnline
               || (desktopModelCount > 0 && (chiefModelState.models?.length ?? 0) !== desktopModelCount)
@@ -339,203 +511,592 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
             )}
           </div>
         )}
-        <QuickApiModal
-          open={manageQuickApiOpen}
-          onClose={() => setManageQuickApiOpen(false)}
-          onReadyApi={(info) => {
-            setDesktopModelReady(true)
-            setDesktopModelCount(info.models.length)
-            setManageQuickApiOpen(false)
-            setManageEngine('api')
-            setManageAgentOpen(true)
-          }}
-          onUseLocalCli={(cliId) => {
-            setManageQuickApiOpen(false)
-            setManageEngine('cli')
-            setManageCliId(cliId)
-            setManageAgentOpen(true)
-          }}
-        />
-        <SetupAgentModal
-          open={manageAgentOpen}
-          mode="manage-server"
-          engine={manageEngine}
-          cliId={manageCliId}
-          onClose={() => setManageAgentOpen(false)}
-          onConnected={(nextHub, _nextMode, remoteServerUrl) => {
-            setHub(nextHub)
-            if (remoteServerUrl && !isLoopbackUrl(remoteServerUrl)) {
-              setPublicUrl(remoteServerUrl)
-              setUrl(remoteServerUrl)
-            } else if (!isLoopbackUrl(nextHub.url)) {
-              setUrl(nextHub.url)
-            }
-            toast(t('live.server.join.ok'), { tone: 'ok' })
-          }}
-        />
+
         {check.kind !== 'idle' && (
           <div role="status" aria-live="polite" className={cx('settings-conn-check', check.kind === 'ok' && 'is-ok', check.kind === 'fail' && 'is-bad')}>
             {check.kind === 'busy' && t('live.server.testing')}
-            {check.kind === 'ok' && <><Check size={14} aria-hidden /><span>{check.latencyMs ? t('live.server.test.okLatency', { n: check.devices, ms: check.latencyMs }) : t('live.server.test.ok', { n: check.devices })}</span></>}
+            {check.kind === 'ok' && (
+              <>
+                <Check size={14} aria-hidden />
+                <span>{check.latencyMs ? t('live.server.test.okLatency', { n: check.devices, ms: check.latencyMs }) : t('live.server.test.ok', { n: check.devices })}</span>
+              </>
+            )}
             {check.kind === 'fail' && <span>{t(check.step === 'health' ? 'live.server.test.health' : 'live.server.test.auth')} — {errText(t, check.code)}</span>}
           </div>
         )}
         {hub && <p className="settings-hint">{t('live.server.note')}</p>}
       </div>
 
-      {/* 2. Agent-first server setup (visible everywhere: desktop chat + SSH auto-install, or live Chief / AI prompt handoff) */}
-      <div className="settings-collapse">
-        <button
-          type="button"
-          className="settings-collapse-head"
-          aria-expanded={deployOpen}
-          onClick={() => setDeployOpen((v) => !v)}
-        >
-          <span className="settings-panel-icon" aria-hidden><AiMark size={17} /></span>
-          <span className="grow stack gap-1">
-            <b>{t('live.server.agent.title')}</b>
-            <span className="settings-hint">{t('live.server.agent.hint')}</span>
-          </span>
-          <ChevronDown size={17} aria-hidden className={cx('settings-chev', deployOpen && 'is-open')} />
-        </button>
-        {deployOpen && (
-          <div className="settings-collapse-body">
-            <AgentSetupChat
-              go={go}
-              onConnected={(nextHub, verified) => {
-                setUrl(nextHub.url)
-                setCheck(verified ? { kind: 'ok', devices: verified.devices, latencyMs: verified.latencyMs } : { kind: 'idle' })
-                toast(t('live.server.join.ok'), { tone: 'ok' })
-              }}
-            />
-          </div>
-        )}
-      </div>
+      {/* 2. Disconnected: Clean 3-entry Scheme 1 launcher (Connect Existing first!) */}
+      {!hub ? (
+        <section className="settings-server-section stack gap-3" aria-label={t('live.server.chooseMethod')}>
+          <div className="eyebrow">{t('live.server.chooseMethod')}</div>
 
-      {/* 3. Connection code (for an already-deployed server or mobile/second computer) */}
-      <Card className="settings-card">
-        <div className="settings-panel">
-          <div className="settings-panel-head">
-            <span className="settings-panel-icon" aria-hidden><Link2 size={17} /></span>
-            <div className="grow stack gap-1">
-              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                <b>{t('live.server.join.title')}</b>
-              </div>
-              <p className="settings-hint">{t('live.server.join.hint')}</p>
-            </div>
-          </div>
-          <label className="agent-setup-field">
-            <span className="field-label">{t('first.join.label')}</span>
-            <AutoGrowTextarea
-              ref={joinCodeRef}
-              className="textarea"
-              minRows={2}
-              value={joinCode}
-              disabled={joinBusy}
-              placeholder={t('first.join.placeholder')}
-              onChange={(e) => { setJoinCode(e.target.value); setJoinError('') }}
-              aria-label={t('first.join.label')}
-              autoCapitalize="off" autoCorrect="off" spellCheck={false}
-            />
-          </label>
-          <label className="agent-setup-field">
-            <span className="field-label">{t('first.join.deviceName')}</span>
-            <input
-              className="input"
-              value={joinName}
-              disabled={joinBusy}
-              placeholder={t('first.join.deviceNamePh')}
-              aria-label={t('first.join.deviceName')}
-              onChange={(e) => setJoinName(e.target.value)}
-            />
-            <span className="settings-hint">{t('first.join.deviceNameHint')}</span>
-          </label>
-          {joinError !== '' && <p className="settings-err" role="alert">{joinError}</p>}
-          <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
-            <ScanCodeButton disabled={joinBusy} onResult={(v) => { setJoinCode(v); setJoinError('') }} onError={(msg) => setJoinError(msg)} />
-            <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={joinBusy} onClick={() => void pasteJoinCode()}>
-              {t('scan.paste')}
-            </Button>
-            <Button variant="primary" icon={Plug} disabled={joinBusy || joinCode.trim() === ''} onClick={() => void join()}>
-              {joinBusy ? t('first.busy') : t('live.server.join.button')}
-            </Button>
-          </div>
-          <ServerSetupGuide defaultTab="installed" tabs={['installed', 'credentials', 'ssh', 'prereqs']} />
-        </div>
-      </Card>
-
-      {/* 4. Secondary / Advanced: Manual URL + token */}
-      <div className="settings-collapse">
-        <button
-          type="button"
-          className="settings-collapse-head"
-          aria-expanded={manualOpen}
-          onClick={() => setManualOpen((v) => !v)}
-        >
-          <span className="settings-panel-icon" aria-hidden><Wrench size={17} /></span>
-          <span className="grow stack gap-1">
-            <b>{t('live.server.manual.title')}</b>
-            <span className="settings-hint">{t('live.server.lead')}</span>
-          </span>
-          <ChevronDown size={17} aria-hidden className={cx('settings-chev', manualOpen && 'is-open')} />
-        </button>
-        {manualOpen && (
-          <div className="settings-collapse-body stack gap-3">
-            <div>
-              <label className="field-label" htmlFor="hub-url">{t('live.server.url')}</label>
-              <input id="hub-url" className="input" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://hub.example.com" value={url} aria-invalid={urlBad} onChange={(e) => { setUrl(e.target.value); setManualError('') }} />
-              <div className="settings-hint">{urlBad ? t('live.server.url.bad') : t('live.server.url.hint')}</div>
-            </div>
-            <div>
-              <label className="field-label" htmlFor="hub-token">{t('live.server.token')}</label>
-              <input id="hub-token" className="input" type="password" autoComplete="off" spellCheck={false} value={token} placeholder={hub ? t('live.server.token.saved') : ''} onChange={(e) => { setToken(e.target.value); setManualError('') }} />
-              <div className="settings-hint">{t('live.server.token.hint')}</div>
-            </div>
-            {manualError !== '' && <p className="settings-err" role="alert">{manualError}</p>}
-            <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
-              <Button disabled={!canAct || saveBusy || check.kind === 'busy'} onClick={() => void test({ url: normalized ?? '', token: effectiveToken })}>{t('live.server.test')}</Button>
-              <Button variant="primary" disabled={!canAct || saveBusy} onClick={() => void save()}>{saveBusy ? t('first.busy') : t('live.server.save')}</Button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* 5. Secondary / Advanced: Server browser login state (only when connected) */}
-      {hub && (
-        <div className="settings-collapse">
           <button
             type="button"
-            className="settings-collapse-head"
-            aria-expanded={browserOpen}
-            onClick={() => setBrowserOpen((v) => !v)}
+            className="onb-option-card is-featured"
+            data-server-action="connect"
+            onClick={() => openConnectSheet('code')}
           >
-            <span className="settings-panel-icon" aria-hidden><Globe size={17} /></span>
-            <span className="grow stack gap-1">
-              <b>{t('live.server.browser.title')}</b>
-              <span className="settings-hint">{t('live.server.browser.hint')}</span>
+            <span className="onb-option-icon is-accent" aria-hidden>
+              {phoneUi ? <ScanLine size={18} /> : <Link2 size={18} />}
             </span>
-            <ChevronDown size={17} aria-hidden className={cx('settings-chev', browserOpen && 'is-open')} />
-          </button>
-          {browserOpen && (
-            <div className="settings-collapse-body stack gap-3">
-              {browserStatus === null ? <span className="settings-hint">{t('common.loading')}</span> : (
-                <div className="stack gap-1">
-                  <div className="settings-hint"><strong>{t('live.server.browser.domains')}</strong>：{browserStatus.cookies.length === 0 ? t('live.server.browser.none') : browserStatus.cookies.map((c) => `${c.domain} (${c.count})`).join(' · ')}</div>
-                  <div className="settings-hint"><strong>{t('live.server.browser.tabs')}</strong>：{browserStatus.tabs.length}</div>
-                </div>
-              )}
-              <label className="agent-setup-field">
-                <span className="field-label">{t('live.server.browser.import')}</span>
-                <AutoGrowTextarea className="textarea" minRows={3} value={cookieJson} placeholder={t('live.server.browser.importPh')} onChange={(e) => setCookieJson(e.target.value)} />
-              </label>
-              <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-                <Button variant="ghost" size="sm" onClick={() => void loadBrowser()}>{t('live.server.browser.refresh')}</Button>
-                <Button variant="primary" size="sm" disabled={browserBusy || cookieJson.trim() === ''} onClick={() => void importCookies()}>{t('live.server.browser.importBtn')}</Button>
+            <div className="stack gap-1 grow">
+              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                <strong>{t(phoneUi ? 'live.server.connectCard.phoneTitle' : 'live.server.connectCard.title')}</strong>
+                <Pill tone="accent">{t('live.server.mostCommon')}</Pill>
               </div>
+              <span className="settings-hint">{t(phoneUi ? 'live.server.connectCard.phoneSub' : 'live.server.connectCard.sub')}</span>
+            </div>
+            <ArrowRight size={16} className="faint" aria-hidden />
+          </button>
+
+          {!phoneUi && (
+            <button
+              type="button"
+              className="onb-option-card"
+              data-server-action="deploy"
+              onClick={() => setSheet('deploy')}
+            >
+              <span className="onb-option-icon" aria-hidden><ServerCog size={18} /></span>
+              <div className="stack gap-1 grow">
+                <strong>{t('live.server.deployCard.title')}</strong>
+                <span className="settings-hint">{t('live.server.deployCard.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {desktop && (
+            <button
+              type="button"
+              className="onb-option-card"
+              data-server-action="local"
+              onClick={() => { setLocalError(''); setSheet('local') }}
+            >
+              <span className="onb-option-icon" aria-hidden><Laptop size={18} /></span>
+              <div className="stack gap-1 grow">
+                <strong>{t('live.server.localCard.title')}</strong>
+                <span className="settings-hint">{t('live.server.localCard.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          <div className="settings-server-guide-row">
+            <Button variant="ghost" size="sm" icon={HelpCircle} onClick={() => setSheet('guide')}>
+              {t('live.server.guideLink')}
+            </Button>
+          </div>
+        </section>
+      ) : (
+        /* 2b. Connected: Calm atomic switch & optional deploy entries (no stacked setup forms!) */
+        <section className="settings-server-section stack gap-3" aria-label={t('live.server.manageSection')}>
+          <div className="eyebrow">{t('live.server.manageSection')}</div>
+
+          <button
+            type="button"
+            className="onb-option-card"
+            data-server-action="switch"
+            onClick={() => openConnectSheet('code')}
+          >
+            <span className="onb-option-icon" aria-hidden><ArrowLeftRight size={17} /></span>
+            <div className="stack gap-1 grow">
+              <strong>{t('live.server.switchCard.title')}</strong>
+              <span className="settings-hint">{t('live.server.switchCard.sub')}</span>
+            </div>
+            <ArrowRight size={16} className="faint" aria-hidden />
+          </button>
+
+          {!phoneUi && (
+            <button
+              type="button"
+              className="onb-option-card"
+              data-server-action="deploy"
+              onClick={() => setSheet('deploy')}
+            >
+              <span className="onb-option-icon" aria-hidden><ServerCog size={17} /></span>
+              <div className="stack gap-1 grow">
+                <strong>{t('live.server.deployCard.title')}</strong>
+                <span className="settings-hint">{t('live.server.deployCard.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {/* Secondary / Advanced: Server browser login state (only when connected) */}
+          <div className="settings-collapse">
+            <button
+              type="button"
+              className="settings-collapse-head"
+              aria-expanded={browserOpen}
+              onClick={() => setBrowserOpen((v) => !v)}
+            >
+              <span className="settings-panel-icon" aria-hidden><Globe size={17} /></span>
+              <span className="grow stack gap-1">
+                <b>{t('live.server.browser.title')}</b>
+                <span className="settings-hint">{t('live.server.browser.hint')}</span>
+              </span>
+              <ChevronDown size={17} aria-hidden className={cx('settings-chev', browserOpen && 'is-open')} />
+            </button>
+            {browserOpen && (
+              <div className="settings-collapse-body stack gap-3">
+                {browserStatus === null ? <span className="settings-hint">{t('common.loading')}</span> : (
+                  <div className="stack gap-1">
+                    <div className="settings-hint"><strong>{t('live.server.browser.domains')}</strong>：{browserStatus.cookies.length === 0 ? t('live.server.browser.none') : browserStatus.cookies.map((c) => `${c.domain} (${c.count})`).join(' · ')}</div>
+                    <div className="settings-hint"><strong>{t('live.server.browser.tabs')}</strong>：{browserStatus.tabs.length}</div>
+                  </div>
+                )}
+                <label className="agent-setup-field">
+                  <span className="field-label">{t('live.server.browser.import')}</span>
+                  <AutoGrowTextarea className="textarea" minRows={3} value={cookieJson} placeholder={t('live.server.browser.importPh')} onChange={(e) => setCookieJson(e.target.value)} />
+                </label>
+                <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+                  <Button variant="ghost" size="sm" onClick={() => void loadBrowser()}>{t('live.server.browser.refresh')}</Button>
+                  <Button variant="primary" size="sm" disabled={browserBusy || cookieJson.trim() === ''} onClick={() => void importCookies()}>{t('live.server.browser.importBtn')}</Button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="settings-server-guide-row">
+            <Button variant="ghost" size="sm" icon={HelpCircle} onClick={() => setSheet('guide')}>
+              {t('live.server.guideLink')}
+            </Button>
+          </div>
+        </section>
+      )}
+
+      {/* ================= OVERLAY 1: CONNECT EXISTING / SWITCH SERVER ================= */}
+      <Overlay
+        open={sheet === 'connect'}
+        onClose={() => { if (!connectBusy) setSheet(null) }}
+        title={t(hub ? 'live.server.switchCard.title' : 'live.server.connectCard.title')}
+      >
+        <div className="stack gap-3">
+          {hub && (
+            <div className="settings-switch-notice" role="status">
+              <Check size={14} aria-hidden />
+              <span>{t('live.server.switchNotice', { url: hubDisplayUrl })}</span>
             </div>
           )}
+
+          <div className="ssh-auth-tabs" role="tablist" aria-label={t('first.connect.methodLabel')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={connectMethod === 'code'}
+              className={cx('ssh-auth-tab', connectMethod === 'code' && 'is-on')}
+              onClick={() => { setConnectMethod('code'); setConnectError(''); setLastErrorCode('') }}
+            >
+              <Link2 size={13} aria-hidden />
+              <span>{t('first.connect.methodCode')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={connectMethod === 'manual'}
+              className={cx('ssh-auth-tab', connectMethod === 'manual' && 'is-on')}
+              onClick={() => { setConnectMethod('manual'); setConnectError(''); setLastErrorCode('') }}
+            >
+              <SlidersHorizontal size={13} aria-hidden />
+              <span>{t('first.connect.methodManual')}</span>
+            </button>
+          </div>
+
+          {connectMethod === 'code' ? (
+            <>
+              <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                <label className="field-label" htmlFor="server-join-code" style={{ margin: 0 }}>{t('first.join.label')}</label>
+                <div className="row gap-1">
+                  <ScanCodeButton
+                    disabled={connectBusy}
+                    onResult={(v) => { setJoinCode(v); setConnectError(''); setLastErrorCode('') }}
+                    onError={(msg) => setConnectError(msg)}
+                  />
+                  <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={connectBusy} onClick={() => void pasteJoinCode()}>
+                    {t('scan.paste')}
+                  </Button>
+                </div>
+              </div>
+              <AutoGrowTextarea
+                ref={joinCodeRef}
+                id="server-join-code"
+                className="textarea"
+                minRows={2}
+                value={joinCode}
+                disabled={connectBusy}
+                placeholder={t('first.join.placeholder')}
+                onChange={(e) => { setJoinCode(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                aria-label={t('first.join.label')}
+                autoCapitalize="off" autoCorrect="off" spellCheck={false}
+              />
+              <label className="agent-setup-field">
+                <span className="field-label">{t('first.join.deviceName')}</span>
+                <input
+                  className="input"
+                  value={joinName}
+                  disabled={connectBusy}
+                  placeholder={t('first.join.deviceNamePh')}
+                  aria-label={t('first.join.deviceName')}
+                  onChange={(e) => setJoinName(e.target.value)}
+                />
+                <span className="settings-hint">{t('first.join.deviceNameHint')}</span>
+              </label>
+            </>
+          ) : (
+            <div className="stack gap-3">
+              <div>
+                <label className="field-label" htmlFor="server-hub-url">{t('live.server.url')}</label>
+                <input
+                  id="server-hub-url"
+                  className="input"
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://hub.example.com"
+                  value={url}
+                  disabled={connectBusy}
+                  aria-invalid={urlBad}
+                  onChange={(e) => { setUrl(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                />
+                <div className="settings-hint">{urlBad ? t('live.server.url.bad') : t('live.server.url.hint')}</div>
+              </div>
+              <div>
+                <label className="field-label" htmlFor="server-hub-token">{t('live.server.token')}</label>
+                <input
+                  id="server-hub-token"
+                  className="input"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={token}
+                  disabled={connectBusy}
+                  placeholder={t('first.server.token')}
+                  onChange={(e) => { setToken(e.target.value); setConnectError(''); setLastErrorCode('') }}
+                />
+                <div className="settings-hint">{t('live.server.token.hint')}</div>
+              </div>
+              {desktop && (
+                <div>
+                  <label className="field-label" htmlFor="server-hub-pair">{t('first.server.code')}</label>
+                  <input
+                    id="server-hub-pair"
+                    className="input"
+                    type="password"
+                    autoComplete="off"
+                    value={pairingCode}
+                    disabled={connectBusy}
+                    onChange={(e) => setPairingCode(e.target.value)}
+                  />
+                  <div className="settings-hint">{t('first.server.codeHint')}</div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="onb-info-callout">
+            <Terminal size={14} aria-hidden />
+            <span className="settings-hint">{t('first.connect.codeCmdTip')}</span>
+          </div>
+
+          {desktop && (lastErrorCode === 'E_HTTPS_REQUIRED' || allowInsecureHttp) && (
+            <label className="server-confirm-check">
+              <input
+                type="checkbox"
+                checked={allowInsecureHttp}
+                onChange={(e) => setAllowInsecureHttp(e.target.checked)}
+              />
+              <span>{t('first.server.allowHttpConfirm')}</span>
+            </label>
+          )}
+
+          {connectError !== '' && <p className="settings-err" role="alert">{connectError}</p>}
+
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+            {!phoneUi ? (
+              <Button variant="ghost" size="sm" disabled={connectBusy} onClick={() => { setConnectError(''); setSheet('deploy') }}>
+                {t('first.connect.needDeploy')}
+              </Button>
+            ) : <span />}
+            <div className="row gap-2">
+              {connectMethod === 'manual' && (
+                <Button
+                  size="sm"
+                  disabled={!canConnectManual || connectBusy || check.kind === 'busy'}
+                  onClick={() => void test({ url: normalized ?? '', token: token.trim() })}
+                >
+                  {t('live.server.test')}
+                </Button>
+              )}
+              <Button
+                variant="primary"
+                icon={Plug}
+                disabled={connectBusy || (connectMethod === 'code' ? !canConnectCode : !canConnectManual)}
+                onClick={() => void (connectMethod === 'code' ? connectWithCode() : connectManual())}
+              >
+                {connectBusy ? t('first.busy') : t(hub ? 'live.server.switchBtn' : 'live.server.join.button')}
+              </Button>
+            </div>
+          </div>
         </div>
-      )}
+      </Overlay>
+
+      {/* ================= OVERLAY 2: DEPLOY 24/7 PERSONAL SERVER ================= */}
+      <Overlay open={sheet === 'deploy'} onClose={() => setSheet(null)} title={t('first.deploy.title')}>
+        <div className="stack gap-3">
+          <p className="settings-hint" style={{ margin: 0 }}>{t('first.deploy.lead')}</p>
+
+          {desktop && (
+            <button
+              type="button"
+              className="onb-option-card is-featured"
+              onClick={() => launchBootstrapAgent('install-remote')}
+            >
+              <span className="onb-option-icon is-accent" aria-hidden><MessageSquare size={18} /></span>
+              <div className="stack gap-1 grow">
+                <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                  <strong>{t('first.deploy.agent.title')}</strong>
+                  <Pill tone="accent">{t('live.server.recommended')}</Pill>
+                </div>
+                <span className="settings-hint">{t('first.deploy.agent.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          {desktop && (
+            <button
+              type="button"
+              className="onb-option-card"
+              onClick={() => setSheet('deploy-ssh')}
+            >
+              <span className="onb-option-icon" aria-hidden><ServerCog size={18} /></span>
+              <div className="stack gap-1 grow">
+                <strong>{t('first.deploy.ssh.title')}</strong>
+                <span className="settings-hint">{t('first.deploy.ssh.sub')}</span>
+              </div>
+              <ArrowRight size={16} className="faint" aria-hidden />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="onb-option-card"
+            onClick={() => setSheet('cli')}
+          >
+            <span className="onb-option-icon" aria-hidden><Terminal size={18} /></span>
+            <div className="stack gap-1 grow">
+              <strong>{t('first.deploy.cli.title')}</strong>
+              <span className="settings-hint">{t('first.deploy.cli.sub')}</span>
+            </div>
+            <ArrowRight size={16} className="faint" aria-hidden />
+          </button>
+
+          <p className="settings-hint" style={{ margin: '4px 0 0' }}>{t('first.deploy.compatNote')}</p>
+        </div>
+      </Overlay>
+
+      {/* ================= OVERLAY 3: GUIDED STEP-BY-STEP SSH INSTALLER ================= */}
+      <Overlay
+        open={sheet === 'deploy-ssh'}
+        onClose={() => setSheet(null)}
+        title={t('first.deploy.ssh.title')}
+        wide
+        headerActions={(
+          <Button size="sm" variant="ghost" icon={ArrowLeft} onClick={() => setSheet('deploy')}>
+            {t('onboarding.back')}
+          </Button>
+        )}
+      >
+        <AgentSetupChat
+          view="ssh"
+          go={go}
+          onConnected={(nextHub, verified) => {
+            docSync.reset()
+            setHub(nextHub)
+            invalidateAllCatalogs()
+            if (!isLoopbackUrl(nextHub.url)) setPublicUrl(nextHub.url)
+            setCheck(verified ? { kind: 'ok', devices: verified.devices, latencyMs: verified.latencyMs } : { kind: 'idle' })
+            setSheet(null)
+            toast(t('live.server.join.ok'), { tone: 'ok' })
+          }}
+        />
+      </Overlay>
+
+      {/* ================= OVERLAY 4: CLI ONE-LINER & EXTERNAL AGENT ================= */}
+      <Overlay open={sheet === 'cli'} onClose={() => setSheet(null)} title={t('first.cliSheet.title')}>
+        <div className="stack gap-4">
+          <div className="stack gap-2">
+            <span className="onb-sec-label">{t('first.cliSheet.oneLinerLabel')}</span>
+            <p className="settings-hint" style={{ margin: 0 }}>{t('first.cliSheet.oneLinerSub')}</p>
+            <div className="onb-cmd-box">
+              <code>{INSTALL_ONE_LINER}</code>
+              <Button size="sm" variant="secondary" icon={Copy} onClick={() => void copyInstallCmd()}>
+                {t('common.copy')}
+              </Button>
+            </div>
+          </div>
+
+          <div className="stack gap-2">
+            <span className="onb-sec-label">{t('first.cliSheet.externalAgentLabel')}</span>
+            <p className="settings-hint" style={{ margin: 0 }}>{t('first.cliSheet.externalAgentSub')}</p>
+            <div>
+              <Button size="sm" variant="secondary" icon={Copy} onClick={() => void copyExternalPrompt()}>
+                {t('serverSetup.agentHero.copyPrompt')}
+              </Button>
+            </div>
+          </div>
+
+          <div className="onb-info-callout">
+            <Info size={15} aria-hidden />
+            <div className="stack gap-1">
+              <strong>{t('first.cliSheet.codeTipTitle')}</strong>
+              <span className="settings-hint">{t('first.cliSheet.codeTipBody')}</span>
+            </div>
+          </div>
+
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+            <Button variant="ghost" icon={ArrowLeft} onClick={() => setSheet('deploy')}>
+              {t('first.cliSheet.otherMethods')}
+            </Button>
+            <Button variant="primary" icon={Link2} onClick={() => openConnectSheet('code')}>
+              {t('first.cliSheet.goConnect')}
+            </Button>
+          </div>
+        </div>
+      </Overlay>
+
+      {/* ================= OVERLAY 5: LOCAL EDITION (HONEST DISCLOSURE) ================= */}
+      <Overlay open={sheet === 'local'} onClose={() => { if (!localBusy) setSheet(null) }} title={t('first.localSheet.title')}>
+        <div className="stack gap-4">
+          <p className="settings-hint" style={{ margin: 0 }}>{t('first.localSheet.lead')}</p>
+
+          <ul className="onb-disclosure-list">
+            <li>
+              <span className="onb-disclosure-icon is-ok" aria-hidden><Laptop size={15} /></span>
+              <div className="stack">
+                <strong>{t('first.localSheet.point1Title')}</strong>
+                <span className="settings-hint">{t('first.localSheet.point1Body')}</span>
+              </div>
+            </li>
+            <li>
+              <span className="onb-disclosure-icon is-warn" aria-hidden><WifiOff size={15} /></span>
+              <div className="stack">
+                <strong>{t('first.localSheet.point2Title')}</strong>
+                <span className="settings-hint">{t('first.localSheet.point2Body')}</span>
+              </div>
+            </li>
+            <li>
+              <span className="onb-disclosure-icon is-warn" aria-hidden><Power size={15} /></span>
+              <div className="stack">
+                <strong>{t('first.localSheet.point3Title')}</strong>
+                <span className="settings-hint">{t('first.localSheet.point3Body')}</span>
+              </div>
+            </li>
+          </ul>
+
+          {localError !== '' && <p className="settings-err" role="alert">{localError}</p>}
+
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+            <Button
+              variant="secondary"
+              icon={AiMark}
+              disabled={localBusy}
+              onClick={() => launchBootstrapAgent('setup-local')}
+            >
+              {t('first.local.agentBtn')}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={localBusy}
+              onClick={() => void startLocalMode()}
+            >
+              {localBusy ? t('first.busy') : t('first.localSheet.startBtn')}
+            </Button>
+          </div>
+        </div>
+      </Overlay>
+
+      {/* ================= OVERLAY 6: SINGLE UNIFIED SETUP GUIDE ================= */}
+      <Overlay open={sheet === 'guide'} onClose={() => setSheet(null)} title={t('serverGuide.title')} wide>
+        <ServerSetupGuide defaultOpen defaultTab="installed" />
+      </Overlay>
+
+      {/* ================= OVERLAY 7: DISCONNECT CONFIRMATION ================= */}
+      <Overlay
+        open={sheet === 'confirm-disconnect'}
+        onClose={() => { if (!disconnectBusy) setSheet(null) }}
+        title={t('live.server.disconnectConfirm.title')}
+        compact
+      >
+        <div className="stack gap-4">
+          <p className="confirm-body" style={{ margin: 0 }}>
+            {t('live.server.disconnectConfirm.body', { url: hubDisplayUrl })}
+          </p>
+          <div className="onb-info-callout">
+            <ArrowLeftRight size={14} aria-hidden />
+            <span className="settings-hint">{t('live.server.disconnectConfirm.switchTip')}</span>
+          </div>
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={disconnectBusy}
+              onClick={() => openConnectSheet('code')}
+            >
+              {t('live.server.switchCard.title')}
+            </Button>
+            <div className="row gap-2">
+              <Button variant="ghost" disabled={disconnectBusy} onClick={() => setSheet(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button variant="danger" icon={Unplug} disabled={disconnectBusy} onClick={() => void confirmDisconnect()}>
+                {disconnectBusy ? t('live.server.disconnecting') : t('live.server.disconnectConfirm.ok')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </Overlay>
+
+      {/* ================= DESKTOP BOOTSTRAP SETUP AGENT MODALS ================= */}
+      <QuickApiModal
+        open={quickApiOpen}
+        onClose={() => setQuickApiOpen(false)}
+        onReadyApi={(info) => {
+          setDesktopModelReady(true)
+          setDesktopModelCount(info.models.length)
+          setQuickApiOpen(false)
+          setAgentEngine('api')
+          setAgentModalOpen(true)
+        }}
+        onUseLocalCli={(cliId) => {
+          setQuickApiOpen(false)
+          setAgentEngine('cli')
+          setAgentCliId(cliId)
+          setAgentModalOpen(true)
+        }}
+      />
+      <SetupAgentModal
+        open={agentModalOpen}
+        mode={agentModalMode}
+        engine={agentEngine}
+        cliId={agentCliId}
+        onClose={() => setAgentModalOpen(false)}
+        onConnected={(nextHub, _nextMode, remoteServerUrl) => {
+          docSync.reset()
+          setHub(nextHub)
+          invalidateAllCatalogs()
+          if (remoteServerUrl && !isLoopbackUrl(remoteServerUrl)) {
+            setPublicUrl(remoteServerUrl)
+          } else if (!isLoopbackUrl(nextHub.url)) {
+            setPublicUrl(nextHub.url)
+          } else {
+            setPublicUrl(undefined)
+          }
+          toast(t('live.server.join.ok'), { tone: 'ok' })
+        }}
+      />
     </div>
   )
 }

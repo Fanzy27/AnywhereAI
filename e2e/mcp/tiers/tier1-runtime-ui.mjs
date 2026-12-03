@@ -877,7 +877,7 @@ export function registerTests(suite) {
       const agentsRes = await env.http.get('/api/v1/agents')
       assert.equal(agentsRes.status, 200)
       const monitorAgent = (agentsRes.json.agents ?? []).find(
-        (a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'),
+        (a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'),
       )
       assert.ok(monitorAgent, 'Expected 监控员 agent to be provisioned when AA_MONITOR_BOT=1')
 
@@ -938,7 +938,7 @@ export function registerTests(suite) {
       const agentsRes = await env.http.get('/api/v1/agents')
       assert.equal(agentsRes.status, 200)
       const reporterAgent = (agentsRes.json.agents ?? []).find(
-        (a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'),
+        (a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'),
       )
       assert.ok(reporterAgent, 'Expected 报告员 agent to be provisioned when AA_REPORTER_BOT=1')
 
@@ -996,7 +996,7 @@ export function registerTests(suite) {
       const agentsRes = await env.http.get('/api/v1/agents')
       assert.equal(agentsRes.status, 200)
       const monitorAgent = (agentsRes.json.agents ?? []).find(
-        (a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'),
+        (a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'),
       )
       assert.ok(monitorAgent, 'Expected 监控员 agent to be provisioned when AA_MONITOR_BOT=1')
 
@@ -1109,7 +1109,7 @@ export function registerTests(suite) {
       const agentsRes = await env.http.get('/api/v1/agents')
       assert.equal(agentsRes.status, 200)
       const reporterAgent = (agentsRes.json.agents ?? []).find(
-        (a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'),
+        (a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'),
       )
       assert.ok(reporterAgent, 'Expected 报告员 agent to be provisioned when AA_REPORTER_BOT=1')
 
@@ -1984,7 +1984,7 @@ export function registerTests(suite) {
         await page.getByText('User Helper Bot').first().waitFor({ state: 'visible', timeout: 10_000 })
         await page.getByText(/Anywhere|chief/i).first().waitFor({ state: 'visible', timeout: 10_000 })
         assert.equal(
-          await page.locator('.mcp-bind-list').getByText(/监控员|报告员|ag_monitor|ag_reporter/).count(),
+          await page.locator('.mcp-bind-list').getByText(/信息源Bot|简报Bot|监控员|报告员|ag_monitor|ag_reporter/).count(),
           0,
           'Built-in workers must NEVER appear in MCP Binding Matrix (zh)',
         )
@@ -2018,7 +2018,7 @@ export function registerTests(suite) {
         await openServerDetail(enWrap.page, 'Isolation UI Server')
         await enWrap.page.getByText('User Helper Bot').first().waitFor({ state: 'visible', timeout: 10_000 })
         assert.equal(
-          await enWrap.page.locator('.mcp-bind-list').getByText(/监控员|报告员|ag_monitor|ag_reporter/).count(),
+          await enWrap.page.locator('.mcp-bind-list').getByText(/信息源Bot|简报Bot|监控员|报告员|ag_monitor|ag_reporter/).count(),
           0,
           'Built-in workers must NEVER appear in MCP Binding Matrix (en)',
         )

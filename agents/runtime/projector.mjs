@@ -266,9 +266,10 @@ export class DshProjector {
       const message = d.message ?? d
       const source = message.source?.kind
       const anywhereKind = typeof message.source?.anywhereKind === 'string' ? message.source.anywhereKind : undefined
-      // Hidden Anywhere context/digest injections (even when carried as `source.kind === 'bot'` for ds-bot part-switch safety)
+      // Hidden Anywhere context/digest/kickoff/update/handoff injections (even when carried as `source.kind === 'bot'` for ds-bot part-switch safety)
       // must never appear as user prompts in the transcript.
-      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-time') return
+      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-time' || anywhereKind === 'anywhere-bot-kickoff' || anywhereKind === 'anywhere-bot-update') return
+      if (source === 'bot' && (message.source?.role === 'kickoff' || message.source?.role === 'update' || message.source?.role === 'handoff' || message.source?.handoff === true)) return
       // Board/time/guide injections are context, never another human prompt.
       if (source !== undefined && source !== 'user' && source !== 'anywhere-event' && source !== 'user-question-reply' && source !== 'bot' && source !== 'agent-message' && source !== 'subagent-settled') return
       const rawInput = textOf(message.content)

@@ -11,9 +11,12 @@ import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 const BOT_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
 
 /**
- * `true` for the built-in monitor bot (`监控员`), whether matched by `/api/v1/monitor`'s raw `agentId`
+ * `true` for the built-in monitor bot (`信息源Bot`, legacy `监控员`), whether matched by `/api/v1/monitor`'s raw `agentId`
  * (against both UI-prefixed `dev:bot` and raw `bot` ids) or by its reserved `server-bot` name before `/monitor` resolves.
  */
+const MONITOR_BOT_NAMES = new Set(['信息源bot', '监控员'])
+const REPORTER_BOT_NAMES = new Set(['简报bot', '报告员'])
+
 export function isMonitorAgent(
   agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
   monitorAgentId?: string | null,
@@ -22,17 +25,19 @@ export function isMonitorAgent(
     const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
     if (agent.id === monitorAgentId || raw === monitorAgentId) return true
   }
-  return agent.kind === 'server-bot' && agent.name === '监控员'
+  const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+  if (agent.id === 'ag_monitor' || raw === 'ag_monitor') return true
+  return agent.kind === 'server-bot' && MONITOR_BOT_NAMES.has((agent.name ?? '').trim().toLowerCase())
 }
 
-/** `true` for the built-in periodic report worker bot (`报告员`), never shown as a main-chat agent or deletable. */
+/** `true` for the built-in periodic report worker bot (`简报Bot`, legacy `报告员`), never shown as a main-chat agent or deletable. */
 export function isReporterAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>): boolean {
   const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
   if (agent.id === 'ag_reporter' || raw === 'ag_reporter') return true
-  return agent.kind === 'server-bot' && agent.name === '报告员'
+  return agent.kind === 'server-bot' && REPORTER_BOT_NAMES.has((agent.name ?? '').trim().toLowerCase())
 }
 
-/** `true` for any built-in background worker bot (`监控员` / `报告员`) excluded from main chat & deletion. */
+/** `true` for any built-in background worker bot (`信息源Bot` / `简报Bot`) excluded from main chat & deletion. */
 export function isBuiltinWorkerBot(
   agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
   monitorAgentId?: string | null,

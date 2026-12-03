@@ -11,7 +11,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from './store'
-import { hubClient, hubKey, useHub, useLiveMode } from './api'
+import { hubClient, hubKey, useDemoMode, useHub, useLiveMode } from './api'
 import { compressImageIfNeeded, uploadAttachment } from './api/attachments'
 import { useLiveInbox } from './api/inbox'
 import { newAnswerKey, submitAnswer, type AnswerPayload } from './api/answers'
@@ -47,13 +47,13 @@ function buildDemoAnywhereReply(
   const hasFile = atts.some((a) => a.kind === 'file')
   if (hasImg) {
     return lang === 'zh'
-      ? `已收到截图 / 图片（${atts.map((a) => a.name).join('、')}）。当前为离线演示模式；连接 Hub 后我可以直接读取画面内容帮你定位问题、提取文字或生成待办。`
-      : `Received your image (${atts.map((a) => a.name).join(', ')}). Connect a Hub to let Anywhere analyze screenshots directly and take action.`
+      ? `已收到截图 / 图片（${atts.map((a) => a.name).join('、')}）。当前为离线演示模式；连接服务器后我可以直接读取画面内容帮你定位问题、提取文字或生成待办。`
+      : `Received your image (${atts.map((a) => a.name).join(', ')}). Connect a server to let Anywhere analyze screenshots directly and take action.`
   }
   if (hasFile) {
     return lang === 'zh'
-      ? `已收到文件「${atts[0]?.name}」。离线演示模式下已暂存请求；连接 Hub 后我可以直接通读文档、提炼要点并同步到待办。`
-      : `Received file "${atts[0]?.name}". Connect a Hub so Anywhere can read and summarize it directly.`
+      ? `已收到文件「${atts[0]?.name}」。离线演示模式下已暂存请求；连接服务器后我可以直接通读文档、提炼要点并同步到待办。`
+      : `Received file "${atts[0]?.name}". Connect a server so Anywhere can read and summarize it directly.`
   }
   if (/待办|日程|安排|todo|schedule/i.test(text)) {
     return lang === 'zh'
@@ -69,6 +69,7 @@ export function useDesktopPetSync(): void {
   const bridge = electronPet()
   const hub = useHub()
   const live = useLiveMode()
+  const demo = useDemoMode()
   const store = useStore()
   const liveInbox = useLiveInbox()
   const serverReminders = useServerReminders()
@@ -94,6 +95,7 @@ export function useDesktopPetSync(): void {
   const latestRef = useRef({
     store,
     live,
+    demo,
     hk,
     superAgent,
     chiefSessionId,
@@ -106,6 +108,7 @@ export function useDesktopPetSync(): void {
   latestRef.current = {
     store,
     live,
+    demo,
     hk,
     superAgent,
     chiefSessionId,
@@ -218,7 +221,7 @@ export function useDesktopPetSync(): void {
         })
         chiefMessages = [...base, ...pendingOpt].slice(-10)
       } else {
-        chiefMessages = cur.demoMsgs.slice(-10)
+        chiefMessages = cur.demo ? cur.demoMsgs.slice(-10) : []
       }
 
       const snapshot = buildDesktopPetSnapshot({
@@ -280,6 +283,15 @@ export function useDesktopPetSync(): void {
         })
       }
 
+      if (!cur.live && !cur.demo && (action.type === 'toggleTodo' || action.type === 'addTodo' || action.type === 'quickCapture')) {
+        reply(false, {
+          message: cur.store.lang === 'zh'
+            ? '尚未连接服务器，请先在主窗口连接服务器。'
+            : 'Not connected to a server yet.',
+        })
+        return
+      }
+
       if (action.type === 'toggleTodo') {
         cur.store.toggleTodo(action.id)
         reply(true, { celebrate: true })
@@ -310,6 +322,14 @@ export function useDesktopPetSync(): void {
 
         // Demo mode: interactive local Anywhere reply (NO notification popup on reply!)
         if (!cur.live) {
+          if (!cur.demo) {
+            reply(false, {
+              message: cur.store.lang === 'zh'
+                ? '尚未连接服务器，请先在主窗口「设置 › 服务器」连接服务器。'
+                : 'Not connected to a server. Connect one in Settings › Server first.',
+            })
+            return
+          }
           const now = Date.now()
           const userMsg: PetChatMessage = {
             id: `demo_u_${now}`,

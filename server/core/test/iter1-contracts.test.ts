@@ -194,7 +194,7 @@ test('Contract C: GET /api/v1/extraction/inbox includes needs_review task candid
   assert.equal(retryRes.body.candidate.decisionReason, undefined)
 
   await waitFor(async () => {
-    const wakes = (await env.db.query<{ kind: string; status: string }>(`SELECT kind, status FROM chief_wakes WHERE dedupe_key=$1`, [`task_candidate:${taskCand.id}`])).rows
+    const wakes = (await env.db.query<{ kind: string; status: string }>(`SELECT kind, status FROM chief_wakes WHERE dedupe_key LIKE $1`, [`task_candidate:${taskCand.id}:retry:%`])).rows
     return wakes.some((w) => w.kind === 'task_candidate' && w.status === 'pending')
   }, 3000)
 

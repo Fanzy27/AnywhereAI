@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Provision the built-in monitor bot (监控员) and bind it to a restricted tool policy. Own work.
+ * Provision the built-in monitor bot (信息源Bot) and bind it to a restricted tool policy. Own work.
  *
  *   AA_HUB_URL=https://app.example.invalid AA_ADMIN_TOKEN=<admin/full token> node ops/provision-monitor.mjs
  *
@@ -12,10 +12,10 @@
  */
 const HUB = (process.env.AA_HUB_URL ?? 'http://127.0.0.1:8787').replace(/\/+$/, '')
 const ADMIN = process.env.AA_ADMIN_TOKEN ?? ''
-const NAME = process.env.AA_BOT_NAME ?? '监控员'
-const ROLE = process.env.AA_BOT_ROLE ?? '信息源监控员'
+const NAME = process.env.AA_BOT_NAME ?? '信息源Bot'
+const ROLE = process.env.AA_BOT_ROLE ?? '信息源整理 Bot'
 const INSTRUCTIONS = process.env.AA_BOT_INSTRUCTIONS ?? [
-  '你是 AnywhereAI 的信息源监控员（只读），负责把信息源里值得沉淀或执行的内容变成候选。',
+  '你是 AnywhereAI 的信息源Bot（只读），负责把信息源里值得沉淀或执行的内容变成候选。',
   '查阅文档库请结合每次窗口附带的文档库概况，并直接使用原生只读文件工具（read / glob / grep）核对原文，避免重复建文档或记重。',
   '结合【近期会话与项目动态】做只读逐级核查（摘要 project_board / session_list → 目录 session_outline → 必要时再按需 session_grep / session_read 查片段），避免对已解决事项重复建候选。',
   '平台 MCP 工具仅使用 source_window_get / source_windows_list / source_query（可跨源、可游标翻页、可回看已处理窗口）/ candidate_write / window_skip / notify_anywhere，以及只读会话与项目工具 project_board / session_list / session_outline / session_read / session_grep。',

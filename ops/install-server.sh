@@ -826,6 +826,28 @@ install_native_addon_isolated() {
     mkdir -p "$(dirname "$dest_nm/$pkg_name")"
     rm -rf "$dest_nm/$pkg_name"
     cp -a "$tmp_nb/node_modules/$pkg_name" "$dest_nm/$pkg_name"
+    # Copy any missing transitive dependencies from isolated staging without overwriting existing packages.
+    local dep_entry dep_base scope_entry scope_base
+    for dep_entry in "$tmp_nb/node_modules"/*; do
+      [ -e "$dep_entry" ] || continue
+      dep_base=$(basename "$dep_entry")
+      [ "$dep_base" = ".bin" ] || [ "$dep_base" = ".package-lock.json" ] && continue
+      if [[ "$dep_base" == @* ]]; then
+        for scope_entry in "$dep_entry"/*; do
+          [ -e "$scope_entry" ] || continue
+          scope_base=$(basename "$scope_entry")
+          case "${dep_base}/${scope_base}" in
+            @deepseek-ai/libreoffice-kit-*) continue ;;
+          esac
+          if [ ! -e "$dest_nm/$dep_base/$scope_base" ]; then
+            mkdir -p "$dest_nm/$dep_base"
+            cp -a "$scope_entry" "$dest_nm/$dep_base/$scope_base"
+          fi
+        done
+      elif [ ! -e "$dest_nm/$dep_base" ]; then
+        cp -a "$dep_entry" "$dest_nm/$dep_base"
+      fi
+    done
     rm -rf "$tmp_nb"
     return 0
   fi
@@ -842,9 +864,33 @@ ensure_chief_native_bindings() {
   local bin_path
   for bin_path in \
     "$nm_dir/@vscode/ripgrep-linux-${ARCH}/bin/rg" \
+    "$nm_dir/@deepseek-ai/node-addon-system-linux-${ARCH}/bin/landlock-run" \
     "$nm_dir/node-pty/prebuilds/linux-${ARCH}/spawn-helper" \
     "$nm_dir/@deepseek-ai/dsh-subprocess-local/node_modules/node-pty/prebuilds/linux-${ARCH}/spawn-helper"; do
     [ -f "$bin_path" ] && chmod 0755 "$bin_path" 2>/dev/null || true
+  done
+
+  # Verify & self-heal required Chief DSH JS packages (protects against older tarballs pruned by earlier bundlers)
+  local js_checks=(
+    "@deepseek-ai/dsh-win32-process|0.2.2-rc.1"
+    "@deepseek-ai/dsh-sandbox-windows-acl|0.2.2-rc.1"
+    "@deepseek-ai/dsh-client-store|0.2.2-rc.1"
+    "immer|10.1.1"
+    "zustand|4.5.7"
+    "@deepseek-ai/libreoffice-kit|0.1.5"
+    "@xmldom/xmldom|0.9.12"
+  )
+  local js_entry js_pkg js_ver js_spec
+  for js_entry in "${js_checks[@]}"; do
+    IFS='|' read -r js_pkg js_ver <<< "$js_entry"
+    [ -f "$nm_dir/$js_pkg/package.json" ] && continue
+    js_spec="${js_pkg}@${js_ver}"
+    say "Chief runtime package ${js_pkg} missing from bundle; auto-installing ${js_spec} in isolated staging..."
+    if install_native_addon_isolated "$js_spec" "$js_pkg" "$nm_dir" && [ -f "$nm_dir/$js_pkg/package.json" ]; then
+      say "installed missing Chief runtime package: ${js_spec}"
+    else
+      die "Chief runtime package ${js_spec} is missing and could not be installed automatically. Upgrade to a fixed AnywhereAI server release."
+    fi
   done
 
   # Verify & self-heal platform-specific native optionalDependencies (protects against older tarballs or musl hosts)
@@ -1311,6 +1357,36 @@ CUNIT
   else
     install_supervisor_scripts
   fi
+  run_chief_preflight() {
+    local preflight_script=""
+    if [ -f "$CHIEF_WORKDIR/packages/agents/runtime/preflight.mjs" ]; then
+      preflight_script="$CHIEF_WORKDIR/packages/agents/runtime/preflight.mjs"
+    elif [ -f "$CHIEF_WORKDIR/runtime/preflight.mjs" ]; then
+      preflight_script="$CHIEF_WORKDIR/runtime/preflight.mjs"
+    else
+      return 0
+    fi
+    say "running Chief DSH runtime preflight (verifying all Cordis plugins & ds-bot initialize cleanly)..."
+    local uid gid preflight_out preflight_rc=0
+    uid=$(id -u "$CHIEF_USER" 2>/dev/null || true)
+    gid=$(id -g "$CHIEF_USER" 2>/dev/null || true)
+    if [ -n "$uid" ] && [ -n "$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$uid" --regid="$gid" --init-groups true >/dev/null 2>&1; then
+      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    elif command -v runuser >/dev/null 2>&1; then
+      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" runuser -u "$CHIEF_USER" -- "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    elif command -v su >/dev/null 2>&1; then
+      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" su -s /bin/sh "$CHIEF_USER" -c 'exec "$@"' -- sh "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    else
+      preflight_out=$(cd "$CHIEF_WORKDIR" && AA_DSH_INSTALL_ANCHOR="$CHIEF_WORKDIR/package.json" "$NODE_BIN" --expose-internals "$preflight_script" 2>&1) || preflight_rc=$?
+    fi
+    if [ "$preflight_rc" != 0 ]; then
+      printf '%s\n' "$preflight_out" >&2
+      die "Chief DSH runtime preflight failed (exit $preflight_rc); refusing to mark server installation as succeeded."
+    fi
+    say "Chief DSH runtime preflight passed: $(printf '%s' "$preflight_out" | tail -n 1)"
+  }
+
+  run_chief_preflight
   rm -f "$CHIEF_STATUS_FILE"
   svc_restart anywhereai-chief
   say "verifying Chief (7x24 Super Agent) startup health..."

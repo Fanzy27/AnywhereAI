@@ -1,12 +1,13 @@
 /** Settings → Home: the home page is read-only; customizing it is a settings matter (ask the agent, or edit the source document). */
 import { useMemo, useState } from 'react'
-import { BookOpen, FolderPlus, Package, RotateCcw, Shuffle } from 'lucide-react'
+import { BookOpen, FolderPlus, LayoutDashboard, Package, RotateCcw, Shuffle } from 'lucide-react'
 import { FileText, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Check_, Overlay, Pill, SectionHeader, SelectField } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { useLiveMode } from '../../lib/api/hub'
+import { useDemoMode, useLiveMode } from '../../lib/api/hub'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { hubClient } from '../../lib/api'
 import { docSync } from '../../features/live/docSync'
 import { applyLiveResetPlan } from '../../lib/setupDocs'
@@ -52,6 +53,7 @@ interface Pending { kind: 'switch' | 'home' | 'guides' | 'missing'; pack: PackId
 export function Home({ go }: { go: PageProps['go'] }) {
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
+  const demo = useDemoMode()
   const { documentBodies, putDocumentBody, toast } = useStore()
   const prefs = usePrefs()
   const source = documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)
@@ -62,10 +64,22 @@ export function Home({ go }: { go: PageProps['go'] }) {
   const [overwriteStarter, setOverwriteStarter] = useState(false)
   const [applying, setApplying] = useState(false)
 
-  const effectiveDocs = useMemo(() => ({ ...(live ? {} : BODIES[lang]), ...documentBodies }), [live, lang, documentBodies])
+  const effectiveDocs = useMemo(() => ({ ...(demo ? BODIES[lang] : {}), ...documentBodies }), [demo, lang, documentBodies])
   const missingPlan = useMemo(() => resetPlan(pack.id, 'missing', effectiveDocs, lang), [pack.id, effectiveDocs, lang])
   const scope: ResetScope = pending?.kind === 'switch' ? 'all-pack-docs' : pending?.kind === 'guides' ? 'guides' : pending?.kind === 'missing' ? 'missing' : 'home'
   const plan = useMemo(() => pending ? resetPlan(pending.pack, scope, effectiveDocs, lang, { overwriteStarter }) : null, [pending, scope, effectiveDocs, lang, overwriteStarter])
+
+  if (!live && !demo) {
+    return (
+      <ServerRequiredState
+        icon={LayoutDashboard}
+        titleKey="offline.home.title"
+        bodyKey="offline.home.body"
+        go={go}
+        embedded
+      />
+    )
+  }
 
   const ask = () => { prefillDraft(CHIEF_SESSION, t('settings.home.prefill', { path: WORKBENCH_PATH })); go('chat', CHIEF_SESSION) }
   const askRestore = () => { prefillDraft(CHIEF_SESSION, t('settings.pack.prefill', { pack: pack.id })); go('chat', CHIEF_SESSION) }

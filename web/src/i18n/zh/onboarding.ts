@@ -34,7 +34,7 @@ export default {
   "onboarding.done.title": "已准备好",
   "onboarding.done.sub": "Agent 会安静地工作，只有需要你时才会出声。",
   "onboarding.done.try": "试试这样说",
-  "onboarding.done.ex1": "周四下午两点和张三对 rebuttal",
+  "onboarding.done.ex1": "周四下午两点和张三对方案",
   "onboarding.done.ex2": "每周五提醒我把实验日志整理进项目",
   "onboarding.done.ex3": "把今天会上提到的三件事记成待办",
   "onboarding.done.copy": "复制到快速记录",

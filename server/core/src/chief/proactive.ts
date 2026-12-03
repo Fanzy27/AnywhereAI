@@ -308,7 +308,7 @@ export class ProactiveScheduler {
         await this.reports.dispatchReport({ reportKind: 'morning_brief', date: today, timezone: tz, dedupeKey: `morning_brief:${today}` })
       } else {
         await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 4 * 3_600_000,
-          text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后给用户写一份今天（${today}）的简报。先用一句话加粗概括今天最重要的事，再按紧急程度分点列出今天到期或需要处理的待办和日程（最多 5 条）；有逾期的单独标出。如果今天确实没有需要提醒的事项，用一句话轻松问候即可。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接阅读，不要加“已完成早间简报”这类过程汇报，也不要在正文写内部路径或编号。`,
+          text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks（如需要可顺手看一眼 life/health），然后给用户发一份今天（${today}）的早间消息（约 220–360 字）。请保持温润贴心、清爽得体的个人助理口吻：以“早上好。”自然开场，结合星期和昨天忙累情况轻声关心一句（句句有清楚的“你”和“我”，不要用过于随意的口语如“早呀”“活儿”，不要 AI 黑话、破折号、分号或鸡汤套话）。接着用 2–3 条简洁分点只讲今天最要紧的到期、逾期或日程事项，不急的事顺手说一句我帮你记着、今天先不用操心，最后温和实在地收尾。若今天没有到期任务或日程，用 130–210 字轻松交代并祝好好休息，不要硬凑提问。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接阅读，不要加“已完成早间简报”这类过程汇报，也不要在正文写内部路径或编号。`,
           payload: { date: today, timezone: tz } })
       }
     }
@@ -320,7 +320,7 @@ export class ProactiveScheduler {
       } else {
         const dayStartMs = localDayStart(today, tz)
         await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
-          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，按项目/主线分组整理今天的新进展与卡点（每条交代前因背景、当前结果状态与下一步，首次出现的代号用人话解释），原地合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后按项目/主线分组向用户汇报今日核心进展、卡点、明日第一步以及顺手更新的项目文档（用 [[路径|标题]] 链接）；不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
+          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，按项目/主线分组整理今天的新进展与卡点（每条交代前因背景、当前结果状态与下一步，首次出现的代号用人话解释），原地合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后，用温润贴心、清爽克制的个人助理口吻给用户发晚间消息（约 300–450 字）：以“晚上好。”（按当前时间匹配）自然开场并真诚看见今天的辛苦，句句有清楚的“你”和“我”，精炼分成「今天做成的事」与「留给明天的事，今晚先不用挂心」两小块（细节留在日记里用 [[路径|标题]] 链接，去掉工单方括号，禁用 AI 黑话、破折号、分号和鸡汤套话），最后温和道晚安。不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
           payload: { date: today, timezone: tz } })
       }
     }

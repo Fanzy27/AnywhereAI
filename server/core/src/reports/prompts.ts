@@ -19,6 +19,7 @@ import {
   loadCompressedSessionBriefing,
   loadProjectSummaryBlock,
   localDayStart,
+  localParts,
   monthKey,
   monthRangeDates,
   nextDate,
@@ -155,7 +156,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       loadProjectSummaryBlock(db),
     ])
     const sections = [
-      `[报告员任务 · 早间简报 · ${date}（时区 ${timezone}）]`,
+      `[简报Bot任务 · 早间简报 · ${date}（时区 ${timezone}）]`,
       `你正在负责今日（${date}）的**每日报告工作会话**——今天晚些时候的晚间收尾与每日日报都会在同一个会话里继续，你此刻整理的今日重点与承诺会被后续报告自然承接。`,
       '',
       '## 任务目标',
@@ -208,7 +209,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     const priorBlock = renderPriorReports(priorReports)
 
     const sections = [
-      `[报告员任务 · ${label} · ${date}（时区 ${timezone}）]`,
+      `[简报Bot任务 · ${label} · ${date}（时区 ${timezone}）]`,
       isEvening
         ? `现在是今日（${date}）晚间收尾阶段。如果本会话今天上午已做过早间简报，请自然对照早间重点核盘：哪些完成了、哪些推进了一半、哪些需要顺延到明天。写作最高原则是**人类可读性与长期可回看性**——按项目/主线把同项目的新变化原地合并进今日日记，交付给主助理的聊天简报同样按项目分组、带足前因背景。`
         : `现在是今日（${date}）每日日报阶段。请综合全天所有设备与 Agent 的真实会话进展（并承接本会话今日早间/晚间已有脉络，避免重复）：写作最高原则是**人类可读性与长期可回看性**——让用户今天一眼看懂、半年后再翻这篇日记也能立刻想起当时在做什么、为什么做、做到哪一步。`,
@@ -274,7 +275,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       : nonEmptyDays.map((d) => `### ${d.date}（${d.path}）\n${compressMarkdownDoc(d.body, perDayBudget).text}`).join('\n\n')
 
     const sections = [
-      `[报告员任务 · 周复盘 · ${weekKey}（${weekDates[0]} 至 ${weekDates[6]}，时区 ${timezone}）]`,
+      `[简报Bot任务 · 周复盘 · ${weekKey}（${weekDates[0]} 至 ${weekDates[6]}，时区 ${timezone}）]`,
       `这是一个独立的周复盘报告工作会话。请综合本周 7 天的日记、全量 Agent 会话轨迹、任务/待办状态与项目文档，在复盘文档中沉淀完整周复盘，并通过 \`report_deliver\` 交付简洁易读（400–800 字）的聊天简报。`,
       '',
       '## 文档写作与去重规范',
@@ -344,7 +345,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     : dayRows.map((d) => `#### ${d.path}\n${compressMarkdownDoc(d.body, dayIndexBudget).text}`).join('\n\n')
 
   const sections = [
-    `[报告员任务 · 月复盘 · ${ym}（${monthDates[0]} 至 ${monthDates[monthDates.length - 1]}，时区 ${timezone}）]`,
+    `[简报Bot任务 · 月复盘 · ${ym}（${monthDates[0]} 至 ${monthDates[monthDates.length - 1]}，时区 ${timezone}）]`,
     `这是一个独立的月复盘报告工作会话。请综合本月的周复盘、全月日记、项目演进、待办完成度与全月会话轨迹，在复盘文档中沉淀完整月度复盘，并通过 \`report_deliver\` 交付简洁易读（400–800 字）的聊天简报。`,
     '',
     '## 文档写作与去重规范',
@@ -378,6 +379,181 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
   return sections.join('\n')
 }
 
+interface HandoffChatSpec {
+  lengthRange: string
+  structure: string
+}
+
+/**
+ * User-facing chat presentation spec for Chief (`Anywhere`) when relaying `简报Bot` handoffs.
+ * Deliberately decoupled from `REPORT_BRIEF_SPEC`: Vault journals stay objective & thorough for long-term lookup,
+ * while Chief's chat message stays warm, clear, concise, and easy to scan in one screen.
+ */
+export const HANDOFF_CHAT_SPEC: Record<ReportKind, HandoffChatSpec> = {
+  morning_brief: {
+    lengthRange: '220–360 字',
+    structure: '以“早上好。”自然开场并结合近况轻声关心 → 用 2–3 条简洁分点只讲今天最要紧的事（写清时间、我这边会做什么、关联文档） → 用 1–2 句顺手带过今天不急的事和待确认项 → 温和实在的收尾',
+  },
+  evening_brief: {
+    lengthRange: '300–450 字',
+    structure: '按当前时间自然问候并真诚看见当天的辛苦 → 按项目/主线精炼分成两小块（当晚送达时用「今天做成的事」与「留给明天的事，今晚先不用挂心」，若推迟到次日早晨送达则自然改用「昨天做成的事」与「今天要留意的事」），果断省去琐碎实现参数 → 附已更新文档链接 → 贴合当前时段的温和收尾',
+  },
+  daily_digest: {
+    lengthRange: '320–480 字',
+    structure: '按当前时间自然问候并真诚看见当天的投入与辛苦 → 按项目/主线精炼分成两小块（当晚送达时用「今天做成的事」与「留给明天的事，今晚先不用挂心」，若因静默推迟到次日早晨送达则自然改用「昨天做成的事」与「今天要留意的事」；交代清楚前因后果与结论，果断省去琐碎实现参数与中间插曲，细节留给日记，各条主线与外部来源需求用简短半句带过勿漏） → 附已更新文档链接 → 贴合当前时段的温和收尾',
+  },
+  weekly_review: {
+    lengthRange: '360–540 字',
+    structure: '自然问候并肯定这一周的投入 → 按项目/主线精炼交代本周推进与阶段变化（交代前因后果，不写逐日流水账） → 1–3 条下周重点与待定项 → 附周复盘文档链接并温和收尾',
+  },
+  monthly_review: {
+    lengthRange: '360–540 字',
+    structure: '自然问候并回望这个月的推进 → 按项目/主线精炼概括本月里程碑与方向变化（不写流水账） → 下月最关键的 1–3 个重点 → 附月复盘文档链接并温和收尾',
+  },
+}
+
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+
+function weekdayLabelZh(date: string): string {
+  const dow = new Date(`${date}T12:00:00Z`).getUTCDay()
+  return WEEKDAY_ZH[dow] ?? ''
+}
+
+const PLACEHOLDER_VALUE_RE = /^(?:[（(]?(?:记录|填写|按日期追加|这里放|留空|可选|示例|占位|待补充|待填写)|(?:TODO|TBD)\b)/i
+const PURE_WIKILINK_RE = /^\[\[[^[\]]+\]\]$/
+
+/**
+ * Extract only genuinely user-written lines from a Vault memory/health note, filtering out YAML frontmatter,
+ * auto-generated `vault-atlas` blocks, blockquotes, headings, empty bullets, and starter-pack template prompts.
+ */
+export function extractMeaningfulDocNotes(raw: string, maxChars = 220): string {
+  if (!raw || raw.trim() === '') return ''
+  const withoutFrontmatter = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+  const withoutAtlas = withoutFrontmatter.replace(/<!--\s*vault-atlas:start\s*-->[\s\S]*?<!--\s*vault-atlas:end\s*-->/g, '')
+  const withoutComments = withoutAtlas.replace(/<!--[\s\S]*?-->/g, '')
+  const kept: string[] = []
+  for (const rawLine of withoutComments.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (trimmed.startsWith('#') || trimmed.startsWith('>') || trimmed.startsWith('|') || trimmed === '---') continue
+    const body = trimmed.replace(/^[-*+]\s+/, '').replace(/^\d+\.\s+/, '').trim()
+    if (!body) continue
+    if (PURE_WIKILINK_RE.test(body)) continue
+    if (PLACEHOLDER_VALUE_RE.test(body)) continue
+    const colonIdx = Math.max(body.indexOf('：'), body.indexOf(':'))
+    if (colonIdx >= 0 && colonIdx <= 18) {
+      const value = body.slice(colonIdx + 1).trim()
+      if (!value || PLACEHOLDER_VALUE_RE.test(value)) continue
+    }
+    kept.push(body)
+  }
+  if (kept.length === 0) return ''
+  const joined = kept.join('；').replace(/；/g, '，')
+  return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 1)}…`
+}
+
+export interface BuildUserRhythmInput {
+  reportKind: ReportKind
+  date?: string | null | undefined
+  timezone?: string | null | undefined
+  nowMs?: number | undefined
+}
+
+/**
+ * Build lightweight, factual, zero-LLM-cost user rhythm & preference cues for Chief's warm handoff presentation.
+ * Queries local weekday/time, recent session activity span (without raw turn counts), and user-written lines
+ * from `life/health`, `memory`, and `bots/chief/memory`.
+ */
+export async function buildUserRhythmContext(db: Db, input: BuildUserRhythmInput): Promise<string> {
+  const tz = input.timezone?.trim() || 'Asia/Shanghai'
+  const nowMs = input.nowMs ?? Date.now()
+  const nowLocal = localParts(nowMs, tz)
+  const reportDate = input.date && /^\d{4}-\d{2}-\d{2}$/.test(input.date) ? input.date : nowLocal.date
+  const dayOfWeek = weekdayLabelZh(reportDate)
+  const isWeekend = dayOfWeek === '周六' || dayOfWeek === '周日'
+
+  const lines: string[] = []
+  const nowDayOfWeek = weekdayLabelZh(nowLocal.date)
+  const isDeferredNextDay = nowLocal.date !== reportDate
+  if (!isDeferredNextDay) {
+    lines.push(`- 日期与星期：${reportDate}（${dayOfWeek}${isWeekend ? '，周末' : ''}），交付时刻 ${nowLocal.time}`)
+  } else {
+    lines.push(`- 报告对应日期：${reportDate}（${dayOfWeek}），当前交付时刻：${nowLocal.date}（${nowDayOfWeek} ${nowLocal.time}，属于次日补发，请严格按当前时刻问候并用“昨天/今天”口吻转述，勿说“今晚”）`)
+  }
+
+  // Activity span cue (for morning_brief look at yesterday; for evening/daily look at reportDate)
+  if (input.reportKind === 'morning_brief' || input.reportKind === 'evening_brief' || input.reportKind === 'daily_digest') {
+    const targetDate = input.reportKind === 'morning_brief' ? prevDate(reportDate) : reportDate
+    const spanLabel = (input.reportKind === 'morning_brief' || isDeferredNextDay) ? '昨日' : '今日'
+    const startMs = localDayStart(targetDate, tz)
+    const endMs = localDayStart(nextDate(targetDate), tz)
+    try {
+      const act = (await db.query<{
+        first_at: string | null
+        last_at: string | null
+        turns: number
+      }>(
+        `SELECT MIN(COALESCE(e.started_at, e.ended_at)) AS first_at,
+                MAX(e.ended_at) AS last_at,
+                COUNT(*)::int AS turns
+           FROM session_digest_entry e
+           JOIN sessions s ON s.id = e.session_id
+          WHERE s.kind = 'normal' AND s.worker = false
+            AND e.ended_at >= $1 AND e.ended_at < $2`,
+        [startMs, endMs],
+      )).rows[0]
+
+      const turns = Number(act?.turns ?? 0)
+      const firstMs = act?.first_at !== null && act?.first_at !== undefined ? Number(act.first_at) : null
+      const lastMs = act?.last_at !== null && act?.last_at !== undefined ? Number(act.last_at) : null
+      if (turns === 0 || firstMs === null || lastMs === null) {
+        lines.push(`- ${spanLabel}投入情况：基本没有开工作会话，比较清闲`)
+      } else {
+        const firstLocal = localParts(firstMs, tz)
+        const lastLocal = localParts(lastMs, tz)
+        const spanHours = Math.max(0, (lastMs - firstMs) / 3_600_000)
+        const earlyDawn = firstLocal.hour < 5
+        const lateNight = lastLocal.hour >= 22 || lastLocal.hour < 5
+        const heavy = spanHours >= 9 || turns >= 25 || (earlyDawn && spanHours >= 5)
+        const light = spanHours < 3 && turns <= 6 && !earlyDawn && !lateNight
+        if (heavy) {
+          const fromText = earlyDawn ? `凌晨 ${firstLocal.time}` : firstLocal.time
+          lines.push(`- ${spanLabel}投入情况：偏忙，从${fromText}断续忙到 ${lastLocal.time}`)
+        } else if (light) {
+          lines.push(`- ${spanLabel}投入情况：比较轻，主要集中在 ${firstLocal.time} 到 ${lastLocal.time}`)
+        } else if (earlyDawn) {
+          lines.push(`- ${spanLabel}投入情况：从凌晨 ${firstLocal.time} 起就有工作记录，一直到 ${lastLocal.time}`)
+        } else if (lateNight) {
+          lines.push(`- ${spanLabel}投入情况：忙到较晚（约 ${lastLocal.time}）`)
+        } else {
+          lines.push(`- ${spanLabel}投入情况：正常推进（主要在 ${firstLocal.time} 到 ${lastLocal.time}）`)
+        }
+      }
+    } catch {
+      // Optional cue: ignore query failure silently so handoff never degrades
+    }
+  }
+
+  // Lightweight user-written health/routine & communication preferences (template placeholders stripped)
+  try {
+    const [healthRaw, memRaw, chiefMemRaw] = await Promise.all([
+      readDoc(db, 'life/health'),
+      readDoc(db, 'memory'),
+      readDoc(db, 'bots/chief/memory'),
+    ])
+    const healthNote = extractMeaningfulDocNotes(healthRaw, 180)
+    const memNote = extractMeaningfulDocNotes(memRaw, 200)
+    const chiefNote = extractMeaningfulDocNotes(chiefMemRaw, 200)
+    if (healthNote) lines.push(`- 作息与健康偏好（参考，勿说教）：${healthNote}`)
+    if (memNote) lines.push(`- 个人背景与沟通偏好：${memNote}`)
+    if (chiefNote) lines.push(`- 总管专属约定：${chiefNote}`)
+  } catch {
+    // Optional cue: ignore doc read failure silently
+  }
+
+  return lines.join('\n')
+}
+
 export interface HandoffWakeInput {
   runId: string
   reportKind: ReportKind
@@ -389,12 +565,13 @@ export interface HandoffWakeInput {
   keyHighlights: string[]
   followUps: string[]
   needsUserDecision: string[]
+  rhythmContext?: string | null | undefined
 }
 
-/** Build the concise, non-duplicated `report_handoff` wake text handed to Super Agent for user presentation. */
+/** Build the warm, concise, non-duplicated `report_handoff` wake text handed to Chief for user presentation. */
 export function buildReportHandoffWakeText(input: HandoffWakeInput): string {
   const label = REPORT_KIND_LABEL[input.reportKind]
-  const spec = REPORT_BRIEF_SPEC[input.reportKind]
+  const chatSpec = HANDOFF_CHAT_SPEC[input.reportKind]
   const chip = input.workerSessionId
     ? `[[worker:${input.workerSessionId}|查看本次${label}工作过程]]`
     : ''
@@ -408,23 +585,26 @@ export function buildReportHandoffWakeText(input: HandoffWakeInput): string {
   const hlBlock = needFallbackMeta && input.keyHighlights.length > 0 ? input.keyHighlights.map((x) => `- ${x}`).join('\n') : ''
   const fuBlock = needFallbackMeta && input.followUps.length > 0 ? input.followUps.map((x) => `- ${x}`).join('\n') : ''
   const decBlock = input.needsUserDecision.length > 0 ? input.needsUserDecision.map((x) => `- ${x}`).join('\n') : ''
+  const rhythm = input.rhythmContext?.trim() ?? ''
 
   const lines = [
-    `[报告员已交付 · ${label}（${input.periodKey}）]`,
+    `[简报Bot已交付 · ${label}（${input.periodKey}）]`,
     `核心结论：${input.headline}`,
-    ...(chip ? [`工作过程浮窗链接（请保留在回复末尾，方便用户随时点开查看完整分析过程）：${chip}`] : []),
+    ...(chip ? [`工作过程浮窗链接（请单起一行保留在回复最末尾，方便用户随时点开查看完整分析过程）：${chip}`] : []),
+    ...(rhythm ? ['', '## 近况与作息线索（自然参考，勿生硬照念，勿说教）', rhythm] : []),
     '',
-    '## 转述要求（重要：按项目分组、带足背景、人类易读）',
-    `1. **篇幅与结构（目标 ${spec.lengthRange}，隔段时间回看仍能看懂）**：直接给用户输出自然、结论前置、按项目/主线分组的聊天简报（${spec.structure}）；每条说清「起因/背景 → 进展或结果 → 下一步/卡点」，让没看过原会话的用户也能立刻明白每条在说什么，避免没头没尾的碎短语或无分组文字墙。`,
-    `2. **把握好度——既不丢上下文、也不堆砌技术日志**：不要缩成“已完成，请看日记”或只剩缩写代号的清单，但也**绝不要**把完整命令参数、逐文件列表或已跳过噪声原样搬进聊天（${spec.exclude}）；细节留在文档里，用 \`[[路径|标题]]\` 引导用户按需点开。`,
-    '3. **主动整理与去重**：若下方报告员简报尚未按项目分组、缺少背景解释、或与待拍板项重复，请先按项目/主线重新归拢并补足一句人话解释再发给用户；若今天早些时候你已在对话里向用户汇报过相同背景，只简短承接新变化与当前行动项。一般无需为了扩写再去读文档库。',
-    '4. **去技术化**：引用已更新或详情文档时使用 `[[路径|标题]]`；首次出现的项目代号/缩写用人话说明；正文不要泄露内部 `run_id`、工具名、裸文件路径或内部状态词。',
-    ...(chip ? [`5. 在回复末尾附上 \`${chip}\` 让用户可一键浮窗查看报告员的工作轨迹。`] : []),
+    '## 转述要求（温润贴心、清楚清爽、一切刚刚好）',
+    '1. **得体问候与清楚主语**：问候严格匹配本轮开头的 `[当前时间]`，早上用“早上好。”，晚间用“晚上好。”（若昨夜日报因静默推迟到今早才送达，改用“早上好。”自然承接）。不要用过于随意的口语（如“早呀”“活儿”“那摊事”“够呛”“硬扛”），始终用第二人称“你”（不用“您”）。**句句有清楚的主语（“你”和“我”）**：说清谁做了什么、谁在盯着、谁先不用操心，绝不写没主语的悬空播报句（例如不写“提醒已调至 9 点”，改写“我把提醒改到了 9 点”）。',
+    '2. **真切关心，彻底去 AI 腔与鸡汤**：结合上方近况线索把关心落到实处（看见昨天或今天的辛苦、周末主动建议先慢一点、替你挡掉今天不急的事、临近休息时间温和劝歇），不要居高临下说教，也不要复述“主对话多少轮”这类统计数字。**严禁 AI 黑话与标点腔**：禁用「节奏、盘面、抓手、落袋、收拢、收束、收口、留白、缓冲区、含金量、骨架、啃硬骨头、起个头、降速、托底、松弛、可控调整、铺摊子」，**禁用破折号和分号**（只用逗号、句号、问号、冒号和换行），禁用“X 不是 Y，而是 Z”金句体和“愿你…… / 加油 / 多喝热水 / 你已经很棒了”等套话。',
+    `3. **清爽克制、细节留给日记（建议 ${chatSpec.lengthRange}）**：${chatSpec.structure}。按项目/主线分组并交代清楚前因后果，但**果断做减法**，不要把琐碎的技术实现参数（如轮询/缓存/版本号细节、逐文件改动清单、中间小插曲）全塞进聊天，那些细节留在日记里用 \`[[路径|标题]]\` 引导按需点开，各条主线与外部来源需求用简短半句带过不要遗漏。每段 1–2 句，重点用简洁分点并轻度**加粗**，去掉 \`【已完成】/【进行中】/【受阻】\` 等工单方括号。`,
+    '4. **清闲日自适应与直接转述**：若当日无到期或紧急事项、也无待拍板，用 130–210 字轻松自然交代并祝好好休息。没有待拍板项时直接省略该部分，**严禁硬凑提问**，收尾也只紧扣真实存在的事项，绝不提及无关设备或任务，也不要替未提及的新一天自行推断“今天没有其他事项”。若今天早些时候已向用户汇报过相同背景，只简短承接新变化。**直接基于下方简报Bot已交付的内容向用户回复即可，无需再调用文件工具去翻读文档库或规则文件。**',
+    '5. **准确与去技术化**：`[[路径|标题]]` 必须紧跟它真正对应的那一件事，绝不张冠李戴、不编造输入中不存在的文档链接。首次出现的项目代号或缩写顺手用括号或半句大白话说明，正文不泄露内部 `run_id`、工具名、裸文件路径或内部状态词。',
+    ...(chip ? [`6. 在回复最末尾**单起一行**附上 \`${chip}\`，方便用户一键浮窗查看简报Bot 的工作轨迹。`] : []),
     '',
     '## 已更新的文档',
     docsBlock,
     '',
-    '## 报告员交付简报',
+    '## 简报Bot 交付简报',
     handoff,
     ...(hlBlock ? ['', '## 补充重点（仅在简报过短时合并）', hlBlock] : []),
     ...(fuBlock ? ['', '## 补充待跟进（仅在简报过短时合并）', fuBlock] : []),

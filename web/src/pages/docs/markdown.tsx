@@ -487,7 +487,7 @@ const Maybe = ({ mark, from, to, ctx, as, className, children }: { mark?: Mark; 
   mark ? <AgentWrap mark={mark} from={from} to={to} ctx={ctx} as={as} className={className}>{children}</AgentWrap> : <>{children}</>
 
 /* ============================== query block ============================== */
-export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
+export function QueryBlock({ text, ctx, maxItems }: { text: string; ctx?: MdCtx; maxItems?: number }) {
   const { todos, toggleTodo } = useStore(); const t = useT()
   const [verb, ...args] = text.trim().split(/\s+/)
   const kv: Record<string, string> = {}
@@ -517,12 +517,14 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
   else if (kv.due === 'week') list = list.filter((x) => x.due && x.due >= today && x.due <= week)
   else if (kv.due === 'overdue') list = list.filter((x) => x.due && x.due < today)
   list = [...list].sort((a, b) => (a.due ?? '9').localeCompare(b.due ?? '9'))
+  const visibleList = maxItems !== undefined ? list.slice(0, maxItems) : list
+  const hiddenCount = Math.max(0, list.length - visibleList.length)
   return (
     <div className="docs-query" role="group" aria-label={t('docs.query.label')}>
       <div className="docs-query-h"><span className="eyebrow">{t('docs.query.label')}</span><code className="docs-code">{text.trim()}</code><span className="faint">{t('docs.query.count', { n: list.length })}</span></div>
-      {list.length === 0 && <p className="muted docs-query-empty">{t('docs.query.empty')}</p>}
+      {visibleList.length === 0 && <p className="muted docs-query-empty">{t('docs.query.empty')}</p>}
       <ul className="docs-query-list">
-        {list.map((x) => {
+        {visibleList.map((x) => {
           const hasDetail = !!(x.notes || x.acceptance?.length || x.links?.length || x.detailDoc)
           return (
             <li key={x.id}>
@@ -566,6 +568,9 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
           )
         })}
       </ul>
+      {hiddenCount > 0 && (
+        <p className="faint wb-list-more">{t('home.list.more', { n: hiddenCount })}</p>
+      )}
     </div>
   )
 }

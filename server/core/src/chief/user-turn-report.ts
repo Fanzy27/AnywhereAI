@@ -19,8 +19,9 @@ import type { Hub } from '../hub/hub.ts'
 import type { EntryEvent } from '../digest/service.ts'
 import { compressText, safeSlice, truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../digest/scrub.ts'
-import { MONITOR_BOT_NAME, resolveMonitorBot } from '../extract/worker.ts'
-import { REPORTER_BOT_NAME, resolveReporterBot } from '../reports/runner.ts'
+import { isBuiltinWorkerBotName } from '@anywhereai/protocol'
+import { resolveMonitorBot } from '../extract/worker.ts'
+import { resolveReporterBot } from '../reports/runner.ts'
 import type { ChiefWakes, EnqueueResult } from './wakes.ts'
 
 export const USER_TURN_REPORT_KIND = 'user_turn_report'
@@ -286,7 +287,7 @@ export async function resolveUserTurnSupervisor(
 
   // Only execution Agents report via this path; Chief (`super`), Project Bots, custom Bots, and built-in workers (`server-bot`) do not.
   if (agentDecl?.kind === 'super' || agentDecl?.kind === 'server-bot') return null
-  if (agentDecl?.name === MONITOR_BOT_NAME || agentDecl?.name === REPORTER_BOT_NAME) return null
+  if (isBuiltinWorkerBotName(agentDecl?.name)) return null
 
   // Exclude any Project Bot session even if `node_hello` was not yet announced for that agent.
   const isProjectBot = (await hub.db.query<{ id: string }>(

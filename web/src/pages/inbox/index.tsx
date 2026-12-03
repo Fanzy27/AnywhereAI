@@ -15,7 +15,8 @@ import { useLang, useT, type TFn } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
-import { docBackend, getHub, HubClient, useLiveMode } from '../../lib/api'
+import { docBackend, getHub, HubClient, useDemoMode, useLiveMode } from '../../lib/api'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { clientStream } from '../../lib/api/clientStream'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import type { ViewedInboxEntry } from '../../features/notifications/reminderCenterModel'
@@ -90,7 +91,11 @@ const matches = (f: Filter, i: InboxItem) =>
   : i.kind === 'suggestion' || i.kind === 'question'
 
 export default function Page({ param, go }: PageProps) {
-  return useLiveMode() ? <LiveInbox param={param} go={go} /> : <DemoPage param={param} go={go} />
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  if (live) return <LiveInbox param={param} go={go} />
+  if (demo) return <DemoPage param={param} go={go} />
+  return <ServerRequiredState icon={InboxIcon} titleKey="offline.inbox.title" bodyKey="offline.inbox.body" go={go} />
 }
 
 type ReviewNotif = { id: number; title: string; body: string; ref: string | null }

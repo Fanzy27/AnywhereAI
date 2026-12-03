@@ -11,9 +11,9 @@
     <string name="widget_schedule_label">AnywhereAI · 日程</string>
     <string name="widget_schedule_desc">在桌面查看今天与未来几天的日程安排</string>
     <string name="widget_refresh_cd">刷新小组件</string>
-    <string name="widget_cfg_project">项目筛选 / Project filter</string>
-    <string name="widget_cfg_days">日程范围 / Schedule range</string>
-    <string name="widget_cfg_count">显示条数 / Max items</string>
+    <string name="widget_cfg_project">项目筛选</string>
+    <string name="widget_cfg_days">日程范围</string>
+    <string name="widget_cfg_count">显示条数</string>
     <string name="widget_preview_todo_title">待办列表</string>
     <string name="widget_preview_todo_chip">产品迭代</string>
     <string name="widget_preview_todo_r1_title">整理周报与版本发布清单</string>

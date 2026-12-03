@@ -2025,6 +2025,52 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     }
     return { hub: hub(), sessionId: session.id, skill: serverSetup ? 'anywhere-server-setup' : undefined };
   }
+  async function disconnect() {
+    if (statusTask) {
+      await statusTask.catch(() => undefined);
+    }
+    load();
+    for (const stop of [
+      async () => relayManager?.stopAll?.(),
+      async () => stopManager(),
+      async () => {
+        if (core) {
+          const c = core;
+          core = undefined;
+          await c.stop?.();
+        }
+      },
+      async () => {
+        if (pg) {
+          const p = pg;
+          pg = undefined;
+          await p.stop?.();
+        }
+      },
+    ]) {
+      try {
+        await stop();
+      } catch {
+        /* best-effort cleanup on disconnect */
+      }
+    }
+    target = undefined;
+    delete managerEnv.AA_HUB_URL;
+    delete data.mode;
+    delete data.target;
+    delete data.clientToken;
+    delete data.agentToken;
+    delete data.device;
+    delete data.managedServer;
+    if (data.browser && "aa.hub" in data.browser) {
+      delete data.browser["aa.hub"];
+    }
+    // Preserve data.model, data.agentIds, custom ACP/interop prefs, and local adminToken so
+    // reconnecting to a new server (or restarting Local Edition) does not force re-entering API keys.
+    save();
+    notifySecretsChanged();
+    return { disconnected: true };
+  }
   async function restoreAdapters() {
     try {
       currentAdapters = await adapters();
@@ -2032,6 +2078,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   }
   return {
     status,
+    disconnect,
     startLocal: local,
     connectRemote: remote,
     reuseConnectedRemote,

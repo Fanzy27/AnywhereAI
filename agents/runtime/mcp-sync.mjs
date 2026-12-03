@@ -6,6 +6,7 @@ import {
   BUILTIN_REPORTER_AGENT_ID,
   BUILTIN_REPORTER_BOT_NAME,
   NodeMcpSyncParamsSchema,
+  isBuiltinWorkerBotName,
   isSuperAgentEligibleForMcp,
 } from '@anywhereai/protocol'
 import { UnifiedMcpBridge } from '@anywhereai/agents/core'
@@ -73,6 +74,7 @@ export function createHostMcpSyncController({
       id === BUILTIN_REPORTER_AGENT_ID ||
       id === BUILTIN_MONITOR_BOT_NAME ||
       id === BUILTIN_REPORTER_BOT_NAME ||
+      isBuiltinWorkerBotName(id) ||
       (monId && id === monId) ||
       (repId && id === repId)
     ) {

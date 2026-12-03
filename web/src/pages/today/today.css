@@ -77,12 +77,227 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
 
 /* Page wrapper */
 .wb-page { padding: var(--s4); }
-@media (min-width: 720px) { .wb-page { padding: var(--s6); } }
+@media (min-width: 720px) { .wb-page { padding: var(--s6) var(--s6) var(--s10); } }
 
 /* Density modifier adjusts widget internal spacing via a gap var */
 .wb-density-compact  { --wb-gap: var(--s3); }
-.wb-density-normal   { --wb-gap: var(--s4); }
+.wb-density-normal   { --wb-gap: var(--s5); }
 .wb-density-relaxed  { --wb-gap: var(--s6); }
+
+/* ---- Desktop Scheme A: centered single-column Focus Stream ---- */
+.wb-focus-shell {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wb-gap, var(--s5));
+  min-width: 0;
+}
+.wb-focus-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s4);
+  flex-wrap: wrap;
+}
+.wb-focus-stream {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wb-gap, var(--s5));
+  min-width: 0;
+}
+.wb-focus-stream > .wb-slot {
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+.wb-focus-stream > .wb-slot .wb-widget {
+  border-top: 0;
+  padding-top: 0;
+}
+
+/* 7-day interactive week strip */
+.wb-week-strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  width: 280px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+.wb-week-strip.is-compact {
+  width: 100%;
+  gap: 2px;
+}
+.wb-wday-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 5px 2px 4px;
+  border-radius: 9px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.wb-wday-btn:hover { background: var(--surface-2); color: var(--text); }
+.wb-wday-btn.is-today:not(.is-selected) { color: var(--text); background: var(--surface-2); }
+.wb-wday-btn.is-selected { background: var(--accent); color: var(--on-accent); }
+.wb-wday-label { font-size: 11px; line-height: 1.2; opacity: .72; }
+.wb-wday-num { font-size: var(--fs-sm); font-weight: var(--fw-semi); font-variant-numeric: tabular-nums; line-height: 1.25; }
+.wb-wday-dot { width: 4px; height: 4px; border-radius: 50%; margin-top: 1px; background: transparent; }
+.wb-wday-dot.has-ev { background: var(--terra); }
+.wb-wday-btn.is-selected .wb-wday-dot.has-ev { background: var(--on-accent); }
+
+/* Conditional Needs-You Banner (zero footprint when inbox is empty) */
+.wb-need-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-card);
+}
+.wb-need-list { display: flex; flex-direction: column; }
+.wb-need-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  cursor: pointer;
+  border-radius: 7px;
+  transition: background var(--t-micro);
+}
+.wb-need-item:last-child { border-bottom: 0; }
+.wb-need-item:hover { background: var(--surface-2); }
+.wb-need-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--text-3); }
+.wb-need-dot.is-blocking { background: var(--terra); box-shadow: 0 0 0 3px var(--terra-soft); }
+.wb-need-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.wb-need-title { font-size: var(--fs-ui); font-weight: var(--fw-semi); color: var(--text); }
+.wb-need-why { font-size: var(--fs-xs); color: var(--text-3); }
+.wb-need-cta { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: var(--fs-xs); color: var(--text-2); padding: 3px 6px; border-radius: 6px; }
+.wb-need-item:hover .wb-need-cta { color: var(--text); }
+.wb-need-more {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 4px 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  cursor: pointer;
+}
+.wb-need-more:hover { color: var(--text); }
+
+/* Header action group + inline All/Week filter pills */
+.wb-head-actions { display: inline-flex; align-items: center; gap: 8px; }
+.wb-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.wb-filter-pill {
+  padding: 2px 8px;
+  min-height: 22px;
+  border-radius: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.wb-filter-pill:hover { color: var(--text); }
+.wb-filter-pill.active {
+  background: var(--surface-card);
+  color: var(--text);
+  font-weight: var(--fw-semi);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+:root[data-theme="dark"] .wb-filter-pill.active { box-shadow: none; background: var(--surface-3); }
+
+/* Desktop bottom tabbed workspace (secondary pack cards) */
+.wb-tabs-section { display: flex; flex-direction: column; gap: var(--s3); }
+.wb-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wb-tabs-bar::-webkit-scrollbar { display: none; }
+.wb-tab-btn {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro);
+  white-space: nowrap;
+}
+.wb-tab-btn:hover { color: var(--text); background: var(--surface-2); }
+.wb-tab-btn.active { background: var(--surface-2); color: var(--text); font-weight: var(--fw-semi); }
+.wb-tabs-panel { min-width: 0; }
+.wb-widget-bare { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.wb-list-more { font-size: var(--fs-xs); margin-top: 6px; }
+.wb-sch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Phone Scheme C containers (refined further in phone.css) */
+.wb-phone-body { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.wb-phone-seg {
+  display: grid;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--surface-2);
+}
+.wb-phone-seg.is-scroll {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wb-phone-seg.is-scroll::-webkit-scrollbar { display: none; }
+.wb-phone-seg-btn {
+  min-width: 0;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.wb-phone-seg.is-scroll .wb-phone-seg-btn { flex: none; padding: 0 14px; }
+.wb-phone-seg-btn.active {
+  background: var(--surface-card);
+  color: var(--text);
+  font-weight: var(--fw-semi);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.wb-phone-daycard { gap: 0 !important; }
+.wb-phone-daycard-head { padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.wb-phone-daycard-body { padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.wb-phone-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; }
+.wb-phone-subhead-title { font-size: var(--fs-sm); color: var(--text-2); font-weight: var(--fw-semi); }
+.wb-link-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 4px 2px;
+}
 
 /* Header */
 .wb-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; margin-bottom: var(--s4); }
@@ -329,13 +544,12 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
   .wb-digest-undo { min-height: var(--tap); padding: 0 10px; }
 }
 
-/* Non-blocking post-onboarding starter checklist */
+/* Non-blocking post-onboarding starter checklist (slimmed down to keep focus above the fold) */
 .wb-starter {
   display: flex;
   flex-direction: column;
-  gap: var(--s3);
-  margin-bottom: var(--s4);
-  padding: 14px 16px;
+  gap: var(--s2);
+  padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-card);
   background: var(--bg);

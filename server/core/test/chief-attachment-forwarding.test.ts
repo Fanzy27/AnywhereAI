@@ -60,6 +60,7 @@ async function mcpCall(token: string, name: string, args: Record<string, unknown
 
 function wireCommonHandlers(dev: TestDevice, label: string, files: Record<string, Buffer> = {}) {
   let seq = 0
+  const fileMtimeMs = 1_700_000_000_000
   const sessions = new Map<string, Record<string, unknown>>()
   dev.handlers.set('node.lease.acquire', (p: any) => ({
     lease: { leaseId: 'lease_' + p.sessionId, deviceId: label, cwd: p.cwd, sessionId: p.sessionId, acquiredAt: Date.now() },
@@ -102,7 +103,7 @@ function wireCommonHandlers(dev: TestDevice, label: string, files: Record<string
       path: filePath,
       kind: 'file',
       size: buf.length,
-      mtimeMs: Date.now(),
+      mtimeMs: fileMtimeMs,
       mimeType: filePath.endsWith('.png') ? 'image/png' : 'application/octet-stream',
     }
   })
@@ -118,7 +119,7 @@ function wireCommonHandlers(dev: TestDevice, label: string, files: Record<string
       offset,
       bytesRead: slice.length,
       size: buf.length,
-      mtimeMs: Date.now(),
+      mtimeMs: fileMtimeMs,
       eof: offset + slice.length >= buf.length,
       contentBase64: slice.toString('base64'),
     }

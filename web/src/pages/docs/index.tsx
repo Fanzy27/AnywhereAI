@@ -1,4 +1,5 @@
-import { useLiveMode } from '../../lib/api/hub'
+import { useDemoMode, useLiveMode } from '../../lib/api/hub'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { docBackend, hubClient } from '../../lib/api'
 import type { AgentAccess, DocSearchMode } from '../../lib/api/docBackend'
 import { docSync, type DocLoadStatus } from '../../features/live/docSync'
@@ -18,7 +19,7 @@ import {
   FilePlus2, FolderPlus, ImagePlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2, Upload,
 } from 'lucide-react'
-import { Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
+import { FileText, Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { DocNode, ProjectView } from '../../data/types'
 import { normalizeProjectDocPath } from '../../lib/api/projects'
@@ -157,7 +158,16 @@ function loadSideWidth(): number {
   return 248
 }
 
-export default function Page({ param, go }: PageProps) {
+export default function Page(props: PageProps) {
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  if (!live && !demo) {
+    return <ServerRequiredState icon={FileText} titleKey="offline.docs.title" bodyKey="offline.docs.body" go={props.go} />
+  }
+  return <DocsPageInner {...props} />
+}
+
+function DocsPageInner({ param, go }: PageProps) {
   const live = useLiveMode()
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { docs: baseDocs, todos, toggleTodo, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc } = useStore()

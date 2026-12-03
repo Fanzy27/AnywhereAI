@@ -16,10 +16,14 @@ import {
   customSourcesDocUrl,
   detectImapPresetFromEmail,
   diagnoseConnectorError,
+  guideHeaderKey,
+  imapPasswordLabelKey,
   isBridgeSource,
   isInboxSubject,
+  isLegacyOAuthProvider,
   isMailSource,
   providerGuideSteps,
+  secretUpdateLabelKey,
   supportsAllMode,
   targetIdGuidance,
 } from '../src/pages/sources/sourceGuidance.ts'
@@ -87,6 +91,10 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
 
   for (const preset of ['gmail', 'qq', 'netease163', 'icloud', 'fastmail', 'custom'] as const) {
     checkSteps(providerGuideSteps('imap', { imapPresetId: preset }))
+    const head = guideHeaderKey('imap', { imapPresetId: preset })
+    assert.ok(head && zh[head] && en[head], `missing guide head for imap/${preset}`)
+    const pwLabel = imapPasswordLabelKey(preset)
+    assert.ok(zh[pwLabel] && en[pwLabel], `missing password label for imap/${preset}`)
   }
   checkSteps(providerGuideSteps('wechat_weflow'))
   checkSteps(providerGuideSteps('feishu_app', { feishuRegion: 'feishu' }))
@@ -95,6 +103,28 @@ test('sourceGuidance exposes direct official links and valid i18n keys for all p
   checkSteps(providerGuideSteps('slack_socket'))
   checkSteps(providerGuideSteps('discord_bot'))
   checkSteps(providerGuideSteps('external_bridge'))
+
+  for (const prov of ['wechat_weflow', 'feishu_app', 'telegram_bot', 'slack_socket', 'discord_bot', 'external_bridge'] as const) {
+    const head = guideHeaderKey(prov)
+    assert.ok(head && zh[head] && en[head], `missing guide head for ${prov}`)
+  }
+  const larkHead = guideHeaderKey('feishu_app', { feishuRegion: 'lark' })
+  assert.ok(larkHead && zh[larkHead] && en[larkHead], 'missing guide head for lark')
+
+  for (const prov of ['imap', 'feishu_app', 'slack_socket', 'discord_bot', 'telegram_bot', 'wechat_weflow'] as const) {
+    const secKey = secretUpdateLabelKey(prov)
+    assert.ok(zh[secKey] && en[secKey], `missing secretUpdateLabelKey for ${prov}`)
+  }
+  assert.equal(isLegacyOAuthProvider('gmail_oauth'), true)
+  assert.equal(isLegacyOAuthProvider('outlook_oauth'), true)
+  assert.equal(isLegacyOAuthProvider('feishu_oauth'), true)
+  assert.equal(isLegacyOAuthProvider('slack_oauth'), true)
+  assert.equal(isLegacyOAuthProvider('discord_oauth'), true)
+  assert.equal(isLegacyOAuthProvider('imap'), false)
+  assert.equal(isLegacyOAuthProvider('feishu_app'), false)
+  assert.ok(providerGuideSteps('feishu_app').some((s) => s.copyValues?.includes('im:message.group_msg')))
+  assert.ok(providerGuideSteps('slack_socket').some((s) => s.copyValues?.includes('channels:history')))
+  assert.ok(providerGuideSteps('telegram_bot').some((s) => s.copyValues?.includes('/setprivacy')))
 
   const kinds: SourceKind[] = ['email', 'outlook', 'feishu', 'slack', 'discord', 'telegram', 'wechat', 'meeting', 'webhook']
   for (const k of kinds) {

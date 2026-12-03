@@ -410,23 +410,23 @@
 .mob-seg-scroll::-webkit-scrollbar { display: none; }
 .mob-seg {
   display: flex;
-  padding: 2px;
+  padding: 3px;
   gap: 2px;
-  border-radius: 9px;
+  border-radius: 999px;
   background: var(--ph-fill, var(--surface-2));
   min-width: 100%;
 }
 .mob-seg-item {
   flex: 1 0 auto;
   height: 31px;
-  padding: 0 8px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
   color: var(--text-2);
   white-space: nowrap;
   border: 0;
@@ -436,8 +436,8 @@
 .mob-seg-item.is-active {
   background: var(--ph-cell, var(--surface-card));
   color: var(--text);
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  font-weight: 600;
+  box-shadow: var(--ph-pill-shadow, 0 1px 2px rgba(0, 0, 0, .08));
 }
 :root[data-theme="dark"] .mob-seg-item.is-active {
   background: var(--surface-3);
@@ -456,34 +456,35 @@
   overflow-x: auto;
   scrollbar-width: none;
   margin: 0 -16px;
-  padding: 0 16px;
+  padding: 2px 16px;
   -webkit-overflow-scrolling: touch;
 }
 .mob-pills::-webkit-scrollbar { display: none; }
 .mob-chip-filter {
   flex: none;
-  height: 30px;
-  padding: 0 11px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
   color: var(--text-2);
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid var(--line);
+  border: 1px solid var(--ph-chip-border, var(--line));
   white-space: nowrap;
   transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro);
 }
 .mob-chip-filter.is-active {
-  background: var(--accent);
-  color: var(--on-accent);
-  border-color: transparent;
-  font-weight: 500;
+  background: var(--ph-chip-active-bg, var(--accent));
+  color: var(--ph-chip-active-fg, var(--on-accent));
+  border-color: var(--ph-chip-active-border, transparent);
+  font-weight: 600;
 }
 .mob-chip-filter.is-active .mob-seg-n {
-  color: color-mix(in srgb, var(--on-accent) 78%, transparent);
+  color: currentColor;
+  opacity: .8;
 }
 
 /* Shared micro-indicators */
@@ -575,8 +576,9 @@
 .mob-a-sec-hl { display: inline-flex; align-items: center; gap: 6px; }
 .mob-a-group {
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid var(--line);
-  border-radius: 14px;
+  border: 1px solid var(--ph-card-border, var(--line));
+  border-radius: var(--ph-card-radius, 18px);
+  box-shadow: var(--ph-card-shadow, none);
   overflow: hidden;
 }
 .mob-a-row-wrap { display: flex; align-items: center; position: relative; }
@@ -610,18 +612,19 @@
 /* ---- Scheme B (DEFAULT): Independent Light Cards (NO body summary line!) ---- */
 .mob-b-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 8px 12px; border-radius: 10px;
+  padding: 9px 13px; border-radius: 14px;
   background: var(--terra-soft); color: var(--terra-ink);
   font-size: 12px; font-weight: 500;
 }
 .mob-b-banner-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .mob-b-banner-r { flex: none; font-size: 11px; opacity: .82; font-weight: 400; }
-.mob-b-list { display: flex; flex-direction: column; gap: 8px; }
+.mob-b-list { display: flex; flex-direction: column; gap: 10px; }
 .mob-b-card {
   position: relative; overflow: hidden;
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid var(--line);
-  border-radius: 13px;
+  border: 1px solid var(--ph-card-border, var(--line));
+  border-radius: var(--ph-card-radius, 18px);
+  box-shadow: var(--ph-card-shadow, none);
   transition: background var(--t-micro);
 }
 .mob-b-card.is-blocking::before {
@@ -668,20 +671,21 @@
 .mob-b-owner { max-width: 145px; }
 .mob-b-micro { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--text-3); white-space: nowrap; }
 .mob-b-quick-ok {
-  position: absolute; right: 11px; bottom: 8px; z-index: 2;
-  height: 26px; padding: 0 10px; border-radius: 7px;
-  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text);
-  font-size: 11.5px; font-weight: 500;
+  position: absolute; right: 12px; bottom: 9px; z-index: 2;
+  height: 29px; padding: 0 13px; border-radius: 999px;
+  border: 0; background: var(--accent); color: var(--on-accent);
+  font-size: 12px; font-weight: 600;
 }
-.mob-b-quick-ok:active:not(:disabled) { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.mob-b-quick-ok:active:not(:disabled) { opacity: .82; }
 .mob-b-quick-ok:disabled { opacity: .5; }
 
 /* ---- Scheme C: Project-Grouped Cards with Aligned Prefix Column ---- */
 .mob-c-groups { display: flex; flex-direction: column; gap: 11px; }
 .mob-c-card {
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid var(--line);
-  border-radius: 14px;
+  border: 1px solid var(--ph-card-border, var(--line));
+  border-radius: var(--ph-card-radius, 18px);
+  box-shadow: var(--ph-card-shadow, none);
   overflow: hidden;
 }
 .mob-c-head {
@@ -751,8 +755,9 @@
 .mob-d-focus-card {
   flex: none; width: 282px; scroll-snap-align: start; text-align: left;
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid color-mix(in srgb, var(--terra) 36%, var(--line));
-  border-radius: 13px; padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--terra) 36%, var(--ph-card-border, var(--line)));
+  border-radius: var(--ph-card-radius, 18px); padding: 12px 14px;
+  box-shadow: var(--ph-card-shadow, none);
   display: flex; flex-direction: column; gap: 5px;
   transition: background var(--t-micro);
 }
@@ -773,8 +778,9 @@
 .mob-d-feed-head { padding: 2px 2px 8px; font-size: 12px; font-weight: 500; color: var(--text-3); }
 .mob-d-feed-card {
   background: var(--ph-cell, var(--surface-card));
-  border: 1px solid var(--line);
-  border-radius: 14px;
+  border: 1px solid var(--ph-card-border, var(--line));
+  border-radius: var(--ph-card-radius, 18px);
+  box-shadow: var(--ph-card-shadow, none);
   overflow: hidden;
 }
 .mob-d-row-wrap { display: flex; align-items: center; position: relative; }

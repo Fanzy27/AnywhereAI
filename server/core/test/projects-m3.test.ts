@@ -1821,6 +1821,7 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
           rootPath: '/work/fs-demo',
           name: 'FS Demo',
           slug: 'fs-demo',
+          description: '验证项目管家初始化配置同步',
           enableBot: true,
           docMode: 'create_template',
           defaultAgentId: 'claude',
@@ -1832,7 +1833,9 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(botCreateParams.projectMeta.projectId, prj.id)
       assert.equal(botCreateParams.projectMeta.rootPath, '/work/fs-demo')
       assert.equal(botCreateParams.projectMeta.docPath, 'projects/fs-demo')
+      assert.equal(botCreateParams.projectMeta.description, '验证项目管家初始化配置同步')
       assert.equal(botCreateParams.projectMeta.defaultAgentId, 'claude')
+      assert.ok(typeof botCreateParams.projectMeta.defaultAgentName === 'string' && botCreateParams.projectMeta.defaultAgentName.length > 0)
       assert.deepEqual(preOpenSnapshot, {
         botAgentId: 'bot_fs_1',
         docPath: 'projects/fs-demo',
@@ -1840,6 +1843,10 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       })
 
       const chiefToken = await pairChiefToken(env)
+      const listBots = await env.http('GET', '/api/v1/chief/project-bots', { token: chiefToken })
+      assert.equal(listBots.status, 200)
+      const listedProj = (listBots.body.projectBots as any[]).find((b) => b.projectId === prj.id)
+      assert.equal(listedProj?.description, '验证项目管家初始化配置同步')
       const prov = await env.http('POST', '/api/v1/chief/project-bot', {
         token: chiefToken,
         body: { agentId: prj.botAgentId, projectId: prj.id },

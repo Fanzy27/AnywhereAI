@@ -164,6 +164,10 @@ function fastParseHotDelta(raw: unknown): StreamMsg | null {
     || typeof e.receivedAt !== 'number'
     || !Array.isArray(e.agentPath)
   ) return null
+  if (
+    e.coalescedFromSeq !== undefined
+    && (typeof e.coalescedFromSeq !== 'number' || !Number.isInteger(e.coalescedFromSeq) || e.coalescedFromSeq < 0 || e.coalescedFromSeq > e.seq)
+  ) return null
   if (e.kind === 'text_delta' && typeof e.text !== 'string') return null
   if (e.kind === 'tool_call_input_delta' && (typeof e.callId !== 'string' || typeof e.delta !== 'string')) return null
   if (e.kind === 'tool_call_progress' && typeof e.callId !== 'string') return null

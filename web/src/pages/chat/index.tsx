@@ -13,7 +13,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { createPortal } from 'react-dom'
 import { copyText } from '../../lib/clipboard'
 import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
-import { AlertCircle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
+import { AlertCircle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
@@ -66,7 +66,8 @@ import { dockUi } from '../../features/chat/answerUi'
 import { pendingCards } from '../../lib/api/answers'
 import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
-import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
+import { useDemoMode, useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
@@ -99,7 +100,16 @@ function readSavedChatState(): Partial<SavedChatState> {
 
 const NO_CHAT: ChatMsg[] = []
 
-export default function Page({ param, go }: PageProps) {
+export default function Page(props: PageProps) {
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  if (!live && !demo) {
+    return <ServerRequiredState icon={MessageCircle} titleKey="offline.chat.title" bodyKey="offline.chat.body" go={props.go} />
+  }
+  return <ChatPageInner {...props} />
+}
+
+function ChatPageInner({ param, go }: PageProps) {
   const { agents: demoAgents, sessions: demoSessions, chat: demoChat, devices, lang, online, stopSession, toast, markResult: storeMarkResult } = useStore()
   const t = useT()
   const activePage = useActivePage()

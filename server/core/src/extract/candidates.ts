@@ -361,7 +361,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     if (!d.success) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '候选内容不完整', hint: '重新生成候选' }
     const t = d.data.target
     const forbidden = forbiddenTarget(t.path)
-    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由监控员写' }
+    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由信息源Bot 写' }
     const current = await getDoc(deps.db, t.path)
     if (current === null) {
       if (!t.create) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标文档不存在', hint: '重新分析这一窗，或批准时改目标' }
@@ -370,7 +370,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
       path = t.path; before = ''; body = rendered.body
     } else {
       if (current.agent_access !== undefined && current.agent_access !== 'open') {
-        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/信息源Bot 设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
       }
       currentRev = current.revision
       path = t.path; before = current.body
@@ -383,11 +383,11 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     if (!d.success) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '候选内容不完整', hint: '重新生成候选' }
     path = d.data.target.path
     const forbidden = forbiddenTarget(path)
-    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由监控员写' }
+    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由信息源Bot 写' }
     const current = await getDoc(deps.db, path)
     if (current === null) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标待办文档不存在', hint: '重新分析这一窗' }
     if (current.agent_access !== undefined && current.agent_access !== 'open') {
-      return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+      return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/信息源Bot 设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
     }
     currentRev = current.revision
     before = current.body
@@ -408,7 +408,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     if (detailDoc && forbiddenTarget(detailDoc) === undefined) {
       const existingDetail = await getDoc(deps.db, detailDoc)
       if (existingDetail && existingDetail.agent_access !== undefined && existingDetail.agent_access !== 'open') {
-        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '关联详情文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '关联详情文档对 Agent/信息源Bot 设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
       }
       const detailBody = serializeTodoDetailDoc({
         title: d.data.line.text,
@@ -451,7 +451,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
       base = currentRev
     }
   }
-  const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [...extraWrites, { path, body, base_revision: base }], description: `监控员：${row.title.slice(0, 300)}` }, docDeps)
+  const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [...extraWrites, { path, body, base_revision: base }], description: `信息源Bot：${row.title.slice(0, 300)}` }, docDeps)
   if (!committed.ok) {
     const first = committed.issues[0]?.issues[0]
     return { ok: false, code: committed.code, message: first?.expected ?? '文档写入被拒绝', hint: first?.fix ?? '重新读取文档后再试' }
@@ -582,7 +582,7 @@ export async function batchDecideCandidates(
             status: 'failed',
             kind: 'doc_patch',
             targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/监控员设为只读或屏蔽' },
+            error: { code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/信息源Bot 设为只读或屏蔽' },
           })
           continue
         }
@@ -619,7 +619,7 @@ export async function batchDecideCandidates(
             status: 'failed',
             kind: 'todo',
             targetPath,
-            error: { code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/监控员设为只读或屏蔽' },
+            error: { code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/信息源Bot 设为只读或屏蔽' },
           })
           continue
         }

@@ -22,7 +22,6 @@ import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import type { Principal } from '../auth/service.ts'
 import { DeviceLink } from '../hub/link.ts'
-import { coalesceStreamDelta } from '../hub/fanout.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
 import { registerDocRoutes } from '../docs/routes.ts'
@@ -1532,12 +1531,17 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       } catch { cleanup('gone') }
     }
     const flushLivePending = (): void => {
-      if (livePending.length === 0) return
+      if (closed || livePending.length === 0) return
       const batch = livePending.splice(0, livePending.length)
-      for (const item of batch) {
-        if (closed) return
-        writeClientFrame(item.wire, item.replayId)
-      }
+      // Preserve 1:1 durable `seq` fidelity per SessionEvent (never collapse multiple DB seqs into one synthetic
+      // `coalescedFromSeq` event on the global mux, which breaks seq-based gap healing / snapshot merging on clients),
+      // while still batching SSE wire frames into a single `raw.write()` syscall per `coalesceMs` window.
+      let payload = ''
+      for (const item of batch) payload += clientFrameOf(item.wire, item.replayId)
+      try {
+        raw.write(payload)
+        if (raw.writableLength > maxBacklog) cleanup('slow_consumer')
+      } catch { cleanup('gone') }
     }
     const armCoalesce = (): void => {
       if (coalesceTimer !== undefined || coalesceMs <= 0) return
@@ -1553,46 +1557,20 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     }
     const enqueueLive = (wire: StreamMsg, replayId?: number): void => {
       if (coalesceMs <= 0) { writeClientFrame(wire, replayId); return }
-      // Non-event frames act as ordering barriers: flush pending coalesced deltas first.
+      // Non-event frames act as ordering barriers: flush pending buffered frames first.
       if (wire.type !== 'event') {
         flushLivePending()
         writeClientFrame(wire, replayId)
         return
       }
       if (coalesceTimer === undefined) {
-        // Leading edge: write immediately with 0ms latency, then coalesce bursts within `coalesceMs`.
+        // Leading edge: write immediately with 0ms latency, then batch wire writes within `coalesceMs`.
         writeClientFrame(wire, replayId)
         armCoalesce()
         return
       }
-      const last = livePending[livePending.length - 1]
-      const merged = last ? coalesceStreamDelta(last.wire, wire) : null
-      if (merged !== null) {
-        livePending[livePending.length - 1] = {
-          wire: merged,
-          ...(replayId !== undefined ? { replayId } : (last!.replayId !== undefined ? { replayId: last!.replayId } : {})),
-        }
-      } else {
-        livePending.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
-      }
+      livePending.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
       if (livePending.length > 5_000) cleanup('slow_consumer')
-    }
-    const compactFrames = (items: Array<{ wire: StreamMsg; replayId?: number }>): Array<{ wire: StreamMsg; replayId?: number }> => {
-      if (items.length <= 1) return items
-      const out: Array<{ wire: StreamMsg; replayId?: number }> = []
-      for (const item of items) {
-        const prev = out[out.length - 1]
-        const merged = prev ? coalesceStreamDelta(prev.wire, item.wire) : null
-        if (merged !== null) {
-          out[out.length - 1] = {
-            wire: merged,
-            ...(item.replayId !== undefined ? { replayId: item.replayId } : (prev!.replayId !== undefined ? { replayId: prev!.replayId } : {})),
-          }
-        } else {
-          out.push(item)
-        }
-      }
-      return out
     }
     detach = hub.fanout.attachAll((sessionId, msg, replayId) => {
       if (closed) return
@@ -1630,10 +1608,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
             replayCursor = latestSeq
             break
           }
-          const compacted = compactFrames(page.events.map((row) => ({ wire: row.payload, replayId: row.id })))
-          for (const item of compacted) {
+          for (const row of page.events) {
             if (closed) return
-            writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
+            writeClientFrame(row.payload, row.id, { checkBacklog: false })
             if (raw.writableNeedDrain) await drainClient()
           }
           if (page.events.length > 0) {
@@ -1647,7 +1624,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       while (held.length > 0 && !closed) {
         const batch = held.splice(0, held.length)
         const filtered = batch.filter((item) => !(cursor !== undefined && item.replayId !== undefined && item.replayId <= cursor))
-        for (const item of compactFrames(filtered)) {
+        for (const item of filtered) {
           if (closed) return
           writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
           if (raw.writableNeedDrain) await drainClient()

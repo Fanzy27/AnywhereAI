@@ -8,7 +8,7 @@
  * - Workers finish by calling MCP `report_deliver`, which persists the rich briefing and enqueues a hidden
  *   `report_handoff` wake so Super Agent relays full, user-useful details plus a floating-modal worker link chip.
  */
-import { ProtocolError } from '@anywhereai/protocol'
+import { BUILTIN_REPORTER_BOT_NAME, ProtocolError, isBuiltinReporterBotName } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
@@ -21,13 +21,14 @@ import { newId } from '../util/ids.ts'
 import {
   buildReportHandoffWakeText,
   buildReportWorkerPrompt,
+  buildUserRhythmContext,
   REPORT_KIND_LABEL,
   type PriorReportContext,
   type ReportKind,
   type ReportScopeKind,
 } from './prompts.ts'
 
-export const REPORTER_BOT_NAME = '报告员'
+export const REPORTER_BOT_NAME = BUILTIN_REPORTER_BOT_NAME
 export const REPORTER_BOT_TOOLS = [
   'chief_board',
   'agent_list',
@@ -79,7 +80,7 @@ export async function resolveReporterBot(
     const online = hub.isOnline(dev.id)
     for (const a of dev.node_hello?.agents ?? []) {
       if (a.id === cfg.AA_REPORTER_AGENT_ID) exact.push({ devId: dev.id, devName: dev.name, online, decl: a })
-      else if (cfg.AA_REPORTER_AGENT_ID === 'ag_reporter' && a.kind === 'server-bot' && a.name === REPORTER_BOT_NAME) {
+      else if (cfg.AA_REPORTER_AGENT_ID === 'ag_reporter' && a.kind === 'server-bot' && isBuiltinReporterBotName(a.name)) {
         byName.push({ devId: dev.id, devName: dev.name, online, decl: a })
       }
     }
@@ -640,6 +641,7 @@ export class PeriodicReportRunner {
       [row.scope_key, row.report_kind, primaryDoc, now],
     )
 
+    const rhythmContext = await this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now)
     const wakeText = buildReportHandoffWakeText({
       runId: row.id,
       reportKind: row.report_kind,
@@ -651,6 +653,7 @@ export class PeriodicReportRunner {
       keyHighlights,
       followUps,
       needsUserDecision,
+      ...(rhythmContext ? { rhythmContext } : {}),
     })
 
     let wakeId: number | null = null
@@ -834,6 +837,7 @@ export class PeriodicReportRunner {
     if (nextWakeId === undefined) {
       const docsUpdated = Array.isArray(row.docs_updated) ? row.docs_updated : []
       const arr = (k: string): string[] => Array.isArray(prevMeta[k]) ? (prevMeta[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []
+      const rhythmContext = await this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now)
       const wakeText = buildReportHandoffWakeText({
         runId: row.id,
         reportKind: row.report_kind,
@@ -845,6 +849,7 @@ export class PeriodicReportRunner {
         keyHighlights: arr('key_highlights'),
         followUps: arr('follow_ups'),
         needsUserDecision: arr('needs_user_decision'),
+        ...(rhythmContext ? { rhythmContext } : {}),
       })
       const reporterSupervisor = await this.resolveReporterSupervisorTarget()
       const enq = await this.d.wakes.enqueueWithResult({
@@ -961,7 +966,7 @@ export class PeriodicReportRunner {
           targetAgentId: reporterSupervisor,
           dedupeKey: `report_failed:${run.id}`,
           expiresAt: now + 6 * 3_600_000,
-          text: `[报告员超时失败 · ${label}（${run.period_key}）] 报告员在规定时间内未完成交付。请简短告知用户本次${label}自动生成超时，可由你按需补跑或稍后重试。${chip}`,
+          text: `[${REPORTER_BOT_NAME}超时失败 · ${label}（${run.period_key}）] ${REPORTER_BOT_NAME}在规定时间内未完成交付。请简短告知用户本次${label}自动生成超时，可由你按需补跑或稍后重试。${chip}`,
           payload: {
             runId: run.id,
             scopeKey: run.scope_key,
@@ -1247,6 +1252,26 @@ export class PeriodicReportRunner {
       error: r.error,
       ...deriveHandoffSummary(r, now),
     }))
+  }
+
+  /** Resolve lightweight factual user rhythm & preference cues for Chief's warm handoff turn (never throws). */
+  private async loadHandoffRhythmContext(
+    reportKind: ReportKind,
+    scopeKey: string,
+    periodKey: string,
+    nowMs: number,
+  ): Promise<string> {
+    try {
+      const ws = (await this.d.db.query<{ timezone: string | null }>(
+        `SELECT timezone FROM report_worker_sessions WHERE scope_key=$1 LIMIT 1`,
+        [scopeKey],
+      )).rows[0]
+      const tz = ws?.timezone?.trim() || (await this.d.policy?.get().catch(() => undefined))?.timezone || 'Asia/Shanghai'
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(periodKey) ? periodKey : localParts(nowMs, tz).date
+      return await buildUserRhythmContext(this.d.db, { reportKind, date, timezone: tz, nowMs })
+    } catch {
+      return ''
+    }
   }
 
   /** Resolve Reporter's configured supervisor target from `bots/org.md` (`null` = built-in Chief Anywhere, the default). */

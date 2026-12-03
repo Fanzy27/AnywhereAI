@@ -2,6 +2,7 @@
 // Resolves preset-isolated services via agentPresets.serviceFor(agent, name) and cold preset scopes via
 // agentPresets.acquireScope(undefined) with deterministic disposal.
 import { buildCommandSubmittedAttachments } from './host-attachments.mjs'
+import { BLOCKED_DS_BOT_SKILLS } from './bot-host.mjs'
 
 export const DEFAULT_DSH_MODES = Object.freeze([
   { id: 'default', label: 'Default', description: 'Standard execution mode' },
@@ -448,7 +449,7 @@ export async function listDshCommands({ ctx, sessionId, cwd, isBotChat = false, 
       : []
     for (const skill of Array.isArray(rawSkills) ? rawSkills : []) {
       if (commands.length >= MAX_COMMANDS) break
-      if (!skill || skill.invocation?.userInvocable === false) continue
+      if (!skill || skill.invocation?.userInvocable === false || BLOCKED_DS_BOT_SKILLS.has(skill.name)) continue
       const mapped = mapSkillToCommandDecl(skill)
       if (!mapped) continue
       const key = mapped.name.toLowerCase()
@@ -480,7 +481,7 @@ export async function listDshSkills({ ctx, sessionId, cwd } = {}) {
       : []
     const skills = []
     for (const skill of Array.isArray(rawSkills) ? rawSkills : []) {
-      if (!skill || skill.invocation?.userInvocable === false) continue
+      if (!skill || skill.invocation?.userInvocable === false || BLOCKED_DS_BOT_SKILLS.has(skill.name)) continue
       const mapped = mapSkillToCommandDecl(skill)
       if (!mapped) continue
       skills.push({

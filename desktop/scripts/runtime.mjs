@@ -119,16 +119,18 @@ if (pgThin.thinned > 0) {
 }
 
 // 2) Strip unused heavy optional native binaries:
-// - @deepseek-ai/libreoffice-kit* & @trycua: unused desktop extras
+// - @deepseek-ai/libreoffice-kit-{wasm,darwin-*,linux-*,win32-*} & @trycua: unused desktop native extras
+//   (keep the tiny 349 KB `@deepseek-ai/libreoffice-kit` JS wrapper so `@deepseek-ai/dsh-office-to-pdf` imports cleanly)
 // - @anthropic-ai/claude-agent-sdk-{darwin,linux,win32}-*: 196MB bundled standalone `claude` CLI binary;
 //   node/src/adapters/claude-sdk.ts always resolves the user's local `claude` CLI and passes pathToClaudeCodeExecutable.
 for (const unused of [
-  join(nmRoot, "@deepseek-ai", "libreoffice-kit"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-wasm"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-darwin-arm64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-darwin-x64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-x64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-linux-arm64"),
   join(nmRoot, "@deepseek-ai", "libreoffice-kit-win32-x64"),
+  join(nmRoot, "@deepseek-ai", "libreoffice-kit-win32-arm64"),
   join(nmRoot, "@anthropic-ai", "claude-agent-sdk-darwin-arm64"),
   join(nmRoot, "@anthropic-ai", "claude-agent-sdk-darwin-x64"),
   join(nmRoot, "@anthropic-ai", "claude-agent-sdk-linux-x64"),

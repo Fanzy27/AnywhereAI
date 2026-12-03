@@ -8,6 +8,7 @@ import {
   BUILTIN_REPORTER_AGENT_ID,
   BUILTIN_REPORTER_BOT_NAME,
   ProtocolError,
+  isBuiltinWorkerBotName,
   isSuperAgentEligibleForMcp,
   publicMcpToolName,
   validateMcpServerSlug,
@@ -251,7 +252,8 @@ export class McpRegistryService {
       trimmed === this.cfg.AA_MONITOR_AGENT_ID ||
       trimmed === this.cfg.AA_REPORTER_AGENT_ID ||
       trimmed === BUILTIN_MONITOR_BOT_NAME ||
-      trimmed === BUILTIN_REPORTER_BOT_NAME
+      trimmed === BUILTIN_REPORTER_BOT_NAME ||
+      isBuiltinWorkerBotName(trimmed)
     ) {
       throw new ProtocolError('E_FORBIDDEN', 'built-in worker bots cannot access MCP servers', {
         agentId: trimmed,
@@ -300,7 +302,8 @@ export class McpRegistryService {
       trimmed === this.cfg.AA_MONITOR_AGENT_ID ||
       trimmed === this.cfg.AA_REPORTER_AGENT_ID ||
       trimmed === BUILTIN_MONITOR_BOT_NAME ||
-      trimmed === BUILTIN_REPORTER_BOT_NAME
+      trimmed === BUILTIN_REPORTER_BOT_NAME ||
+      isBuiltinWorkerBotName(trimmed)
     ) {
       return false
     }

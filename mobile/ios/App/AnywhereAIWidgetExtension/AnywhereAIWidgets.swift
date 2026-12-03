@@ -408,15 +408,21 @@ struct AnywhereWidgetView: View {
 
 // MARK: - Widget Definitions & Bundle
 
+private func widgetGalleryIsZh() -> Bool {
+    let pref = Locale.preferredLanguages.first?.lowercased() ?? "zh"
+    return pref.hasPrefix("zh")
+}
+
 struct AnywhereTodoWidget: Widget {
     let kind: String = "AnywhereTodoWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .todos)) { entry in
+        let zh = widgetGalleryIsZh()
+        return StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .todos)) { entry in
             AnywhereWidgetView(entry: entry)
         }
-        .configurationDisplayName("待办列表 / Todos")
-        .description("不打开 App 在主屏幕查看未完成待办与逾期事项。")
+        .configurationDisplayName(zh ? "待办列表" : "Todos")
+        .description(zh ? "不打开 App 在主屏幕查看未完成待办与逾期事项。" : "View open and overdue todos right on your Home Screen.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -425,11 +431,12 @@ struct AnywhereInboxWidget: Widget {
     let kind: String = "AnywhereInboxWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .inbox)) { entry in
+        let zh = widgetGalleryIsZh()
+        return StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .inbox)) { entry in
             AnywhereWidgetView(entry: entry)
         }
-        .configurationDisplayName("收件箱 / Inbox")
-        .description("在主屏幕查看待审批、待回答、待验收与信息源候选。")
+        .configurationDisplayName(zh ? "收件箱" : "Inbox")
+        .description(zh ? "在主屏幕查看待审批、待回答、待验收与信息源候选。" : "Check pending approvals, questions, reviews, and source candidates.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -438,11 +445,12 @@ struct AnywhereScheduleWidget: Widget {
     let kind: String = "AnywhereScheduleWidget"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .schedule)) { entry in
+        let zh = widgetGalleryIsZh()
+        return StaticConfiguration(kind: kind, provider: AnywhereTimelineProvider(category: .schedule)) { entry in
             AnywhereWidgetView(entry: entry)
         }
-        .configurationDisplayName("日程 / Schedule")
-        .description("在主屏幕查看今日及未来几天的日程安排。")
+        .configurationDisplayName(zh ? "日程" : "Schedule")
+        .description(zh ? "在主屏幕查看今日及未来几天的日程安排。" : "See today's and upcoming events on your Home Screen.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }

@@ -13,7 +13,6 @@ import {
   type ImapPreset,
   type ImportResult,
   type InfoSource,
-  type OAuthAppStatus,
   type PlatformCapability,
   type ProviderOption,
   type SourceKind,
@@ -41,91 +40,55 @@ export const KIND_ICONS: Record<string, typeof MessageCircle> = {
   imessage: brandIcon('imessage'),
 }
 
-const CLOUD_KINDS: SourceKind[] = ['email', 'outlook', 'feishu', 'wechat', 'slack', 'discord', 'telegram']
+const CLOUD_KINDS: SourceKind[] = ['email', 'feishu', 'wechat', 'slack', 'discord', 'telegram']
 const GENERAL_KINDS: SourceKind[] = ['meeting', 'webhook']
-const OAUTH_CAPABLE_KINDS = new Set<SourceKind>(['email', 'outlook', 'feishu', 'slack', 'discord'])
 
 export function defaultProviderFor(kind: SourceKind): SourceProvider {
   switch (kind) {
     case 'wechat': return 'wechat_clawbot'
-    case 'feishu': return 'feishu_oauth'
-    case 'email': return 'gmail_oauth'
-    case 'outlook': return 'outlook_oauth'
+    case 'feishu': return 'feishu_app'
+    case 'email': return 'imap'
     case 'telegram': return 'telegram_bot'
-    case 'slack': return 'slack_oauth'
-    case 'discord': return 'discord_oauth'
+    case 'slack': return 'slack_socket'
+    case 'discord': return 'discord_bot'
     case 'meeting': return 'file_import'
     default: return 'external_bridge'
   }
+}
+
+/** Filter out callback-based OAuth providers defensively so even older servers never expose them in the setup wizard. */
+function filterDirectProviders(list: ProviderOption[]): ProviderOption[] {
+  return list.filter((p) => !p.oauthProvider && !p.id.endsWith('_oauth'))
 }
 
 /** Minimal offline/loading fallback so clicking a card before /providers resolves still opens all steps cleanly. */
 const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
   email: [
     {
-      id: 'gmail_oauth',
-      placement: 'cloud',
-      connectionMode: 'cloud',
-      recommended: true,
-      oauthProvider: 'google',
-      labelZh: 'Google 账号网页登录授权（推荐）',
-      labelEn: 'Sign in with Google Popup (Recommended)',
-      summaryZh: '弹出 Google 官方登录页完成只读授权，自动发现收件箱与标签，云端 24h 同步。',
-      summaryEn: 'Sign in via the official Google popup (read-only) to auto-discover labels and sync 24/7.',
-      scopeNoteZh: '仅申请 gmail.readonly 只读权限，不会修改邮件的未读状态。',
-      scopeNoteEn: 'Read-only gmail.readonly scope; unread flags stay untouched.',
-    },
-    {
       id: 'imap',
       placement: 'cloud',
       connectionMode: 'cloud',
-      labelZh: 'IMAP 密码 / 授权码（QQ / 163 / iCloud / Gmail / 自定义）',
-      labelEn: 'IMAP App Password (QQ / 163 / iCloud / Gmail / Custom)',
-      summaryZh: '选择邮箱预设并输入邮箱与应用专用密码/授权码，云端 24h 只读同步。',
-      summaryEn: 'Pick a mail preset, enter email + App Password, and sync 24/7 read-only.',
-      scopeNoteZh: 'QQ 邮箱、网易 163、iCloud 等邮箱请选用此模式。',
-      scopeNoteEn: 'Use this for QQ Mail, NetEase 163, iCloud, Fastmail, or custom IMAP.',
-    },
-  ],
-  outlook: [
-    {
-      id: 'outlook_oauth',
-      placement: 'cloud',
-      connectionMode: 'cloud',
       recommended: true,
-      oauthProvider: 'microsoft',
-      labelZh: 'Microsoft 账号网页登录授权（云端 24h 只读）',
-      labelEn: 'Sign in with Microsoft Popup (Cloud 24/7 Read-Only)',
-      summaryZh: '弹出微软官方登录页完成 Mail.Read 只读授权，兼容个人 Outlook 与企业 Microsoft 365。',
-      summaryEn: 'Sign in via Microsoft popup with Mail.Read permission for personal Outlook and M365.',
-      scopeNoteZh: '微软已停用基础 IMAP 密码登录，OAuth 网页授权为官方推荐方案。',
-      scopeNoteEn: 'Official Microsoft Graph OAuth flow; never modifies unread flags.',
+      labelZh: '邮箱应用专用密码 / 授权码（Gmail / QQ / 163 / iCloud / 自定义）',
+      labelEn: 'IMAP App Password (Gmail / QQ / 163 / iCloud / Fastmail / Custom)',
+      summaryZh: '无需配置开发者应用或回调地址：选择邮箱服务商并输入邮箱与应用专用密码 / 授权码，云端 24h 只读同步。',
+      summaryEn: 'No developer app or callback URL: pick a mail preset, enter your email + App Password, and sync 24/7 read-only.',
+      scopeNoteZh: '仅以只读模式（EXAMINE + BODY.PEEK）同步，绝不修改邮件未读状态。',
+      scopeNoteEn: 'Strictly read-only (EXAMINE + BODY.PEEK); unread flags stay untouched.',
     },
   ],
   feishu: [
     {
-      id: 'feishu_oauth',
-      placement: 'cloud',
-      connectionMode: 'cloud',
-      recommended: true,
-      oauthProvider: 'feishu',
-      labelZh: '飞书 / Lark 网页登录授权（推荐）',
-      labelEn: 'Sign in with Feishu / Lark Popup (Recommended)',
-      summaryZh: '弹出飞书官方扫码/账号登录页，授权后自动发现你所在的全部群聊与私聊。',
-      summaryEn: 'Sign in via Feishu/Lark popup to discover chats you belong to with automatic refresh.',
-      scopeNoteZh: '支持国内飞书与国际 Lark 切换，无需逐群拉机器人。',
-      scopeNoteEn: 'Supports Feishu (CN) and Lark (Global) without inviting a bot to each group.',
-    },
-    {
       id: 'feishu_app',
       placement: 'cloud',
       connectionMode: 'cloud',
-      labelZh: '飞书自建应用凭据（App ID + WebSocket）',
-      labelEn: 'Feishu App Credentials (App ID + WebSocket)',
-      summaryZh: '填写 App ID 与 App Secret，通过官方 WebSocket 长连接秒级接收群聊消息。',
-      summaryEn: 'Enter App ID and App Secret for real-time WebSocket push from bot groups.',
-      scopeNoteZh: '适合已配置企业自建应用、需要秒级推送的团队。',
-      scopeNoteEn: 'Best for teams with an existing custom Feishu app.',
+      recommended: true,
+      labelZh: '飞书自建应用凭据（App ID + App Secret · 长连接实时推送）',
+      labelEn: 'Feishu App Credentials (App ID + App Secret · WebSocket Live)',
+      summaryZh: '填写 App ID 与 App Secret，通过官方 WebSocket 长连接秒级接收群聊消息（无需公网回调域名）。',
+      summaryEn: 'Enter App ID and App Secret for real-time WebSocket push from bot groups (no callback URL needed).',
+      scopeNoteZh: '支持国内飞书与国际 Lark 切换，开通机器人与群消息读取权限并拉入群聊即可。',
+      scopeNoteEn: 'Supports Feishu (CN) and Lark (Global) once the bot has group-read permissions and joins target groups.',
     },
     {
       id: 'external_bridge',
@@ -177,54 +140,30 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
   ],
   slack: [
     {
-      id: 'slack_oauth',
-      placement: 'cloud',
-      connectionMode: 'cloud',
-      recommended: true,
-      oauthProvider: 'slack',
-      labelZh: 'Slack 网页登录授权（推荐）',
-      labelEn: 'Sign in with Slack Popup (Recommended)',
-      summaryZh: '弹出 Slack 官方授权页选定工作区，自动发现你所在的全部频道与私聊。',
-      summaryEn: 'Authorize your Slack workspace via the official popup to read channels and DMs.',
-      scopeNoteZh: '采用只读权限，无需将机器人逐一拉进私密频道。',
-      scopeNoteEn: 'Read-only user scopes with automatic token rotation.',
-    },
-    {
       id: 'slack_socket',
       placement: 'cloud',
       connectionMode: 'cloud',
-      labelZh: '手动 Token / Socket Mode 实时模式',
-      labelEn: 'Manual Token / Socket Mode Live',
-      summaryZh: '填入 Bot/User Token；可选填 App Token (xapp-) 开启 Socket Mode 实时推送。',
-      summaryEn: 'Paste a Bot/User Token and optional App Token (xapp-) for Socket Mode.',
-      scopeNoteZh: '适合已有现成 Slack Token 或需要秒级实时事件的场景。',
-      scopeNoteEn: 'For existing tokens or real-time Socket Mode.',
+      recommended: true,
+      labelZh: 'Slack Token / Socket Mode 实时模式',
+      labelEn: 'Slack Token / Socket Mode Live',
+      summaryZh: '填入 Bot Token (xoxb-) 或 User Token (xoxp-)；可选填 App Token (xapp-) 开启 Socket Mode 实时推送。',
+      summaryEn: 'Paste a Bot Token (xoxb-) or User Token (xoxp-) and optional App Token (xapp-) for Socket Mode.',
+      scopeNoteZh: '无需配置公网回调地址；不填 xapp- 也会每分钟自动增量同步。',
+      scopeNoteEn: 'No public callback URL needed; polls automatically even without an xapp- token.',
     },
   ],
   discord: [
     {
-      id: 'discord_oauth',
-      placement: 'cloud',
-      connectionMode: 'cloud',
-      recommended: true,
-      oauthProvider: 'discord',
-      labelZh: 'Discord 网页一键授权服务器（推荐）',
-      labelEn: 'Authorize Discord Server Popup (Recommended)',
-      summaryZh: '弹出 Discord 官方授权页选择目标服务器，自动发现文字频道并建立 24h 监听。',
-      summaryEn: 'Pick your Discord server in the official popup for automatic 24/7 Gateway sync.',
-      scopeNoteZh: '使用合规的官方机器人授权，支持读取所选服务器的文字频道。',
-      scopeNoteEn: 'Compliant official bot authorization for text channels in your selected server.',
-    },
-    {
       id: 'discord_bot',
       placement: 'cloud',
       connectionMode: 'cloud',
-      labelZh: '手动填入自建 Discord Bot Token',
-      labelEn: 'Manual Custom Discord Bot Token',
-      summaryZh: '粘贴你自己在 Discord Developer Portal 创建的 Bot Token。',
-      summaryEn: 'Paste your own Discord Bot Token (with Message Content Intent enabled).',
-      scopeNoteZh: '适合已拥有自建 Discord 机器人的用户。',
-      scopeNoteEn: 'For users bringing an existing Discord bot.',
+      recommended: true,
+      labelZh: 'Discord Bot Token（云端 24h Gateway）',
+      labelEn: 'Discord Bot Token (Cloud 24/7 Gateway)',
+      summaryZh: '粘贴在 Discord Developer Portal 创建的 Bot Token（开启 Message Content Intent），自动发现服务器文字频道。',
+      summaryEn: 'Paste your Discord Bot Token (with Message Content Intent enabled) for 24/7 Gateway sync.',
+      scopeNoteZh: '仅支持官方机器人，无需配置回调地址。',
+      scopeNoteEn: 'Official Discord bots only; no callback URL needed.',
     },
   ],
   telegram: [
@@ -237,7 +176,7 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       labelEn: 'Telegram Bot (Cloud 24/7)',
       summaryZh: '粘贴 @BotFather 颁发的 Bot Token，云端 24h 长轮询接收群聊与转发消息。',
       summaryEn: 'Paste a Bot Token from @BotFather for 24/7 cloud long-polling.',
-      scopeNoteZh: 'Telegram 官方不提供聊天记录网页 OAuth，Bot Token 是最稳定的官方方案。',
+      scopeNoteZh: '无需公网 Webhook，拉进群聊或直接转发消息给机器人即可。',
       scopeNoteEn: 'Official Telegram Bot API long-polling; no public webhook needed.',
     },
   ],
@@ -272,7 +211,7 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       placement: 'bridge',
       connectionMode: 'bridge',
       recommended: true,
-      labelZh: '标准 Ingest API（令牌推送）',
+      labelZh: '标准接入接口（令牌推送）',
       labelEn: 'Standard Ingest API (Token Push)',
       summaryZh: '获取一次性来源令牌，适配 n8n/Zapier、钉钉、企微、WhatsApp、iMessage、QQ 等外部桥。',
       summaryEn: 'Issue a scoped token for n8n/Zapier or open-source bridges (WhatsApp, iMessage, DingTalk, WeCom, QQ).',
@@ -299,9 +238,7 @@ export function SourceSetup({
   const [catalog, setCatalog] = useState<{
     platforms: PlatformCapability[]
     imapPresets: ImapPreset[]
-    oauthApps?: OAuthAppStatus[]
   } | null>(null)
-  const [oauthApps, setOAuthApps] = useState<OAuthAppStatus[]>([])
   const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [activeKind, setActiveKind] = useState<SourceKind | null>(null)
   const alive = useRef(true)
@@ -319,9 +256,7 @@ export function SourceSetup({
           setCatalog({
             platforms: prov.platforms,
             imapPresets: Array.isArray(prov.imapPresets) ? prov.imapPresets : [],
-            oauthApps: Array.isArray(prov.oauthApps) ? prov.oauthApps : undefined,
           })
-          if (Array.isArray(prov.oauthApps)) setOAuthApps(prov.oauthApps)
         }
         setDevices(Array.isArray(devs?.devices) ? devs.devices : [])
       } catch {
@@ -333,12 +268,15 @@ export function SourceSetup({
 
   const resolvePlatformMeta = (kind: SourceKind): PlatformCapability | undefined => {
     const found = catalog?.platforms?.find((p) => p.kind === kind)
-    if (found) return found
     const fallbackProviders = FALLBACK_PROVIDERS[kind]
+    if (found) {
+      const filtered = filterDirectProviders(found.providers)
+      if (filtered.length > 0) return { ...found, providers: filtered }
+    }
     if (!fallbackProviders) return undefined
     return {
       kind,
-      category: kind === 'email' || kind === 'outlook' ? 'email' : kind === 'meeting' || kind === 'webhook' ? 'general' : 'global_im',
+      category: kind === 'email' ? 'email' : kind === 'meeting' || kind === 'webhook' ? 'general' : 'global_im',
       support: kind === 'wechat' ? 'hybrid_dual' : kind === 'meeting' ? 'local_third_party' : 'direct_cloud',
       labelZh: t('sources.kind.' + kind),
       labelEn: t('sources.kind.' + kind),
@@ -348,27 +286,28 @@ export function SourceSetup({
     }
   }
 
+  const badgeForKind = (k: SourceKind): string => {
+    switch (k) {
+      case 'email': return t('sources.simple.badge.appPass')
+      case 'feishu': return t('sources.simple.badge.appKey')
+      case 'wechat': return t('sources.simple.badge.qrLocal')
+      case 'slack': return t('sources.simple.badge.token')
+      case 'discord':
+      case 'telegram': return t('sources.simple.badge.bot')
+      case 'meeting': return t('sources.simple.badge.import')
+      default: return t('sources.simple.badge.custom')
+    }
+  }
+
   const renderCard = (k: SourceKind, isGeneral: boolean) => {
     const Icon = KIND_ICONS[k] || (isGeneral ? Webhook : MessageCircle)
     const meta = resolvePlatformMeta(k)
-    const isOAuth = OAUTH_CAPABLE_KINDS.has(k)
-    const badge =
-      k === 'meeting'
-        ? t('sources.simple.badge.import')
-        : k === 'webhook'
-          ? t('sources.simple.badge.custom')
-          : k === 'wechat'
-            ? t('sources.simple.badge.qrLocal')
-            : k === 'telegram'
-              ? t('sources.simple.badge.bot')
-              : t('sources.simple.badge.web')
+    const badge = badgeForKind(k)
     const pillClass = isGeneral
       ? 'is-bridge'
       : k === 'wechat'
         ? 'is-hybrid'
-        : isOAuth
-          ? 'is-oauth'
-          : 'is-cloud'
+        : 'is-cloud'
     const connectedCount = sources.filter((s) => s.kind === k).length
     const title = meta
       ? (lang === 'zh' ? meta.labelZh : meta.labelEn)
@@ -477,14 +416,7 @@ export function SourceSetup({
           platformMeta={resolvePlatformMeta(activeKind)}
           imapPresets={catalog?.imapPresets ?? []}
           devices={devices}
-          oauthApps={oauthApps}
           onAskChief={onAskChief}
-          onOAuthAppUpdated={(updated) => {
-            setOAuthApps((cur) => {
-              const rest = cur.filter((x) => x.provider !== updated.provider)
-              return [...rest, updated]
-            })
-          }}
           onClose={() => setActiveKind(null)}
           onCreated={async (source, token, results) => {
             setActiveKind(null)

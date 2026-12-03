@@ -558,3 +558,61 @@ test('DshProjector strips host-injected attachment path/id notes on both live tu
     assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
   }
 })
+
+test('internal Bot initialization kickoff prompts stay hidden while the Bot opening greeting projects cleanly', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+  p.event({ type: 'turn/start', seq: 1, data: { turn: 1 } })
+  // Rewritten platform kickoff
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: {
+      id: 'k-platform',
+      source: { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-1', senderName: 'You', anywhereKind: 'anywhere-bot-kickoff' },
+      content: [{ type: 'text', text: '[AnywhereAI Bot 初始化]\n你刚刚初始化完成' }],
+    },
+  })
+  // Raw legacy DS-Bot kickoff replay
+  p.event({
+    type: 'user/message',
+    seq: 3,
+    data: {
+      id: 'k-legacy',
+      source: { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-2', senderName: 'You' },
+      content: [{ type: 'text', text: '[Bot team setup]\nThe user just created you.' }],
+    },
+  })
+  // Internal Bot profile update & handoff injections must also stay hidden from visible chat bubbles
+  p.event({
+    type: 'user/message',
+    seq: 4,
+    data: {
+      id: 'u-platform',
+      source: { kind: 'bot', form: 'relay', role: 'update', exchangeId: 'ex-3', senderName: 'You', anywhereKind: 'anywhere-bot-update' },
+      content: [{ type: 'text', text: '[AnywhereAI 设定更新通知]\n用户刚刚更新了设定' }],
+    },
+  })
+  p.event({
+    type: 'user/message',
+    seq: 5,
+    data: {
+      id: 'h-part2',
+      source: { kind: 'bot', form: 'relay', role: 'handoff', handoff: true, exchangeId: 'ex-4', senderName: 'DS Bot' },
+      content: [{ type: 'text', text: '[Handoff · part 2]\nAnywhereAI moved your own chat...' }],
+    },
+  })
+  p.event({
+    type: 'assistant/message',
+    seq: 6,
+    data: { message: { id: 'greet-1', content: [{ type: 'text', text: '「AnywhereAI」项目管家已就位，等待你的指示。' }] } },
+  })
+  p.event({ type: 'turn/end', seq: 7, data: { turn: 1, reason: { kind: 'completed' } } })
+
+  assert.equal(events.filter((e) => e.kind === 'user_message').length, 0, 'kickoff prompts must not leak into visible chat transcript')
+  assert.equal(events.filter((e) => e.kind === 'text_delta').map((e) => e.text).join(''), '「AnywhereAI」项目管家已就位，等待你的指示。')
+  assert.equal(events.at(-1)?.kind, 'turn_ended')
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})

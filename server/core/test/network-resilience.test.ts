@@ -68,11 +68,13 @@ test('Hub device offline grace period: hides transient WS blips, queues callDevi
 test('coalesceStreamDelta merges adjacent same-session deltas and global SSE replay enforces AA_SSE_REPLAY_MAX_FRAMES cap', async () => {
   const m1 = { type: 'event' as const, event: { sessionId: 's1', seq: 1, agentPath: [], receivedAt: 100, kind: 'text_delta' as const, messageId: 'm1', text: 'Hel' } }
   const m2 = { type: 'event' as const, event: { sessionId: 's1', seq: 2, agentPath: [], receivedAt: 110, kind: 'text_delta' as const, messageId: 'm1', text: 'lo' } }
+  const mGap = { type: 'event' as const, event: { sessionId: 's1', seq: 4, agentPath: [], receivedAt: 120, kind: 'text_delta' as const, messageId: 'm1', text: '!' } }
   const mOther = { type: 'event' as const, event: { sessionId: 's2', seq: 1, agentPath: [], receivedAt: 115, kind: 'text_delta' as const, messageId: 'm1', text: '!' } }
   const merged = coalesceStreamDelta(m1, m2)
   assert.ok(merged && merged.type === 'event' && merged.event.kind === 'text_delta')
   assert.equal(merged.event.text, 'Hello')
   assert.equal(merged.event.seq, 2)
+  assert.equal(coalesceStreamDelta(m1, mGap), null, 'non-contiguous seqs must never coalesce')
   assert.equal(coalesceStreamDelta(m1, mOther), null, 'different sessions must never coalesce')
 
   const env = await makeEnv({ AA_SSE_REPLAY_MAX_FRAMES: '100', AA_COALESCE_MS: '0' })
@@ -229,6 +231,45 @@ test('Active SSE stream probes: deliver pong on owning stream, reject cross-prin
       docSse.abort()
     }
   } finally {
+    await env.close()
+  }
+})
+
+test('Global SSE mux (/api/v1/client/events) preserves 1:1 durable seqs across 33ms live bursts and ?after= replay', async () => {
+  const env = await makeEnv({ AA_COALESCE_MS: '33' })
+  const d = await env.pairDevice('mux-seq-dev', 'device')
+  const clientToken = (await env.pairDevice('mux-seq-client', 'client', 'read')).token
+  const dev = new TestDevice(env, d.token, 'mux-seq-dev')
+  try {
+    await dev.connect()
+    await dev.rpc('core.session.upsert', { session: { id: 'mux-seq-s1', agentId: 'agent-1', title: 'mux', state: 'idle', startedBy: 'you', writes: false } })
+    const liveSse = await openSse(env.base + '/api/v1/client/events', clientToken)
+    const parts = ['你好', '，', '我在', '。', '有什么', '要办的事', '，', '直接', '跟我说', '就行', '。']
+    try {
+      const drafts = parts.map((text, i) => ev('mux-seq-s1', 'text_delta', i, { text, messageId: 'm1' }))
+      await dev.append('mux-seq-s1', drafts)
+      await waitFor(() => liveSse.msgs.filter((m) => m.type === 'event' && m.event.sessionId === 'mux-seq-s1').length === parts.length, 3000)
+      const liveEvs = liveSse.msgs.filter((m) => m.type === 'event' && m.event.sessionId === 'mux-seq-s1').map((m) => m.event)
+      assert.deepEqual(liveEvs.map((e) => e.seq), parts.map((_, i) => i + 1), 'live burst must preserve every durable seq 1:1 without synthetic seq gaps')
+      assert.equal(liveEvs.some((e) => e.coalescedFromSeq !== undefined), false, 'global mux must not emit coalescedFromSeq frames')
+      assert.equal(liveEvs.map((e) => e.text).join(''), parts.join(''))
+    } finally {
+      liveSse.abort()
+    }
+
+    await env.hub.sseReplay?.flush()
+    const replaySse = await openSse(env.base + '/api/v1/client/events?after=0', clientToken)
+    try {
+      await waitFor(() => replaySse.msgs.filter((m) => m.type === 'event' && m.event.sessionId === 'mux-seq-s1').length === parts.length, 3000)
+      const replayEvs = replaySse.msgs.filter((m) => m.type === 'event' && m.event.sessionId === 'mux-seq-s1').map((m) => m.event)
+      assert.deepEqual(replayEvs.map((e) => e.seq), parts.map((_, i) => i + 1), 'replay must preserve every durable seq 1:1')
+      assert.equal(replayEvs.some((e) => e.coalescedFromSeq !== undefined), false)
+      assert.equal(replayEvs.map((e) => e.text).join(''), parts.join(''))
+    } finally {
+      replaySse.abort()
+    }
+  } finally {
+    dev.close()
     await env.close()
   }
 })

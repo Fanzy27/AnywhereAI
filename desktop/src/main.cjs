@@ -360,7 +360,7 @@ require('./downloads.cjs').registerDownloadIpc({
     return out
   },
 })
-for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
+for (const method of ['status', 'disconnect', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'syncModelToServer', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'probeServer', 'provisionServer', 'listCustomAcp', 'saveCustomAcp', 'deleteCustomAcp', 'getInteropPrefs', 'setInteropPrefs']) {
   ipcMain.handle('aa:setup:' + method, async (e, input) => {
     trusted(e)
     try {

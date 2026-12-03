@@ -235,3 +235,84 @@ test("setup.cjs joinRemote & connectRemote classify HTTP 502 HTML as E_CONNECTIO
     (err) => err?.message === "E_CONNECTION_FAILED" && err?.code === "E_CONNECTION_FAILED",
   );
 });
+
+test("setup.cjs disconnect() stops manager, clears persisted hub/device credentials, preserves Model API, and prevents status() from reviving aa.hub", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-setup-disconnect-"));
+  const userDataDir = path.join(tmpDir, "userdata");
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const webIndex = path.join(tmpDir, "index.html");
+  fs.writeFileSync(webIndex, "<!doctype html><html></html>");
+
+  const secretPath = path.join(userDataDir, "setup-secrets.bin");
+  fs.writeFileSync(
+    secretPath,
+    Buffer.from(
+      JSON.stringify({
+        mode: "remote",
+        target: "https://hub.example.test",
+        adminToken: "aa-admin-local-preserve",
+        clientToken: "aat_remote_client_token_valid",
+        agentToken: "aat_agent_token_stale",
+        device: { hubUrl: "wss://hub.example.test/ws/device", deviceId: "dev_old", deviceToken: "dt_old" },
+        managedServer: { host: "203.0.113.10", user: "root", url: "https://hub.example.test" },
+        browser: { "aa.hub": JSON.stringify({ url: "http://127.0.0.1:43210", token: "aat_remote_client_token_valid" }) },
+        model: {
+          protocol: "openai",
+          wireApi: "openai-completions",
+          url: "https://api.deepseek.com/v1",
+          key: "sk-deepseek-keep-me",
+          model: "deepseek-chat",
+          models: ["deepseek-chat"],
+        },
+      }),
+      "utf8",
+    ),
+  );
+
+  let stopCalls = 0;
+  let secretsChangedCalls = 0;
+  const rt = createSetupRuntime({
+    app: makeFakeApp(userDataDir),
+    safeStorage: makeSafeStorage(),
+    webIndex,
+    onSecretsChanged: () => { secretsChangedCalls += 1; },
+    getManager: () => ({
+      stop: async () => { stopCalls += 1; },
+      start: async () => {},
+      status: () => ({ state: "stopped" }),
+    }),
+  });
+
+  t.after(async () => {
+    await rt.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const res = await rt.disconnect();
+  assert.deepEqual(res, { disconnected: true });
+  assert.equal(stopCalls, 1, "disconnect() must stop the device-node manager");
+  assert.ok(secretsChangedCalls >= 1, "disconnect() must notify renderer secret cache");
+  assert.equal(rt.secretStore.get("aa.hub"), null, "browser aa.hub secret must be cleared");
+  assert.equal(rt.credentials.load(), undefined, "device credentials must be cleared");
+  assert.equal(rt.gatewayTarget(), undefined, "gateway target must be cleared");
+  assert.equal(rt.getManagedServer(), null, "stale managedServer must be cleared");
+
+  // Saved Model API and local adminToken must be preserved so reconnecting never loses API keys
+  const savedModel = rt.getModelConfigInternal();
+  assert.equal(savedModel?.model, "deepseek-chat");
+  assert.equal(savedModel?.key, "sk-deepseek-keep-me");
+  const persisted = JSON.parse(fs.readFileSync(secretPath, "utf8"));
+  assert.equal(persisted.adminToken, "aa-admin-local-preserve");
+  assert.equal(persisted.mode, undefined);
+  assert.equal(persisted.target, undefined);
+  assert.equal(persisted.clientToken, undefined);
+  assert.equal(persisted.browser?.["aa.hub"], undefined);
+
+  // Calling status() after disconnect MUST NOT resurrect aa.hub or return old serverUrl/hub
+  const st = await rt.status();
+  assert.equal(st.mode, undefined);
+  assert.equal(st.hub, undefined);
+  assert.equal(st.serverUrl, undefined);
+  assert.equal(st.model?.configured, true);
+  assert.equal(rt.secretStore.get("aa.hub"), null, "status() must never rewrite aa.hub after disconnect");
+});

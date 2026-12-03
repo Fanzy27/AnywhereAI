@@ -315,6 +315,8 @@ export interface SetupErrorDetail { message: string; code?: string; phase?: stri
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: SetupErrorDetail }
 export interface SetupBridge {
   status(): Promise<SetupResult<SetupStatus>>
+  /** Fully disconnect desktop from current local/remote server (stops node/core & clears saved hub credentials while preserving saved Model API). */
+  disconnect?(): Promise<SetupResult<{ disconnected: true }>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string; allowInsecureHttp?: boolean }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>

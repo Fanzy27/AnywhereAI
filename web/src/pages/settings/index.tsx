@@ -17,7 +17,7 @@ import { Autonomy } from './Autonomy'
 import { Devices } from './Devices'
 import { DevicesLive } from './DevicesLive'
 import { Server } from './Server'
-import { useLiveMode } from '../../lib/api'
+import { useDemoMode, useLiveMode } from '../../lib/api'
 import { Agents } from './Agents'
 import { McpServers } from './McpServers'
 import { MobileOnboarding } from './MobileOnboarding'
@@ -81,6 +81,7 @@ function useSummaries(): Record<SectionId, string> {
   const { voiceInput } = usePrefs()
   const widgetConfig = useWidgetConfig()
   const hubOn = useLiveMode()
+  const demo = useDemoMode()
   const { servers: mcpServers } = useMcpServers(hubOn)
   const bad = sources.filter((s) => s.state === 'error').length
   const mcpAttention = mcpServers.filter((s) => s.enabled && (s.connectionStatus === 'error' || mcpAuthNeedsSignIn(s))).length
@@ -93,9 +94,9 @@ function useSummaries(): Record<SectionId, string> {
     console: hubOn ? t('settings.sum.console', { n: activeAgents }) : t('live.server.sum.off'),
     notifications: hubOn ? t('settings.sum.notificationsLive') : t('settings.sum.notificationsOff'),
     autonomy: hubOn ? t('settings.sum.autonomyLive') : t('live.server.sum.off'),
-    daily: t('settings.sum.daily'),
+    daily: hubOn ? t('settings.sum.daily') : t('live.server.sum.off'),
     sources: !hubOn ? t('live.server.sum.off') : bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
-    home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
+    home: (hubOn || demo) ? (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })() : t('live.server.sum.off'),
     widgets: widgetConfig.configured ? t('settings.sum.widgetsOn', { n: widgetConfig.enabledCategories.length }) : t('settings.sum.widgetsUnset'),
     voice: voiceInput.enabled ? t('settings.sum.voiceOn') : t('settings.sum.voiceOff'),
     appearance: `${t(`settings.look.theme.${theme}`)} · ${t(`settings.look.accent.${accent}`)} · ${lang === 'zh' ? '中文' : 'English'}`,

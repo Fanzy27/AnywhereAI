@@ -37,7 +37,7 @@ import {
 export const WORKBENCH_PATH = 'system/home'
 /** Phone-specific home: the phone uses this doc when it exists (the Agent writes it), else `system/home` minus the cards phones leave out. */
 export const WORKBENCH_MOBILE_PATH = 'system/home.mobile'
-export const PHONE_HIDDEN_WIDGETS: WidgetId[] = ['calendar']
+export const PHONE_HIDDEN_WIDGETS: WidgetId[] = ['calendar', 'agents', 'weekly_digest']
 
 export type WbIssueCode =
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_WB_TYPE' | 'E_WB_FM_VALUE' | 'E_WB_SECTION_UNKNOWN'

@@ -25,6 +25,7 @@ import {
   BUILTIN_MONITOR_BOT_NAME,
   BUILTIN_REPORTER_AGENT_ID,
   BUILTIN_REPORTER_BOT_NAME,
+  isBuiltinWorkerBotName,
   isSuperAgentEligibleForMcp,
   publicMcpToolName,
   type EffectiveMcpMount,
@@ -673,7 +674,8 @@ function isBuiltInWorkerAgent(
     id === BUILTIN_MONITOR_AGENT_ID ||
     id === BUILTIN_REPORTER_AGENT_ID ||
     id === BUILTIN_MONITOR_BOT_NAME ||
-    id === BUILTIN_REPORTER_BOT_NAME
+    id === BUILTIN_REPORTER_BOT_NAME ||
+    isBuiltinWorkerBotName(id)
   ) {
     return true
   }

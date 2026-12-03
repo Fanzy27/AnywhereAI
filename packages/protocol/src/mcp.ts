@@ -9,8 +9,33 @@ import { looseObject, Id, EpochMs, JsonObject } from './common.ts'
 
 export const BUILTIN_MONITOR_AGENT_ID = 'ag_monitor'
 export const BUILTIN_REPORTER_AGENT_ID = 'ag_reporter'
-export const BUILTIN_MONITOR_BOT_NAME = '监控员'
-export const BUILTIN_REPORTER_BOT_NAME = '报告员'
+export const BUILTIN_MONITOR_BOT_NAME = '信息源Bot'
+export const BUILTIN_REPORTER_BOT_NAME = '简报Bot'
+export const LEGACY_BUILTIN_MONITOR_BOT_NAMES: readonly string[] = ['监控员']
+export const LEGACY_BUILTIN_REPORTER_BOT_NAMES: readonly string[] = ['报告员']
+
+const MONITOR_NAME_SET = new Set(
+  [BUILTIN_MONITOR_BOT_NAME, ...LEGACY_BUILTIN_MONITOR_BOT_NAMES].map((s) => s.trim().toLowerCase()),
+)
+const REPORTER_NAME_SET = new Set(
+  [BUILTIN_REPORTER_BOT_NAME, ...LEGACY_BUILTIN_REPORTER_BOT_NAMES].map((s) => s.trim().toLowerCase()),
+)
+
+export function isBuiltinMonitorBotName(name: string | null | undefined): boolean {
+  if (typeof name !== 'string') return false
+  const clean = name.trim().toLowerCase()
+  return clean.length > 0 && MONITOR_NAME_SET.has(clean)
+}
+
+export function isBuiltinReporterBotName(name: string | null | undefined): boolean {
+  if (typeof name !== 'string') return false
+  const clean = name.trim().toLowerCase()
+  return clean.length > 0 && REPORTER_NAME_SET.has(clean)
+}
+
+export function isBuiltinWorkerBotName(name: string | null | undefined): boolean {
+  return isBuiltinMonitorBotName(name) || isBuiltinReporterBotName(name)
+}
 
 export interface McpEligibleAgentLike {
   id?: string | undefined
@@ -31,7 +56,7 @@ export interface McpEligibilityOpts {
  * Pure classification predicate determining whether an agent is a Super Agent eligible for MCP bindings/tools.
  * Returns `true` ONLY for `kind === 'super'` (`chief`) OR `kind === 'server-bot'` (including user Bots and
  * Managed Project Bots) NOT matching built-in background workers (`ag_monitor`, `ag_reporter`, `opts.monitorId`,
- * `opts.reporterId`, `'监控员'`, `'报告员'`).
+ * `opts.reporterId`, `'信息源Bot'`, `'简报Bot'`, or legacy `'监控员'`/`'报告员'`).
  */
 export function isSuperAgentEligibleForMcp(
   agent: McpEligibleAgentLike | null | undefined,
@@ -48,7 +73,7 @@ export function isSuperAgentEligibleForMcp(
   const reporterId = opts?.reporterId?.trim() ?? ''
   if (monitorId.length > 0 && id === monitorId) return false
   if (reporterId.length > 0 && id === reporterId) return false
-  if (name === BUILTIN_MONITOR_BOT_NAME || name === BUILTIN_REPORTER_BOT_NAME) return false
+  if (isBuiltinWorkerBotName(name) || isBuiltinWorkerBotName(id)) return false
   return true
 }
 

@@ -64,15 +64,15 @@ export interface WidgetSpec {
 const int = (min: number, max: number, def: number): SettingSpec => ({ type: 'int', min, max, default: def })
 export const WIDGET_SPECS: WidgetSpec[] = [
   { id: 'schedule',    core: true, title: { zh: '今日日程', en: "Today's schedule" }, defaultSize: 'md', defaultOn: true,  settings: { days: int(1, 7, 1) },   does: { zh: '今天起若干天的日程', en: 'Events for the next N days' } },
-  { id: 'todos',       core: true, title: { zh: '待办', en: 'To-dos' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 7) }, does: { zh: '待办列表，可直接启动', en: 'Open todos with a launch button' } },
+  { id: 'todos',       core: true, title: { zh: '待办', en: 'To-dos' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 5) }, does: { zh: '待办列表，可直接启动', en: 'Open todos with a launch button' } },
   { id: 'inbox',       core: true, title: { zh: '需要你', en: 'Needs you' }, defaultSize: 'sm', defaultOn: true,  settings: {},                       does: { zh: '需要你处理的收件箱事项', en: 'Inbox items that need you' } },
-  { id: 'agents',      core: true, title: { zh: 'Agent 状态', en: 'Agents' }, defaultSize: 'sm', defaultOn: true,  settings: {},                       does: { zh: 'Agent 当前状态', en: 'What each agent is doing' } },
-  { id: 'projects',    core: true, title: { zh: '项目推进', en: 'Projects' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 4) }, does: { zh: '活跃项目与下一步', en: 'Active projects and next steps' } },
-  { id: 'recent_docs', core: true, title: { zh: '最近文档', en: 'Recent docs' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 4) }, does: { zh: '最近改动的文档', en: 'Recently changed documents' } },
+  { id: 'agents',      core: true, title: { zh: 'Agent 状态', en: 'Agents' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: 'Agent 当前状态', en: 'What each agent is doing' } },
+  { id: 'projects',    core: true, title: { zh: '项目推进', en: 'Projects' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 3) }, does: { zh: '活跃项目与下一步', en: 'Active projects and next steps' } },
+  { id: 'recent_docs', core: true, title: { zh: '最近文档', en: 'Recent docs' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 3) }, does: { zh: '最近改动的文档', en: 'Recently changed documents' } },
   { id: 'capture',     core: true, title: { zh: '快速记录', en: 'Quick capture' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '快速记录一条想法', en: 'Quick capture box' } },
-  { id: 'calendar',    core: true, title: { zh: '日历', en: 'Calendar' }, defaultSize: 'sm', defaultOn: true,  settings: {},                       does: { zh: '迷你月历', en: 'Mini month calendar' } },
+  { id: 'calendar',    core: true, title: { zh: '日历', en: 'Calendar' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '迷你月历', en: 'Mini month calendar' } },
   { id: 'week_stats',    core: true, title: { zh: '本周统计', en: 'Week' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '本周日程 / 待办 / 完成统计', en: 'This week: events, todos, done' } },
-  { id: 'weekly_digest', core: true, title: { zh: '本周沉淀与信源', en: 'Weekly digest' }, defaultSize: 'sm', defaultOn: true, settings: {},              does: { zh: '本周 AI 沉淀摘要与失联信源提醒', en: 'What AI settled this week and silent source alerts' } },
+  { id: 'weekly_digest', core: true, title: { zh: '本周沉淀与信源', en: 'Weekly digest' }, defaultSize: 'sm', defaultOn: false, settings: {},             does: { zh: '本周 AI 沉淀摘要与失联信源提醒', en: 'What AI settled this week and silent source alerts' } },
   { id: 'pinned',        core: true, title: { zh: '常用', en: 'Pinned' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '置顶的常用入口', en: 'Pinned shortcuts' } },
   { id: 'running',     core: true, title: { zh: '任务进度', en: 'Tasks' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '进行中的任务进度', en: 'Progress of running tasks' } },
 ]

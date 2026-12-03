@@ -980,8 +980,8 @@ export function registerTests(suite) {
 
       const agentsRes = await env.http.get('/api/v1/agents')
       const agents = agentsRes.json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(monitorAgent && reporterAgent)
 
       const rogueIds = [...new Set(['ag_monitor', 'ag_reporter', monitorAgent.id, reporterAgent.id])]
@@ -1072,8 +1072,8 @@ export function registerTests(suite) {
       env.registerCleanup(() => ext.close())
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(monitorAgent && reporterAgent)
 
       ext.clearCapturedRequests()
@@ -1130,7 +1130,7 @@ export function registerTests(suite) {
       })
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
       assert.ok(monitorAgent)
 
       env.mockLlm.setScript((body) => {
@@ -1180,7 +1180,7 @@ export function registerTests(suite) {
       })
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(reporterAgent)
 
       env.mockLlm.setScript((body) => {
@@ -1247,8 +1247,8 @@ export function registerTests(suite) {
       env.http.expectError(await env.http.post('/api/v1/bots', { name: '报告员' }), 409, 'E_CONFLICT')
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(monitorAgent && reporterAgent)
 
       for (const id of ['ag_monitor', 'ag_reporter', '监控员', '报告员', monitorAgent.id, reporterAgent.id]) {
@@ -1733,7 +1733,7 @@ export function registerTests(suite) {
         const bindBtn = row.getByRole('button', { name: /绑定|授权|Agent|Binding/i }).first()
         if ((await bindBtn.count()) > 0) await bindBtn.click()
         await page.getByText(/Anywhere|chief/i).first().waitFor({ state: 'visible', timeout: 10_000 })
-        assert.equal(await page.getByText(/监控员|报告员|ag_monitor|ag_reporter|custom_mon|Monitor Alias/).count(), 0)
+        assert.equal(await page.getByText(/信息源Bot|简报Bot|监控员|报告员|ag_monitor|ag_reporter|custom_mon|Monitor Alias/).count(), 0)
 
         await page.reload({ waitUntil: 'domcontentloaded' })
         await navigateToMcpSettings(page)

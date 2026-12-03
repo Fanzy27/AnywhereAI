@@ -98,17 +98,105 @@ async function protocol(): Promise<Protocol> {
   return proto
 }
 
-/* ---------------- pure merge (O(1) tail fast path, unit-tested) ---------------- */
+/* ---------------- pure merge (O(1) tail fast path, coalesced-range aware, unit-tested) ---------------- */
+
+/** First durable seq covered by an event (`coalescedFromSeq` when a stream coalesced `[from..seq]`, otherwise `seq`). */
+export function eventStartSeq(e: SessionEvent): number {
+  const from = (e as { coalescedFromSeq?: unknown }).coalescedFromSeq
+  return typeof from === 'number' && Number.isInteger(from) && from >= 0 && from < e.seq ? from : e.seq
+}
+
+const isCoalescedEvent = (e: SessionEvent): boolean => eventStartSeq(e) < e.seq
+
+function reconcileEventMaps(
+  rawBySeq: Map<number, SessionEvent>,
+  coalescedList: SessionEvent[],
+): SessionEvent[] {
+  if (coalescedList.length === 0) {
+    return [...rawBySeq.values()].sort((a, b) => a.seq - b.seq)
+  }
+  const uniqCoalesced = new Map<string, SessionEvent>()
+  for (let i = 0; i < coalescedList.length; i++) {
+    const c = coalescedList[i]!
+    const k = `${eventStartSeq(c)}:${c.seq}`
+    if (!uniqCoalesced.has(k)) uniqCoalesced.set(k, c)
+  }
+  // Prefer wider spans first so nested partial ranges collapse cleanly without duplication.
+  const ordered = [...uniqCoalesced.values()].sort((a, b) => {
+    const spanDiff = (b.seq - eventStartSeq(b)) - (a.seq - eventStartSeq(a))
+    return spanDiff !== 0 ? spanDiff : eventStartSeq(a) - eventStartSeq(b)
+  })
+  const accepted: Array<{ start: number; end: number; event: SessionEvent }> = []
+  for (let i = 0; i < ordered.length; i++) {
+    const c = ordered[i]!
+    const start = eventStartSeq(c)
+    const end = c.seq
+    const span = end - start + 1
+    // When authoritative raw events cover every seq in [start..end], they completely supersede the coalesced event.
+    let fullyCoveredByRaw = rawBySeq.size >= span
+    if (fullyCoveredByRaw) {
+      for (let s = start; s <= end; s++) {
+        if (!rawBySeq.has(s)) { fullyCoveredByRaw = false; break }
+      }
+    }
+    if (fullyCoveredByRaw) continue
+    let overlapsAccepted = false
+    for (let j = 0; j < accepted.length; j++) {
+      const a = accepted[j]!
+      if (start <= a.end && end >= a.start) { overlapsAccepted = true; break }
+    }
+    if (overlapsAccepted) continue
+    accepted.push({ start, end, event: c })
+    // Drop any raw events already contained inside `[start..end]` so they never duplicate the coalesced payload.
+    if (rawBySeq.size < span) {
+      for (const s of [...rawBySeq.keys()]) {
+        if (s >= start && s <= end) rawBySeq.delete(s)
+      }
+    } else {
+      for (let s = start; s <= end; s++) rawBySeq.delete(s)
+    }
+  }
+  const combined: SessionEvent[] = [...rawBySeq.values()]
+  for (let i = 0; i < accepted.length; i++) combined.push(accepted[i]!.event)
+  return combined.sort((a, b) => a.seq - b.seq)
+}
 
 /**
- * Merge `incoming` into `cached` for ONE session: dedupe by durable `seq`, ignore events of another session,
- * keep ascending order. Returns `cached` itself when nothing changed.
- * Fast path: when `incoming` strictly extends `cached`'s tail (99.9% of live frames), skips Map + sort completely.
+ * Deduplicate and sanitize a single session's event list (including self-healing any overlapping raw +
+ * `coalescedFromSeq` ranges that may have been persisted by older builds). Returns `events` itself when already clean.
  */
-export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: readonly SessionEvent[]): SessionEvent[] {
-  if (!incoming.length) return cached as SessionEvent[]
+export function normalizeSessionEvents(events: readonly SessionEvent[]): SessionEvent[] {
+  if (events.length <= 1) return events as SessionEvent[]
+  const sid = events[0]!.sessionId
+  let prev = -1
+  let clean = true
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!
+    if (e.sessionId !== sid || eventStartSeq(e) <= prev) { clean = false; break }
+    prev = e.seq
+  }
+  if (clean) return events as SessionEvent[]
+  const rawBySeq = new Map<number, SessionEvent>()
+  const coalesced: SessionEvent[] = []
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!
+    if (e.sessionId !== sid) continue
+    if (isCoalescedEvent(e)) {
+      coalesced.push(e)
+    } else if (!rawBySeq.has(e.seq)) {
+      rawBySeq.set(e.seq, e)
+    }
+  }
+  return reconcileEventMaps(rawBySeq, coalesced)
+}
+
+function mergeSessionEventsInternal(
+  cached: readonly SessionEvent[],
+  incoming: readonly SessionEvent[],
+): { events: SessionEvent[]; tailOnly: boolean } {
+  if (!incoming.length) return { events: cached as SessionEvent[], tailOnly: false }
   const sid = cached[0]?.sessionId ?? incoming[0]?.sessionId
-  if (!sid) return cached as SessionEvent[]
+  if (!sid) return { events: cached as SessionEvent[], tailOnly: false }
 
   // O(1) tail-append fast path for live streaming deltas
   if (cached.length > 0) {
@@ -119,47 +207,87 @@ export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: re
       const e = incoming[i]!
       if (e.sessionId !== sid) { allStrictTail = false; break }
       anyMatch = true
-      if (e.seq <= lastSeq) { allStrictTail = false; break }
+      if (eventStartSeq(e) <= lastSeq) { allStrictTail = false; break }
       lastSeq = e.seq
     }
-    if (allStrictTail && anyMatch) return [...cached, ...incoming]
-    // Single-item duplicate / foreign-session fast no-op
+    if (allStrictTail && anyMatch) return { events: [...cached, ...incoming], tailOnly: true }
+    // Single-item duplicate / foreign-session fast no-op (only when neither side is coalesced)
     if (incoming.length === 1) {
       const e = incoming[0]!
-      if (e.sessionId !== sid) return cached as SessionEvent[]
-      if (e.kind !== 'usage' && (e.seq === cached[cached.length - 1]!.seq || e.seq === cached[0]!.seq)) return cached as SessionEvent[]
+      if (e.sessionId !== sid) return { events: cached as SessionEvent[], tailOnly: false }
+      const tail = cached[cached.length - 1]!
+      const head = cached[0]!
+      if (
+        e.kind !== 'usage'
+        && !isCoalescedEvent(e)
+        && ((e.seq === tail.seq && !isCoalescedEvent(tail)) || (e.seq === head.seq && !isCoalescedEvent(head)))
+      ) {
+        return { events: cached as SessionEvent[], tailOnly: false }
+      }
     }
   } else {
-    // Empty cache fast path when incoming is already strictly ascending for one session
+    // Empty cache fast path when incoming is already strictly ascending & non-overlapping for one session
     let prev = -1
     let strictAsc = true
     for (let i = 0; i < incoming.length; i++) {
       const e = incoming[i]!
-      if (e.sessionId !== sid || e.seq <= prev) { strictAsc = false; break }
+      if (e.sessionId !== sid || eventStartSeq(e) <= prev) { strictAsc = false; break }
       prev = e.seq
     }
-    if (strictAsc) return incoming.slice()
+    if (strictAsc) return { events: incoming.slice(), tailOnly: false }
   }
 
-  const bySeq = new Map<number, SessionEvent>()
-  for (let i = 0; i < cached.length; i++) { const e = cached[i]!; bySeq.set(e.seq, e) }
-  let added = 0
-  for (let i = 0; i < incoming.length; i++) {
-    const e = incoming[i]!
-    if (e.sessionId !== sid) continue
-    const prev = bySeq.get(e.seq)
-    if (!prev) {
-      bySeq.set(e.seq, e); added++
-    } else if (
-      e.kind === 'usage' && prev.kind === 'usage' &&
-      prev.usage?.context?.tokens == null && e.usage?.context?.tokens != null
-    ) {
-      // Upgrade locally cached pre-backfill usage rows when server snapshot returns backfilled context.tokens.
-      bySeq.set(e.seq, e); added++
+  const rawBySeq = new Map<number, SessionEvent>()
+  const coalesced: SessionEvent[] = []
+  const ingest = (list: readonly SessionEvent[], allowUpgrade: boolean): void => {
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]!
+      if (e.sessionId !== sid) continue
+      if (isCoalescedEvent(e)) {
+        coalesced.push(e)
+        continue
+      }
+      const prev = rawBySeq.get(e.seq)
+      if (!prev) {
+        rawBySeq.set(e.seq, e)
+      } else if (
+        allowUpgrade
+        && e.kind === 'usage' && prev.kind === 'usage'
+        && prev.usage?.context?.tokens == null && e.usage?.context?.tokens != null
+      ) {
+        // Upgrade locally cached pre-backfill usage rows when server snapshot returns backfilled context.tokens.
+        rawBySeq.set(e.seq, e)
+      }
     }
   }
-  if (!added) return cached as SessionEvent[]
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+  ingest(cached, false)
+  ingest(incoming, true)
+
+  const result = reconcileEventMaps(rawBySeq, coalesced)
+  if (result.length === cached.length) {
+    let identical = true
+    for (let i = 0; i < result.length; i++) {
+      if (result[i] !== cached[i]) { identical = false; break }
+    }
+    if (identical) return { events: cached as SessionEvent[], tailOnly: false }
+  }
+  let tailOnly = cached.length > 0 && result.length > cached.length
+  if (tailOnly) {
+    for (let i = 0; i < cached.length; i++) {
+      if (result[i] !== cached[i]) { tailOnly = false; break }
+    }
+  }
+  return { events: result, tailOnly }
+}
+
+/**
+ * Merge `incoming` into `cached` for ONE session: dedupe by durable `seq` (and `coalescedFromSeq` spans so
+ * coalesced deltas never duplicate raw DB events on snapshot/history merge), ignore events of another session,
+ * keep ascending order. Returns `cached` itself when nothing changed.
+ * Fast path: when `incoming` strictly extends `cached`'s tail (99.9% of live frames), skips Map + sort completely.
+ */
+export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: readonly SessionEvent[]): SessionEvent[] {
+  return mergeSessionEventsInternal(cached, incoming).events
 }
 
 export interface SeqGap {
@@ -167,13 +295,13 @@ export interface SeqGap {
   toExclusive: number
 }
 
-/** Detect any internal `seq` holes in an ascending event list (e.g. cached 4pm + fresh 7pm with 5pm missing). */
+/** Detect any internal `seq` holes in an ascending event list (respecting coalesced `[coalescedFromSeq..seq]` spans). */
 export function findSeqGaps(events: readonly SessionEvent[]): SeqGap[] {
   const gaps: SeqGap[] = []
   for (let i = 1; i < events.length; i++) {
     const prev = events[i - 1]!.seq
-    const cur = events[i]!.seq
-    if (cur > prev + 1) gaps.push({ fromExclusive: prev, toExclusive: cur })
+    const curStart = eventStartSeq(events[i]!)
+    if (curStart > prev + 1) gaps.push({ fromExclusive: prev, toExclusive: curStart })
   }
   return gaps
 }
@@ -277,13 +405,12 @@ function project(entry: SessionEntry): void {
  */
 function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): boolean {
   const before = entry.events
-  const merged = mergeSessionEvents(before, incoming)
+  const { events: merged, tailOnly } = mergeSessionEventsInternal(before, incoming)
   if (merged === before) return false
   const prevLen = before.length
-  const tailOnly = prevLen > 0 && merged.length > prevLen && merged[prevLen - 1] === before[prevLen - 1]
   entry.events = merged
   entry.lastSeq = merged.length ? merged[merged.length - 1]!.seq : entry.lastSeq
-  entry.beforeSeq = merged.length ? merged[0]!.seq : entry.beforeSeq
+  entry.beforeSeq = merged.length ? eventStartSeq(merged[0]!) : entry.beforeSeq
   entry.pending = settledPending(entry.pending, incoming)
   if (!proto) { project(entry); schedulePersist(entry); return true }
   if (!tailOnly || !entry.tl || !entry.folder) {
@@ -292,7 +419,7 @@ function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): bo
     // Incrementally maintain `hasSeqGap` in O(incoming.length) so live deltas never scan the full history.
     if (!entry.hasSeqGap) {
       for (let i = prevLen; i < merged.length; i++) {
-        if (merged[i]!.seq > merged[i - 1]!.seq + 1) { entry.hasSeqGap = true; break }
+        if (eventStartSeq(merged[i]!) > merged[i - 1]!.seq + 1) { entry.hasSeqGap = true; break }
       }
     }
     // Pure O(1) tail extension: project & fold ONLY the appended suffix
@@ -312,7 +439,7 @@ function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): bo
 /** Build a contiguous cache record containing BOTH the revealed window and any already-fetched older carry/chunk events. */
 function buildCacheRecord(entry: SessionEntry): CachedSession | null {
   if (entry.hasSeqGap) return null
-  const windowStartSeq = entry.events[0]?.seq ?? null
+  const windowStartSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : null
   let all = entry.events
   let olderHasMore = entry.hasMoreBefore
   if (entry.chunk !== null && entry.chunk.length > 0) {
@@ -333,7 +460,7 @@ function buildCacheRecord(entry: SessionEntry): CachedSession | null {
     id: entry.id,
     events: all,
     lastSeq: entry.lastSeq,
-    beforeSeq: all[0]?.seq ?? entry.beforeSeq,
+    beforeSeq: all[0] ? eventStartSeq(all[0]) : entry.beforeSeq,
     windowStartSeq,
     hasMoreBefore: olderHasMore,
     updatedAt: Date.now(),
@@ -390,25 +517,35 @@ export async function hydrateFromCache(hub: string, sid: string): Promise<void> 
       try {
         const rec = await cacheLoad(entry.space, sid)
         if (rec !== undefined && rec.events.length > 0) {
-          const oldestCached = rec.events[0]!.seq
-          const newestCached = rec.events[rec.events.length - 1]!.seq
+          const cleanCached = normalizeSessionEvents(rec.events)
+          const cacheHadOverlap = cleanCached.length !== rec.events.length
+          const hasCoalesced = cleanCached.some(isCoalescedEvent)
+          const oldestCached = cleanCached[0] ? eventStartSeq(cleanCached[0]) : rec.events[0]!.seq
+          const newestCached = cleanCached[cleanCached.length - 1]?.seq ?? rec.events[rec.events.length - 1]!.seq
           const winStart = typeof rec.windowStartSeq === 'number'
             && rec.windowStartSeq > oldestCached
             && rec.windowStartSeq <= newestCached
             ? rec.windowStartSeq
             : null
-          const visibleCached = winStart !== null ? rec.events.filter((e) => e.seq >= winStart) : rec.events
-          const carryCached = winStart !== null ? rec.events.filter((e) => e.seq < winStart) : []
+          const visibleCached = winStart !== null ? cleanCached.filter((e) => e.seq >= winStart) : cleanCached
+          const carryCached = winStart !== null ? cleanCached.filter((e) => e.seq < winStart) : []
           const merged = mergeSessionEvents(visibleCached, entry.events)
           entry.events = merged
           if (carryCached.length > 0) entry.carry = mergeSessionEvents(carryCached, entry.carry)
           entry.lastSeq = merged.length ? merged[merged.length - 1]!.seq : rec.lastSeq
-          entry.beforeSeq = merged.length ? merged[0]!.seq : rec.beforeSeq
+          entry.beforeSeq = merged.length ? eventStartSeq(merged[0]!) : rec.beforeSeq
           entry.carryHasMore = rec.hasMoreBefore
           entry.hasMoreBefore = entry.carry.length > 0 || rec.hasMoreBefore
           entry.fetchedAt = entry.fetchedAt > 0 ? Math.max(entry.fetchedAt, rec.updatedAt) : rec.updatedAt
+          if (cacheHadOverlap || hasCoalesced) {
+            // Revalidate against Hub snapshot so any coalesced/corrupted cached spans upgrade to raw DB events.
+            entry.stale = true
+          }
           project(entry)
           notify(hub, sid)
+          if (cacheHadOverlap) {
+            void cacheDrop(entry.space, sid).then(() => flushEntry(hub, sid)).catch(() => undefined)
+          }
         }
       } catch { /* cache is best-effort */ }
       entry.hydrated = true
@@ -639,8 +776,8 @@ export function storeApplyEventBatch(hub: string, sid: string, events: readonly 
   entry.lastFrameAt = Date.now()
   const prevTailSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : 0
   const changed = applyEvents(entry, events)
-  const firstIncomingSeq = events[0]!.seq
-  if (changed && ((prevTailSeq > 0 && firstIncomingSeq > prevTailSeq + 1) || entry.hasSeqGap)) {
+  const firstIncomingStart = eventStartSeq(events[0]!)
+  if (changed && ((prevTailSeq > 0 && firstIncomingStart > prevTailSeq + 1) || entry.hasSeqGap)) {
     void healInternalGaps(hub, sid).catch(() => undefined)
   }
   let metaChanged = false
@@ -769,7 +906,7 @@ function seedWindow(entry: SessionEntry): void {
   if (cut <= 0) return
   entry.carry = events.slice(0, cut)
   entry.events = events.slice(cut)
-  entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+  entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : entry.beforeSeq
   entry.hasMoreBefore = true
   project(entry)
 }
@@ -859,7 +996,7 @@ async function fetchBackwardUntilTurns(
       pagesFetched++
       if (page.events.length === 0) { hasMore = false; break }
       events = mergeSessionEvents(page.events, events)
-      cursor = events[0]?.seq ?? null
+      cursor = events[0] ? eventStartSeq(events[0]) : null
       hasMore = page.hasMore
       continue
     }
@@ -934,16 +1071,18 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
       entry.events = entry.events.filter((e) => e.seq >= windowStart)
       entry.carry = mergeSessionEvents(older, entry.carry)
       entry.hasMoreBefore = true
-      entry.beforeSeq = entry.events[0]?.seq ?? windowStart
+      entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : windowStart
       entry.chunk = null
       entry.chunkRest = []
       entry.chunkHasMore = false
       entry.chunkCursor = null
       project(entry)
     } else {
-      entry.beforeSeq = entry.events[0]?.seq ?? windowStart
+      entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : windowStart
     }
-    const localOldest = entry.carry[0]?.seq ?? entry.events[0]?.seq ?? windowStart
+    const localOldest = (entry.carry[0] ? eventStartSeq(entry.carry[0]) : null)
+      ?? (entry.events[0] ? eventStartSeq(entry.events[0]) : null)
+      ?? windowStart
     const snapCoversLocalOldest = snapOldest !== null && localOldest !== null && snapOldest <= localOldest
     if (snapCoversLocalOldest) {
       entry.carryHasMore = snap.hasMoreBefore
@@ -956,7 +1095,7 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
   } else {
     entry.hasMoreBefore = snap.hasMoreBefore
     entry.carryHasMore = snap.hasMoreBefore
-    entry.beforeSeq = entry.events[0]?.seq ?? snap.oldestOrderSeq
+    entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : snap.oldestOrderSeq
     entry.chunk = null
     entry.chunkRest = []
     entry.chunkHasMore = false
@@ -998,7 +1137,7 @@ async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
   notify(hub, sid)
   try {
     const seed = entry.carry.length > 0 ? mergeSessionEvents(entry.carry, entry.events) : entry.events
-    const startCursor = seed[0]?.seq ?? entry.beforeSeq
+    const startCursor = seed[0] ? eventStartSeq(seed[0]) : entry.beforeSeq
     const startHasMore = entry.carry.length > 0 ? entry.carryHasMore : entry.hasMoreBefore
     const fetched = await fetchBackwardUntilTurns(sid, seed, startCursor, startHasMore, TURNS_PER_BLOCK)
     if (fetched.events.length === 0) {
@@ -1022,7 +1161,7 @@ async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
       entry.carryHasMore = fetched.hasMore
       entry.hasMoreBefore = sliced.hasMore
     }
-    entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+    entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : entry.beforeSeq
     entry.lastSeq = Math.max(entry.lastSeq, entry.events[entry.events.length - 1]?.seq ?? 0)
     entry.chunk = null
     entry.chunkRest = []
@@ -1192,7 +1331,7 @@ export async function revealOlder(hub: string, sid: string): Promise<'revealed' 
     entry.chunkCursor = null
     entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
     applyEvents(entry, block)
-    if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+    if (entry.events.length) entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : entry.beforeSeq
     if (spinnerOn) { entry.loadingOlder = false; spinnerOn = false }
     notify(hub, sid)
     flushEntry(hub, sid)
@@ -1228,7 +1367,7 @@ export async function revealOlder(hub: string, sid: string): Promise<'revealed' 
         entry.carryHasMore = block.carryHasMore
         entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
         applyEvents(entry, block.chunk)
-        if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+        if (entry.events.length) entry.beforeSeq = entry.events[0] ? eventStartSeq(entry.events[0]) : entry.beforeSeq
         flushEntry(hub, sid)
       } else {
         entry.hasMoreBefore = false
@@ -1320,7 +1459,7 @@ export async function healInternalGaps(hub: string, sid: string): Promise<void> 
     if (trimmedToSeq !== null) {
       const contiguousTail = entry.events.filter((e) => e.seq >= trimmedToSeq)
       entry.events = contiguousTail
-      entry.beforeSeq = contiguousTail[0]?.seq ?? trimmedToSeq
+      entry.beforeSeq = contiguousTail[0] ? eventStartSeq(contiguousTail[0]) : trimmedToSeq
       entry.lastSeq = contiguousTail.length ? contiguousTail[contiguousTail.length - 1]!.seq : entry.lastSeq
       entry.hasMoreBefore = true
       entry.carry = []

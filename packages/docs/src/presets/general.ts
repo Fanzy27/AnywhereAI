@@ -9,30 +9,24 @@ const mem = memorySeed()
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: default', 'cards: bordered', 'greeting: true', '---', '',
   '# 首页工作台', '',
-  '> 通用包：只放最常用的几张卡片，其余随用随加。改之前先读 `system/AGENTS.md`。', '',
+  '> 通用包：聚焦今日日程、待办与最近文档，其余随用随加。改之前先读 `system/AGENTS.md`。', '',
   '## main', '',
   '### 今日日程', '', F3 + 'widget', 'schedule', F3, '',
-  '### 待办', '', F3 + 'widget', 'todos {limit: 7}', F3, '',
-  '### 最近文档', '', F3 + 'widget', 'recent_docs {limit: 4}', F3, '',
+  '### 待办', '', F3 + 'widget', 'todos {limit: 5}', F3, '',
+  '### 最近文档', '', F3 + 'widget', 'recent_docs {limit: 3}', F3, '',
   '## side', '',
   '### 需要你', '', F3 + 'widget', 'inbox', F3, '',
-  '### 快速记录', '', F3 + 'widget', 'capture', F3, '',
-  '### 本周沉淀与信源', '', F3 + 'widget', 'weekly_digest', F3, '',
-  '### 日历', '', F3 + 'widget', 'calendar', F3, '',
 )
 const homeEn = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: default', 'cards: bordered', 'greeting: true', '---', '',
   '# Home workbench', '',
-  '> General pack: only the few cards most people use; add the rest when you need them. Read `system/AGENTS.md` before changing it.', '',
+  '> General pack: focus on today’s schedule, to-dos, and recent docs; add the rest when you need them. Read `system/AGENTS.md` before changing it.', '',
   '## main', '',
   '### Today’s schedule', '', F3 + 'widget', 'schedule', F3, '',
-  '### To-dos', '', F3 + 'widget', 'todos {limit: 7}', F3, '',
-  '### Recent docs', '', F3 + 'widget', 'recent_docs {limit: 4}', F3, '',
+  '### To-dos', '', F3 + 'widget', 'todos {limit: 5}', F3, '',
+  '### Recent docs', '', F3 + 'widget', 'recent_docs {limit: 3}', F3, '',
   '## side', '',
   '### Needs you', '', F3 + 'widget', 'inbox', F3, '',
-  '### Quick capture', '', F3 + 'widget', 'capture', F3, '',
-  '### Weekly digest', '', F3 + 'widget', 'weekly_digest', F3, '',
-  '### Calendar', '', F3 + 'widget', 'calendar', F3, '',
 )
 
 const knowledgeGuideZh = md('---', 'type: guide', 'created: 2026-11-18', '---', '# knowledge/AGENTS.md · 知识库规则', '',
@@ -69,7 +63,7 @@ const welcomeEn = md('---', 'type: note', 'created: 2026-11-18', 'summary: Quick
 export const general: PackDef = {
   id: 'general',
   name: { zh: '通用 / 极简', en: 'General / minimal' },
-  description: { zh: '收件箱、项目、知识库、生活、日记与记忆地图；首页只有五张卡片。', en: 'Inbox, projects, knowledge, life, journal and memory atlas; five cards on home.' },
+  description: { zh: '收件箱、项目、知识库、生活、日记与记忆地图；首页精简聚焦今日日程与待办。', en: 'Inbox, projects, knowledge, life, journal and memory atlas; calm home focused on schedule and to-dos.' },
   persona: { zh: '不确定怎么分类、想先用起来再说的人。目录少，随用随建。', en: 'For anyone who wants to start now and organise later. Few folders, add more as needed.' },
   nav: {
     zh: defaultNavText('zh', [{ dir: 'knowledge', label: '知识库', label_en: 'Knowledge', icon: 'book-open', order: 50, area: 'knowledge' }, LIFE_NAV_ENTRY]),

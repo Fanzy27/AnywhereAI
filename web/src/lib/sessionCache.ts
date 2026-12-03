@@ -30,8 +30,13 @@ export interface CachedSession {
 }
 
 const memory = new Map<string, CachedSession>()
-/** Seqs already present in the device JSONL, per space+session: the file is append-only, so only new seqs are written. */
-const persistedSeqs = new Map<string, Set<number>>()
+/** Seqs already present in the device JSONL, per space+session (`seq -> isCoalesced`): append-only, so only new seqs or raw upgrades over coalesced seqs are written. */
+const persistedSeqs = new Map<string, Map<number, boolean>>()
+
+const isCoalescedEvent = (e: SessionEvent): boolean => {
+  const from = (e as { coalescedFromSeq?: unknown }).coalescedFromSeq
+  return typeof from === 'number' && Number.isInteger(from) && from >= 0 && from < e.seq
+}
 
 /**
  * Desktop shell bridge: an append-only JSONL file per session in the device data dir (main process). When present it is
@@ -74,7 +79,9 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
       const [events, meta] = await Promise.all([native.read(hub, id), native.meta(hub, id)])
       const list = Array.isArray(events.value) ? (events.value as SessionEvent[]) : []
       if (list.length > 0) {
-        persistedSeqs.set(keyOf(hub, id), new Set(list.map((e) => e.seq)))
+        const seen = new Map<number, boolean>()
+        for (const e of list) seen.set(e.seq, isCoalescedEvent(e))
+        persistedSeqs.set(keyOf(hub, id), seen)
         const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; windowStartSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
         const clipped = list.length > MAX_CACHED_EVENTS
         const sliced = clipped ? list.slice(list.length - MAX_CACHED_EVENTS) : list
@@ -116,14 +123,19 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
   if (native !== undefined) {
     try {
       const key = keyOf(rec.hub, rec.id)
-      const seen = persistedSeqs.get(key) ?? new Set<number>()
-      const fresh = rec.events.filter((e) => !seen.has(e.seq))
+      const seen = persistedSeqs.get(key) ?? new Map<number, boolean>()
+      const fresh = rec.events.filter((e) => {
+        const prev = seen.get(e.seq)
+        if (prev === undefined) return true
+        // Re-append when an authoritative raw DB event supersedes a previously persisted coalesced frame.
+        return prev === true && !isCoalescedEvent(e)
+      })
       let ok = true
       for (let i = 0; i < fresh.length; i += NATIVE_APPEND_BATCH) {
         const batch = fresh.slice(i, i + NATIVE_APPEND_BATCH)
         const appended = await native.append(rec.hub, rec.id, batch)
         if (!appended.ok) { ok = false; break }
-        for (const e of batch) seen.add(e.seq)
+        for (const e of batch) seen.set(e.seq, isCoalescedEvent(e))
       }
       if (ok) {
         persistedSeqs.set(key, seen)

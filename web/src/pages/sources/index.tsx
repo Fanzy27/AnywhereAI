@@ -15,8 +15,6 @@ import {
   type DeviceSummary,
   type InfoSource,
   type ImportResult,
-  type OAuthAppStatus,
-  type OAuthProviderId,
   type SourceEvent,
   type SourceSubject,
 } from '../../lib/api/sources'
@@ -32,9 +30,9 @@ import {
   subjectForTextDocument,
 } from './importScope'
 import { SourceSetup, KIND_ICONS } from './SourceSetup'
+import { SecretInput } from './SourceSetupModal'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
-import { OAuthConnectCard } from './OAuthConnectCard'
 import {
   buildFolderBridgeCommand,
   buildQuickPushCurl,
@@ -45,27 +43,12 @@ import {
   customSourcesDocUrl,
   isBridgeSource,
   isInboxSubject,
+  isLegacyOAuthProvider,
   isMailSource,
+  secretUpdateLabelKey,
   supportsAllMode,
 } from './sourceGuidance'
 import './sources.css'
-
-function oauthProviderForSource(source: InfoSource): OAuthProviderId | null {
-  switch (source.provider) {
-    case 'gmail_oauth':
-      return 'google'
-    case 'outlook_oauth':
-      return 'microsoft'
-    case 'slack_oauth':
-      return 'slack'
-    case 'discord_oauth':
-      return 'discord'
-    case 'feishu_oauth':
-      return source.connectorConfig?.region === 'lark' ? 'lark' : 'feishu'
-    default:
-      return null
-  }
-}
 
 const errorCode = (e: unknown) =>
   isApiError(e)
@@ -391,9 +374,8 @@ function SourceDetails({
   const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [selectedDeviceId, setSelectedDeviceId] = useState(source.deviceId ?? '')
   const [newSecret, setNewSecret] = useState('')
-  const [oauthAppStatus, setOAuthAppStatus] = useState<OAuthAppStatus | undefined>(undefined)
 
-  const oauthProvider = oauthProviderForSource(source)
+  const legacyOAuth = isLegacyOAuthProvider(source.provider)
 
   const input = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
@@ -450,12 +432,6 @@ function SourceDetails({
       if (source.placement === 'local_device') {
         const devs = await sourcesApi.devices().catch(() => ({ devices: [] }))
         if (valid()) setDevices(devs.devices)
-      }
-      if (oauthProvider) {
-        const out = await sourcesApi.oauthApps().catch(() => ({ apps: [] }))
-        if (valid()) {
-          setOAuthAppStatus(out.apps.find((a) => a.provider === oauthProvider))
-        }
       }
     })
   }, [])
@@ -550,7 +526,7 @@ function SourceDetails({
       if (valid()) {
         setNewSecret('')
         await onChanged()
-        toast(t('sources.savedTargets'))
+        toast(t('sources.credentialsSaved'), { tone: 'ok' })
       }
     })
   }
@@ -700,21 +676,15 @@ function SourceDetails({
               }}
             />
           )}
-          {oauthProvider && (
-            <OAuthConnectCard
-              provider={oauthProvider}
-              sourceId={source.id}
-              appStatus={oauthAppStatus}
-              onAppUpdated={setOAuthAppStatus}
-              onCompleted={(payload) => {
-                toast(
-                  t('sources.oauth.reconnected', {
-                    account: payload.accountLabel || source.accountLabel || source.name,
-                  }),
-                )
-                void onChanged()
-              }}
-            />
+          {legacyOAuth && (
+            <p className="sources-calm-note">{t('sources.legacyOAuthNotice')}</p>
+          )}
+          {supportsSecretUpdate && tab !== 'connect' && (
+            <div className="sources-actions">
+              <Button variant="secondary" onClick={() => setTab('connect')}>
+                {t('sources.authUpdateBtn')}
+              </Button>
+            </div>
           )}
         </div>
       )}
@@ -877,22 +847,35 @@ function SourceDetails({
             </div>
           )}
 
-          {oauthProvider && (
+          {legacyOAuth && (
             <div className="sources-provider-panel">
-              <OAuthConnectCard
-                provider={oauthProvider}
-                sourceId={source.id}
-                appStatus={oauthAppStatus}
-                onAppUpdated={setOAuthAppStatus}
-                onCompleted={(payload) => {
-                  toast(
-                    t('sources.oauth.reconnected', {
-                      account: payload.accountLabel || source.accountLabel || source.name,
-                    }),
-                  )
-                  void onChanged()
-                }}
-              />
+              <p className="sources-warn-note">{t('sources.legacyOAuthNotice')}</p>
+            </div>
+          )}
+
+          {source.provider === 'imap' && source.connectorConfig && (
+            <div className="sources-conn-meta">
+              {typeof source.connectorConfig.username === 'string' && source.connectorConfig.username && (
+                <span><strong>{t('sources.imap.username')}</strong> {source.connectorConfig.username}</span>
+              )}
+              {typeof source.connectorConfig.host === 'string' && source.connectorConfig.host && (
+                <span>
+                  <strong>IMAP</strong>{' '}
+                  <code>{source.connectorConfig.host}:{String(source.connectorConfig.port ?? 993)}</code>
+                </span>
+              )}
+            </div>
+          )}
+
+          {source.provider === 'feishu_app' && source.connectorConfig && (
+            <div className="sources-conn-meta">
+              <span>
+                <strong>{t('sources.feishu.region')}</strong>{' '}
+                {source.connectorConfig.region === 'lark' ? t('sources.feishu.regionGlobal') : t('sources.feishu.regionCn')}
+              </span>
+              {typeof source.connectorConfig.appId === 'string' && source.connectorConfig.appId && (
+                <span><strong>App ID</strong> <code>{source.connectorConfig.appId}</code></span>
+              )}
             </div>
           )}
 
@@ -931,21 +914,19 @@ function SourceDetails({
           {supportsSecretUpdate && (
             <div className="sources-provider-panel">
               <label className="sources-field">
-                {t('sources.updateSecret')}
+                {t(secretUpdateLabelKey(source.provider))}
                 <div className="sources-inline-input">
-                  <input
-                    className="input"
-                    type="password"
+                  <SecretInput
                     value={newSecret}
-                    onChange={(e) => setNewSecret(e.target.value)}
-                    placeholder={source.hasSecret ? '•••••••• (saved)' : ''}
+                    onChange={setNewSecret}
+                    placeholder={source.hasSecret ? t('sources.secretUpdatePlaceholder') : ''}
                   />
                   <Button
                     variant="secondary"
                     disabled={busy || !newSecret.trim()}
                     onClick={() => void saveCredentialUpdate()}
                   >
-                    {t('sources.saveTargets')}
+                    {t('sources.saveCredentials')}
                   </Button>
                 </div>
               </label>

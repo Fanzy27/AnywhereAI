@@ -66,6 +66,9 @@ public class WidgetConfigActivity extends AppCompatActivity {
 
         TextView titleView = findViewById(R.id.cfg_title);
         TextView hintView = findViewById(R.id.cfg_hint);
+        TextView projectLabel = findViewById(R.id.cfg_project_label);
+        TextView daysLabel = findViewById(R.id.cfg_days_label);
+        TextView countLabel = findViewById(R.id.cfg_count_label);
         View projectSection = findViewById(R.id.cfg_project_section);
         Spinner projectSpinner = findViewById(R.id.cfg_project_spinner);
         View daysSection = findViewById(R.id.cfg_days_section);
@@ -73,6 +76,10 @@ public class WidgetConfigActivity extends AppCompatActivity {
         Spinner countSpinner = findViewById(R.id.cfg_count_spinner);
         Button confirmBtn = findViewById(R.id.cfg_confirm_btn);
         Button cancelBtn = findViewById(R.id.cfg_cancel_btn);
+
+        if (projectLabel != null) projectLabel.setText(zh ? "项目筛选" : "Project filter");
+        if (daysLabel != null) daysLabel.setText(zh ? "日程范围" : "Schedule range");
+        if (countLabel != null) countLabel.setText(zh ? "显示条数" : "Max items");
 
         String catName = WidgetModels.CAT_INBOX.equals(category)
                 ? (zh ? "收件箱小组件" : "Inbox Widget")

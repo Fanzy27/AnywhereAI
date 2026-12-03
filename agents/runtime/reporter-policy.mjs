@@ -1,4 +1,4 @@
-// Restricted runtime enforcement for the built-in periodic report worker bot (报告员).
+// Restricted runtime enforcement for the built-in periodic report worker bot (简报Bot).
 // The reporter bot reads sessions/sources via its restricted `mcp__anywhere__*` tools, inspects the Vault via native
 // read tools, and may ONLY write Markdown files inside the local Vault directory (no shell/exec/browser/subagent, no
 // writes outside Vault). Enforced via `policy-core.mjs` + Vault realpath write validation.
@@ -38,10 +38,10 @@ export const REPORTER_NATIVE_WRITE_TOOLS = NATIVE_WRITE_TOOLS
 export const REPORTER_NATIVE_TOOLS = NATIVE_FILE_TOOLS
 
 export const REPORTER_DENY_REASON =
-  '报告员仅允许使用原生文档读写工具（限 Vault 目录）与已授权的只读查询/report_deliver 工具，不能执行终端命令、操控浏览器或派发其他 Agent。'
+  '简报Bot 仅允许使用原生文档读写工具（限 Vault 目录）与已授权的只读查询/report_deliver 工具，不能执行终端命令、操控浏览器或派发其他 Agent。'
 
 export const REPORTER_VAULT_ONLY_REASON =
-  '报告员只能修改文档库（Vault）目录内的 Markdown 文档，禁止写入 Vault 之外的任意路径。'
+  '简报Bot 只能修改文档库（Vault）目录内的 Markdown 文档，禁止写入 Vault 之外的任意路径。'
 
 export function isReporterToolAllowed(name) {
   if (typeof name !== 'string' || name === '') return false

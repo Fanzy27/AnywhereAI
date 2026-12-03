@@ -134,7 +134,7 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
   <p class="meta">创建于 ${date}</p>
   <section class="card">
     <h2>概览</h2>
-    <p>在这里编写富排版 HTML 文档，支持内联样式、SVG 图表与 Vault 图片。</p>
+    <p>在这里编写富排版 HTML 文档，支持内联样式、SVG 图表与文档库图片。</p>
   </section>
 </body>
 </html>

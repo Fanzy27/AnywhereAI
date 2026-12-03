@@ -306,8 +306,8 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     if (source.cloud_analysis !== true) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', 'cloud analysis is off for this source')
     const worker = monitor()
     const st = await worker.status()
-    if (!st.configured) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', st.requested === 'bot' ? '监控员 Bot 还没有上线（先启动运行时并完成 provision）' : 'no model configured (AA_LLM_BASE_URL / AA_LLM_API_KEY) and no 监控员 bot')
-    if (st.mode === 'bot' && !st.botAvailable) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', '监控员 Bot 不在线')
+    if (!st.configured) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', st.requested === 'bot' ? '信息源Bot 还没有上线（先启动运行时并完成 provision）' : 'no model configured (AA_LLM_BASE_URL / AA_LLM_API_KEY) and no 信息源Bot')
+    if (st.mode === 'bot' && !st.botAvailable) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', '信息源Bot 不在线')
     const closed = await closePendingTail(hub.db, id)
     const result = await worker.runOnce({ maxWindows: 3 })
     log.info({ sourceId: id, closed: closed.created, result }, 'manual analysis run')
@@ -455,7 +455,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const recentCandidates = (await hub.db.query<{ id: string; kind: string; title: string; status: string; created_at: number }>(
       `SELECT id, kind, title, status, created_at FROM candidates ORDER BY created_at DESC, id DESC LIMIT 5`)).rows
     return {
-      mode: isBotMode ? 'bot' : 'worker', agentId, name: '监控员', enabled: cfg.AA_EXTRACT_ENABLED, configured: st?.configured ?? (resolved !== null),
+      mode: isBotMode ? 'bot' : 'worker', agentId, name: '信息源Bot', enabled: cfg.AA_EXTRACT_ENABLED, configured: st?.configured ?? (resolved !== null),
       requestedMode: cfg.AA_MONITOR_MODE, effectiveMode: st?.mode ?? (isBotMode ? 'bot' : 'idle'), botAgentId: st?.botAgentId ?? cfg.AA_MONITOR_AGENT_ID,
       model: bot?.model ?? cfg.AA_LLM_MODEL, bot,
       queue: { pendingWindows: Number(queue?.pending ?? 0), processingWindows: Number(queue?.processing ?? 0) },

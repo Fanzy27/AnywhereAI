@@ -1003,6 +1003,13 @@ export class ProjectsService {
     try {
       if (!botAgentId) {
         const botName = body.botName ?? `${cur.name} 管家`
+        const projectDevice = effectiveDefaultAgentId
+          ? await this.hub.auth.getDevice(cur.device_id).catch(() => null)
+          : null
+        const projectHello = projectDevice?.node_hello as NodeHello | null | undefined
+        const effectiveDefaultAgentName = effectiveDefaultAgentId
+          ? (projectHello?.agents?.find((a) => a.id === effectiveDefaultAgentId)?.name ?? null)
+          : null
         // `defaultModel` and `defaultEffort` belong to the project's execution CLI agent (e.g. Codex / Claude Code on `cur.device_id`),
         // not the Super Agent host's DS-Bot provider; let the Project Bot inherit the Bot host's default model instead of passing a
         // foreign provider model/effort id that DS-Bot will refuse.
@@ -1015,6 +1022,7 @@ export class ProjectsService {
               projectId: id,
               name: cur.name,
               slug: cur.slug,
+              ...(cur.description?.trim() ? { description: cur.description.trim() } : {}),
               deviceId: cur.device_id,
               ...(cur.device_name ? { deviceName: cur.device_name } : {}),
               rootPath: cur.root_path,
@@ -1023,6 +1031,7 @@ export class ProjectsService {
               autonomyMode: effectiveAutonomyMode,
               ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
               defaultAgentId: effectiveDefaultAgentId,
+              defaultAgentName: effectiveDefaultAgentName,
               defaultPermission: effectiveDefaultPermission,
               defaultModeId: effectiveDefaultModeId,
               defaultModel: effectiveDefaultModel,

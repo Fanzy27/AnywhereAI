@@ -10,7 +10,7 @@ import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
 import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
-import { docBackend, useLiveMode } from '../lib/api'
+import { docBackend, useDemoMode, useLiveMode } from '../lib/api'
 import { docSync } from '../features/live/docSync'
 import { errText } from '../features/live/errors'
 import { openLiveSession, useLiveProjects } from '../features/live/useLive'
@@ -30,20 +30,44 @@ import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
 import type { TodoItem } from '../data/types'
 import { AutoGrowTextarea, Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import { clampHomeLimit } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
+
+export interface WidgetProps {
+  go: PageProps['go']
+  settings?: Record<string, unknown>
+  /** Hard display cap enforced by Home (desktop/phone). */
+  maxItems?: number
+  /** Selected date (`YYYY-MM-DD`) when driven by the Home 7-day strip. */
+  selectedDate?: string
+  /** Omit the widget's outer SectionHeader (used inside Home tabbed/segmented containers). */
+  hideHeader?: boolean
+  /** Enable built-in All / Due-this-week filter inside WidgetTodos. */
+  showWeekFilter?: boolean
+  /** Callback to jump selectedDate back to today. */
+  onResetToday?: () => void
+}
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
 function WidgetShell({
-  id, title, action, children, className,
+  id, title, action, children, className, hideHeader,
 }: {
   id?: WidgetId
   title: string
   action?: React.ReactNode
   children: React.ReactNode
   className?: string
+  hideHeader?: boolean
 }) {
+  if (hideHeader) {
+    return (
+      <div className={cx('wb-widget-bare', className)} data-widget={id}>
+        {children}
+      </div>
+    )
+  }
   return (
     <section className={cx('wb-widget', className)} aria-labelledby={id ? `wh-${id}` : undefined} data-widget={id}>
       <SectionHeader title={title} action={action} />
@@ -54,31 +78,48 @@ function WidgetShell({
 
 // ---- WidgetSchedule --------------------------------------------------------
 
-export function WidgetSchedule({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
+export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday }: WidgetProps) {
   const { events } = useStore()
   const t = useT(); const lang = useLang()
   const today = ymd(0)
+  const activeDay = selectedDate ?? today
   const days = numSetting('schedule', settings, 'days')
-  const lastDay = ymd(days - 1)
+  const lastDay = selectedDate ?? ymd(days - 1)
   const nowIso = `${today}T${pad2(NOW.getHours())}:${pad2(NOW.getMinutes())}:00`
 
-  const todayEvs = useMemo(
+  const matchingEvs = useMemo(
     () =>
       events
-        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= today && e.start.slice(0, 10) <= lastDay)
-        .sort((a, b) => days === 1
+        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= activeDay && e.start.slice(0, 10) <= lastDay)
+        .sort((a, b) => (selectedDate || days === 1)
           ? (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))
-          : a.start.slice(0, 10).localeCompare(b.start.slice(0, 10)) || (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start)))
-        .slice(0, days === 1 ? 5 : 5 * days),
-    [events, today, lastDay, days],
+          : a.start.slice(0, 10).localeCompare(b.start.slice(0, 10)) || (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))),
+    [events, activeDay, lastDay, days, selectedDate],
   )
 
-  const allDay = todayEvs.filter((e) => e.allDay)
-  const timed  = todayEvs.filter((e) => !e.allDay)
+  const allDay = matchingEvs.filter((e) => e.allDay)
+  const allTimed = matchingEvs.filter((e) => !e.allDay)
+  const timedCap = maxItems !== undefined ? maxItems : (days === 1 ? 5 : 5 * days)
+  const timed = allTimed.slice(0, timedCap)
+  const remainingTimed = Math.max(0, allTimed.length - timed.length)
+  const showingOtherDay = Boolean(selectedDate && selectedDate !== today)
 
-  if (!todayEvs.length) return (
-    <WidgetShell id="schedule" title={t('home.widget.schedule')}>
-      <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
+  const headerAction = (
+    <div className="wb-head-actions">
+      {showingOtherDay && onResetToday && (
+        <button type="button" className="wb-link" onClick={onResetToday}>
+          {t('home.focus.backToday')}
+        </button>
+      )}
+      <button className="wb-link" onClick={() => go('calendar')} aria-label={t('home.widget.schedule')}>
+        {t('home.schedule.openCal')} <ChevronRightIc size={14} aria-hidden />
+      </button>
+    </div>
+  )
+
+  if (!matchingEvs.length) return (
+    <WidgetShell id="schedule" title={t('home.widget.schedule')} action={headerAction} hideHeader={hideHeader}>
+      <p className="faint wb-empty">{t('home.schedule.emptyDay')}</p>
     </WidgetShell>
   )
 
@@ -86,48 +127,60 @@ export function WidgetSchedule({ go, settings }: { go: PageProps['go']; settings
     <WidgetShell
       id="schedule"
       title={t('home.widget.schedule')}
-      action={<button className="wb-link" onClick={() => go('calendar')} aria-label={t('home.widget.schedule')}><ChevronRightIc size={16} aria-hidden /></button>}
+      action={headerAction}
+      hideHeader={hideHeader}
     >
       {allDay.length > 0 && (
         <div className="wb-sch-allday">
-          {allDay.map((e) => <span key={e.id} className="wb-sch-allday-ev">{e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
+          {allDay.slice(0, 3).map((e) => <span key={e.id} className="wb-sch-allday-ev">{!selectedDate && e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
         </div>
       )}
-      <ol className="wb-sch-list" aria-label={t('today.tl.label')}>
-        {timed.map((e) => {
-          const ongoing = e.start <= nowIso && e.end > nowIso
-          return (
-            <li key={e.id}>
-              <button className="wb-sch-row" onClick={() => go('calendar', e.id)}>
-                <span className="wb-sch-time">{clock(e.start)}</span>
-                <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
-                <span className="wb-sch-title">
-                  {e.start.slice(0, 10) !== today && <span className="wb-sch-day">{dayLabel(e.start, lang)}</span>}
-                  {e.title}
-                  {ongoing && <span className="wb-badge-on">{t('today.tl.ongoing')}</span>}
-                  {e.status === 'pending' && <span className="wb-badge-warn">{t('today.tl.pending')}</span>}
-                  {e.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-                </span>
-              </button>
-            </li>
-          )
-        })}
-      </ol>
+      {timed.length > 0 && (
+        <ol className="wb-sch-list" aria-label={t('today.tl.label')}>
+          {timed.map((e) => {
+            const ongoing = e.start <= nowIso && e.end > nowIso
+            return (
+              <li key={e.id}>
+                <button className="wb-sch-row" onClick={() => go('calendar', e.id)}>
+                  <span className="wb-sch-time">{clock(e.start)}</span>
+                  <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
+                  <span className="wb-sch-title">
+                    {!selectedDate && e.start.slice(0, 10) !== today && <span className="wb-sch-day">{dayLabel(e.start, lang)}</span>}
+                    <span className="wb-sch-name">{e.title}</span>
+                    {ongoing && <span className="wb-badge-on">{t('today.tl.ongoing')}</span>}
+                    {e.status === 'pending' && <span className="wb-badge-warn">{t('today.tl.pending')}</span>}
+                    {e.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ol>
+      )}
+      {remainingTimed > 0 && (
+        <button type="button" className="wb-todo-more" onClick={() => go('calendar')}>
+          {t('home.schedule.more', { n: remainingTimed })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
     </WidgetShell>
   )
 }
 
 // ---- WidgetTodos -----------------------------------------------------------
 
-export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
+export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader }: WidgetProps) {
   const { todos, toggleTodo, addTodo, toast } = useStore()
   const t = useT()
+  const phone = useBreakpoint() === 'phone'
   const today = ymd(0)
-  const limit = numSetting('todos', settings, 'limit')
+  const weekEnd = ymd(7)
+  const configuredLimit = numSetting('todos', settings, 'limit')
+  const limit = maxItems !== undefined ? clampHomeLimit(configuredLimit, maxItems) : configuredLimit
   // single call site for the ▶ Start affordance: chip -> controlled launch dialog
   // keep ids, not objects: after the detail sheet saves, the launch dialog must see the re-parsed todo (new notes/agent)
   const [launchingId, setLaunching] = useState<string | null>(null)
   const [detailId, setDetail] = useState<string | null>(null)
+  const [filter, setFilter] = useState<'all' | 'week'>('all')
   const launching = launchingId ? todos.find((x) => x.id === launchingId) ?? null : null
   const detail = detailId ? todos.find((x) => x.id === detailId) ?? null : null
   const [draft, setDraft] = useState('')
@@ -144,8 +197,13 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
       })
   }, [todos, today])
 
-  const visible = useMemo(() => allOpen.slice(0, limit), [allOpen, limit])
-  const remaining = Math.max(0, allOpen.length - visible.length)
+  const filteredOpen = useMemo(
+    () => (showWeekFilter && filter === 'week' ? allOpen.filter((x) => Boolean(x.due && x.due <= weekEnd)) : allOpen),
+    [allOpen, filter, showWeekFilter, weekEnd],
+  )
+
+  const visible = useMemo(() => filteredOpen.slice(0, limit), [filteredOpen, limit])
+  const remaining = Math.max(0, filteredOpen.length - visible.length)
 
   const submitQuickTodo = () => {
     const text = draft.trim()
@@ -155,11 +213,40 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
     toast(t('home.todos.added'), { tone: 'ok' })
   }
 
+  const filterPill = showWeekFilter ? (
+    <div className="wb-filter-pills" role="tablist" aria-label={t('home.widget.todos')}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={filter === 'all'}
+        className={cx('wb-filter-pill', filter === 'all' && 'active')}
+        onClick={() => setFilter('all')}
+      >
+        {t('home.todos.filter.all')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={filter === 'week'}
+        className={cx('wb-filter-pill', filter === 'week' && 'active')}
+        onClick={() => setFilter('week')}
+      >
+        {t(phone ? 'home.todos.filter.weekShort' : 'home.todos.filter.week')}
+      </button>
+    </div>
+  ) : null
+
   return (
     <WidgetShell
       id="todos"
       title={t('home.widget.todos')}
-      action={<button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}><ChevronRightIc size={16} aria-hidden /></button>}
+      hideHeader={hideHeader}
+      action={
+        <div className="wb-head-actions">
+          {filterPill}
+          <button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}><ChevronRightIc size={16} aria-hidden /></button>
+        </div>
+      }
     >
       <form className="wb-todo-add" onSubmit={(e) => { e.preventDefault(); submitQuickTodo() }}>
         <input
@@ -173,7 +260,7 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
         {draft.trim() && <Button variant="primary" size="sm" type="submit">{t('home.todos.addBtn')}</Button>}
       </form>
       {visible.length === 0 ? (
-        <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
+        <p className="faint wb-empty">{t(showWeekFilter && filter === 'week' ? 'home.todos.emptyWeek' : 'home.todos.empty')}</p>
       ) : (
         <ul className="wb-todo-list">
           {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo.id)} onOpen={() => setDetail(todo.id)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
@@ -322,16 +409,18 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetProjects --------------------------------------------------------
 
-export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
+export function WidgetProjects({ go, settings, maxItems, hideHeader }: WidgetProps) {
   const { docs, todos, documentBodies, lang, sessions } = useStore()
   const live = useLiveMode()
+  const demo = useDemoMode()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: true })
   const t = useT()
 
-  const limit = numSetting('projects', settings, 'limit')
+  const configuredLimit = numSetting('projects', settings, 'limit')
+  const limit = maxItems !== undefined ? clampHomeLimit(configuredLimit, maxItems) : configuredLimit
   const files = useMemo(() => documentFiles(docs), [docs])
 
-  const liveRows = useMemo(() => {
+  const allLiveSorted = useMemo(() => {
     if (!live) return []
     return liveProjects.data
       .filter((p) => p.status !== 'archived')
@@ -343,6 +432,10 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
         if (a.hasBot !== b.hasBot) return a.hasBot ? -1 : 1
         return b.updatedAt - a.updatedAt || a.name.localeCompare(b.name)
       })
+  }, [live, liveProjects.data])
+
+  const liveRows = useMemo(() => {
+    return allLiveSorted
       .slice(0, limit)
       .map((p) => {
         const childSessions = sessions
@@ -360,18 +453,16 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
           latestTitle,
         }
       })
-  }, [live, liveProjects.data, limit, sessions, t])
+  }, [allLiveSorted, limit, sessions, t])
 
   const boundDocPaths = useMemo(
-    () => new Set(liveRows.map((r) => (r.project.docPath ? normalizeProjectDocPath(r.project.docPath) : '')).filter(Boolean)),
-    [liveRows],
+    () => new Set(allLiveSorted.map((p) => (p.docPath ? normalizeProjectDocPath(p.docPath) : '')).filter(Boolean)),
+    [allLiveSorted],
   )
 
-  const docRows = useMemo(() => {
-    const remainingLimit = Math.max(0, limit - liveRows.length)
-    if (remainingLimit === 0) return []
+  const allDocRoots = useMemo(() => {
     const enriched = files.map((n) => {
-      const body = documentBodies[n.path] ?? BODIES[lang]?.[n.path] ?? ''
+      const body = documentBodies[n.path] ?? (demo ? BODIES[lang]?.[n.path] : undefined) ?? ''
       const fm = parseFrontmatter(body)
       const status = fm && 'fields' in fm ? fm.fields.status : undefined
       return { ...n, status, order: n.order ?? orderFromBody(body) }
@@ -389,7 +480,13 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       const bu = latestSubtreeUpdatedAt(b, (d) => d.updatedAt)
       return bu.localeCompare(au) || a.doc.path.localeCompare(b.doc.path)
     })
-    return roots.slice(0, remainingLimit).map((entry) => {
+    return roots
+  }, [files, documentBodies, lang, demo, boundDocPaths])
+
+  const docRows = useMemo(() => {
+    const remainingLimit = Math.max(0, limit - liveRows.length)
+    if (remainingLimit === 0) return []
+    return allDocRoots.slice(0, remainingLimit).map((entry) => {
       const rootPath = entry.doc.path
       const subCount = countSubtreeProjects(entry, { activeOnly: true })
       const openTodos = todos.filter((x) => !x.done && (
@@ -399,19 +496,21 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       )).length
       return { node: entry.doc, status: entry.doc.status, subCount, openTodos }
     })
-  }, [files, todos, documentBodies, lang, limit, liveRows.length, boundDocPaths])
+  }, [allDocRoots, todos, limit, liveRows.length])
+
+  const remainingProjects = Math.max(0, allLiveSorted.length + allDocRoots.length - (liveRows.length + docRows.length))
 
   const nextAction = useCallback(
     (path: string): string => {
-      const body = documentBodies[path] ?? BODIES[lang]?.[path] ?? ''
+      const body = documentBodies[path] ?? (demo ? BODIES[lang]?.[path] : undefined) ?? ''
       const m = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
       return ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^[-*]\s*/, '').replace(/^\d+[.)、]\s*/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
     },
-    [documentBodies, lang],
+    [documentBodies, lang, demo],
   )
 
   if (!liveRows.length && !docRows.length) return (
-    <WidgetShell id="projects" title={t('home.widget.projects')}>
+    <WidgetShell id="projects" title={t('home.widget.projects')} hideHeader={hideHeader}>
       <p className="faint wb-empty">{t('home.projects.empty')}</p>
     </WidgetShell>
   )
@@ -420,6 +519,7 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
     <WidgetShell
       id="projects"
       title={t('home.widget.projects')}
+      hideHeader={hideHeader}
       action={
         <button className="wb-link" onClick={() => go(liveRows.length > 0 ? 'chat' : 'docs', liveRows.length > 0 ? undefined : '@projects')} aria-label={t('docs.hub.projects')}>
           <ChevronRightIc size={16} aria-hidden />
@@ -489,28 +589,35 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
           )
         })}
       </ul>
+      {remainingProjects > 0 && (
+        <button type="button" className="wb-todo-more" onClick={() => go(liveRows.length > 0 ? 'chat' : 'docs', liveRows.length > 0 ? undefined : '@projects')}>
+          {t('home.projects.more', { n: remainingProjects })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
     </WidgetShell>
   )
 }
 
 // ---- WidgetRecentDocs ------------------------------------------------------
 
-export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
+export function WidgetRecentDocs({ go, settings, maxItems, hideHeader }: WidgetProps) {
   const { docs } = useStore()
   const t = useT(); const lang = useLang()
 
-  const limit = numSetting('recent_docs', settings, 'limit')
+  const configuredLimit = numSetting('recent_docs', settings, 'limit')
+  const limit = maxItems !== undefined ? clampHomeLimit(configuredLimit, maxItems) : configuredLimit
   const files = useMemo(() => documentFiles(docs), [docs])
   const titleByPath = useMemo(() => new Map(files.map((n) => [n.path, n.title])), [files])
-  const recent = useMemo(
+  const allRecent = useMemo(
     () =>
       [...files]
         // keep home layout, memory atlas, system config docs and AGENTS.md rule guides out of "recent"
         .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH && n.path !== 'memory' && n.zone !== 'system' && !n.path.startsWith('system/') && n.path !== 'AGENTS.md' && !n.path.endsWith('/AGENTS.md'))
-        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
-        .slice(0, limit),
-    [files, limit],
+        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
+    [files],
   )
+  const recent = useMemo(() => allRecent.slice(0, limit), [allRecent, limit])
+  const remainingDocs = Math.max(0, allRecent.length - recent.length)
 
   const parentHint = (path: string): string | undefined => {
     const slash = path.lastIndexOf('/')
@@ -520,7 +627,7 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
   }
 
   if (!recent.length) return (
-    <WidgetShell id="recent_docs" title={t('home.widget.recent_docs')}>
+    <WidgetShell id="recent_docs" title={t('home.widget.recent_docs')} hideHeader={hideHeader}>
       <p className="faint wb-empty">{t('home.docs.empty')}</p>
     </WidgetShell>
   )
@@ -529,6 +636,7 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
     <WidgetShell
       id="recent_docs"
       title={t('home.widget.recent_docs')}
+      hideHeader={hideHeader}
       action={
         <button className="wb-link" onClick={() => go('docs')} aria-label={t('docs.hub.browse')}>
           <ChevronRightIc size={16} aria-hidden />
@@ -555,13 +663,18 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
           )
         })}
       </ul>
+      {remainingDocs > 0 && (
+        <button type="button" className="wb-todo-more" onClick={() => go('docs')}>
+          {t('home.docs.more', { n: remainingDocs })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
     </WidgetShell>
   )
 }
 
 // ---- WidgetCapture ---------------------------------------------------------
 
-export function WidgetCapture({ go }: { go: PageProps['go'] }) {
+export function WidgetCapture({ go, hideHeader }: WidgetProps) {
   const { addCapture, settled } = useStore()
   const t = useT()
   const [text, setText] = useState('')
@@ -588,7 +701,7 @@ export function WidgetCapture({ go }: { go: PageProps['go'] }) {
   )
 
   return (
-    <WidgetShell id="capture" title={t('home.widget.capture')}>
+    <WidgetShell id="capture" title={t('home.widget.capture')} hideHeader={hideHeader}>
       <div className="wb-capture-box">
         <AutoGrowTextarea
           ref={ref}
@@ -703,7 +816,7 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetWeekStats -------------------------------------------------------
 
-export function WidgetWeekStats({ go }: { go: PageProps['go'] }) {
+export function WidgetWeekStats({ go, hideHeader }: WidgetProps) {
   const { events, todos } = useStore()
   const t = useT()
 
@@ -730,6 +843,7 @@ export function WidgetWeekStats({ go }: { go: PageProps['go'] }) {
     <WidgetShell
       id="week_stats"
       title={t('home.widget.week_stats')}
+      hideHeader={hideHeader}
       action={
         <button className="wb-link" onClick={() => go('calendar')} aria-label={t('home.widget.week_stats')}>
           <ChevronRightIc size={16} aria-hidden />
@@ -1033,32 +1147,35 @@ export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetPinned ----------------------------------------------------------
 
-export function WidgetPinned({ go }: { go: PageProps['go'] }) {
+export function WidgetPinned({ go, maxItems, hideHeader }: WidgetProps) {
   const { docs, documentBodies, lang } = useStore()
+  const demo = useDemoMode()
   const t = useT()
 
   const files = useMemo(() => documentFiles(docs), [docs])
-  const pinned = useMemo(
+  const allPinned = useMemo(
     () =>
       files
         .filter((n) => {
-          const body = documentBodies[n.path] ?? BODIES[lang]?.[n.path] ?? ''
+          const body = documentBodies[n.path] ?? (demo ? BODIES[lang]?.[n.path] : undefined) ?? ''
           const fm = parseFrontmatter(body)
           return fm !== null && 'fields' in fm && fm.fields.pinned === 'true'
         })
-        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
-        .slice(0, 6),
-    [files, documentBodies, lang],
+        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')),
+    [files, documentBodies, lang, demo],
   )
+  const cap = maxItems ?? 6
+  const pinned = useMemo(() => allPinned.slice(0, cap), [allPinned, cap])
+  const remaining = Math.max(0, allPinned.length - pinned.length)
 
   if (!pinned.length) return (
-    <WidgetShell id="pinned" title={t('home.widget.pinned')}>
+    <WidgetShell id="pinned" title={t('home.widget.pinned')} hideHeader={hideHeader}>
       <p className="faint wb-empty">{t('home.pinned.empty')}</p>
     </WidgetShell>
   )
 
   return (
-    <WidgetShell id="pinned" title={t('home.widget.pinned')}>
+    <WidgetShell id="pinned" title={t('home.widget.pinned')} hideHeader={hideHeader}>
       <ul className="wb-doc-list">
         {pinned.map((node) => (
           <li key={node.path}>
@@ -1070,21 +1187,29 @@ export function WidgetPinned({ go }: { go: PageProps['go'] }) {
           </li>
         ))}
       </ul>
+      {remaining > 0 && (
+        <button type="button" className="wb-todo-more" onClick={() => go('docs')}>
+          {t('home.docs.more', { n: remaining })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
     </WidgetShell>
   )
 }
 
 // ---- WidgetRunning ---------------------------------------------------------
 
-export function WidgetRunning({ go }: { go: PageProps['go'] }) {
+export function WidgetRunning({ go, maxItems, hideHeader }: WidgetProps) {
   const { tasks } = useStore()
   const t = useT()
   const phone = useBreakpoint() === 'phone'
 
-  const running = tasks.filter((tk) => tk.state === 'running' || tk.state === 'waiting_user').slice(0, 4)
+  const allRunning = tasks.filter((tk) => tk.state === 'running' || tk.state === 'waiting_user')
+  const cap = maxItems ?? 4
+  const running = allRunning.slice(0, cap)
+  const remaining = Math.max(0, allRunning.length - running.length)
 
   if (!running.length) return (
-    <WidgetShell id="running" title={t('home.widget.running')}>
+    <WidgetShell id="running" title={t('home.widget.running')} hideHeader={hideHeader}>
       <p className="faint wb-empty">{t('home.running.empty')}</p>
     </WidgetShell>
   )
@@ -1093,6 +1218,7 @@ export function WidgetRunning({ go }: { go: PageProps['go'] }) {
     <WidgetShell
       id="running"
       title={t('home.widget.running')}
+      hideHeader={hideHeader}
       action={phone ? undefined : (
         <button className="wb-link" onClick={() => go('console')} aria-label={t('home.agents.console')}>
           <ChevronRightIc size={16} aria-hidden />
@@ -1112,13 +1238,18 @@ export function WidgetRunning({ go }: { go: PageProps['go'] }) {
           </li>
         ))}
       </ul>
+      {remaining > 0 && !phone && (
+        <button type="button" className="wb-todo-more" onClick={() => go('console')}>
+          {t('home.list.more', { n: remaining })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
     </WidgetShell>
   )
 }
 
 // ---- Widget renderer map (used by home page) --------------------------------
 
-export type WidgetComponent = (props: { go: PageProps['go']; settings?: Record<string, unknown> }) => React.JSX.Element | null
+export type WidgetComponent = (props: WidgetProps) => React.JSX.Element | null
 
 export const WIDGET_COMPONENTS: Record<WidgetId, WidgetComponent> = {
   schedule:      WidgetSchedule,

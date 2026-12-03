@@ -16,6 +16,54 @@ const spaceDir = (base, space) => path.join(base, crypto.createHash('sha256').up
 const fileOf = (base, space, id) => path.join(spaceDir(base, space), `${safe(id)}.jsonl`)
 const metaOf = (base, space, id) => path.join(spaceDir(base, space), `${safe(id)}.meta.json`)
 
+function eventStartSeq(e) {
+  const from = e && e.coalescedFromSeq
+  return typeof from === 'number' && Number.isInteger(from) && from >= 0 && from < e.seq ? from : e.seq
+}
+
+function dedupeEvents(lines) {
+  const rawBySeq = new Map()
+  const coalesced = []
+  for (const e of lines) {
+    if (eventStartSeq(e) < e.seq) coalesced.push(e)
+    else rawBySeq.set(e.seq, e)
+  }
+  if (coalesced.length === 0) {
+    return [...rawBySeq.values()].sort((a, b) => a.seq - b.seq)
+  }
+  const uniqCoalesced = new Map()
+  for (const c of coalesced) {
+    uniqCoalesced.set(`${eventStartSeq(c)}:${c.seq}`, c)
+  }
+  const ordered = [...uniqCoalesced.values()].sort((a, b) => {
+    const spanDiff = (b.seq - eventStartSeq(b)) - (a.seq - eventStartSeq(a))
+    return spanDiff !== 0 ? spanDiff : eventStartSeq(a) - eventStartSeq(b)
+  })
+  const accepted = []
+  for (const c of ordered) {
+    const start = eventStartSeq(c)
+    const end = c.seq
+    const span = end - start + 1
+    let fullyCoveredByRaw = rawBySeq.size >= span
+    if (fullyCoveredByRaw) {
+      for (let s = start; s <= end; s++) {
+        if (!rawBySeq.has(s)) { fullyCoveredByRaw = false; break }
+      }
+    }
+    if (fullyCoveredByRaw) continue
+    if (accepted.some((a) => start <= a.end && end >= a.start)) continue
+    accepted.push({ start, end, event: c })
+    if (rawBySeq.size < span) {
+      for (const s of [...rawBySeq.keys()]) {
+        if (s >= start && s <= end) rawBySeq.delete(s)
+      }
+    } else {
+      for (let s = start; s <= end; s++) rawBySeq.delete(s)
+    }
+  }
+  return [...rawBySeq.values(), ...accepted.map((a) => a.event)].sort((a, b) => a.seq - b.seq)
+}
+
 function parseLinesText(text) {
   const out = []
   for (const line of text.split('\n')) {
@@ -94,9 +142,7 @@ function createSessionLog(base) {
       try {
         const stat = fs.statSync(file)
         if (stat.size > COMPACT_BYTES) {
-          const bySeq = new Map()
-          for (const e of readLines(file)) bySeq.set(e.seq, e)
-          const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+          const sorted = dedupeEvents(readLines(file))
           if (sorted.length > MAX_LINES) {
             writeAtomic(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
           }
@@ -125,9 +171,7 @@ function createSessionLog(base) {
         try {
           const stat = await fs.promises.stat(file)
           if (stat.size > COMPACT_BYTES) {
-            const bySeq = new Map()
-            for (const e of await readLinesAsync(file)) bySeq.set(e.seq, e)
-            const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+            const sorted = dedupeEvents(await readLinesAsync(file))
             if (sorted.length > MAX_LINES) {
               await writeAtomicAsync(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
             }
@@ -140,20 +184,14 @@ function createSessionLog(base) {
         return { appended: fresh.length, lastSeq }
       })
     },
-    /** All events held for this session, ascending seq, unique. */
+    /** All events held for this session, ascending seq, unique (reconciling any overlapping coalesced ranges). */
     read(space, id) {
       if (typeof space !== 'string' || typeof id !== 'string') throw new Error('E_VALIDATION')
-      const bySeq = new Map()
-      for (const e of readLines(fileOf(base, space, id))) bySeq.set(e.seq, e)
-      return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+      return dedupeEvents(readLines(fileOf(base, space, id)))
     },
     readAsync(space, id) {
       if (typeof space !== 'string' || typeof id !== 'string') return Promise.reject(new Error('E_VALIDATION'))
-      return enqueue(space, id, async () => {
-        const bySeq = new Map()
-        for (const e of await readLinesAsync(fileOf(base, space, id))) bySeq.set(e.seq, e)
-        return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
-      })
+      return enqueue(space, id, async () => dedupeEvents(await readLinesAsync(fileOf(base, space, id))))
     },
     meta(space, id) {
       try { return JSON.parse(fs.readFileSync(metaOf(base, space, id), 'utf8')) } catch { return {} }

@@ -15,7 +15,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
-import { buildReportHandoffWakeText, buildReportWorkerPrompt } from '../src/reports/prompts.ts'
+import { buildReportHandoffWakeText, buildReportWorkerPrompt, buildUserRhythmContext, extractMeaningfulDocNotes } from '../src/reports/prompts.ts'
 import { ProactiveScheduler } from '../src/chief/proactive.ts'
 import { localDayStart } from '../src/digest/daily.ts'
 import { inboxBus } from '../src/extract/inbox-bus.ts'
@@ -80,10 +80,12 @@ after(async () => {
   await env.close()
 })
 
-test('built-in 报告员 is protected from duplicate creation and deletion, and provisions restricted MCP token', async () => {
-  const createRes = await env.http('POST', '/api/v1/bots', { body: { name: REPORTER_BOT_NAME } })
-  assert.equal(createRes.status, 409)
-  assert.equal(createRes.body.error.code, 'E_CONFLICT')
+test('built-in 简报Bot & 信息源Bot (new and legacy names) are protected from duplicate creation and deletion, and provision restricted MCP token', async () => {
+  for (const reserved of [REPORTER_BOT_NAME, '信息源Bot', '报告员', '监控员']) {
+    const createRes = await env.http('POST', '/api/v1/bots', { body: { name: reserved } })
+    assert.equal(createRes.status, 409, `expected 409 for reserved name ${reserved}`)
+    assert.equal(createRes.body.error.code, 'E_CONFLICT')
+  }
 
   const delRes = await env.http('DELETE', '/api/v1/bots/ag_reporter')
   assert.equal(delRes.status, 409)
@@ -196,9 +198,11 @@ test('same-day morning -> evening -> daily_digest share ONE worker session; repo
   assert.equal(wakeRow.hidden, true)
   assert.ok(wakeRow.text.includes('TAIL_RICH_HANDOFF_OK'), 'rich >14k handoff must NOT be truncated at 12k')
   assert.ok(wakeRow.text.includes(`[[worker:${m.workerSessionId}|`), 'wake must carry worker chip link')
-  assert.match(wakeRow.text, /350–750 字/)
+  assert.match(wakeRow.text, /320–480 字/)
   assert.match(wakeRow.text, /按项目\/主线分组/)
   assert.match(wakeRow.text, /前因后果/)
+  assert.match(wakeRow.text, /温润贴心/)
+  assert.match(wakeRow.text, /近况与作息线索/)
   assert.ok(wakeRow.text.includes('确认月报默认时间 20:30'), 'needs_user_decision stays surfaced for actionability')
   assert.ok(!wakeRow.text.includes('无损压缩上线'), 'key_highlights must not be duplicated into wake when handoff_markdown is substantive')
   assert.ok(!wakeRow.text.includes('观察线上运行'), 'follow_ups must not be duplicated into wake when handoff_markdown is substantive')
@@ -345,7 +349,7 @@ test('buildReportHandoffWakeText falls back to keyHighlights/followUps only when
     followUps: ['重复跟进内容'],
     needsUserDecision: ['确认下周主线'],
   })
-  assert.match(normal, /400–800 字/)
+  assert.match(normal, /360–540 字/)
   assert.ok(!normal.includes('重复高亮内容'), 'substantive handoff must not duplicate keyHighlights')
   assert.ok(!normal.includes('重复跟进内容'), 'substantive handoff must not duplicate followUps')
   assert.ok(normal.includes('确认下周主线'), 'needsUserDecision remains visible with dedupe hint')
@@ -649,4 +653,119 @@ test('daily_digest delivery emits real-time SSE + unread notification immediatel
     nowMs = prevNow
     await env.core.chief.proactivity.update(prevSettings)
   }
+})
+
+test('extractMeaningfulDocNotes filters starter-pack placeholders & vault-atlas while keeping real user preferences', () => {
+  const starterOnly = [
+    '---',
+    'type: area',
+    'created: 2026-12-04',
+    '---',
+    '# 健康与作息',
+    '',
+    '## 长期标准',
+    '- 睡眠与作息：记录适合自己的作息目标与恢复习惯。',
+    '- 运动节奏：记录偏好的运动方式与每周频率。',
+    '- （记录用户对本 Bot 提出的长期行为约束、口径要求或固定规则）',
+    '- 身份与方向：',
+    '- [[life/overview|生活总览]]',
+    '<!-- vault-atlas:start -->',
+    '- 自动生成的目录索引不应该被摘录',
+    '<!-- vault-atlas:end -->',
+  ].join('\n')
+  assert.equal(extractMeaningfulDocNotes(starterOnly), '')
+
+  const withRealNotes = [
+    '---',
+    'type: area',
+    '---',
+    '# 健康与作息',
+    '> 提示语忽略',
+    '- 睡眠与作息：平时尽量 23:30 前收工休息，周末不熬夜',
+    '- 运动节奏：记录偏好的运动方式与每周频率。',
+    '- 饮食：早上习惯先吃早饭再看长消息',
+  ].join('\n')
+  const extracted = extractMeaningfulDocNotes(withRealNotes)
+  assert.ok(extracted.includes('23:30 前收工休息'))
+  assert.ok(extracted.includes('先吃早饭'))
+  assert.ok(!extracted.includes('记录偏好的运动方式'))
+  assert.ok(!extracted.includes('提示语忽略'))
+})
+
+test('buildUserRhythmContext and warm-caring handoff wake inject activity span and user preferences without raw turn counts', async () => {
+  const dayStart = localDayStart('2026-11-27', 'Asia/Shanghai') // Friday
+  const earlyTurn = dayStart + 35 * 60_000 // 00:35
+  const lateTurn = dayStart + 22 * 3_600_000 + 10 * 60_000 // 22:10
+
+  // Insert one normal session with early-dawn + late-evening entries
+  await env.db.query(
+    `INSERT INTO sessions(id, device_id, agent_id, kind, worker, state, title, created_at, last_at)
+     VALUES ('ses_rhythm_1', $1, 'chief', 'normal', false, 'idle', '主对话', $2, $3)
+     ON CONFLICT (id) DO NOTHING`,
+    [deviceId, earlyTurn, lateTurn],
+  )
+  await env.db.query(
+    `INSERT INTO session_digest_entry(session_id, turn, outcome, started_at, ended_at, reply_text, reply_len, fts_tokens)
+     VALUES ('ses_rhythm_1', 1, 'done', $1, $1, 'ok', 2, ''),
+            ('ses_rhythm_1', 2, 'done', $2, $2, 'ok', 2, '')
+     ON CONFLICT (session_id, turn) DO NOTHING`,
+    [earlyTurn, lateTurn],
+  )
+  await env.db.query(
+    `INSERT INTO documents(path, session, lang, revision, body, body_hash, created_at, updated_at)
+     VALUES ('life/health', 'user', 'zh', 1, $1, repeat('b', 64), $2, $2)
+     ON CONFLICT (path) DO UPDATE SET body = EXCLUDED.body, updated_at = EXCLUDED.updated_at`,
+    ['---\ntype: area\n---\n# 健康与作息\n- 睡眠与作息：尽量 23:30 前收工休息\n', lateTurn],
+  )
+
+  const eveningRhythm = await buildUserRhythmContext(env.db, {
+    reportKind: 'daily_digest',
+    date: '2026-11-27',
+    timezone: 'Asia/Shanghai',
+    nowMs: dayStart + 22 * 3_600_000 + 15 * 60_000,
+  })
+  assert.match(eveningRhythm, /2026-11-27（周五）/)
+  assert.match(eveningRhythm, /凌晨 00:35/)
+  assert.match(eveningRhythm, /22:10/)
+  assert.match(eveningRhythm, /23:30 前收工休息/)
+  assert.doesNotMatch(eveningRhythm, /2 轮|turns/)
+
+  const satMorningRhythm = await buildUserRhythmContext(env.db, {
+    reportKind: 'morning_brief',
+    date: '2026-11-28',
+    timezone: 'Asia/Shanghai',
+    nowMs: localDayStart('2026-11-28', 'Asia/Shanghai') + 8 * 3_600_000 + 30 * 60_000,
+  })
+  assert.match(satMorningRhythm, /2026-11-28（周六，周末）/)
+  assert.match(satMorningRhythm, /昨日投入情况：偏忙，从凌晨 00:35断续忙到 22:10/)
+
+  const deferredNextMorningRhythm = await buildUserRhythmContext(env.db, {
+    reportKind: 'daily_digest',
+    date: '2026-11-27',
+    timezone: 'Asia/Shanghai',
+    nowMs: localDayStart('2026-11-28', 'Asia/Shanghai') + 7 * 3_600_000 + 35 * 60_000,
+  })
+  assert.match(deferredNextMorningRhythm, /次日补发/)
+  assert.match(deferredNextMorningRhythm, /昨日投入情况：偏忙/)
+
+  const wake = buildReportHandoffWakeText({
+    runId: 'rpt_warm_check',
+    reportKind: 'morning_brief',
+    periodKey: '2026-11-28',
+    workerSessionId: 'ses_w_warm',
+    headline: '今天只需留意上午 9 点首页同步排查',
+    handoffMarkdown: '今天核心事项为上午 9 点确认 Mac 在线并派发只读排查，其余事项不急，周二组会提纲待启动。',
+    docsUpdated: [],
+    keyHighlights: [],
+    followUps: [],
+    needsUserDecision: [],
+    rhythmContext: satMorningRhythm,
+  })
+  assert.match(wake, /早上好。/)
+  assert.match(wake, /句句有清楚的主语/)
+  assert.match(wake, /严禁 AI 黑话/)
+  assert.match(wake, /清闲日自适应/)
+  assert.match(wake, /近况与作息线索/)
+  assert.match(wake, /昨日投入情况：偏忙/)
+  assert.match(wake, /单起一行/)
 })

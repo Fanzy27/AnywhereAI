@@ -10,6 +10,7 @@ import { z } from 'zod'
 import {
   ProtocolError, LIMITS, ATTACHMENT_LIMITS, FILE_CHUNK_MAX_BYTES, FILE_DOWNLOAD_MAX_BYTES, Id, tierAtLeast, isRetryable, TaskStateSchema,
   CHIEF_TOOL_NAMES, CUSTOM_BOT_DEFAULT_TOOL_NAMES, PROJECT_BOT_TOOLS,
+  BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, BUILTIN_MONITOR_BOT_NAME, BUILTIN_REPORTER_BOT_NAME, isBuiltinWorkerBotName,
   deliveryCapabilitiesOf, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliveryMode,
   type ToolDecl, type ErrorCode, type InputAttachment,
 } from '@anywhereai/protocol'
@@ -44,6 +45,8 @@ import {
 import { toToolError, fail } from './errors.ts'
 import { SourcesService } from '../sources/service.ts'
 import { insertCandidates, listCandidates, getCandidate, markCandidate, applyCandidate, type CandidateRow } from '../extract/candidates.ts'
+import { resolveMonitorBot } from '../extract/worker.ts'
+import { resolveReporterBot } from '../reports/runner.ts'
 import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../extract/structure.ts'
 import { findSimilarDocs } from '../extract/dedupe.ts'
 import { completeWindow, windowEvents } from '../extract/windows.ts'
@@ -1121,7 +1124,7 @@ export class ToolRouter {
           }
           return { id, routed_to: 'chief' }
         }),
-      t('report_deliver', 'Deliver a completed periodic report (morning_brief / evening_brief / daily_digest / weekly_review / monthly_review) from 报告员 to Chief. Idempotent by run_id.', 'act',
+      t('report_deliver', `Deliver a completed periodic report (morning_brief / evening_brief / daily_digest / weekly_review / monthly_review) from ${BUILTIN_REPORTER_BOT_NAME} to Chief. Idempotent by run_id.`, 'act',
         z.object({
           run_id: Id,
           headline: z.string().min(1).max(300).describe('One-sentence core takeaway (<=80 Chinese chars)'),
@@ -1679,14 +1682,55 @@ export class ToolRouter {
       decl?.kind === 'super' ||
       decl?.kind === 'server-bot' ||
       agentId === 'chief' ||
+      agentId === BUILTIN_MONITOR_AGENT_ID ||
+      agentId === BUILTIN_REPORTER_AGENT_ID ||
       agentId === this.d.cfg.AA_MONITOR_AGENT_ID ||
       agentId === this.d.cfg.AA_REPORTER_AGENT_ID ||
+      isBuiltinWorkerBotName(agentId) ||
+      isBuiltinWorkerBotName(decl?.name) ||
       (await this.isAnyProjectBotAgent(agentId))
     ) {
       throw new ProtocolError('E_FORBIDDEN', 'project bot cannot dispatch to another bot or Chief', {
         agentId,
         reason: 'bot_to_bot_forbidden',
       })
+    }
+  }
+
+  /** True when `agentId` / `decl` refers to a built-in background worker Bot (`信息源Bot` / `简报Bot`). */
+  private async isBuiltinWorkerTarget(agentId: string, decl?: AgentDecl): Promise<boolean> {
+    const clean = agentId.trim()
+    if (!clean) return false
+    if (
+      clean === BUILTIN_MONITOR_AGENT_ID ||
+      clean === BUILTIN_REPORTER_AGENT_ID ||
+      clean === this.d.cfg.AA_MONITOR_AGENT_ID ||
+      clean === this.d.cfg.AA_REPORTER_AGENT_ID ||
+      isBuiltinWorkerBotName(clean) ||
+      isBuiltinWorkerBotName(decl?.name)
+    ) {
+      return true
+    }
+    if (decl && decl.kind !== 'server-bot') return false
+    const [mon, rep] = await Promise.all([
+      resolveMonitorBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
+      resolveReporterBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
+    ])
+    return clean === mon?.agentId || clean === rep?.agentId
+  }
+
+  /**
+   * Built-in background pipeline bots (`信息源Bot` / `简报Bot`) are strictly one-way workers driven by
+   * the source extraction pipeline and periodic report scheduler. Neither Chief nor any other Bot may
+   * converse with, ask, open sessions on, or dispatch tasks to them.
+   */
+  private async assertNotBuiltinWorkerTarget(agentId: string, decl: AgentDecl | undefined, what: string): Promise<void> {
+    if (await this.isBuiltinWorkerTarget(agentId, decl)) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `${what} is not allowed on built-in background worker bots (${BUILTIN_MONITOR_BOT_NAME} / ${BUILTIN_REPORTER_BOT_NAME}); they are one-way pipeline workers and cannot be messaged directly`,
+        { agentId, reason: 'builtin_worker_forbidden' },
+      )
     }
   }
 
@@ -2132,12 +2176,26 @@ export class ToolRouter {
       countProjectId ? [countProjectId] : [],
     )).rows.map((r) => [`${r.device_id}|${r.agent_id}`, r]))
 
+    const [resolvedMonitor, resolvedReporter] = await Promise.all([
+      resolveMonitorBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
+      resolveReporterBot(this.hub.db, this.hub, this.d.cfg).catch(() => null),
+    ])
+    const builtinWorkerIds = new Set<string>([
+      BUILTIN_MONITOR_AGENT_ID,
+      BUILTIN_REPORTER_AGENT_ID,
+      this.d.cfg.AA_MONITOR_AGENT_ID,
+      this.d.cfg.AA_REPORTER_AGENT_ID,
+      ...(resolvedMonitor?.agentId ? [resolvedMonitor.agentId] : []),
+      ...(resolvedReporter?.agentId ? [resolvedReporter.agentId] : []),
+    ])
+
     const out: Record<string, unknown>[] = []
     for (const dev of await this.devices()) {
       if (filterDeviceId && dev.id !== filterDeviceId) continue
       const online = this.hub.isOnline(dev.id)
       if (!online && !a.include_offline) continue
       for (const d of dev.node_hello?.agents ?? []) {
+        if (builtinWorkerIds.has(d.id) || (d.kind === 'server-bot' && isBuiltinWorkerBotName(d.name))) continue
         if (excludeBots && (d.kind === 'super' || d.kind === 'server-bot' || botAgents.has(d.id))) continue
         if (a.agent && d.id !== a.agent) continue
         if (a.kind && d.kind !== a.kind) continue
@@ -3864,6 +3922,8 @@ export class ToolRouter {
           })
         }
         dev = await this.deviceOf(sess.device_id); agentId = sess.agent_id; decl = this.declOf(dev, agentId)
+        this.rejectWorkerSession(sess, 'agent_send')
+        await this.assertNotBuiltinWorkerTarget(agentId, decl, 'agent_send')
         if (scope) await this.assertNotBotTarget(agentId, decl)
         if (a.permission !== undefined) {
           // An explicit tier on an EXISTING session is a live permission switch (the stuck-approval case), not a new-session flag.
@@ -3880,6 +3940,7 @@ export class ToolRouter {
         if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent is required unless session is an existing session id')
         const r = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
         dev = r.dev; decl = r.decl; agentId = targetAgent
+        await this.assertNotBuiltinWorkerTarget(agentId, decl, 'agent_send')
         if (scope) {
           await this.assertNotBotTarget(agentId, decl)
           const resolvedCwd = a.cwd ? normalizeProjectPath(a.cwd) : scope.rootPath
@@ -4208,6 +4269,7 @@ export class ToolRouter {
         const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
         if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent or session is required')
         const { dev, decl } = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
+        await this.assertNotBuiltinWorkerTarget(targetAgent, decl, 'agent_ask')
         if (scope) await this.assertNotBotTarget(targetAgent, decl)
         const r = (await this.hub.db.query<{ id: string }>(
           `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2${scope ? ' AND project_id=$3' : ''} AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
@@ -4219,6 +4281,7 @@ export class ToolRouter {
       this.rejectWorkerSession(sess, 'agent_ask')
       const dev = await this.deviceOf(sess.device_id)
       const targetDecl = this.declOf(dev, sess.agent_id)
+      await this.assertNotBuiltinWorkerTarget(sess.agent_id, targetDecl, 'agent_ask')
       if (scope) await this.assertNotBotTarget(sess.agent_id, targetDecl)
       await this.needEffectiveTier(scope, sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking', sess.agent_id)
       this.noPrivate(sess, 'agent_ask')
@@ -4415,6 +4478,7 @@ export class ToolRouter {
         })
       }
       const { dev, decl } = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
+      await this.assertNotBuiltinWorkerTarget(targetAgent, decl, 'session_open')
       let targetCwd = a.cwd
       if (scope) {
         await this.assertNotBotTarget(targetAgent, decl)
@@ -5801,6 +5865,7 @@ export class ToolRouter {
         sessionId = ''
       }
 
+      await this.assertNotBuiltinWorkerTarget(agentId, decl, 'todo_launch')
       if (proj) {
         await this.assertNotBotTarget(agentId, decl)
       }
@@ -6167,9 +6232,20 @@ export class ToolRouter {
       const explicitProj = rawExplicitProj ? await this.resolveProjectId(undefined, { project: rawExplicitProj }) : undefined
       let resolvedDeviceId = typeof targetRaw?.['device'] === 'string' ? targetRaw['device'] : undefined
       const resolvedAgentId = typeof targetRaw?.['agent'] === 'string' ? targetRaw['agent'] : undefined
-      if (rawMode === 'new' && resolvedAgentId !== undefined && resolvedDeviceId === undefined && explicitProj === undefined) {
-        const resolved = await this.resolveAgent(resolvedAgentId).catch(() => undefined)
-        if (resolved) resolvedDeviceId = resolved.dev.id
+      if (rawMode === 'reuse' && typeof targetRaw?.['session'] === 'string' && targetRaw['session'] !== '') {
+        const reuseSess = await this.session(targetRaw['session']).catch(() => undefined)
+        if (reuseSess) {
+          this.rejectWorkerSession(reuseSess, 'proposal_create')
+          const reuseDev = await this.deviceOf(reuseSess.device_id)
+          await this.assertNotBuiltinWorkerTarget(reuseSess.agent_id, this.declOf(reuseDev, reuseSess.agent_id), 'proposal_create')
+        }
+      }
+      if (resolvedAgentId !== undefined) {
+        const resolved = await this.resolveAgent(resolvedAgentId, resolvedDeviceId).catch(() => undefined)
+        await this.assertNotBuiltinWorkerTarget(resolvedAgentId, resolved?.decl, 'proposal_create')
+        if (rawMode === 'new' && resolvedDeviceId === undefined && explicitProj === undefined && resolved) {
+          resolvedDeviceId = resolved.dev.id
+        }
       }
       target = ProposalTarget.parse({
         mode: rawMode,

@@ -145,7 +145,7 @@ test('enforceMonitorReadOnly applies all four layers: tool allowlist, read-only 
   assert.equal(promptSections.length, 1)
   assert.equal(promptSections[0]!.name, 'anywhere-platform-contract')
   assert.equal(promptSections[0]!.order, 640)
-  assert.match(promptSections[0]!.text, /信息源监控员/)
+  assert.match(promptSections[0]!.text, /信息源Bot/)
 
   // 5) Second call on the same agent is a no-op (no duplicate listeners/restrictions/sections)
   const second = enforceMonitorReadOnly({ agent, setSandboxMode, contractText })

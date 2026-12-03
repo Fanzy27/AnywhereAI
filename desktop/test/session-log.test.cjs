@@ -81,3 +81,31 @@ test('session-log async API & IPC handlers serialize concurrent operations witho
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('session-log read/readAsync self-heals overlapping coalescedFromSeq records and prefers complete raw DB upgrades', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-sesslog-coalesce-'))
+  try {
+    const log = createSessionLog(dir)
+    const mk = (seq, text, extra = {}) => ({ sessionId: 'ses_c', seq, kind: 'text_delta', text, receivedAt: 1000 + seq, ...extra })
+
+    // Simulate previously corrupted JSONL: coalesced [2..4] followed by partial raw [2, 3]
+    log.append('hub1', 'ses_c', [
+      mk(1, '你好'),
+      mk(4, '，我在。', { coalescedFromSeq: 2 }),
+      mk(2, '，'),
+      mk(3, '我在'),
+    ])
+    const healed = await log.readAsync('hub1', 'ses_c')
+    assert.equal(healed.map((e) => e.text).join(''), '你好，我在。', 'overlapping partial raw [2,3] must not duplicate coalesced [2..4]')
+    assert.deepEqual(healed.map((e) => e.seq), [1, 4])
+
+    // Once authoritative raw seq 4 is appended too, raw [2, 3, 4] supersede the coalesced frame cleanly
+    await log.appendAsync('hub1', 'ses_c', [mk(4, '。')])
+    const upgraded = log.read('hub1', 'ses_c')
+    assert.equal(upgraded.map((e) => e.text).join(''), '你好，我在。')
+    assert.deepEqual(upgraded.map((e) => e.seq), [1, 2, 3, 4])
+    assert.equal(upgraded.some((e) => e.coalescedFromSeq !== undefined), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

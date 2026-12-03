@@ -210,7 +210,6 @@ export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
     <nav className="ph-chat-list ph-keeper-roster" aria-label={t('chat.ph.keepersTitle')} data-testid="phone-keeper-roster">
       <div className="ph-list-head ph-roster-head">
         <div className="ph-roster-head-copy">
-          <span className="ph-roster-eyebrow">{t('chat.ph.keepersSub')}</span>
           <h1 className="phone-large-title">{t('chat.ph.keepersTitle')}</h1>
         </div>
         <div className="ph-list-head-acts">

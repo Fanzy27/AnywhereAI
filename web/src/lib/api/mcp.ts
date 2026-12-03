@@ -27,8 +27,9 @@ import { hubClient, type HubClient } from './index'
 
 export const BUILTIN_MONITOR_AGENT_ID = 'ag_monitor'
 export const BUILTIN_REPORTER_AGENT_ID = 'ag_reporter'
-export const BUILTIN_MONITOR_BOT_NAME = '监控员'
-export const BUILTIN_REPORTER_BOT_NAME = '报告员'
+export const BUILTIN_MONITOR_BOT_NAME = '信息源Bot'
+export const BUILTIN_REPORTER_BOT_NAME = '简报Bot'
+const BUILTIN_WORKER_NAMES = new Set(['信息源bot', '简报bot', '监控员', '报告员'])
 
 export function isMcpEligibleBot(
   agent: McpEligibleAgentLike | null | undefined,
@@ -47,7 +48,7 @@ export function isMcpEligibleBot(
   const reporterId = resolvedOpts.reporterId?.trim() ?? ''
   if (monitorId.length > 0 && id === monitorId) return false
   if (reporterId.length > 0 && id === reporterId) return false
-  if (name === BUILTIN_MONITOR_BOT_NAME || name === BUILTIN_REPORTER_BOT_NAME) return false
+  if (BUILTIN_WORKER_NAMES.has(name.toLowerCase()) || BUILTIN_WORKER_NAMES.has(id.toLowerCase())) return false
   return true
 }
 

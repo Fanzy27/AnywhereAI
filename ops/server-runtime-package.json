@@ -20,6 +20,7 @@
     "@deepseek-ai/dsh-app-boot": "0.2.2-rc.1",
     "@deepseek-ai/dsh-base": "0.2.2-rc.1",
     "@deepseek-ai/dsh-bash-local": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-client-store": "0.2.2-rc.1",
     "@deepseek-ai/dsh-compaction": "0.2.2-rc.1",
     "@deepseek-ai/dsh-fs": "0.2.2-rc.1",
     "@deepseek-ai/dsh-jobs": "0.2.2-rc.1",
@@ -28,6 +29,7 @@
     "@deepseek-ai/dsh-output-retention": "0.2.2-rc.1",
     "@deepseek-ai/dsh-ptc-runtime": "0.2.2-rc.1",
     "@deepseek-ai/dsh-sandbox": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-sandbox-windows-acl": "0.2.2-rc.1",
     "@deepseek-ai/dsh-scope": "0.2.2-rc.1",
     "@deepseek-ai/dsh-sdk-protocol": "0.2.2-rc.1",
     "@deepseek-ai/dsh-session-format": "0.2.2-rc.1",
@@ -41,17 +43,24 @@
     "@deepseek-ai/dsh-tool-workspace-dependencies": "0.2.2-rc.1",
     "@deepseek-ai/dsh-util-time": "0.2.2-rc.1",
     "@deepseek-ai/dsh-util-workspace-path": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-win32-process": "0.2.2-rc.1",
     "@deepseek-ai/dsh-workflow": "0.2.2-rc.1",
+    "@deepseek-ai/libreoffice-kit": "0.1.5",
+    "@xmldom/xmldom": "0.9.12",
     "ds-bot": "0.3.8",
+    "immer": "^10.1.1",
     "js-yaml": "4.3.2",
     "ws": "8.18.3",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "zustand": "~4.5.7"
   },
   "overrides": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-web": "0.2.2-rc.1"
+    "@deepseek-ai/dsh-web": "0.2.2-rc.1",
+    "zod": "4.6.7",
+    "node-pty": "1.2.0-beta.15"
   },
   "optionalDependencies": {
     "@embedded-postgres/linux-arm64": "16.15.0-beta.19",

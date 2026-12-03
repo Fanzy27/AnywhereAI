@@ -1,7 +1,7 @@
 // MCP servers management, OAuth 2.0 auth, connection probing, and Super Agent bindings.
 export default {
   "mcp.title": "MCP servers",
-  "mcp.lead": "Connect external tools and data sources for Chief (Anywhere), user-created Bots, and Project Bots. Built-in background workers (Monitor and Reporter) are strictly isolated from third-party MCP tools.",
+  "mcp.lead": "Connect external tools and data sources for Chief (Anywhere), user-created Bots, and Project Bots. Built-in background workers (SourceBot and BriefingBot) are strictly isolated from third-party MCP tools.",
   "mcp.offline.title": "Not connected to a server",
   "mcp.offline.body": "Connect to your AnywhereAI server first to configure, authorize, and bind MCP servers.",
   "mcp.add": "Add MCP server",
@@ -189,7 +189,7 @@ export default {
   "mcp.tools.testOk": "Connected ({n} tools, {ms} ms)",
   "mcp.tools.testFail": "Connection test failed: {error}",
   "mcp.bindings.title": "Super Agent bindings",
-  "mcp.bindings.sub": "Choose which Chief, user Bots, or Project Bots can use tools from this MCP server. Built-in Monitor and Reporter workers are strictly isolated and excluded.",
+  "mcp.bindings.sub": "Choose which Chief, user Bots, or Project Bots can use tools from this MCP server. Built-in SourceBot and BriefingBot workers are strictly isolated and excluded.",
   "mcp.bindings.enableAll": "Turn all on",
   "mcp.bindings.disableAll": "Turn all off",
   "mcp.bindings.empty": "No eligible Super Agents found.",

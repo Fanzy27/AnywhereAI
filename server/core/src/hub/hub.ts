@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, isBuiltinMonitorBotName, isBuiltinReporterBotName, tierForNativeMode, toolArgs, toolPaths, deliveryCapabilitiesOf, isUserQueueOrigin, type AgentDeliveryCapabilities, type AskMode, type DeliveryMode, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type LiveSessionReport, type SessionStatusReport, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl, type JsonValue } from '@anywhereai/protocol'
 import type { DigestService } from '../digest/service.ts'
 import { truncateText } from '../digest/summarize.ts'
 import { scrubText } from '../digest/scrub.ts'
@@ -20,8 +20,8 @@ import { DeviceLink, CLOSE } from './link.ts'
 import { DownloadTicketStore, TicketStore } from '../auth/tickets.ts'
 import { leases } from '../store/leases.ts'
 import { newId } from '../util/ids.ts'
-import { resolveMonitorBot, MONITOR_BOT_NAME } from '../extract/worker.ts'
-import { resolveReporterBot, REPORTER_BOT_NAME } from '../reports/runner.ts'
+import { resolveMonitorBot } from '../extract/worker.ts'
+import { resolveReporterBot } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 
@@ -3468,8 +3468,8 @@ export class Hub {
     opts?: { onBeforeOpen?: (created: { agent: AgentDecl; deviceId: string }) => Promise<void> },
   ): Promise<{ agent: AgentDecl; session: SessionMeta }> {
     const trimmed = params.name.trim()
-    if (trimmed === MONITOR_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
-    if (trimmed === REPORTER_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
+    if (isBuiltinMonitorBotName(trimmed)) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
+    if (isBuiltinReporterBotName(trimmed)) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
     const deviceId = await this.botHostDevice()
     const created = await this.callDevice(deviceId, 'node.bot.create', params)
     await this.rememberBotAgent(deviceId, created.agent)
@@ -3519,11 +3519,11 @@ export class Hub {
     if (agent === undefined) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { reason: 'bot_not_found', agentId: params.agentId })
     if (agent.kind === 'super') throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be deleted')
     const monitorBot = await resolveMonitorBot(this.db, this, this.cfg)
-    if (params.agentId === monitorBot?.agentId || (agent.kind === 'server-bot' && agent.name === MONITOR_BOT_NAME)) {
+    if (params.agentId === monitorBot?.agentId || (agent.kind === 'server-bot' && isBuiltinMonitorBotName(agent.name))) {
       throw new ProtocolError('E_CONFLICT', 'the built-in monitor bot cannot be deleted')
     }
     const reporterBot = await resolveReporterBot(this.db, this, this.cfg)
-    if (params.agentId === reporterBot?.agentId || (agent.kind === 'server-bot' && agent.name === REPORTER_BOT_NAME)) {
+    if (params.agentId === reporterBot?.agentId || (agent.kind === 'server-bot' && isBuiltinReporterBotName(agent.name))) {
       throw new ProtocolError('E_CONFLICT', 'the built-in reporter bot cannot be deleted')
     }
     if (opts.allowProjectBot !== true) {

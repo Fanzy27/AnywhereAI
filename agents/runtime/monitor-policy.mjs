@@ -1,4 +1,4 @@
-// Read-only runtime enforcement for the built-in monitor bot (监控员).
+// Read-only runtime enforcement for the built-in monitor bot (信息源Bot).
 // The monitor bot inspects the local Markdown Vault using native read/search tools (`read`, `glob`, `grep`, etc.),
 // while being strictly unable to mutate files, execute commands, or call non-granted tools.
 // Four independent layers are enforced on the monitor bot's DSH agent scope via `policy-core.mjs`:
@@ -42,7 +42,7 @@ export const MONITOR_MCP_TOOLS = new Set([
 export const MONITOR_NATIVE_READ_TOOLS = NATIVE_READ_TOOLS
 
 export const MONITOR_DENY_REASON =
-  '监控员仅允许使用原生只读文件工具（read / glob / grep）查阅文档库，不能直接修改文件或执行命令；请通过 mcp__anywhere__candidate_write 提交候选。'
+  '信息源Bot 仅允许使用原生只读文件工具（read / glob / grep）查阅文档库，不能直接修改文件或执行命令；请通过 mcp__anywhere__candidate_write 提交候选。'
 
 /** Whether a tool name is permitted for the read-only monitor bot. */
 export function isMonitorToolAllowed(name) {

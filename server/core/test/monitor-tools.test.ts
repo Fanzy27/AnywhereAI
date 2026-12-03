@@ -298,48 +298,109 @@ test('source_windows_list: lists processed + pending windows, filters by state/s
   }
 })
 
-test('chief session pickers ignore a monitor Bot’s worker sessions (window conversations, not its main one)', async () => {
+test('chief session pickers ignore worker sessions, and Chief is strictly blocked from messaging/asking/listing built-in 信息源Bot & 简报Bot', async () => {
   const paired = await env.pairDevice('monitor-worker-scope')
-  const agent = 'ag_monitor_scoped'
-  await env.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-worker-scope', 1, [{
-    id: agent, name: '监控员', kind: 'server-bot', state: 'idle', engine: { runtime: 'claude' },
-    capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
-  }]) as never)
+  const customBot = 'bot_research_scoped'
+  const monitorAgent = 'ag_monitor_scoped'
+  const reporterAgent = 'ag_reporter_scoped'
+  await env.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-worker-scope', 1, [
+    {
+      id: customBot, name: '科研Bot', kind: 'server-bot', state: 'idle', engine: { runtime: 'dsh' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    },
+    {
+      id: monitorAgent, name: '信息源Bot', kind: 'server-bot', state: 'idle', engine: { runtime: 'dsh' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    },
+    {
+      id: reporterAgent, name: '简报Bot', kind: 'server-bot', state: 'idle', engine: { runtime: 'dsh' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    },
+  ]) as never)
+  await env.http('PUT', `/api/v1/devices/${paired.deviceId}/chief-tier`, { body: { tier: 'act' } })
   const now = Date.now()
-  // The main conversation is older; a worker window conversation is the newest session for this exact device+agent.
+  // 1) For a regular Bot, worker sessions are excluded from session pickers/counts while its main conversation remains askable.
   await env.db.query(
     `INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, privacy, kind, created_at, last_at, worker)
-     VALUES ($1,$2,$3,'监控员主会话','idle','device','normal','normal',$4,$5,false), ($6,$2,$3,'监控窗口 abcd1234','idle','chief','normal','normal',$4,$7,true)`,
-    ['ses_mon_main', agent, paired.deviceId, now - 60_000, now - 30_000, 'ses_mon_window', now],
+     VALUES ($1,$2,$3,'科研Bot主会话','idle','device','normal','normal',$4,$5,false),
+            ($6,$2,$3,'科研Worker会话','idle','chief','normal','normal',$4,$7,true),
+            ($8,$9,$3,'信息源Bot主会话','idle','device','normal','normal',$4,$5,false),
+            ($10,$9,$3,'监控窗口 abcd1234','idle','chief','normal','normal',$4,$7,true),
+            ($11,$12,$3,'简报Bot主会话','idle','device','normal','normal',$4,$5,false)`,
+    ['ses_res_main', customBot, paired.deviceId, now - 60_000, now - 30_000, 'ses_res_worker', now, 'ses_mon_main', monitorAgent, 'ses_mon_window', 'ses_rep_main', reporterAgent],
   )
-  // agent_ask with only an agent id selects the newest session: it must be the main one, never the window session.
-  const asked = await callTool(ADMIN, 'agent_ask', { agent, mode: 'digest', question: '最近做了什么' })
+  const asked = await callTool(ADMIN, 'agent_ask', { agent: customBot, mode: 'digest', question: '最近做了什么' })
   assert.equal(asked['ok'], true, JSON.stringify(asked))
-  assert.equal(asked['session_id'], 'ses_mon_main')
-  // session_list (an ordinary conversation list) hides worker sessions.
-  const listed = await callTool(ADMIN, 'session_list', { agent })
+  assert.equal(asked['session_id'], 'ses_res_main')
+  const listed = await callTool(ADMIN, 'session_list', { agent: customBot })
   assert.equal(listed['ok'], true, JSON.stringify(listed))
-  assert.deepEqual((listed['sessions'] as { id: string }[]).map((s) => s.id), ['ses_mon_main'])
-  // agent_list session counts also exclude worker conversations.
-  const agents = await callTool(ADMIN, 'agent_list', { agent, include_models: false })
+  assert.deepEqual((listed['sessions'] as { id: string }[]).map((s) => s.id), ['ses_res_main'])
+  const agents = await callTool(ADMIN, 'agent_list', { device: paired.deviceId, include_models: false, include_offline: true })
   assert.equal(agents['ok'], true, JSON.stringify(agents))
-  const listedAgent = (agents['agents'] as { id: string; sessions: number; active_sessions: number }[]).find((a) => a.id === agent)
-  assert.equal(listedAgent?.sessions, 1)
-  assert.equal(listedAgent?.active_sessions, 0)
+  const listedAgents = agents['agents'] as { id: string; sessions: number; active_sessions: number }[]
+  const listedCustom = listedAgents.find((a) => a.id === customBot)
+  assert.equal(listedCustom?.sessions, 1)
+  assert.equal(listedCustom?.active_sessions, 0)
+  // Built-in 信息源Bot & 简报Bot are strictly hidden from agent_list
+  assert.equal(listedAgents.some((a) => a.id === monitorAgent || a.id === reporterAgent), false, 'built-in workers must not appear in agent_list')
 
-  // Worker sessions are not valid Chief dispatch/ask targets: their context belongs to the monitor worker service,
-  // which fills it only through hub.deliver (see the worker-session contract §A). Lifecycle tools stay allowed.
-  const sent = await callTool(ADMIN, 'agent_send', { session: 'ses_mon_window', message: 'ping', request_id: 'req-worker-guard' })
-  assert.equal(sent['ok'], false)
-  assert.equal(sent['code'], 'E_VALIDATION')
-  assert.equal((sent['details'] as { reason?: string }).reason, 'worker_session')
+  // Worker sessions remain blocked with E_VALIDATION / worker_session
+  const sentWorker = await callTool(ADMIN, 'agent_send', { session: 'ses_mon_window', message: 'ping', request_id: 'req-worker-guard' })
+  assert.equal(sentWorker['ok'], false)
+  assert.equal(sentWorker['code'], 'E_VALIDATION')
+  assert.equal((sentWorker['details'] as { reason?: string }).reason, 'worker_session')
   const askedWorker = await callTool(ADMIN, 'agent_ask', { session: 'ses_mon_window', question: '窗口原文', mode: 'digest' })
   assert.equal(askedWorker['ok'], false)
   assert.equal(askedWorker['code'], 'E_VALIDATION')
   assert.equal((askedWorker['details'] as { reason?: string }).reason, 'worker_session')
-  // The main conversation stays readable through the same explicit-session path.
-  const askedMain = await callTool(ADMIN, 'agent_ask', { session: 'ses_mon_main', question: '主会话最近做了什么', mode: 'digest' })
-  assert.equal(askedMain['ok'], true, JSON.stringify(askedMain))
+
+  // 2) Chief is strictly forbidden from conversing with built-in 信息源Bot & 简报Bot via ANY MCP channel
+  for (const [targetAgent, mainSession] of [[monitorAgent, 'ses_mon_main'], [reporterAgent, 'ses_rep_main']] as const) {
+    const askByAgent = await callTool(ADMIN, 'agent_ask', { agent: targetAgent, mode: 'digest', question: '接了哪些信息源' })
+    assert.equal(askByAgent['ok'], false, `agent_ask(agent=${targetAgent}) must be forbidden`)
+    assert.equal(askByAgent['code'], 'E_FORBIDDEN')
+    assert.equal((askByAgent['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+
+    const askBySess = await callTool(ADMIN, 'agent_ask', { session: mainSession, mode: 'digest', question: '最近做了什么' })
+    assert.equal(askBySess['ok'], false, `agent_ask(session=${mainSession}) must be forbidden`)
+    assert.equal(askBySess['code'], 'E_FORBIDDEN')
+    assert.equal((askBySess['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+
+    const sendByAgent = await callTool(ADMIN, 'agent_send', { agent: targetAgent, device: paired.deviceId, session: 'new', message: '报一下状态', request_id: `req-send-ag-${targetAgent}` })
+    assert.equal(sendByAgent['ok'], false, `agent_send(agent=${targetAgent}) must be forbidden`)
+    assert.equal(sendByAgent['code'], 'E_FORBIDDEN')
+    assert.equal((sendByAgent['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+
+    const sendBySess = await callTool(ADMIN, 'agent_send', { session: mainSession, message: '报一下状态', request_id: `req-send-ses-${targetAgent}` })
+    assert.equal(sendBySess['ok'], false, `agent_send(session=${mainSession}) must be forbidden`)
+    assert.equal(sendBySess['code'], 'E_FORBIDDEN')
+    assert.equal((sendBySess['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+
+    const openRes = await callTool(ADMIN, 'agent_send', { open_only: true, agent: targetAgent, device: paired.deviceId, request_id: `req-open-${targetAgent}` })
+    assert.equal(openRes['ok'], false, `agent_send(open_only=true, agent=${targetAgent}) must be forbidden`)
+    assert.equal(openRes['code'], 'E_FORBIDDEN')
+    assert.equal((openRes['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+
+    const propRes = await callTool(ADMIN, 'proposal_create', {
+      feasible: true,
+      title: '给内置后台Bot派活',
+      goal: '测试拦截',
+      message: '请处理',
+      done_when: ['完成'],
+      target: { mode: 'new', agent: targetAgent, device: paired.deviceId },
+    })
+    assert.equal(propRes['ok'], false, `proposal_create(agent=${targetAgent}) must be forbidden`)
+    assert.equal(propRes['code'], 'E_FORBIDDEN')
+    assert.equal((propRes['details'] as { reason?: string }).reason, 'builtin_worker_forbidden')
+  }
+
+  // 3) Chief board omits built-in 信息源Bot & 简报Bot sessions from L0 view while keeping regular bots
+  const board = await callTool(ADMIN, 'chief_board', {})
+  assert.equal(board['ok'], true, JSON.stringify(board))
+  const boardText = String(board['board'] ?? '')
+  assert.ok(!boardText.includes('ses_mon_main'), `chief_board must exclude monitor main session: ${boardText}`)
+  assert.ok(!boardText.includes('ses_rep_main'), `chief_board must exclude reporter main session: ${boardText}`)
+  assert.ok(boardText.includes('ses_res_main'), `chief_board should keep normal custom bot session: ${boardText}`)
 })
 
 test('小毛刺 1: Monitor 11 read-only tools, buildMonitorSessionContext folding/privacy, and strict worker/system/private session guards', async () => {

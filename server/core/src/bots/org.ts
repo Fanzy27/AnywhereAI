@@ -36,15 +36,15 @@ import {
   type Lang,
   type LiveBotOrgInput,
 } from '@anywhereai/docs'
-import type { NodeHello } from '@anywhereai/protocol'
+import { isBuiltinMonitorBotName, isBuiltinReporterBotName, type NodeHello } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import type { Hub } from '../hub/hub.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { commit, onDocCommitted, SYSTEM_SESSION, type DocDeps } from '../docs/commit.ts'
-import { MONITOR_BOT_NAME, resolveMonitorBot } from '../extract/worker.ts'
-import { REPORTER_BOT_NAME, resolveReporterBot } from '../reports/runner.ts'
+import { resolveMonitorBot } from '../extract/worker.ts'
+import { resolveReporterBot } from '../reports/runner.ts'
 
 export interface BotOrgSnapshotMember {
   id: string
@@ -254,8 +254,8 @@ export class BotOrgService {
         const id = a.id.trim()
         if (!id || id === CHIEF_BOT_ID) continue
         const proj = projectByBotId.get(id)
-        const isMonitor = id === monitorBot?.agentId || a.name === MONITOR_BOT_NAME
-        const isReporter = id === reporterBot?.agentId || a.name === REPORTER_BOT_NAME
+        const isMonitor = id === monitorBot?.agentId || isBuiltinMonitorBotName(a.name)
+        const isReporter = id === reporterBot?.agentId || isBuiltinReporterBotName(a.name)
         const kind: BotOrgKind = proj
           ? 'project-bot'
           : isMonitor
@@ -654,14 +654,19 @@ export class BotOrgService {
       .map((m) => m.id)
   }
 
-  /** Compact, deterministic summary of the Bot org tree & subordinate nameplates for Chief's Vault Overview. */
+  /**
+   * Compact, deterministic summary of interactive subordinate Bots (`custom` & `project-bot`) for Chief's Vault Overview.
+   * Built-in one-way background pipeline workers (`monitor` / `reporter`) are strictly excluded so Chief never treats
+   * them as conversational or dispatchable team members.
+   */
   async buildChiefTeamOverview(maxChars = 750): Promise<string | undefined> {
     const snap = await this.getOrgSnapshot()
-    if (snap.members.length === 0) return undefined
+    const interactiveMembers = snap.members.filter((m) => m.kind !== 'monitor' && m.kind !== 'reporter')
+    if (interactiveMembers.length === 0) return undefined
     const lines: string[] = [
       `Bot 团队与组织架构（配置：${BOT_ORG_PATH}.md；总管专属记忆：${CHIEF_MEMORY_PATH}.md；派活前可先看名牌）：`,
     ]
-    for (const m of snap.members) {
+    for (const m of interactiveMembers) {
       const supTag = m.reportsTo === CHIEF_BOT_ID ? '汇报→总管' : `汇报→${m.supervisorName}(${m.reportsTo})`
       const projTag = m.projectSlug ? ` [项目:${m.projectSlug}]` : ''
       const summary = m.summary ? ` — ${m.summary.length > 72 ? m.summary.slice(0, 71) + '…' : m.summary}` : ''

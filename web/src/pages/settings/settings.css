@@ -1417,6 +1417,16 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .settings-conn-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); padding: 6px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
 .settings-conn-check.is-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
 .settings-conn-check.is-bad { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+.settings-server-section { min-width: 0; }
+.settings-server-guide-row { display: flex; justify-content: center; padding-top: var(--s1); }
+.settings-switch-notice {
+  display: flex; align-items: flex-start; gap: var(--s2);
+  padding: 9px 12px; border-radius: 10px;
+  font-size: var(--fs-sm); line-height: 1.5;
+  color: var(--ok); background: var(--ok-soft);
+  border: 1px solid color-mix(in srgb, var(--ok) 26%, transparent);
+}
+.settings-switch-notice > svg { flex: none; margin-top: 2px; }
 
 /* Calm grouped panel & collapsible advanced panels */
 .settings-panel { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4); border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }

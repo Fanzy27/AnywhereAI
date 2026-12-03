@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { useLiveMode } from '../../lib/api'
+import { useDemoMode, useLiveMode } from '../../lib/api'
 import { useLiveInbox } from '../../lib/api/inbox'
 import { activeAcceptancesOf, markAcceptanceRead, useExtractionInbox } from '../../lib/api/extraction'
 import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
@@ -91,6 +91,7 @@ export interface ReminderCenterController {
 export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCenterController {
   const { enabled = true } = opts
   const live = useLiveMode()
+  const demo = useDemoMode()
   const t = useT()
   const { inbox: demoInbox } = useStore()
   const notifState = useNotificationState()
@@ -141,6 +142,9 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
         providerLabel: (p) => syncProviderName(p, t),
       })
     }
+    if (!demo) {
+      return []
+    }
     return buildDemoReminderFeed({
       demoInbox,
       localNotices,
@@ -149,6 +153,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     })
   }, [
     live,
+    demo,
     notifState.items,
     triggeredReminders,
     liveInbox.data,

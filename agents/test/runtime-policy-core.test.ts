@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 // @ts-expect-error production runtime is plain ESM
-import { CHIEF_NATIVE_TOOLS, CHIEF_MCP_TOOLS, CUSTOM_BOT_DEFAULT_MCP_TOOLS, DS_BOT_COLLAB_TOOLS, isChiefToolAllowed, enforceChiefPolicy, isSubordinateBotToolAllowed, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from '../runtime/policy-core.mjs'
+import { CHIEF_NATIVE_TOOLS, CHIEF_MCP_TOOLS, CUSTOM_BOT_DEFAULT_MCP_TOOLS, DS_BOT_COLLAB_TOOLS, DEFAULT_DROPPED_PROMPT_SECTIONS, STRIPPED_TIME_CONTEXT_KINDS, BUILTIN_WORKER_MESSAGE_DENY_REASON, BUILTIN_WORKER_LIST_DENY_REASON, filterListBotsOutput, isChiefToolAllowed, enforceChiefPolicy, isSubordinateBotToolAllowed, enforceSubordinateBotPolicy, resolveBrowserPluginConfig } from '../runtime/policy-core.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOLS, isMonitorToolAllowed } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
@@ -20,6 +20,7 @@ const protocolChief = await import('../../packages/protocol/src/chief.ts' as str
 function makeMockAgent(id: string, sessionId: string, globalToolNames: string[]) {
   const restrictions: Array<{ allow?: string[]; deny?: string[] }> = []
   const preExecuteHandlers: Array<(exec: any, next: () => Promise<any>) => Promise<any>> = []
+  const postExecuteHandlers: Array<(exec: any, result: any, next: () => Promise<any>) => Promise<any>> = []
   const promptAssembleHandlers: Array<(assembly: any, ctx: any, next: () => Promise<any>) => Promise<any>> = []
   const llmStreamListeners: Array<(opts: any, next: () => any) => any> = []
   const promptSections: Array<{ name: string; order: number; text: string; disposed?: boolean }> = []
@@ -58,6 +59,7 @@ function makeMockAgent(id: string, sessionId: string, globalToolNames: string[])
         : undefined,
       on: (event: string, fn: any) => {
         if (event === 'tools/pre-execute') preExecuteHandlers.push(fn)
+        if (event === 'tools/post-execute') postExecuteHandlers.push(fn)
         if (event === 'system-prompt/assemble') promptAssembleHandlers.push(fn)
         return () => {}
       },
@@ -77,6 +79,7 @@ function makeMockAgent(id: string, sessionId: string, globalToolNames: string[])
     rootCtx,
     restrictions,
     preExecuteHandlers,
+    postExecuteHandlers,
     promptAssembleHandlers,
     promptSections,
   }
@@ -267,4 +270,155 @@ test('every mcp__anywhere__* tool explicitly cited in each role prompt is permit
   for (const tool of extractMcp(platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: 'Sub' }))) {
     assert.equal(isSubordinateBotToolAllowed(tool), true, `Subordinate Bot prompt cites unauthorized tool: ${tool}`)
   }
+})
+
+test('Chief and subordinate bots cannot message_bot or discover built-in 信息源Bot/简报Bot via list_bots', async () => {
+  const liveWorkerIds = new Set(['bot_mon_live', 'bot_rep_live'])
+  const isBuiltinWorkerTarget = (ref: string) => liveWorkerIds.has(ref.trim().toLowerCase())
+
+  for (const role of ['chief', 'subordinate'] as const) {
+    const h = makeMockAgent(`ag_${role}`, `sess_${role}`, ['read', 'list_bots', 'message_bot'])
+    if (role === 'chief') {
+      enforceChiefPolicy({
+        agent: h.agent,
+        contractText: platformContract('/srv/vault', 'chief'),
+        isBuiltinWorkerTarget,
+      })
+    } else {
+      enforceSubordinateBotPolicy({
+        agent: h.agent,
+        contractText: platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '论文助手' }),
+        isBuiltinWorkerTarget,
+      })
+    }
+
+    const pre = h.preExecuteHandlers[0]!
+    const post = h.postExecuteHandlers[0]!
+    const nextAllow = async () => ({ kind: 'allow' })
+    const nextAccept = async () => ({ kind: 'accept' })
+
+    // Direct message_bot to new names, legacy names, @-prefixed names, default IDs, and live IDs are ALL denied
+    for (const target of ['信息源Bot', '简报Bot', '监控员', '报告员', '@信息源Bot', '"简报Bot"', 'ag_monitor', 'ag_reporter', 'bot_mon_live', 'bot_rep_live']) {
+      const dec = await pre({ name: 'message_bot', input: { to: target, message: '报一下信息源' } }, nextAllow)
+      assert.equal(dec.kind, 'deny', `${role} must not message_bot ${target}`)
+      assert.equal(dec.reason, BUILTIN_WORKER_MESSAGE_DENY_REASON)
+
+      const listDec = await pre({ name: 'list_bots', input: { bot: target } }, nextAllow)
+      assert.equal(listDec.kind, 'deny', `${role} must not list_bots(bot=${target})`)
+      assert.equal(listDec.reason, BUILTIN_WORKER_LIST_DENY_REASON)
+    }
+
+    // Legitimate peer bots remain fully allowed
+    assert.deepEqual(
+      await pre({ name: 'message_bot', input: { to: '论文助手', message: '汇总实验数据' } }, nextAllow),
+      { kind: 'allow' },
+    )
+    assert.deepEqual(await pre({ name: 'list_bots', input: {} }, nextAllow), { kind: 'allow' })
+
+    // list_bots post-execute strips built-in worker entries and their `now:` lines while preserving Chief & custom bots
+    const rawList = [
+      'Bots:',
+      '- Chief (Main Bot, you) — 个人助理',
+      '- 信息源Bot (AnywhereAI Bot, model deepseek-flash) — 只读后台整理',
+      '  now: idle',
+      '- 简报Bot (AnywhereAI Bot, model deepseek-flash) — 定期简报',
+      '  now: working',
+      '- 监控员 (AnywhereAI Bot) — 旧名兼容',
+      '  now: idle',
+      '- 论文助手 (AnywhereAI Bot, model deepseek-v4) — 精读论文',
+      '  now: idle',
+      '',
+      'Group chats: none you can see.',
+    ].join('\n')
+    const postRes = await post({ name: 'list_bots', input: {} }, { isError: false, value: rawList }, nextAccept)
+    assert.equal(postRes.kind, 'accept')
+    assert.ok(postRes.value.includes('- Chief (Main Bot, you)'))
+    assert.ok(postRes.value.includes('- 论文助手 (AnywhereAI Bot'))
+    assert.ok(!postRes.value.includes('信息源Bot'))
+    assert.ok(!postRes.value.includes('简报Bot'))
+    assert.ok(!postRes.value.includes('监控员'))
+
+    // Team error fallback from message_bot also strips built-in worker names
+    const teamErr = 'No Bot named Foo. Team: Chief, 信息源Bot, 简报Bot, 论文助手'
+    const msgPostRes = await post({ name: 'message_bot', input: { to: 'Foo', message: 'hi' } }, { isError: false, value: teamErr }, nextAccept)
+    assert.equal(msgPostRes.kind, 'accept')
+    assert.equal(msgPostRes.value, 'No Bot named Foo. Team: Chief, 论文助手')
+  }
+
+  // Pure helper sanity check when only Chief + built-in workers exist
+  const onlyChief = filterListBotsOutput(
+    'Bots:\n- Chief (Main Bot, you)\n- 信息源Bot (AnywhereAI Bot)\n  now: idle\n- 简报Bot (AnywhereAI Bot)\n  now: idle\n\nGroup chats: none you can see.',
+    (ref: string) => ref === '信息源Bot' || ref === '简报Bot',
+  )
+  assert.equal(onlyChief, 'Bots:\n- Chief (Main Bot, you)\n\nGroup chats: none you can see.')
+})
+
+test('DEFAULT_DROPPED_PROMPT_SECTIONS strips conflicting DS-Bot/DSH sections, allows read_own_chat, and strips duplicate DSH clocks per agent', async () => {
+  for (const dropped of [
+    'bot-identity',
+    'bot-memory',
+    'harness:identity',
+    'deployment:persona-prefix',
+    'mcp-resource-servers',
+    'ui:deliverable-file-references',
+    'computer-use:ds-bot',
+  ]) {
+    assert.ok(DEFAULT_DROPPED_PROMPT_SECTIONS.has(dropped), `${dropped} must be dropped`)
+  }
+  assert.ok(STRIPPED_TIME_CONTEXT_KINDS.has('time-context'))
+  assert.ok(STRIPPED_TIME_CONTEXT_KINDS.has('ds-bot-time-context'))
+
+  // read_own_chat is permitted for Chief & Subordinate Bots, while read_group_chat & DS-Bot memory tools stay blocked
+  assert.equal(isChiefToolAllowed('read_own_chat'), true)
+  assert.equal(isSubordinateBotToolAllowed('read_own_chat'), true)
+  for (const blocked of ['read_group_chat', 'remember', 'forget', 'recall', 'list_mcp_resources', 'read_mcp_resource']) {
+    assert.equal(isChiefToolAllowed(blocked), false, `Chief must block ${blocked}`)
+    assert.equal(isSubordinateBotToolAllowed(blocked), false, `Subordinate must block ${blocked}`)
+  }
+
+  const preStepHandlers: Array<(payload: any, next: () => Promise<any>) => Promise<any>> = []
+  const promptAssembleHandlers: Array<(assembly: any, ctx: any, next: () => Promise<any>) => Promise<any>> = []
+  const agent = {
+    id: 'ag_chief_clean',
+    session: { id: 'sess_chief_clean' },
+    ctx: {
+      root: { on: () => () => {} },
+      get: () => undefined,
+      on: (event: string, fn: any) => {
+        if (event === 'system-prompt/assemble') promptAssembleHandlers.push(fn)
+        if (event === 'agent/pre-step') preStepHandlers.push(fn)
+        return () => {}
+      },
+      effect: (fn: () => void) => { fn() },
+      systemPrompt: { section: () => () => {} },
+    },
+  }
+  enforceChiefPolicy({ agent, contractText: platformContract('/srv/vault', 'chief') })
+
+  const assembled = await promptAssembleHandlers[0]!({}, {}, async () => ({
+    sections: [
+      { name: 'harness:identity', text: 'DeepSeek Harness' },
+      { name: 'deployment:persona-prefix', text: 'You are a coding agent' },
+      { name: 'bot-identity', text: 'DS-Bot identity' },
+      { name: 'bot-memory', text: '# Your memory' },
+      { name: 'mcp-resource-servers', text: 'Use list_mcp_resources' },
+      { name: 'ui:deliverable-file-references', text: 'File refs' },
+      { name: 'computer-use:ds-bot', text: 'CUA' },
+      { name: 'tool:read', text: 'Read tool' },
+      { name: 'anywhere-platform-contract', text: 'Contract' },
+    ],
+  }))
+  assert.deepEqual(assembled.sections.map((s: any) => s.name), ['tool:read', 'anywhere-platform-contract'])
+
+  // Per-agent pre-step strips both preset `time-context` ("Browser time zone unavailable") and `ds-bot-time-context`
+  assert.equal(preStepHandlers.length, 1)
+  const userMsg = { role: 'user', content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }
+  const ourClock = { role: 'user', content: [{ type: 'text', text: '[当前时间] 2026-12-04' }], source: { kind: 'anywhere-time' } }
+  const dshClock = { role: 'user', content: [{ type: 'text', text: 'Browser time zone for this request: unavailable. Ask the user' }], source: { kind: 'time-context' } }
+  const dsBotClock = { role: 'user', content: [{ type: 'text', text: 'Current time: 2026-12-04' }], source: { kind: 'ds-bot-time-context' } }
+  const stepDecision = await preStepHandlers[0]!({}, async () => ({
+    kind: 'enter',
+    messages: [userMsg, ourClock, dshClock, dsBotClock],
+  }))
+  assert.deepEqual(stepDecision.messages, [userMsg, ourClock])
 })

@@ -38,10 +38,11 @@ test('isProjectBotToolAllowed permits 17 MCP tools, native read/write, and ask_u
     assert.equal(isProjectBotToolAllowed(ok), true, `${ok} should be allowed`)
   }
   assert.ok(PROJECT_BOT_NATIVE_TOOLS.has('ask_user'))
+  assert.ok(PROJECT_BOT_NATIVE_TOOLS.has('read_own_chat'))
   assert.equal(PROJECT_BOT_NATIVE_TOOLS.has('ask_user_question'), false, 'DS-Bot uses ask_user only')
 
   for (const blocked of [
-    'bash', 'exec', 'shell', 'browser', 'browser_task', 'web_fetch', 'subagent', 'create_bot', 'message_bot', 'run_code',
+    'bash', 'exec', 'shell', 'browser', 'browser_task', 'web_fetch', 'subagent', 'create_bot', 'message_bot', 'read_group_chat', 'remember', 'present', 'run_code',
     'mcp__anywhere__task_create', 'mcp__anywhere__chief_board', 'mcp__anywhere__project_dispatch',
     'mcp__anywhere__device_tools', 'mcp__anywhere__project_sessions', 'mcp__anywhere__agent_sessions',
     'mcp__anywhere__agent_digest', 'mcp__anywhere__session_open', 'mcp__anywhere__project_todo_add',

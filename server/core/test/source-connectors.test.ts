@@ -49,10 +49,13 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 5_00
   throw new Error('waitFor timed out')
 }
 
-test('provider capability catalogue exposes dual WeChat options and IMAP presets', async () => {
+test('provider capability catalogue exposes non-callback cloud options, dual WeChat options, and IMAP presets', async () => {
   const r = await env.http('GET', '/api/v1/sources/providers')
   assert.equal(r.status, 200)
-  const platforms = r.body.platforms as Array<{ kind: string; providers: Array<{ id: string; placement: string }> }>
+  const platforms = r.body.platforms as Array<{
+    kind: string
+    providers: Array<{ id: string; placement: string; recommended?: boolean; oauthProvider?: string }>
+  }>
   const wechat = platforms.find((p) => p.kind === 'wechat')
   assert.ok(wechat)
   assert.ok(wechat.providers.some((p) => p.id === 'wechat_clawbot' && p.placement === 'cloud'))
@@ -60,6 +63,17 @@ test('provider capability catalogue exposes dual WeChat options and IMAP presets
   for (const k of ['feishu', 'email', 'telegram', 'slack', 'discord']) {
     assert.ok(platforms.some((p) => p.kind === k), `missing platform ${k}`)
   }
+  assert.equal(platforms.some((p) => p.kind === 'outlook'), false, 'callback-only outlook card should not be advertised')
+  for (const plat of platforms) {
+    for (const prov of plat.providers) {
+      assert.equal(prov.oauthProvider, undefined, `unexpected callback OAuth provider ${prov.id} on ${plat.kind}`)
+      assert.ok(!prov.id.endsWith('_oauth'), `unexpected callback OAuth provider id ${prov.id}`)
+    }
+  }
+  assert.equal(platforms.find((p) => p.kind === 'email')?.providers[0]?.id, 'imap')
+  assert.equal(platforms.find((p) => p.kind === 'feishu')?.providers[0]?.id, 'feishu_app')
+  assert.equal(platforms.find((p) => p.kind === 'slack')?.providers[0]?.id, 'slack_socket')
+  assert.equal(platforms.find((p) => p.kind === 'discord')?.providers[0]?.id, 'discord_bot')
   assert.ok((r.body.imapPresets as Array<{ id: string }>).some((p) => p.id === 'gmail'))
 })
 

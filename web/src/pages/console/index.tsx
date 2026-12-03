@@ -14,7 +14,8 @@ import { Check, ChevronDown, MessageCircle, Info, Server, X } from '../../ui/ico
 import './console.css'
 import type { PageProps } from '../../App'
 import type { Agent, Device, ProjectView, Task, TaskState, Tier } from '../../data/types'
-import { useLiveMode } from '../../lib/api'
+import { useDemoMode, useLiveMode } from '../../lib/api'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { wireAgentId } from '../../lib/api/mappers'
 import { useLiveProjects } from '../../features/live/useLive'
 import { collectProjectBotIds, isBuiltinWorkerBot, isProjectBotAgent } from '../../features/chat/botUi'
@@ -45,7 +46,24 @@ function projectForBot(a: Agent, projects: readonly ProjectView[]): ProjectView 
   )
 }
 
-export default function Page({ param, go, embedded }: PageProps & { embedded?: boolean }) {
+export default function Page(props: PageProps & { embedded?: boolean }) {
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  if (!live && !demo) {
+    return (
+      <ServerRequiredState
+        icon={Server}
+        titleKey="offline.console.title"
+        bodyKey="offline.console.body"
+        go={props.go}
+        embedded={props.embedded}
+      />
+    )
+  }
+  return <ConsolePageInner {...props} />
+}
+
+function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: boolean }) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const live = useLiveMode()
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()

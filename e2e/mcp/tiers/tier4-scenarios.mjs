@@ -561,8 +561,8 @@ export function registerTests(suite) {
       const agentsRes = await env.http.get('/api/v1/agents')
       assert.equal(agentsRes.status, 200)
       const agents = agentsRes.json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(monitorAgent && reporterAgent, 'Expected built-in Monitor & Reporter agents')
 
       const forbiddenIds = [...new Set(['ag_monitor', 'ag_reporter', '监控员', '报告员', monitorAgent.id, reporterAgent.id])]
@@ -903,8 +903,8 @@ export function registerTests(suite) {
       })
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const monitorAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const reporterAgent = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(monitorAgent && reporterAgent)
 
       // Layer 1: API binding rejections & bot name spoofing
@@ -1664,7 +1664,7 @@ export function registerTests(suite) {
         await page.getByText(/Anywhere|chief/i).first().waitFor({ state: 'visible', timeout: 10_000 })
         const matrixScope = (await page.getByRole('dialog').count()) > 0 ? page.getByRole('dialog').last() : page.locator('main')
         assert.equal(
-          await matrixScope.getByText(/监控员|报告员|ag_monitor|ag_reporter|custom_mon|Monitor Alias|Claude CLI/).count(),
+          await matrixScope.getByText(/信息源Bot|简报Bot|监控员|报告员|ag_monitor|ag_reporter|custom_mon|Monitor Alias|Claude CLI/).count(),
           0,
           `Ineligible agents must NEVER appear in MCP Binding Matrix (${label})`,
         )

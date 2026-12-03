@@ -28,6 +28,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pruneServerNodeModules, verifyServerBundleIntegrity } from './verify-server-bundle.mjs'
 
 const platform = fileURLToPath(new URL('../', import.meta.url))
 const argv = process.argv.slice(2)
@@ -86,77 +87,6 @@ if (includeWeb && !existsSync(join(platform, 'web', 'dist', 'index.html'))) {
 
 const stage = mkdtempSync(join(tmpdir(), `aa-server-bundle-${arch}-`))
 chmodSync(stage, 0o755)
-
-function pruneNodeModules(nmDir, targetArch) {
-  if (!existsSync(nmDir)) return
-  const removeHeavyPackages = [
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit'),
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit-linux-x64'),
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit-linux-arm64'),
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit-darwin-arm64'),
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit-darwin-x64'),
-    join(nmDir, '@deepseek-ai', 'libreoffice-kit-win32-x64'),
-    join(nmDir, '@trycua'),
-  ]
-  for (const p of removeHeavyPackages) {
-    if (existsSync(p)) rmSync(p, { recursive: true, force: true })
-  }
-
-  // Drop wrong-OS / wrong-arch optional packages if npm left any behind.
-  const wrongArch = targetArch === 'arm64' ? 'x64' : 'arm64'
-  const stripDirWalk = (dir) => {
-    let entries
-    try {
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const ent of entries) {
-      const full = join(dir, ent.name)
-      let st
-      try {
-        st = lstatSync(full)
-      } catch {
-        continue
-      }
-      if (st.isSymbolicLink()) {
-        if (!existsSync(full)) rmSync(full, { force: true })
-        continue
-      }
-      if (st.isDirectory()) {
-        if (
-          ent.name === '__tests__' ||
-          ent.name === 'tests' ||
-          ent.name === 'test' ||
-          ent.name === 'docs' ||
-          ent.name === 'example' ||
-          ent.name === 'examples' ||
-          ent.name === '.github' ||
-          /-(darwin|win32|windows)-/.test(ent.name) ||
-          (ent.name.includes(`linux-${wrongArch}`) && !full.includes('prebuilds'))
-        ) {
-          // Keep embedded-postgres/playwright-core and @anywhereai/* intact; only prune obvious doc/test dirs outside native/
-          if (!full.includes('@embedded-postgres') && !full.includes('@anywhereai')) {
-            rmSync(full, { recursive: true, force: true })
-            continue
-          }
-        }
-        stripDirWalk(full)
-      } else if (st.isFile()) {
-        if (
-          ent.name.endsWith('.map') ||
-          ent.name.endsWith('.d.ts') ||
-          ent.name.endsWith('.d.mts') ||
-          ent.name.endsWith('.d.cts') ||
-          ent.name.endsWith('.tsbuildinfo')
-        ) {
-          rmSync(full, { force: true })
-        }
-      }
-    }
-  }
-  stripDirWalk(nmDir)
-}
 
 try {
   const packagesDir = join(stage, 'packages')
@@ -227,11 +157,12 @@ try {
     if (existsSync(pgHydrate)) {
       execFileSync(process.execPath, [pgHydrate], { cwd: stage, stdio: 'inherit' })
     }
-    pruneNodeModules(nmDir, arch)
+    pruneServerNodeModules(nmDir, arch)
 
     // Restore executable bits for prebuilt helper binaries skipped by `--ignore-scripts`.
     const execCandidates = [
       join(nmDir, '@vscode', `ripgrep-linux-${arch}`, 'bin', 'rg'),
+      join(nmDir, '@deepseek-ai', `node-addon-system-linux-${arch}`, 'bin', 'landlock-run'),
       join(nmDir, 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
       join(nmDir, '@deepseek-ai', 'dsh-subprocess-local', 'node_modules', 'node-pty', 'prebuilds', `linux-${arch}`, 'spawn-helper'),
     ]
@@ -239,32 +170,10 @@ try {
       if (existsSync(binPath)) chmodSync(binPath, 0o755)
     }
 
-    // Hard build-time verification: never ship a tarball missing Postgres or Chief DSH native bindings.
-    const pgBin = join(pgPkgDir, 'native', 'bin', 'postgres')
-    if (!existsSync(pgBin)) {
-      throw new Error(`Expected embedded-postgres binary missing for linux-${arch}: ${pgBin}`)
-    }
-    const findNodeAddon = (dir) => {
-      if (!existsSync(dir)) return false
-      for (const ent of readdirSync(dir, { withFileTypes: true })) {
-        const full = join(dir, ent.name)
-        if (ent.isFile() && ent.name.endsWith('.node')) return true
-        if (ent.isDirectory() && findNodeAddon(full)) return true
-      }
-      return false
-    }
-    if (existsSync(join(nmDir, 'node-addon-require-builtin'))) {
-      const requireBuiltinNative = join(nmDir, `node-addon-require-builtin-linux-${arch}-gnu`)
-      if (!findNodeAddon(requireBuiltinNative)) {
-        throw new Error(`Expected Chief native addon missing for linux-${arch}: ${requireBuiltinNative} (*.node)`)
-      }
-    }
-    if (existsSync(join(nmDir, '@deepseek-ai', 'node-addon-system'))) {
-      const sysNative = join(nmDir, '@deepseek-ai', `node-addon-system-linux-${arch}`)
-      if (!findNodeAddon(sysNative)) {
-        throw new Error(`Expected @deepseek-ai/node-addon-system native addon missing for linux-${arch}: ${sysNative}`)
-      }
-    }
+    // Exhaustive build-time verification: never ship a tarball missing Postgres, Chief DSH JS deps,
+    // Cordis bundle plugins, or Linux native bindings.
+    const verified = verifyServerBundleIntegrity(stage, arch)
+    console.error(`[build-server-bundle] verified linux-${arch} bundle (${verified.stats.pkgCount} packages, ${verified.stats.scannedJsFiles} JS files scanned, 0 issues)`)
     preinstalled = true
   }
 
@@ -282,7 +191,13 @@ try {
   mkdirSync(outDir, { recursive: true })
   const tarballName = `anywhereai-server-linux-${arch}.tar.gz`
   const tarballPath = join(outDir, tarballName)
-  execFileSync('tar', ['-czf', tarballPath, '-C', stage, '.'], { stdio: 'inherit' })
+  const tarArgs = process.platform === 'darwin'
+    ? ['--no-xattrs', '--no-mac-metadata', '-czf', tarballPath, '-C', stage, '.']
+    : ['-czf', tarballPath, '-C', stage, '.']
+  execFileSync('tar', tarArgs, {
+    stdio: 'inherit',
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  })
 
   const hash = createHash('sha256').update(readFileSync(tarballPath)).digest('hex')
   writeFileSync(`${tarballPath}.sha256`, `${hash}  ${tarballName}\n`)

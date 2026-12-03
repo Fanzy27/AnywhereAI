@@ -45,6 +45,7 @@ export const PROJECT_BOT_NATIVE_WRITE_TOOLS = NATIVE_WRITE_TOOLS
 
 export const PROJECT_BOT_NATIVE_INTERACTION_TOOLS = new Set([
   'ask_user',
+  'read_own_chat',
 ])
 
 export const PROJECT_BOT_NATIVE_TOOLS = new Set([
@@ -54,7 +55,7 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 ])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 17 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件读写工具、ask_user、read_own_chat、已授权的 17 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export function isProjectBotToolAllowed(name, opts) {
   if (typeof name !== 'string' || name === '') return false

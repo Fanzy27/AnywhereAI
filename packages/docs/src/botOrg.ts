@@ -611,7 +611,8 @@ export function renderBotOrgDoc(
     '---',
     '# Bot 组织架构',
     '',
-    `> 平台中仅内置默认 Bot **${CHIEF_BOT_NAME}**（\`${CHIEF_BOT_ID}\`）是总管，所有其他 Bot（项目管家、监控员、报告员与自定义 Bot）默认均为 \`${CHIEF_BOT_ID}\` 的下级。`,
+    `> 平台中仅内置默认 Bot **${CHIEF_BOT_NAME}**（\`${CHIEF_BOT_ID}\`）是总管，所有其他 Bot（项目管家、自定义 Bot，以及单向后台管道角色信息源Bot、简报Bot）默认均向 \`${CHIEF_BOT_ID}\` 汇报。`,
+    '> 内置后台角色（`kind=monitor` / `kind=reporter`，即信息源Bot 与简报Bot）由平台管线和日程单向驱动，**不可由总管或其他 Bot 主动发消息或对话**。',
     '> 如需调整汇报关系，直接使用原生文件工具（`edit` / `write`）修改下方成员行的 `reports_to=<上级bot_id>` 即可；不允许替换总管根或形成环路。',
     '',
     '## 总管（根）',
@@ -630,7 +631,8 @@ export function renderBotOrgDoc(
     '---',
     '# Bot Organization',
     '',
-    `> Only the built-in default Bot **${CHIEF_BOT_NAME}** (\`${CHIEF_BOT_ID}\`) is Chief. All other bots (Project Bots, Monitor, Reporter, and custom bots) report to \`${CHIEF_BOT_ID}\` by default.`,
+    `> Only the built-in default Bot **${CHIEF_BOT_NAME}** (\`${CHIEF_BOT_ID}\`) is Chief. All other bots (Project Bots, custom bots, and one-way background workers SourceBot & BriefingBot) report to \`${CHIEF_BOT_ID}\` by default.`,
+    '> Built-in background workers (`kind=monitor` / `kind=reporter`, i.e., SourceBot & BriefingBot) are driven exclusively by platform pipelines and schedules; Chief and other bots must NEVER initiate chats or dispatch messages to them.',
     '> Edit `reports_to=<supervisor_bot_id>` on any member line below with native file tools (`edit` / `write`) to change reporting lines. Never replace root `chief` or introduce cycles.',
     '',
     '## Chief (root)',
@@ -649,8 +651,8 @@ export function renderBotOrgDoc(
 
 function kindLabel(kind: BotOrgKind, zh: boolean): string {
   if (kind === 'project-bot') return zh ? '项目管家' : 'Project Bot'
-  if (kind === 'monitor') return zh ? '信息源监控员' : 'Source Monitor'
-  if (kind === 'reporter') return zh ? '定期报告员' : 'Periodic Reporter'
+  if (kind === 'monitor') return zh ? '信息源Bot（后台只读）' : 'SourceBot (background read-only)'
+  if (kind === 'reporter') return zh ? '简报Bot（定期后台）' : 'BriefingBot (scheduled background)'
   return zh ? '自定义专项 Bot' : 'Custom Specialist Bot'
 }
 
@@ -751,7 +753,13 @@ export function renderBotProfileDoc(input: {
     ...capabilities,
     '',
     '## 协作边界与说明',
-    `- 仅在自身职责范围内处理任务；超出边界或需跨 Bot 协调的事项，汇报给当前上级（默认 \`${CHIEF_BOT_ID}\` / ${CHIEF_BOT_NAME}）。`,
+    ...(input.kind === 'monitor' || input.kind === 'reporter'
+      ? [
+        '- 本角色属于内置单向后台管道 Bot，仅由平台管线/日程触发并单向上报，不接受总管或其他 Bot 主动发消息或派活。',
+      ]
+      : [
+        `- 仅在自身职责范围内处理任务；超出边界或需跨 Bot 协调的事项，汇报给当前上级（默认 \`${CHIEF_BOT_ID}\` / ${CHIEF_BOT_NAME}）。`,
+      ]),
     `- 专属长期要求记入 [[${botMemoryPath(input.id)}]]；全局共性用户信息记入 [[memory]]。`,
     '',
   ] : [
@@ -779,7 +787,13 @@ export function renderBotProfileDoc(input: {
     ...capabilities,
     '',
     '## Collaboration notes',
-    `- Stay within scope; escalate out-of-scope or cross-team work to your configured supervisor (default \`${CHIEF_BOT_ID}\` / ${CHIEF_BOT_NAME}).`,
+    ...(input.kind === 'monitor' || input.kind === 'reporter'
+      ? [
+        '- Built-in one-way background pipeline worker: triggered exclusively by platform pipelines/schedules; Chief and other bots must not message or dispatch tasks to it.',
+      ]
+      : [
+        `- Stay within scope; escalate out-of-scope or cross-team work to your configured supervisor (default \`${CHIEF_BOT_ID}\` / ${CHIEF_BOT_NAME}).`,
+      ]),
     `- Record bot-specific standing rules in [[${botMemoryPath(input.id)}]]; keep shared user context in [[memory]].`,
     '',
   ]).join('\n')

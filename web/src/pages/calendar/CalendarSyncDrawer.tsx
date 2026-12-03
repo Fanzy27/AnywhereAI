@@ -2,14 +2,13 @@
  * External calendar sync drawer / panel (`ICS`, `CalDAV`, `Feishu / Lark`).
  * Rendered inside Calendar (`side.kind === 'sync'`) and never fakes syncs in demo/offline mode.
  */
-import { useEffect, useId, useRef, useState } from 'react'
-import { CloudOff, LogIn } from 'lucide-react'
+import { useEffect, useId, useState } from 'react'
+import { CloudOff } from 'lucide-react'
 import { AlertTriangle, CalendarDays, Globe, RefreshCw, Trash2 } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError, type ApiError } from '../../lib/api/client'
 import { relTime } from '../../lib/format'
-import { openExternal } from '../../lib/native'
 import { BrandIcon, Button, Card, ConfirmDialog, Dot, EmptyState, IconButton, Segmented, SelectField, Switch, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { errText } from '../../features/live/errors'
@@ -91,10 +90,6 @@ export function CalendarSyncDrawer({
   const [appSecret, setAppSecret] = useState('')
   const [reuseSourceId, setReuseSourceId] = useState('')
   const [feishuSources, setFeishuSources] = useState<InfoSource[]>([])
-  const [oauthState, setOauthState] = useState<'idle' | 'waiting' | 'done'>('idle')
-  const [oauthAccount, setOauthAccount] = useState('')
-  const [claimToken, setClaimToken] = useState('')
-  const oauthPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const [formErr, setFormErr] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -111,10 +106,6 @@ export function CalendarSyncDrawer({
     return () => { dead = true }
   }, [live, tab])
 
-  useEffect(() => () => {
-    if (oauthPollRef.current !== null) clearInterval(oauthPollRef.current)
-  }, [])
-
   if (!live) {
     return (
       <div className="cal-sync-offline">
@@ -126,44 +117,6 @@ export function CalendarSyncDrawer({
         />
       </div>
     )
-  }
-
-  const startFeishuOAuth = async (): Promise<void> => {
-    setFormErr(null)
-    if (oauthPollRef.current !== null) { clearInterval(oauthPollRef.current); oauthPollRef.current = null }
-    try {
-      const started = await sourcesApi.startOAuth(region, { scopes: 'calendar' })
-      setOauthState('waiting')
-      if (window.aaNative) {
-        await openExternal(started.authorizeUrl)
-      } else {
-        window.open(started.authorizeUrl, 'aa_cal_oauth', 'width=540,height=680')
-      }
-      const deadline = Date.now() + 5 * 60_000
-      oauthPollRef.current = setInterval(() => {
-        if (Date.now() > deadline) {
-          if (oauthPollRef.current !== null) { clearInterval(oauthPollRef.current); oauthPollRef.current = null }
-          setOauthState('idle')
-          return
-        }
-        void sourcesApi.pollOAuthSession(started.sessionId).then((res) => {
-          if (res.status === 'completed') {
-            if (oauthPollRef.current !== null) { clearInterval(oauthPollRef.current); oauthPollRef.current = null }
-            setOauthState('done')
-            setClaimToken(res.claimToken ?? '')
-            setOauthAccount(res.accountLabel ?? region)
-            if (!name.trim() && res.accountLabel) setName(res.accountLabel)
-          } else if (res.status === 'error' || res.status === 'expired') {
-            if (oauthPollRef.current !== null) { clearInterval(oauthPollRef.current); oauthPollRef.current = null }
-            setOauthState('idle')
-            setFormErr(res.errorMessage || errText(t, res.errorCode ?? 'E_CONNECTOR_AUTH'))
-          }
-        }).catch(() => undefined)
-      }, 1500)
-    } catch (e) {
-      setOauthState('idle')
-      setFormErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
-    }
   }
 
   const handleCreate = async (ev: React.FormEvent): Promise<void> => {
@@ -220,9 +173,8 @@ export function CalendarSyncDrawer({
     }
 
     const hasReuse = reuseSourceId.trim() !== ''
-    const hasOAuth = claimToken.trim() !== ''
     const hasAppCreds = appId.trim() !== '' && appSecret.trim() !== ''
-    if (!hasReuse && !hasOAuth && !hasAppCreds) {
+    if (!hasReuse && !hasAppCreds) {
       setFormErr(t('calendar.sync.errFeishuAuth'))
       return
     }
@@ -236,12 +188,11 @@ export function CalendarSyncDrawer({
         direction,
         pollIntervalSec,
         credentials: {
-          ...(hasOAuth ? { claimToken: claimToken.trim() } : {}),
           ...(hasAppCreds ? { appId: appId.trim(), appSecret: appSecret.trim() } : {}),
           ...(region === 'lark' ? { apiBase: 'https://open.larksuite.com' } : {}),
         },
       })
-      setName(''); setAppId(''); setAppSecret(''); setClaimToken(''); setOauthState('idle'); setOauthAccount(''); setReuseSourceId('')
+      setName(''); setAppId(''); setAppSecret(''); setReuseSourceId('')
       await docSync.hydrate().catch(() => undefined)
       await onRefresh()
     } catch (e) {
@@ -503,21 +454,15 @@ export function CalendarSyncDrawer({
 
               {!reuseSourceId && (
                 <div className="stack gap-2">
-                  <Button type="button" variant="secondary" icon={LogIn} onClick={() => void startFeishuOAuth()} disabled={oauthState === 'waiting'}>
-                    {oauthState === 'waiting' ? t('calendar.sync.oauthWaiting') : t('calendar.sync.connectOAuth')}
-                  </Button>
-                  {oauthState === 'done' && oauthAccount && (
-                    <p className="field-hint" style={{ color: 'var(--ok)' }}>{t('calendar.sync.oauthDone', { account: oauthAccount })}</p>
-                  )}
                   <p className="field-hint">{t('calendar.sync.manualCreds')}</p>
                   <div className="cal-sync-pair">
                     <div>
                       <label className="field-label" htmlFor={`${id}-fs-appid`}>{t('calendar.sync.appId')}</label>
-                      <input id={`${id}-fs-appid`} className="input" value={appId} onChange={(e) => { setAppId(e.target.value); setFormErr(null) }} autoComplete="off" />
+                      <input id={`${id}-fs-appid`} className="input" value={appId} onChange={(e) => { setAppId(e.target.value); setFormErr(null) }} placeholder="cli_..." autoComplete="off" />
                     </div>
                     <div>
                       <label className="field-label" htmlFor={`${id}-fs-appsec`}>{t('calendar.sync.appSecret')}</label>
-                      <input id={`${id}-fs-appsec`} type="password" className="input" value={appSecret} onChange={(e) => { setAppSecret(e.target.value); setFormErr(null) }} autoComplete="off" />
+                      <input id={`${id}-fs-appsec`} type="password" className="input" value={appSecret} onChange={(e) => { setAppSecret(e.target.value); setFormErr(null) }} placeholder="••••••••" autoComplete="off" />
                     </div>
                   </div>
                 </div>

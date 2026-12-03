@@ -78,7 +78,7 @@
 :root[data-theme="dark"] .tone-cat-coral  { background: rgba(228, 146, 139, 0.14); color: #f0ece3; border-color: rgba(228, 146, 139, 0.22); }
 :root[data-theme="dark"] .tone-cat-moss   { background: rgba(142, 194, 133, 0.14); color: #f0ece3; border-color: rgba(142, 194, 133, 0.22); }
 
-.ph-sessions { list-style: none; margin: 8px 16px 0; padding: 0; background: var(--ph-cell); border: .5px solid var(--ph-sep); border-radius: 14px; overflow: hidden; }
+.ph-sessions { list-style: none; margin: 8px 16px 0; padding: 0; background: var(--ph-cell); border: 1px solid var(--ph-card-border, var(--ph-sep)); border-radius: var(--ph-card-radius, 18px); box-shadow: var(--ph-card-shadow, none); overflow: hidden; }
 .ph-sessions:empty { display: none; }
 .ph-sessions > li { position: relative; }
 .ph-sessions > li + li::before { content: ""; position: absolute; top: 0; left: 54px; right: 0; height: .5px; background: var(--ph-sep); }
@@ -135,11 +135,11 @@
 @keyframes ph-fade { from { opacity: 0; } }
 @keyframes ph-sheet-up { from { transform: translate3d(0, 100%, 0); } }
 
-/* ---------- conversation body (Alabaster Atelier light / Obsidian pitch-black dark) ---------- */
-.app-phone .ph-push .chat-conv { display: flex; flex-direction: column; background: var(--surface); }
+/* ---------- conversation body (Scheme C warm-white light / Original Obsidian dark) ---------- */
+.app-phone .ph-push .chat-conv { display: flex; flex-direction: column; background: var(--ph-canvas); }
 .app-phone .ph-push .chat-scroll { padding: 14px 14px 18px !important; }
-.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15.5px; font-weight: var(--fw-body); line-height: 1.62; color: var(--chat-ink, var(--text)); }
-.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: var(--surface-2); border: 1px solid transparent; color: var(--text); font-size: 15.5px; font-weight: var(--fw-body); line-height: 1.48; }
+.app-phone .page.chat .chat-msg-agent .chat-text { max-width: 92%; padding: 8px 2px; border-radius: 0; background: transparent; font-size: 15px; font-weight: var(--fw-body); line-height: 1.62; color: var(--chat-ink, var(--text)); }
+.app-phone .page.chat .chat-msg-you .chat-you, .app-phone .page.chat .chat-msg-you .cx-user-bubble { max-width: 82%; padding: 10px 14px; border-radius: 18px 18px 5px 18px; background: var(--ph-user-bubble, var(--surface-2)); border: 1px solid transparent; color: var(--text); font-size: 15px; font-weight: var(--fw-body); line-height: 1.48; }
 :root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .chat-you,
 :root[data-theme="dark"] .app-phone .page.chat .chat-msg-you .cx-user-bubble { background: #17171f; border-color: rgba(255, 255, 255, .08); color: var(--text); }
 .app-phone .page.chat .chat-msg-you .chat-you a:not(.cx-doc-pill):not(.cx-worker-pill),
@@ -159,20 +159,20 @@
 .app-phone .ph-push .cx-todo [class*="tl-chip"], .app-phone .ph-push .cx-todo .tl-start { display: none; }
 .app-phone .ph-push .cx-todo-text { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 400; color: var(--text); min-height: 36px; }
 .app-phone .ph-push .cx-todos .cx-queue-btn { min-height: 34px; padding: 0 12px; border-radius: 999px; background: var(--ph-cell); border: .5px solid var(--ph-hair); font-size: 13px; color: var(--text-2); }
-/* inline proposal / approval cards in the transcript: iOS-sized buttons */
-.app-phone .ph-push .pc { border-radius: 18px; border: 0; background: var(--ph-cell); box-shadow: 0 1px 2px rgba(20, 22, 26, .04); }
+/* inline proposal / approval cards in the transcript: Scheme C warm card / Original dark card */
+.app-phone .ph-push .pc { border-radius: var(--ph-card-radius, 18px); border: 1px solid var(--ph-card-border, var(--line)); background: var(--ph-cell); box-shadow: var(--ph-card-shadow, 0 1px 2px rgba(20, 22, 26, .04)); }
 
 /* ---------- composer ---------- */
-.app-phone .ph-push .ph-composer.chat-composer { flex: none; padding: 4px 10px calc(8px + var(--safe-bottom)) !important; background: transparent !important; -webkit-backdrop-filter: none; backdrop-filter: none; border-top: 0 !important; box-shadow: none !important; max-width: none !important; margin: 0 !important; }
+.app-phone .ph-push .ph-composer.chat-composer { flex: none; padding: 4px 10px calc(10px + var(--safe-bottom)) !important; background: transparent !important; -webkit-backdrop-filter: none; backdrop-filter: none; border-top: 0 !important; box-shadow: none !important; max-width: none !important; margin: 0 !important; }
 /* the field sits straight on the conversation background: no band, no gradient fade behind it */
 .app-phone .ph-push .chat-bottom-dock { background: transparent !important; background-image: none !important; border: 0 !important; box-shadow: none !important; }
 .app-phone .ph-push .chat-bottom-dock::before, .app-phone .ph-push .chat-bottom-dock::after { display: none !important; }
 .app-phone.kb-open .ph-push .ph-composer.chat-composer { padding-bottom: 8px !important; }
 .ph-input-row { position: relative; display: flex; align-items: flex-end; gap: 8px; }
-.ph-round { flex: none; width: 44px; height: 44px; margin-bottom: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--text-2); background: var(--ph-cell); border: .5px solid var(--ph-hair); }
+.ph-round { flex: none; width: 46px; height: 46px; margin-bottom: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--text-2); background: var(--ph-composer-bg, var(--ph-cell)); border: 1px solid var(--ph-composer-border, var(--ph-hair)); box-shadow: var(--ph-composer-shadow, none); }
 .ph-round:active { transform: scale(.94); }
 .ph-round:disabled, .ph-round[aria-disabled="true"] { opacity: .45; }
-.app-phone .ph-composer .ph-field.chat-box { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 44px; padding: 0 !important; border-radius: 22px !important; background: var(--ph-field) !important; border: .5px solid var(--ph-hair) !important; box-shadow: 0 2px 8px rgba(0, 0, 0, .04) !important; }
+.app-phone .ph-composer .ph-field.chat-box { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 46px; padding: 0 !important; border-radius: 26px !important; background: var(--ph-composer-bg, var(--ph-field)) !important; border: 1px solid var(--ph-composer-border, var(--ph-hair)) !important; box-shadow: var(--ph-composer-shadow, 0 2px 8px rgba(0, 0, 0, .04)) !important; }
 :root[data-theme="dark"] .app-phone .ph-composer .ph-field.chat-box { border-color: rgba(255, 255, 255, .115) !important; box-shadow: 0 4px 18px rgba(0, 0, 0, .45) !important; }
 .app-phone .ph-composer .ph-field.chat-box:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--ph-hair)) !important; }
 .ph-field-row { display: flex; align-items: flex-end; }
@@ -779,7 +779,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--surface);
+  background: var(--ph-canvas);
 }
 .app-phone .ph-direct-shell > .chat-conv,
 .app-phone .ph-direct-shell > .chat-draft,
@@ -790,7 +790,7 @@
 .app-phone .ph-direct-shell .chat-conv {
   display: flex;
   flex-direction: column;
-  background: var(--surface);
+  background: var(--ph-canvas);
 }
 .app-phone .ph-direct-shell .chat-scroll {
   padding: 12px 14px 16px !important;
@@ -831,10 +831,10 @@
   border-bottom: .5px solid var(--ph-sep);
 }
 .app-phone .ph-direct-shell .pc {
-  border-radius: 18px;
-  border: 0;
+  border-radius: var(--ph-card-radius, 18px);
+  border: 1px solid var(--ph-card-border, var(--line));
   background: var(--ph-cell);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--ph-card-shadow, var(--shadow-card));
 }
 
 /* Top horizontal keeper switcher bar */
@@ -1021,14 +1021,8 @@
   flex-direction: column;
   padding-top: 8px;
 }
-.ph-roster-eyebrow {
-  padding: 0 18px;
-  font-size: 12px;
-  color: var(--ph-gray);
-  letter-spacing: .01em;
-}
 .ph-roster-head .phone-large-title {
-  padding-top: 2px;
+  padding-top: 4px;
 }
 
 .ph-roster-chief {
@@ -1038,10 +1032,10 @@
   width: calc(100% - 32px);
   margin: 8px 16px 4px;
   padding: 14px;
-  border-radius: 16px;
+  border-radius: var(--ph-card-radius, 18px);
   background: var(--ph-cell);
-  border: .5px solid var(--ph-sep);
-  box-shadow: var(--shadow-card);
+  border: 1px solid var(--ph-card-border, var(--ph-sep));
+  box-shadow: var(--ph-card-shadow, var(--shadow-card));
   text-align: left;
   transition: background .12s, transform .12s;
 }
@@ -1084,8 +1078,8 @@
 .ph-roster-l1 b {
   flex: 1;
   min-width: 0;
-  font-size: 15.5px;
-  font-weight: 500;
+  font-size: 15px;
+  font-weight: 600;
   line-height: 1.28;
   letter-spacing: -.012em;
   color: var(--text);
@@ -1144,10 +1138,12 @@
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  min-height: 44px;
-  padding: 10px 14px;
-  border-radius: 13px;
-  background: var(--surface-2);
+  min-height: 46px;
+  padding: 11px 14px;
+  border-radius: var(--ph-card-radius, 18px);
+  background: var(--ph-cell);
+  border: 1px solid var(--ph-card-border, var(--ph-sep));
+  box-shadow: var(--ph-card-shadow, none);
   color: var(--text-2);
   font-size: 13px;
   font-weight: 500;

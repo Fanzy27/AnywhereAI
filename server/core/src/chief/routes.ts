@@ -513,6 +513,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         id: string
         name: string
         slug: string
+        description: string
         status: string
         device_id: string
         device_name: string | null
@@ -533,7 +534,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         bot_session_title: string | null
         bot_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
       }>(
-        `SELECT p.id, p.name, p.slug, p.status, p.device_id, d.name AS device_name,
+        `SELECT p.id, p.name, p.slug, p.description, p.status, p.device_id, d.name AS device_name,
                 p.root_path, p.doc_path, p.bot_agent_id, p.bot_device_id, p.bot_session_id,
                 p.routing_hint, p.autonomy_mode, p.default_agent_id, p.default_permission,
                 p.default_mode_id, p.default_model, p.default_effort, p.updated_at,
@@ -559,6 +560,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           projectId: r.id,
           name: r.name,
           slug: r.slug,
+          ...(r.description && r.description.trim() !== '' ? { description: r.description.trim() } : {}),
           status: r.status,
           deviceId: r.device_id,
           deviceName: r.device_name ?? r.device_id,

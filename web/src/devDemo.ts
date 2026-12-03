@@ -54,6 +54,7 @@ if (import.meta.env.DEV && new URLSearchParams(location.search).has('aa-setup-de
       }),
       enableAgents: async () => ({ ok: true, value: {} }),
       startLocal: async () => ({ ok: true, value: { hub: { url: 'http://127.0.0.1:8787', token: 'demo-token' }, deviceId: 'dev_local' } }),
+      disconnect: async () => ({ ok: true, value: { disconnected: true } }),
       joinRemote: async (input: { url: string }) => ({ ok: true, value: { hub: { url: input.url || 'https://203.0.113.10', token: 'demo-token' }, deviceId: 'dev_demo' } }),
       connectRemote: async (input: { url: string }) => ({ ok: true, value: { hub: { url: input.url || 'https://203.0.113.10', token: 'demo-token' }, deviceId: 'dev_demo' } }),
       syncModelToServer: async () => ({ ok: true, value: { synced: true } }),
@@ -114,7 +115,7 @@ if (import.meta.env.DEV && new URLSearchParams(location.search).has('aa-setup-de
             totalSteps: 5,
             percent: 90,
             status: 'running',
-            label: '正在校验服务端 /healthz 连通性…',
+            label: '正在校验服务端连通性…',
             resetLogs: true,
             logLine: 'anywhereai-core active · GET https://203.0.113.10/healthz -> 200 OK',
           })

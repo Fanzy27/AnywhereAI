@@ -82,7 +82,7 @@ export default {
   "cmd.syncNone": "暂无启用的外部日历连接",
   "cmd.syncFailed": "日历同步失败（{error}）",
   "capture.title": "快速记录",
-  "capture.placeholder": "想到什么记什么：待办、想法、日程都行，例如「周四下午两点和张三对 rebuttal」",
+  "capture.placeholder": "想到什么记什么：待办、想法、日程都行，例如「周四下午两点和张三对方案」",
   "capture.hint": "不用分类，我会帮你归档，归到哪里会告诉你",
   "capture.voice": "语音输入",
   "capture.save": "记下",

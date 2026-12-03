@@ -368,10 +368,10 @@ async function feishuApiFailure(res: { status: number; json(): Promise<unknown> 
     return new ProtocolError('E_CONNECTOR_CONFIG', '飞书应用没有开启机器人能力：请在开放平台 → 应用能力 添加「机器人」，创建版本并发布后再试')
   }
   if (code === 230027) {
-    return new ProtocolError('E_CONNECTOR_CONFIG', '飞书缺少读取群聊消息的权限：请在开放平台 → 权限管理 →「用户身份权限」开通「以用户身份获取群聊消息」(im:message.group_msg:get_as_user)，创建版本并发布，然后在 App 里点「重新登录」重新授权')
+    return new ProtocolError('E_CONNECTOR_CONFIG', '飞书缺少读取群聊消息的权限：请在开放平台 → 权限管理开通「获取群组中所有消息」(im:message.group_msg) 与 im:chat:readonly，创建版本并发布后再试')
   }
   if (code === 230002) {
-    return new ProtocolError('E_CONNECTOR_CONFIG', '应用机器人不在目标群里：以用户身份读取时通常不会出现；若出现请把应用机器人拉进该群')
+    return new ProtocolError('E_CONNECTOR_CONFIG', '应用机器人不在目标群里：请先把该飞书应用机器人拉进目标群聊后再同步')
   }
   if (res.status === 401 || res.status === 403) {
     return new ProtocolError('E_CONNECTOR_AUTH', `Feishu ${what} unauthorized (HTTP ${res.status}${code ? ` / ${code}` : ''})`)

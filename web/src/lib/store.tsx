@@ -17,7 +17,7 @@ import { resolveWidgetDeepLink } from './mobileWidgets'
 import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFromUrl } from './api/join'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
-import { useHub } from './api/hub'
+import { isDemoOptIn, useHub } from './api/hub'
 import { useLiveInbox } from './api/inbox'
 import { useExtractionInbox } from './api/extraction'
 import { deriveLiveAgents, mapLiveInbox, mergeLiveTasks, wireAgentId } from './api/mappers'
@@ -180,11 +180,12 @@ const initialAccent = (): AccentId => {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const hub = useHub(), live = Boolean(hub)
+  const hub = useHub(), live = Boolean(hub), demo = !live && isDemoOptIn()
   const liveRef = useRef(live); liveRef.current = live
+  const demoRef = useRef(demo); demoRef.current = demo
   const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'active', includeStats: false }), liveSources = useLiveSources(), liveTasks = useLiveTasks(), liveInbox = useLiveInbox(), liveExtraction = useExtractionInbox()
   const liveAgentsRef = useRef(liveAgents.data); liveAgentsRef.current = liveAgents.data
-  const clockNow = () => liveRef.current ? new Date() : NOW
+  const clockNow = () => demoRef.current ? NOW : new Date()
   const emptyData = (): Mock => ({devices:[],agents:[],tasks:[],inbox:[],events:[],todos:[],settled:[],docs:[],sources:[],chat:[],sessions:[]})
   const [lang, setLangState] = useState<Lang>(initialLang)
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
@@ -211,56 +212,64 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return cs.onState((st) => setStreamState(st))
   }, [live])
   const online = computeOnlineState(browserOnline, live, streamState)
-  const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
+  const [documentMeta, setDocumentMeta] = useState<Record<string, DocumentMeta>>(() => (demo ? readDocumentMeta() : {}))
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
-    try { if (live) return cachedLibraryBodies() ?? {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
+    try {
+      if (live) return cachedLibraryBodies() ?? {}
+      if (!demo) return {}
+      return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}')
+    } catch { return {} }
   })
   const [folders, setFolders] = useState<string[]>(() => {
-    if (live) return []
+    if (!demo) return []
     try { const v = JSON.parse(localStorage.getItem('aa.documentFolders') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
   })
   const [redirects, setRedirects] = useState<Record<string, string>>(() => {
-    if (live) return {}
+    if (!demo) return {}
     try { const v = JSON.parse(localStorage.getItem('aa.documentRedirects') || '{}'); return v && typeof v === 'object' ? v as Record<string, string> : {} } catch { return {} }
   })
   const [deletedDemo, setDeletedDemo] = useState<string[]>(() => {
-    if (live) return []
+    if (!demo) return []
     try { const v = JSON.parse(localStorage.getItem('aa.documentDeleted') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
   })
   const deletedDemoRef = useRef(deletedDemo); deletedDemoRef.current = deletedDemo
   const foldersRef = useRef(folders); foldersRef.current = folders
-  const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = live ? emptyData() : buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
-  // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang].
+  const [data, setData] = useState<Mock>(() => {
+    const l = initialLang()
+    const mock = demo ? buildMock(l) : emptyData()
+    return { ...mock, docs: demo ? applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) : [] }
+  })
+  // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang] in explicit demo mode only.
   // `todos` / `events` below are a derived index of those bodies; every mutation is a patch of a doc.
   const overridesRef = useRef(documentBodies)
   const langRef = useRef(lang); langRef.current = lang
   const dataRef = useRef(data); dataRef.current = data
   const bodyOf = useCallback((path: string): string | undefined => {
     if (path in overridesRef.current) return overridesRef.current[path]
-    if (liveRef.current || deletedDemoRef.current.includes(path)) return undefined
+    if (!demoRef.current || deletedDemoRef.current.includes(path)) return undefined
     return BODIES[langRef.current][path]
   }, [])
   const docInfos = useCallback((): DocInfo[] => {
-    const del = liveRef.current ? new Set<string>() : new Set(deletedDemoRef.current)
-    const paths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]).filter((p) => !del.has(p)), ...Object.keys(overridesRef.current)]
+    const del = demoRef.current ? new Set(deletedDemoRef.current) : new Set<string>()
+    const paths = [...Object.keys(demoRef.current ? BODIES[langRef.current] : {}).filter((p) => !del.has(p)), ...Object.keys(overridesRef.current)]
     return docOrder(dataRef.current.docs, paths)
   }, [])
   const liveIndex = useCallback(() => buildIndex(docInfos(), bodyOf), [docInfos, bodyOf])
   const { todos, events } = useMemo(() => {
-    const del = live ? new Set<string>() : new Set(deletedDemo)
-    const paths = [...Object.keys(live ? {} : BODIES[lang]).filter((p) => !del.has(p)), ...Object.keys(documentBodies)]
-    return buildIndex(docOrder(data.docs, paths), (p) => (p in documentBodies ? documentBodies[p] : del.has(p) || live ? undefined : BODIES[lang][p]))
-  }, [data.docs, documentBodies, deletedDemo, lang, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentFolders', JSON.stringify(folders)) } catch {} }, [folders, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentRedirects', JSON.stringify(redirects)) } catch {} }, [redirects, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentDeleted', JSON.stringify(deletedDemo)) } catch {} }, [deletedDemo, live])
+    const del = demo ? new Set(deletedDemo) : new Set<string>()
+    const paths = [...Object.keys(demo ? BODIES[lang] : {}).filter((p) => !del.has(p)), ...Object.keys(documentBodies)]
+    return buildIndex(docOrder(data.docs, paths), (p) => (p in documentBodies ? documentBodies[p] : !demo || del.has(p) ? undefined : BODIES[lang][p]))
+  }, [data.docs, documentBodies, deletedDemo, lang, demo])
+  useEffect(() => { if (!demo) return; try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies, demo])
+  useEffect(() => { if (!demo) return; try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta, demo])
+  useEffect(() => { if (!demo) return; try { localStorage.setItem('aa.documentFolders', JSON.stringify(folders)) } catch {} }, [folders, demo])
+  useEffect(() => { if (!demo) return; try { localStorage.setItem('aa.documentRedirects', JSON.stringify(redirects)) } catch {} }, [redirects, demo])
+  useEffect(() => { if (!demo) return; try { localStorage.setItem('aa.documentDeleted', JSON.stringify(deletedDemo)) } catch {} }, [deletedDemo, demo])
   /** Apply a document change locally (state + persisted bodies). Everything else goes through `putDocumentBody`, which also hands the change to the DocBackend. */
   const putLocal = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
     const next = { ...overridesRef.current }; if (body === undefined) delete next[path]; else next[path] = body
     overridesRef.current = next; setDocumentBodies(next)
-    if (!liveRef.current) {
+    if (demoRef.current) {
       if (body === undefined) {
         if (!deletedDemoRef.current.includes(path)) { const d = [...deletedDemoRef.current, path]; deletedDemoRef.current = d; setDeletedDemo(d) }
       } else if (deletedDemoRef.current.includes(path)) {
@@ -313,6 +322,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
       }
     }
+    if (!demoRef.current) return { ok: false, code: 'E_NETWORK', message: 'not connected' }
     const segs = clean.split('/')
     const toAdd: string[] = []
     for (let i = 1; i <= segs.length; i++) toAdd.push(segs.slice(0, i).join('/'))
@@ -333,6 +343,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
       }
     }
+    if (!demoRef.current) return { ok: false, code: 'E_NETWORK', message: 'not connected' }
     const prefix = `${clean}/`
     const allPaths = [...new Set([...Object.keys(BODIES[langRef.current]).filter((p) => !deletedDemoRef.current.includes(p)), ...Object.keys(overridesRef.current)])]
     const childDocs = allPaths.filter((p) => p.startsWith(prefix))
@@ -358,6 +369,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
       }
     }
+    if (!demoRef.current) return { ok: false, code: 'E_NETWORK', message: 'not connected' }
     // Demo mode: atomic in-memory move + full wikilink rewrite
     const CORE = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system']
     if (from.split('/')[0] === 'system' || to.split('/')[0] === 'system' || CORE.includes(from)) return { ok: false, code: 'E_CORE_LOCKED', message: 'core path locked' }
@@ -457,7 +469,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const putTask = useCallback((task: Task) => setData((current) => ({ ...current, tasks: current.tasks.some((item) => item.id === task.id) ? current.tasks.map((item) => item.id === task.id ? task : item) : [...current.tasks, task] })), [])
   const removeTask = useCallback((id: string) => setData((current) => ({ ...current, tasks: current.tasks.filter((task) => task.id !== id) })), [])
   const [handledIds, setHandled] = useState<string[]>([])
-  const [inboxTotal] = useState(() => buildMock(initialLang()).inbox.length)
+  const [inboxTotal] = useState(() => (demo ? buildMock(initialLang()).inbox.length : 0))
   const [quietHours, setQuietHours] = useState({ from: '22:00', to: '08:00' })
   const [autoApprove, setAuto] = useState<Record<string, boolean>>({ suggestion: false, proposal: false })
   const [commandOpen, setCommandOpen] = useState(false)
@@ -473,8 +485,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setPrefs({ lang: l })
     setLangState(l)
     setData((prev) => {
-      if (liveRef.current) return prev
-      const fresh = liveRef.current ? emptyData() : buildMock(l)
+      if (!demoRef.current) return prev
+      const fresh = buildMock(l)
       return { ...fresh, docs: applyDocumentMeta(withCalendarNodes(fresh.docs, Object.keys(overridesRef.current), l), documentMeta), inbox: fresh.inbox.filter((i) => prev.inbox.some((p) => p.id === i.id)), sessions: [...fresh.sessions.map((x) => { const p = prev.sessions.find((y) => y.id === x.id); return p ? { ...x, state: p.state, writes: p.writes, todoIds: p.todoIds } : x }), ...prev.sessions.filter((p) => p.id.startsWith('se_td_'))], chat: [...fresh.chat, ...prev.chat.filter((m) => m.todoId || m.id.startsWith('td_'))], tasks: [...fresh.tasks, ...prev.tasks.filter((k) => k.id.startsWith('tk_td_'))] }
     })
   }, [documentMeta])
@@ -596,9 +608,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     namespace.current = hub; docSync.reset()
     // a hub we have seen before paints its last accepted library at once; hydrate() then brings it up to date
     const cached = live ? cachedLibraryBodies() ?? {} : {}
-    overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({}); setFolders([]); setRedirects({})
-    setData(() => { const mock = live ? emptyData() : buildMock(langRef.current); return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) } })
-  }, [hub])
+    overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({}); setFolders([]); setRedirects({}); setHandled([])
+    setData(() => {
+      const mock = demo ? buildMock(langRef.current) : emptyData()
+      return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) }
+    })
+  }, [hub, live, demo])
   useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), putLocalBatch, setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, putLocalBatch, bodyOf, toast, tr])
   useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
 
@@ -828,7 +843,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [settleSession, settleTodos])
 
   const launchTodo = useCallback((todoId: string, o: LaunchOptions = {}): LaunchResult => {
-    if (liveRef.current) { toast(langRef.current === 'zh' ? '请在对话页选择真实 Agent 发起会话' : 'Open a real agent session from Chat'); return {ok:false,code:'E_NO_AGENT'} }
+    if (!demoRef.current) { toast(langRef.current === 'zh' ? '请在对话页选择真实 Agent 发起会话' : 'Open a real agent session from Chat'); return {ok:false,code:'E_NO_AGENT'} }
     const todos = liveIndex().todos
     const todo = todos.find((x) => x.id === todoId)
     if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
@@ -900,7 +915,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const edits: DocEdit[] = []
     if (wantDetailDoc) {
       const todoDocPath = todo.doc?.path ?? INBOX_TASKS
-      const existingPaths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]
+      const existingPaths = [...Object.keys(demoRef.current ? BODIES[langRef.current] : {}), ...Object.keys(overridesRef.current)]
       const detailPath = next.detailDoc ?? todo.detailDoc ?? todoDetailPath(todoDocPath, mergedText, todo.id, existingPaths)
       next.detailDoc = detailPath
       const detailBody = serializeTodoDetailDoc({
@@ -928,7 +943,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!todo) return null
     const todoDocPath = todo.doc?.path ?? INBOX_TASKS
     const mergedText = (patch.text?.trim() || todo.text).trim()
-    const existingPaths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]
+    const existingPaths = [...Object.keys(demoRef.current ? BODIES[langRef.current] : {}), ...Object.keys(overridesRef.current)]
     const detailPath = todo.detailDoc ?? patch.detailDoc ?? todoDetailPath(todoDocPath, mergedText, todo.id, existingPaths)
     updateTodo(todoId, { ...patch, detailDoc: detailPath })
     return detailPath
@@ -1034,11 +1049,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const withBodies = withBodyNodes([], Object.keys(documentBodies), (p) => documentBodies[p], lang)
       return withFolderNodes(withBodies, folders)
     }
+    if (!demo) return []
     const del = new Set(deletedDemo)
     const base = del.size ? prune(data.docs, del) : data.docs
     const withBodies = withBodyNodes(base, Object.keys(documentBodies), (p) => documentBodies[p] ?? (del.has(p) ? undefined : BODIES[lang][p]), lang)
     return withFolderNodes(withBodies, folders)
-  }, [live, data.docs, documentBodies, folders, deletedDemo, lang])
+  }, [live, demo, data.docs, documentBodies, folders, deletedDemo, lang])
   const mergedLiveTasks = useMemo(
     () => (live ? mergeLiveTasks(liveTasks.data, liveSessions.data, liveAgents.data) : []),
     [live, liveTasks.data, liveSessions.data, liveAgents.data],

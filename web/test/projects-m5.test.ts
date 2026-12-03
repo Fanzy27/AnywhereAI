@@ -166,7 +166,7 @@ async function loadTs<T = Record<string, unknown>>(relPath: string, opts?: { inl
   }
 }
 
-async function loadInlineTsx<T = Record<string, unknown>>(code: string, opts?: { inlinePortal?: boolean }): Promise<T> {
+async function loadInlineTsx<T = Record<string, unknown>>(code: string, opts?: { inlinePortal?: boolean; demoMode?: boolean }): Promise<T> {
   mkdirSync(CACHE_ROOT, { recursive: true })
   const dir = mkdtempSync(join(CACHE_ROOT, 'inline-'))
   const entry = join(WEB, '.__m5_test_entry.tsx')
@@ -180,6 +180,7 @@ async function loadInlineTsx<T = Record<string, unknown>>(code: string, opts?: {
       format: 'esm',
       platform: 'node',
       jsx: 'automatic',
+      ...(opts?.demoMode ? { define: { 'import.meta.env': '{"VITE_AA_DEMO":"force"}' } } : {}),
       external: EXTERNAL_PKGS,
       plugins: [makeTestPlugin(opts)],
     })
@@ -903,7 +904,7 @@ test('SSR Docs AboutPanel, Console AgentRow/AgentDetail/ReassignList & Store-bac
       )
       return { todoPop, widget, projModal }
     }
-  `, { inlinePortal: true })
+  `, { inlinePortal: true, demoMode: true })
 
   const aboutHtml = mod.renderAbout()
   assert.ok(aboutHtml.includes('/Users/x/AnywhereAI'), 'AboutPanel renders project rootPath')
@@ -1238,7 +1239,7 @@ test('todo-launch regressions: project-scoped attach/resume isolation, device-bo
       )
       return { html, ...captured }
     }
-  `)
+  `, { demoMode: true })
   const { html: docHtml, openCount } = seededMod.renderIndexedDoc()
   assert.ok(openCount >= 1, 'demo project doc should have at least one open todo')
   assert.ok(docHtml.includes('docs-todo-chip'), 'project doc task lines and query blocks must render TodoSessionChip')

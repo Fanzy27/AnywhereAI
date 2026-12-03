@@ -93,13 +93,13 @@ export function forbiddenTarget(path: string): string | undefined {
   const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '').toLowerCase()
   if (!norm || norm.includes('..') || norm.includes('\\')) return '目标路径不合法'
   if (norm === 'agents.md' || norm.endsWith('/agents.md') || norm === 'agents' || norm.endsWith('/agents')) {
-    return 'AGENTS.md 指南不能由监控员修改'
+    return 'AGENTS.md 指南不能由信息源Bot 修改'
   }
   if (norm === '_module.md' || norm.endsWith('/_module.md') || norm === '_module' || norm.endsWith('/_module')) {
-    return '_module.md 模块定义不能由监控员修改'
+    return '_module.md 模块定义不能由信息源Bot 修改'
   }
-  if (norm === 'sealed' || norm.startsWith('sealed/')) return 'sealed 私密分区不能由监控员修改'
-  if (norm === 'system' || norm.startsWith('system/') || zoneOf(path) === 'system') return 'system 分区不能由监控员修改'
+  if (norm === 'sealed' || norm.startsWith('sealed/')) return 'sealed 私密分区不能由信息源Bot 修改'
+  if (norm === 'system' || norm.startsWith('system/') || zoneOf(path) === 'system') return 'system 分区不能由信息源Bot 修改'
   return undefined
 }
 

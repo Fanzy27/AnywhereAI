@@ -142,7 +142,7 @@ test('enforceReporterPolicy locks tools, sandbox, Vault-only pre-execute guard, 
     assert.equal(deniedBash.reason, REPORTER_DENY_REASON)
 
     assert.equal(promptSections.length, 1)
-    assert.match(promptSections[0]!.text, /定期报告员/)
+    assert.match(promptSections[0]!.text, /简报Bot/)
 
     // Idempotent second call
     const second = enforceReporterPolicy({ agent, vault, contractText })

@@ -14,7 +14,7 @@ export interface ChiefLocator {
   agentIdForSession?(sessionId: string): string | undefined
   /** True when `sessionId` belongs to a Managed Project Bot (never treated as Chief). */
   isProjectBotSession?(sessionId: string): boolean
-  /** True when `sessionId` belongs to a built-in worker Bot (监控员 / 报告员). */
+  /** True when `sessionId` belongs to a built-in worker Bot (信息源Bot / 简报Bot). */
   isBuiltInWorkerSession?(sessionId: string): boolean
 }
 
@@ -49,8 +49,10 @@ export function isProjectBotRecord(bot: BotRecord | undefined, knownProjectBotId
 /** True when a DS-Bot state record represents a built-in Monitor or Reporter worker Bot (not the Chief). */
 export function isBuiltInWorkerBotRecord(bot: BotRecord | undefined): boolean {
   if (bot === undefined || bot === null) return false
-  if (bot.name === '监控员' || bot.name === '报告员') return true
-  if (bot.brief === '信息源监控员' || bot.brief === '定期报告员') return true
+  const name = typeof bot.name === 'string' ? bot.name.trim().toLowerCase() : ''
+  const brief = typeof bot.brief === 'string' ? bot.brief.trim().toLowerCase() : ''
+  if (name === '信息源bot' || name === '简报bot' || name === '监控员' || name === '报告员') return true
+  if (brief === '信息源整理 bot' || brief === '定期简报 bot' || brief === '信息源监控员' || brief === '定期报告员') return true
   return false
 }
 

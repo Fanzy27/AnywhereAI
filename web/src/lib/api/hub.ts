@@ -1,6 +1,7 @@
 /**
  * Hub connection settings (opt-in live mode). One storage key `aa.hub` = `{ url, token }`.
- * Nothing configured (the default) => `getHub()` is null and the whole app behaves as the offline demo.
+ * When `getHub()` is null, the app is in honest disconnected mode (zero mock data).
+ * Offline demo data is ONLY loaded when explicitly opted in via `?aa-demo` (dev/demo build) or `VITE_AA_DEMO=force`.
  * The token is only ever sent as `Authorization: Bearer` by lib/api/client.ts; it is never logged and never put in a URL
  * (SSE uses the one-time stream ticket instead, lib/api/stream.ts).
  */
@@ -76,11 +77,30 @@ function subscribe(cb: () => void): () => void {
   window.addEventListener(EVT, on); window.addEventListener('storage', on)
   return () => { window.removeEventListener(EVT, on); window.removeEventListener('storage', on) }
 }
-/** Reactive hub config; null = demo mode. */
+/** Reactive hub config; null = disconnected (or explicit demo mode). */
 export const useHub = (): HubConfig | null => useSyncExternalStore(subscribe, getHub, () => null)
 /** Subscribe to hub config changes outside React (the singleton SSE mux rebuilds on credentials change). */
 export const onHubChange = (cb: () => void): (() => void) => subscribe(cb)
 export const useLiveMode = (): boolean => useHub() !== null
+/**
+ * Explicit opt-in demo flag (`?aa-demo` in dev/demo builds or `VITE_AA_DEMO=force` in simulator builds).
+ * A normal disconnected user (`getHub() === null` without this flag) MUST NEVER see mock data.
+ */
+export function isDemoOptIn(): boolean {
+  try {
+    const env = (import.meta as unknown as { env?: { DEV?: boolean; VITE_AA_DEMO?: string } }).env
+    if (env?.VITE_AA_DEMO === 'force') return true
+    if ((env?.DEV || env?.VITE_AA_DEMO === '1') && typeof location !== 'undefined' && typeof location.search === 'string') {
+      return new URLSearchParams(location.search).has('aa-demo')
+    }
+  } catch { /* non-browser environment */ }
+  return false
+}
+export function isDemoMode(): boolean {
+  return getHub() === null && isDemoOptIn()
+}
+/** Reactive explicit-demo flag: true ONLY when disconnected AND demo mode was explicitly opted in. */
+export const useDemoMode = (): boolean => !useLiveMode() && isDemoOptIn()
 const connectionKeys = new WeakMap<HubConfig, string>()
 /**
  * Stable, token-free namespace for ON-DISK caches (IndexedDB): survives reloads, unlike `hubKey` (a per-connection random id

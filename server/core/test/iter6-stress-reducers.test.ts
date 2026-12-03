@@ -585,7 +585,8 @@ test('Weekly Digest & Silent Sources: empty DB -> zeros, populated DB -> exact c
     assert.ok(review1 && review1.body.includes('type: review-week') && review1.body.includes('## AI 本周沉淀'))
 
     // Simulate human edit in ## 本周推进
-    const editedBody = review1.body.replace('## 本周推进\n- ', '## 本周推进\n- Human milestone X')
+    const editedBody = review1.body.replace('## 本周推进\n', '## 本周推进\n- Human milestone X\n')
+    assert.ok(editedBody.includes('Human milestone X'), 'test fixture must insert human milestone')
     const humanCommit = await commit(
       { session: 'ui', lang: 'zh', source: 'human', writes: [{ path: exp1.body.path, body: editedBody, base_revision: review1.revision }] },
       { db: emptyEnv.db, log: emptyEnv.hub.log },

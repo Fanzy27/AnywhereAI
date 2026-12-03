@@ -687,30 +687,31 @@ function createTrayPopoverManager({
 
   function buildContextMenu() {
     const st = effectiveState()
+    const isEn = (latestSync.lang || 'zh') === 'en'
     return Menu.buildFromTemplate([
-      { label: 'Open AnywhereAI · 打开', click: () => showWindow() },
-      { label: 'Quick capture · 快速记录', accelerator: shortcut, click: capture },
+      { label: isEn ? 'Open AnywhereAI' : '打开 AnywhereAI', click: () => showWindow() },
+      { label: isEn ? 'Quick capture' : '快速记录', accelerator: shortcut, click: capture },
       { type: 'separator' },
       {
         label: st.petSuppressed
-          ? 'Menu Bar Alerts · 菜单栏通知（桌宠开启时暂停）'
-          : 'Menu Bar Alerts · 菜单栏提醒通知',
+          ? (isEn ? 'Menu Bar Alerts (paused while Desktop Pet is on)' : '菜单栏通知（桌宠开启时暂停）')
+          : (isEn ? 'Menu Bar Alerts' : '菜单栏提醒通知'),
         type: 'checkbox',
         checked: st.userEnabled,
         click: () => setEnabled(!st.userEnabled),
       },
       {
-        label: 'Desktop Pet · 灵猫桌宠',
+        label: isEn ? 'Desktop Pet' : '灵猫桌宠',
         type: 'checkbox',
         checked: st.petSuppressed,
         click: () => togglePet?.(),
       },
       { type: 'separator' },
-      { label: 'Today · 今天', click: () => showWindow('#/today') },
-      { label: 'Inbox · 收件箱', click: () => showWindow('#/inbox') },
-      { label: 'Console · 控制台', click: () => showWindow('#/console') },
+      { label: isEn ? 'Home' : '首页', click: () => showWindow('#/today') },
+      { label: isEn ? 'Inbox' : '收件箱', click: () => showWindow('#/inbox') },
+      { label: isEn ? 'Console' : '控制台', click: () => showWindow('#/console') },
       { type: 'separator' },
-      { label: 'Quit · 退出', click: () => quitApp?.() },
+      { label: isEn ? 'Quit' : '退出', click: () => quitApp?.() },
     ])
   }
 

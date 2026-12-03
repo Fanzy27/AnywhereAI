@@ -105,7 +105,7 @@ export function emitTaskCandidate(
   const urgency = resolveTaskUrgency(candidate, payload)
   const project = typeof payload.project === 'string' && payload.project.trim() !== '' ? payload.project.trim() : undefined
   const summary = [
-    `监控员提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
+    `信息源Bot 提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
     '请调用 candidates_pending 一次看完当前所有待处理候选与证据（若该候选已处理或列表为空，简短带过勿重复展开；必要时用 source_query 补看前后消息）；',
     '【决策前必须先查文档库与托管项目】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档，核实是否与用户相关、已有进度及是否重复；',
     '若归属看板中的托管项目（Managed Projects），一律调用 project_dispatch(project, goal, context, candidates=[候选id], request_id) 转发给项目管家判断、加待办与路由（只转发原始诉求与线索，切勿自行编造验收条件、代加托管项目待办、直改其项目文档或绕过管家调用 agent_send；高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})）；',
@@ -224,7 +224,7 @@ export async function maybeEmitPendingPatchHandoff(
   const hint = top.managed
     ? `目标属于托管项目「${top.managed.name}」（${top.managed.id} / ${top.managed.slug}），请直接调用 project_dispatch(project="${top.managed.id}", goal=..., context=..., candidate="${top.cand.id}", request_id=...) 转发给项目管家落地（勿自行编造验收条件或绕过管家直改项目文档）。`
     : `该候选涉及待审查变更（${top.targetPath ?? '文档'}），请查阅文档库上下文后用原生工具安全更新（待办完成用 state=review，勿改 - [x]），或经用户确认。`
-  const summary = `监控员提交待处理文档变更候选 ${top.cand.id}「${top.cand.title}」${src}（未能自动应用，共 ${String(eligible.length)} 条）。请调用 candidates_pending 核对证据与上下文；${hint}`.slice(0, 1_000)
+  const summary = `信息源Bot 提交待处理文档变更候选 ${top.cand.id}「${top.cand.title}」${src}（未能自动应用，共 ${String(eligible.length)} 条）。请调用 candidates_pending 核对证据与上下文；${hint}`.slice(0, 1_000)
 
   events.emit({
     kind: 'task_candidate',

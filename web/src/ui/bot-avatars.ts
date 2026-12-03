@@ -149,8 +149,8 @@ function hashStr(s: string): number {
 
 /** Semantic keyword hints so common bot roles naturally land on an intuitive Quiet Cat pose. */
 const ROLE_HINTS: readonly [RegExp, BotCatPoseId, BotDotToneId][] = [
-  [/监控|守望|巡检|告警|monitor|watch|alert|guard/i, 'lookout', 'teal'],
-  [/报告|周报|日报|复盘|总结|写作|文案|文档|report|digest|write|doc|journal/i, 'book', 'slate'],
+  [/信息源|监控|守望|巡检|告警|sourcebot|monitor|watch|alert|guard/i, 'lookout', 'teal'],
+  [/简报|报告|周报|日报|复盘|总结|写作|文案|文档|briefing|report|digest|write|doc|journal/i, 'book', 'slate'],
   [/提取|采集|整理|收件|归档|extract|ingest|triage|inbox/i, 'walker', 'sage'],
   [/研究|论文|文献|学习|翻译|学术|research|paper|study|scholar/i, 'scholar', 'violet'],
   [/语音|播客|会议|音频|听力|音乐|audio|voice|meeting|podcast/i, 'headphones', 'teal'],
@@ -217,7 +217,7 @@ export function resolveBotAvatar(agent?: Partial<Pick<Agent, 'id' | 'name' | 'ro
     if (re.test(text)) {
       // Mix the tone deterministically by id if multiple bots match the same role keyword.
       const idHash = agent.id ? hashStr(agent.id) : 0
-      const isBuiltin = /^(监控员|报告员|提取员|研究助理|monitor|reporter|extractor|research aide)$/i.test((agent.name ?? '').trim())
+      const isBuiltin = /^(信息源bot|简报bot|监控员|报告员|提取员|研究助理|sourcebot|briefingbot|monitor|reporter|extractor|research aide)$/i.test((agent.name ?? '').trim())
       return isBuiltin ? { pose, tone } : { pose, tone: AUTO_BOT_TONES[(AUTO_BOT_TONES.indexOf(tone) + (idHash % 3)) % AUTO_BOT_TONES.length] }
     }
   }

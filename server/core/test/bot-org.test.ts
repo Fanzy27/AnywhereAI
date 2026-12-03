@@ -162,6 +162,8 @@ test('BotOrgService seeds bots/org, bots/AGENTS.md, bots/chief/memory (NO chief 
     assert.ok(ovRes.body.text.includes('Bot 团队与组织架构（配置：bots/org.md'), ovRes.body.text)
     assert.ok(ovRes.body.text.includes('专注 NeurIPS / ICML 论文精读与方法对比'), ovRes.body.text)
     assert.ok(!ovRes.body.text.includes('bots/chief/profile'), 'Chief nameplate must not appear in overview')
+    assert.ok(!ovRes.body.text.includes('bot_monitor'), 'Built-in 信息源Bot must not appear in Chief interactive team overview')
+    assert.ok(!ovRes.body.text.includes('bot_reporter'), 'Built-in 简报Bot must not appear in Chief interactive team overview')
 
     // 6. Native file edit to `bots/org.md` by a bot session (`core.vault.observe` with guide receipts) changes readerId -> leadId!
     const orgFile = join(vaultDir, 'bots', 'org.md')

@@ -5,7 +5,7 @@
  * Private sessions contribute state/title only; sensitive ones never show query/reply text (they have none stored).
  */
 import { createHash } from 'node:crypto'
-import { LIMITS } from '@anywhereai/protocol'
+import { BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, LIMITS, isBuiltinWorkerBotName } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { truncateText } from '../digest/summarize.ts'
 
@@ -56,8 +56,18 @@ export const shortPath = (p: string | null): string => {
 export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board> {
   const max = Math.max(300, o.maxChars ?? LIMITS.chief.boardChars)
   const now = o.now ?? Date.now()
-  const devices = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; state?: string; engine?: { runtime?: string } }[] } | null }>(
+  const devices = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; name?: string; kind?: string; state?: string; engine?: { runtime?: string } }[] } | null }>(
     `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`)).rows
+  const isBuiltinWorkerDecl = (a: { id: string; name?: string; kind?: string }): boolean =>
+    a.id === BUILTIN_MONITOR_AGENT_ID
+    || a.id === BUILTIN_REPORTER_AGENT_ID
+    || (a.kind === 'server-bot' && isBuiltinWorkerBotName(a.name))
+  const builtinWorkerAgentIds = new Set<string>([BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID])
+  for (const d of devices) {
+    for (const a of d.node_hello?.agents ?? []) {
+      if (isBuiltinWorkerDecl(a)) builtinWorkerAgentIds.add(a.id)
+    }
+  }
   const sessions = (await db.query<{
     id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; working_mode: string | null; privacy: string; task_id: string | null; project_id: string | null; last_at: number; pending_requests: string[]
     live_query: string | null; live_since: number | null; brief_summary: string | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
@@ -66,7 +76,11 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
             e.query_summary, e.reply_summary, e.outcome
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
-      WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived' ORDER BY s.last_at DESC, s.id LIMIT 300`)).rows
+      WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+        AND NOT (s.agent_id = ANY($1::text[]))
+      ORDER BY s.last_at DESC, s.id LIMIT 300`,
+    [[...builtinWorkerAgentIds]],
+  )).rows
   const projects = (await db.query<{
     id: string; name: string; slug: string; status: string; device_id: string; root_path: string; doc_path: string | null
     bot_agent_id: string | null; bot_session_id: string | null; status_summary: string
@@ -100,7 +114,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     const since = o.offlineSince?.(d.id) ?? presenceOf.get(d.id)?.offlineSince ?? undefined
     return `${d.name}(off${since !== null && since !== undefined ? ' ' + bucket(now - since) : ''})`
   })
-  const agents = devices.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => `${a.engine?.runtime ?? a.id}@${d.name}:${a.state ?? '?'}`))
+  const agents = devices.flatMap((d) => (d.node_hello?.agents ?? []).filter((a) => !isBuiltinWorkerDecl(a)).map((a) => `${a.engine?.runtime ?? a.id}@${d.name}:${a.state ?? '?'}`))
   const projById = new Map(projects.map((p) => [p.id, p]))
   const managedProjects = projects.filter((p) => p.bot_agent_id !== null)
   const managedProjectIds = new Set(managedProjects.map((p) => p.id))

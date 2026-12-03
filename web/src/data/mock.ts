@@ -44,11 +44,11 @@ export function buildMock(lang: Lang) {
 
   const inbox: InboxItem[] = [
     { id: 'in_1', kind: 'proposal', urgency: 'pending',
-      title: L('准备周四 rebuttal 对齐材料', 'Prepare Thursday sync materials'),
-      why: L('张三问「周四下午两点对一下 rebuttal？」', 'Alex asked “Sync on the rebuttal Thursday 2pm?”'),
+      title: L('准备周四审稿回复对齐材料', 'Prepare Thursday sync materials'),
+      why: L('张三问「周四下午两点对一下审稿回复？」', 'Alex asked “Sync on the rebuttal Thursday 2pm?”'),
       impact: [L('执行者：研究助理（服务器）', 'Runs on: Research Aide (server)'), L('只读项目文档，写入「项目/论文项目A」', 'Reads project docs, writes to Projects/Paper-A'), L('不对外发送任何内容', 'Sends nothing outside'), L('可撤销', 'Undoable')],
       external: false, reversible: true, confidence: 'sure',
-      source: { source: L('微信 · 张三', 'Chat · Alex'), at: ago(52), quote: L('周四下午两点对一下 rebuttal？', 'Sync on the rebuttal Thursday 2pm?') },
+      source: { source: L('微信 · 张三', 'Chat · Alex'), at: ago(52), quote: L('周四下午两点对一下审稿回复？', 'Sync on the rebuttal Thursday 2pm?') },
       createdAt: ago(50), agentId: 'ag_extract',
       plan: [L('读取三位审稿人的意见与当前回复进度', 'Read the three reviewers’ comments and reply progress'), L('标出每条意见的状态', 'Mark the status of each comment'), L('列出缺失的实验', 'List missing experiments'), L('生成一页对齐提纲', 'Generate a one-page outline')],
       tokenEstimate: L('约 15k token · 10 分钟', '≈15k tokens · 10 min'), attachedEvents: ['ev_p1'] },
@@ -102,7 +102,7 @@ export function buildMock(lang: Lang) {
     { id: 'ev_3', title: L('评测环境检查', 'Eval environment check'), start: iso(0, '15:00'), end: iso(0, '16:00'), status: 'confirmed', project: L('评测基础设施', 'Eval infra'), by: 'agent' },
     { id: 'ev_4', title: L('健身', 'Gym'), start: iso(0, '19:00'), end: iso(0, '20:00'), status: 'confirmed', by: 'human' },
     { id: 'ev_5', title: L('实验室例会', 'Lab meeting'), start: iso(1, '14:00'), end: iso(1, '15:30'), status: 'confirmed', by: 'human', conflictWith: 'ev_p1' },
-    { id: 'ev_p1', title: L('rebuttal 对齐', 'Rebuttal sync'), start: iso(1, '14:00'), end: iso(1, '15:00'), status: 'pending', project: L('论文项目A', 'Paper-A'), by: 'agent', conflictWith: 'ev_5' },
+    { id: 'ev_p1', title: L('审稿回复对齐', 'Rebuttal sync'), start: iso(1, '14:00'), end: iso(1, '15:00'), status: 'pending', project: L('论文项目A', 'Paper-A'), by: 'agent', conflictWith: 'ev_5' },
     { id: 'ev_dent', title: L('牙医复诊', 'Dentist follow-up'), start: iso(2, '10:00'), end: iso(2, '11:00'), status: 'pending', by: 'agent' },
     { id: 'ev_6', title: L('讨论期截止', 'Discussion period ends'), start: iso(2, '00:00'), end: iso(2, '23:59'), allDay: true, status: 'confirmed', project: L('论文项目A', 'Paper-A'), by: 'human' },
     { id: 'ev_7', title: L('周会', 'Weekly review'), start: iso(4, '16:00'), end: iso(4, '17:00'), status: 'confirmed', by: 'human' },
@@ -117,7 +117,7 @@ export function buildMock(lang: Lang) {
       source: { source: L('审稿意见 · 审稿人 2', 'Review · Reviewer 2'), at: ago(2000), quote: L('请补充交叉实验', 'Please add the cross experiment') },
       launch: { agentId: 'ag_cc', deviceId: 'dv_mac', cwd: '~/code/experiments', writes: true, approval: 'ask', budget: { minutes: 60, tokensK: 300 } } },
     { id: 't2', text: L('回复审稿人 2 的两个问题', 'Answer reviewer 2’s two questions'), due: ymd(1), priority: 'high', project: L('论文项目A', 'Paper-A'), done: false, by: 'human',
-      state: 'ready', notes: L('两个问题：数据划分是否泄漏；为什么不用 baseline B。', 'Two questions: possible split leakage; why not baseline B.'),
+      state: 'ready', notes: L('两个问题：数据划分是否泄漏；为什么不用基线方法 B。', 'Two questions: possible split leakage; why not baseline B.'),
       acceptance: [L('每个问题一段回复草稿', 'One draft reply per question'), L('引用对应实验', 'Cite the matching experiments')],
       links: ['projects/paper-a', 'projects/paper-a/decisions'], launch: { agentId: 'ag_research', approval: 'edits' } },
     { id: 't3', text: L('整理评测环境路径', 'Write down eval environment paths'), due: ymd(0), priority: 'medium', project: L('评测基础设施', 'Eval infra'), done: false, by: 'agent', state: 'ready', launch: { agentId: 'ag_cc', deviceId: 'dv_mac', cwd: '~/code/eval-infra', writes: false, auto: true } },
@@ -186,7 +186,7 @@ export function buildMock(lang: Lang) {
   const chat: ChatMsg[] = [
     // Chief's own session
     { id: 'm1', sessionId: 'se_chief', role: 'user', from: 'you', text: L('审稿人 2 要交叉实验，让 Mac 上的 Claude Code 先跑个小规模版本，结果整理进项目日志。', 'Reviewer 2 wants a cross experiment. Have Claude Code on the Mac run a small version and log the result in the project.'), at: ago(46) },
-    { id: 'm2', sessionId: 'se_chief', role: 'agent', agentId: 'ag_chief', text: L('收到。我读了「论文项目A」的 rebuttal 计划和决策，在 Mac 上的 Claude Code 里新开了一个会话（工作目录 ~/code/experiments），把任务和完成标准发过去了。', 'On it. I read the Paper-A rebuttal plan and decisions, opened a new Claude Code session on your Mac (in ~/code/experiments) and sent it the task with done-criteria.'), at: ago(45),
+    { id: 'm2', sessionId: 'se_chief', role: 'agent', agentId: 'ag_chief', text: L('收到。我读了「论文项目A」的审稿回复计划和决策，在 Mac 上的 Claude Code 里新开了一个会话（工作目录 ~/code/experiments），把任务和完成标准发过去了。', 'On it. I read the Paper-A rebuttal plan and decisions, opened a new Claude Code session on your Mac (in ~/code/experiments) and sent it the task with done-criteria.'), at: ago(45),
       card: { type: 'steps', steps: [{ label: L('读取项目计划与决策', 'Read project plan & decisions'), state: 'done' }, { label: L('创建任务并写完成标准', 'Create task with done-criteria'), state: 'done' }, { label: L('在 Mac·Claude Code 新开会话并发送任务', 'Open a session in Mac · Claude Code and send the task'), state: 'done' }, { label: L('等待运行脚本的批准', 'Waiting for approval to run the script'), state: 'running' }, { label: L('结果写入项目日志', 'Log the result to the project'), state: 'pending' }] } },
     { id: 'm2b', sessionId: 'se_chief', role: 'agent', agentId: 'ag_chief', text: L('Claude Code 已准备好脚本，运行需要你批准（会占用 GPU 约 40 分钟）。', 'Claude Code has the script ready and needs your approval to run it (GPU for ~40 min).'), at: ago(12), card: { type: 'proposal', inboxId: 'in_2' } },
     // Claude Code session started by Chief

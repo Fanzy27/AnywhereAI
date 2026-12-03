@@ -4,7 +4,7 @@ import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCir
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
-import { useLiveMode } from '../lib/api'
+import { useDemoMode, useLiveMode } from '../lib/api'
 import { usePendingNotifications } from '../lib/pendingNotify'
 import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
@@ -52,12 +52,13 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
   const live = useLiveMode()
+  const demo = useDemoMode()
   const livePending = usePendingNotifications({ manageBadge: false })
   const serverReminders = useServerReminders()
   useReminderAlerts()
   useWidgetSync()
   useDesktopPetSync()
-  const pending = live ? livePending : inbox.length
+  const pending = live ? livePending : demo ? inbox.length : 0
   const { events, todos } = useStore()
   // Live mode: one 30 s poll + SSE wakeup of unread user notifications feeds OS toasts (P2-5), top-bar center, desktop menu bar, and phone arrival alerts.
   useNotificationPush()
@@ -100,7 +101,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       ...events.filter((e) => e.status !== 'cancelled' && !e.allDay).map((e) => ({ id: e.id, at: new Date(new Date(e.start).getTime() - 15 * 60000), title: e.title, body: t('shell.reminderSoon') })),
       ...todos.filter((x) => !x.done && x.due).map((x) => ({ id: x.id, at: new Date(`${x.due}T09:00:00`), title: x.text, body: t('shell.reminderDue') })),
       ...serverReminders.map((r) => ({ id: r.id, at: new Date(r.dueAt), title: r.title, body: r.body })),
-    ].filter((r) => r.at.getTime() > NOW.getTime())
+    ].filter((r) => r.at.getTime() > (demo ? NOW.getTime() : Date.now()))
     const sig = rem.map((r) => `${r.id}@${r.at.getTime()}:${r.title}:${r.body ?? ''}`).join('\n')
     if (sig === lastScheduledRemSig.current) return
     lastScheduledRemSig.current = sig
@@ -133,6 +134,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
     if (id !== 'inbox') return {}
     if (live) return pending ? { n: pending, tone: 'alert' } : {}
+    if (!demo) return {}
     return blocking ? { n: blocking, tone: 'alert' } : pending ? { n: pending, tone: 'plain' } : {}
   }
 
@@ -438,7 +440,7 @@ const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeD
   return (
     <button className={cx('tab', active && 'active')} data-tour-nav={n.id} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
-      <span className="tab-ic"><I size={22} strokeWidth={active ? 2.1 : 1.7} aria-hidden />{badgeN ? <span className="tab-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="tab-badge-dot" aria-hidden /> : null}</span>
+      <span className="tab-ic"><I size={19} strokeWidth={active ? 2.05 : 1.75} aria-hidden />{badgeN ? <span className="tab-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="tab-badge-dot" aria-hidden /> : null}</span>
       <span>{label ?? t(`nav.${n.id}`)}</span>
     </button>
   )
@@ -463,11 +465,22 @@ const parseHint = (text: string, zh: boolean) => {
   return m
 }
 function CaptureSheet() {
-  const { captureOpen, setCaptureOpen, addCapture, lang } = useStore(); const t = useT()
+  const { captureOpen, setCaptureOpen, addCapture, lang, toast } = useStore(); const t = useT()
+  const live = useLiveMode()
+  const demo = useDemoMode()
   const [text, setText] = useState('')
   useEffect(() => { if (captureOpen) setText('') }, [captureOpen])
   const hints = parseHint(text, lang === 'zh')
-  const submit = () => { if (text.trim()) { addCapture(text.trim()); setCaptureOpen(false) } }
+  const submit = () => {
+    if (!text.trim()) return
+    if (!live && !demo) {
+      toast(t('offline.capture.needServer'), { tone: 'danger' })
+      setCaptureOpen(false)
+      return
+    }
+    addCapture(text.trim())
+    setCaptureOpen(false)
+  }
   return (
     <Overlay open={captureOpen} onClose={() => setCaptureOpen(false)} title={t('capture.title')}>
       <div className="stack gap-3">

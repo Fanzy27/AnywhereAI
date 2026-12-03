@@ -10,13 +10,13 @@
 
 | 平台 | 能否直接读取聊天记录 | 推荐放置位置 | 最小接入凭据 / 方式 | 边界与说明 |
 | --- | --- | --- | --- | --- |
-| **Gmail / 通用邮箱** | **可以（官方只读 REST API + 标准 IMAP）** | **云端 24h** (`cloud`) | **首选：Google 网页弹窗一键登录**（OAuth2 + PKCE，`gmail.readonly`）；备选：6 大 IMAP 预设（QQ/163/iCloud/Gmail/Fastmail/自定义）+ 应用专用密码/授权码 | Gmail OAuth 严格只读，自动续期 `refresh_token`，绝不修改未读标记；QQ/163/iCloud 无官方第三方邮件读取 OAuth，诚实保留 IMAP 预设。 |
-| **Outlook / Microsoft 365** | **可以（官方 Microsoft Graph API）** | **云端 24h** (`cloud`) | **Microsoft 网页弹窗一键登录**（OAuth2 + PKCE，`Mail.Read` + `offline_access`） | 同时支持个人 Outlook/Hotmail 与企业 M365，严格只读，自动发现收件箱/自定义文件夹并自动续期令牌。 |
-| **飞书 / Lark** | **可以（官方直接读）** | **云端 24h** (`cloud`) | **首选：飞书 / Lark 网页弹窗一键登录**（OAuth2 + PKCE，支持中国区/海外版）；备选：`App ID` + `App Secret`（零公网 WebSocket 长连接） | 网页登录后直接读取用户本人所在群聊/私聊，无需把机器人逐一拉进每个群，自动刷新 `refresh_token`。 |
+| **Gmail / 通用邮箱** | **可以（标准 IMAP over TLS）** | **云端 24h** (`cloud`) | **6 大 IMAP 预设（Gmail/QQ/163/iCloud/Fastmail/自定义）+ 应用专用密码 / 授权码** | 严格只读（`EXAMINE` + `BODY.PEEK[]`），绝不修改未读标记；自动去除 16 位应用专用密码空格，无需配置回调地址。（网页 OAuth 回调模式留待后续官方运营统一域名后开放。） |
+| **Outlook / Microsoft 365** | **暂未开放直接密码接入** | 外部桥 (`bridge`) / 邮箱转发 | 微软已全面停用基础 IMAP 密码登录，且自托管场景不建议让用户手动配置 Entra 回调地址 | 建议在 Outlook 设置自动转发至 Gmail / QQ 等支持的邮箱，或通过通用 Webhook / 外部桥推送；待官方统一域名上线后再开启 Microsoft Graph OAuth。 |
+| **飞书 / Lark** | **可以（官方直接读）** | **云端 24h** (`cloud`) | **自建应用 `App ID` + `App Secret`**（支持中国区/海外版，官方 WebSocket 长连接实时推送） | 无需公网回调域名；开通机器人能力与 `im:chat:readonly`、`im:message.group_msg` 权限并拉入群聊即可自动发现并 24h 实时同步。 |
 | **微信（路径 A：官方 ClawBot）** | **受限支持（仅限与 ClawBot 的对话）** | **云端 24h** (`cloud`) | **微信扫码登录**（零 Token，腾讯官方 iLink HTTP/JSON API） | 无需安装 OpenClaw；用户把要让 AI 处理的聊天/文本/语音/文件转发或直接发给微信里的 ClawBot 即可 24h 自动入库。无法直接读取普通好友或群聊历史。 |
 | **微信（路径 B：开源 WeFlow）** | **不可官方直连 → 引导使用开源第三方工具** | **本机设备** (`local_device`) | 本机运行 WeFlow 并开启 `127.0.0.1:5031` HTTP/SSE API（由桌面 `DeviceNode` 自动桥接），或独立 CLI `bridges/weflow-bridge.mjs` / ChatLab 导出 | 微信个人号无官方历史消息 API，且桌面本地数据库加密。由用户自行下载并控制开源 WeFlow；本平台不内嵌、不二次分发 WeFlow，也不直接触碰微信数据库，严格遵守 WeFlow 的 **CC BY-NC-SA 4.0** 协议边界。 |
-| **Slack** | **可以（官方 Web API + OAuth v2 / Socket Mode）** | **云端 24h** (`cloud`) | **首选：Slack 网页弹窗一键登录**（OAuth v2 `user_scope` 只读）；备选：`xoxb-`/`xoxp-` + 可选 `xapp-` 开启免公网实时推送 | 网页登录读取用户加入的全部频道/私聊而无需拉机器人，支持 token rotation 自动刷新。 |
-| **Discord** | **可以（官方 Bot OAuth2 安装弹窗 + Gateway）** | **云端 24h** (`cloud`) | **首选：Discord 网页弹窗选择服务器安装**（无需手动复制 Bot Token）；备选：手动填写 Bot Token（开启 `Message Content Intent`） | 仅支持官方 Bot（严禁违反 ToS 的用户 Self-Bot）；网页授权安装后按选中 `guildId` 自动发现频道并走 Gateway 实时接收。 |
+| **Slack** | **可以（官方 Web API + Socket Mode）** | **云端 24h** (`cloud`) | **Bot Token (`xoxb-`) 或 User Token (`xoxp-`)** + 可选 App-Level Token (`xapp-`) 开启免公网实时推送 | 无需公网回调域名；支持每分钟自动增量同步或 Socket Mode 毫秒级实时推送。 |
+| **Discord** | **可以（官方 Bot Gateway）** | **云端 24h** (`cloud`) | **自建 Discord `Bot Token`**（开启 `Message Content Intent`） | 仅支持官方 Bot（严禁违反 ToS 的用户 Self-Bot）；无需回调地址，自动发现机器人所在服务器的文字频道并走 Gateway 实时接收。 |
 | **Telegram** | **可以（官方 Bot API）** | **云端 24h** (`cloud`) | 仅 1 个 `@BotFather` `Bot Token`（Telegram Login Widget 不授予读取消息权限） | 云端 `getUpdates` 长轮询；群内关闭 Privacy Mode 可读全群消息，私聊支持直接转发他人消息（保留原发送者归属）。 |
 | **钉钉** | **受限** | 外部桥 (`bridge`) | 仅在群里 `@机器人` 可收消息，无法直接拉取全部私聊/群聊历史 | 引导通过通用 Webhook/Bridge 协议接入。 |
 | **企业微信** | **受限** | 外部桥 (`bridge`) | 仅官方「会话内容存档」付费企业版接口开放全量消息 | 引导自建桥接后通过 `anywhere.sources/1` 推送。 |
@@ -71,13 +71,13 @@
   - 路由：`GET/PUT/DELETE /api/v1/sources/oauth/apps/:provider`、`POST /api/v1/sources/oauth/:provider/start`、`GET /api/v1/sources/oauth/sessions/:sessionId`、`GET /api/v1/sources/oauth/:provider/callback`
 - 云端连接器与调度：
   - `server/core/src/sources/secrets.ts`（AES-256-GCM 凭据库）
-  - `server/core/src/sources/catalog.ts`（能力目录、5 大 OAuth 推荐模式与 IMAP 预设）
-  - `server/core/src/sources/manager.ts`（云端 24h 调度 + OAuth 弹窗/续期生命周期 + 设备推送编排 + ClawBot QR 生命周期）
-  - `server/core/src/sources/connectors/{gmail-oauth,outlook-oauth,wechat-clawbot,feishu,imap,telegram,slack,discord}.ts`
+  - `server/core/src/sources/catalog.ts`（免回调能力目录与 6 大 IMAP 预设；回调式 OAuth 留待官方托管域名阶段再开放）
+  - `server/core/src/sources/manager.ts`（云端 24h 调度 + 设备推送编排 + ClawBot QR 生命周期；保留底层 OAuth 引擎供未来统一域名托管模式复用）
+  - `server/core/src/sources/connectors/{wechat-clawbot,feishu,imap,telegram,slack,discord}.ts`（以及预留的 `{gmail-oauth,outlook-oauth}.ts`）
 - 本机连接器与独立 CLI 桥：
   - `node/src/sources/{weflow,manager}.ts`（集成进 `DeviceNode`）
   - `bridges/weflow-bridge.mjs`（无桌面端时的零依赖命令行桥）
-- Web 前端：`web/src/lib/api/sources.ts`, `web/src/pages/sources/{index,SourceSetup,OAuthConnectCard,ClawbotQrCard,TargetEditor}.tsx`
+- Web 前端：`web/src/lib/api/sources.ts`, `web/src/pages/sources/{index,SourceSetup,SourceSetupModal,ClawbotQrCard,TargetEditor}.tsx`
 
 ---
 

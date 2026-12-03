@@ -1,13 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, isLegacyChiefInstructions, isProjectBot, makeCreateBot, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, BLOCKED_DS_BOT_SKILLS, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, applyBotContractSection, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchBotOrg, fetchProjectBots, installBlockedSkillsFilter, installBotKickoffInterceptor, installBotRuntimeMessageFilter, installCompactionPromptSanitizer, isAfterUserKickoffMessage, isBotKickoffMessage, isBotProfileUpdateMessage, isLegacyChiefInstructions, isProjectBot, makeCreateBot, normalizeBotNameKey, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, reconcileSubordinateBotInstructions, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, sanitizeRuntimeBridgeText, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { enforceProjectBotPolicy } from '../runtime/project-bot-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
-import { projectBotContract } from '../runtime/platform-prompt.mjs'
+import { BOT_KICKOFF_SOURCE_KIND, BOT_UPDATE_SOURCE_KIND, buildBotKickoffPrompt, buildBotProfileUpdatePrompt, projectBotContract } from '../runtime/platform-prompt.mjs'
 
 /** Fresh per-test DS-Bot state view: the Chief plus two user Bots (one with an earlier part). */
 const bots = () => [
@@ -222,7 +223,7 @@ test('ensureMonitorBot creates 监控员 once, reuses it on restart, and fetches
   assert.equal(calls.filter(c => c.endpoint === 'create-bot').length, createCountBefore)
 })
 
-test('ensureReporterBot syncs updated role instructions on restart for an existing 报告员 bot', async () => {
+test('ensureReporterBot syncs updated role instructions on restart for an existing 简报Bot', async () => {
   const stored: any[] = [
     { id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' },
     { id: 'bot-rep-1', name: REPORTER_BOT_NAME, role: DEFAULT_BOT_ROLE, sessionId: 'sess-rep-1', model: 'deepseek-official/deepseek-flash', instructions: '旧版长文指令' },
@@ -244,7 +245,50 @@ test('ensureReporterBot syncs updated role instructions on restart for an existi
   assert.equal(updates.length, 1)
   assert.equal(updates[0]!.payload.id, 'bot-rep-1')
   assert.match(updates[0]!.payload.instructions, /新版简洁简报指令/)
-  assert.match(updates[0]!.payload.instructions, /职责：定期报告员/)
+  assert.match(updates[0]!.payload.instructions, /职责：定期简报 Bot/)
+})
+
+test('ensureMonitorBot & ensureReporterBot migrate legacy 监控员/报告员 bots in place without duplicating', async () => {
+  const stored: any[] = [
+    { id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' },
+    { id: 'bot-mon-legacy', name: '监控员', role: DEFAULT_BOT_ROLE, sessionId: 'sess-mon-legacy', model: 'deepseek-official/deepseek-flash', instructions: '旧监控指令' },
+    { id: 'bot-rep-legacy', name: '报告员', role: DEFAULT_BOT_ROLE, sessionId: 'sess-rep-legacy', model: 'deepseek-official/deepseek-flash', instructions: '旧报告指令' },
+  ]
+  const calls: Array<{ endpoint: string; payload: any }> = []
+  const api = async (endpoint: string, payload: any = {}) => {
+    calls.push({ endpoint, payload })
+    if (endpoint === 'state') return { bots: stored }
+    if (endpoint === 'update-bot') {
+      const target = stored.find((b) => b.id === payload.id)
+      if (target) Object.assign(target, payload)
+      return target
+    }
+    if (endpoint === 'create-bot') throw new Error('must not duplicate legacy built-in bots')
+    return true
+  }
+  const fetchImpl = async (_url: string, init: any) => {
+    const body = JSON.parse(init.body)
+    return { ok: true, json: async () => ({ agentId: body.agentId, token: `tok_${body.agentId}` }) }
+  }
+  const mon = await ensureMonitorBot({
+    api, provider: 'deepseek-official', defaultModel: 'deepseek-flash',
+    monitorInstructions: '新信息源Bot指令', workDir: '/tmp/ws',
+    hubUrl: 'http://127.0.0.1:8787', chiefToken: 'aat_chief_main', fetchImpl: fetchImpl as any,
+  })
+  const rep = await ensureReporterBot({
+    api, provider: 'deepseek-official', defaultModel: 'deepseek-flash',
+    reporterInstructions: '新简报Bot指令', workDir: '/tmp/vault',
+    hubUrl: 'http://127.0.0.1:8787', chiefToken: 'aat_chief_main', fetchImpl: fetchImpl as any,
+  })
+  assert.equal(mon.monitorAgentId, 'bot-mon-legacy')
+  assert.equal(mon.bot.name, '信息源Bot')
+  assert.equal(rep.reporterAgentId, 'bot-rep-legacy')
+  assert.equal(rep.bot.name, '简报Bot')
+  assert.equal(calls.filter(c => c.endpoint === 'create-bot').length, 0)
+  const monUpdate = calls.find(c => c.endpoint === 'update-bot' && c.payload.id === 'bot-mon-legacy')
+  const repUpdate = calls.find(c => c.endpoint === 'update-bot' && c.payload.id === 'bot-rep-legacy')
+  assert.equal(monUpdate?.payload.name, '信息源Bot')
+  assert.equal(repUpdate?.payload.name, '简报Bot')
 })
 
 // ── worker sessions (monitor worker round) ─────────────────────────────────────────────────────────────────────
@@ -747,6 +791,336 @@ test('fetchBotOrg fetches GET /api/v1/chief/bot-org and degrades cleanly on fail
     fetchImpl: (async () => new Response('err', { status: 500 })) as any,
   })
   assert.equal(fail, undefined)
+})
+
+test('installBotKickoffInterceptor rewrites user-facing Bot kickoffs, suppresses worker kickoffs cleanly, and leaves normal turns untouched', async () => {
+  const listeners: Array<{ event: string; fn: any; opts: any }> = []
+  const emitted: Array<{ event: string; payload: any }> = []
+  const ctx = {
+    on(event: string, fn: any, opts?: any) {
+      listeners.push({ event, fn, opts })
+      return () => {}
+    },
+    emit(event: string, payload: any) {
+      emitted.push({ event, payload })
+    },
+  }
+  const createUserMessage = (input: any) => ({ id: 'rewritten-msg', role: 'user', ...input })
+
+  installBotKickoffInterceptor({
+    ctx,
+    createUserMessage,
+    sourceKind: BOT_KICKOFF_SOURCE_KIND,
+    resolveKickoff: async ({ agent, afterUser }: any) => {
+      if (agent.id === 'mon-1') return buildBotKickoffPrompt('monitor')
+      if (agent.id === 'pbot-1') {
+        return buildBotKickoffPrompt('project-bot', {
+          name: 'DemoApp',
+          deviceName: 'Mac Studio',
+          rootPath: '/repo/demo',
+          docPath: 'projects/demo',
+          defaultAgentName: 'Codex',
+          autonomyMode: 'auto_low_risk',
+        })
+      }
+      if (agent.id === 'chief-1') return buildBotKickoffPrompt('chief', {}, { afterUser })
+      return buildBotKickoffPrompt('subordinate-bot', { botName: '调研助手', role: '竞品调研' })
+    },
+  })
+
+  assert.equal(listeners.length, 1)
+  assert.equal(listeners[0]!.event, 'agent/pre-step')
+  assert.deepEqual(listeners[0]!.opts, { prepend: true })
+  const hook = listeners[0]!.fn
+
+  // 1) Project Bot kickoff gets rewritten while preserving DS-Bot exchangeId/role and keeping downstream context
+  const rawProjKickoff = {
+    role: 'user',
+    content: [{ type: 'text', text: '[Bot team setup]\nThe user just created you and sent this first message:\n\n项目管家\n\nIntroduce yourself in one short line, then help with it.' }],
+    source: { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-proj-1', senderName: 'You' },
+  }
+  assert.equal(isBotKickoffMessage(rawProjKickoff), true)
+  assert.equal(isAfterUserKickoffMessage(rawProjKickoff), false)
+  const runtimeContextMsg = { role: 'user', content: [{ type: 'text', text: '[当前时间] 2026-12-04' }], source: { kind: 'anywhere-time' } }
+  const projDecision = await hook(
+    { agent: { id: 'pbot-1', session: { id: 'pbot-1' } }, messages: [rawProjKickoff], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [rawProjKickoff, runtimeContextMsg] }),
+  )
+  assert.equal(projDecision.kind, 'enter')
+  assert.equal(projDecision.messages.length, 2)
+  assert.equal(projDecision.messages[0].source.kind, 'bot')
+  assert.equal(projDecision.messages[0].source.role, 'kickoff')
+  assert.equal(projDecision.messages[0].source.exchangeId, 'ex-proj-1')
+  assert.equal(projDecision.messages[0].source.anywhereKind, BOT_KICKOFF_SOURCE_KIND)
+  assert.ok(projDecision.messages[0].content[0].text.includes('DemoApp'))
+  assert.ok(projDecision.messages[0].content[0].text.includes('Codex'))
+  assert.ok(projDecision.messages[0].content[0].text.includes('严禁向用户提问'))
+  assert.ok(!projDecision.messages[0].content[0].text.includes('The user just created you'))
+  assert.equal(projDecision.messages[1], runtimeContextMsg)
+
+  // 2) Built-in Monitor Bot kickoff is suppressed with zero downstream `next()` call and emits agent/inbox/discarded
+  let nextCalled = false
+  const rawMonKickoff = {
+    role: 'user',
+    content: [{ type: 'text', text: '[Bot team setup]\nThe user just created you and sent this first message:\n\n信息源整理 Bot' }],
+    source: { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-mon-1', senderName: 'You' },
+  }
+  const monDecision = await hook(
+    { agent: { id: 'mon-1', session: { id: 'mon-1' } }, messages: [rawMonKickoff], signal: new AbortController().signal },
+    async () => { nextCalled = true; return { kind: 'enter', messages: [rawMonKickoff] } },
+  )
+  assert.equal(nextCalled, false, 'suppressed worker kickoff must short-circuit before downstream pre-step injectors')
+  assert.deepEqual(monDecision, { kind: 'enter', messages: [] })
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0]!.event, 'agent/inbox/discarded')
+  assert.equal(emitted[0]!.payload.message, rawMonKickoff)
+
+  // 3) Chief AFTER_USER kickoff is detected accurately
+  const rawAfterUser = {
+    role: 'user',
+    content: [{ type: 'text', text: '[Bot team setup]\nYou were just set up as the user\'s Main Bot. The user wrote to you before your model could answer; their message above has no answer yet.' }],
+    source: { kind: 'bot', form: 'relay', role: 'kickoff', exchangeId: 'ex-chief-after', senderName: 'You' },
+  }
+  assert.equal(isAfterUserKickoffMessage(rawAfterUser), true)
+  const chiefAfterDecision = await hook(
+    { agent: { id: 'chief-1', session: { id: 'chief-1' } }, messages: [rawAfterUser], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [rawAfterUser] }),
+  )
+  assert.ok(chiefAfterDecision.messages[0].content[0].text.includes('先直接回应用户的消息'))
+
+  // 4) Normal user messages and group-room kickoffs pass through untouched
+  const normalUserMsg = { role: 'user', content: [{ type: 'text', text: '帮我看一下今天待办' }], source: { kind: 'user' } }
+  const roomKickoff = { role: 'user', content: [{ type: 'text', text: '[Group chat]' }], source: { kind: 'bot', role: 'kickoff', roomId: 'room-1' } }
+  assert.equal(isBotKickoffMessage(normalUserMsg), false)
+  assert.equal(isBotKickoffMessage(roomKickoff), false)
+  const passRes = await hook(
+    { agent: { id: 'chief-1' }, messages: [normalUserMsg], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [normalUserMsg] }),
+  )
+  assert.equal(passRes.messages[0], normalUserMsg)
+  assert.equal(normalizeBotNameKey('  Demo   App 管家  '), 'demo app 管家')
+})
+
+test('makeCreateBot invokes onBeforeCreate / onAfterCreate / onCreateFailed lifecycle hooks', async () => {
+  const events: string[] = []
+  const okCreate = makeCreateBot({
+    api: async () => ({ id: 'bot-hook-1', name: 'A', sessionId: 'sess-hook-1' }),
+    ensureBotTools: async () => {},
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: 'inst',
+    workDir: '/tmp',
+    onBeforeCreate: (intent: any) => events.push(`before:${intent.kind}:${intent.name}`),
+    onAfterCreate: (bot: any, intent: any) => events.push(`after:${bot.id}:${intent.kind}`),
+    onCreateFailed: (intent: any) => events.push(`failed:${intent.name}`),
+  })
+  await okCreate({ name: 'A', role: '项目管家', projectMeta: { projectId: 'prj_1', name: 'Alpha' } })
+  assert.deepEqual(events, ['before:project-bot:A', 'after:bot-hook-1:project-bot'])
+
+  events.length = 0
+  const failCreate = makeCreateBot({
+    api: async () => { throw new Error('E_DSH_BOT_REQUEST {"code":"bot/refused","message":"A Bot named Dup already exists"}') },
+    ensureBotTools: async () => {},
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: 'inst',
+    workDir: '/tmp',
+    onBeforeCreate: (intent: any) => events.push(`before:${intent.name}`),
+    onAfterCreate: () => events.push('after'),
+    onCreateFailed: (intent: any) => events.push(`failed:${intent.name}`),
+  })
+  await assert.rejects(failCreate({ name: 'Dup' }), /E_BOT_NAME_TAKEN/)
+  assert.deepEqual(events, ['before:Dup', 'failed:Dup'])
+})
+
+test('host.mjs installs kickoff interceptor + early session/title policy binding and pins Chief before releasing Chief kickoff via update-bot', () => {
+  const hostSrc = readFileSync(new URL('../runtime/host.mjs', import.meta.url), 'utf8')
+  const interceptorIdx = hostSrc.indexOf('installBotKickoffInterceptor({')
+  const pinChiefIdx = hostSrc.indexOf('const chiefTools=await pinBotTools(chief)')
+  const updateChiefIdx = hostSrc.indexOf("await api('update-bot',{id:chief.id,model:`${provider}/${model}`,instructions})")
+  assert.ok(interceptorIdx > 0, 'host.mjs must install bot kickoff interceptor')
+  assert.ok(pinChiefIdx > interceptorIdx, 'Chief policy pinning must happen after kickoff interceptor is registered')
+  assert.ok(updateChiefIdx > pinChiefIdx, 'Chief update-bot (which releases DS-Bot held kickoff) must run AFTER pinBotTools(chief)')
+  assert.ok(hostSrc.includes("event?.type!=='session/title'"), 'host.mjs must lock newly created Bot policies early on session/title')
+  assert.ok(hostSrc.includes('memory:false,learning:false'), 'host.mjs must disable DS-Bot built-in memory & learning')
+  assert.ok(hostSrc.includes('installBlockedSkillsFilter(ctx)'), 'host.mjs must filter blocked DS-Bot skills (goal-grill)')
+  assert.ok(hostSrc.includes('installCompactionPromptSanitizer(ctx)'), 'host.mjs must sanitize compaction LLM prompts')
+  assert.ok(hostSrc.includes('installBotRuntimeMessageFilter({'), 'host.mjs must install runtime message filter')
+})
+
+test('installBlockedSkillsFilter hides goal-grill while preserving office and user skills', async () => {
+  assert.ok(BLOCKED_DS_BOT_SKILLS.has('goal-grill'))
+  let invalidated = 0
+  const rawSkills = [
+    { name: 'goal-grill', description: 'Group goal grill' },
+    { name: 'office', description: 'Office router' },
+    { name: 'office-tools', description: 'Office CLI' },
+    { name: 'custom-source', description: 'AnywhereAI custom source' },
+  ]
+  const skillsService = {
+    snapshot: async () => ({ skills: rawSkills, complete: true }),
+    list: async () => rawSkills,
+    get: async (name: string) => rawSkills.find((s) => s.name === name),
+    invalidateCache: () => { invalidated += 1 },
+  }
+  const ctx = { get: (k: string) => (k === 'skills' ? skillsService : undefined) }
+  assert.equal(installBlockedSkillsFilter(ctx), true)
+  assert.equal(invalidated, 1)
+  // Idempotent second call does not double-wrap
+  assert.equal(installBlockedSkillsFilter(ctx), true)
+  assert.equal(invalidated, 1)
+
+  const snap = await skillsService.snapshot()
+  assert.deepEqual(snap.skills.map((s) => s.name), ['office', 'office-tools', 'custom-source'])
+  const list = await skillsService.list()
+  assert.deepEqual(list.map((s) => s.name), ['office', 'office-tools', 'custom-source'])
+  assert.equal(await skillsService.get('goal-grill'), undefined)
+  assert.equal((await skillsService.get('office'))?.name, 'office')
+})
+
+test('installBotRuntimeMessageFilter handles profile updates, strips duplicate clocks, and de-brands handoff/restart notices', async () => {
+  let registered: any
+  const discarded: Array<{ agentId: string; exchangeId?: string }> = []
+  const ctx = {
+    on: (event: string, fn: any) => {
+      if (event === 'agent/pre-step') registered = fn
+      return () => {}
+    },
+    emit: (event: string, payload: any) => {
+      if (event === 'agent/inbox/discarded') discarded.push({ agentId: payload.agent.id, exchangeId: payload.message?.source?.exchangeId })
+    },
+  }
+  installBotRuntimeMessageFilter({
+    ctx,
+    updateSourceKind: BOT_UPDATE_SOURCE_KIND,
+    resolveUpdate: async ({ agent, rawText }: any) => {
+      if (agent.id === 'internal-sync' || agent.id === 'mon-1') return { action: 'suppress' }
+      return buildBotProfileUpdatePrompt('subordinate-bot', { botName: '文献助理', rawText })
+    },
+  })
+  assert.ok(registered)
+
+  // 1) Internal update sync or builtin worker update is suppressed with zero LLM turn
+  const updateMsg = {
+    role: 'user',
+    content: [{ type: 'text', text: '[Your profile was updated — follow the latest version]\nYour instructions now read:\n新指令' }],
+    source: { kind: 'bot', form: 'relay', role: 'update', exchangeId: 'ex-upd-1', senderName: 'You' },
+  }
+  assert.equal(isBotProfileUpdateMessage(updateMsg), true)
+  let nextCalled = false
+  const supRes = await registered(
+    { agent: { id: 'internal-sync' }, messages: [updateMsg], signal: new AbortController().signal },
+    async () => { nextCalled = true; return { kind: 'enter', messages: [updateMsg] } },
+  )
+  assert.equal(nextCalled, false)
+  assert.deepEqual(supRes, { kind: 'enter', messages: [] })
+  assert.deepEqual(discarded, [{ agentId: 'internal-sync', exchangeId: 'ex-upd-1' }])
+
+  // 2) User-initiated profile update is rewritten into clean Chinese with anywhereKind tag
+  const userUpdRes = await registered(
+    { agent: { id: 'sub-1' }, messages: [updateMsg], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [updateMsg] }),
+  )
+  assert.equal(userUpdRes.messages.length, 1)
+  assert.equal(userUpdRes.messages[0].source.role, 'update')
+  assert.equal(userUpdRes.messages[0].source.exchangeId, 'ex-upd-1')
+  assert.equal(userUpdRes.messages[0].source.anywhereKind, BOT_UPDATE_SOURCE_KIND)
+  assert.ok(userUpdRes.messages[0].content[0].text.includes('「文献助理」'))
+  assert.ok(userUpdRes.messages[0].content[0].text.includes('严禁向用户提问'))
+
+  // 3) Duplicate clocks are stripped; handoff / pause / restart notices are de-branded while preserving anchors & peer body
+  const handoffMsg = {
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: '[Handoff · part 2]\nDS Bot moved your own chat with the user on to a fresh conversation, part 2.\nEverything earlier stays saved: read_own_chat searches every part, reads around [part 1 #42 · 10-08 14:22].',
+    }],
+    source: { kind: 'bot', form: 'relay', role: 'handoff', handoff: true, senderName: 'DS Bot' },
+  }
+  const resumedPeerMsg = {
+    role: 'user',
+    content: [{ type: 'text', text: '[Message from 文献助理 · DeepSeek Harness restarted while you were working on it]\n用户提到了 DS Bot 一词原文不动' }],
+    source: { kind: 'bot', form: 'relay', role: 'request', resumed: true, senderName: '文献助理' },
+  }
+  const dshClock = { role: 'user', content: [{ type: 'text', text: 'Browser time zone for this request: unavailable.' }], source: { kind: 'time-context' } }
+  const dsBotClock = { role: 'user', content: [{ type: 'text', text: 'Current time: 2026-12-04' }], source: { kind: 'ds-bot-time-context' } }
+  const cleanRes = await registered(
+    { agent: { id: 'chief-1' }, messages: [handoffMsg], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [handoffMsg, resumedPeerMsg, dshClock, dsBotClock] }),
+  )
+  assert.equal(cleanRes.messages.length, 2)
+  assert.ok(cleanRes.messages[0].content[0].text.includes('AnywhereAI moved your own chat'))
+  assert.ok(cleanRes.messages[0].content[0].text.includes('read_own_chat'))
+  assert.ok(cleanRes.messages[0].content[0].text.includes('[part 1 #42 · 10-08 14:22]'))
+  assert.ok(!cleanRes.messages[0].content[0].text.includes('DS Bot'))
+  // Header de-branded, peer message body preserved untouched!
+  assert.ok(cleanRes.messages[1].content[0].text.startsWith('[Message from 文献助理 · AnywhereAI restarted'))
+  assert.ok(cleanRes.messages[1].content[0].text.includes('用户提到了 DS Bot 一词原文不动'))
+})
+
+test('installCompactionPromptSanitizer de-brands compaction LLM calls without recursion or altering headings', async () => {
+  const listeners: Array<(opts: any, next: () => any) => any> = []
+  const captured: any[] = []
+  const ctx: any = {
+    on: (event: string, fn: any) => {
+      if (event === 'llm/stream') listeners.push(fn)
+      return () => {}
+    },
+    get: (key: string) => key === 'llm'
+      ? {
+          stream: (opts: any) => {
+            let idx = 0
+            const run = (): any => {
+              const fn = listeners[idx++]
+              if (!fn) {
+                captured.push(opts)
+                return { ok: true }
+              }
+              return fn(opts, run)
+            }
+            return run()
+          },
+        }
+      : undefined,
+  }
+  installCompactionPromptSanitizer(ctx)
+
+  const llm = ctx.get('llm')
+  // Compaction call gets de-branded while preserving English section headings and read_own_chat
+  llm.stream({
+    purpose: 'compaction',
+    system: 'Context steward for DS Bot.',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'earlier chat mentioning DS Bot' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: 'You are now writing a handoff note to yourself. This request comes from DS Bot, not from the user.\n\n## Goals\n## Where to look\nread_own_chat',
+        }],
+      },
+    ],
+  })
+  // Non-compaction call passes through completely untouched
+  llm.stream({
+    purpose: 'turn',
+    system: 'Normal system prompt',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'User asks about DS Bot' }] }],
+  })
+
+  assert.equal(captured.length, 2)
+  assert.equal(captured[0].system, 'Context steward for AnywhereAI.')
+  assert.equal(captured[0].messages[0].content[0].text, 'earlier chat mentioning DS Bot')
+  const sanitizedPrompt = captured[0].messages[1].content[0].text
+  assert.ok(sanitizedPrompt.includes('This request comes from AnywhereAI, not from the user.'))
+  assert.ok(sanitizedPrompt.includes('## Goals'))
+  assert.ok(sanitizedPrompt.includes('## Where to look'))
+  assert.ok(sanitizedPrompt.includes('read_own_chat'))
+  assert.ok(!sanitizedPrompt.includes('DS Bot'))
+  assert.equal(captured[1].messages[0].content[0].text, 'User asks about DS Bot')
+  assert.equal(sanitizeRuntimeBridgeText("read_group_chat shows the group's latest messages, and read_own_chat your own chat."), 'read_own_chat searches every part of your own chat.')
 })
 
 

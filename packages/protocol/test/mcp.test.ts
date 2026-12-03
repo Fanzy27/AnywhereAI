@@ -31,12 +31,14 @@ describe('isSuperAgentEligibleForMcp', () => {
     assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-2', kind: ' server-bot ', name: 'Researcher' }), true)
   })
 
-  test('rejects built-in workers by id, name, or opts override', () => {
+  test('rejects built-in workers by id, name (new & legacy), or opts override', () => {
     assert.equal(isSuperAgentEligibleForMcp({ id: 'ag_monitor', kind: 'server-bot', name: 'Monitor' }), false)
     assert.equal(isSuperAgentEligibleForMcp({ id: 'ag_reporter', kind: 'server-bot', name: 'Reporter' }), false)
     assert.equal(isSuperAgentEligibleForMcp({ id: ' ag_monitor ', kind: 'server-bot' }), false)
-    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-9', kind: 'server-bot', name: '监控员' }), false)
-    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-10', kind: 'server-bot', name: ' 报告员 ' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-9', kind: 'server-bot', name: '信息源Bot' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-10', kind: 'server-bot', name: ' 简报Bot ' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-11', kind: 'server-bot', name: '监控员' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-12', kind: 'server-bot', name: ' 报告员 ' }), false)
     assert.equal(
       isSuperAgentEligibleForMcp(
         { id: 'custom_mon', kind: 'server-bot', name: 'Worker' },

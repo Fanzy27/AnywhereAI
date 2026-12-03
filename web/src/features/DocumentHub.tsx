@@ -3,6 +3,7 @@ import { CalendarDays, ChevronRight, FileText, Inbox } from '../ui/icons'
 import type { DocNode } from '../data/types'
 import type { PageProps } from '../App'
 import { useStore } from '../lib/store'
+import { useDemoMode } from '../lib/api/hub'
 import { useT } from '../lib/i18n'
 import { buildProjectTree, isClosedProjectStatus, orderFromBody } from '../lib/docTree'
 import { parseFrontmatter } from '../pages/docs/validate'
@@ -26,10 +27,11 @@ export const documentArea = (node: DocNode): DocumentArea | undefined => {
 /** The homepage joins today's actions to the documents they belong to, like the Obsidian workbench. */
 export function DocumentHub({ go, navigationOnly = false, showNavigation = true }: { go: PageProps['go']; navigationOnly?: boolean; showNavigation?: boolean }) {
   const { docs, documentBodies, lang } = useStore(); const t = useT()
+  const demo = useDemoMode()
   const files = documentFiles(docs)
   const recent = [...files].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 4)
   const projectDocs = files.map((node) => {
-    const body = documentBodies[node.path] ?? BODIES[lang]?.[node.path] ?? ''
+    const body = documentBodies[node.path] ?? (demo ? BODIES[lang]?.[node.path] : undefined) ?? ''
     const fm = parseFrontmatter(body)
     const status = fm && 'fields' in fm ? fm.fields.status : undefined
     return { ...node, status, order: node.order ?? orderFromBody(body) }
@@ -39,7 +41,7 @@ export function DocumentHub({ go, navigationOnly = false, showNavigation = true 
     .map((entry) => entry.doc)
     .slice(0, 3)
   const nextAction = (node: DocNode) => {
-    const body = documentBodies[node.path] ?? BODIES[lang][node.path] ?? ''
+    const body = documentBodies[node.path] ?? (demo ? BODIES[lang][node.path] : undefined) ?? ''
     const match = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
     return (match?.[1] ?? match?.[2] ?? '').replace(/^[-*]\s*/, '').trim()
   }

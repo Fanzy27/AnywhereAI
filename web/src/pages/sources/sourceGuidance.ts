@@ -11,6 +11,8 @@ export interface GuideStepLink {
 export interface GuideStepSpec {
   textKey: string
   link?: GuideStepLink
+  /** Exact permission names, scopes, or bot commands the user can click to copy while following the step. */
+  copyValues?: readonly string[]
 }
 
 export const CUSTOM_SOURCES_DOCS_ZH =
@@ -144,6 +146,18 @@ export function buildFolderBridgeCommand(
   return `AA_SOURCE_CONFIG_FILE=${configPath} node bridges/folder-bridge.mjs --path ${sampleDir} --kind ${eventKind} --subject-kind ${subjectKind} --state ~/.anywhereai-folder.json`
 }
 
+const LEGACY_OAUTH_PROVIDERS = new Set<string>([
+  'gmail_oauth',
+  'outlook_oauth',
+  'feishu_oauth',
+  'slack_oauth',
+  'discord_oauth',
+])
+
+export function isLegacyOAuthProvider(provider?: string): boolean {
+  return Boolean(provider && LEGACY_OAUTH_PROVIDERS.has(provider))
+}
+
 const ALL_MODE_PROVIDERS = new Set<string>([
   'wechat_clawbot',
   'telegram_bot',
@@ -218,6 +232,55 @@ export function detectImapPresetFromEmail(rawEmail: string): {
   return presetId ? { presetId } : {}
 }
 
+export function imapPasswordLabelKey(presetId: ImapPreset['id']): string {
+  switch (presetId) {
+    case 'gmail': return 'sources.imap.password.gmail'
+    case 'qq': return 'sources.imap.password.qq'
+    case 'netease163': return 'sources.imap.password.netease163'
+    case 'icloud': return 'sources.imap.password.icloud'
+    case 'fastmail': return 'sources.imap.password.fastmail'
+    default: return 'sources.imap.password'
+  }
+}
+
+export function secretUpdateLabelKey(provider?: string): string {
+  switch (provider) {
+    case 'imap': return 'sources.updateSecret.imap'
+    case 'feishu_app': return 'sources.updateSecret.feishu_app'
+    case 'slack_socket': return 'sources.updateSecret.slack_socket'
+    case 'discord_bot': return 'sources.updateSecret.discord_bot'
+    case 'telegram_bot': return 'sources.updateSecret.telegram_bot'
+    case 'wechat_weflow': return 'sources.updateSecret.wechat_weflow'
+    default: return 'sources.updateSecret'
+  }
+}
+
+export function guideHeaderKey(
+  provider: SourceProvider,
+  opts?: { imapPresetId?: ImapPreset['id']; feishuRegion?: 'feishu' | 'lark' },
+): string | null {
+  switch (provider) {
+    case 'imap':
+      return `sources.guideHead.imap.${opts?.imapPresetId ?? 'gmail'}`
+    case 'feishu_app':
+      return opts?.feishuRegion === 'lark'
+        ? 'sources.guideHead.lark_app'
+        : 'sources.guideHead.feishu_app'
+    case 'slack_socket':
+      return 'sources.guideHead.slack_socket'
+    case 'discord_bot':
+      return 'sources.guideHead.discord_bot'
+    case 'telegram_bot':
+      return 'sources.guideHead.telegram_bot'
+    case 'wechat_weflow':
+      return 'sources.guideHead.wechat_weflow'
+    case 'external_bridge':
+      return 'sources.guideHead.external_bridge'
+    default:
+      return null
+  }
+}
+
 export function imapPresetSteps(id: ImapPreset['id']): GuideStepSpec[] {
   switch (id) {
     case 'gmail':
@@ -236,6 +299,7 @@ export function imapPresetSteps(id: ImapPreset['id']): GuideStepSpec[] {
             labelKey: 'sources.simple.imap.gmail.linkAppPass',
           },
         },
+        { textKey: 'sources.simple.imap.gmail.3' },
       ]
     case 'qq':
       return [
@@ -273,7 +337,10 @@ export function imapPresetSteps(id: ImapPreset['id']): GuideStepSpec[] {
         { textKey: 'sources.simple.imap.fastmail.2' },
       ]
     case 'custom':
-      return [{ textKey: 'sources.simple.imap.custom.1' }]
+      return [
+        { textKey: 'sources.simple.imap.custom.1' },
+        { textKey: 'sources.simple.imap.custom.2' },
+      ]
   }
 }
 
@@ -304,23 +371,47 @@ export function providerGuideSteps(
               : 'sources.simple.feishuApp.linkFeishu',
           },
         },
-        { textKey: 'sources.simple.feishuApp.s2' },
+        {
+          textKey: 'sources.simple.feishuApp.s2',
+          copyValues: ['im:chat:readonly', 'im:message.group_msg', 'im.message.receive_v1'],
+        },
+        { textKey: 'sources.simple.feishuApp.s3' },
       ]
     case 'telegram_bot':
       return [
         {
           textKey: 'sources.simple.tg.s1',
           link: { url: 'https://t.me/BotFather', labelKey: 'sources.simple.tg.linkBotFather' },
+          copyValues: ['/newbot'],
         },
-        { textKey: 'sources.simple.tg.s2' },
+        {
+          textKey: 'sources.simple.tg.s2',
+          copyValues: ['/setprivacy'],
+        },
+        { textKey: 'sources.simple.tg.s3' },
       ]
     case 'slack_socket':
       return [
         {
           textKey: 'sources.simple.slackToken.s1',
           link: { url: 'https://api.slack.com/apps', labelKey: 'sources.simple.slackToken.linkApps' },
+          copyValues: [
+            'channels:read',
+            'channels:history',
+            'groups:read',
+            'groups:history',
+            'im:read',
+            'im:history',
+            'mpim:read',
+            'mpim:history',
+            'users:read',
+          ],
         },
         { textKey: 'sources.simple.slackToken.s2' },
+        {
+          textKey: 'sources.simple.slackToken.s3',
+          copyValues: ['connections:write'],
+        },
       ]
     case 'discord_bot':
       return [
@@ -330,8 +421,10 @@ export function providerGuideSteps(
             url: 'https://discord.com/developers/applications',
             labelKey: 'sources.simple.discordBot.linkPortal',
           },
+          copyValues: ['Message Content Intent'],
         },
         { textKey: 'sources.simple.discordBot.s2' },
+        { textKey: 'sources.simple.discordBot.s3' },
       ]
     case 'external_bridge':
       return [

@@ -3,6 +3,7 @@
  * Runs inside core (the design's "Core worker 直调模型" stage); the `监控员` bot will call the same services through MCP.
  * Failures never advance the window: it is retried with backoff and after 3 attempts marked failed (user can retry).
  */
+import { BUILTIN_MONITOR_BOT_NAME, isBuiltinMonitorBotName } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -24,7 +25,7 @@ import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
 import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
 
-export const MONITOR_BOT_NAME = '监控员'
+export const MONITOR_BOT_NAME = BUILTIN_MONITOR_BOT_NAME
 export const MONITOR_BOT_TOOLS = [
   'source_window_get',
   'source_query',
@@ -65,7 +66,7 @@ export async function resolveMonitorBot(db: Db, hub: Pick<Hub, 'isOnline'>, cfg:
     const online = hub.isOnline(dev.id)
     for (const a of dev.node_hello?.agents ?? []) {
       if (a.id === cfg.AA_MONITOR_AGENT_ID) exact.push({ devId: dev.id, devName: dev.name, online, decl: a })
-      else if (cfg.AA_MONITOR_AGENT_ID === 'ag_monitor' && a.kind === 'server-bot' && a.name === MONITOR_BOT_NAME) {
+      else if (cfg.AA_MONITOR_AGENT_ID === 'ag_monitor' && a.kind === 'server-bot' && isBuiltinMonitorBotName(a.name)) {
         byName.push({ devId: dev.id, devName: dev.name, online, decl: a })
       }
     }
@@ -246,7 +247,7 @@ export class ExtractionWorker {
   private async handToBot(win: WindowRow): Promise<boolean> {
     try {
       const bot = await this.botAvailable()
-      if (bot === undefined) { await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: '监控员不在线' }, this.now()); return false }
+      if (bot === undefined) { await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: `${MONITOR_BOT_NAME}不在线` }, this.now()); return false }
       let sessionId = bot.sessionId
       if (sessionId === '') {
         const opened = await this.d.hub.openSession({ deviceId: bot.deviceId, agentId: bot.agentId, engineRef: bot.agentId, mode: 'new', startedBy: 'chief', writes: false, permissionMode: 'read', title: MONITOR_BOT_NAME })
@@ -258,7 +259,7 @@ export class ExtractionWorker {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       this.d.log.warn({ windowId: win.id, err: msg }, 'monitor bot delivery failed')
-      await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: `投递给监控员失败：${msg}` }, this.now())
+      await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: `投递给${MONITOR_BOT_NAME}失败：${msg}` }, this.now())
       return false
     }
   }
@@ -309,7 +310,7 @@ export class ExtractionWorker {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       this.d.log.warn({ windowId: win.id, err: msg }, 'monitor worker session hand-off failed')
-      await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: `投递给监控员失败：${msg}` }, this.now())
+      await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: `投递给${MONITOR_BOT_NAME}失败：${msg}` }, this.now())
       const archived = await archiveWindowSession(deps, win.id)
       if (!archived.archived && archived.sessionId !== undefined) this.d.log.debug({ windowId: win.id }, 'failed attempt session kept for the archive sweep')
       return false

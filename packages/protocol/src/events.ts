@@ -232,7 +232,12 @@ const envelopeFields = {
 }
 /** Envelope of an event that has not been given its durable seq yet (what mappers and device nodes produce). */
 export const DraftEnvelopeSchema = looseObject(envelopeFields)
-export const EventEnvelopeSchema = looseObject({ ...envelopeFields, seq: Seq })
+export const EventEnvelopeSchema = looseObject({
+  ...envelopeFields,
+  seq: Seq,
+  /** Optional first durable seq included when a transport coalesced adjacent same-item deltas into `[coalescedFromSeq..seq]`. */
+  coalescedFromSeq: Seq.optional(),
+})
 export type DraftEnvelope = z.infer<typeof DraftEnvelopeSchema>
 export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>
 
@@ -240,10 +245,10 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>
  * Each kind's schema is extended with the envelope fields (not intersected: intersections cannot merge normalised values such
  * as the failure-class fallback). The exported schemas are typed as `ZodType<SessionEvent...>` because `.map` loses the tuple type.
  */
-const withEnvelope = (shape: typeof envelopeFields & { seq?: typeof Seq }) =>
+const withEnvelope = (shape: typeof envelopeFields & { seq?: typeof Seq; coalescedFromSeq?: z.ZodOptional<typeof Seq> }) =>
   z.discriminatedUnion('kind', EVENT_BODY_SCHEMAS.map((s) => s.extend(shape)) as unknown as typeof EVENT_BODY_SCHEMAS)
 export const SessionEventDraftSchema = withEnvelope(envelopeFields) as unknown as z.ZodType<EventBody & DraftEnvelope>
-export const SessionEventSchema = withEnvelope({ ...envelopeFields, seq: Seq }) as unknown as z.ZodType<EventBody & EventEnvelope>
+export const SessionEventSchema = withEnvelope({ ...envelopeFields, seq: Seq, coalescedFromSeq: Seq.optional() }) as unknown as z.ZodType<EventBody & EventEnvelope>
 /** Event as produced by a mapper/device, before the writer assigns `seq`. */
 export type SessionEventDraft = EventBody & DraftEnvelope
 /** Durable event: body + envelope with `seq`. */

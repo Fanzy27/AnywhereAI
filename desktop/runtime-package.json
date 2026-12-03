@@ -55,11 +55,14 @@
     "@deepseek-ai/dsh-util-workspace-path": "0.2.2-rc.1",
     "@deepseek-ai/dsh-workflow": "0.2.2-rc.1",
     "@deepseek-ai/libreoffice-kit": "0.1.5",
+    "@xmldom/xmldom": "0.9.12",
     "deep-view": "0.1.2",
     "ds-bot": "0.3.8",
+    "immer": "^10.1.1",
     "js-yaml": "4.3.2",
     "ws": "8.18.3",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "zustand": "~4.5.7"
   },
   "overrides": {
     "@deepseek-ai/cordis": "4.1.0",

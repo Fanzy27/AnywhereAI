@@ -9,6 +9,7 @@
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
+import { isBuiltinWorkerBotName } from './bot-host.mjs'
 
 /** Native DSH read/search tools. */
 export const NATIVE_READ_TOOLS = new Set([
@@ -54,11 +55,12 @@ export const NATIVE_EXEC_WEB_TOOLS = new Set([
   'present',
 ])
 
-/** DS-Bot team tools actually supported by AnywhereAI UI & multi-bot collaboration. */
+/** DS-Bot team tools actually supported by AnywhereAI UI, multi-bot collaboration & long-lived own-chat recall. */
 export const DS_BOT_COLLAB_TOOLS = new Set([
   'ask_user',
   'list_bots',
   'message_bot',
+  'read_own_chat',
 ])
 
 /** DS-Bot persistent browser plugin tool surfaces (`task` = 1 tool; `script` = 3 tools). */
@@ -137,18 +139,161 @@ export const CHIEF_NATIVE_TOOLS = new Set([
 ])
 
 /**
- * DS-Bot prompt sections that actively conflict with AnywhereAI's platform contract (`bot-identity` injects DS-Bot's
- * English group-chat / `create_bot` / `show_view` / `request_secret` / "no headings" rules + duplicate `instructions`).
+ * DS-Bot and DSH system-prompt sections that conflict with AnywhereAI's platform contract, Vault memory, or tool policy:
+ * - `bot-identity`: DS-Bot's English group-chat / `create_bot` / `show_view` / `request_secret` / "no headings" rules;
+ * - `bot-memory`: DS-Bot's separate memory prompt citing blocked `remember`/`forget`/`recall` & `<DSH_HOME>/bot/memory`;
+ * - `harness:identity` / `deployment:persona-prefix`: generic DeepSeek Harness & "coding agent" identity prefix;
+ * - `mcp-resource-servers`: instructs calling blocked `list_mcp_resources` / `read_mcp_resource` tools;
+ * - `ui:deliverable-file-references`: DSH desktop file-link & `present` rules (replaced per-role in platform-prompt.mjs);
+ * - `computer-use:ds-bot`: DS-Bot CUA guidance (defensive drop).
  */
 export const DEFAULT_DROPPED_PROMPT_SECTIONS = new Set([
   'bot-identity',
+  'bot-memory',
+  'harness:identity',
+  'deployment:persona-prefix',
+  'mcp-resource-servers',
+  'ui:deliverable-file-references',
+  'computer-use:ds-bot',
+])
+
+/** Redundant / conflicting DSH & DS-Bot clock injections superseded by AnywhereAI's user-timezone `[当前时间]`. */
+export const STRIPPED_TIME_CONTEXT_KINDS = new Set([
+  'time-context',
+  'ds-bot-time-context',
 ])
 
 export const CHIEF_DENY_REASON =
-  '该工具不属于当前总管（Anywhere）的授权白名单（如群聊、DS-Bot 独立记忆/建 Bot、冲突的 schedule_* 或非总管专用工具已被平台屏蔽）；请使用平台原生文件工具、ask_user、message_bot、browser_task 或已授权的 mcp__anywhere__* / 外部 MCP 工具。'
+  '该工具不属于当前总管（Anywhere）的授权白名单（如群聊、独立记忆/建 Bot、冲突的 schedule_* 或非总管专用工具已被平台屏蔽）；请使用平台原生文件工具、ask_user、message_bot、read_own_chat、browser_task 或已授权的 mcp__anywhere__* / 外部 MCP 工具。'
 
 export const SUBORDINATE_BOT_DENY_REASON =
   '该工具不属于当前专项 Bot 的授权白名单；请使用原生文件/执行工具、ask_user、message_bot、已授权的 mcp__anywhere__* 协作工具或显式绑定的外部 MCP 工具。'
+
+export const BUILTIN_WORKER_MESSAGE_DENY_REASON =
+  '信息源Bot 与 简报Bot 是平台内置单向后台管道角色，仅由信息源监控管线与日程调度触发，禁止总管或其他 Bot 通过 message_bot 主动发消息或对话。如需查看信息源或待处理候选，请直接调用 mcp__anywhere__sources_list / source_query / candidates_pending；如需查看日报或复盘，请直接读取文档库。'
+
+export const BUILTIN_WORKER_LIST_DENY_REASON =
+  '信息源Bot 与 简报Bot 是平台内置后台管道角色，不属于可对话的团队 Bot，不可通过 list_bots 检索或通过 message_bot 对话。'
+
+const BUILTIN_WORKER_IDS = new Set(['ag_monitor', 'ag_reporter'])
+
+function normalizePeerRef(raw) {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .trim()
+    .replace(/^["'`「『]+|["'`」』]+$/g, '')
+    .trim()
+    .replace(/^@+/, '')
+    .trim()
+}
+
+export function isBuiltinWorkerPeerRef(rawRef, customChecker) {
+  const clean = normalizePeerRef(rawRef)
+  if (clean === '') return false
+  if (BUILTIN_WORKER_IDS.has(clean.toLowerCase())) return true
+  if (isBuiltinWorkerBotName(clean)) return true
+  if (typeof customChecker === 'function' && Boolean(customChecker(clean))) return true
+  return false
+}
+
+function extractToolCallArgs(exec) {
+  const raw = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
+  if (raw === null || raw === undefined) return {}
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+}
+
+function extractTextFromToolContent(content) {
+  if (!Array.isArray(content)) return undefined
+  const parts = content
+    .filter((block) => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
+export function filterTeamNamesText(text, isBlockedRef) {
+  if (typeof text !== 'string' || !text.includes('Team:')) return text
+  return text.replace(/(Team:\s*)([^\n]+)/g, (_m, prefix, listStr) => {
+    const kept = String(listStr)
+      .split(',')
+      .map((s) => s.trim())
+      .filter((name) => name !== '' && !isBlockedRef(name))
+    return `${prefix}${kept.join(', ')}`
+  })
+}
+
+export function filterListBotsOutput(text, isBlockedRef) {
+  if (typeof text !== 'string' || text === '') return text
+  const lines = text.split('\n')
+  const out = []
+  let inBotsSection = false
+  let skippingBot = false
+  for (const line of lines) {
+    if (line === 'Bots:') {
+      inBotsSection = true
+      skippingBot = false
+      out.push(line)
+      continue
+    }
+    if (inBotsSection && (line === '' || line.startsWith('Group chats:'))) {
+      inBotsSection = false
+      skippingBot = false
+      out.push(line)
+      continue
+    }
+    if (inBotsSection) {
+      if (line.startsWith('- ')) {
+        const rest = line.slice(2)
+        const cutParen = rest.indexOf(' (')
+        const cutDash = rest.indexOf(' — ')
+        let end = rest.length
+        if (cutParen >= 0 && cutParen < end) end = cutParen
+        if (cutDash >= 0 && cutDash < end) end = cutDash
+        const botName = rest.slice(0, end).trim()
+        if (isBlockedRef(botName)) {
+          skippingBot = true
+          continue
+        }
+        skippingBot = false
+        out.push(line)
+        continue
+      }
+      if (skippingBot && (line.startsWith('  ') || line.startsWith('\t'))) {
+        continue
+      }
+      skippingBot = false
+    }
+    out.push(line)
+  }
+  return filterTeamNamesText(out.join('\n'), isBlockedRef)
+}
+
+function attachPeerBotChannelGuards(agent, getCustomChecker) {
+  if (!agent?.ctx || typeof agent.ctx.on !== 'function') return
+  agent.ctx.on('tools/post-execute', async (exec, result, next) => {
+    const name = exec?.name
+    if (name !== 'list_bots' && name !== 'message_bot') return next()
+    if (!result || result.isError) return next()
+    const rawText = typeof result.value === 'string' ? result.value : extractTextFromToolContent(result.content)
+    if (typeof rawText !== 'string') return next()
+    const isBlocked = (ref) => isBuiltinWorkerPeerRef(ref, getCustomChecker())
+    const filtered = name === 'list_bots'
+      ? filterListBotsOutput(rawText, isBlocked)
+      : filterTeamNamesText(rawText, isBlocked)
+    if (filtered === rawText) return next()
+    if (typeof result.value === 'string') {
+      return { kind: 'accept', value: filtered }
+    }
+    return { kind: 'accept', content: [{ type: 'text', text: filtered }] }
+  })
+}
 
 /**
  * Resolve DS-Bot persistent browser plugin configuration from env (`AA_BROWSER_PLUGIN=task|script|off`).
@@ -399,10 +544,12 @@ export function attachGlobalToolRestriction(agent, { rootTools, isGlobalAllowed 
 const promptFiltersInstalled = new WeakSet()
 
 /**
- * Filter assembled system-prompt sections on `agent.ctx` via DSH's `system-prompt/assemble` hook:
- * - Drops DS-Bot's conflicting `bot-identity` section (group chat / create_bot / show_view / "no headings");
+ * Filter assembled system-prompt sections on `agent.ctx` via DSH's `system-prompt/assemble` hook, and strip duplicate
+ * DSH / DS-Bot clock injections (`time-context`, `ds-bot-time-context`) on `agent.ctx`'s `agent/pre-step` waterfall:
+ * - Drops conflicting DS-Bot / DSH sections (`DEFAULT_DROPPED_PROMPT_SECTIONS`);
  * - Drops `tool:<name>` guidance sections for any tool disallowed by `isToolAllowed`;
- * - Filters `assembled.tools` when present on older DSH assemblies.
+ * - Filters `assembled.tools` when present on older DSH assemblies;
+ * - Removes preset-level `dsh-time-context` ("Browser time zone unavailable. Ask the user...") and `ds-bot-time-context`.
  */
 export function attachPromptAssemblyFilter(agent, { dropSections = DEFAULT_DROPPED_PROMPT_SECTIONS, isToolAllowed } = {}) {
   if (!agent?.ctx || typeof agent.ctx.on !== 'function') return false
@@ -431,6 +578,13 @@ export function attachPromptAssemblyFilter(agent, { dropSections = DEFAULT_DROPP
       ...(Array.isArray(assembled.tools) ? { tools: nextTools } : {}),
     }
   })
+  agent.ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    if (!decision || decision.kind === 'reject' || !Array.isArray(decision.messages)) return decision
+    const nextMessages = decision.messages.filter((msg) => !STRIPPED_TIME_CONTEXT_KINDS.has(msg?.source?.kind))
+    if (nextMessages.length === decision.messages.length) return decision
+    return { ...decision, messages: nextMessages }
+  }, { prepend: true })
   return true
 }
 
@@ -474,7 +628,7 @@ export function syncContractSection(agent, contractText, label = 'anywhere: plat
 
 const chiefStates = new WeakMap()
 
-export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTool, browserPlugin } = {}) {
+export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTool, browserPlugin, isBuiltinWorkerTarget } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
   }
@@ -482,9 +636,11 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   if (existing) {
     const nextUserMcp = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const nextBrowser = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const mcpChanged = nextUserMcp !== existing.isUserMcpTool || nextBrowser !== existing.browserPlugin
     existing.isUserMcpTool = nextUserMcp
     existing.browserPlugin = nextBrowser
+    existing.isBuiltinWorkerTarget = nextWorkerTarget
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: chief llm tool filter')
     if (mcpChanged && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: chief platform contract')
@@ -494,6 +650,7 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   const state = {
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     browserPlugin,
+    isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -513,9 +670,24 @@ export function enforceChiefPolicy({ agent, rootTools, contractText, isUserMcpTo
   let guarded = false
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (state.checkToolAllowed(exec?.name)) return next()
-      return { kind: 'deny', reason: CHIEF_DENY_REASON }
+      if (!state.checkToolAllowed(exec?.name)) {
+        return { kind: 'deny', reason: CHIEF_DENY_REASON }
+      }
+      if (exec?.name === 'message_bot') {
+        const args = extractToolCallArgs(exec)
+        if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
+          return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }
+        }
+      }
+      if (exec?.name === 'list_bots') {
+        const args = extractToolCallArgs(exec)
+        if (typeof args.bot === 'string' && args.bot.trim() !== '' && isBuiltinWorkerPeerRef(args.bot, state.isBuiltinWorkerTarget)) {
+          return { kind: 'deny', reason: BUILTIN_WORKER_LIST_DENY_REASON }
+        }
+      }
+      return next()
     })
+    attachPeerBotChannelGuards(agent, () => state.isBuiltinWorkerTarget)
     guarded = true
   }
 
@@ -533,6 +705,7 @@ export function enforceSubordinateBotPolicy({
   allowProjectDispatch = false,
   allowBrowser = false,
   browserPlugin,
+  isBuiltinWorkerTarget,
 } = {}) {
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, updated: false, allowedGlobal: [], deniedGlobal: [], guarded: false, promptOverridden: false, promptFiltered: false }
@@ -543,6 +716,7 @@ export function enforceSubordinateBotPolicy({
     const nextDispatch = Boolean(allowProjectDispatch)
     const nextBrowser = Boolean(allowBrowser)
     const nextPlugin = browserPlugin !== undefined ? browserPlugin : existing.browserPlugin
+    const nextWorkerTarget = typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : existing.isBuiltinWorkerTarget
     const changed =
       nextUserMcp !== existing.isUserMcpTool ||
       nextDispatch !== existing.allowProjectDispatch ||
@@ -552,6 +726,7 @@ export function enforceSubordinateBotPolicy({
     existing.allowProjectDispatch = nextDispatch
     existing.allowBrowser = nextBrowser
     existing.browserPlugin = nextPlugin
+    existing.isBuiltinWorkerTarget = nextWorkerTarget
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed, 'anywhere: subordinate-bot llm tool filter')
     if (changed && typeof existing.reapplyRestriction === 'function') existing.reapplyRestriction()
     const promptOverridden = syncContractSection(agent, contractText, 'anywhere: subordinate-bot platform contract')
@@ -563,6 +738,7 @@ export function enforceSubordinateBotPolicy({
     allowProjectDispatch: Boolean(allowProjectDispatch),
     allowBrowser: Boolean(allowBrowser),
     browserPlugin,
+    isBuiltinWorkerTarget: typeof isBuiltinWorkerTarget === 'function' ? isBuiltinWorkerTarget : undefined,
     reapplyRestriction: undefined,
     checkToolAllowed: null,
   }
@@ -587,9 +763,24 @@ export function enforceSubordinateBotPolicy({
   let guarded = false
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (state.checkToolAllowed(exec?.name)) return next()
-      return { kind: 'deny', reason: SUBORDINATE_BOT_DENY_REASON }
+      if (!state.checkToolAllowed(exec?.name)) {
+        return { kind: 'deny', reason: SUBORDINATE_BOT_DENY_REASON }
+      }
+      if (exec?.name === 'message_bot') {
+        const args = extractToolCallArgs(exec)
+        if (isBuiltinWorkerPeerRef(args.to, state.isBuiltinWorkerTarget)) {
+          return { kind: 'deny', reason: BUILTIN_WORKER_MESSAGE_DENY_REASON }
+        }
+      }
+      if (exec?.name === 'list_bots') {
+        const args = extractToolCallArgs(exec)
+        if (typeof args.bot === 'string' && args.bot.trim() !== '' && isBuiltinWorkerPeerRef(args.bot, state.isBuiltinWorkerTarget)) {
+          return { kind: 'deny', reason: BUILTIN_WORKER_LIST_DENY_REASON }
+        }
+      }
+      return next()
     })
+    attachPeerBotChannelGuards(agent, () => state.isBuiltinWorkerTarget)
     guarded = true
   }
 

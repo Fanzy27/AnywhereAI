@@ -12,7 +12,7 @@ import {
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   type LiveSessionReport, type SessionStatusReport,
-  NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp,
+  NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp, isBuiltinWorkerBotName,
   BUILTIN_MONITOR_AGENT_ID, BUILTIN_REPORTER_AGENT_ID, BUILTIN_MONITOR_BOT_NAME, BUILTIN_REPORTER_BOT_NAME,
   type NodeMcpSyncParams, type NodeMcpSyncResult, type EffectiveMcpMount,
 } from '@anywhereai/protocol'
@@ -4117,6 +4117,7 @@ export class DeviceNode {
       id === BUILTIN_REPORTER_AGENT_ID ||
       id === BUILTIN_MONITOR_BOT_NAME ||
       id === BUILTIN_REPORTER_BOT_NAME ||
+      isBuiltinWorkerBotName(id) ||
       (monitorId !== undefined && monitorId !== '' && id === monitorId) ||
       (reporterId !== undefined && reporterId !== '' && id === reporterId)
     ) {

@@ -4,14 +4,43 @@
 // the runtime-state -> server-bot agent synchronisation.
 export const DEFAULT_BOT_ROLE = 'AnywhereAI Bot'
 export const CHIEF_BOT_NAME = 'Chief'
-export const MONITOR_BOT_NAME = '监控员'
-export const MONITOR_BOT_BRIEF = '信息源监控员'
-export const REPORTER_BOT_NAME = '报告员'
-export const REPORTER_BOT_BRIEF = '定期报告员'
+export const MONITOR_BOT_NAME = '信息源Bot'
+export const MONITOR_BOT_BRIEF = '信息源整理 Bot'
+export const LEGACY_MONITOR_BOT_NAMES = ['监控员']
+export const LEGACY_MONITOR_BOT_BRIEFS = ['信息源监控员']
+export const REPORTER_BOT_NAME = '简报Bot'
+export const REPORTER_BOT_BRIEF = '定期简报 Bot'
+export const LEGACY_REPORTER_BOT_NAMES = ['报告员']
+export const LEGACY_REPORTER_BOT_BRIEFS = ['定期报告员']
 export const PROJECT_BOT_BRIEF = '项目管家'
 export const PROJECT_BOT_ROLE = 'project-bot'
 /** The platform tools every Bot must see once its Anywhere MCP server is mounted. */
 export const ANYWHERE_MCP_TOOL = 'mcp__anywhere__agent_list'
+
+const MONITOR_BOT_NAME_SET = new Set([MONITOR_BOT_NAME, ...LEGACY_MONITOR_BOT_NAMES].map((s) => s.trim().toLowerCase()))
+const REPORTER_BOT_NAME_SET = new Set([REPORTER_BOT_NAME, ...LEGACY_REPORTER_BOT_NAMES].map((s) => s.trim().toLowerCase()))
+const MONITOR_BOT_BRIEF_SET = new Set([MONITOR_BOT_BRIEF, ...LEGACY_MONITOR_BOT_BRIEFS].map((s) => s.trim().toLowerCase()))
+const REPORTER_BOT_BRIEF_SET = new Set([REPORTER_BOT_BRIEF, ...LEGACY_REPORTER_BOT_BRIEFS].map((s) => s.trim().toLowerCase()))
+
+export function isMonitorBotName(name) {
+  return typeof name === 'string' && MONITOR_BOT_NAME_SET.has(name.trim().toLowerCase())
+}
+
+export function isReporterBotName(name) {
+  return typeof name === 'string' && REPORTER_BOT_NAME_SET.has(name.trim().toLowerCase())
+}
+
+export function isBuiltinWorkerBotName(name) {
+  return isMonitorBotName(name) || isReporterBotName(name)
+}
+
+export function isMonitorBotBrief(brief) {
+  return typeof brief === 'string' && MONITOR_BOT_BRIEF_SET.has(brief.trim().toLowerCase())
+}
+
+export function isReporterBotBrief(brief) {
+  return typeof brief === 'string' && REPORTER_BOT_BRIEF_SET.has(brief.trim().toLowerCase())
+}
 
 /** A model is stored provider-qualified; a ref that already carries the provider is left alone. */
 export function modelRef(provider, model) {
@@ -328,6 +357,9 @@ export function makeCreateBot({
   buildProjectBotInstructions,
   projectWorkDir,
   workDir,
+  onBeforeCreate,
+  onAfterCreate,
+  onCreateFailed,
 }) {
   return async function createBot(input = {}) {
     const isProjBot = input.role === PROJECT_BOT_BRIEF || input.role === PROJECT_BOT_ROLE || Boolean(input.projectMeta?.projectId)
@@ -346,6 +378,14 @@ export function makeCreateBot({
     const effectiveWorkDir = isProjBot && typeof projectWorkDir === 'string' && projectWorkDir !== ''
       ? projectWorkDir
       : workDir
+    const createIntent = {
+      kind: isProjBot ? 'project-bot' : 'subordinate-bot',
+      name: input.name,
+      role: typeof input.role === 'string' && input.role.trim() !== '' ? input.role.trim() : undefined,
+      instructions: typeof input.instructions === 'string' && input.instructions.trim() !== '' ? input.instructions.trim() : undefined,
+      projectMeta,
+    }
+    onBeforeCreate?.(createIntent)
     let bot
     try {
       bot = await api('create-bot', buildCreateBotPayload({
@@ -354,6 +394,7 @@ export function makeCreateBot({
         platformInstructions: effectiveInstructions, workDir: effectiveWorkDir,
       }))
     } catch (error) {
+      onCreateFailed?.(createIntent)
       // DS-Bot uses `bot/refused` for ALL non-internal refusals (duplicate name, unavailable model/effort, invalid name/workDir, etc.).
       // Map only true duplicate-name errors to E_CONFLICT/E_BOT_NAME_TAKEN; preserve the actual refusal message for other refusals.
       const reason = error instanceof Error ? error.message : String(error)
@@ -373,6 +414,7 @@ export function makeCreateBot({
       }
       throw error
     }
+    onAfterCreate?.(bot, createIntent)
     await mountTools(bot, projectMeta)
     void refresh()
     return { botId: bot.id, agentId: bot.id, name: bot.name, model: bareModel(provider, bot.model), effort: bot.effort, sessionId: bot.sessionId ?? bot.id }
@@ -442,8 +484,8 @@ export async function provisionMonitorBotToken({ hubUrl, chiefToken, agentId, fe
 }
 
 /**
- * Ensure the built-in `监控员` Bot exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
- * Idempotent across host restarts: reuses an existing `监控员` Bot (`configuredBotId` or `name === '监控员'`).
+ * Ensure the built-in `信息源Bot` exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
+ * Idempotent across host restarts: reuses an existing `信息源Bot` (or legacy `监控员`) and migrates its name in place.
  */
 export async function ensureMonitorBot({
   api,
@@ -456,23 +498,38 @@ export async function ensureMonitorBot({
   hubUrl,
   chiefToken,
   fetchImpl = fetch,
+  onBeforeCreate,
+  onAfterCreate,
+  onCreateFailed,
 } = {}) {
   const state = await api('state', { locale: 'zh' })
   const bots = botList(state?.bots)
   let bot = (typeof configuredBotId === 'string' && configuredBotId !== '' ? botByRef(bots, configuredBotId) : undefined)
-    ?? bots.find(b => b.name === MONITOR_BOT_NAME && b.role === DEFAULT_BOT_ROLE)
+    ?? bots.find(b => b.role === DEFAULT_BOT_ROLE && b.name === MONITOR_BOT_NAME)
+    ?? bots.find(b => b.role === DEFAULT_BOT_ROLE && isMonitorBotName(b.name))
   if (bot === undefined) {
-    bot = await api('create-bot', buildCreateBotPayload({
-      name: MONITOR_BOT_NAME,
-      role: MONITOR_BOT_BRIEF,
-      instructions: '',
-      provider,
-      defaultModel,
-      platformInstructions: monitorInstructions,
-      workDir,
-    }))
+    const createIntent = { kind: 'monitor', name: MONITOR_BOT_NAME, role: MONITOR_BOT_BRIEF }
+    onBeforeCreate?.(createIntent)
+    try {
+      bot = await api('create-bot', buildCreateBotPayload({
+        name: MONITOR_BOT_NAME,
+        role: MONITOR_BOT_BRIEF,
+        instructions: '',
+        provider,
+        defaultModel,
+        platformInstructions: monitorInstructions,
+        workDir,
+      }))
+      onAfterCreate?.(bot, createIntent)
+    } catch (error) {
+      onCreateFailed?.(createIntent)
+      throw error
+    }
   } else {
     const patch = {}
+    if (bot.name !== MONITOR_BOT_NAME) {
+      patch.name = MONITOR_BOT_NAME
+    }
     if (typeof defaultModel === 'string' && defaultModel !== '') {
       const fallbackModel = modelRef(provider, defaultModel)
       const currentModel = typeof bot.model === 'string' ? bot.model : ''
@@ -521,8 +578,8 @@ export async function provisionReporterBotToken({ hubUrl, chiefToken, agentId, f
 }
 
 /**
- * Ensure the built-in `报告员` Bot exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
- * Idempotent across host restarts: reuses an existing `报告员` Bot (`configuredBotId` or `name === '报告员'`).
+ * Ensure the built-in `简报Bot` exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
+ * Idempotent across host restarts: reuses an existing `简报Bot` (or legacy `报告员`) and migrates its name in place.
  */
 export async function ensureReporterBot({
   api,
@@ -535,23 +592,38 @@ export async function ensureReporterBot({
   hubUrl,
   chiefToken,
   fetchImpl = fetch,
+  onBeforeCreate,
+  onAfterCreate,
+  onCreateFailed,
 } = {}) {
   const state = await api('state', { locale: 'zh' })
   const bots = botList(state?.bots)
   let bot = (typeof configuredBotId === 'string' && configuredBotId !== '' ? botByRef(bots, configuredBotId) : undefined)
-    ?? bots.find(b => b.name === REPORTER_BOT_NAME && b.role === DEFAULT_BOT_ROLE)
+    ?? bots.find(b => b.role === DEFAULT_BOT_ROLE && b.name === REPORTER_BOT_NAME)
+    ?? bots.find(b => b.role === DEFAULT_BOT_ROLE && isReporterBotName(b.name))
   if (bot === undefined) {
-    bot = await api('create-bot', buildCreateBotPayload({
-      name: REPORTER_BOT_NAME,
-      role: REPORTER_BOT_BRIEF,
-      instructions: '',
-      provider,
-      defaultModel,
-      platformInstructions: reporterInstructions,
-      workDir,
-    }))
+    const createIntent = { kind: 'reporter', name: REPORTER_BOT_NAME, role: REPORTER_BOT_BRIEF }
+    onBeforeCreate?.(createIntent)
+    try {
+      bot = await api('create-bot', buildCreateBotPayload({
+        name: REPORTER_BOT_NAME,
+        role: REPORTER_BOT_BRIEF,
+        instructions: '',
+        provider,
+        defaultModel,
+        platformInstructions: reporterInstructions,
+        workDir,
+      }))
+      onAfterCreate?.(bot, createIntent)
+    } catch (error) {
+      onCreateFailed?.(createIntent)
+      throw error
+    }
   } else {
     const patch = {}
+    if (bot.name !== REPORTER_BOT_NAME) {
+      patch.name = REPORTER_BOT_NAME
+    }
     if (typeof defaultModel === 'string' && defaultModel !== '') {
       const fallbackModel = modelRef(provider, defaultModel)
       const currentModel = typeof bot.model === 'string' ? bot.model : ''
@@ -693,24 +765,26 @@ export function runBotAgentSync({ agents, bots, addAgent, renameAgent, chiefName
 // ── worker sessions (monitor worker round) ─────────────────────────────────────────────────────────────────────
 /**
  * The monitor Bot a worker-session request addresses: the caller's explicit `botId` first, then the configured monitor
- * agent id, then the built-in 监控员 Bot. Undefined = the runtime has no monitor Bot, so no worker session can exist.
+ * agent id, then the built-in 信息源Bot (or legacy 监控员). Undefined = the runtime has no monitor Bot, so no worker session can exist.
  */
 export function selectMonitorWorkerBot({ bots, botId, monitorAgentId, monitorName = MONITOR_BOT_NAME, defaultRole = DEFAULT_BOT_ROLE } = {}) {
   const list = botList(bots)
   const byId = (id) => (typeof id === 'string' && id !== '' ? list.find(bot => bot.id === id) : undefined)
-  return byId(botId) ?? byId(monitorAgentId) ?? list.find(bot => bot.name === monitorName && bot.role === defaultRole)
+  const matchesName = (name) => (monitorName === MONITOR_BOT_NAME ? isMonitorBotName(name) : name === monitorName)
+  return byId(botId) ?? byId(monitorAgentId) ?? list.find(bot => bot.role === defaultRole && matchesName(bot.name))
 }
 
 /**
  * The reporter Bot a periodic report worker-session request addresses.
- * Strictly returns only a Reporter bot (never hijacks 监控员 or another bot if `botId` belongs to them).
+ * Strictly returns only a Reporter bot (never hijacks 信息源Bot or another bot if `botId` belongs to them).
  */
 export function selectReporterWorkerBot({ bots, botId, reporterAgentId, reporterName = REPORTER_BOT_NAME, defaultRole = DEFAULT_BOT_ROLE } = {}) {
   const list = botList(bots)
+  const matchesName = (name) => (reporterName === REPORTER_BOT_NAME ? isReporterBotName(name) : name === reporterName)
   const isReporter = (bot) => Boolean(
     bot && typeof bot === 'object' && (
       (typeof reporterAgentId === 'string' && reporterAgentId !== '' && (bot.id === reporterAgentId || bot.sessionId === reporterAgentId)) ||
-      (bot.name === reporterName && bot.role === defaultRole)
+      (bot.role === defaultRole && matchesName(bot.name))
     )
   )
   const reporters = list.filter(isReporter)
@@ -719,7 +793,7 @@ export function selectReporterWorkerBot({ bots, botId, reporterAgentId, reporter
     if (exactReporter !== undefined) return exactReporter
     const nonReporterMatch = list.find(bot => bot.id === botId || bot.sessionId === botId)
     if (nonReporterMatch !== undefined) return undefined
-    if (botId !== reporterName) return undefined
+    if (!matchesName(botId)) return undefined
   }
   const byId = (id) => (typeof id === 'string' && id !== '' ? reporters.find(bot => bot.id === id) : undefined)
   return byId(reporterAgentId) ?? reporters[0]
@@ -741,16 +815,17 @@ export function shouldUseReporterWorker({
   if (!hasRequestedBotId || targetReporter === undefined || targetReporter === null || typeof targetReporter !== 'object') {
     return false
   }
+  const matchesName = (name) => (reporterName === REPORTER_BOT_NAME ? isReporterBotName(name) : name === reporterName)
   const hasReporterAgentId = typeof reporterAgentId === 'string' && reporterAgentId !== ''
   const targetIsReporter =
     (hasReporterAgentId && (targetReporter.id === reporterAgentId || targetReporter.sessionId === reporterAgentId)) ||
-    (targetReporter.name === reporterName && targetReporter.role === defaultRole)
+    (targetReporter.role === defaultRole && matchesName(targetReporter.name))
   if (!targetIsReporter) return false
   return (
     requestedBotId === targetReporter.id ||
     requestedBotId === targetReporter.sessionId ||
     (hasReporterAgentId && requestedBotId === reporterAgentId) ||
-    requestedBotId === reporterName
+    matchesName(requestedBotId)
   )
 }
 
@@ -842,4 +917,429 @@ export function rememberClosedBinding(bindings, platformSessionId, held, maxClos
     bindings.delete(id)
     if (bindings.size <= maxClosed) return
   }
+}
+
+// ── Platform Bot kickoff interception (replaces DS-Bot's built-in `[Bot team setup]` kickoff prompt) ───────────
+
+/** Normalize a Bot display name the same way DS-Bot cleans & compares Bot names (`trim().slice(0, 40)`). */
+export function normalizeBotNameKey(name) {
+  if (typeof name !== 'string') return ''
+  return name.trim().slice(0, 40).replace(/\s+/g, ' ').toLowerCase()
+}
+
+function extractMessageText(message) {
+  if (!message || typeof message !== 'object') return ''
+  if (typeof message.content === 'string') return message.content
+  if (!Array.isArray(message.content)) return ''
+  return message.content
+    .filter((block) => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+}
+
+/** True for DS-Bot's automatic Bot creation kickoff (`source.kind === 'bot'`, `source.role === 'kickoff'`, non-room). */
+export function isBotKickoffMessage(message) {
+  return Boolean(
+    message
+    && typeof message === 'object'
+    && message.role === 'user'
+    && message.source?.kind === 'bot'
+    && message.source?.role === 'kickoff'
+    && !message.source?.roomId,
+  )
+}
+
+/** True when DS-Bot's kickoff is Chief's rare `AFTER_USER` variant (user wrote before model became ready). */
+export function isAfterUserKickoffMessage(message) {
+  if (!isBotKickoffMessage(message)) return false
+  return /their message above has no answer yet/i.test(extractMessageText(message))
+}
+
+/**
+ * Intercept DS-Bot's automatic `[Bot team setup]` kickoff inside DSH's `agent/pre-step` waterfall (registered
+ * outermost with `{ prepend: true }`):
+ * - `{ action: 'suppress' }` (e.g. built-in `信息源Bot` / `简报Bot`): notifies DS-Bot's `resume.js` via
+ *   `agent/inbox/discarded` so the queued delivery is forgotten, and returns `{ kind: 'enter', messages: [] }`
+ *   without calling `next()` so the turn completes cleanly with zero LLM calls.
+ * - `{ action: 'rewrite', text }`: lets downstream pre-step listeners attach normal context, then swaps the
+ *   DS-Bot kickoff message body for the platform-native initialization prompt while preserving `source.role === 'kickoff'`
+ *   and `source.exchangeId` for DS-Bot's turn/resume/part bookkeeping and tagging `source.anywhereKind`.
+ */
+export function installBotKickoffInterceptor({
+  ctx,
+  resolveKickoff,
+  createUserMessage,
+  sourceKind = 'anywhere-bot-kickoff',
+} = {}) {
+  if (!ctx || typeof ctx.on !== 'function' || typeof resolveKickoff !== 'function') {
+    return () => {}
+  }
+  const discardForResume = (agent, message) => {
+    if (typeof ctx.emit !== 'function') return
+    try {
+      ctx.emit('agent/inbox/discarded', { agent, message })
+    } catch {
+      /* best effort */
+    }
+  }
+  const listener = async (payload, next) => {
+    const incoming = Array.isArray(payload?.messages) ? payload.messages : []
+    const kickoffs = incoming.filter(isBotKickoffMessage)
+    if (kickoffs.length === 0) return next()
+
+    const decisions = new Map()
+    const decisionsByExchangeId = new Map()
+    for (const orig of kickoffs) {
+      const resolved = await resolveKickoff({
+        agent: payload.agent,
+        message: orig,
+        afterUser: isAfterUserKickoffMessage(orig),
+        signal: payload.signal,
+      })
+      if (resolved && typeof resolved === 'object') {
+        decisions.set(orig, resolved)
+        const exId = typeof orig.source?.exchangeId === 'string' && orig.source.exchangeId !== '' ? orig.source.exchangeId : ''
+        if (exId) decisionsByExchangeId.set(exId, resolved)
+      }
+    }
+    if (decisions.size === 0) return next()
+
+    const actionFor = (msg) => {
+      const direct = decisions.get(msg)
+      if (direct) return direct
+      if (isBotKickoffMessage(msg)) {
+        const exId = typeof msg.source?.exchangeId === 'string' && msg.source.exchangeId !== '' ? msg.source.exchangeId : ''
+        if (exId) return decisionsByExchangeId.get(exId)
+      }
+      return undefined
+    }
+
+    if (incoming.every((msg) => actionFor(msg)?.action === 'suppress')) {
+      for (const orig of kickoffs) discardForResume(payload.agent, orig)
+      return { kind: 'enter', messages: [] }
+    }
+
+    const decision = await next()
+    if (!decision || decision.kind === 'reject' || payload.signal?.aborted || !Array.isArray(decision.messages)) {
+      return decision
+    }
+
+    const nextMessages = []
+    for (const msg of decision.messages) {
+      const action = actionFor(msg)
+      if (!action) {
+        nextMessages.push(msg)
+        continue
+      }
+      if (action.action === 'suppress') {
+        discardForResume(payload.agent, msg)
+        continue
+      }
+      if (action.action === 'rewrite' && typeof action.text === 'string' && action.text.trim() !== '') {
+        const nextSource = {
+          ...(msg.source && typeof msg.source === 'object' ? msg.source : {}),
+          anywhereKind: sourceKind,
+        }
+        const replacement = typeof createUserMessage === 'function'
+          ? createUserMessage({ content: [{ type: 'text', text: action.text }], source: nextSource })
+          : { ...msg, role: 'user', content: [{ type: 'text', text: action.text }], source: nextSource }
+        nextMessages.push(replacement)
+        continue
+      }
+      nextMessages.push(msg)
+    }
+    return { ...decision, messages: nextMessages }
+  }
+  return ctx.on('agent/pre-step', listener, { prepend: true })
+}
+
+// ── Runtime hygiene: DS-Bot skill filter, profile-update / handoff / restart / compaction sanitizers ─────────
+
+/** DS-Bot bundled skills that target features absent from AnywhereAI (e.g. DS-Bot group chats / `group_goal`). */
+export const BLOCKED_DS_BOT_SKILLS = new Set([
+  'goal-grill',
+])
+
+const filteredSkillRegistries = new WeakSet()
+
+/**
+ * Wrap DSH's host-plane `skills` registry idempotently to hide blocked DS-Bot skills (`goal-grill`) from both
+ * `dsh-tool-skill` (model catalog) and slash/skill listing (`host-commands.mjs`), while leaving `office` /
+ * `office-tools` and user/shared Markdown skills untouched.
+ */
+export function installBlockedSkillsFilter(ctx, blockedNames = BLOCKED_DS_BOT_SKILLS) {
+  const skills = typeof ctx?.get === 'function' ? ctx.get('skills') : ctx?.skills
+  if (!skills || typeof skills !== 'object') return false
+  if (filteredSkillRegistries.has(skills)) return true
+  const blocked = blockedNames instanceof Set ? blockedNames : new Set(Array.isArray(blockedNames) ? blockedNames : [])
+  if (blocked.size === 0) return false
+  filteredSkillRegistries.add(skills)
+
+  if (typeof skills.snapshot === 'function') {
+    const origSnapshot = skills.snapshot.bind(skills)
+    skills.snapshot = async (options) => {
+      const snap = await origSnapshot(options)
+      if (!snap || !Array.isArray(snap.skills)) return snap
+      const filtered = snap.skills.filter((item) => !blocked.has(item?.name))
+      return filtered.length === snap.skills.length ? snap : { ...snap, skills: filtered }
+    }
+  }
+  if (typeof skills.list === 'function') {
+    const origList = skills.list.bind(skills)
+    skills.list = async (options) => {
+      const items = await origList(options)
+      if (!Array.isArray(items)) return items
+      return items.filter((item) => !blocked.has(item?.name))
+    }
+  }
+  if (typeof skills.get === 'function') {
+    const origGet = skills.get.bind(skills)
+    skills.get = async (name, options) => {
+      if (blocked.has(name)) return undefined
+      return origGet(name, options)
+    }
+  }
+  if (typeof skills.invalidateCache === 'function') {
+    try { skills.invalidateCache() } catch { /* ignore */ }
+  }
+  return true
+}
+
+/**
+ * De-brand DS-Bot / DeepSeek Harness runtime framing (compaction prompts, handoff notes, pause/restart notices)
+ * into AnywhereAI terminology while preserving every structural heading (`## Goals`, etc.), `[part N #seq]` anchor,
+ * and `read_own_chat` recall reference.
+ */
+export function sanitizeRuntimeBridgeText(text) {
+  if (typeof text !== 'string' || text === '') return text
+  return text
+    .replaceAll(
+      "read_group_chat shows the group's latest messages, and read_own_chat your own chat.",
+      'read_own_chat searches every part of your own chat.',
+    )
+    .replaceAll(
+      'This request comes from DS Bot, not from the user',
+      'This request comes from AnywhereAI, not from the user',
+    )
+    .replaceAll('DS Bot put this note together', 'AnywhereAI put this note together')
+    .replaceAll('DS Bot moved ', 'AnywhereAI moved ')
+    .replaceAll('DS Bot paused your turn', 'AnywhereAI paused your turn')
+    .replace(/\bDeepSeek Harness\b/g, 'AnywhereAI')
+    .replace(/\bDS Bot\b/g, 'AnywhereAI')
+}
+
+/** True for DS-Bot's automatic profile/instructions update notice (`source.kind === 'bot'`, `source.role === 'update'`). */
+export function isBotProfileUpdateMessage(message) {
+  return Boolean(
+    message
+    && typeof message === 'object'
+    && message.role === 'user'
+    && message.source?.kind === 'bot'
+    && message.source?.role === 'update'
+    && !message.source?.roomId,
+  )
+}
+
+function isRuntimeGeneratedBotNotice(message) {
+  if (!message || typeof message !== 'object' || message.source?.kind !== 'bot') return false
+  const role = message.source?.role
+  if (role === 'handoff' || message.source?.handoff === true || role === 'resume' || role === 'continue') {
+    return true
+  }
+  const text = extractMessageText(message)
+  return text.startsWith('DS Bot paused your turn') || text.startsWith('[Handoff ')
+}
+
+function sanitizeMessageBlocks(message, { headerOnly = false } = {}) {
+  const rewriteText = (raw) => {
+    if (typeof raw !== 'string' || raw === '') return raw
+    if (!headerOnly) return sanitizeRuntimeBridgeText(raw)
+    const nl = raw.indexOf('\n')
+    const head = nl === -1 ? raw : raw.slice(0, nl)
+    const rest = nl === -1 ? '' : raw.slice(nl)
+    const nextHead = sanitizeRuntimeBridgeText(head)
+    return nextHead === head ? raw : `${nextHead}${rest}`
+  }
+
+  if (typeof message.content === 'string') {
+    const next = rewriteText(message.content)
+    return next === message.content ? message : { ...message, content: next }
+  }
+  if (!Array.isArray(message.content)) return message
+  let changed = false
+  const nextContent = message.content.map((block) => {
+    if (!block || typeof block !== 'object' || block.type !== 'text' || typeof block.text !== 'string') return block
+    const next = rewriteText(block.text)
+    if (next === block.text) return block
+    changed = true
+    return { ...block, text: next }
+  })
+  return changed ? { ...message, content: nextContent } : message
+}
+
+const DEFAULT_STRIPPED_CLOCK_KINDS = new Set(['time-context', 'ds-bot-time-context'])
+
+/**
+ * Unified root-level `agent/pre-step` filter for Bot runtime messages:
+ * 1) Handles `role === 'update'` notices via `resolveUpdate` (suppresses internal startup/upgrade syncs & builtin
+ *    workers; rewrites user-initiated profile/instruction edits into a concise Chinese platform update notice).
+ * 2) Strips redundant/conflicting DSH & DS-Bot clock injections (`time-context`, `ds-bot-time-context`).
+ * 3) De-brands DS-Bot handoff/resume/pause/restart runtime framing while preserving all anchors & user content.
+ */
+export function installBotRuntimeMessageFilter({
+  ctx,
+  resolveUpdate,
+  createUserMessage,
+  updateSourceKind = 'anywhere-bot-update',
+  stripTimeContextKinds = DEFAULT_STRIPPED_CLOCK_KINDS,
+} = {}) {
+  if (!ctx || typeof ctx.on !== 'function') return () => {}
+  const discardForResume = (agent, message) => {
+    if (typeof ctx.emit !== 'function') return
+    try {
+      ctx.emit('agent/inbox/discarded', { agent, message })
+    } catch {
+      /* best effort */
+    }
+  }
+
+  const listener = async (payload, next) => {
+    const incoming = Array.isArray(payload?.messages) ? payload.messages : []
+    const updates = typeof resolveUpdate === 'function' ? incoming.filter(isBotProfileUpdateMessage) : []
+
+    const decisions = new Map()
+    const decisionsByExchangeId = new Map()
+    for (const orig of updates) {
+      const resolved = await resolveUpdate({
+        agent: payload.agent,
+        message: orig,
+        rawText: extractMessageText(orig),
+        signal: payload.signal,
+      })
+      if (resolved && typeof resolved === 'object') {
+        decisions.set(orig, resolved)
+        const exId = typeof orig.source?.exchangeId === 'string' && orig.source.exchangeId !== '' ? orig.source.exchangeId : ''
+        if (exId) decisionsByExchangeId.set(exId, resolved)
+      }
+    }
+
+    const actionFor = (msg) => {
+      const direct = decisions.get(msg)
+      if (direct) return direct
+      if (isBotProfileUpdateMessage(msg)) {
+        const exId = typeof msg.source?.exchangeId === 'string' && msg.source.exchangeId !== '' ? msg.source.exchangeId : ''
+        if (exId) return decisionsByExchangeId.get(exId)
+      }
+      return undefined
+    }
+
+    if (updates.length > 0 && incoming.every((msg) => actionFor(msg)?.action === 'suppress')) {
+      for (const orig of updates) discardForResume(payload.agent, orig)
+      return { kind: 'enter', messages: [] }
+    }
+
+    const decision = await next()
+    if (!decision || decision.kind === 'reject' || payload.signal?.aborted || !Array.isArray(decision.messages)) {
+      return decision
+    }
+
+    let changed = false
+    const nextMessages = []
+    for (const msg of decision.messages) {
+      if (stripTimeContextKinds.has(msg?.source?.kind)) {
+        changed = true
+        continue
+      }
+
+      const action = actionFor(msg)
+      if (action) {
+        if (action.action === 'suppress') {
+          discardForResume(payload.agent, msg)
+          changed = true
+          continue
+        }
+        if (action.action === 'rewrite' && typeof action.text === 'string' && action.text.trim() !== '') {
+          const nextSource = {
+            ...(msg.source && typeof msg.source === 'object' ? msg.source : {}),
+            anywhereKind: updateSourceKind,
+          }
+          const replacement = typeof createUserMessage === 'function'
+            ? createUserMessage({ content: [{ type: 'text', text: action.text }], source: nextSource })
+            : { ...msg, role: 'user', content: [{ type: 'text', text: action.text }], source: nextSource }
+          nextMessages.push(replacement)
+          changed = true
+          continue
+        }
+      }
+
+      if (msg?.source?.kind === 'bot') {
+        if (isRuntimeGeneratedBotNotice(msg)) {
+          const cleaned = sanitizeMessageBlocks(msg, { headerOnly: false })
+          if (cleaned !== msg) changed = true
+          nextMessages.push(cleaned)
+          continue
+        }
+        if (msg.source?.resumed === true || msg.source?.resent === true) {
+          const cleaned = sanitizeMessageBlocks(msg, { headerOnly: true })
+          if (cleaned !== msg) changed = true
+          nextMessages.push(cleaned)
+          continue
+        }
+      }
+
+      nextMessages.push(msg)
+    }
+
+    return changed ? { ...decision, messages: nextMessages } : decision
+  }
+
+  return ctx.on('agent/pre-step', listener, { prepend: true })
+}
+
+const compactionSanitizersInstalled = new WeakSet()
+
+/**
+ * Sanitize DS-Bot compaction / handoff / steward LLM requests (`purpose === 'compaction'`) in place on `llm/stream`
+ * so prompts reference AnywhereAI rather than DS Bot / DeepSeek Harness while keeping all structural headers intact.
+ */
+export function installCompactionPromptSanitizer(ctx) {
+  const rootCtx = ctx?.root ?? ctx
+  if (!rootCtx || typeof rootCtx.on !== 'function') return () => {}
+  if (compactionSanitizersInstalled.has(rootCtx)) return () => {}
+  compactionSanitizersInstalled.add(rootCtx)
+
+  return rootCtx.on('llm/stream', (options, next) => {
+    if (options?.purpose !== 'compaction') return next()
+    let changed = false
+    let nextSystem = options.system
+    if (typeof options.system === 'string') {
+      const cleaned = sanitizeRuntimeBridgeText(options.system)
+      if (cleaned !== options.system) {
+        nextSystem = cleaned
+        changed = true
+      }
+    }
+    let nextMessages = options.messages
+    if (Array.isArray(options.messages) && options.messages.length > 0) {
+      const lastIdx = options.messages.length - 1
+      const lastMsg = options.messages[lastIdx]
+      if (lastMsg && lastMsg.role === 'user') {
+        const cleanedLast = sanitizeMessageBlocks(lastMsg, { headerOnly: false })
+        if (cleanedLast !== lastMsg) {
+          nextMessages = [...options.messages.slice(0, lastIdx), cleanedLast]
+          changed = true
+        }
+      }
+    }
+    if (!changed) return next()
+    const llm = (typeof rootCtx.get === 'function' ? rootCtx.get('llm') : undefined) ?? rootCtx.llm
+    if (llm && typeof llm.stream === 'function') {
+      return llm.stream({
+        ...options,
+        ...(nextSystem !== options.system ? { system: nextSystem } : {}),
+        ...(nextMessages !== options.messages ? { messages: nextMessages } : {}),
+      })
+    }
+    return next()
+  })
 }

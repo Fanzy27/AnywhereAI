@@ -36,10 +36,11 @@ function mergeKey(e: SessionEvent): string | null {
 }
 const mergeField = (e: SessionEvent): 'text' | 'delta' | 'outputDelta' => (e.kind === 'text_delta' ? 'text' : e.kind === 'tool_call_input_delta' ? 'delta' : 'outputDelta')
 
-/** Merge two adjacent same-session, same-item delta StreamMsgs (`text_delta` / `tool_call_input_delta` / `tool_call_progress`). Returns null if not mergeable. */
+/** Merge two adjacent same-session, strictly contiguous (`next.seq === prev.seq + 1`), same-item delta StreamMsgs (`text_delta` / `tool_call_input_delta` / `tool_call_progress`). Returns null if not mergeable. */
 export function coalesceStreamDelta(prev: StreamMsg, next: StreamMsg): StreamMsg | null {
   if (prev.type !== 'event' || next.type !== 'event') return null
   if (prev.event.sessionId !== next.event.sessionId) return null
+  if (next.event.seq !== prev.event.seq + 1) return null
   const k = mergeKey(next.event)
   if (k === null || mergeKey(prev.event) !== k) return null
   const f = mergeField(next.event)
@@ -103,15 +104,10 @@ export class Channel {
   private pushLive(msg: StreamMsg): void {
     if (this.isBarrier(msg)) { this.flushPending(); this.write(msg); return }
     if (this.timer === undefined) { this.write(msg); this.arm(); return }
-    const ev = (msg as { event: SessionEvent }).event
     const last = this.pending[this.pending.length - 1]
-    const k = mergeKey(ev)
-    if (k !== null && last?.type === 'event' && mergeKey(last.event) === k) {
-      const f = mergeField(ev)
-      const prev = last.event as Delta
-      const next: Delta = { ...prev, [f]: String(prev[f] ?? '') + String((ev as Delta)[f] ?? ''), seq: ev.seq, receivedAt: ev.receivedAt }
-      next['coalescedFromSeq'] = (prev['coalescedFromSeq'] as number | undefined) ?? prev.seq
-      this.pending[this.pending.length - 1] = { type: 'event', event: next as SessionEvent }
+    const merged = last ? coalesceStreamDelta(last, msg) : null
+    if (merged !== null) {
+      this.pending[this.pending.length - 1] = merged
     } else this.pending.push(msg)
     if (this.pending.length > this.o.maxBuffered) this.fail('slow_consumer')
   }

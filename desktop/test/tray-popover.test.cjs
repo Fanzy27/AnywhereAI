@@ -366,3 +366,81 @@ test('createTrayPopoverManager persists toggle across restart and suppresses ale
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('tray right-click context menu uses clean single-language labels matching synced lang', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-tray-lang-'))
+  try {
+    const trayEvents = {}
+    let poppedMenu = null
+    class FakeTray {
+      setImage() {}
+      setToolTip() {}
+      setTitle() {}
+      getBounds() { return { x: 1200, y: 0, width: 28, height: 24 } }
+      on(ev, fn) { trayEvents[ev] = fn }
+      popUpContextMenu(m) { poppedMenu = m }
+      destroy() {}
+    }
+    class FakeBrowserWindow {
+      constructor() {
+        this.webContents = { mainFrame: {}, on() {}, setWindowOpenHandler() {}, send() {} }
+      }
+      setAlwaysOnTop() {}
+      setVisibleOnAllWorkspaces() {}
+      loadFile() {}
+      on() {}
+      once() {}
+      setBounds() {}
+      isDestroyed() { return false }
+      isVisible() { return false }
+      hide() {}
+      destroy() {}
+    }
+    const mgr = createTrayPopoverManager({
+      app: { getPath: () => tmpDir },
+      BrowserWindow: FakeBrowserWindow,
+      Menu: { buildFromTemplate: (tpl) => tpl },
+      Tray: FakeTray,
+      nativeImage: {
+        createEmpty: () => ({ isEmpty: () => true, setTemplateImage() {} }),
+        createFromBuffer: () => ({ addRepresentation() {}, setTemplateImage() {} }),
+      },
+      nativeTheme: { shouldUseDarkColors: false, on() {}, removeListener() {} },
+      screen: {
+        getDisplayMatching: () => ({ workArea: { x: 0, y: 25, width: 1440, height: 875 } }),
+        getPrimaryDisplay: () => ({ workArea: { x: 0, y: 25, width: 1440, height: 875 } }),
+      },
+      ipcMain: { handle() {}, on() {} },
+      trusted: () => {},
+      getMainWindow: () => null,
+      showWindow: () => {},
+      capture: () => {},
+      quitApp: () => {},
+      isPetEnabled: () => false,
+      togglePet: () => {},
+      loadBuildImage: () => ({ isEmpty: () => true, setTemplateImage() {} }),
+      shortcut: 'CommandOrControl+Shift+Space',
+    })
+    mgr.createTray()
+
+    // Default / zh: clean Chinese labels without redundant "English · 中文" pairs
+    trayEvents['right-click']()
+    const zhLabels = poppedMenu.filter((i) => i.label).map((i) => i.label)
+    assert.ok(zhLabels.includes('打开 AnywhereAI'))
+    assert.ok(zhLabels.includes('快速记录'))
+    assert.ok(zhLabels.includes('退出'))
+    assert.ok(zhLabels.every((l) => !l.includes(' · ')), `unexpected bilingual menu label: ${zhLabels.join(', ')}`)
+
+    // Switch to en: clean English labels with no CJK characters
+    mgr.syncReminders({ lang: 'en', theme: 'light', unreadCount: 0, items: [], arrival: null })
+    trayEvents['right-click']()
+    const enLabels = poppedMenu.filter((i) => i.label).map((i) => i.label)
+    assert.ok(enLabels.includes('Open AnywhereAI'))
+    assert.ok(enLabels.includes('Quick capture'))
+    assert.ok(enLabels.includes('Quit'))
+    assert.ok(enLabels.every((l) => !/[\u4e00-\u9fff]/.test(l)), `unexpected CJK in en menu: ${enLabels.join(', ')}`)
+    mgr.shutdown()
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

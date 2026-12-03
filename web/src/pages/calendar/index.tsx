@@ -5,11 +5,12 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CalendarPlus, CalendarX2 } from 'lucide-react'
-import { AlertTriangle, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
+import { AlertTriangle, CalendarDays, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { NOW } from '../../lib/clock'
 import { localIso } from '../../data/mock'
-import { useLiveMode } from '../../lib/api'
+import { useDemoMode, useLiveMode } from '../../lib/api'
+import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
@@ -33,7 +34,16 @@ type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'crea
 
 const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
 
-export default function Page({ param, go }: PageProps) {
+export default function Page(props: PageProps) {
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  if (!live && !demo) {
+    return <ServerRequiredState icon={CalendarDays} titleKey="offline.calendar.title" bodyKey="offline.calendar.body" go={props.go} />
+  }
+  return <CalendarPageInner {...props} />
+}
+
+function CalendarPageInner({ param, go }: PageProps) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { events, inbox, agents, docs, toast, putEvent, putDocumentBody } = useStore()
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()

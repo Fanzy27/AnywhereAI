@@ -2199,8 +2199,8 @@ export function registerTests(registry) {
       assert.ok(isPidAlive(parentPid) && isPidAlive(childPid))
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const mon = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const rep = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const mon = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const rep = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(mon && rep)
       for (const target of ['ag_monitor', 'ag_reporter', mon.id, rep.id]) {
         env.http.expectError(
@@ -2260,8 +2260,8 @@ export function registerTests(registry) {
       }
 
       const agents = (await env.http.get('/api/v1/agents')).json.agents ?? []
-      const mon = agents.find((a) => a.deviceId === env.device.id && (a.name === '监控员' || a.id === 'ag_monitor'))
-      const rep = agents.find((a) => a.deviceId === env.device.id && (a.name === '报告员' || a.id === 'ag_reporter'))
+      const mon = agents.find((a) => a.deviceId === env.device.id && (a.name === '信息源Bot' || a.name === '监控员' || a.id === 'ag_monitor'))
+      const rep = agents.find((a) => a.deviceId === env.device.id && (a.name === '简报Bot' || a.name === '报告员' || a.id === 'ag_reporter'))
       assert.ok(mon && rep)
 
       env.mockLlm.setScript((body) => {
@@ -2529,7 +2529,7 @@ export function registerTests(registry) {
 
       await page.getByText(/Anywhere|chief/i).first().waitFor({ state: 'visible', timeout: 10_000 })
       const matrixScope = (await page.getByRole('dialog').count()) > 0 ? page.getByRole('dialog').last() : page.locator('main')
-      assert.equal(await matrixScope.getByText(/监控员|报告员|ag_monitor|ag_reporter/).count(), 0)
+      assert.equal(await matrixScope.getByText(/信息源Bot|简报Bot|监控员|报告员|ag_monitor|ag_reporter/).count(), 0)
 
       const chiefRow = page.locator('label, tr, li, div').filter({ hasText: /Anywhere|chief/i }).last()
       const chiefToggle = chiefRow.getByRole('checkbox').or(chiefRow.getByRole('switch')).first()
