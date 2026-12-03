@@ -18,8 +18,12 @@
 #   --public-url <https://...>   Public URL exposed by tunnel (auto-detected for Tailscale when omitted)
 #   --mirror <prefix>            Mirror prefix for GitHub downloads (e.g. https://ghfast.top/)
 #   --with-browser               Also install Playwright Chromium + OS libs (skipped by default for fast low-RAM install)
-#   --no-tls                     Skip HTTPS setup (LAN / SSH tunnel mode; binds 127.0.0.1:8787 unless --lan is set)
-#   --lan                        With --no-tls, listen on 0.0.0.0:8787 for trusted LAN access
+#   --no-tls                     Skip HTTPS setup (LAN / direct HTTP mode; binds 127.0.0.1:<port> unless --lan or --intranet is set)
+#   --lan                        With --no-tls, listen on 0.0.0.0:<port> for trusted LAN / intranet access
+#   --intranet                   Direct intranet HTTP/WebSocket mode (implies --no-tls --lan; never uses SSH tunnels or VPN)
+#   --port <port>                Core HTTP/WebSocket listen port (default: 8787)
+#   --advertise-host <host>      Hostname or IP to advertise in connection URL for intranet / --no-tls installs
+#   --service-manager <mode>     auto|systemd|supervisor (default: auto; uses lightweight supervisor in containers without systemd)
 #   --code-ttl <seconds>         One-time pairing code TTL (default: 3600)
 #   --dry-run                    Print planned operations without modifying the host
 #   --print-json                 Output single-line JSON connection card to stdout (diagnostics go to stderr)
@@ -32,6 +36,8 @@ RELEASE_TAG=${AA_RELEASE_TAG:-latest}
 ROOT=${AA_INSTALL_ROOT:-/opt/anywhereai}
 STATE_DIR=${AA_STATE_DIR:-/etc/anywhereai}
 DATA_DIR=${AA_DATA_DIR:-/var/lib/anywhereai/data}
+RUN_DIR=${AA_RUN_DIR:-/var/lib/anywhereai/run}
+LOG_DIR=${AA_LOG_DIR:-/var/log/anywhereai}
 CHIEF_HOME=${AA_CHIEF_HOME:-/var/lib/anywhereai-chief}
 SERVICE_USER=${AA_SERVICE_USER:-anywhereai}
 CHIEF_USER=${AA_CHIEF_USER:-anywhereai-chief}
@@ -47,6 +53,11 @@ EMAIL=""
 PUBLIC_IP_OVERRIDE=""
 NO_TLS=0
 LAN_BIND=0
+INTRANET_MODE=0
+CORE_PORT=${AA_PORT:-8787}
+PORT_EXPLICIT=0
+ADVERTISE_HOST=""
+SERVICE_MANAGER_OPT="auto"
 WITH_BROWSER=0
 TUNNEL="none"
 PUBLIC_URL=""
@@ -63,6 +74,10 @@ while [ $# -gt 0 ]; do
     --public-ip) PUBLIC_IP_OVERRIDE=${2:?}; shift 2 ;;
     --no-tls) NO_TLS=1; shift ;;
     --lan) LAN_BIND=1; shift ;;
+    --intranet) INTRANET_MODE=1; NO_TLS=1; LAN_BIND=1; shift ;;
+    --port) CORE_PORT=${2:?}; PORT_EXPLICIT=1; shift 2 ;;
+    --advertise-host) ADVERTISE_HOST=${2:?}; shift 2 ;;
+    --service-manager) SERVICE_MANAGER_OPT=${2:?}; shift 2 ;;
     --with-browser) WITH_BROWSER=1; shift ;;
     --tunnel) TUNNEL=${2:?}; shift 2 ;;
     --public-url) PUBLIC_URL=${2:?}; shift 2 ;;
@@ -70,7 +85,7 @@ while [ $# -gt 0 ]; do
     --code-ttl) CODE_TTL=${2:?}; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --print-json) PRINT_JSON=1; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -86,12 +101,44 @@ die() { printf '[anywhereai] ERROR: %s\n' "$*" >&2; exit 1; }
 run() { if [ "$DRY_RUN" = 1 ]; then say "DRY: $*"; else "$@"; fi; }
 
 case "$TUNNEL" in none|tailscale|cloudflare) ;; *) die "--tunnel must be none|tailscale|cloudflare";; esac
+case "$SERVICE_MANAGER_OPT" in auto|systemd|supervisor) ;; *) die "--service-manager must be auto|systemd|supervisor";; esac
+if ! printf '%s' "$CORE_PORT" | grep -Eq '^[0-9]+$' || [ "$CORE_PORT" -lt 1 ] || [ "$CORE_PORT" -gt 65535 ]; then
+  die "--port must be an integer between 1 and 65535"
+fi
+
+detect_container_type() {
+  if [ -f /.dockerenv ]; then
+    printf 'docker'
+  elif [ -f /run/.containerenv ]; then
+    printf 'podman'
+  elif grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+    printf 'wsl'
+  elif grep -qaE 'docker|kubepods|containerd|lxc|podman' /proc/1/cgroup 2>/dev/null; then
+    printf 'container'
+  else
+    printf 'none'
+  fi
+}
+
+CONTAINER_TYPE=$(detect_container_type)
+HAS_SYSTEMD=0
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  HAS_SYSTEMD=1
+fi
+if [ "$SERVICE_MANAGER_OPT" = "auto" ]; then
+  if [ "$HAS_SYSTEMD" = 1 ]; then SERVICE_MANAGER="systemd"; else SERVICE_MANAGER="supervisor"; fi
+else
+  SERVICE_MANAGER="$SERVICE_MANAGER_OPT"
+fi
+
 if [ "$DRY_RUN" = 0 ]; then
   [ "$(uname -s)" = "Linux" ] || die "server installation requires Linux (this host is $(uname -s))"
   [ "$(id -u)" = 0 ] || die "run as root (e.g. sudo bash install-server.sh)"
   command -v curl >/dev/null || die "curl is required"
   command -v tar >/dev/null || die "tar is required"
-  command -v systemctl >/dev/null || die "systemd is required"
+  if [ "$SERVICE_MANAGER" = "systemd" ] && [ "$HAS_SYSTEMD" != 1 ]; then
+    die "systemd was explicitly requested (--service-manager systemd) but active systemd is not running"
+  fi
 fi
 
 case "$(uname -m)" in
@@ -153,7 +200,7 @@ download_url() {
   local last_err=""
   for cand in "${candidates[@]}"; do
     say "downloading: $cand"
-    if curl -fsSL --connect-timeout 15 --max-time 600 --retry 2 "$cand" -o "$dest"; then
+    if curl -fsSL --connect-timeout 15 --max-time 600 --speed-limit 10240 --speed-time 25 --retry 2 "$cand" -o "$dest"; then
       return 0
     fi
     last_err="failed: $cand"
@@ -193,13 +240,26 @@ is_public_ipv4() {
   return 0
 }
 
+detect_local_ip() {
+  local ip=""
+  ip=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^127\./) {print $i; exit}}' || true)
+  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+    ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+  fi
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
 detect_public_ip() {
   if [ -n "$PUBLIC_IP_OVERRIDE" ]; then
     printf '%s' "$PUBLIC_IP_OVERRIDE"
     return 0
   fi
   if [ "$DRY_RUN" = 1 ]; then
-    printf '203.0.113.10'
+    if [ "$INTRANET_MODE" = 1 ]; then
+      printf '%s' "${ADVERTISE_HOST:-10.0.0.10}"
+    else
+      printf '203.0.113.10'
+    fi
     return 0
   fi
   local ip=""
@@ -210,8 +270,292 @@ detect_public_ip() {
       return 0
     fi
   done
-  ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
-  printf '%s' "${ip:-127.0.0.1}"
+  detect_local_ip
+}
+
+svc_restart() {
+  local name=$1
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    systemctl daemon-reload
+    systemctl enable "$name" >/dev/null 2>&1 || true
+    systemctl restart "$name"
+  else
+    local short="${name#anywhereai-}"
+    "$ROOT/bin/anywhereai-ctl" restart "$short"
+  fi
+}
+
+svc_reload_caddy() {
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    systemctl enable --now caddy >/dev/null 2>&1 || true
+    systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy
+  else
+    "$ROOT/bin/anywhereai-ctl" reload caddy >/dev/null 2>&1 || "$ROOT/bin/anywhereai-ctl" restart caddy
+  fi
+}
+
+install_supervisor_scripts() {
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: write lightweight supervisor scripts to $ROOT/bin/anywhereai-ctl and $ROOT/bin/anywhereai-supervise"
+    return 0
+  fi
+  install -d -m 0755 "$ROOT/bin" "$RUN_DIR" "$LOG_DIR"
+  cat > "$ROOT/bin/anywhereai-supervise" <<SUPBIN
+#!/usr/bin/env bash
+set -u
+SVC=\${1:?service name required}
+ROOT=${ROOT}
+STATE_DIR=${STATE_DIR}
+DATA_DIR=${DATA_DIR}
+RUN_DIR=${RUN_DIR}
+LOG_DIR=${LOG_DIR}
+CHIEF_HOME=${CHIEF_HOME}
+SERVICE_USER=${SERVICE_USER}
+CHIEF_USER=${CHIEF_USER}
+NODE_BIN=${NODE_BIN}
+CHIEF_WORKDIR=${CHIEF_WORKDIR:-$ROOT/current}
+CHIEF_ENTRYPOINT=${CHIEF_ENTRYPOINT:-packages/agents/runtime/device.mjs}
+
+mkdir -p "\$RUN_DIR" "\$LOG_DIR"
+echo "\$\$" > "\$RUN_DIR/\$SVC.sup.pid"
+
+STOPPING=0
+CHILD_PID=""
+
+cleanup() {
+  STOPPING=1
+  if [ -n "\$CHILD_PID" ] && kill -0 "\$CHILD_PID" 2>/dev/null; then
+    kill -TERM -- -"\$CHILD_PID" 2>/dev/null || kill -TERM "\$CHILD_PID" 2>/dev/null || true
+    for _ in \$(seq 1 20); do
+      kill -0 "\$CHILD_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL -- -"\$CHILD_PID" 2>/dev/null || kill -KILL "\$CHILD_PID" 2>/dev/null || true
+  fi
+  rm -f "\$RUN_DIR/\$SVC.pid" "\$RUN_DIR/\$SVC.sup.pid"
+  exit 0
+}
+trap cleanup TERM INT HUP
+
+run_as_target() {
+  local target_user=\$1 target_home=\$2 workdir=\$3
+  shift 3
+  cd "\$workdir" || exit 1
+  umask 0007
+  if [ "\$(id -u)" != 0 ] || [ "\$(id -un)" = "\$target_user" ] || [ "\$target_user" = "root" ]; then
+    exec "\$@"
+  fi
+  export HOME="\$target_home" USER="\$target_user" LOGNAME="\$target_user"
+  local uid gid
+  uid=\$(id -u "\$target_user" 2>/dev/null || true)
+  gid=\$(id -g "\$target_user" 2>/dev/null || true)
+  if [ -n "\$uid" ] && [ -n "\$gid" ] && command -v setpriv >/dev/null 2>&1 && setpriv --reuid="\$uid" --regid="\$gid" --init-groups true >/dev/null 2>&1; then
+    exec setpriv --reuid="\$uid" --regid="\$gid" --init-groups -- "\$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    exec runuser -u "\$target_user" -- "\$@"
+  elif command -v su >/dev/null 2>&1; then
+    exec su -s /bin/sh "\$target_user" -c 'exec "\$@"' -- sh "\$@"
+  else
+    exec sudo -E -u "\$target_user" -- "\$@"
+  fi
+}
+
+while [ "\$STOPPING" = 0 ]; do
+  case "\$SVC" in
+    core)
+      (
+        set -a
+        [ -f "\$STATE_DIR/core.env" ] && . "\$STATE_DIR/core.env"
+        set +a
+        run_as_target "\$SERVICE_USER" "\$ROOT" "\$ROOT/current" "\$NODE_BIN" packages/core/dist/main.js
+      ) &
+      CHILD_PID=\$!
+      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
+      wait "\$CHILD_PID" || true
+      rm -f "\$RUN_DIR/\$SVC.pid"
+      [ "\$STOPPING" = 1 ] && break
+      printf '[%s] anywhereai-core exited; restarting in 3s...\n' "\$(date -u +%FT%TZ)"
+      sleep 3
+      ;;
+    chief)
+      (
+        set -a
+        [ -f "\$STATE_DIR/chief.env" ] && . "\$STATE_DIR/chief.env"
+        set +a
+        run_as_target "\$CHIEF_USER" "\$CHIEF_HOME" "\$CHIEF_WORKDIR" "\$NODE_BIN" "\$CHIEF_ENTRYPOINT"
+      ) &
+      CHILD_PID=\$!
+      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
+      wait "\$CHILD_PID" || true
+      rm -f "\$RUN_DIR/\$SVC.pid"
+      [ "\$STOPPING" = 1 ] && break
+      printf '[%s] anywhereai-chief exited; restarting in 5s...\n' "\$(date -u +%FT%TZ)"
+      sleep 5
+      ;;
+    caddy)
+      CADDY_BIN=\$(command -v caddy || echo /usr/local/bin/caddy)
+      (
+        cd /etc/caddy 2>/dev/null || true
+        exec "\$CADDY_BIN" run --environ --config /etc/caddy/Caddyfile
+      ) &
+      CHILD_PID=\$!
+      echo "\$CHILD_PID" > "\$RUN_DIR/\$SVC.pid"
+      wait "\$CHILD_PID" || true
+      rm -f "\$RUN_DIR/\$SVC.pid"
+      [ "\$STOPPING" = 1 ] && break
+      printf '[%s] caddy exited; restarting in 5s...\n' "\$(date -u +%FT%TZ)"
+      sleep 5
+      ;;
+    ip-renew)
+      while [ "\$STOPPING" = 0 ]; do
+        sleep 21600 &
+        CHILD_PID=\$!
+        wait "\$CHILD_PID" || true
+        [ "\$STOPPING" = 1 ] && break
+        if [ -x "\$ROOT/acme/acme.sh" ]; then
+          "\$ROOT/acme/acme.sh" --cron --home "\$ROOT/acme" --config-home "\$ROOT/acme/config" --cert-home "\$ROOT/acme/certs" || true
+        fi
+      done
+      ;;
+    *)
+      printf 'unknown service: %s\n' "\$SVC" >&2
+      exit 2
+      ;;
+  esac
+done
+SUPBIN
+  chmod 0755 "$ROOT/bin/anywhereai-supervise"
+
+  cat > "$ROOT/bin/anywhereai-ctl" <<CTLBIN
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT=${ROOT}
+RUN_DIR=${RUN_DIR}
+LOG_DIR=${LOG_DIR}
+SUP_BIN="\$ROOT/bin/anywhereai-supervise"
+
+mkdir -p "\$RUN_DIR" "\$LOG_DIR"
+
+is_running() {
+  local svc=\$1
+  local pf="\$RUN_DIR/\$svc.sup.pid"
+  [ -s "\$pf" ] && kill -0 "\$(cat "\$pf" 2>/dev/null)" 2>/dev/null
+}
+
+start_one() {
+  local svc=\$1
+  if is_running "\$svc"; then
+    return 0
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    setsid bash "\$SUP_BIN" "\$svc" </dev/null >>"\$LOG_DIR/\$svc.log" 2>&1 &
+  else
+    nohup bash "\$SUP_BIN" "\$svc" </dev/null >>"\$LOG_DIR/\$svc.log" 2>&1 &
+  fi
+  disown 2>/dev/null || true
+  for _ in \$(seq 1 20); do
+    [ -s "\$RUN_DIR/\$svc.sup.pid" ] && break
+    sleep 0.1
+  done
+}
+
+stop_one() {
+  local svc=\$1
+  local sup_pid="" child_pid=""
+  [ -s "\$RUN_DIR/\$svc.sup.pid" ] && sup_pid=\$(cat "\$RUN_DIR/\$svc.sup.pid" 2>/dev/null || true)
+  [ -s "\$RUN_DIR/\$svc.pid" ] && child_pid=\$(cat "\$RUN_DIR/\$svc.pid" 2>/dev/null || true)
+  if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null; then
+    kill -TERM "\$sup_pid" 2>/dev/null || true
+  fi
+  if [ -n "\$child_pid" ] && kill -0 "\$child_pid" 2>/dev/null; then
+    kill -TERM "\$child_pid" 2>/dev/null || true
+  fi
+  for _ in \$(seq 1 30); do
+    local alive=0
+    [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null && alive=1
+    [ -n "\$child_pid" ] && kill -0 "\$child_pid" 2>/dev/null && alive=1
+    [ "\$alive" = 0 ] && break
+    sleep 0.5
+  done
+  [ -n "\$child_pid" ] && kill -KILL "\$child_pid" 2>/dev/null || true
+  [ -n "\$sup_pid" ] && kill -KILL "\$sup_pid" 2>/dev/null || true
+  rm -f "\$RUN_DIR/\$svc.pid" "\$RUN_DIR/\$svc.sup.pid"
+}
+
+reload_one() {
+  local svc=\$1
+  if [ "\$svc" = "caddy" ] && is_running caddy; then
+    CADDY_BIN=\$(command -v caddy || echo /usr/local/bin/caddy)
+    "\$CADDY_BIN" reload --config /etc/caddy/Caddyfile --force
+  else
+    stop_one "\$svc"
+    start_one "\$svc"
+  fi
+}
+
+status_one() {
+  local svc=\$1
+  local sup_pid="" child_pid=""
+  [ -s "\$RUN_DIR/\$svc.sup.pid" ] && sup_pid=\$(cat "\$RUN_DIR/\$svc.sup.pid" 2>/dev/null || true)
+  [ -s "\$RUN_DIR/\$svc.pid" ] && child_pid=\$(cat "\$RUN_DIR/\$svc.pid" 2>/dev/null || true)
+  if [ -n "\$sup_pid" ] && kill -0 "\$sup_pid" 2>/dev/null; then
+    printf '%-18s active (supervisor=%s, pid=%s)  log=%s/%s.log\n' "anywhereai-\$svc" "\$sup_pid" "\${child_pid:-starting}" "\$LOG_DIR" "\$svc"
+  else
+    printf '%-18s inactive  log=%s/%s.log\n' "anywhereai-\$svc" "\$LOG_DIR" "\$svc"
+  fi
+}
+
+default_targets() {
+  local list=(core)
+  [ -f /etc/anywhereai/chief.env ] && list+=(chief)
+  [ -s /etc/caddy/Caddyfile ] && list+=(caddy)
+  [ -x "\$ROOT/acme/acme.sh" ] && list+=(ip-renew)
+  printf '%s\n' "\${list[@]}"
+}
+
+ACTION=\${1:-status}
+TARGET=\${2:-all}
+
+case "\$ACTION" in
+  start)
+    if [ "\$TARGET" = "all" ]; then
+      for s in \$(default_targets); do start_one "\$s"; done
+    else
+      start_one "\$TARGET"
+    fi
+    ;;
+  stop)
+    if [ "\$TARGET" = "all" ]; then
+      for s in ip-renew caddy chief core; do stop_one "\$s"; done
+    else
+      stop_one "\$TARGET"
+    fi
+    ;;
+  restart)
+    if [ "\$TARGET" = "all" ]; then
+      for s in \$(default_targets); do stop_one "\$s"; start_one "\$s"; done
+    else
+      stop_one "\$TARGET"
+      start_one "\$TARGET"
+    fi
+    ;;
+  reload)
+    reload_one "\$TARGET"
+    ;;
+  status)
+    for s in \$(default_targets); do status_one "\$s"; done
+    ;;
+  logs)
+    SVC_LOG="\${2:-core}"
+    tail -n 80 "\$LOG_DIR/\$SVC_LOG.log"
+    ;;
+  *)
+    echo "Usage: \$0 {start|stop|restart|reload|status|logs} [core|chief|caddy|ip-renew|all]" >&2
+    exit 2
+    ;;
+esac
+CTLBIN
+  chmod 0755 "$ROOT/bin/anywhereai-ctl"
 }
 
 install_caddy() {
@@ -249,7 +593,7 @@ install_caddy() {
   fi
   install -d -m 0755 /etc/caddy /var/lib/caddy
   chown -R caddy:caddy /var/lib/caddy 2>/dev/null || true
-  if [ ! -f /etc/systemd/system/caddy.service ] && [ ! -f /lib/systemd/system/caddy.service ]; then
+  if [ "$SERVICE_MANAGER" = "systemd" ] && [ ! -f /etc/systemd/system/caddy.service ] && [ ! -f /lib/systemd/system/caddy.service ]; then
     cat > /etc/systemd/system/caddy.service <<'CADDYUNIT'
 [Unit]
 Description=Caddy
@@ -301,7 +645,7 @@ ${tls_directive:+	$tls_directive}
 $acme_block
 $web_block
 	handle {
-		reverse_proxy 127.0.0.1:8787 {
+		reverse_proxy 127.0.0.1:$CORE_PORT {
 			flush_interval -1
 		}
 	}
@@ -335,13 +679,19 @@ apply_caddyfile() {
     fi
     say "appended site to existing Caddyfile (backup: $backup)"
   fi
-  systemctl enable --now caddy >/dev/null 2>&1 || true
-  systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy
+  svc_reload_caddy
 }
 
 say "release bundle: $BUNDLE"
 [ -n "$CHIEF_BUNDLE" ] && say "chief bundle (separate): $CHIEF_BUNDLE"
-[ -n "$DOMAIN" ] && say "domain: $DOMAIN" || say "domain: (none — will auto-configure public IP HTTPS if reachable)"
+if [ -n "$DOMAIN" ]; then
+  say "domain: $DOMAIN"
+elif [ "$INTRANET_MODE" = 1 ]; then
+  say "network mode: direct intranet HTTP (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
+else
+  say "domain: (none — will auto-configure public IP HTTPS if reachable, or intranet HTTP if private)"
+fi
+say "service manager: $SERVICE_MANAGER (container: $CONTAINER_TYPE)"
 say "tunnel: $TUNNEL"
 say "architecture: linux-$ARCH"
 [ -n "$MIRROR_PREFIX" ] && say "mirror prefix: $MIRROR_PREFIX"
@@ -456,21 +806,34 @@ fi
 run ln -sfn "$CORE_DIR" "$ROOT/current"
 
 # ── 4. Core owner credentials & core.env ─────────────────────────────────────────────────────────────────────
+upsert_env() {
+  local file=$1 key=$2 val=$3
+  if grep -q "^${key}=" "$file" 2>/dev/null; then
+    local tmp="${file}.tmp.$$"
+    awk -v k="$key" -v v="$val" 'BEGIN{FS=OFS="="} $1==k{$0=k"="v} {print}' "$file" > "$tmp"
+    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 640 "$tmp"
+    chown --reference="$file" "$tmp" 2>/dev/null || true
+    mv "$tmp" "$file"
+  else
+    printf '%s=%s\n' "$key" "$val" >> "$file"
+  fi
+}
+
 ENV_FILE="$STATE_DIR/core.env"
 CORE_HOST="127.0.0.1"
-if [ "$NO_TLS" = 1 ] && [ "$LAN_BIND" = 1 ]; then
+if [ "$LAN_BIND" = 1 ] || [ "$INTRANET_MODE" = 1 ]; then
   CORE_HOST="0.0.0.0"
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
   ADMIN_TOKEN="aa-admin-$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: write $ENV_FILE with generated owner token"
+    say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT) with generated owner token"
   else
     umask 077
     cat > "$ENV_FILE" <<ENV
 AA_HOST=$CORE_HOST
-AA_PORT=8787
+AA_PORT=$CORE_PORT
 AA_DATA_DIR=$DATA_DIR
 AA_VAULT=$DATA_DIR/vault
 AA_LOG_LEVEL=info
@@ -481,17 +844,31 @@ ENV
     chmod 640 "$ENV_FILE"
   fi
 else
-  if [ "$DRY_RUN" = 0 ] && ! grep -q '^AA_VAULT=' "$ENV_FILE"; then
-    printf 'AA_VAULT=%s\n' "$DATA_DIR/vault" >> "$ENV_FILE"
+  if [ "$DRY_RUN" = 0 ]; then
+    grep -q '^AA_VAULT=' "$ENV_FILE" || printf 'AA_VAULT=%s\n' "$DATA_DIR/vault" >> "$ENV_FILE"
+    if [ "$PORT_EXPLICIT" = 1 ]; then
+      upsert_env "$ENV_FILE" "AA_PORT" "$CORE_PORT"
+    else
+      EXISTING_PORT=$(sed -n 's/^AA_PORT=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+      [ -n "$EXISTING_PORT" ] && CORE_PORT="$EXISTING_PORT"
+    fi
+    if [ "$LAN_BIND" = 1 ] || [ "$INTRANET_MODE" = 1 ]; then
+      upsert_env "$ENV_FILE" "AA_HOST" "0.0.0.0"
+      CORE_HOST="0.0.0.0"
+    else
+      EXISTING_HOST=$(sed -n 's/^AA_HOST=//p' "$ENV_FILE" 2>/dev/null | head -1 || true)
+      [ -n "$EXISTING_HOST" ] && CORE_HOST="$EXISTING_HOST"
+    fi
   fi
 fi
 
-# ── 5. systemd: anywhereai-core ──────────────────────────────────────────────────────────────────────────────
-CORE_UNIT=/etc/systemd/system/anywhereai-core.service
-if [ "$DRY_RUN" = 1 ]; then
-  say "DRY: write and enable $CORE_UNIT"
-else
-  cat > "$CORE_UNIT" <<UNIT
+# ── 5. Start anywhereai-core (systemd OR lightweight container supervisor) ───────────────────────────────────
+if [ "$SERVICE_MANAGER" = "systemd" ]; then
+  CORE_UNIT=/etc/systemd/system/anywhereai-core.service
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: write and enable $CORE_UNIT"
+  else
+    cat > "$CORE_UNIT" <<UNIT
 [Unit]
 Description=AnywhereAI core (hub)
 After=network-online.target
@@ -517,20 +894,31 @@ TimeoutStopSec=20
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable anywhereai-core >/dev/null 2>&1 || true
-  systemctl restart anywhereai-core
+    svc_restart anywhereai-core
+  fi
+else
+  install_supervisor_scripts
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: start anywhereai-core via lightweight supervisor ($ROOT/bin/anywhereai-ctl restart core)"
+  else
+    say "starting anywhereai-core via lightweight supervisor (container=$CONTAINER_TYPE, no systemd)..."
+    svc_restart anywhereai-core
+  fi
 fi
 
 wait_health() {
   for _ in $(seq 1 60); do
-    if curl -fsS --noproxy '*' "http://127.0.0.1:8787/healthz" >/dev/null 2>&1; then return 0; fi
+    if curl -fsS --noproxy '*' "http://127.0.0.1:${CORE_PORT}/healthz" >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   return 1
 }
 if [ "$DRY_RUN" = 0 ]; then
-  wait_health || die "core did not become healthy (inspect: journalctl -u anywhereai-core -n 60)"
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    wait_health || die "core did not become healthy (inspect: journalctl -u anywhereai-core -n 60)"
+  else
+    wait_health || die "core did not become healthy (inspect: $ROOT/bin/anywhereai-ctl logs core)"
+  fi
 fi
 
 ADMIN_TOKEN=""
@@ -565,25 +953,29 @@ if [ -n "$CHIEF_WORKDIR" ]; then
   CHIEF_ENV="$STATE_DIR/chief.env"
   CHIEF_UNIT=/etc/systemd/system/anywhereai-chief.service
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: provision Chief pairing token, write $CHIEF_ENV, enable $CHIEF_UNIT"
+    if [ "$SERVICE_MANAGER" = "systemd" ]; then
+      say "DRY: provision Chief pairing token, write $CHIEF_ENV, enable $CHIEF_UNIT"
+    else
+      say "DRY: provision Chief pairing token, write $CHIEF_ENV, start via $ROOT/bin/anywhereai-ctl restart chief"
+    fi
     CHIEF_INSTALLED=true
   else
     if [ ! -f "$CHIEF_ENV" ]; then
       say "provisioning Chief (7x24 Super Agent) credentials..."
-      CHIEF_PAIR_CODE=$(api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+      CHIEF_PAIR_CODE=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
         -d '{"role":"device","scope":"full","ttlSeconds":3600,"label":"server chief"}' \
         | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
-      AGENT_PAIR_CODE=$(api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+      AGENT_PAIR_CODE=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
         -d '{"role":"client","scope":"write","agent":true,"ttlSeconds":900,"label":"server chief agent"}' \
         | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
-      CHIEF_AGENT_TOKEN=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:8787/api/v1/pair" \
+      CHIEF_AGENT_TOKEN=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pair" \
         -H 'content-type: application/json' \
         -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$AGENT_PAIR_CODE\",\"device\":{\"id\":\"server-chief-agent\",\"name\":\"AnywhereAI Chief\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}" \
         | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.deviceToken||"")')
 
       umask 077
       cat > "$CHIEF_ENV" <<CENV
-ANYWHERE_HUB_URL=http://127.0.0.1:8787
+ANYWHERE_HUB_URL=http://127.0.0.1:${CORE_PORT}
 AA_HOME=$CHIEF_HOME
 AA_VAULT=$DATA_DIR/vault
 AA_DSH_ROLE=chief
@@ -593,9 +985,12 @@ AA_PAIR_CODE=$CHIEF_PAIR_CODE
 CENV
       chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_ENV"
       chmod 600 "$CHIEF_ENV"
+    else
+      upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
     fi
 
-    cat > "$CHIEF_UNIT" <<CUNIT
+    if [ "$SERVICE_MANAGER" = "systemd" ]; then
+      cat > "$CHIEF_UNIT" <<CUNIT
 [Unit]
 Description=AnywhereAI Super Agent (Chief)
 After=network-online.target anywhereai-core.service
@@ -622,18 +1017,29 @@ UMask=0007
 [Install]
 WantedBy=multi-user.target
 CUNIT
-    systemctl daemon-reload
-    systemctl enable anywhereai-chief >/dev/null 2>&1 || true
-    systemctl restart anywhereai-chief
+    else
+      install_supervisor_scripts
+    fi
+    svc_restart anywhereai-chief
     CHIEF_INSTALLED=true
     say "Chief service enabled (awaits Model API from client if not preconfigured)"
   fi
 fi
 
-# ── 7. HTTPS & phone-ready networking (Domain -> Auto Public IP shortlived -> Tunnel -> Local HTTP) ──────────
+# ── 7. HTTPS & networking (Domain -> Auto Public IP HTTPS -> Tunnel -> Intranet/Local HTTP) ──────────────────
 EXTERNAL_URL=""
 TLS_MODE="none"
 TLS_WARNING=""
+IS_INTRANET="false"
+
+ensure_core_bind_all() {
+  if [ "$DRY_RUN" = 0 ] && [ "$CORE_HOST" != "0.0.0.0" ]; then
+    upsert_env "$ENV_FILE" "AA_HOST" "0.0.0.0"
+    CORE_HOST="0.0.0.0"
+    svc_restart anywhereai-core
+    wait_health || die "core failed to restart after switching AA_HOST=0.0.0.0"
+  fi
+}
 
 setup_ip_shortlived_https() {
   local ip=$1
@@ -654,7 +1060,7 @@ http://$ip {
 		file_server
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8787
+		reverse_proxy 127.0.0.1:$CORE_PORT
 	}
 }
 TMPSITE
@@ -691,17 +1097,21 @@ TMPSITE
       if [ -f /etc/caddy/Caddyfile ] && grep -q '# BEGIN ANYWHEREAI' /etc/caddy/Caddyfile; then
         awk 'BEGIN{skip=0} /# BEGIN ANYWHEREAI/{skip=1;next} /# END ANYWHEREAI/{skip=0;next} !skip{print}' /etc/caddy/Caddyfile > /etc/caddy/Caddyfile.tmp.clean
         mv /etc/caddy/Caddyfile.tmp.clean /etc/caddy/Caddyfile
-        systemctl reload caddy >/dev/null 2>&1 || true
+        svc_reload_caddy >/dev/null 2>&1 || true
       fi
       return 1
     fi
   fi
 
+  local reload_cmd="systemctl reload caddy || systemctl restart caddy"
+  if [ "$SERVICE_MANAGER" != "systemd" ]; then
+    reload_cmd="$ROOT/bin/anywhereai-ctl reload caddy || $ROOT/bin/anywhereai-ctl restart caddy"
+  fi
   "$acme_home/acme.sh" --home "$acme_home" --config-home "$acme_home/config" --cert-home "$acme_home/certs" \
     --install-cert -d "$ip" --ecc \
     --fullchain-file "$cert_dir/ip.fullchain.pem" \
     --key-file "$cert_dir/ip.key.pem" \
-    --reloadcmd "systemctl reload caddy || systemctl restart caddy" >/dev/null 2>&1 || return 1
+    --reloadcmd "$reload_cmd" >/dev/null 2>&1 || return 1
 
   chown root:caddy "$cert_dir/ip.fullchain.pem" "$cert_dir/ip.key.pem" 2>/dev/null || true
   chmod 644 "$cert_dir/ip.fullchain.pem"
@@ -733,8 +1143,9 @@ IPSITE
   fi
   apply_caddyfile "https://$ip" "$final_site"
 
-  # Systemd 6-hour automatic renewal timer (shortlived IP certs are valid ~6 days)
-  cat > /etc/systemd/system/anywhereai-ip-cert-renew.service <<RENEWSVC
+  # 6-hour automatic renewal (shortlived IP certs are valid ~6 days)
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    cat > /etc/systemd/system/anywhereai-ip-cert-renew.service <<RENEWSVC
 [Unit]
 Description=Renew AnywhereAI Let's Encrypt shortlived IP certificate
 After=network-online.target
@@ -743,7 +1154,7 @@ After=network-online.target
 Type=oneshot
 ExecStart=$acme_home/acme.sh --cron --home $acme_home --config-home $acme_home/config --cert-home $acme_home/certs
 RENEWSVC
-  cat > /etc/systemd/system/anywhereai-ip-cert-renew.timer <<'RENEWTMR'
+    cat > /etc/systemd/system/anywhereai-ip-cert-renew.timer <<'RENEWTMR'
 [Unit]
 Description=Run AnywhereAI IP certificate renewal every 6 hours
 
@@ -755,14 +1166,17 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 RENEWTMR
-  systemctl daemon-reload
-  systemctl enable --now anywhereai-ip-cert-renew.timer >/dev/null 2>&1 || true
+    systemctl daemon-reload
+    systemctl enable --now anywhereai-ip-cert-renew.timer >/dev/null 2>&1 || true
+  else
+    "$ROOT/bin/anywhereai-ctl" restart ip-renew >/dev/null 2>&1 || true
+  fi
   return 0
 }
 
 if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:8787"
+    say "DRY: install Caddy and reverse_proxy https://$DOMAIN -> 127.0.0.1:$CORE_PORT"
   else
     install_caddy
     SITE=$(write_caddy_site "$DOMAIN" "" "")
@@ -773,7 +1187,7 @@ if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
 elif [ "$TUNNEL" != "none" ]; then
   if [ "$TUNNEL" = "tailscale" ]; then
     if [ "$DRY_RUN" = 1 ]; then
-      say "DRY: install Tailscale and funnel 443 -> http://127.0.0.1:8787"
+      say "DRY: install Tailscale and funnel 443 -> http://127.0.0.1:$CORE_PORT"
       EXTERNAL_URL="${PUBLIC_URL:-https://anywhereai.your-tailnet.ts.net}"
     else
       command -v tailscale >/dev/null 2>&1 || curl -fsSL https://tailscale.com/install.sh | sh
@@ -782,8 +1196,8 @@ elif [ "$TUNNEL" != "none" ]; then
       else
         tailscale status >/dev/null 2>&1 || tailscale up --hostname anywhereai
       fi
-      # Serve Web + API via loopback Caddy :8788 if web build exists, else proxy Core :8787 directly
-      TS_TARGET="http://127.0.0.1:8787"
+      # Serve Web + API via loopback Caddy :8788 if web build exists, else proxy Core directly
+      TS_TARGET="http://127.0.0.1:${CORE_PORT}"
       if [ -d "$ROOT/current/web" ]; then
         install_caddy || true
         if command -v caddy >/dev/null 2>&1; then
@@ -804,7 +1218,7 @@ elif [ "$TUNNEL" != "none" ]; then
   else
     [ -n "$PUBLIC_URL" ] || die "--public-url is required with --tunnel cloudflare"
     if [ "$DRY_RUN" = 1 ]; then
-      say "DRY: install cloudflared with CLOUDFLARE_TUNNEL_TOKEN and route to 127.0.0.1:8787"
+      say "DRY: install cloudflared with CLOUDFLARE_TUNNEL_TOKEN and route to 127.0.0.1:$CORE_PORT"
     else
       if ! command -v cloudflared >/dev/null 2>&1; then
         download_url "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$DEB_ARCH" /usr/local/bin/cloudflared
@@ -816,45 +1230,72 @@ elif [ "$TUNNEL" != "none" ]; then
     EXTERNAL_URL="$PUBLIC_URL"
     TLS_MODE="tunnel-cloudflare"
   fi
+elif [ "$INTRANET_MODE" = 1 ]; then
+  ensure_core_bind_all
+  HOST_ADDR="${ADVERTISE_HOST:-$(detect_local_ip)}"
+  EXTERNAL_URL="http://${HOST_ADDR}:${CORE_PORT}"
+  TLS_MODE="intranet-http"
+  IS_INTRANET="true"
+  say "intranet direct HTTP ready: $EXTERNAL_URL (listening on 0.0.0.0:$CORE_PORT; no SSH tunnel or VPN used)"
 elif [ "$NO_TLS" = 1 ]; then
-  IP=$(detect_public_ip)
-  EXTERNAL_URL="http://${IP:-127.0.0.1}:8787"
+  if [ "$LAN_BIND" = 1 ]; then
+    HOST_ADDR="${ADVERTISE_HOST:-$(detect_local_ip)}"
+  else
+    HOST_ADDR="${ADVERTISE_HOST:-$(detect_public_ip)}"
+  fi
+  EXTERNAL_URL="http://${HOST_ADDR:-127.0.0.1}:${CORE_PORT}"
   TLS_MODE="http-no-tls"
-  say "no TLS: connection card uses $EXTERNAL_URL (LAN/SSH tunnel only; mobile apps require HTTPS)"
+  say "no TLS: connection card uses $EXTERNAL_URL (direct HTTP; mobile apps require trusted HTTPS)"
 else
-  # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (phone-ready!)
+  # Default no-domain path: attempt automatic Let's Encrypt shortlived IP HTTPS (or auto-switch to intranet HTTP if private)
   DETECTED_IP=$(detect_public_ip)
   if [ "$DRY_RUN" = 1 ]; then
-    say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h timer"
+    say "DRY: detect public IP ($DETECTED_IP), issue Let's Encrypt shortlived IP cert via acme.sh + Caddy + 6h renewal"
     EXTERNAL_URL="https://$DETECTED_IP"
     TLS_MODE="ip-https"
-  elif is_public_ipv4 "$DETECTED_IP" && setup_ip_shortlived_https "$DETECTED_IP"; then
+  elif ! is_public_ipv4 "$DETECTED_IP"; then
+    # Private / intranet host (no public IPv4): auto-configure direct intranet HTTP with zero tunnels/VPN
+    ensure_core_bind_all
+    HOST_ADDR="${ADVERTISE_HOST:-$(detect_local_ip)}"
+    EXTERNAL_URL="http://${HOST_ADDR}:${CORE_PORT}"
+    TLS_MODE="intranet-http"
+    IS_INTRANET="true"
+    say "private/intranet network detected (no public IPv4); configured direct intranet HTTP at $EXTERNAL_URL (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
+  elif setup_ip_shortlived_https "$DETECTED_IP"; then
     EXTERNAL_URL="https://$DETECTED_IP"
     TLS_MODE="ip-https"
     say "public IP HTTPS ready: $EXTERNAL_URL (auto-renews every 6 hours)"
   else
-    EXTERNAL_URL="http://${DETECTED_IP:-127.0.0.1}:8787"
-    TLS_MODE="http-local-only"
-    TLS_WARNING="ip_https_unavailable_ports_80_443_or_private_ip"
-    say "WARNING: could not issue public IP HTTPS certificate for $DETECTED_IP (ports 80/443 may be blocked or IP is private)."
-    say "To enable phone HTTPS access: open TCP 80 & 443 and re-run, OR run with --tunnel tailscale."
+    LOCAL_IP=$(detect_local_ip)
+    if [ "$CONTAINER_TYPE" != "none" ] && ! is_public_ipv4 "$LOCAL_IP"; then
+      # Container behind corporate/NAT egress where 80/443 don't route back: switch cleanly to direct intranet HTTP
+      ensure_core_bind_all
+      HOST_ADDR="${ADVERTISE_HOST:-$LOCAL_IP}"
+      EXTERNAL_URL="http://${HOST_ADDR}:${CORE_PORT}"
+      TLS_MODE="intranet-http"
+      IS_INTRANET="true"
+      TLS_WARNING="intranet_or_container_no_public_https"
+      say "container behind NAT/intranet detected; switched to direct intranet HTTP at $EXTERNAL_URL (0.0.0.0:$CORE_PORT, no SSH tunnel or VPN)"
+    else
+      EXTERNAL_URL="http://${DETECTED_IP:-127.0.0.1}:${CORE_PORT}"
+      TLS_MODE="http-local-only"
+      TLS_WARNING="ip_https_unavailable_ports_80_443_or_private_ip"
+      say "WARNING: could not issue public IP HTTPS certificate for $DETECTED_IP (ports 80/443 may be blocked or IP is private)."
+      say "To enable phone HTTPS access: open TCP 80 & 443 and re-run, OR run with --tunnel tailscale (on personal hosts)."
+    fi
   fi
 fi
 
 # Keep AA_PUBLIC_URL in sync with resolved HTTPS origin so OAuth callbacks work cleanly
 if [ "$DRY_RUN" = 0 ] && [[ "$EXTERNAL_URL" == https://* ]]; then
-  if grep -q '^AA_PUBLIC_URL=' "$ENV_FILE"; then
-    sed -i "s|^AA_PUBLIC_URL=.*|AA_PUBLIC_URL=$EXTERNAL_URL|" "$ENV_FILE"
-  else
-    printf 'AA_PUBLIC_URL=%s\n' "$EXTERNAL_URL" >> "$ENV_FILE"
-  fi
-  systemctl restart anywhereai-core
+  upsert_env "$ENV_FILE" "AA_PUBLIC_URL" "$EXTERNAL_URL"
+  svc_restart anywhereai-core
   wait_health || die "core failed to restart after updating AA_PUBLIC_URL"
 fi
 
 # ── 8. Connection codes, Deep Link & Connection Card ─────────────────────────────────────────────────────────
 mkcode() {
-  api -X POST "http://127.0.0.1:8787/api/v1/pairing" \
+  api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
     -d "{\"role\":\"$1\",\"scope\":\"full\",\"ttlSeconds\":$CODE_TTL,\"label\":\"install card\"}" \
     | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")'
 }
@@ -869,9 +1310,27 @@ fi
 URL_ENCODED=$("${NODE_BIN:-node}" -e 'process.stdout.write(encodeURIComponent(process.argv[1]||""))' "$EXTERNAL_URL" 2>/dev/null || printf '%s' "$EXTERNAL_URL")
 DEEP_LINK="anywhereai://connect?url=${URL_ENCODED}&code=${DEVICE_CODE}"
 
+MANAGE_CMD="systemctl status anywhereai-core anywhereai-chief"
+LOG_HINT="journalctl -u anywhereai-core -n 60"
+NOTICES_LIST=()
+if [ "$SERVICE_MANAGER" != "systemd" ]; then
+  MANAGE_CMD="$ROOT/bin/anywhereai-ctl status"
+  LOG_HINT="$LOG_DIR/core.log"
+  if [ "$CONTAINER_TYPE" != "none" ]; then
+    NOTICES_LIST+=("container_supervisor_mode")
+  else
+    NOTICES_LIST+=("non_systemd_supervisor_mode")
+  fi
+fi
+if [ "$IS_INTRANET" = "true" ]; then
+  NOTICES_LIST+=("intranet_direct_http_mode")
+fi
+NOTICES_CSV=$(IFS=,; echo "${NOTICES_LIST[*]:-}")
+
 print_json() {
-  local u=${EXTERNAL_URL:-"http://127.0.0.1:8787"}
+  local u=${EXTERNAL_URL:-"http://127.0.0.1:${CORE_PORT}"}
   "${NODE_BIN:-node}" -e '
+    const notices = (process.argv[17] || "").split(",").filter(Boolean);
     const out = {
       ok: true,
       url: process.argv[1],
@@ -883,17 +1342,26 @@ print_json() {
       chiefInstalled: process.argv[7] === "true",
       dataDir: process.argv[8],
       installRoot: process.argv[9],
+      serviceManager: process.argv[10],
+      containerType: process.argv[11],
+      isIntranet: process.argv[12] === "true",
+      listenHost: process.argv[13],
+      listenPort: Number(process.argv[14] || "8787"),
+      manageCommand: process.argv[15],
+      logPath: process.argv[16],
+      ...(notices.length ? { notices } : {}),
     };
     process.stdout.write(JSON.stringify(out) + "\n");
-  ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT"
+  ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
+    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV"
 }
 
 print_card() {
-  local u=${EXTERNAL_URL:-"http://127.0.0.1:8787"}
+  local u=${EXTERNAL_URL:-"http://127.0.0.1:${CORE_PORT}"}
   cat <<CARD
 
 ============================================================
- AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · Chief: $CHIEF_INSTALLED)
+ AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · 托管: $SERVICE_MANAGER · Chief: $CHIEF_INSTALLED)
  地址: $u
 
  电脑连接码: $DEVICE_CODE   （$( [ "$CODE_TTL" -ge 3600 ] && echo "$((CODE_TTL/3600)) 小时" || echo "$CODE_TTL 秒" )内有效，用一次）
@@ -907,16 +1375,32 @@ print_card() {
     $DEEP_LINK
 
  3) 管理命令:
-    systemctl status anywhereai-core anywhereai-chief
+    $MANAGE_CMD
+    日志位置: $LOG_HINT
     安装目录: $ROOT   数据目录: $DATA_DIR
 ============================================================
 CARD
-  if [ -n "$TLS_WARNING" ]; then
+  if [ "$SERVICE_MANAGER" != "systemd" ]; then
+    cat <<SUPWARN
+[环境告知 · 容器 / 无 systemd 托管模式]
+  • 检测到当前环境无运行中的 systemd（环境类型: ${CONTAINER_TYPE}），已自动改用轻量后台守护进程托管 core / chief。
+  • 常用管理命令: ${ROOT}/bin/anywhereai-ctl {status|restart|stop|logs}
+  • 注意: 若容器被重启或重建，后台进程不会自动恢复，需重新执行一次 ${ROOT}/bin/anywhereai-ctl start。
+SUPWARN
+  fi
+  if [ "$IS_INTRANET" = "true" ]; then
+    cat <<NETWARN
+[环境告知 · 内网直连模式]
+  • 已自动采用纯内网 HTTP/WebSocket 直连（监听 ${CORE_HOST}:${CORE_PORT}），未启用 SSH 端口转发（ssh -L/-D/-R）或任何 VPN/穿透隧道。
+  • 如客户端无法直连 ${u}，请确认内网防火墙/平台是否放行端口 ${CORE_PORT}（可用 --port <允许端口> 重跑本脚本切换端口）。
+  • 手机 App 远程接入需受信任 HTTPS；内网直连模式主要供同内网桌面客户端使用。
+NETWARN
+  elif [ -n "$TLS_WARNING" ]; then
     cat <<WARN
 [提示] 未能自动签发公网 IP HTTPS 证书（可能是安全组未放行 80/443 或为内网/国内未备案主机）。
   • 海外/开放 80·443 的公网主机：放行 TCP 80 与 443 后重新运行本脚本即可自动升级为 HTTPS。
-  • 无公网 IP 或国内未备案主机：执行下方命令用 Tailscale 一键开启手机 HTTPS 访问：
-    sudo bash $0 --tunnel tailscale
+  • 个人无公网 IP 或国内未备案主机：执行下方命令用 Tailscale 一键开启手机 HTTPS 访问：
+    sudo bash ${0} --tunnel tailscale
 WARN
   fi
   if command -v qrencode >/dev/null 2>&1; then

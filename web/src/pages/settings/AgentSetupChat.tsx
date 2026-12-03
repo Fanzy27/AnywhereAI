@@ -124,9 +124,9 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
       '',
       '请按顺序帮我处理：',
       '1. 如果我还没配好 SSH 密钥，先教我从云厂商控制台下载密钥或用 ssh-copy-id 配好免密登录，再核对主机指纹与 SSH 连通性。',
-      '2. 只读检查系统（Linux x86_64/arm64、systemd、curl、tar、内存/磁盘、sudo 权限、是否已有旧安装和防火墙端口）。',
-      '3. 在改动服务器前，先向我列出所有将进行的改动（安装/升级 /opt/anywhereai、systemd 服务、Caddy/HTTPS、端口）并等我确认。',
-      '4. 执行官方安装脚本（`install-server.sh --print-json`），验证 `/healthz` 连通，并把电脑与手机连接码清晰发给我。',
+      '2. 只读检查系统（Linux x86_64/arm64、是否容器/有无 systemd、公网或内网网络环境、curl、tar、内存/磁盘、sudo 权限、是否已有旧安装和端口）。',
+      '3. 在改动服务器前，先向我列出所有将进行的改动（安装/升级 /opt/anywhereai、systemd 或容器轻量守护托管、HTTPS 或内网直连端口）并等我确认；若为公司内网主机，请使用纯内网 HTTP 直连，不要使用 SSH -L 端口转发或 VPN/隧道。',
+      '4. 执行官方安装脚本（`install-server.sh --print-json`），验证 `/healthz` 连通，明确告知我最终运行模式（容器托管命令 / 内网直连说明），并把电脑与手机连接码清晰发给我。',
     ].join('\n')
   }
   return [
@@ -136,9 +136,9 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
     '',
     'Please walk through:',
     '1. If SSH key login is not ready yet, guide me to get a key from my cloud console or run ssh-copy-id, then verify host key fingerprint and SSH connectivity.',
-    '2. Run read-only checks first (Linux x86_64/arm64, systemd, curl, tar, RAM/disk, sudo access, existing install, firewall/ports).',
-    '3. Before modifying the server, list every planned change (/opt/anywhereai, systemd unit, Caddy/HTTPS, required ports) and wait for my confirmation.',
-    '4. Run the official installer (`install-server.sh --print-json`), verify `/healthz`, and return the computer & mobile connection codes.',
+    '2. Run read-only checks first (Linux x86_64/arm64, container/systemd status, public vs intranet network, curl, tar, RAM/disk, sudo access, existing install, firewall/ports).',
+    '3. Before modifying the server, list every planned change (/opt/anywhereai, systemd or container lightweight supervisor, Caddy/HTTPS or direct intranet HTTP port) and wait for my confirmation. For corporate intranet hosts, use direct intranet HTTP only — never SSH -L port forwarding or VPN tunnels.',
+    '4. Run the official installer (`install-server.sh --print-json`), verify `/healthz`, clearly report the deployment mode (supervisor commands / intranet notes), and return the computer & mobile connection codes.',
   ].join('\n')
 }
 
@@ -207,6 +207,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const [password, setPassword] = useState('')
   const [sudoPassword, setSudoPassword] = useState('')
   const [domain, setDomain] = useState('')
+  const [servicePort, setServicePort] = useState('8787')
   const [sshKeys, setSshKeys] = useState<string[]>([])
   const [modelConfigured, setModelConfigured] = useState<boolean | null>(null)
 
@@ -388,6 +389,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const buildPayload = (includeConfirm: boolean) => {
     const usingAlias = authMode === 'alias' && Boolean(selectedAlias)
     const portNum = port.trim() ? Number(port.trim()) : 22
+    const svcPortNum = servicePort.trim() ? Number(servicePort.trim()) : 8787
     return {
       authMode,
       ...(usingAlias ? { sshAlias: selectedAlias } : { host: host.trim() }),
@@ -399,6 +401,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       ...(authMode === 'password' && password ? { password } : {}),
       ...(sudoPassword ? { sudoPassword } : {}),
       ...(domain.trim() ? { domain: domain.trim() } : {}),
+      ...(svcPortNum !== 8787 ? { servicePort: svcPortNum } : {}),
       ...(includeConfirm ? { confirmed } : {}),
     }
   }
@@ -410,6 +413,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     if (user.trim() && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user.trim())) return 'E_SSH_USER'
     const portNum = port.trim() ? Number(port.trim()) : 22
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return 'E_VALIDATION'
+    const svcPortNum = servicePort.trim() ? Number(servicePort.trim()) : 8787
+    if (!Number.isInteger(svcPortNum) || svcPortNum < 1 || svcPortNum > 65535) return 'E_VALIDATION'
     if (authMode === 'password' && !password) return 'E_SSH_PASSWORD_REQUIRED'
     if (authMode === 'keyFile' && !keyPath.trim()) return 'E_SSH_KEY_MISSING'
     if (authMode === 'keyPaste' && !keyContent.trim()) return 'E_SSH_KEY_MISSING'
@@ -933,7 +938,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
               </label>
             )}
 
-            <label className="agent-setup-field is-wide">
+            <label className="agent-setup-field">
               <span className="field-label">{t('serverSetup.domain')}</span>
               <input
                 className="input"
@@ -943,6 +948,19 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                 onChange={(e) => { setDomain(e.target.value); resetProbe() }}
               />
               <span className="settings-hint">{t('serverSetup.domainHint')}</span>
+            </label>
+
+            <label className="agent-setup-field">
+              <span className="field-label">{t('serverSetup.servicePort')}</span>
+              <input
+                className="input num"
+                inputMode="numeric"
+                value={servicePort}
+                disabled={busy || probing}
+                placeholder="8787"
+                onChange={(e) => { setServicePort(e.target.value); resetProbe() }}
+              />
+              <span className="settings-hint">{t('serverSetup.servicePortHint')}</span>
             </label>
           </div>
 
@@ -972,7 +990,12 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
               <div className="server-probe-grid">
                 <div className="server-probe-kv">
                   <span>{t('serverSetup.probe.sys')}</span>
-                  <code>{probe.system.distro} ({probe.system.arch})</code>
+                  <code>
+                    {probe.system.distro} ({probe.system.arch})
+                    {probe.system.isContainer && probe.system.containerType && probe.system.containerType !== 'none'
+                      ? ` · ${probe.system.containerType}`
+                      : ''}
+                  </code>
                 </div>
                 <div className="server-probe-kv">
                   <span>{t('serverSetup.probe.resources')}</span>
@@ -985,6 +1008,14 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                 <div className="server-probe-kv">
                   <span>{t('serverSetup.probe.ports')}</span>
                   <code>{probe.firewall.portsNeeded.join(', ')}{probe.firewall.active ? ` (${probe.firewall.tool})` : ''}</code>
+                </div>
+                <div className="server-probe-kv">
+                  <span>{t('serverSetup.probe.env')}</span>
+                  <code>
+                    {probe.system.hasSystemd ? t('serverSetup.probe.envSystemd') : t('serverSetup.probe.envSupervisor')}
+                    {' · '}
+                    {probe.network?.isIntranet ? t('serverSetup.probe.netIntranet') : t('serverSetup.probe.netPublic')}
+                  </code>
                 </div>
               </div>
 
@@ -1013,7 +1044,14 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                 <div className="server-probe-alert is-warn">
                   <strong>{t('serverSetup.probe.warningsTitle')}</strong>
                   <ul>
-                    {probe.warnings.map((w) => <li key={w}>{t(`serverSetup.warn.${w}`)}</li>)}
+                    {probe.warnings.map((w) => (
+                      <li key={w}>
+                        {t(`serverSetup.warn.${w}`, {
+                          port: String(probe.network?.listenPort ?? 8787),
+                          container: probe.system.containerType || 'container',
+                        })}
+                      </li>
+                    ))}
                   </ul>
                 </div>
               )}
@@ -1027,7 +1065,13 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                       <Pill tone={act.severity === 'destructive' ? 'warn' : undefined}>
                         {t(`serverSetup.severity.${act.severity}`)}
                       </Pill>
-                      <span>{t(`serverSetup.action.${act.id}`, { target: act.target, domain: String(act.params?.domain ?? '') })}</span>
+                      <span>
+                        {t(`serverSetup.action.${act.id}`, {
+                          target: act.target,
+                          domain: String(act.params?.domain ?? ''),
+                          port: String(act.params?.port ?? probe.network?.listenPort ?? 8787),
+                        })}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -1118,6 +1162,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                   <Pill tone="ok">{t('serverSetup.verifiedBadge', { ms: verifiedInfo.latencyMs })}</Pill>
                 ) : card.healthCheck?.reachable ? (
                   <Pill tone="ok">{t('serverSetup.healthOkBadge', { ms: card.healthCheck.latencyMs ?? 1 })}</Pill>
+                ) : card.healthCheck?.intranetPortBlocked ? (
+                  <Pill tone="warn">{t('serverSetup.healthIntranetBlockedBadge')}</Pill>
                 ) : (
                   <Pill tone="warn">{t('serverSetup.healthLocalOnlyBadge')}</Pill>
                 )}
@@ -1137,11 +1183,66 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
                 </div>
               )}
 
+              {(card.serviceManager === 'supervisor' || card.isIntranet || (card.notices && card.notices.length > 0)) && (
+                <div className="server-probe-alert is-warn" role="note">
+                  <strong>{t('serverSetup.postNoticeTitle')}</strong>
+                  <ul>
+                    {(card.notices && card.notices.length > 0
+                      ? card.notices
+                      : [
+                          ...(card.serviceManager === 'supervisor'
+                            ? [card.containerType && card.containerType !== 'none' ? 'container_supervisor_mode' : 'non_systemd_supervisor_mode']
+                            : []),
+                          ...(card.isIntranet ? ['intranet_direct_http_mode'] : []),
+                        ]
+                    ).map((notice) => (
+                      <li key={notice}>
+                        {t(`serverSetup.postNotice.${notice}`, {
+                          container: card.containerType || 'container',
+                          host: card.listenHost || '0.0.0.0',
+                          port: String(card.listenPort ?? 8787),
+                          url: card.url,
+                          cmd: card.manageCommand || '/opt/anywhereai/bin/anywhereai-ctl status',
+                          log: card.logPath || '/var/log/anywhereai/core.log',
+                        })}
+                      </li>
+                    ))}
+                  </ul>
+                  {card.manageCommand && (
+                    <div className="settings-hint">
+                      {t('serverSetup.manageCmdLabel')}：<code>{card.manageCommand}</code>
+                      {card.logPath ? <> · {t('serverSetup.logPathLabel')}：<code>{card.logPath}</code></> : null}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="settings-hint">{t('serverSetup.serverUrl')}：<code>{card.url}</code></div>
               <div className="settings-hint">{t('serverSetup.computerCode')}：<code>{card.deviceCode}</code></div>
               <div className="settings-hint">{t('serverSetup.mobileCode')}：<code>{card.clientCode}</code></div>
 
-              {!verifiedInfo && card.healthCheck && !card.healthCheck.reachable && card.healthCheck.tunnelCommand && (
+              {!verifiedInfo && card.healthCheck && !card.healthCheck.reachable && card.healthCheck.intranetPortBlocked && (
+                <div className="server-tunnel-box">
+                  <p className="settings-hint">
+                    {t('serverSetup.intranetBlockedNote', {
+                      url: card.url,
+                      port: String(card.listenPort ?? 8787),
+                    })}
+                  </p>
+                  <div className="row gap-2 wrap">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={connectingUrl}
+                      onClick={() => void connectAfterInstall(card.url, card.deviceCode, true)}
+                    >
+                      {t('serverSetup.connectLanHttp')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {!verifiedInfo && card.healthCheck && !card.healthCheck.reachable && !card.healthCheck.intranetPortBlocked && card.healthCheck.tunnelCommand && (
                 <div className="server-tunnel-box">
                   <p className="settings-hint">{t('serverSetup.tunnelNote')}</p>
                   <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>

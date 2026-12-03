@@ -28,7 +28,8 @@ If the user chooses **Option 2 (Remote 24/7 Server)**, confirm these minimal non
 - **Access & HTTPS mode** (phone access requires valid HTTPS):
   - **Have a custom domain?** → `--domain <domain>` (Caddy automatic Let's Encrypt HTTPS).
   - **No domain, public IP with ports 80/443 reachable (most overseas VPS)?** → **Default** (zero extra flags! `install-server.sh` automatically issues a publicly trusted **Let's Encrypt `shortlived` IP HTTPS certificate** renewed every 6 hours — works directly on iOS, Android, and desktop with zero VPN/Tailscale!).
-  - **No public IP (home server/NAT) or mainland China VPS without ICP filing (ports 80/443 blocked)?** → `--tunnel tailscale` (zero-port-forwarding HTTPS at `https://<host>.ts.net`).
+  - **Corporate intranet / private-network host (or Docker/dev container)?** → `--intranet --advertise-host <reachable-host> [--port <allowed-port>]` (also auto-detected when no public IP is present). Listens directly over intranet HTTP/WebSocket on `0.0.0.0:<port>` with **no SSH `-L/-D/-R` port forwarding and no VPN/Tailscale tunnels** to stay compliant with intranet security policies; if systemd is absent, `install-server.sh` automatically uses its lightweight supervisor (`/opt/anywhereai/bin/anywhereai-ctl`). Always inform the user after installation about container restart behavior, management commands, and that mobile apps require trusted HTTPS.
+  - **Personal host behind NAT or mainland China VPS without ICP filing (ports 80/443 blocked)?** → `--tunnel tailscale` (zero-port-forwarding HTTPS at `https://<host>.ts.net`). *(Do NOT enable tunnels/VPN on restricted corporate intranets.)*
 - **Network region**: If the server or local computer is in mainland China and GitHub is slow, append `--mirror https://ghfast.top/` (the installer also auto-falls back automatically).
 
 ---
@@ -74,33 +75,35 @@ Run this strictly read-only check before modifying anything on the server:
 
 ```bash
 ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 <target> \
-  'echo "OS=$(uname -s) ARCH=$(uname -m)"; free -m | awk "/Mem:/{print \"RAM_MB=\"\$2}"; df -m / | awk "NR==2{print \"DISK_FREE_MB=\"\$4}"; command -v systemctl curl tar xz >/dev/null && echo "DEPS=ok" || echo "DEPS=missing"; test -e /opt/anywhereai/current && echo "EXISTING=1" || echo "EXISTING=0"; [ "$(id -u)" = 0 ] && echo "PRIV=root" || (sudo -n true 2>/dev/null && echo "PRIV=sudo_nopass" || echo "PRIV=sudo_needs_pass")'
+  'echo "OS=$(uname -s) ARCH=$(uname -m)"; free -m | awk "/Mem:/{print \"RAM_MB=\"\$2}"; df -m / | awk "NR==2{print \"DISK_FREE_MB=\"\$4}"; command -v curl tar >/dev/null && echo "DEPS=ok" || echo "DEPS=missing"; (command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system && echo "INIT=systemd" || echo "INIT=supervisor"); (test -f /.dockerenv && echo "CONTAINER=docker" || echo "CONTAINER=none"); echo "LOCAL_IPS=$(hostname -I 2>/dev/null || true)"; test -e /opt/anywhereai/current && echo "EXISTING=1" || echo "EXISTING=0"; [ "$(id -u)" = 0 ] && echo "PRIV=root" || (sudo -n true 2>/dev/null && echo "PRIV=sudo_nopass" || echo "PRIV=sudo_needs_pass")'
 ```
 
 Verify:
 - `OS=Linux`, `ARCH` is `x86_64` or `aarch64`
 - Recommended `RAM_MB >= 1024`, `DISK_FREE_MB >= 1536`
-- `systemctl`, `curl`, `tar` present; root or passwordless `sudo` available (if `sudo` requires a password, ask the user to run the installer command directly in their terminal or configure key+sudo).
+- `curl` and `tar` present; root or passwordless `sudo` available (if `sudo` requires a password, ask the user to run the installer command directly in their terminal or configure key+sudo).
+- **Non-systemd containers** (`INIT=supervisor` / `CONTAINER=docker`): fully supported! `install-server.sh` automatically manages services via `/opt/anywhereai/bin/anywhereai-ctl` instead of `systemd`.
 
 ### Step 2.2 — Explicit Change Confirmation
 
 List the exact planned changes clearly and wait for the user's explicit confirmation:
 - Install/upgrade unified AnywhereAI server bundle (`Core + Web + 7x24 Chief + embedded Postgres`) to `/opt/anywhereai` (preserves `/var/lib/anywhereai/data` if upgrading)
-- Create/enable systemd units `anywhereai-core.service` and `anywhereai-chief.service`
-- Configure HTTPS (`--domain <domain>`, automatic public IP Let's Encrypt `shortlived` HTTPS + 6h renew timer, or `--tunnel tailscale`)
+- Set up `anywhereai-core` and `anywhereai-chief` via `systemd` (or lightweight background supervisor `/opt/anywhereai/bin/anywhereai-ctl` in container/non-systemd environments)
+- Configure networking: HTTPS (`--domain <domain>`, automatic public IP Let's Encrypt `shortlived` HTTPS + 6h renewal, or `--tunnel tailscale` on personal hosts) OR direct intranet HTTP (`--intranet --port <port> --advertise-host <host>`, zero SSH tunnels/VPN)
 
 ### Step 2.3 — One-Line Prebuilt Server Install
 
-Run over SSH (zero `git clone`, zero `npm ci`, zero compilation on the VPS):
+Run over SSH (zero `git clone`, zero `npm ci`, zero compilation on the host; uses POSIX `set -eu` so `/bin/sh` login shells also work):
 
 ```bash
-# Default (auto-selects linux-x64/arm64 bundle + automatic public IP HTTPS for phone access):
-ssh <target> 'set -euo pipefail; U="https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh"; (curl -fsSL --connect-timeout 15 "$U" -o /tmp/aa-install.sh || curl -fsSL "https://ghfast.top/$U" -o /tmp/aa-install.sh) && sudo -n bash /tmp/aa-install.sh --print-json'
+# Default (auto-selects linux-x64/arm64 bundle, systemd vs supervisor, and public-IP HTTPS or intranet HTTP):
+ssh <target> 'set -eu; U="https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh"; (curl -fsSL --connect-timeout 10 --max-time 30 "$U" -o /tmp/aa-install.sh || curl -fsSL --connect-timeout 10 --max-time 30 "https://ghfast.top/$U" -o /tmp/aa-install.sh) && sudo -n bash /tmp/aa-install.sh --print-json'
 ```
 
 Optional flags to append to `install-server.sh`:
 - Custom domain HTTPS: `--domain hub.example.com --email you@example.com`
-- NAT / mainland China VPS without 80/443: `--tunnel tailscale` (or `--tunnel cloudflare --public-url https://...` with `CLOUDFLARE_TUNNEL_TOKEN`)
+- Corporate intranet / private-network direct HTTP (no SSH `-L`, no VPN): `--intranet --advertise-host <reachable-host> --port 8787`
+- Personal NAT / mainland China VPS without 80/443: `--tunnel tailscale` (or `--tunnel cloudflare --public-url https://...` with `CLOUDFLARE_TUNNEL_TOKEN`)
 - Explicit China download mirror: `--mirror https://ghfast.top/`
 - Also install Playwright Chromium headless browser: `--with-browser`
 

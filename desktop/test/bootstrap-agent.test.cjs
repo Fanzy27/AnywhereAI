@@ -168,3 +168,74 @@ test("BootstrapAgent: supports local authenticated CLI engine without Model API 
   assert.ok(events.some((e) => e.type === "connected_card" && e.mode === "local"));
   await manager.close({ sessionId });
 });
+
+test("BootstrapAgent: propagates container supervisor & intranet notices onto connected_card automatically", async () => {
+  const events = [];
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  let step = 0;
+  let manager;
+  manager = createBootstrapAgentManager({
+    setup: {
+      getModelConfigInternal: () => null,
+      status: async () => ({ mode: undefined, sshHosts: [{ alias: "corp-box", hostName: "10.20.30.40", user: "devuser", port: 22, source: "config" }], sshKeys: [] }),
+      probeServer: async () => ({
+        ok: true,
+        target: "corp-box",
+        system: { distro: "Linux", arch: "x86_64", hasSystemd: false, serviceManager: "supervisor", containerType: "docker", isContainer: true },
+        network: { isIntranet: true, recommendedAccessMode: "intranet-http", listenPort: 8787 },
+        blockers: [],
+        warnings: ["W_NO_SYSTEMD_CONTAINER", "W_INTRANET_HOST"],
+      }),
+      provisionServer: async () => ({
+        ok: true,
+        url: "http://10.20.30.40:8787",
+        deviceCode: "DEV-INT-1",
+        clientCode: "CLI-INT-2",
+        tlsMode: "intranet-http",
+        serviceManager: "supervisor",
+        containerType: "docker",
+        isIntranet: true,
+        listenHost: "0.0.0.0",
+        listenPort: 8787,
+        manageCommand: "/opt/anywhereai/bin/anywhereai-ctl status",
+        logPath: "/var/log/anywhereai/core.log",
+        notices: ["container_supervisor_mode", "intranet_direct_http_mode"],
+        healthCheck: { reachable: true, remoteHealthy: true, checkedUrl: "http://10.20.30.40:8787/healthz", latencyMs: 5 },
+      }),
+      joinRemote: async (input) => {
+        assert.equal(input.allowInsecureHttp, true);
+        return { hub: { url: input.url, token: "tok_intranet" }, deviceId: "dev_int_1" };
+      },
+      syncModelToServer: async () => ({ synced: false }),
+    },
+    runCliImpl: async () => {
+      step++;
+      if (step === 1) return JSON.stringify({ tool_call: { name: "probe_server", args: { authMode: "alias", sshAlias: "corp-box" } } });
+      if (step === 2) return JSON.stringify({ tool_call: { name: "request_install_confirm", args: { target: "corp-box", tlsSummary: "内网直连 HTTP", actions: ["轻量守护托管", "监听 0.0.0.0:8787"] } } });
+      if (step === 3) return JSON.stringify({ tool_call: { name: "install_remote_server", args: { authMode: "alias", sshAlias: "corp-box" } } });
+      if (step === 4) return JSON.stringify({ tool_call: { name: "connect_client_and_sync", args: { url: "http://10.20.30.40:8787", deviceCode: "DEV-INT-1", clientCode: "CLI-INT-2", tlsMode: "intranet-http", allowInsecureHttp: true } } });
+      return JSON.stringify({ reply: "已在容器内网直连模式下完成安装并接入。", tool_call: null });
+    },
+    emitEvent: (evt) => {
+      events.push(evt);
+      if (evt.type === "confirm_card") {
+        void manager.submitConfirm({ sessionId: evt.sessionId, requestId: evt.requestId, approved: true });
+      } else if (evt.type === "thinking" && evt.active === false) {
+        doneResolve();
+      }
+    },
+  });
+
+  const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "cli", cliId: "claude" });
+  await done;
+  const connected = events.find((e) => e.type === "connected_card");
+  assert.ok(connected, "Expected connected_card event");
+  assert.equal(connected.serviceManager, "supervisor");
+  assert.equal(connected.containerType, "docker");
+  assert.equal(connected.isIntranet, true);
+  assert.equal(connected.manageCommand, "/opt/anywhereai/bin/anywhereai-ctl status");
+  assert.deepEqual(connected.notices, ["container_supervisor_mode", "intranet_direct_http_mode"]);
+  await manager.close({ sessionId });
+});

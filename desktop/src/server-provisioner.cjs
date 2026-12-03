@@ -17,6 +17,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const dns = require("node:dns");
 const { spawn } = require("node:child_process");
 
 const {
@@ -28,6 +29,151 @@ const {
 } = require("./release-config.cjs");
 
 const SUPPORTED_ARCHES = new Set(["x86_64", "amd64", "aarch64", "arm64"]);
+
+function isIpv4(s) {
+  const str = String(s || "").trim();
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(str)) return false;
+  return str.split(".").every((part) => {
+    const n = Number(part);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isPrivateIpv4(ip) {
+  if (!isIpv4(ip)) return false;
+  const [a, b] = ip.split(".").map(Number);
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPublicIpv4(ip) {
+  return isIpv4(ip) && !isPrivateIpv4(ip);
+}
+
+function parseLocalIps(raw) {
+  const out = [];
+  for (const tok of String(raw || "").split(/[\s,]+/)) {
+    const t = tok.trim();
+    if (!t || !isIpv4(t) || t.startsWith("127.")) continue;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+async function resolveHostIpv4(host, hooks = {}) {
+  const clean = String(host || "").trim().replace(/^\[|\]$/g, "");
+  if (!clean) return "";
+  if (isIpv4(clean)) return clean;
+  if (typeof hooks.dnsLookup === "function") {
+    try {
+      const res = await hooks.dnsLookup(clean);
+      return typeof res === "string" && isIpv4(res) ? res : "";
+    } catch {
+      return "";
+    }
+  }
+  try {
+    const lookupPromise = dns.promises.lookup(clean, { family: 4 }).then((r) => r?.address || "");
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(""), 2000));
+    const ip = await Promise.race([lookupPromise, timeoutPromise]);
+    return isIpv4(ip) ? ip : "";
+  } catch {
+    return "";
+  }
+}
+
+async function resolveSshTargetHost(cfg, hooks = {}) {
+  const sshBin = hooks.sshBin || "ssh";
+  let targetHost = cfg.host;
+  let targetPort = cfg.port || 22;
+  let viaProxy = false;
+
+  if (cfg.authMode === "alias") {
+    try {
+      const sshConfigPath = path.join(cfg.homeDir, ".ssh", "config");
+      const gArgs = [
+        ...(fs.existsSync(sshConfigPath) ? ["-F", sshConfigPath] : []),
+        "-G",
+        cfg.sshAlias,
+      ];
+      const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000 });
+      if (resolved.code === 0) {
+        const lines = resolved.stdout.split(/\r?\n/);
+        for (const line of lines) {
+          const [k, ...rest] = line.trim().split(/\s+/);
+          const v = rest.join(" ");
+          if (k === "hostname" && v) targetHost = v;
+          if (k === "port" && Number(v)) targetPort = Number(v);
+          if ((k === "proxyjump" || k === "proxycommand") && v && v !== "none") {
+            viaProxy = true;
+          }
+        }
+      }
+    } catch {
+      /* fallback to alias */
+    }
+  }
+  return {
+    targetHost: targetHost || cfg.host || cfg.sshAlias || "",
+    targetPort,
+    viaProxy,
+  };
+}
+
+function classifyNetworkTopology({
+  cfg,
+  targetHost,
+  targetIp,
+  viaProxy = false,
+  localIps = [],
+  hostname = "",
+  containerType = "none",
+}) {
+  const isContainer = containerType !== "none";
+  const targetIsPrivateIp = Boolean(targetIp && isPrivateIpv4(targetIp));
+  const targetIsPublicIp = Boolean(targetIp && isPublicIpv4(targetIp));
+  const hasPublicLocalIp = localIps.some((ip) => isPublicIpv4(ip));
+
+  const detectedIntranet = Boolean(
+    targetIsPrivateIp ||
+      viaProxy ||
+      (isContainer && !hasPublicLocalIp && !targetIsPublicIp),
+  );
+
+  const isIntranet =
+    cfg.domain || (cfg.tunnel && cfg.tunnel !== "none")
+      ? false
+      : typeof cfg.intranet === "boolean"
+        ? cfg.intranet
+        : detectedIntranet;
+
+  const usableTargetHost =
+    targetHost && !/^(localhost|127\.0\.0\.1|::1)$/i.test(targetHost) ? targetHost : "";
+  const advertiseHost = cfg.advertiseHost || usableTargetHost || localIps[0] || "";
+
+  let recommendedAccessMode = "public-ip-https";
+  if (cfg.domain && !cfg.noTls) recommendedAccessMode = "domain-https";
+  else if (cfg.tunnel && cfg.tunnel !== "none") recommendedAccessMode = "tunnel";
+  else if (isIntranet || cfg.noTls) recommendedAccessMode = "intranet-http";
+
+  return {
+    isIntranet,
+    detectedIntranet,
+    targetHost: targetHost || cfg.target,
+    ...(targetIp ? { targetIp } : {}),
+    localIps,
+    ...(hostname ? { hostname } : {}),
+    viaProxy: Boolean(viaProxy),
+    recommendedAccessMode,
+    listenPort: cfg.servicePort,
+    ...(advertiseHost ? { advertiseHost } : {}),
+  };
+}
 
 const PRIVATE_KEY_HEADERS = [
   "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -267,6 +413,14 @@ function validateServerInput(input, homeDir = os.homedir()) {
   const publicUrl = String(input?.publicUrl ?? "").trim();
   const mirror = normalizeMirrorPrefix(input?.mirror ?? DEFAULT_MIRROR_PREFIX);
   const noTls = input?.noTls === true;
+  const lan = input?.lan === true;
+  const intranet = typeof input?.intranet === "boolean" ? input.intranet : undefined;
+  const hasServicePort =
+    input?.servicePort !== undefined &&
+    input?.servicePort !== null &&
+    String(input.servicePort).trim() !== "";
+  const servicePort = hasServicePort ? Number(input.servicePort) : 8787;
+  const advertiseHost = String(input?.advertiseHost ?? "").trim();
   const withBrowser = input?.withBrowser === true;
 
   const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
@@ -279,6 +433,15 @@ function validateServerInput(input, homeDir = os.homedir()) {
   if (
     domain &&
     (!/^[A-Za-z0-9.-]{1,253}$/.test(domain) || domain.startsWith("-"))
+  ) {
+    throw makeError("E_VALIDATION");
+  }
+  if (!Number.isInteger(servicePort) || servicePort < 1 || servicePort > 65535) {
+    throw makeError("E_VALIDATION");
+  }
+  if (
+    advertiseHost &&
+    (!/^[A-Za-z0-9.:[\]-]{1,253}$/.test(advertiseHost) || advertiseHost.startsWith("-"))
   ) {
     throw makeError("E_VALIDATION");
   }
@@ -307,6 +470,10 @@ function validateServerInput(input, homeDir = os.homedir()) {
     publicUrl,
     mirror,
     noTls,
+    lan,
+    intranet,
+    servicePort,
+    advertiseHost,
     withBrowser,
     confirmed: input?.confirmed === true,
     target: authMode === "alias" ? sshAlias : `${user}@${host}`,
@@ -626,14 +793,18 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
       const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000 });
       if (resolved.code === 0) {
         const lines = resolved.stdout.split(/\r?\n/);
+        let viaProxy = false;
         for (const line of lines) {
           const [k, ...rest] = line.trim().split(/\s+/);
           const v = rest.join(" ");
           if (k === "hostname" && v) scanHost = v;
           if (k === "port" && Number(v)) scanPort = Number(v);
-          if (k === "proxyjump" && v && v !== "none") {
-            return { status: "unknown", host: scanHost || cfg.sshAlias, port: scanPort, viaProxy: true };
+          if ((k === "proxyjump" || k === "proxycommand") && v && v !== "none") {
+            viaProxy = true;
           }
+        }
+        if (viaProxy) {
+          return { status: "unknown", host: scanHost || cfg.sshAlias, port: scanPort, viaProxy: true };
         }
       }
     } catch {
@@ -736,14 +907,21 @@ const PROBE_SCRIPT = [
   "echo AA_USER=$(id -un 2>/dev/null || echo unknown);",
   "echo AA_UID=$(id -u 2>/dev/null || echo 1000);",
   "echo AA_HAS_SYSTEMD=$(command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system && echo 1 || echo 0);",
+  "CONT=none; if [ -f /.dockerenv ]; then CONT=docker; elif [ -f /run/.containerenv ]; then CONT=podman; elif grep -qiE \"microsoft|wsl\" /proc/version 2>/dev/null; then CONT=wsl; elif grep -qaE \"docker|kubepods|containerd|lxc|podman\" /proc/1/cgroup 2>/dev/null; then CONT=container; fi;",
+  "echo AA_CONTAINER=$CONT;",
+  "echo AA_PID1=$(cat /proc/1/comm 2>/dev/null | tr -d \"\\r\\n\" || echo unknown);",
+  "echo AA_HOSTNAME=$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo \"\");",
+  "LOCAL_IPS=$(hostname -I 2>/dev/null || ip -4 -o addr show scope global 2>/dev/null | awk \"{print \\$4}\" | cut -d/ -f1 | tr \"\\n\" \" \");",
+  "echo AA_LOCAL_IPS=$LOCAL_IPS;",
   "echo AA_HAS_CURL=$(command -v curl >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_HAS_TAR=$(command -v tar >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_HAS_XZ=$(command -v xz >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_HAS_SUDO=$(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_SUDO_NOPASS=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_INSTALLED=$(test -e /opt/anywhereai/current && echo 1 || echo 0);",
-  "echo AA_HAS_SERVICE=$(test -f /etc/systemd/system/anywhereai-core.service && echo 1 || echo 0);",
-  "echo AA_SERVICE_ACTIVE=$(systemctl is-active anywhereai-core 2>/dev/null || echo inactive);",
+  "HAS_SVC=0; SVC_ACT=inactive; if [ -f /etc/systemd/system/anywhereai-core.service ]; then HAS_SVC=1; SVC_ACT=$(systemctl is-active anywhereai-core 2>/dev/null || echo inactive); elif [ -x /opt/anywhereai/bin/anywhereai-ctl ]; then HAS_SVC=1; PIDF=/var/lib/anywhereai/run/core.sup.pid; if [ -s \"$PIDF\" ] && kill -0 \"$(cat \"$PIDF\" 2>/dev/null)\" 2>/dev/null; then SVC_ACT=active; fi; fi;",
+  "echo AA_HAS_SERVICE=$HAS_SVC;",
+  "echo AA_SERVICE_ACTIVE=$SVC_ACT;",
   "echo AA_HAS_DATA=$(test -d /var/lib/anywhereai/data && echo 1 || echo 0);",
   "echo AA_HAS_CADDY=$(command -v caddy >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_HAS_CADDYFILE=$(test -s /etc/caddy/Caddyfile && echo 1 || echo 0);",
@@ -776,14 +954,26 @@ function buildPlannedActions(info, cfg) {
       existing: info.existingInstall.installed,
     },
   });
-  actions.push({
-    id: "systemd_service",
-    severity: info.existingInstall.hasService ? "destructive" : "modify",
-    target: "/etc/systemd/system/anywhereai-core.service",
-    params: {
-      existing: info.existingInstall.hasService,
-    },
-  });
+  if (info.system.hasSystemd) {
+    actions.push({
+      id: "systemd_service",
+      severity: info.existingInstall.hasService ? "destructive" : "modify",
+      target: "/etc/systemd/system/anywhereai-core.service",
+      params: {
+        existing: info.existingInstall.hasService,
+      },
+    });
+  } else {
+    actions.push({
+      id: "supervisor_service",
+      severity: info.existingInstall.hasService ? "destructive" : "modify",
+      target: "/opt/anywhereai/bin/anywhereai-ctl",
+      params: {
+        existing: info.existingInstall.hasService,
+        containerType: info.system.containerType,
+      },
+    });
+  }
   actions.push({
     id: "data_dir",
     severity: "install",
@@ -792,12 +982,12 @@ function buildPlannedActions(info, cfg) {
       preserved: info.existingInstall.hasDataDir,
     },
   });
-  if (cfg.domain) {
+  if (cfg.domain && !cfg.noTls) {
     if (!info.existingInstall.hasCaddy) {
       actions.push({
         id: "install_caddy",
         severity: "destructive",
-        target: "apt-get install caddy",
+        target: "caddy",
         params: { domain: cfg.domain },
       });
     }
@@ -808,6 +998,16 @@ function buildPlannedActions(info, cfg) {
       params: {
         domain: cfg.domain,
         backup: info.existingInstall.hasCaddyfile,
+      },
+    });
+  } else if (info.network?.isIntranet && (!cfg.tunnel || cfg.tunnel === "none")) {
+    actions.push({
+      id: "intranet_http",
+      severity: "modify",
+      target: `0.0.0.0:${cfg.servicePort}`,
+      params: {
+        port: cfg.servicePort,
+        host: info.network.advertiseHost || info.network.targetHost || "",
       },
     });
   }
@@ -828,6 +1028,9 @@ async function probeServer(input, hooks = {}) {
       hostKey,
     });
   }
+
+  const targetHost = hostKey.host || cfg.host || cfg.sshAlias || "";
+  const targetIpPromise = resolveHostIpv4(targetHost, hooks);
 
   const ctx = createEphemeralSshContext(cfg);
   try {
@@ -882,6 +1085,17 @@ async function probeServer(input, hooks = {}) {
       }
     }
 
+    const hasSystemd = kv.AA_HAS_SYSTEMD === "1";
+    const rawContainer = String(kv.AA_CONTAINER || "none").toLowerCase();
+    const containerType = ["docker", "podman", "wsl", "container"].includes(rawContainer)
+      ? rawContainer
+      : "none";
+    const isContainer = containerType !== "none";
+    const pid1 = kv.AA_PID1 || (hasSystemd ? "systemd" : "unknown");
+    const serviceManager = hasSystemd ? "systemd" : "supervisor";
+    const localIps = parseLocalIps(kv.AA_LOCAL_IPS);
+    const targetIp = await targetIpPromise;
+
     const system = {
       os: osName,
       distro: kv.AA_DISTRO || osName,
@@ -891,11 +1105,25 @@ async function probeServer(input, hooks = {}) {
         SUPPORTED_ARCHES.has(arch.toLowerCase()),
       memMb: Number(kv.AA_MEM_MB || "0"),
       diskFreeMb: Number(kv.AA_DISK_MB || "0"),
-      hasSystemd: kv.AA_HAS_SYSTEMD === "1",
+      hasSystemd,
+      serviceManager,
+      containerType,
+      isContainer,
+      pid1,
       hasCurl: kv.AA_HAS_CURL === "1",
       hasTar: kv.AA_HAS_TAR === "1",
       hasXz: kv.AA_HAS_XZ === "1",
     };
+
+    const network = classifyNetworkTopology({
+      cfg,
+      targetHost,
+      targetIp,
+      viaProxy: Boolean(hostKey.viaProxy),
+      localIps,
+      hostname: kv.AA_HOSTNAME || "",
+      containerType,
+    });
 
     const existingInstall = {
       installed: kv.AA_INSTALLED === "1",
@@ -906,11 +1134,12 @@ async function probeServer(input, hooks = {}) {
       hasCaddyfile: kv.AA_HAS_CADDYFILE === "1",
     };
 
-    const portsNeeded = cfg.noTls
-      ? [22, 8787]
-      : cfg.tunnel && cfg.tunnel !== "none"
-        ? [22]
-        : [22, 80, 443];
+    const portsNeeded =
+      network.isIntranet || cfg.noTls
+        ? [22, cfg.servicePort]
+        : cfg.tunnel && cfg.tunnel !== "none"
+          ? [22]
+          : [22, 80, 443];
     const firewall = {
       tool: kv.AA_FW || "none",
       active: kv.AA_FW_ACTIVE === "1",
@@ -922,17 +1151,23 @@ async function probeServer(input, hooks = {}) {
 
     if (osName.toLowerCase() !== "linux") blockers.push("E_OS_NOT_LINUX");
     else if (!system.archSupported) blockers.push("E_ARCH_UNSUPPORTED");
-    if (!system.hasSystemd) blockers.push("E_NO_SYSTEMD");
     if (!system.hasCurl) blockers.push("E_NO_CURL");
     if (!system.hasTar) blockers.push("E_NO_TAR");
     if (sudoMode === "none") blockers.push("E_NO_SUDO");
     if (sudoMode === "password_needed") blockers.push("E_SUDO_PASSWORD_NEEDED");
     if (sudoMode === "password_invalid") blockers.push("E_SUDO_PASSWORD_INVALID");
 
+    if (!system.hasSystemd) {
+      warnings.push(system.isContainer ? "W_NO_SYSTEMD_CONTAINER" : "W_NO_SYSTEMD");
+    }
     if (system.memMb > 0 && system.memMb < 1024) warnings.push("W_LOW_MEMORY");
     if (system.diskFreeMb > 0 && system.diskFreeMb < 1536) warnings.push("W_LOW_DISK");
     if (existingInstall.installed) warnings.push("W_EXISTING_INSTALL");
-    if (!cfg.domain) warnings.push("W_NO_DOMAIN");
+    if (network.isIntranet && !cfg.domain && (!cfg.tunnel || cfg.tunnel === "none")) {
+      warnings.push("W_INTRANET_HOST");
+    } else if (!cfg.domain && !cfg.noTls && (!cfg.tunnel || cfg.tunnel === "none")) {
+      warnings.push("W_NO_DOMAIN");
+    }
     if (firewall.active) warnings.push("W_FIREWALL_ACTIVE");
     if (hostKey.status === "new") warnings.push("W_HOST_KEY_NEW");
 
@@ -943,6 +1178,7 @@ async function probeServer(input, hooks = {}) {
       domain: cfg.domain || undefined,
       hostKey,
       system,
+      network,
       access: {
         user: kv.AA_USER || cfg.user || "root",
         isRoot,
@@ -994,9 +1230,9 @@ async function verifyRemoteHealth(url, fetchImpl = globalThis.fetch) {
   }
 }
 
-function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
+function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}, runtimeOpts = {}) {
   if (typeof hooks.buildInstallCommand === "function") {
-    return hooks.buildInstallCommand(cfg, { useSudo, useSudoStdin });
+    return hooks.buildInstallCommand(cfg, { useSudo, useSudoStdin, runtimeOpts });
   }
   const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
   const argList = [];
@@ -1007,7 +1243,20 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
     if (cfg.publicUrl) argList.push("--public-url", sq(cfg.publicUrl));
   }
   if (cfg.mirror) argList.push("--mirror", sq(cfg.mirror));
-  if (cfg.noTls) argList.push("--no-tls");
+  const useIntranet = Boolean(runtimeOpts.intranet);
+  if (useIntranet) {
+    argList.push("--intranet");
+  } else {
+    if (cfg.noTls) argList.push("--no-tls");
+    if (cfg.lan) argList.push("--lan");
+  }
+  if (cfg.servicePort && cfg.servicePort !== 8787) {
+    argList.push("--port", String(cfg.servicePort));
+  }
+  const advertiseHost = runtimeOpts.advertiseHost || cfg.advertiseHost;
+  if (advertiseHost && (useIntranet || cfg.noTls || cfg.lan)) {
+    argList.push("--advertise-host", sq(advertiseHost));
+  }
   if (cfg.withBrowser) argList.push("--with-browser");
   argList.push("--print-json");
   const installArgs = argList.join(" ");
@@ -1018,7 +1267,7 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
       : `sudo -n bash /tmp/aa-install.sh ${installArgs}`
     : `bash /tmp/aa-install.sh ${installArgs}`;
 
-  // Support automatic mirror fallback when downloading install-server.sh from GitHub on mainland China VPS.
+  // Support automatic mirror fallback when downloading install-server.sh from GitHub on restricted networks.
   const dlCandidates = [];
   if (cfg.mirror && cfg.installerUrl.startsWith("https://github.com/")) {
     dlCandidates.push(`${cfg.mirror}${cfg.installerUrl}`, cfg.installerUrl);
@@ -1031,11 +1280,12 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
     dlCandidates.push(cfg.installerUrl);
   }
   const downloadStep = dlCandidates
-    .map((u) => `curl -fsSL --connect-timeout 15 --max-time 120 ${sq(u)} -o /tmp/aa-install.sh`)
+    .map((u) => `curl -fsSL --connect-timeout 10 --max-time 30 ${sq(u)} -o /tmp/aa-install.sh`)
     .join(" || ");
 
+  // Use POSIX-safe `set -eu` so hosts whose default login shell is /bin/sh (dash) never fail on pipefail.
   return [
-    "set -euo pipefail",
+    "set -eu",
     "echo '[aa-progress:download] Downloading server installer...'",
     `( ${downloadStep} )`,
     "echo '[aa-progress:install] Running server installer...'",
@@ -1046,12 +1296,12 @@ function buildInstallCommand(cfg, useSudo, useSudoStdin, hooks = {}) {
 function detectPhaseFromLine(line, currentPhase) {
   const s = String(line || "");
   if (/\[aa-progress:download\]/i.test(s)) return { phase: "download", step: 2, percent: 25 };
-  if (/\[aa-progress:install\]|unpack|postgresql|systemd|anywhereai-core/i.test(s)) {
+  if (/\[aa-progress:install\]|unpack|postgresql|systemd|supervisor|anywhereai-core/i.test(s)) {
     return currentPhase === "tls" || currentPhase === "verify"
       ? null
       : { phase: "install", step: 3, percent: 55 };
   }
-  if (/caddy|https:\/\/|tailscale|cloudflared|Caddyfile/i.test(s)) {
+  if (/caddy|https:\/\/|tailscale|cloudflared|Caddyfile|intranet direct HTTP/i.test(s)) {
     return currentPhase === "verify" ? null : { phase: "tls", step: 4, percent: 80 };
   }
   if (/"ok"\s*:\s*true/i.test(s)) {
@@ -1062,7 +1312,8 @@ function detectPhaseFromLine(line, currentPhase) {
 
 /**
  * Provision AnywhereAI server over SSH with real progress events, secret hygiene,
- * mandatory pre-change confirmation, and post-install connectivity verification.
+ * mandatory pre-change confirmation, container/intranet auto-detection, and
+ * post-install connectivity verification.
  */
 async function provisionServer(input, hooks = {}) {
   const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
@@ -1094,9 +1345,12 @@ async function provisionServer(input, hooks = {}) {
 
   emit("ssh", 1, 10, "setup.agentSetup.progressSsh");
 
+  const resolvedTarget = await resolveSshTargetHost(cfg, hooks);
+  const targetIpPromise = resolveHostIpv4(resolvedTarget.targetHost, hooks);
+
   const ctx = createEphemeralSshContext(cfg);
   try {
-    // Step 1: verify privilege (root / passwordless sudo / sudo -S)
+    // Step 1: verify privilege + lightweight runtime/network check in a single SSH round-trip
     let useSudo = false;
     let useSudoStdin = false;
 
@@ -1105,7 +1359,7 @@ async function provisionServer(input, hooks = {}) {
       [
         ...ctx.sshArgs,
         cfg.target,
-        "sh -c 'echo UID=$(id -u); echo SUDO_NP=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0)'",
+        "sh -c 'echo UID=$(id -u); echo SUDO_NP=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0); echo HAS_SYSTEMD=$(command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system && echo 1 || echo 0); CONT=none; if [ -f /.dockerenv ]; then CONT=docker; elif [ -f /run/.containerenv ]; then CONT=podman; elif grep -qiE \"microsoft|wsl\" /proc/version 2>/dev/null; then CONT=wsl; elif grep -qaE \"docker|kubepods|containerd|lxc|podman\" /proc/1/cgroup 2>/dev/null; then CONT=container; fi; echo CONTAINER=$CONT; echo LOCAL_IPS=$(hostname -I 2>/dev/null || ip -4 -o addr show scope global 2>/dev/null | awk \"{print \\$4}\" | cut -d/ -f1 | tr \"\\n\" \" \")'",
       ],
       {
         env: ctx.env,
@@ -1124,6 +1378,22 @@ async function provisionServer(input, hooks = {}) {
 
     const uid = Number((who.stdout.match(/UID=(\d+)/) || [])[1] ?? "1000");
     const sudoNp = /SUDO_NP=1/.test(who.stdout);
+    const hasSystemdMatch = who.stdout.match(/HAS_SYSTEMD=([01])/);
+    const detectedHasSystemd = hasSystemdMatch ? hasSystemdMatch[1] === "1" : true;
+    const detectedContainerRaw = ((who.stdout.match(/CONTAINER=([a-z]+)/i) || [])[1] || "none").toLowerCase();
+    const detectedContainerType = ["docker", "podman", "wsl", "container"].includes(detectedContainerRaw)
+      ? detectedContainerRaw
+      : "none";
+    const detectedLocalIps = parseLocalIps((who.stdout.match(/LOCAL_IPS=(.*)/) || [])[1] || "");
+    const targetIp = await targetIpPromise;
+    const netTopology = classifyNetworkTopology({
+      cfg,
+      targetHost: resolvedTarget.targetHost,
+      targetIp,
+      viaProxy: resolvedTarget.viaProxy,
+      localIps: detectedLocalIps,
+      containerType: detectedContainerType,
+    });
 
     if (uid === 0) {
       useSudo = false;
@@ -1159,7 +1429,10 @@ async function provisionServer(input, hooks = {}) {
 
     emit("download", 2, 25, "setup.agentSetup.progressDownload");
 
-    const cmd = buildInstallCommand(cfg, useSudo, useSudoStdin, hooks);
+    const cmd = buildInstallCommand(cfg, useSudo, useSudoStdin, hooks, {
+      intranet: netTopology.isIntranet,
+      advertiseHost: netTopology.advertiseHost,
+    });
     const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, cmd], {
       env: ctx.env,
       detached: ctx.detached,
@@ -1236,17 +1509,69 @@ async function provisionServer(input, hooks = {}) {
       });
     }
 
+    const serviceManager =
+      card.serviceManager === "supervisor" || card.serviceManager === "systemd"
+        ? card.serviceManager
+        : detectedHasSystemd
+          ? "systemd"
+          : "supervisor";
+    const containerType =
+      typeof card.containerType === "string" && card.containerType
+        ? card.containerType
+        : detectedContainerType;
+    const isIntranet =
+      typeof card.isIntranet === "boolean"
+        ? card.isIntranet
+        : card.tlsMode === "intranet-http" || netTopology.isIntranet;
+    const listenPort =
+      typeof card.listenPort === "number" && Number.isInteger(card.listenPort)
+        ? card.listenPort
+        : cfg.servicePort;
+    const listenHost =
+      typeof card.listenHost === "string" && card.listenHost
+        ? card.listenHost
+        : isIntranet
+          ? "0.0.0.0"
+          : "127.0.0.1";
+    const manageCommand =
+      typeof card.manageCommand === "string" && card.manageCommand
+        ? card.manageCommand
+        : serviceManager === "supervisor"
+          ? "/opt/anywhereai/bin/anywhereai-ctl status"
+          : "systemctl status anywhereai-core anywhereai-chief";
+    const logPath =
+      typeof card.logPath === "string" && card.logPath
+        ? card.logPath
+        : serviceManager === "supervisor"
+          ? "/var/log/anywhereai/core.log"
+          : "journalctl -u anywhereai-core -n 60";
+
+    const noticeSet = new Set(Array.isArray(card.notices) ? card.notices.map(String) : []);
+    if (serviceManager === "supervisor") {
+      noticeSet.add(containerType !== "none" ? "container_supervisor_mode" : "non_systemd_supervisor_mode");
+    }
+    if (isIntranet) {
+      noticeSet.add("intranet_direct_http_mode");
+    }
+
     emit("verify", 5, 95, "setup.agentSetup.progressVerify");
     const healthCheck = await verifyRemoteHealth(card.url, hooks.fetch);
     const isPlainHttpRemote =
       card.url.startsWith("http://") &&
       !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(card.url);
     if (!healthCheck.reachable && isPlainHttpRemote) {
-      const sshPortFlag = cfg.port && cfg.port !== 22 ? ` -p ${cfg.port}` : "";
-      healthCheck.tunnelCommand = `ssh -N -L 8787:127.0.0.1:8787${sshPortFlag} ${cfg.target}`;
-      healthCheck.tunnelUrl = "http://127.0.0.1:8787";
+      if (isIntranet) {
+        // Never suggest SSH -L port forwarding or VPN tunnels on corporate / private intranet hosts.
+        healthCheck.intranetPortBlocked = true;
+        noticeSet.add("intranet_port_blocked");
+      } else {
+        const sshPortFlag = cfg.port && cfg.port !== 22 ? ` -p ${cfg.port}` : "";
+        healthCheck.tunnelCommand = `ssh -N -L ${listenPort}:127.0.0.1:${listenPort}${sshPortFlag} ${cfg.target}`;
+        healthCheck.tunnelUrl = `http://127.0.0.1:${listenPort}`;
+      }
     }
 
+    const notices = [...noticeSet];
     emit("verify", 5, 100, "setup.agentSetup.progressDone");
     return {
       ok: true,
@@ -1257,6 +1582,14 @@ async function provisionServer(input, hooks = {}) {
       ...(typeof card.tlsMode === "string" && card.tlsMode ? { tlsMode: card.tlsMode } : {}),
       ...(typeof card.tlsWarning === "string" && card.tlsWarning ? { tlsWarning: card.tlsWarning } : {}),
       ...(typeof card.chiefInstalled === "boolean" ? { chiefInstalled: card.chiefInstalled } : {}),
+      serviceManager,
+      containerType,
+      isIntranet,
+      listenHost,
+      listenPort,
+      manageCommand,
+      logPath,
+      ...(notices.length ? { notices } : {}),
       dataDir: card.dataDir || "/var/lib/anywhereai/data",
       installRoot: card.installRoot || "/opt/anywhereai",
       healthCheck,
@@ -1269,6 +1602,9 @@ async function provisionServer(input, hooks = {}) {
 module.exports = {
   DEFAULT_SERVER_INSTALLER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
+  isIpv4,
+  isPrivateIpv4,
+  isPublicIpv4,
   scrubSecrets,
   inspectKeyContent,
   inspectLocalKeyFile,

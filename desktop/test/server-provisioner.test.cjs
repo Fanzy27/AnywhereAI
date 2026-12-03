@@ -520,3 +520,159 @@ test("Path 2 (already installed -> direct connect via code, manual URL+token, an
     (err) => err.message === "E_HTTPS_REQUIRED",
   );
 });
+
+test("Path 3 (non-systemd Docker container on corporate intranet -> auto-detect, 0 blockers, direct HTTP, zero SSH -L)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-container-intranet-"));
+  const fakeSsh = path.join(tmpDir, "fake-ssh.cjs");
+  const fakeKeyscan = path.join(tmpDir, "fake-keyscan.cjs");
+  const fakeKeygen = path.join(tmpDir, "fake-keygen.cjs");
+  const cmdLog = path.join(tmpDir, "cmds.jsonl");
+
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmpDir, ".ssh"), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, ".ssh", "config"), "Host corp-box\n  HostName devbox.internal.example\n  User devuser\n");
+
+  writeExecutableScript(fakeKeyscan, `#!${process.execPath}\nconsole.log("devbox.internal.example ssh-ed25519 AAAAC3Test");\n`);
+  writeExecutableScript(
+    fakeKeygen,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "-F") process.exit(1);
+console.log("256 SHA256:CorpContainerFp123456 devbox.internal.example (ED25519)");
+`,
+  );
+
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("-G")) {
+  console.log("hostname devbox.internal.example\\nport 22\\nuser devuser\\nproxyjump none");
+  process.exit(0);
+}
+const remoteCmd = args[args.length - 1] || "";
+fs.appendFileSync(${JSON.stringify(cmdLog)}, JSON.stringify({ remoteCmd }) + "\\n");
+
+if (remoteCmd.includes("AA_OS=")) {
+  console.log([
+    "AA_OS=Linux",
+    "AA_ARCH=x86_64",
+    "AA_DISTRO=TencentOS Server 3.2 (Final)",
+    "AA_MEM_MB=65536",
+    "AA_DISK_MB=34000",
+    "AA_USER=devuser",
+    "AA_UID=1000",
+    "AA_HAS_SYSTEMD=0",
+    "AA_CONTAINER=docker",
+    "AA_PID1=run",
+    "AA_HOSTNAME=devbox.internal.example",
+    "AA_LOCAL_IPS=10.20.30.40",
+    "AA_HAS_CURL=1",
+    "AA_HAS_TAR=1",
+    "AA_HAS_XZ=1",
+    "AA_HAS_SUDO=1",
+    "AA_SUDO_NOPASS=1",
+    "AA_INSTALLED=0",
+    "AA_HAS_SERVICE=0",
+    "AA_SERVICE_ACTIVE=inactive",
+    "AA_HAS_DATA=0",
+    "AA_HAS_CADDY=0",
+    "AA_HAS_CADDYFILE=0",
+    "AA_FW=none",
+    "AA_FW_ACTIVE=0",
+  ].join("\\n"));
+  process.exit(0);
+}
+
+if (remoteCmd.includes("SUDO_NP=")) {
+  console.log("UID=1000\\nSUDO_NP=1\\nHAS_SYSTEMD=0\\nCONTAINER=docker\\nLOCAL_IPS=10.20.30.40");
+  process.exit(0);
+}
+
+if (remoteCmd.includes("aa-install.sh")) {
+  console.log("[aa-progress:download] Downloading server installer...");
+  console.log("[aa-progress:install] starting anywhereai-core via lightweight supervisor...");
+  console.log(JSON.stringify({
+    ok: true,
+    url: "http://devbox.internal.example:8080",
+    deviceCode: "DEV-INTRANET-1",
+    clientCode: "CLI-INTRANET-2",
+    tlsMode: "intranet-http",
+    chiefInstalled: true,
+    serviceManager: "supervisor",
+    containerType: "docker",
+    isIntranet: true,
+    listenHost: "0.0.0.0",
+    listenPort: 8080,
+    manageCommand: "/opt/anywhereai/bin/anywhereai-ctl status",
+    logPath: "/var/log/anywhereai/core.log",
+    notices: ["container_supervisor_mode", "intranet_direct_http_mode"],
+    dataDir: "/var/lib/anywhereai/data",
+    installRoot: "/opt/anywhereai",
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+  );
+
+  const hooks = {
+    homeDir: tmpDir,
+    sshBin: fakeSsh,
+    keyscanBin: fakeKeyscan,
+    keygenBin: fakeKeygen,
+    dnsLookup: async () => "10.20.30.40",
+  };
+
+  // 1. Probe detects Docker container + corporate intranet with ZERO blockers
+  const probe = await probeServer(
+    { authMode: "alias", sshAlias: "corp-box", servicePort: 8080 },
+    hooks,
+  );
+  assert.deepEqual(probe.blockers, []);
+  assert.equal(probe.system.hasSystemd, false);
+  assert.equal(probe.system.serviceManager, "supervisor");
+  assert.equal(probe.system.isContainer, true);
+  assert.equal(probe.system.containerType, "docker");
+  assert.equal(probe.network.isIntranet, true);
+  assert.equal(probe.network.recommendedAccessMode, "intranet-http");
+  assert.deepEqual(probe.firewall.portsNeeded, [22, 8080]);
+  assert.ok(probe.warnings.includes("W_NO_SYSTEMD_CONTAINER"));
+  assert.ok(probe.warnings.includes("W_INTRANET_HOST"));
+  assert.ok(!probe.warnings.includes("W_NO_DOMAIN"));
+  assert.ok(probe.plannedActions.some((a) => a.id === "supervisor_service"));
+  assert.ok(!probe.plannedActions.some((a) => a.id === "systemd_service"));
+  assert.ok(probe.plannedActions.some((a) => a.id === "intranet_http" && a.target === "0.0.0.0:8080"));
+
+  // 2. Provision uses POSIX `set -eu`, passes --intranet --port 8080 --advertise-host, and NEVER emits ssh -N -L when blocked
+  const result = await provisionServer(
+    { authMode: "alias", sshAlias: "corp-box", servicePort: 8080, confirmed: true },
+    {
+      ...hooks,
+      fetch: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.serviceManager, "supervisor");
+  assert.equal(result.containerType, "docker");
+  assert.equal(result.isIntranet, true);
+  assert.equal(result.listenPort, 8080);
+  assert.equal(result.manageCommand, "/opt/anywhereai/bin/anywhereai-ctl status");
+  assert.equal(result.healthCheck.reachable, false);
+  assert.equal(result.healthCheck.intranetPortBlocked, true);
+  assert.equal(result.healthCheck.tunnelCommand, undefined, "Must NEVER suggest ssh -N -L on intranet host");
+  assert.ok(result.notices.includes("container_supervisor_mode"));
+  assert.ok(result.notices.includes("intranet_direct_http_mode"));
+  assert.ok(result.notices.includes("intranet_port_blocked"));
+
+  const recordedCmds = fs.readFileSync(cmdLog, "utf8").trim().split("\n").map((l) => JSON.parse(l).remoteCmd);
+  const installCmd = recordedCmds.find((c) => c.includes("aa-install.sh")) || "";
+  assert.ok(installCmd.startsWith("set -eu &&"), "Install command must be POSIX /bin/sh safe (no set -o pipefail)");
+  assert.ok(installCmd.includes("--intranet"));
+  assert.ok(installCmd.includes("--port 8080"));
+  assert.ok(installCmd.includes("--advertise-host 'devbox.internal.example'"));
+});

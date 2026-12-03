@@ -194,7 +194,7 @@ export default {
   "first.scenario.install.title": "I have a server, not installed yet",
   "first.scenario.install.badge": "Install for me",
   "first.scenario.install.sub": "Only have the desktop app? Give your server IP plus a password or SSH key and let the Agent or guided installer set it up.",
-  "first.scenario.install.prereq": "A Linux server (x86_64 or arm64 with systemd, curl, tar, and root or sudo access).",
+  "first.scenario.install.prereq": "A Linux server or container (x86_64 or arm64 with curl, tar, and root or sudo access; supports both systemd VMs and non-systemd containers, public or intranet).",
   "first.scenario.install.fields": "Server IP (or SSH alias), username, port (default 22), and SSH password or private key (file or pasted); domain is optional.",
   "first.scenario.install.wrong": "A read-only probe runs first and reports exact causes & next steps without touching the server; changes require your confirmation.",
   "first.scenario.connect.title": "Server is already installed",

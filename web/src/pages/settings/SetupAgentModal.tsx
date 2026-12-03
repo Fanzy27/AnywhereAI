@@ -55,6 +55,14 @@ type FeedItem =
       deepLink?: string
       tlsMode?: string
       chiefSynced?: boolean
+      serviceManager?: 'systemd' | 'supervisor'
+      containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+      isIntranet?: boolean
+      listenHost?: string
+      listenPort?: number
+      manageCommand?: string
+      logPath?: string
+      notices?: string[]
     }
   | { id: string; kind: 'error'; text: string }
 
@@ -211,6 +219,39 @@ function ConnectedCardInline({
       </div>
       <code className="bs-url-code">{item.url}</code>
 
+      {(item.serviceManager === 'supervisor' || item.isIntranet || (item.notices && item.notices.length > 0)) && (
+        <div className="server-probe-alert is-warn" role="note">
+          <strong>{t('serverSetup.postNoticeTitle')}</strong>
+          <ul>
+            {(item.notices && item.notices.length > 0
+              ? item.notices
+              : [
+                  ...(item.serviceManager === 'supervisor'
+                    ? [item.containerType && item.containerType !== 'none' ? 'container_supervisor_mode' : 'non_systemd_supervisor_mode']
+                    : []),
+                  ...(item.isIntranet ? ['intranet_direct_http_mode'] : []),
+                ]
+            ).map((notice) => (
+              <li key={notice}>
+                {t(`serverSetup.postNotice.${notice}`, {
+                  container: item.containerType || 'container',
+                  host: item.listenHost || '0.0.0.0',
+                  port: String(item.listenPort ?? 8787),
+                  url: item.url,
+                  cmd: item.manageCommand || '/opt/anywhereai/bin/anywhereai-ctl status',
+                  log: item.logPath || '/var/log/anywhereai/core.log',
+                })}
+              </li>
+            ))}
+          </ul>
+          {item.manageCommand && (
+            <div className="settings-hint">
+              {t('serverSetup.manageCmdLabel')}：<code>{item.manageCommand}</code>
+            </div>
+          )}
+        </div>
+      )}
+
       {mobilePayload && (
         <div className="bs-qr-row">
           {qrUrl && <img src={qrUrl} alt={t('live.pair.qr')} className="bs-qr-img" width={132} height={132} />}
@@ -324,6 +365,14 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
           deepLink: evt.deepLink,
           tlsMode: evt.tlsMode,
           chiefSynced: evt.chiefSynced,
+          serviceManager: evt.serviceManager,
+          containerType: evt.containerType,
+          isIntranet: evt.isIntranet,
+          listenHost: evt.listenHost,
+          listenPort: evt.listenPort,
+          manageCommand: evt.manageCommand,
+          logPath: evt.logPath,
+          notices: evt.notices,
         }])
         if (evt.hub) {
           void onConnected?.(evt.hub, evt.mode)

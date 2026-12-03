@@ -194,7 +194,7 @@ export default {
   "first.scenario.install.title": "我有服务器，还没装服务端",
   "first.scenario.install.badge": "帮我装",
   "first.scenario.install.sub": "只装了桌面端也没关系，给服务器 IP 和密码/密钥，让 Agent 或引导直接帮你装好并连上。",
-  "first.scenario.install.prereq": "一台 Linux 服务器（Ubuntu/Debian/CentOS 等 x86_64/arm64，systemd + curl + tar，root 或 sudo 权限）。",
+  "first.scenario.install.prereq": "一台 Linux 服务器或容器（Ubuntu/Debian/TencentOS/CentOS 等 x86_64/arm64，具备 curl + tar 与 root/sudo 权限；兼容有/无 systemd 及公网/内网环境）。",
   "first.scenario.install.fields": "服务器 IP（或 SSH 别名）、用户名、端口（默认 22），以及 SSH 密码或私钥（文件/粘贴均可）；域名可选。",
   "first.scenario.install.wrong": "先执行只读探测，填错只会提示具体原因和下一步建议，不会改动服务器；改动前会列清清单等你确认。",
   "first.scenario.connect.title": "我有服务器，已经装好了",

@@ -106,6 +106,10 @@ export interface ManagedServerInfo {
   keyPath?: string
   domain?: string
   tlsMode?: string
+  serviceManager?: 'systemd' | 'supervisor'
+  containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+  isIntranet?: boolean
+  listenPort?: number
   url?: string
   updatedAt?: number
 }
@@ -117,7 +121,26 @@ export type BootstrapAgentEvent =
   | { sessionId: string; type: 'tool_done'; tool: string; ok: boolean; summary?: string; error?: string }
   | { sessionId: string; type: 'secret_card'; requestId: string; hostLabel: string; user: string; fields: ('password' | 'sudoPassword' | 'passphrase' | 'keyPaste')[]; reason?: string }
   | { sessionId: string; type: 'confirm_card'; requestId: string; target: string; tlsSummary: string; actions: string[]; warnings?: string[] }
-  | { sessionId: string; type: 'connected_card'; mode: 'remote' | 'local'; url: string; hub?: HubConfig; deviceId?: string; clientCode?: string; deepLink?: string; tlsMode?: string; chiefSynced?: boolean }
+  | {
+      sessionId: string
+      type: 'connected_card'
+      mode: 'remote' | 'local'
+      url: string
+      hub?: HubConfig
+      deviceId?: string
+      clientCode?: string
+      deepLink?: string
+      tlsMode?: string
+      chiefSynced?: boolean
+      serviceManager?: 'systemd' | 'supervisor'
+      containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+      isIntranet?: boolean
+      listenHost?: string
+      listenPort?: number
+      manageCommand?: string
+      logPath?: string
+      notices?: string[]
+    }
   | { sessionId: string; type: 'error'; message: string }
 export interface GatewayModelEntry { id: string; name?: string }
 export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
@@ -137,12 +160,16 @@ export interface ServerSshAuthInput {
   publicUrl?: string
   mirror?: string
   noTls?: boolean
+  lan?: boolean
+  intranet?: boolean
+  servicePort?: number
+  advertiseHost?: string
   installerUrl?: string
   bundleUrl?: string
   confirmed?: boolean
 }
 export interface ServerPlannedAction {
-  id: 'install_runtime' | 'systemd_service' | 'data_dir' | 'install_caddy' | 'edit_caddyfile'
+  id: 'install_runtime' | 'systemd_service' | 'supervisor_service' | 'data_dir' | 'install_caddy' | 'edit_caddyfile' | 'intranet_http'
   severity: 'install' | 'modify' | 'destructive'
   target: string
   params?: Record<string, unknown>
@@ -170,9 +197,25 @@ export interface ServerProbeResult {
     memMb: number
     diskFreeMb: number
     hasSystemd: boolean
+    serviceManager?: 'systemd' | 'supervisor'
+    containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+    isContainer?: boolean
+    pid1?: string
     hasCurl: boolean
     hasTar: boolean
     hasXz: boolean
+  }
+  network?: {
+    isIntranet: boolean
+    detectedIntranet: boolean
+    targetHost: string
+    targetIp?: string
+    localIps: string[]
+    hostname?: string
+    viaProxy: boolean
+    recommendedAccessMode: 'domain-https' | 'public-ip-https' | 'intranet-http' | 'tunnel'
+    listenPort: number
+    advertiseHost?: string
   }
   access: {
     user: string
@@ -213,6 +256,14 @@ export interface ServerProvisionResult {
   tlsMode?: string
   tlsWarning?: string
   chiefInstalled?: boolean
+  serviceManager?: 'systemd' | 'supervisor'
+  containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
+  isIntranet?: boolean
+  listenHost?: string
+  listenPort?: number
+  manageCommand?: string
+  logPath?: string
+  notices?: string[]
   dataDir?: string
   installRoot?: string
   healthCheck?: {
@@ -222,6 +273,7 @@ export interface ServerProvisionResult {
     latencyMs?: number
     status?: number
     reason?: string
+    intranetPortBlocked?: boolean
     tunnelCommand?: string
     tunnelUrl?: string
   }
