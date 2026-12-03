@@ -88,16 +88,143 @@ const isRealDate = (s: string) => {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
 }
 
-export interface Frontmatter { fields: Record<string, string>; lineOf: Record<string, number>; end: number }
+export interface FrontmatterDuplicate { key: string; line: number; first: number; value: string }
+export interface FrontmatterSyntaxError { line: number; detail: string }
+export interface Frontmatter {
+  fields: Record<string, string>
+  lineOf: Record<string, number>
+  end: number
+  byteLength?: number
+  duplicates?: FrontmatterDuplicate[]
+  syntaxErrors?: FrontmatterSyntaxError[]
+}
+
+const stripCr = (line: string) => (line.endsWith('\r') ? line.slice(0, -1) : line)
+
+function utf8Len(s: string): number {
+  let bytes = 0
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.charCodeAt(i)
+    if (cp < 0x80) bytes += 1
+    else if (cp < 0x800) bytes += 2
+    else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) { bytes += 4; i++ }
+    else bytes += 3
+  }
+  return bytes
+}
+
+function checkQuotedScalar(val: string): string | null {
+  if (!val) return null
+  const q = val[0]
+  if (q !== '"' && q !== "'") return null
+  let i = 1
+  if (q === '"') {
+    while (i < val.length) {
+      if (val[i] === '\\') { i += 2; continue }
+      if (val[i] === '"') {
+        const rest = val.slice(i + 1).trim()
+        if (rest && !rest.startsWith('#')) return 'unexpected trailing characters after double-quoted scalar'
+        return null
+      }
+      i++
+    }
+    return 'unclosed double-quoted string'
+  }
+  while (i < val.length) {
+    if (val[i] === "'" && val[i + 1] === "'") { i += 2; continue }
+    if (val[i] === "'") {
+      const rest = val.slice(i + 1).trim()
+      if (rest && !rest.startsWith('#')) return 'unexpected trailing characters after single-quoted scalar'
+      return null
+    }
+    i++
+  }
+  return 'unclosed single-quoted string'
+}
+
+function stripUnquotedComment(raw: string): string {
+  let inSingle = false
+  let inDouble = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (inDouble) {
+      if (ch === '\\') { i++; continue }
+      if (ch === '"') inDouble = false
+      continue
+    }
+    if (inSingle) {
+      if (ch === "'" && raw[i + 1] === "'") { i++; continue }
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (ch === '"') { inDouble = true; continue }
+    if (ch === "'") { inSingle = true; continue }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) return raw.slice(0, i).trim()
+  }
+  return raw.trim()
+}
+
+function unquoteFmVal(raw: string | undefined): string {
+  if (!raw) return ''
+  const v = stripUnquotedComment(raw)
+  if (v.length >= 2 && v[0] === '"' && v.endsWith('"')) {
+    return v.slice(1, -1).replace(/\\(["\\])/g, '$1').trim()
+  }
+  if (v.length >= 2 && v[0] === "'" && v.endsWith("'")) {
+    return v.slice(1, -1).replace(/''/g, "'").trim()
+  }
+  return v
+}
+
 /** end = index (0-based) of the closing `---` line, or -1 when there is no frontmatter / it is unclosed. */
 export function parseFrontmatter(body: string): Frontmatter | { unclosed: true } | null {
-  const lines = body.split('\n')
-  if (lines[0]?.trim() !== '---') return null
+  const lines = body.split('\n').map(stripCr)
+  const firstLine = (lines[0] ?? '').replace(/^\uFEFF/, '')
+  if (firstLine.trim() !== '---') return null
   const fields: Record<string, string> = {}, lineOf: Record<string, number> = {}
+  const duplicates: FrontmatterDuplicate[] = []
+  const syntaxErrors: FrontmatterSyntaxError[] = []
+  let byteLength = 0
+  let lastKey: string | null = null
+  let lastKeyAllowsSeq = false
   for (let i = 1; i < lines.length; i++) {
-    if (lines[i].trim() === '---') return { fields, lineOf, end: i }
-    const m = lines[i].match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/)
-    if (m) { fields[m[1]] = m[2].trim(); lineOf[m[1]] = i + 1 }
+    const line = lines[i]!
+    if (line.trim() === '---') {
+      return {
+        fields,
+        lineOf,
+        end: i,
+        byteLength,
+        ...(duplicates.length ? { duplicates } : {}),
+        ...(syntaxErrors.length ? { syntaxErrors } : {}),
+      }
+    }
+    byteLength += utf8Len(line) + 1
+    if (line.trim() === '' || /^\s*#/.test(line)) continue
+    if (/^[ \t]+\S/.test(line)) {
+      if (lastKey === null) syntaxErrors.push({ line: i + 1, detail: 'unexpected indentation before any frontmatter key' })
+      continue
+    }
+    if (/^-(?:\s+.*)?$/.test(line)) {
+      if (!lastKeyAllowsSeq) syntaxErrors.push({ line: i + 1, detail: 'unexpected list item at top level of frontmatter' })
+      continue
+    }
+    const m = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/)
+    if (m) {
+      const key = m[1]!, val = m[2]!.trim()
+      lastKey = key
+      lastKeyAllowsSeq = val === '' || /^[|>][-+]?\d*$/.test(val)
+      const qErr = checkQuotedScalar(val)
+      if (qErr) syntaxErrors.push({ line: i + 1, detail: qErr })
+      if (Object.hasOwn(fields, key)) {
+        duplicates.push({ key, line: i + 1, first: lineOf[key]!, value: val })
+      } else {
+        fields[key] = val
+        lineOf[key] = i + 1
+      }
+    } else {
+      syntaxErrors.push({ line: i + 1, detail: `invalid frontmatter line "${line.trim().slice(0, 60)}"` })
+    }
   }
   return { unclosed: true }
 }
@@ -109,7 +236,7 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
   if (write?.path && isHtmlDocPath(write.path)) {
     return out
   }
-  const lines = body.split('\n')
+  const lines = body.split('\n').map(stripCr)
   const fm = parseFrontmatter(body)
   let bodyStart = 0
 
@@ -131,8 +258,9 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     })
   } else {
     bodyStart = fm.end + 1
+    const fmType = unquoteFmVal(fm.fields.type)
     for (const k of REQUIRED_KEYS) {
-      if (!fm.fields[k]) {
+      if (!unquoteFmVal(fm.fields[k])) {
         out.push({
           code: 'E_FM_REQUIRED',
           line: fm.lineOf[k] ?? 1,
@@ -144,21 +272,21 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
         })
       }
     }
-    if (fm.fields.type && !KNOWN_TYPES.includes(fm.fields.type)) {
+    if (fmType && !KNOWN_TYPES.includes(fmType)) {
       out.push({
         code: 'E_FM_TYPE',
         line: fm.lineOf.type,
-        params: { value: fm.fields.type, list: KNOWN_TYPES.join(', ') },
+        params: { value: fmType, list: KNOWN_TYPES.join(', ') },
         expected: `one of: ${KNOWN_TYPES.join(', ')}`,
-        fix: `change \`type: ${fm.fields.type}\` to a valid document type (${KNOWN_TYPES.join(', ')})`,
+        fix: `change \`type: ${fmType}\` to a valid document type (${KNOWN_TYPES.join(', ')})`,
       })
     }
-    if (fm.fields.type === 'workbench') out.push(...validateWorkbench(body))
-    if (fm.fields.type === 'nav') out.push(...validateNav(body, { hasDir: write?.hasDir }))
-    if (fm.fields.type === 'project-config') out.push(...validateProjectConfigDoc(body))
-    if (fm.fields.type === 'bot-org') out.push(...validateBotOrgDoc(body))
+    if (fmType === 'workbench') out.push(...validateWorkbench(body))
+    if (fmType === 'nav') out.push(...validateNav(body, { hasDir: write?.hasDir }))
+    if (fmType === 'project-config') out.push(...validateProjectConfigDoc(body))
+    if (fmType === 'bot-org') out.push(...validateBotOrgDoc(body))
     for (const k of DATE_KEYS) {
-      const v = fm.fields[k]
+      const v = unquoteFmVal(fm.fields[k])
       if (v && !isRealDate(v)) {
         out.push({
           code: 'E_DATE_FORMAT',
@@ -169,20 +297,41 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
         })
       }
     }
+    // Also validate duplicate occurrences of DATE_KEYS and type so a later valid key cannot hide an earlier/later invalid one.
+    for (const d of fm.duplicates ?? []) {
+      const dv = unquoteFmVal(d.value)
+      if (DATE_KEYS.includes(d.key) && dv && !isRealDate(dv)) {
+        out.push({
+          code: 'E_DATE_FORMAT',
+          line: d.line,
+          params: { where: d.key, value: dv },
+          expected: `${d.key}: real calendar date in YYYY-MM-DD format (e.g. 2026-11-27)`,
+          fix: `replace \`${d.key}: ${dv}\` with a real YYYY-MM-DD date`,
+        })
+      } else if (d.key === 'type' && dv && !KNOWN_TYPES.includes(dv)) {
+        out.push({
+          code: 'E_FM_TYPE',
+          line: d.line,
+          params: { value: dv, list: KNOWN_TYPES.join(', ') },
+          expected: `one of: ${KNOWN_TYPES.join(', ')}`,
+          fix: `change \`type: ${dv}\` to a valid document type (${KNOWN_TYPES.join(', ')})`,
+        })
+      }
+    }
   }
 
   // body scan
-  let fence: { line: number; lang: string; len: number } | null = null
+  let fence: { line: number; lang: string; len: number; char: '`' | '~' } | null = null
   const headings: { text: string; line: number }[] = []
   for (let i = bodyStart; i < lines.length; i++) {
     const raw = lines[i], ln = i + 1
-    if (fence) { if (fenceClose(raw, fence.len)) fence = null; continue }
+    if (fence) { if (fenceClose(raw, fence.len, fence.char)) fence = null; continue }
     const fo = fenceOpen(raw)
     if (fo) {
-      fence = { line: ln, lang: fo.info, len: fo.len }
+      fence = { line: ln, lang: fo.info, len: fo.len, char: fo.char }
       if (fence.lang === 'query') {
         const first = (lines[i + 1] ?? '').trim().split(/\s+/)[0]
-        if (first && first !== 'tasks' && !first.startsWith('```')) {
+        if (first && first !== 'tasks' && !fenceClose(lines[i + 1] ?? '', fence.len, fence.char)) {
           out.push({
             code: 'E_QUERY_VERB',
             line: ln + 1,
@@ -241,16 +390,16 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
       line: fence.line,
       params: {},
       expected: `a closing code fence matching line ${fence.line}`,
-      fix: `add \`${'`'.repeat(fence.len)}\` on its own line to close the code fence opened on line ${fence.line}`,
+      fix: `add \`${fence.char.repeat(fence.len)}\` on its own line to close the code fence opened on line ${fence.line}`,
     })
   }
 
   // Markdown-native todos / calendar events (lib/mdTodos.ts, lib/mdEvents.ts): machine comments, @prio, ids, event grammar
-  const docType = fm && !('unclosed' in fm) ? fm.fields.type : undefined
+  const docType = fm && !('unclosed' in fm) ? unquoteFmVal(fm.fields.type) : undefined
   for (const i of [...validateTodos(body), ...validateEvents(body, docType === 'calendar')]) out.push({ code: i.code, line: i.line, params: i.params, expected: i.expected, fix: i.fix })
 
   // fixed sections
-  const type = fm && !('unclosed' in fm) ? fm.fields.type : undefined
+  const type = docType
   const required = type ? FIXED_SECTIONS[type] : undefined
   if (required) {
     const allReqSummary = required.map((v) => `## ${v[0]} / ## ${v[1]}`).join(', ')
@@ -271,12 +420,6 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     })
   }
   return out.sort((a, b) => a.line - b.line)
-}
-
-function unquoteFmVal(raw: string | undefined): string {
-  if (!raw) return ''
-  const v = raw.replace(/\s+#.*$/, '').trim()
-  return v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'"))) ? v.slice(1, -1).trim() : v
 }
 
 /**

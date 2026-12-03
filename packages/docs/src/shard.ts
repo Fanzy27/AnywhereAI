@@ -55,8 +55,10 @@ export function parseShardPath(path: string): ShardInfo | null {
   }
   m = /^(\d{4})-W(\d{2})$/.exec(name)
   if (m) {
-    const year = +m[1], week = +m[2], expected = `${JOURNAL_DIR}/${year}/${name}`
-    return { kind: 'week', year, week, ok: path === expected && week >= 1 && week <= weeksInYear(year), expected, legacy: segs.length === 1 }
+    const year = +m[1], week = +m[2], maxW = weeksInYear(year)
+    const validWeek = week >= 1 && week <= maxW
+    const expected = validWeek ? `${JOURNAL_DIR}/${year}/${name}` : `${JOURNAL_DIR}/${year}/${year}-W01..W${p2(maxW)}`
+    return { kind: 'week', year, week, ok: path === expected && validWeek, expected, legacy: segs.length === 1 }
   }
   m = /^(\d{4})-(\d{2})$/.exec(name)
   if (m && +m[2] >= 1 && +m[2] <= 12) {
@@ -72,7 +74,9 @@ export function parseShardPath(path: string): ShardInfo | null {
  */
 export function legacyJournalRedirect(path: string): string | undefined {
   const info = parseShardPath(path)
-  return info?.legacy && info.expected !== path ? info.expected : undefined
+  if (!info?.legacy || info.expected === path) return undefined
+  if (info.kind === 'week' && (info.week === undefined || info.week < 1 || info.week > weeksInYear(info.year))) return undefined
+  return info.expected
 }
 /** Resolve a link target through the legacy redirect and an optional `redirect` table (old path → new path, written by doc_move). One hop each, no cycles. */
 export function redirectPath(path: string, table?: Readonly<Record<string, string>>): string {

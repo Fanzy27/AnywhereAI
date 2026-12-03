@@ -15,6 +15,7 @@ import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../.
 import { useLiveMode } from '../../lib/api/hub'
 import { fetchReportWorkers, openWorkerDrawer, type ReportKind, type ReportWorkerSummary } from '../../lib/api/reports'
 import { validate, type Issue } from './validate'
+import { isFenceClose, parseFenceOpen } from './liveEdit'
 import { extractHtmlHeadings, isHtmlDocPath } from './docMedia'
 
 /* ---------- shared helpers ---------- */
@@ -508,15 +509,15 @@ export function extractHeadings(body: string, path?: string): OutlineHeading[] {
     if (i < lines.length) i++
   }
   const out: OutlineHeading[] = []
-  let fence: number | null = null
+  let fence: { ch: '`' | '~'; len: number } | null = null
   for (; i < lines.length; i++) {
     const line = lines[i]!
-    const fm = /^\s*(`{3,})/.exec(line)
     if (fence !== null) {
-      if (fm && fm[1]!.length >= fence && line.trim() === fm[1]) fence = null
+      if (isFenceClose(line, fence.ch, fence.len)) fence = null
       continue
     }
-    if (fm) { fence = fm[1]!.length; continue }
+    const fo = parseFenceOpen(line)
+    if (fo) { fence = { ch: fo.ch, len: fo.len }; continue }
     const hm = /^(#{2,4})\s+(.+?)\s*#*$/.exec(line)
     if (!hm) continue
     const text = hm[2]!

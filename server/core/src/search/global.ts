@@ -5,7 +5,7 @@
  * `sealed/`, `agent_access='none'`, and `privacy !== 'normal'` isolation invariants.
  */
 import { z } from 'zod'
-import { parseEvents, parseTodos } from '@anywhereai/docs'
+import { extractHtmlTitle, isHtmlDocPath, parseEvents, parseFrontmatter, parseTodos, scanLines } from '@anywhereai/docs'
 import { ProtocolError, type SessionState, type TaskState } from '@anywhereai/protocol'
 import type { SourceHealthState } from '../sources/types.ts'
 import { SourcesService } from '../sources/service.ts'
@@ -150,22 +150,37 @@ function parseRequestedTypes(raw: string | undefined): Set<GlobalSearchType> {
   return out.size > 0 ? out : new Set(GLOBAL_SEARCH_TYPES)
 }
 
+function frontmatterFieldsOf(body: string): Record<string, string> {
+  const fm = parseFrontmatter(body)
+  return fm && !('unclosed' in fm) ? fm.fields : {}
+}
+
 function docTitleOf(path: string, body: string): string {
-  const h1 = /^#\s+(.+?)\s*$/m.exec(body)?.[1]?.trim()
-  if (h1) return h1
-  const fmTitle = /^---\r?\n[\s\S]*?^title:\s*(.+?)\s*$/m.exec(body)?.[1]?.trim()
+  if (isHtmlDocPath(path)) {
+    return extractHtmlTitle(body, path)
+  }
+  for (const l of scanLines(body)) {
+    if (l.inFront || l.inFence) continue
+    const h1 = /^#\s+(.+?)\s*$/.exec(l.raw)?.[1]?.trim()
+    if (h1) return h1
+  }
+  const fmTitle = frontmatterFieldsOf(body).title?.trim()
   if (fmTitle) return fmTitle.replace(/^["']|["']$/g, '')
   return path.split('/').pop() ?? path
 }
 
-function docTypeOf(body: string): string {
-  return /^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m.exec(body)?.[1] ?? 'note'
+function docTypeOf(path: string, body: string): string {
+  if (isHtmlDocPath(path)) return 'html'
+  const t = frontmatterFieldsOf(body).type?.trim()
+  return t && /^[\w-]+$/.test(t) ? t : 'note'
 }
 
+const isSealedPath = (p: string): boolean => /^sealed(\/|$)/i.test(p)
+
 function docZoneOf(path: string, body: string): 'open' | 'personal' | 'system' | 'sealed' {
-  if (path === 'sealed' || path.startsWith('sealed/')) return 'sealed'
+  if (isSealedPath(path)) return 'sealed'
   if (path === 'system' || path.startsWith('system/') || path === 'AGENTS.md') return 'system'
-  const fmZone = /^---\r?\n[\s\S]*?^zone:\s*(open|personal|system|sealed)\b/m.exec(body)?.[1]
+  const fmZone = frontmatterFieldsOf(body).zone?.trim()
   if (fmZone === 'sealed' || fmZone === 'personal' || fmZone === 'system' || fmZone === 'open') return fmZone
   return 'open'
 }
@@ -220,12 +235,12 @@ export async function runGlobalSearch(
     docs = res.hits.map((h) => {
       const meta = metaMap.get(h.path)
       const body = meta?.body ?? ''
-      const isSealed = h.path === 'sealed' || h.path.startsWith('sealed/') || meta?.agent_access === 'none'
       const zone = docZoneOf(h.path, body)
+      const isSealed = zone === 'sealed' || isSealedPath(h.path) || meta?.agent_access === 'none'
       return {
         path: h.path,
         title: docTitleOf(h.path, body),
-        type: docTypeOf(body),
+        type: docTypeOf(h.path, body),
         zone,
         revision: h.revision,
         lang: h.lang,
@@ -419,8 +434,8 @@ export async function runGlobalSearch(
       await deps.hub.db.query<{ path: string; body: string }>(
         `SELECT path, body
            FROM documents
-          WHERE path NOT LIKE 'sealed/%'
-            AND path <> 'sealed'
+          WHERE LOWER(path) NOT LIKE 'sealed/%'
+            AND LOWER(path) <> 'sealed'
             AND agent_access <> 'none'
             AND (body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%')
             AND (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\')
@@ -462,8 +477,8 @@ export async function runGlobalSearch(
       await deps.hub.db.query<{ path: string; body: string }>(
         `SELECT path, body
            FROM documents
-          WHERE path NOT LIKE 'sealed/%'
-            AND path <> 'sealed'
+          WHERE LOWER(path) NOT LIKE 'sealed/%'
+            AND LOWER(path) <> 'sealed'
             AND agent_access <> 'none'
             AND (path LIKE 'calendar/%' OR body LIKE '%<!-- event:%')
             AND (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\')

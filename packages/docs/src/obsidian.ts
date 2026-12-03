@@ -101,8 +101,19 @@ export interface ObsidianImportPlan {
   }
 }
 
-const IGNORED_SEGMENTS = new Set(['.obsidian', '.trash', '.git', 'node_modules'])
+const IGNORED_SEGMENTS = new Set(['.obsidian', '.trash', '.git', 'node_modules', '__MACOSX'])
+const IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
+const SEALED_DIR_RE = /^(_?private|sealed)$/i
 const DATE_KEYS = new Set(['created', 'updated', 'date', 'due', 'deadline'])
+
+function isUnsafeRawPath(raw: string): boolean {
+  if (!raw || raw.includes('\0')) return true
+  if (raw.startsWith('/') || raw.startsWith('\\')) return true
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return true
+  const segs = raw.replace(/\\/g, '/').split('/')
+  if (segs.some((s) => s === '..')) return true
+  return false
+}
 
 function normSep(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '')
@@ -113,7 +124,7 @@ function isIgnoredPath(rel: string): boolean {
   const segs = rel.split('/')
   if (segs.some((s) => s === '' || s === '.' || s === '..' || s.startsWith('.') || IGNORED_SEGMENTS.has(s))) return true
   const last = segs[segs.length - 1] ?? ''
-  if (/\.tmp$/i.test(last) || last.startsWith('~$')) return true
+  if (IGNORED_FILES.has(last) || /\.tmp$/i.test(last) || last.startsWith('~$')) return true
   return false
 }
 
@@ -127,6 +138,44 @@ function sanitizeSegment(seg: string): string {
   return s || 'untitled'
 }
 
+function trimSegToLen(seg: string, maxLen: number): string {
+  if (maxLen <= 0) return ''
+  if (seg.length <= maxLen) return seg
+  const cut = seg.slice(0, maxLen).replace(/^\.+|\.+$/g, '').trim()
+  return cut || 'u'
+}
+
+/** Shrink directory segments so `segs.join('/').length <= maxDirLen` while keeping root category segments intact when possible. */
+function fitDirSegments(dirSegs: string[], maxDirLen: number): string[] {
+  if (dirSegs.length === 0 || maxDirLen <= 0) return []
+  const segs = [...dirSegs]
+  while (segs.length > 0 && segs.length * 2 - 1 > maxDirLen) {
+    segs.pop()
+  }
+  if (segs.length === 0) return []
+  let total = segs.reduce((n, s) => n + s.length, 0) + (segs.length - 1)
+  while (total > maxDirLen) {
+    let targetIdx = -1
+    let maxLen = 1
+    for (let i = segs.length - 1; i >= 1; i--) {
+      if (segs[i]!.length > maxLen) {
+        maxLen = segs[i]!.length
+        targetIdx = i
+      }
+    }
+    if (targetIdx < 0) {
+      if (segs[0]!.length > 1) targetIdx = 0
+      else break
+    }
+    const excess = total - maxDirLen
+    const curLen = segs[targetIdx]!.length
+    const nextLen = Math.max(1, curLen - excess)
+    segs[targetIdx] = trimSegToLen(segs[targetIdx]!, nextLen)
+    total = segs.reduce((n, s) => n + s.length, 0) + (segs.length - 1)
+  }
+  return segs
+}
+
 export function sanitizeVaultPath(raw: string): string {
   const parts = raw.split('/').map(sanitizeSegment).filter(Boolean)
   if (parts.length === 0) return 'knowledge/untitled'
@@ -138,12 +187,45 @@ export function sanitizeVaultPath(raw: string): string {
   }
   let joined = segs.join('/')
   if (joined.length > MAX_PATH_LEN) {
-    const dir = segs.slice(0, -1).join('/')
+    const dirSegs = segs.slice(0, -1)
     const base = segs[segs.length - 1]!
-    const room = Math.max(8, MAX_PATH_LEN - (dir ? dir.length + 1 : 0))
-    joined = (dir ? dir + '/' : '') + base.slice(0, room).trim()
+    if (dirSegs.length === 0) {
+      joined = trimSegToLen(base, MAX_PATH_LEN)
+    } else {
+      const minLeaf = Math.min(Math.max(1, base.length), 8)
+      const fittedDir = fitDirSegments(dirSegs, MAX_PATH_LEN - 1 - minLeaf)
+      const dir = fittedDir.join('/')
+      const room = Math.max(1, MAX_PATH_LEN - (dir ? dir.length + 1 : 0))
+      joined = (dir ? dir + '/' : '') + trimSegToLen(base, room)
+    }
   }
   return joined
+}
+
+/** Append a collision suffix (e.g. `-2`, `-imported-3`) while ALWAYS preserving the suffix strictly within `MAX_PATH_LEN`. */
+export function appendVaultPathSuffix(basePath: string, suffix: string): string {
+  const cleanBase = sanitizeVaultPath(basePath)
+  let cleanSuffix = sanitizeSegment(suffix)
+  if (cleanSuffix.length >= MAX_PATH_LEN) {
+    cleanSuffix = cleanSuffix.slice(cleanSuffix.length - (MAX_PATH_LEN - 1)).replace(/^\.+|\.+$/g, '').trim() || '2'
+  }
+  const parts = cleanBase.split('/')
+  const dirSegs = parts.slice(0, -1)
+  const leaf = parts[parts.length - 1] ?? 'untitled'
+  const maxPrefixBudget = MAX_PATH_LEN - cleanSuffix.length
+  if (dirSegs.length === 0) {
+    return trimSegToLen(leaf, Math.max(1, maxPrefixBudget)) + cleanSuffix
+  }
+  const rawDirLen = dirSegs.join('/').length
+  const desiredLeafRoom = Math.min(Math.max(1, leaf.length), 8, Math.max(1, maxPrefixBudget - 2))
+  const fittedDir = rawDirLen + 1 + 1 + cleanSuffix.length <= MAX_PATH_LEN
+    ? dirSegs
+    : fitDirSegments(dirSegs, maxPrefixBudget - 1 - desiredLeafRoom)
+  const dir = fittedDir.join('/')
+  const dirLen = dir ? dir.length + 1 : 0
+  const leafRoom = Math.max(1, MAX_PATH_LEN - dirLen - cleanSuffix.length)
+  const trimmedLeaf = trimSegToLen(leaf, leafRoom)
+  return (dir ? `${dir}/` : '') + trimmedLeaf + cleanSuffix
 }
 
 interface ParsedObsidianFm {
@@ -265,15 +347,19 @@ function inferMdRoute(
   const fmType = KNOWN_TYPES.includes(fm.fields.type ?? '') ? fm.fields.type! : undefined
   const fmDate = normalizeDateCandidate(fm.fields.created) ?? normalizeDateCandidate(fm.fields.date)
 
+  const hasSealedDir =
+    SEALED_DIR_RE.test(top) ||
+    rawSegs.slice(0, -1).some((s) => SEALED_DIR_RE.test(s))
+
   const isSealedInput =
-    /^(_?private|sealed)$/i.test(top) ||
+    hasSealedDir ||
     fm.fields.zone === 'sealed' ||
     fm.fields.privacy === 'sealed' ||
     override?.zone === 'sealed'
 
   if (override?.targetPath) {
     const cleaned = sanitizeVaultPath(override.targetPath.replace(/\.md$/i, ''))
-    const sealed = isSealedInput || cleaned.startsWith('sealed/')
+    const sealed = isSealedInput || cleaned === 'sealed' || cleaned.startsWith('sealed/')
     const finalPath = sealed && !cleaned.startsWith('sealed/') ? sanitizeVaultPath(`sealed/${cleaned}`) : cleaned
     const mappedType = override.mappedType ?? override.type ?? fmType ?? 'note'
     return {
@@ -287,7 +373,9 @@ function inferMdRoute(
   }
 
   if (isSealedInput) {
-    const subSegs = /^(_?private|sealed)$/i.test(top) ? rest : rawSegs
+    const dirSegs = rawSegs.slice(0, -1).filter((s) => !SEALED_DIR_RE.test(s))
+    const leafSeg = rawSegs.length > 1 || !SEALED_DIR_RE.test(top) ? base : sanitizeSegment(base)
+    const subSegs = [...dirSegs, leafSeg].filter(Boolean)
     const cleanSub = subSegs.length > 0 ? subSegs.map(sanitizeSegment).join('/') : sanitizeSegment(base)
     const targetPath = sanitizeVaultPath(`sealed/${cleanSub}`)
     const mappedType = override?.mappedType ?? override?.type ?? fmType ?? 'note'
@@ -575,6 +663,10 @@ export function planObsidianImport(
   const baseEntries: { sourcePath: string; rawText: string; sealed: boolean; targetPath: string }[] = []
 
   for (const f of files) {
+    if (isUnsafeRawPath(f.path)) {
+      skipped.push({ sourcePath: f.path, reason: 'ignored_system_or_temp' })
+      continue
+    }
     const rel = normSep(f.path)
     if (isIgnoredPath(rel)) {
       skipped.push({ sourcePath: f.path, reason: 'ignored_system_or_temp' })
@@ -593,11 +685,17 @@ export function planObsidianImport(
     } else if (/\.base$/i.test(rel)) {
       const noExt = rel.replace(/\.base$/i, '')
       const segs = noExt.split('/').filter(Boolean)
-      const sealed = /^(_?private|sealed)$/i.test(segs[0] ?? '') || ov?.zone === 'sealed'
-      const cleanSegs = (sealed && /^(_?private|sealed)$/i.test(segs[0] ?? '') ? segs.slice(1) : segs).map(sanitizeSegment)
+      const hasSealedDir = SEALED_DIR_RE.test(segs[0] ?? '') || segs.slice(0, -1).some((s) => SEALED_DIR_RE.test(s))
+      const sealed = hasSealedDir || ov?.zone === 'sealed'
+      const cleanSegs = (
+        sealed
+          ? [...segs.slice(0, -1).filter((s) => !SEALED_DIR_RE.test(s)), segs[segs.length - 1] ?? 'base']
+          : segs
+      ).filter(Boolean).map(sanitizeSegment)
       const baseSlug = cleanSegs.join('/') || 'base'
-      const targetPath = ov?.targetPath
-        ? sanitizeVaultPath(ov.targetPath.replace(/\.(md|base)$/i, ''))
+      const ovPath = ov?.targetPath ? sanitizeVaultPath(ov.targetPath.replace(/\.(md|base)$/i, '')) : undefined
+      const targetPath = ovPath
+        ? (sealed && !ovPath.startsWith('sealed/') ? sanitizeVaultPath(`sealed/${ovPath}`) : ovPath)
         : sanitizeVaultPath(sealed ? `sealed/bases/${baseSlug}` : `knowledge/bases/${baseSlug}`)
       baseEntries.push({ sourcePath: f.path, rawText: text, sealed, targetPath })
     } else {
@@ -611,15 +709,16 @@ export function planObsidianImport(
     }
   }
 
-  // Deduplicate internal target paths within the batch
-  const usedTargets = new Set<string>()
+  // Deduplicate internal target paths case-insensitively within the batch (macOS APFS safety)
+  // and keep suffixes strictly within MAX_PATH_LEN so long colliding paths never loop.
+  const usedTargetsLower = new Set<string>()
   const uniqueTarget = (desired: string): string => {
-    let cand = desired
+    let cand = sanitizeVaultPath(desired)
     let n = 2
-    while (usedTargets.has(cand)) {
-      cand = sanitizeVaultPath(`${desired}-${String(n++)}`)
+    while (usedTargetsLower.has(cand.toLowerCase())) {
+      cand = appendVaultPathSuffix(desired, `-${String(n++)}`)
     }
-    usedTargets.add(cand)
+    usedTargetsLower.add(cand.toLowerCase())
     return cand
   }
   for (const e of mdEntries) e.route.targetPath = uniqueTarget(e.route.targetPath)
@@ -686,7 +785,10 @@ export function planObsidianImport(
       line = line.replace(/<%[\s\S]*?%>/g, '')
 
       // Day Planner extraction (`- 09:00 - 10:30 Title` or `- [ ] 09:00-10:30 Title`)
-      const dp = /^(\s*)[-*+]\s+(?:\[[ xX]\]\s+)?(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})\s+(.+?)\s*$/.exec(line)
+      // Never extract events from sealed documents into public `calendar/YYYY-MM`!
+      const dp = !entry.route.sealed
+        ? /^(\s*)[-*+]\s+(?:\[[ xX]\]\s+)?(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})\s+(.+?)\s*$/.exec(line)
+        : null
       if (dp && validHm(padHm(dp[2]!)) && validHm(padHm(dp[3]!))) {
         const startHm = padHm(dp[2]!)
         const endHm = padHm(dp[3]!)

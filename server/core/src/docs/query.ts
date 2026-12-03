@@ -5,8 +5,9 @@ import type { DocRow } from './types.ts'
 import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embeddings.ts'
 
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
-/** Shared SQL predicate restricting queries to documents visible to agents (excludes `sealed/` and `agent_access='none'`). */
-export const AGENT_VISIBLE_DOC_SQL = "agent_access <> 'none' AND path <> 'sealed' AND path NOT LIKE 'sealed/%'"
+const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+/** Shared SQL predicate restricting queries to documents visible to agents (excludes `sealed/` case-insensitively and `agent_access='none'`). */
+export const AGENT_VISIBLE_DOC_SQL = "agent_access <> 'none' AND LOWER(path) <> 'sealed' AND LOWER(path) NOT LIKE 'sealed/%'"
 export type DocMeta = Omit<DocRow, 'body'>
 const META = 'path, session, lang, revision, body_hash, created_at, updated_at'
 
@@ -16,7 +17,13 @@ export async function getDoc(q: Queryable, path: string, opts: { revision?: numb
     return r.rows[0] ?? null
   }
   const r = await q.query<DocRow>(
-    `SELECT path, session, lang, revision, body, body_hash, created_at, created_at AS updated_at FROM document_revisions WHERE path = $1 AND revision = $2 AND change_type <> 'delete'`, [path, opts.revision])
+    `SELECT dr.path, dr.session, dr.lang, dr.revision, dr.body, dr.body_hash, dr.created_at, dr.created_at AS updated_at,
+            COALESCE(d.agent_access, CASE WHEN LOWER(dr.path) = 'sealed' OR LOWER(dr.path) LIKE 'sealed/%' THEN 'none' ELSE 'open' END) AS agent_access
+       FROM document_revisions dr
+       LEFT JOIN documents d ON d.path = dr.path
+      WHERE dr.path = $1 AND dr.revision = $2 AND dr.change_type <> 'delete'`,
+    [path, opts.revision],
+  )
   return r.rows[0] ?? null
 }
 
@@ -112,23 +119,33 @@ async function lexicalSearch(
   o: SearchOpts,
   limit: number,
 ): Promise<{ mode: 'fts' | 'substring'; hits: SearchHit[] }> {
-  const words = o.tokenize?.(text).trim() ?? ''
-  const ftsQuery = words !== '' ? words : text
-  const ftsFilter = filterClause(1, o)
-  const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
-  const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }>(
-    `SELECT path, revision, lang, ts_rank(fts, query)::float8 AS rank,
-            ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
-       FROM documents, plainto_tsquery('simple', $1) AS query WHERE fts @@ query ${ftsFilter.sql} ORDER BY rank DESC, path COLLATE "C" LIMIT $${String(ftsArgs.length)}`,
-    ftsArgs,
-  )
-  if (fts.rows.length > 0 || text.trim() === '') {
-    return {
-      mode: 'fts',
-      hits: fts.rows.map((r) => ({ ...r, score: r.rank, ftsRank: r.rank, matchedBy: ['fts'] })),
+  const trimmed = text.trim()
+  if (trimmed === '') {
+    return { mode: 'fts', hits: [] }
+  }
+  // Without a CJK tokenizer, Postgres `'simple'` tsvector cannot segment continuous CJK runs
+  // (returning partial hits for space-isolated words while silently missing unspaced CJK docs).
+  // Go straight to escaped substring matching so recall is complete and `mode: 'substring'` is honest.
+  const skipSimpleFtsForCjk = !o.tokenize && HAS_CJK.test(trimmed)
+  if (!skipSimpleFtsForCjk) {
+    const words = o.tokenize?.(trimmed).trim() ?? ''
+    const ftsQuery = words !== '' ? words : trimmed
+    const ftsFilter = filterClause(1, o)
+    const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
+    const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }>(
+      `SELECT path, revision, lang, ts_rank(fts, query)::float8 AS rank,
+              ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
+         FROM documents, plainto_tsquery('simple', $1) AS query WHERE fts @@ query ${ftsFilter.sql} ORDER BY rank DESC, path COLLATE "C" LIMIT $${String(ftsArgs.length)}`,
+      ftsArgs,
+    )
+    if (fts.rows.length > 0) {
+      return {
+        mode: 'fts',
+        hits: fts.rows.map((r) => ({ ...r, score: r.rank, ftsRank: r.rank, matchedBy: ['fts'] })),
+      }
     }
   }
-  const pat = '%' + likeEscape(text) + '%'
+  const pat = '%' + likeEscape(trimmed) + '%'
   const subFilter = filterClause(1, o)
   const subArgs = [pat, ...subFilter.args, limit]
   let sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
@@ -136,7 +153,7 @@ async function lexicalSearch(
     subArgs,
   )
   if (sub.rows.length === 0) {
-    const terms = text.trim().split(/\s+/).filter(Boolean).slice(0, 8)
+    const terms = trimmed.split(/\s+/).filter(Boolean).slice(0, 8)
     if (terms.length >= 2) {
       const termPats = terms.map((t) => '%' + likeEscape(t) + '%')
       const termPreds = terms.map((_, i) => `(body ILIKE $${String(i + 1)} ESCAPE '\\' OR path ILIKE $${String(i + 1)} ESCAPE '\\')`).join(' AND ')
@@ -157,7 +174,7 @@ async function lexicalSearch(
       rank: 0,
       score: 0,
       matchedBy: ['substring'],
-      snippet: snippetOf(isHtmlDocPath(r.path) ? stripHtmlToText(r.body) : r.body, text),
+      snippet: snippetOf(isHtmlDocPath(r.path) ? stripHtmlToText(r.body) : r.body, trimmed),
     })),
   }
 }
@@ -211,14 +228,20 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
   const candLimit = Math.min(limit * 3, 100)
   const vecFilter = filterClause(2, o)
   const vecArgs = [queryLit, queryVec.length, ...vecFilter.args, candLimit]
-  const vecRes = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }>(
-    `SELECT path, revision, lang, body, (1 - (embedding <=> $1::vector))::float8 AS vscore
-       FROM documents
-      WHERE embedding IS NOT NULL AND vector_dims(embedding) = $2 ${vecFilter.sql}
-      ORDER BY embedding <=> $1::vector ASC, path COLLATE "C"
-      LIMIT $${String(vecArgs.length)}`,
-    vecArgs,
-  )
+  let vecRes: { rows: { path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }[] }
+  try {
+    vecRes = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }>(
+      `SELECT path, revision, lang, body, (1 - (embedding <=> $1::vector))::float8 AS vscore
+         FROM documents
+        WHERE embedding IS NOT NULL AND vector_dims(embedding) = $2 ${vecFilter.sql}
+        ORDER BY embedding <=> $1::vector ASC, path COLLATE "C"
+        LIMIT $${String(vecArgs.length)}`,
+      vecArgs,
+    )
+  } catch {
+    const base = await lexicalSearch(q, text, o, limit)
+    return { ...base, degradedReason: 'pgvector_unavailable' }
+  }
 
   if (vecRes.rows.length === 0) {
     const base = await lexicalSearch(q, text, o, limit)
@@ -240,22 +263,30 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
   }
   const byPath = new Map<string, CombinedEntry>()
 
-  lex.hits.forEach((h, idx) => {
-    const pos = idx + 1
+  const seenLex = new Set<string>()
+  let lexPos = 0
+  for (const h of lex.hits) {
+    if (seenLex.has(h.path)) continue
+    seenLex.add(h.path)
+    lexPos++
     byPath.set(h.path, {
       path: h.path,
       revision: h.revision,
       lang: h.lang,
       snippet: h.snippet,
-      rrf: 0.5 / (K + pos),
+      rrf: 0.5 / (K + lexPos),
       matchedBy: [lex.mode],
       ...(lex.mode === 'fts' ? { ftsRank: h.rank } : {}),
     })
-  })
+  }
 
-  vecRes.rows.forEach((v, idx) => {
-    const pos = idx + 1
-    const vecTerm = 0.5 / (K + pos)
+  const seenVec = new Set<string>()
+  let vecPos = 0
+  for (const v of vecRes.rows) {
+    if (seenVec.has(v.path)) continue
+    seenVec.add(v.path)
+    vecPos++
+    const vecTerm = 0.5 / (K + vecPos)
     const cur = byPath.get(v.path)
     if (cur) {
       cur.rrf += vecTerm
@@ -272,7 +303,7 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
         vectorScore: v.vscore,
       })
     }
-  })
+  }
 
   const hits: SearchHit[] = [...byPath.values()]
     .sort((a, b) => (b.rrf - a.rrf) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))

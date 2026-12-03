@@ -133,6 +133,18 @@ export function diffHunks(a: readonly string[], b: readonly string[]): LineHunk[
   return hunks
 }
 
+function splitLogicalLines(s: string): { lines: string[]; trailingNl: boolean } {
+  if (s === '') return { lines: [], trailingNl: false }
+  const trailingNl = s.endsWith('\n')
+  const core = trailingNl ? s.slice(0, -1) : s
+  return { lines: core.split('\n'), trailingNl }
+}
+
+function joinLogicalLines(lines: readonly string[], trailingNl: boolean): string {
+  if (lines.length === 0) return trailingNl ? '\n' : ''
+  return lines.join('\n') + (trailingNl ? '\n' : '')
+}
+
 /**
  * Multi-hunk line-level three-way merge.
  * Returns the merged document string, or `null` when both sides modified overlapping lines differently.
@@ -143,17 +155,25 @@ export function merge3(base: string, mine: string, theirs: string, opts: Merge3O
 
   const usesCrlf = base.includes('\r\n') || theirs.includes('\r\n')
   const norm = (s: string): string => s.replace(/\r\n/g, '\n')
+  const withEol = (s: string): string => (usesCrlf ? s.replace(/\n/g, '\r\n') : s)
   const nBase = norm(base)
   const nMine = norm(mine)
   const nTheirs = norm(theirs)
   if (nMine === nBase) return theirs
-  if (nTheirs === nBase || nTheirs === nMine) return mine
+  if (nTheirs === nBase) return mine
+  if (nTheirs === nMine) return withEol(nMine)
 
-  const B = nBase.split('\n')
-  const mHunks = diffHunks(B, nMine.split('\n'))
-  const tHunks = diffHunks(B, nTheirs.split('\n'))
-  if (mHunks.length === 0) return theirs
-  if (tHunks.length === 0) return mine
+  const bSplit = splitLogicalLines(nBase)
+  const mSplit = splitLogicalLines(nMine)
+  const tSplit = splitLogicalLines(nTheirs)
+  const B = bSplit.lines
+  const mHunks = diffHunks(B, mSplit.lines)
+  const tHunks = diffHunks(B, tSplit.lines)
+  const outTrailingNl = mSplit.trailingNl === bSplit.trailingNl
+    ? tSplit.trailingNl
+    : tSplit.trailingNl === bSplit.trailingNl
+      ? mSplit.trailingNl
+      : (mSplit.trailingNl || tSplit.trailingNl)
 
   const out: string[] = []
   let pos = 0
@@ -179,7 +199,63 @@ export function merge3(base: string, mine: string, theirs: string, opts: Merge3O
       pos = t.end
       j++
     } else {
-      return null
+      // Overlapping hunks: collect the full connected overlap cluster. When every hunk in the cluster
+      // is a 1-to-1 same-length line replacement, reconcile line-by-line so adjacent non-conflicting
+      // or convergent edits coalesced by Myers diff do not trigger false conflicts.
+      let cStart = Math.min(m.start, t.start)
+      let cEnd = Math.max(m.end, t.end)
+      let i2 = i + 1
+      let j2 = j + 1
+      let grew = true
+      while (grew) {
+        grew = false
+        while (i2 < mHunks.length && mHunks[i2]!.start < cEnd) {
+          cEnd = Math.max(cEnd, mHunks[i2]!.end)
+          i2++
+          grew = true
+        }
+        while (j2 < tHunks.length && tHunks[j2]!.start < cEnd) {
+          cEnd = Math.max(cEnd, tHunks[j2]!.end)
+          j2++
+          grew = true
+        }
+      }
+      let allOneToOne = true
+      for (let k = i; k < i2; k++) {
+        const h = mHunks[k]!
+        if (h.end === h.start || h.end - h.start !== h.repl.length) { allOneToOne = false; break }
+      }
+      if (allOneToOne) {
+        for (let k = j; k < j2; k++) {
+          const h = tHunks[k]!
+          if (h.end === h.start || h.end - h.start !== h.repl.length) { allOneToOne = false; break }
+        }
+      }
+      if (!allOneToOne) return null
+      const spanLen = cEnd - cStart
+      const mLines = B.slice(cStart, cEnd)
+      for (let k = i; k < i2; k++) {
+        const h = mHunks[k]!
+        for (let u = 0; u < h.repl.length; u++) mLines[h.start - cStart + u] = h.repl[u]!
+      }
+      const tLines = B.slice(cStart, cEnd)
+      for (let k = j; k < j2; k++) {
+        const h = tHunks[k]!
+        for (let u = 0; u < h.repl.length; u++) tLines[h.start - cStart + u] = h.repl[u]!
+      }
+      const resolved: string[] = []
+      for (let u = 0; u < spanLen; u++) {
+        const bv = B[cStart + u]!
+        const mv = mLines[u]!
+        const tv = tLines[u]!
+        if (mv === bv) resolved.push(tv)
+        else if (tv === bv || mv === tv) resolved.push(mv)
+        else return null
+      }
+      out.push(...B.slice(pos, cStart), ...resolved)
+      pos = cEnd
+      i = i2
+      j = j2
     }
   }
   while (i < mHunks.length) {
@@ -193,6 +269,5 @@ export function merge3(base: string, mine: string, theirs: string, opts: Merge3O
     pos = t.end
   }
   out.push(...B.slice(pos))
-  const joined = out.join('\n')
-  return usesCrlf ? joined.replace(/\n/g, '\r\n') : joined
+  return withEol(joinLogicalLines(out, outTrailingNl))
 }

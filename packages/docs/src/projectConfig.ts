@@ -216,6 +216,7 @@ export function renderProjectConfigDoc(data: ProjectConfigDocData, existingBody?
     }
   }
 
+  const safeName = data.name.replace(/\r?\n/g, ' ').trim() || data.slug
   const fmLines = [
     '---',
     'type: project-config',
@@ -223,8 +224,8 @@ export function renderProjectConfigDoc(data: ProjectConfigDocData, existingBody?
     `updated: ${updated}`,
     `project_id: ${formatYamlScalar(data.projectId)}`,
     `project: ${formatYamlScalar(data.slug)}`,
-    `summary: ${formatYamlScalar(`${data.name} 项目配置（与项目管家工具默认参数双向同步）`)}`,
-    `name: ${formatYamlScalar(data.name)}`,
+    `summary: ${formatYamlScalar(`${safeName} 项目配置（与项目管家工具默认参数双向同步）`)}`,
+    `name: ${formatYamlScalar(safeName)}`,
     `status: ${data.status}`,
     `device_id: ${formatYamlScalar(data.deviceId)}`,
     `root_path: ${formatYamlScalar(data.rootPath)}`,
@@ -241,7 +242,7 @@ export function renderProjectConfigDoc(data: ProjectConfigDocData, existingBody?
   const descBody = data.description?.trim() ? data.description.trim() : PLACEHOLDER_DESC
 
   const bodyLines = [
-    `# ${data.name} · 项目配置`,
+    `# ${safeName} · 项目配置`,
     '',
     '> 此文档与项目设置及项目管家 MCP 工具默认参数**双向同步**。你可以直接编辑本文件，或直接告诉项目管家修改某项配置。',
     '> `## 路由指引` 拥有**最高优先级**，优先于默认 Agent / 模型 / 思考档位 / 权限配置。',

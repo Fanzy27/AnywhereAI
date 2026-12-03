@@ -18,7 +18,7 @@ import { fetchDocAssetBlobUrl, invalidateDocAssetUrl } from '../../lib/api/docAs
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { normalizeDocTarget, normalizeWorkerTarget } from '../../features/chat/wikilinks'
 import { parseFrontmatter } from './validate'
-import { fenceClose, fenceOpen } from '../../lib/mdCore'
+import { isFenceClose, parseFenceOpen } from './liveEdit'
 import {
   classifyImageSource,
   isImageAssetPath,
@@ -53,23 +53,55 @@ const UNIT: Record<string, number> = { m: 1, h: 60, d: 1440 }
 const MACHINE_RE = /\s*<!--\s*(?:todo|event):[\s\S]*?-->/g
 const AGENT_MARKER_RE = /\s*<!--\s*agent:\s*([^@>]+?)\s*@(\d+)\s*([mhd])\s*-->/g
 const BOT_MARKER_RE = /\s*<!--\s*from\s*:\s*project-bot\s*:(?:(?!-->)[\s\S])*-->/g
+
+/** Strip regex matches only outside backtick inline code spans so docs illustrating `<!-- agent:... -->` render verbatim. */
+function stripOutsideInlineCode(line: string, re: RegExp, onMatch?: (groups: string[]) => void): string {
+  let out = ''
+  let i = 0
+  let plainStart = 0
+  const flushPlain = (end: number) => {
+    if (end <= plainStart) return
+    const seg = line.slice(plainStart, end)
+    const rx = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')
+    out += seg.replace(rx, (...args) => {
+      if (onMatch) onMatch(args.slice(1, -2) as string[])
+      return ''
+    })
+  }
+  while (i < line.length) {
+    if (line[i] === '`') {
+      let ticks = 1
+      while (i + ticks < line.length && line[i + ticks] === '`') ticks++
+      const delim = '`'.repeat(ticks)
+      const close = line.indexOf(delim, i + ticks)
+      if (close >= 0) {
+        flushPlain(i)
+        out += line.slice(i, close + ticks)
+        i = close + ticks
+        plainStart = i
+        continue
+      }
+      i += ticks
+      continue
+    }
+    i++
+  }
+  flushPlain(line.length)
+  return out
+}
+
 const takeMark = (line: string): { text: string; mark?: Mark } => {
-  let text = line.replace(MACHINE_RE, '')
+  let text = stripOutsideInlineCode(line, MACHINE_RE)
   let mark: Mark | undefined
 
-  if (BOT_MARKER_RE.test(text)) {
-    BOT_MARKER_RE.lastIndex = 0
-    text = text.replace(BOT_MARKER_RE, '')
-    mark = { name: 'project_bot', min: 0, isProjectBot: true }
-  }
+  let hasBot = false
+  text = stripOutsideInlineCode(text, BOT_MARKER_RE, () => { hasBot = true })
+  if (hasBot) mark = { name: 'project_bot', min: 0, isProjectBot: true }
 
-  const agMatches = [...text.matchAll(AGENT_MARKER_RE)]
-  if (agMatches.length > 0) {
-    text = text.replace(AGENT_MARKER_RE, '')
-    if (!mark) {
-      const last = agMatches[agMatches.length - 1]
-      mark = { name: last[1].trim(), min: +last[2] * UNIT[last[3]] }
-    }
+  let lastAgent: [string, string, string] | undefined
+  text = stripOutsideInlineCode(text, AGENT_MARKER_RE, (g) => { lastAgent = [g[0] ?? '', g[1] ?? '0', g[2] ?? 'm'] })
+  if (lastAgent && !mark) {
+    mark = { name: lastAgent[0].trim(), min: +lastAgent[1] * (UNIT[lastAgent[2]] ?? 1) }
   }
 
   return mark ? { text: text.trimEnd(), mark } : { text }
@@ -86,13 +118,62 @@ export type Block =
   | { k: 'quote'; callout?: 'agent' | 'info' | 'warn'; title?: string; paras: string[][]; mark?: Mark; from: number; to: number }
   | { k: 'code'; lang: string; text: string; from: number; to: number }
   | { k: 'query'; text: string; from: number; to: number }
-  | { k: 'table'; head: string[]; rows: string[][]; mark?: Mark; from: number; to: number }
+  | { k: 'table'; head: string[]; rows: string[][]; align?: ('left' | 'center' | 'right' | undefined)[]; mark?: Mark; from: number; to: number }
   | { k: 'hr'; from: number; to: number }
 
-const isTableSep = (s: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(s) && s.includes('-')
-const cells = (s: string) => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
+const isTableSep = (s: string) => s.includes('|') && /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(s)
+const tableAlign = (s: string): ('left' | 'center' | 'right' | undefined)[] =>
+  cells(s).map((c) => {
+    const l = c.startsWith(':'), r = c.endsWith(':')
+    return l && r ? 'center' : r ? 'right' : l ? 'left' : undefined
+  })
+/** Split a GFM table row into cells without breaking pipes inside inline code spans (`a | b`) or escaped pipes (`\|`). */
+const cells = (s: string): string[] => {
+  let inner = s.trim()
+  if (inner.startsWith('|')) inner = inner.slice(1)
+  if (inner.endsWith('|') && !inner.endsWith('\\|')) inner = inner.slice(0, -1)
+  const out: string[] = []
+  let cur = ''
+  let i = 0
+  while (i < inner.length) {
+    const ch = inner[i]!
+    if (ch === '`') {
+      let ticks = 1
+      while (i + ticks < inner.length && inner[i + ticks] === '`') ticks++
+      const delim = '`'.repeat(ticks)
+      const close = inner.indexOf(delim, i + ticks)
+      if (close >= 0) {
+        cur += inner.slice(i, close + ticks)
+        i = close + ticks
+        continue
+      }
+      cur += delim
+      i += ticks
+      continue
+    }
+    if (ch === '\\' && inner[i + 1] === '|') {
+      cur += '|'
+      i += 2
+      continue
+    }
+    if (ch === '|') {
+      out.push(cur.trim())
+      cur = ''
+      i++
+      continue
+    }
+    cur += ch
+    i++
+  }
+  out.push(cur.trim())
+  return out
+}
+const HR_RE = /^\s*(-{3,}|\*{3,}|_{3,})\s*$/
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-const startsBlock = (s: string) => /^(#{1,6}\s|\s*```|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s) || parseStandaloneImageLine(takeMark(s).text) !== null
+const startsBlock = (s: string) =>
+  /^(#{1,6}\s|\s*(`{3,}|~{3,})|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s)
+  || HR_RE.test(s)
+  || parseStandaloneImageLine(takeMark(s).text) !== null
 
 /** First body line (0-based) after the frontmatter, or 0 when there is none / it is unclosed. */
 export function bodyStart(body: string): number {
@@ -111,17 +192,17 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     const line = lines[i]
     if (!line.trim()) { i++; continue }
 
-    const fo = fenceOpen(line)
+    const fo = parseFenceOpen(line)
     if (fo) {
       const from = i; const buf: string[] = []; i++
-      while (i < stop && !fenceClose(lines[i], fo.len)) buf.push(lines[i++])
+      while (i < stop && !isFenceClose(lines[i], fo.ch, fo.len)) buf.push(lines[i++])
       const to = Math.min(i, stop - 1); i++
       out.push(fo.info === 'query' ? { k: 'query', text: buf.join('\n'), from, to } : { k: 'code', lang: fo.info, text: buf.join('\n'), from, to })
       continue
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
     if (h) { const { text, mark } = takeMark(h[2]); out.push({ k: 'h', level: h[1].length, text, mark, from: i, to: i }); i++; continue }
-    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push({ k: 'hr', from: i, to: i }); i++; continue }
+    if (HR_RE.test(line)) { out.push({ k: 'hr', from: i, to: i }); i++; continue }
 
     const imgLine = takeMark(line)
     const imgRef = parseStandaloneImageLine(imgLine.text)
@@ -143,18 +224,25 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
     }
 
     if (line.includes('|') && i + 1 < stop && isTableSep(lines[i + 1])) {
-      const from = i; const head = cells(line); i += 2
-      const rows: string[][] = []; let mark: Mark | undefined
+      const from = i
+      const hr = takeMark(line)
+      const head = cells(hr.text)
+      const align = tableAlign(lines[i + 1])
+      let mark: Mark | undefined = hr.mark
+      i += 2
+      const rows: string[][] = []
       while (i < stop && lines[i].includes('|') && lines[i].trim()) { const r = takeMark(lines[i]); mark = r.mark ?? mark; rows.push(cells(r.text)); i++ }
-      out.push({ k: 'table', head, rows, mark, from, to: i - 1 }); continue
+      out.push({ k: 'table', head, rows, align, mark, from, to: i - 1 }); continue
     }
     if (/^\s*>/.test(line)) {
       const from = i; const raw: string[] = []
       while (i < stop && /^\s*>/.test(lines[i])) raw.push(lines[i++].replace(/^\s*>\s?/, ''))
       let callout: 'agent' | 'info' | 'warn' | undefined, title: string | undefined
-      const c = raw[0].match(/^\[!(agent|info|warn)\]\s*(.*)$/i)
-      if (c) { callout = c[1].toLowerCase() as typeof callout; title = c[2].trim() || undefined; raw.shift() }
-      let mark: Mark | undefined; const paras: string[][] = [[]]
+      let mark: Mark | undefined
+      const first = takeMark(raw[0] ?? '')
+      const c = first.text.match(/^\[!(agent|info|warn)\]\s*(.*)$/i)
+      if (c) { callout = c[1].toLowerCase() as typeof callout; title = c[2].trim() || undefined; mark = first.mark; raw.shift() }
+      const paras: string[][] = [[]]
       for (const r of raw) { const x = takeMark(r); mark = x.mark ?? mark; if (!x.text.trim()) { if (paras[paras.length - 1].length) paras.push([]) } else paras[paras.length - 1].push(x.text) }
       out.push({ k: 'quote', callout, title, paras: paras.filter((p) => p.length), mark, from, to: i - 1 }); continue
     }
@@ -163,10 +251,12 @@ export function parseLines(lines: string[], start: number, end: number): Block[]
       const ordered = /^\s*\d/.test(line)
       while (i < stop && LIST_RE.test(lines[i])) {
         const m = lines[i].match(LIST_RE)!
+        const isOrd = /\d/.test(m[2])
         let { text, mark } = takeMark(m[3]); let task: boolean | undefined, done: boolean | undefined
-        const tk = text.match(/^\[( |x|X)\]\s+(.*)$/)
+        const tk = !isOrd ? text.match(/^\[( |x|X)\]\s+(.*)$/) : null
         if (tk) { task = true; done = tk[1].toLowerCase() === 'x'; text = tk[2] }
-        items.push({ text, depth: Math.min(3, Math.floor(m[1].length / 2)), task, done, mark, line: i, ordered: /\d/.test(m[2]), ...(/\d/.test(m[2]) ? { num: parseInt(m[2], 10) } : {}) })
+        const indentSpaces = m[1].replace(/\t/g, '  ').length
+        items.push({ text, depth: Math.min(3, Math.floor(indentSpaces / 2)), task, done, mark, line: i, ordered: isOrd, ...(isOrd ? { num: parseInt(m[2], 10) } : {}) })
         i++
       }
       out.push({ k: 'list', items, ordered, from, to: i - 1 }); continue
@@ -674,8 +764,8 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
         return (
           <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
             <div className="docs-tablewrap scroll-x" tabIndex={live ? undefined : 0} role="region" aria-label={t('docs.table')}>
-              <table className="docs-table"><thead><tr>{b.head.map((c, ci) => <th key={ci}><Inline text={c} ctx={ctx} /></th>)}</tr></thead>
-                <tbody>{b.rows.map((r, ri) => <tr key={ri}>{r.map((c, ci) => <td key={ci}><Inline text={c} ctx={ctx} /></td>)}</tr>)}</tbody></table>
+              <table className="docs-table"><thead><tr>{b.head.map((c, ci) => <th key={ci} style={b.align?.[ci] ? { textAlign: b.align[ci] } : undefined}><Inline text={c} ctx={ctx} /></th>)}</tr></thead>
+                <tbody>{b.rows.map((r, ri) => <tr key={ri}>{r.map((c, ci) => <td key={ci} style={b.align?.[ci] ? { textAlign: b.align[ci] } : undefined}><Inline text={c} ctx={ctx} /></td>)}</tr>)}</tbody></table>
             </div>
           </Maybe>
         )

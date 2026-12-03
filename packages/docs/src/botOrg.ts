@@ -14,8 +14,8 @@ interface SimpleFm {
 }
 
 function parseSimpleFrontmatter(body: string): SimpleFm | null {
-  const lines = body.split('\n')
-  if (lines[0]?.trim() !== '---') return null
+  const lines = body.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l))
+  if ((lines[0] ?? '').replace(/^\uFEFF/, '').trim() !== '---') return null
   const fields: Record<string, string> = {}
   const lineOf: Record<string, number> = {}
   for (let i = 1; i < lines.length; i++) {

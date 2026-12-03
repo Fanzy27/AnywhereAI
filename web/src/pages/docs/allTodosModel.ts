@@ -91,7 +91,7 @@ export function filterAllTodos(todos: readonly TodoItem[], filter: AllTodosFilte
     if (!matchesProjectFilter(todo, filter.project)) return false
     if (!matchesDueFilter(todo, filter.due, today)) return false
     if (q) {
-      const hay = `${todo.text} ${todo.project ?? ''} ${todo.doc?.path ?? ''}`.toLowerCase()
+      const hay = `${todo.text} ${todo.project ?? ''} ${todo.projectPath ?? ''} ${todo.doc?.path ?? ''}`.toLowerCase()
       if (!hay.includes(q)) return false
     }
     return true

@@ -56,7 +56,13 @@ export function isImageAssetPath(path: string | undefined): boolean {
 
 /** Map a logical Vault document path to its relative on-disk filename inside the Vault root. */
 export function vaultDiskPathOf(docPath: string): string {
-  if (docPath === 'AGENTS.md' || docPath.endsWith('/AGENTS.md') || isHtmlDocPath(docPath)) {
+  if (
+    docPath === 'AGENTS.md' ||
+    docPath.endsWith('/AGENTS.md') ||
+    docPath === '_module.md' ||
+    docPath.endsWith('/_module.md') ||
+    isHtmlDocPath(docPath)
+  ) {
     return docPath
   }
   return `${docPath}.md`
@@ -94,12 +100,17 @@ function escapeHtmlText(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+function stripHtmlCommentsAndNonContent(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+    .replace(/<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*$/gi, ' ')
+}
+
 /** Strip `<style>`, `<script>`, comments, and HTML tags to produce clean plain text for search & summaries. */
 export function stripHtmlToText(html: string | undefined): string {
   if (!html) return ''
-  const noBlocks = html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+  const noBlocks = stripHtmlCommentsAndNonContent(html)
     .replace(/<\s*br\s*\/?>/gi, '\n')
     .replace(/<\/\s*(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote|pre)\s*>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
@@ -113,10 +124,11 @@ export function stripHtmlToText(html: string | undefined): string {
 /** Extract a human-readable title from an HTML document (`<title>`, then `<h1>`, then filename without `.html`). */
 export function extractHtmlTitle(html: string | undefined, fallbackPath: string): string {
   if (html) {
-    const titleM = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html)
+    const cleaned = stripHtmlCommentsAndNonContent(html)
+    const titleM = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(cleaned)
     const fromTitle = titleM ? decodeBasicHtmlEntities(titleM[1]!.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : ''
     if (fromTitle) return fromTitle
-    const h1M = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)
+    const h1M = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(cleaned)
     const fromH1 = h1M ? decodeBasicHtmlEntities(h1M[1]!.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : ''
     if (fromH1) return fromH1
   }
@@ -124,16 +136,39 @@ export function extractHtmlTitle(html: string | undefined, fallbackPath: string)
   return base.replace(HTML_EXT_RE, '') || base
 }
 
+/** Replace the first regex match in HTML that occurs outside `<!-- ... -->` comments and `<script|style|noscript|template>` blocks. */
+function replaceFirstOutsideComments(html: string, re: RegExp, replacer: (match: string) => string): string | null {
+  const skipRe = /<!--[\s\S]*?-->|<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = skipRe.exec(html)) !== null) {
+    const seg = html.slice(last, m.index)
+    const hit = re.exec(seg)
+    if (hit) {
+      const start = last + hit.index
+      return html.slice(0, start) + replacer(hit[0]) + html.slice(start + hit[0].length)
+    }
+    last = m.index + m[0].length
+  }
+  const tail = html.slice(last)
+  const hit = re.exec(tail)
+  if (hit) {
+    const start = last + hit.index
+    return html.slice(0, start) + replacer(hit[0]) + html.slice(start + hit[0].length)
+  }
+  return null
+}
+
 /** Update (or insert) `<title>...</title>` in an HTML document when renaming it. */
 export function replaceHtmlTitle(html: string, title: string): string {
   const safe = escapeHtmlText(title.trim())
   if (!safe) return html
-  if (/<title\b[^>]*>[\s\S]*?<\/title>/i.test(html)) {
-    return html.replace(/<title\b[^>]*>[\s\S]*?<\/title>/i, `<title>${safe}</title>`)
-  }
-  if (/<head\b[^>]*>/i.test(html)) {
-    return html.replace(/<head\b[^>]*>/i, (m) => `${m}\n<title>${safe}</title>`)
-  }
+  const byTitle = replaceFirstOutsideComments(html, /<title\b[^>]*>[\s\S]*?<\/title>/i, () => `<title>${safe}</title>`)
+  if (byTitle !== null) return byTitle
+  const byHead = replaceFirstOutsideComments(html, /<head\b[^>]*>/i, (m) => `${m}\n<title>${safe}</title>`)
+  if (byHead !== null) return byHead
+  const byHtml = replaceFirstOutsideComments(html, /<html\b[^>]*>/i, (m) => `${m}\n<head><title>${safe}</title></head>`)
+  if (byHtml !== null) return byHtml
   return html
 }
 
@@ -146,26 +181,30 @@ export interface HtmlHeading {
 /** Extract `<h2>`–`<h4>` headings (and optional `id` attributes) from an HTML document for outlines and summaries. */
 export function extractHtmlHeadings(html: string | undefined, max = 60): HtmlHeading[] {
   if (!html) return []
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<\s*(script|style|noscript|template)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+  const cleaned = stripHtmlCommentsAndNonContent(html)
   const out: HtmlHeading[] = []
   const re = /<h([2-4])\b([^>]*)>([\s\S]*?)<\/h\1>/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(cleaned)) !== null && out.length < max) {
     const level = Number(m[1]) as 2 | 3 | 4
     const attrs = m[2] ?? ''
-    const idM = /\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
-    const id = (idM?.[1] ?? idM?.[2] ?? idM?.[3] ?? '').trim() || undefined
+    const idM = /(?:^|[\s/])id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
+    const rawId = (idM?.[1] ?? idM?.[2] ?? idM?.[3] ?? '').trim()
+    const id = rawId ? decodeBasicHtmlEntities(rawId).trim() || undefined : undefined
     const text = decodeBasicHtmlEntities((m[3] ?? '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
     if (text) out.push(id ? { level, text, id } : { level, text })
   }
   return out
 }
 
-/** True when an HTML document contains `<script>` tags or inline `on*=` event handlers. */
+/** True when an HTML document contains `<script>` tags, inline `on*=` event handlers, `javascript:` URLs, or `<iframe srcdoc>`. */
 export function htmlHasScripts(html: string | undefined): boolean {
   if (!html) return false
   const noComments = html.replace(/<!--[\s\S]*?-->/g, '')
-  return /<\s*script\b/i.test(noComments) || /<[a-z][^>]*\son[a-z]+\s*=/i.test(noComments)
+  return (
+    /<\s*script\b/i.test(noComments) ||
+    /<[a-z][^>]*[\s/]on[a-z]+\s*=/i.test(noComments) ||
+    /<[a-z][^>]*[\s/](?:href|src|action|formaction|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript)\s*:|'\s*(?:javascript|vbscript)\s*:|(?:javascript|vbscript)\s*:)/i.test(noComments) ||
+    /<\s*iframe\b[^>]*[\s/]srcdoc\s*=/i.test(noComments)
+  )
 }

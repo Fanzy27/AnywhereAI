@@ -3,8 +3,26 @@
 import type { DocNode, Lang } from './types.ts'
 import { isMounted, topDir, type NavView } from './navDoc.ts'
 import { extractHtmlTitle, isHtmlDocPath } from './htmlDoc.ts'
+import { hash36 } from './mdCore.ts'
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
+const nodeIdFor = (prefix: string, path: string): string => {
+  const slug = path.replace(/[^\w]+/g, '_')
+  return /^[\w/]+$/.test(path) ? `${prefix}${slug}` : `${prefix}${slug}_${hash36(path)}`
+}
+
+/** Return only the inner YAML frontmatter lines (between opening `---` on line 0 and closing `---`), or empty string. */
+function frontmatterSlice(body: string | undefined): string {
+  if (!body) return ''
+  const norm = body.replace(/\r\n?/g, '\n')
+  if (!norm.startsWith('---\n') && norm !== '---') return ''
+  const lines = norm.split('\n')
+  if (lines[0]?.trim() !== '---') return ''
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i]?.trim() === '---') return lines.slice(1, i).join('\n')
+  }
+  return ''
+}
 
 /** Normalise a path coming from outside (Finder, git, sync): no extension `.md` (keeps `.html`/`.htm`), no leading `./` or `/`. null = ignored (hidden, temp, unsupported). */
 export function normalizeExternalPath(p: string): string | null {
@@ -26,11 +44,12 @@ export function normalizeExternalPath(p: string): string | null {
 const titleOf = (path: string, body: string | undefined) =>
   isHtmlDocPath(path) ? extractHtmlTitle(body, path) : (body?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()!)
 const typeOf = (path: string, body: string | undefined) =>
-  isHtmlDocPath(path) ? 'html' : (body?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note')
+  isHtmlDocPath(path) ? 'html' : (frontmatterSlice(body).match(/^type:\s*([\w-]+)/m)?.[1] ?? 'note')
 const zoneOf = (path: string, body: string | undefined): DocNode['zone'] => {
-  if (path === 'sealed' || path.startsWith('sealed/')) return 'sealed'
-  if (path === 'system' || path.startsWith('system/')) return 'system'
-  const fmZone = body?.match(/^---\r?\n[\s\S]*?^zone:\s*(open|personal|system|sealed)\b/m)?.[1]
+  const lp = path.toLowerCase()
+  if (lp === 'sealed' || lp.startsWith('sealed/')) return 'sealed'
+  if (lp === 'system' || lp.startsWith('system/')) return 'system'
+  const fmZone = frontmatterSlice(body).match(/^zone:\s*(open|personal|system|sealed)\b/m)?.[1]
   if (fmZone === 'sealed' || fmZone === 'personal' || fmZone === 'system' || fmZone === 'open') return fmZone
   return 'open'
 }
@@ -54,13 +73,13 @@ export function withBodyNodes(docs: DocNode[], bodyPaths: readonly string[], bod
     if (have.has(path)) return
     const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
-    tree = insert(tree, { id: 'd_ext_' + path.replace(/[^\w]+/g, '_'), title: folderName(path), path, type: 'folder', zone: zoneOf(path, undefined) }, parent); have.add(path)
+    tree = insert(tree, { id: nodeIdFor('d_ext_', path), title: folderName(path), path, type: 'folder', zone: zoneOf(path, undefined) }, parent); have.add(path)
   }
   for (const p of want) {
     const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
     const body = bodyOf(p)
-    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(p, body), zone: zoneOf(p, body), by: 'human' }, parent); have.add(p)
+    tree = insert(tree, { id: nodeIdFor('d_ext_', p), title: titleOf(p, body), path: p, type: typeOf(p, body), zone: zoneOf(p, body), by: 'human' }, parent); have.add(p)
   }
   void lang
   return tree
@@ -86,7 +105,7 @@ export function withFolderNodes(docs: DocNode[], folderPaths: readonly string[])
     const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
     const name = path.split('/').pop()!
-    tree = insert(tree, { id: 'd_dir_' + path.replace(/[^\w]+/g, '_'), title: name, path, type: 'folder', zone: zoneOf(path, undefined), children: [] }, parent)
+    tree = insert(tree, { id: nodeIdFor('d_dir_', path), title: name, path, type: 'folder', zone: zoneOf(path, undefined), children: [] }, parent)
     have.add(path)
   }
   for (const p of want) addFolder(p)

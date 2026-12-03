@@ -15,7 +15,7 @@ import { docSync } from '../../features/live/docSync'
 import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } from '../../lib/api/attachments'
 import { uploadDocAsset } from '../../lib/api/docAssets'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
-import { caretFromRendered, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
+import { adjustLineForActive, caretFromRendered, isEmptyActiveBlock, isH1Line, isImeEnterGuard, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, stripEmptyCreated, toggleTaskLine } from './liveEdit'
 import { validate, type Issue } from './validate'
 
 import { isConcreteTargetPath } from '../../lib/api/docBackend'
@@ -23,7 +23,7 @@ export { isConcreteTargetPath }
 
 export const DEBOUNCE_MS = 800
 /** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
-const HIDES = new Set(['p', 'li', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+const HIDES = new Set(['p', 'li', 'list', 'quote', 'table', 'image', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 
 export interface LiveDocHandle {
   insertImages: (files: File[]) => Promise<void>
@@ -47,7 +47,7 @@ interface Unit { from: number; to: number; kind: string }
 type Status = 'saved' | 'pending' | 'invalid' | 'conflict'
 
 /** An editor left with no content (an empty line, or a list marker with nothing after it). */
-const isEmpty = (a: Active): boolean => !a.lines.join('\n').trim() || (a.kind === 'li' && a.len === 1 && syntaxPrefix(a.lines[0]) >= a.lines[0].length)
+const isEmpty = (a: Active): boolean => isEmptyActiveBlock(a)
 
 const unitsOf = (blocks: Block[]): Unit[] => blocks.flatMap((b) => b.k === 'list'
   ? b.items.map((it) => ({ from: it.line, to: it.line, kind: 'li' }))
@@ -101,6 +101,8 @@ export interface LiveDocProps {
   onMoveExpected?: (targetPath: string) => Promise<void> | void
   /** Unobtrusive in-place template bar shown below H1 while the body below H1 is empty. */
   templateBar?: ReactNode
+  /** Keep-alive page visibility: flushes pending debounced edits when leaving the Docs tab. */
+  pageActive?: boolean
 }
 
 function imageAltFromFile(file: File): string {
@@ -109,7 +111,7 @@ function imageAltFromFile(file: File): string {
 }
 
 export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc({
-  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar,
+  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar, pageActive = true,
 }, ref) {
   const t = useT()
   const { toast } = useStore()
@@ -130,16 +132,24 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const caretReq = useRef<number | { start: number; end: number } | null>(null)
   const didAutoFocus = useRef(false)
+  const mountedRef = useRef(true)
+  const crlfRef = useRef(body.includes('\r\n'))
+  const composingRef = useRef(false)
+  const lastCompEndRef = useRef(0)
+  const pendingCompFlushRef = useRef(false)
+  const heldConflictRef = useRef(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const pathRef = useRef(path); pathRef.current = path
   const onSaveRef = useRef(onSave); onSaveRef.current = onSave
   const onTitleCommitRef = useRef(onTitleCommit); onTitleCommitRef.current = onTitleCommit
   const sync = useSyncExternalStore(docSync.subscribe, () => docSync.state)
   const conflict = live && !!sync.conflicts?.some((c) => c.path === path)
+  const inUnsyncedConflicts = live && sync.unsyncedConflicts.includes(path)
   const unsynced = live && sync.unsynced.includes(path)
   const warnings = live ? (sync.warnings[path] ?? []) : []
   /** a write that did not reach the hub and is not retrying (failed, or a conflict set aside with "handle later") */
-  const stuck = unsynced && !conflict && status === 'saved' && !docSync.inFlight(path)
+  const stuck = unsynced && !conflict && (status === 'saved' || (status === 'conflict' && heldConflictRef.current)) && !docSync.inFlight(path)
 
   const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
   const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
@@ -153,39 +163,62 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   }, [])
 
   /* ---------- saving ---------- */
-  const flush = useCallback(() => {
+  const flush = useCallback((force = false) => {
     if (timer.current) { clearTimeout(timer.current); timer.current = undefined }
-    const next = draftRef.current
+    if (!force && composingRef.current) {
+      pendingCompFlushRef.current = true
+      return
+    }
+    pendingCompFlushRef.current = false
+    const next = stripEmptyCreated(draftRef.current, activeRef.current)
     if (next === baseRef.current) { setStatus('saved'); setIssues([]); return }
-    if (live && docSync.hasConflict(path)) { setStatus('conflict'); return }
+    if (live && (docSync.hasConflict(pathRef.current) || heldConflictRef.current)) { setStatus('conflict'); return }
     const found = newIssues(validate(next), validate(baseRef.current))
     if (found.length) { setIssues(found); setStatus('invalid'); return }
     setIssues([])
     baseRef.current = next
     onSaveRef.current(next)
     setStatus('saved')
-  }, [live, path])
+  }, [live])
   const schedule = useCallback(() => {
     setStatus('pending')
     if (timer.current) clearTimeout(timer.current)
-    timer.current = setTimeout(flush, DEBOUNCE_MS)
+    timer.current = setTimeout(() => flush(false), DEBOUNCE_MS)
   }, [flush])
   const change = useCallback((next: string, immediate = false) => {
     setDraft(next)
-    if (immediate) flush(); else schedule()
+    if (immediate) flush(true); else schedule()
   }, [setDraft, flush, schedule])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   // leaving the document (route change, tab hidden, page closed) saves what was typed
   useEffect(() => {
-    const hide = () => { if (document.visibilityState === 'hidden') flush() }
-    window.addEventListener('pagehide', flush); document.addEventListener('visibilitychange', hide)
-    return () => { window.removeEventListener('pagehide', flush); document.removeEventListener('visibilitychange', hide); flush() }
+    const forceFlush = () => flush(true)
+    const hide = () => { if (document.visibilityState === 'hidden') flush(true) }
+    window.addEventListener('pagehide', forceFlush); document.addEventListener('visibilitychange', hide)
+    return () => { window.removeEventListener('pagehide', forceFlush); document.removeEventListener('visibilitychange', hide); flush(true) }
   }, [flush])
-  // the conflict was settled (dialog answered): retry what is pending
-  useEffect(() => { if (!conflict && status === 'conflict') schedule() }, [conflict, status, schedule])
+  // keep-alive page switch away from Docs flushes pending debounced edits immediately
+  const prevPageActive = useRef(pageActive)
+  useEffect(() => {
+    if (prevPageActive.current && !pageActive) flush(true)
+    prevPageActive.current = pageActive
+  }, [pageActive, flush])
+  // the conflict was genuinely resolved (not merely dismissed with "Handle later"): clear hold and retry pending edits
+  useEffect(() => {
+    if (!conflict && !inUnsyncedConflicts) {
+      heldConflictRef.current = false
+      if (status === 'conflict') schedule()
+    }
+  }, [conflict, inUnsyncedConflicts, status, schedule])
 
   /* ---------- the body changed underneath us (another device, an agent, a checkbox elsewhere) ---------- */
   useLayoutEffect(() => {
+    if (body.includes('\r\n')) crlfRef.current = true
     if (body === baseRef.current || body === draftRef.current) { baseRef.current = body; return }
     const mine = draftRef.current
     const merged = mine === baseRef.current ? body : merge3(baseRef.current, mine, body)
@@ -193,7 +226,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       // both sides changed the same lines: keep what is on screen, let the person decide in the conflict dialog
       baseRef.current = mine
       if (timer.current) { clearTimeout(timer.current); timer.current = undefined }
-      if (live) { docSync.holdConflict(path, mine, body); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
+      if (live) { heldConflictRef.current = true; docSync.holdConflict(path, mine, body); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
       return
     }
     baseRef.current = body
@@ -227,7 +260,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     for (let i = start; i < lines.length; i++) {
       const l = lines[i]!.trim()
       if (!l) continue
-      if (!seenH1 && /^#\s*/.test(l)) { seenH1 = true; continue }
+      if (!seenH1 && isH1Line(l)) { seenH1 = true; continue }
       return false
     }
     return true
@@ -238,7 +271,10 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     const ls = draftRef.current.split('\n')
     const src = ls.slice(from, to + 1)
     const hide = HIDES.has(kind)
-    const parts = src.map((l) => (hide ? splitHidden(l) : { text: l, tail: '' }))
+    const parts = src.map((rawLine) => {
+      const l = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      return hide ? splitHidden(l) : { text: l, tail: '' }
+    })
     const visible = parts.map((p) => p.text)
     const text = visible.join('\n')
     caretReq.current = caret === 'end' ? text.length : Math.max(0, Math.min(caret, text.length))
@@ -260,7 +296,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       return { at: a.created.at, shift: -a.created.n }
     }
     setDraft(draftRef.current)
-    flush()
+    flush(true)
     if (a.kind === 'h1') {
       const committed = (a.lines[0] ?? '').replace(/^#\s*/, '').trim()
       if (committed) onTitleCommitRef.current?.(committed)
@@ -275,9 +311,9 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     prevSource.current = source
     if (source) {
       if (activeRef.current) close()
-      else flush()
+      else flush(true)
     } else {
-      flush()
+      flush(true)
     }
   }, [source, close, flush])
 
@@ -285,11 +321,15 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const edit = useCallback((value: string, caret?: number) => {
     const a = activeRef.current
     if (!a) return
-    const next = value.split('\n')
+    const next = value.replace(/\r\n?/g, '\n').split('\n')
     const tails = remapTails(a.lines, a.tails, next)
-    const joined = next.map((l, i) => joinHidden(l, tails[i]))
+    const rawJoined = next.map((l, i) => joinHidden(l, tails[i]))
     const edges = activeEdgesRef.current
+    const useCr = crlfRef.current
     if (edges) {
+      const joined = useCr
+        ? rawJoined.map((l, idx) => (idx < rawJoined.length - 1 || edges.hasAfter ? l + '\r' : l))
+        : rawJoined
       const parts: string[] = []
       if (edges.hasBefore) parts.push(edges.before)
       parts.push(...joined)
@@ -297,11 +337,15 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       draftRef.current = parts.join('\n')
     } else {
       const ls = draftRef.current.split('\n')
+      const hasAfter = a.from + a.len < ls.length
+      const joined = useCr
+        ? rawJoined.map((l, idx) => (idx < rawJoined.length - 1 || hasAfter ? l + '\r' : l))
+        : rawJoined
       ls.splice(a.from, a.len, ...joined)
       draftRef.current = ls.join('\n')
     }
     if (caret !== undefined) caretReq.current = caret
-    setAct({ ...a, len: joined.length, lines: next, tails })
+    setAct({ ...a, len: rawJoined.length, lines: next, tails })
     schedule()
   }, [setAct, schedule])
 
@@ -407,9 +451,9 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         }
       }
     } finally {
-      setUploadingCount((c) => Math.max(0, c - images.length))
+      if (mountedRef.current) setUploadingCount((c) => Math.max(0, c - images.length))
     }
-    if (mdLines.length === 0) return
+    if (!mountedRef.current || mdLines.length === 0) return
 
     const snippet = mdLines.join('\n\n')
     if (source) {
@@ -509,21 +553,30 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   }
 
   const toggleTask = useCallback((line: number) => {
+    const a = activeRef.current
+    const actualLine = adjustLineForActive(line, a)
     const ls = draftRef.current.split('\n')
-    const next = toggleTaskLine(ls[line] ?? '')
-    if (next === ls[line]) return
-    ls[line] = next
+    const raw = ls[actualLine] ?? ''
+    const hasCr = raw.endsWith('\r')
+    const clean = hasCr ? raw.slice(0, -1) : raw
+    const next = toggleTaskLine(clean)
+    if (next === clean) return
+    ls[actualLine] = hasCr ? next + '\r' : next
+    if (a) {
+      captureActiveEdges(ls, a.from, a.len)
+      if (a.origLen !== a.len) setAct({ ...a, origLen: a.len })
+    }
     change(ls.join('\n'), true)
-  }, [change])
+  }, [change, captureActiveEdges, setAct])
 
   /* ---------- keyboard inside the block editor ---------- */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     const a = activeRef.current
     const ta = e.currentTarget
     if (!a) return
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(); return }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(true); return }
     if (e.key === 'Escape') { e.preventDefault(); close(); ta.blur(); return }
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return   // IME (pinyin) is choosing a candidate
+    if (composingRef.current || isImeEnterGuard({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, lastCompEndRef.current)) return
     const v = ta.value, s = ta.selectionStart, en = ta.selectionEnd
     const collapsed = s === en
     const prevUnit = () => [...units].reverse().find((u) => u.to < a.from)
@@ -532,7 +585,12 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       if (a.kind === 'li' && a.len === 1) {
         e.preventDefault()
         const r = splitListItem(v, s)
-        if ('end' in r) { edit(r.end, r.end.length); setAct({ ...activeRef.current!, kind: 'p' }); return }
+        if ('end' in r) {
+          activeRef.current = { ...activeRef.current!, tails: [''] }
+          edit(r.end, r.end.length)
+          setAct({ ...activeRef.current!, kind: 'p', tails: [''] })
+          return
+        }
         if ('above' in r) {
           const ls = draftRef.current.split('\n')
           ls.splice(a.from, 0, r.above)
@@ -554,7 +612,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         const head = v.slice(0, s).replace(/\s+$/, '')
         edit(head)
         if (a.kind === 'h1') {
-          flush()
+          flush(true)
           const committed = head.replace(/^#\s*/, '').trim()
           if (committed) onTitleCommitRef.current?.(committed)
         }
@@ -594,8 +652,18 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     setTimeout(() => { if (taRef.current && document.activeElement !== taRef.current) close() }, 0)
   }
 
+  const onCompositionStart = () => { composingRef.current = true }
+  const onCompositionEnd = () => {
+    composingRef.current = false
+    lastCompEndRef.current = Date.now()
+    if (pendingCompFlushRef.current) {
+      pendingCompFlushRef.current = false
+      schedule()
+    }
+  }
+
   /* ---------- render ---------- */
-  const shown: string = uploadingCount > 0 ? 'uploading' : status === 'invalid' ? 'invalid' : status === 'conflict' || conflict ? 'conflict' : status === 'pending' ? 'pending' : stuck ? 'unsynced' : unsynced ? 'syncing' : 'saved'
+  const shown: string = uploadingCount > 0 ? 'uploading' : status === 'invalid' ? 'invalid' : conflict ? 'conflict' : stuck ? 'unsynced' : status === 'conflict' ? 'conflict' : status === 'pending' ? 'pending' : unsynced ? 'syncing' : 'saved'
   const statusText = shown === 'uploading'
     ? t('docs.img.uploading')
     : shown === 'invalid'
@@ -673,12 +741,14 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         {statusEl}
         {warningBanner}
         {issueList}
-        <textarea ref={taRef} className="docs-live-src" value={draft} spellCheck={false} aria-label={t('docs.ed.label')}
-          onChange={(e) => { change(e.target.value); requestAnimationFrame(autosize) }}
+        <textarea ref={taRef} className="docs-live-src" value={crlfRef.current ? draft.replace(/\r\n/g, '\n') : draft} spellCheck={false} aria-label={t('docs.ed.label')}
+          onChange={(e) => { const v = crlfRef.current ? e.target.value.replace(/\r?\n/g, '\r\n') : e.target.value; change(v); requestAnimationFrame(autosize) }}
+          onCompositionStart={onCompositionStart}
+          onCompositionEnd={onCompositionEnd}
           onPaste={onPasteImages}
           onFocus={() => requestAnimationFrame(ensureVisible)}
-          onBlur={() => flush()}
-          onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush() } }}
+          onBlur={() => flush(true)}
+          onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(true) } }}
           onSelect={ensureVisible} />
         {kb > 0 && <div style={{ height: kb }} aria-hidden />}
       </div>
@@ -707,12 +777,13 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
             <textarea ref={taRef} className={cx('docs-live-ta', `k-${active.kind}`)} value={active.lines.join('\n')} rows={1} spellCheck={false}
               aria-label={t('docs.live.blockLabel')} autoCapitalize="sentences"
               onChange={(e) => edit(e.target.value)} onKeyDown={onKeyDown} onBlur={onBlur}
+              onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
               onSelect={ensureVisible} onFocus={() => requestAnimationFrame(ensureVisible)} />
           </div>
         )}
         <MdBlocks blocks={post} ctx={ctx} live={hooks} />
         {showTemplateBar && (
-          <div className="docs-tplbar-wrap" onMouseDown={(e) => { e.stopPropagation(); flush() }}>
+          <div className="docs-tplbar-wrap" onMouseDown={(e) => { e.stopPropagation(); flush(true) }}>
             {templateBar}
           </div>
         )}

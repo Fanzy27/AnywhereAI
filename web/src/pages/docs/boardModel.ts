@@ -3,6 +3,7 @@
  * Imported by the page and by `web/scripts/docs-ui.mjs`.
  */
 import type { DocNode } from '../../data/types'
+import { isHtmlDocPath, stripHtmlToText } from './docMedia'
 import { parseFrontmatter } from './validate'
 import type { Flat } from './parts'
 
@@ -31,18 +32,51 @@ const bodyAfterFrontmatter = (body: string): string => {
   return body.split('\n').slice(start).join('\n')
 }
 
+function linesOutsideCodeFences(text: string): string[] {
+  const out: string[] = []
+  let fence: { char: '`' | '~'; len: number } | null = null
+  for (const line of text.split('\n')) {
+    if (fence) {
+      const cm = /^\s*(`{3,}|~{3,})\s*$/.exec(line)
+      if (cm && cm[1]![0] === fence.char && cm[1]!.length >= fence.len) fence = null
+      continue
+    }
+    const om = /^\s*(`{3,}|~{3,})(.*)$/.exec(line)
+    if (om && !(om[1]![0] === '`' && (om[2] ?? '').includes('`'))) {
+      fence = { char: om[1]![0] as '`' | '~', len: om[1]!.length }
+      continue
+    }
+    out.push(line)
+  }
+  return out
+}
+
 export function cardSnippet(body: string, max = 140): string {
-  const text = bodyAfterFrontmatter(body)
-    .split('\n')
-    .filter((line) => !line.startsWith('#') && !line.startsWith('>') && !line.startsWith('```') && line.trim() !== '')
-    .map((line) => line.replace(/<!--[\s\S]*?-->/g, '').replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1').replace(/^\s*[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/[*`]/g, '').trim())
+  const text = linesOutsideCodeFences(bodyAfterFrontmatter(body))
+    .filter((line) => !line.startsWith('#') && !line.startsWith('>') && line.trim() !== '')
+    .map((line) => line
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/!\[\[[^\]]+\]\]/g, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+      .replace(/\[\[([^\]]+)\]\]/g, '$1')
+      .replace(/^\s*[-*+]\s*(\[[ xX]\]\s*)?/, '')
+      .replace(/[*`]/g, '')
+      .trim())
     .filter(Boolean)
     .join(' ')
   return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text
 }
 
 export function openTodoCount(body: string): number {
-  return (bodyAfterFrontmatter(body).match(/^\s*[-*+]\s*\[ \]\s+/gm) ?? []).length
+  return linesOutsideCodeFences(bodyAfterFrontmatter(body))
+    .filter((line) => /^\s*[-*+]\s*\[ \]\s+/.test(line))
+    .length
+}
+
+function htmlCardSnippet(body: string, max = 140): string {
+  const text = stripHtmlToText(body).replace(/\s+/g, ' ').trim()
+  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text
 }
 
 /** Build one card per document (folders and sealed/system zone stay out of the board). */
@@ -52,7 +86,8 @@ export function buildBoardCards(files: readonly Flat[], bodyOf: (f: Flat) => str
     const n = f.node
     if (n.type === 'folder' || n.zone === 'sealed' || n.zone === 'system') continue
     const body = bodyOf(f)
-    const fm = parseFrontmatter(body)
+    const isHtml = n.type === 'html' || isHtmlDocPath(n.path)
+    const fm = isHtml ? null : parseFrontmatter(body)
     const fields = fm && 'fields' in fm ? (fm.fields as Record<string, unknown>) : {}
     const status = typeof fields['status'] === 'string' ? fields['status'] : undefined
     const meta = metaOf(f)
@@ -62,12 +97,12 @@ export function buildBoardCards(files: readonly Flat[], bodyOf: (f: Flat) => str
       title: n.title,
       type: n.type,
       zone: n.zone,
-      snippet: cardSnippet(body),
+      snippet: isHtml ? htmlCardSnippet(body) : cardSnippet(body),
       ...(status ? { status } : {}),
       by: meta.by,
       ...(meta.agent ? { agent: meta.agent } : {}),
       ago: meta.ago,
-      openTodos: openTodoCount(body),
+      openTodos: isHtml ? 0 : openTodoCount(body),
       folder: top?.title ?? n.type,
     })
   }

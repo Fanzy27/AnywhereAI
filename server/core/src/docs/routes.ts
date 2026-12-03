@@ -18,6 +18,7 @@ import type { Log } from '../util/logger.ts'
 import { requireScope, type Principal } from '../auth/service.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+import { isSealedPath } from './paths.ts'
 import { DOC_ASSET_MAX_BYTES, DocAssetStore } from './assets.ts'
 import { revert } from './revert.ts'
 import { registerDocSync } from './sync.ts'
@@ -394,9 +395,20 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
     const q = parse(GetQuery, req.query)
+    if (isAgentToken(p, human)) {
+      if (isSealedPath(docPath)) {
+        throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+      }
+      if (q.revision !== undefined) {
+        const cur = await getDoc(d.hub.db, docPath)
+        if (cur?.agent_access === 'none') {
+          throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+        }
+      }
+    }
     const doc = await getDoc(d.hub.db, docPath, q)
     if (!doc) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
-    if (isAgentToken(p, human) && (doc.agent_access === 'none' || doc.path.startsWith('sealed/'))) {
+    if (isAgentToken(p, human) && (doc.agent_access === 'none' || isSealedPath(doc.path))) {
       throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
     }
     return { doc }
@@ -418,7 +430,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
     if (isAgentToken(p, human)) {
-      if (docPath.startsWith('sealed/')) throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+      if (isSealedPath(docPath)) throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
       const cur = await getDoc(d.hub.db, docPath)
       if (cur?.agent_access === 'none') throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
     }
@@ -442,8 +454,8 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     return { path: r.rows[0].path, access: r.rows[0].agent_access }
   })
   app.patch('/api/v1/doc-access', async (req) => {
-    const { p } = await auth(req, { write: true })
-    if (p.kind === 'token' && p.agent === true) throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot change document access')
+    const { p, human } = await auth(req, { write: true, scope: 'write' })
+    humanOnly(human && !isAgentToken(p, human), 'changing document access')
     const b = parse(AccessBody, req.body ?? {})
     const r = await d.hub.db.query<{ path: string; agent_access: string }>('UPDATE documents SET agent_access=$2, updated_at=$3 WHERE path=$1 RETURNING path, agent_access', [b.path, b.access, (d.now ?? Date.now)()])
     if (!r.rows[0]) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')

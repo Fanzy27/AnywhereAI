@@ -54,7 +54,7 @@ export interface ParsedWorkbench { layout: WorkbenchLayout; errors: WbIssue[] }
 const ITEM_RE = /^\s*(?:[-*]\s+)?([^\s{<]+)\s*(\{[^}]*\})?\s*(?:<!--.*-->)?\s*$/
 const BULLET_RE = /^\s*[-*]\s+\S/
 const EMBED_RE = /^\s*!\[\[([^\]#|]+?)(?:#([^\]|]+?))?\]\]\s*$/
-const HTML_RE = /<\/?[A-Za-z][\w:-]*(?:\s[^>]*)?\/?>|<\/?[A-Za-z][\w:-]*\s*$/
+const HTML_RE = /<\/?[A-Za-z][\w:-]*(?:\s[^>]*)?\/?>|<[A-Za-z][\w-]*\/[A-Za-z][^>]*>|<\/?[A-Za-z][\w:-]*\s*$/
 const FENCE_OPEN = /^\s*(`{3,})\s*([\w-]*)\s*$/
 const FENCE_ANY = /^\s*(`{3,})/
 

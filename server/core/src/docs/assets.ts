@@ -8,7 +8,7 @@ import { createReadStream, existsSync, type ReadStream } from 'node:fs'
 import { mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { ProtocolError } from '@anywhereai/protocol'
-import { IMAGE_ASSET_EXT_BY_MIME, imageMimeFromPath, isImageAssetPath, MAX_SEGMENTS } from '@anywhereai/docs'
+import { decodeBasicHtmlEntities, IMAGE_ASSET_EXT_BY_MIME, imageMimeFromPath, isImageAssetPath, MAX_PATH_LEN, MAX_SEGMENTS } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { isSafeDocPath } from './types.ts'
@@ -123,10 +123,73 @@ function normalizeMime(raw: string | undefined): string {
 
 export function resolveDocAssetMime(filePath: string, rawMediaType?: string): string | null {
   const fromPath = imageMimeFromPath(filePath)
-  if (fromPath) return fromPath
   const norm = normalizeMime(rawMediaType)
+  // If an explicit non-generic Content-Type was provided, reject non-image MIME types even if the filename looks like an image.
+  if (norm && norm !== 'application/octet-stream' && !IMAGE_ASSET_EXT_BY_MIME[norm]) {
+    return null
+  }
+  if (fromPath) return fromPath
   if (norm && IMAGE_ASSET_EXT_BY_MIME[norm]) return norm === 'image/jpg' ? 'image/jpeg' : norm
   return null
+}
+
+/** Validate magic bytes for raster formats and reject active script/XSS payloads in SVG uploads. */
+export function validateImagePayload(mediaType: string, data: Buffer): string | null {
+  switch (mediaType) {
+    case 'image/png':
+      return data.length >= 8 &&
+        data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
+        data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+        ? null
+        : 'payload does not match PNG signature'
+    case 'image/jpeg':
+      return data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
+        ? null
+        : 'payload does not match JPEG signature'
+    case 'image/gif': {
+      const head = data.subarray(0, 6).toString('ascii')
+      return head === 'GIF87a' || head === 'GIF89a' ? null : 'payload does not match GIF signature'
+    }
+    case 'image/webp':
+      return data.length >= 12 &&
+        data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        data.subarray(8, 12).toString('ascii') === 'WEBP'
+        ? null
+        : 'payload does not match WebP signature'
+    case 'image/bmp':
+      return data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d
+        ? null
+        : 'payload does not match BMP signature'
+    case 'image/x-icon':
+    case 'image/vnd.microsoft.icon':
+      return data.length >= 4 && data[0] === 0x00 && data[1] === 0x00 && (data[2] === 0x01 || data[2] === 0x02) && data[3] === 0x00
+        ? null
+        : 'payload does not match ICO signature'
+    case 'image/avif':
+      return data.length >= 12 && data.subarray(4, 8).toString('ascii') === 'ftyp'
+        ? null
+        : 'payload does not match AVIF signature'
+    case 'image/svg+xml': {
+      if (data.includes(0x00)) return 'SVG payload contains NUL bytes'
+      const text = data.toString('utf8')
+      const noComments = text.replace(/<!--[\s\S]*?-->/g, '')
+      const decoded = decodeBasicHtmlEntities(noComments)
+      if (!/<\s*svg\b/i.test(noComments)) return 'payload does not contain an <svg> root element'
+      if (
+        /<\s*script\b/i.test(noComments) ||
+        /<[a-z][^>]*[\s/]on[a-z]+\s*=/i.test(noComments) ||
+        /<\s*(?:foreignObject|iframe|embed|object|applet)\b/i.test(noComments) ||
+        /(?:javascript|vbscript)\s*:/i.test(decoded) ||
+        /data\s*:\s*text\/html/i.test(decoded) ||
+        /<\s*(?:set|animate)\b[^>]*attributeName\s*=\s*["']?\s*(?:on[a-z]+|href|xlink:href)/i.test(noComments)
+      ) {
+        return 'SVG payload contains blocked active script/XSS constructs'
+      }
+      return null
+    }
+    default:
+      return 'unsupported image media type'
+  }
 }
 
 function sanitizeAssetSegment(raw: string): string {
@@ -146,9 +209,11 @@ export function buildSuggestedAssetPath(opts: {
   uniqueSuffix?: string | undefined
 }): string {
   let dir = 'assets'
+  let isSealedDoc = false
   if (opts.docPath && isSafeDocPath(opts.docPath)) {
     const top = opts.docPath.split('/')[0] ?? ''
-    if (top !== 'system') {
+    isSealedDoc = top.toLowerCase() === 'sealed'
+    if (top.toLowerCase() !== 'system') {
       const parent = opts.docPath.includes('/') ? opts.docPath.slice(0, opts.docPath.lastIndexOf('/')) : ''
       dir = parent ? `${parent}/assets` : 'assets'
     }
@@ -161,8 +226,15 @@ export function buildSuggestedAssetPath(opts: {
   const rawStem = extFromName && rawName.toLowerCase().endsWith(extFromName)
     ? rawName.slice(0, -extFromName.length)
     : rawName
-  const stem = sanitizeAssetSegment(rawStem || 'image')
   const suffix = opts.uniqueSuffix ? `-${opts.uniqueSuffix}` : ''
+  if (
+    dir.length + 2 + suffix.length + validExt.length > MAX_PATH_LEN ||
+    dir.split('/').length + 1 > MAX_SEGMENTS
+  ) {
+    dir = isSealedDoc ? 'sealed/assets' : 'assets'
+  }
+  const maxStemLen = Math.max(1, Math.min(72, MAX_PATH_LEN - dir.length - 1 - suffix.length - validExt.length))
+  const stem = sanitizeAssetSegment(rawStem || 'image').slice(0, maxStemLen) || 'image'
   return `${dir}/${stem}${suffix}${validExt}`
 }
 
@@ -219,10 +291,10 @@ export class DocAssetStore {
     if (segs.length > MAX_SEGMENTS + 1) {
       throw new ProtocolError('E_VALIDATION', 'document asset path is too deep', { path })
     }
-    if (segs[0] === 'system') {
+    if (segs[0]?.toLowerCase() === 'system') {
       throw new ProtocolError('E_FORBIDDEN', 'assets cannot be stored under system/')
     }
-    if (!opts.allowSealed && segs[0] === 'sealed') {
+    if (!opts.allowSealed && segs[0]?.toLowerCase() === 'sealed') {
       throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot write sealed assets')
     }
     if (!isImageAssetPath(clean)) {
@@ -251,11 +323,26 @@ export class DocAssetStore {
       })
     }
 
+    const normInputMime = normalizeMime(input.mediaType)
+    if (normInputMime && normInputMime !== 'application/octet-stream' && !IMAGE_ASSET_EXT_BY_MIME[normInputMime]) {
+      throw new ProtocolError('E_VALIDATION', 'unsupported image media type', { mediaType: normInputMime })
+    }
+
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     let targetPath: string
     if (input.path && input.path.trim() !== '') {
       targetPath = this.validateAssetPath(input.path, { allowSealed: input.allowSealed !== false })
     } else {
+      const rawName = (input.fileName ?? '').trim().replace(/^.*[\\/]/, '')
+      const extFromName = rawName.includes('.') ? rawName.slice(rawName.lastIndexOf('.')).toLowerCase() : ''
+      const hasValidNameExt = Boolean(extFromName && isImageAssetPath('x' + extFromName))
+      const hasValidMime = Boolean(normInputMime && IMAGE_ASSET_EXT_BY_MIME[normInputMime])
+      if (!hasValidNameExt && !hasValidMime) {
+        throw new ProtocolError('E_VALIDATION', 'unsupported document image asset extension or media type', {
+          ...(input.fileName ? { fileName: input.fileName } : {}),
+          ...(normInputMime ? { mediaType: normInputMime } : {}),
+        })
+      }
       const base = buildSuggestedAssetPath({
         docPath: input.docPath,
         fileName: input.fileName,
@@ -281,13 +368,21 @@ export class DocAssetStore {
     if (!mediaType) {
       throw new ProtocolError('E_VALIDATION', 'unsupported image media type', { path: targetPath })
     }
+    const payloadErr = validateImagePayload(mediaType, input.data)
+    if (payloadErr) {
+      throw new ProtocolError('E_VALIDATION', payloadErr, { path: targetPath, mediaType })
+    }
 
     const ts = this.now()
     const session = input.session || 'ui'
     const dest = this.blobPath(sha256)
 
     await this.db.tx(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_ASSET_LOCK_NS, sha256])
+      const prev = (await tx.query<{ sha256: string }>('SELECT sha256 FROM document_assets WHERE path = $1 FOR UPDATE', [targetPath])).rows[0]
+      const lockHashes = [...new Set(prev && prev.sha256 !== sha256 ? [sha256, prev.sha256] : [sha256])].sort()
+      for (const h of lockHashes) {
+        await tx.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_ASSET_LOCK_NS, h])
+      }
       await ensureBlobOnDisk(dest, input.data)
       await tx.query(
         `INSERT INTO document_assets (path, sha256, media_type, size_bytes, session, created_at, updated_at)
@@ -300,6 +395,12 @@ export class DocAssetStore {
            updated_at = EXCLUDED.updated_at`,
         [targetPath, sha256, mediaType, input.data.length, session, ts],
       )
+      if (prev && prev.sha256 !== sha256) {
+        const stillUsed = await tx.query('SELECT 1 FROM document_assets WHERE sha256 = $1 LIMIT 1', [prev.sha256])
+        if ((stillUsed.rowCount ?? 0) === 0) {
+          await unlink(this.blobPath(prev.sha256)).catch(() => undefined)
+        }
+      }
     })
 
     if (input.mirror !== false) {
@@ -337,7 +438,10 @@ export class DocAssetStore {
    */
   async resolve(rawTarget: string, opts: { fromDoc?: string | undefined; excludeSealed?: boolean | undefined } = {}): Promise<DocAssetRow | null> {
     const candidates = assetResolutionCandidates(rawTarget, opts.fromDoc)
-    const allowed = (row: DocAssetRow): boolean => !(opts.excludeSealed && (row.path === 'sealed' || row.path.startsWith('sealed/')))
+    const allowed = (row: DocAssetRow): boolean => {
+      const lp = row.path.toLowerCase()
+      return !(opts.excludeSealed && (lp === 'sealed' || lp.startsWith('sealed/')))
+    }
 
     if (candidates.length > 0) {
       const r = await this.db.query<DocAssetRow>(
@@ -387,7 +491,7 @@ export class DocAssetStore {
       where.push(`path LIKE $${String(args.length)} ESCAPE '\\'`)
     }
     if (opts.excludeSealed) {
-      where.push(`path <> 'sealed' AND path NOT LIKE 'sealed/%'`)
+      where.push(`lower(path) <> 'sealed' AND lower(path) NOT LIKE 'sealed/%'`)
     }
     args.push(limit)
     const r = await this.db.query<DocAssetRow>(

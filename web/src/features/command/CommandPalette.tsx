@@ -22,9 +22,10 @@ import { isBot, isBuiltinWorkerBot } from '../chat/botUi'
 import { Kbd, Overlay, cx } from '../../ui'
 import {
   buildCommandItems,
+  createImeGuard,
+  createLatestSearchGate,
   cycleTheme,
   globalSearch,
-  isImeComposing,
   type CommandGroup,
   type CommandItem,
   type GlobalSearchResponse,
@@ -81,47 +82,65 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
   const calSync = useCalendarSync()
   const listId = useId()
   const [query, setQuery] = useState('')
+  const [composing, setComposing] = useState(false)
   const [activeIdx, setActiveIdx] = useState(0)
   const [remote, setRemote] = useState<GlobalSearchResponse | null>(null)
   const [searching, setSearching] = useState(false)
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const imeGuardRef = useRef(createImeGuard())
+  const searchGateRef = useRef(createLatestSearchGate())
 
   useEffect(() => {
     if (commandOpen) {
       setQuery('')
+      setComposing(false)
       setActiveIdx(0)
       setRemote(null)
       setSearching(false)
+      searchGateRef.current.reset()
+    } else {
+      searchGateRef.current.reset()
     }
   }, [commandOpen])
 
-  // Debounced live hub search (180ms) with AbortController
+  // Debounced live hub search (180ms) with AbortController + monotonic latest-wins race guard.
+  // Pauses while a Chinese/CJK IME composition is active so intermediate pinyin never spams the server.
   useEffect(() => {
     const trimmed = query.trim()
     if (!commandOpen || !live || trimmed.length === 0) {
+      searchGateRef.current.reset()
       setRemote(null)
       setSearching(false)
       return
     }
+    if (composing) {
+      searchGateRef.current.reset()
+      setSearching(false)
+      return
+    }
     const ctrl = new AbortController()
+    const token = searchGateRef.current.begin(trimmed)
     setSearching(true)
     const timer = window.setTimeout(() => {
       void globalSearch(trimmed, { limitPerType: 8, includeArchived: true, signal: ctrl.signal })
         .then((res) => {
-          if (!ctrl.signal.aborted) {
+          if (!ctrl.signal.aborted && searchGateRef.current.isCurrent(token, trimmed)) {
             setRemote(res)
             setSearching(false)
           }
         })
         .catch(() => {
-          if (!ctrl.signal.aborted) setSearching(false)
+          if (!ctrl.signal.aborted && searchGateRef.current.isCurrent(token, trimmed)) {
+            setRemote(null)
+            setSearching(false)
+          }
         })
     }, 180)
     return () => {
       window.clearTimeout(timer)
       ctrl.abort()
     }
-  }, [commandOpen, live, query])
+  }, [commandOpen, live, query, composing])
 
   const resolvedTheme: 'light' | 'dark' =
     typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'
@@ -227,7 +246,12 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
   )
 
   const onInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (isImeComposing(e)) return
+    if (e.key === 'Escape' && imeGuardRef.current.shouldBlockEscape(e)) {
+      e.stopPropagation()
+      e.nativeEvent.stopPropagation()
+      return
+    }
+    if (imeGuardRef.current.shouldBlockKey(e)) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (built.items.length > 0) setActiveIdx((i) => (i + 1) % built.items.length)
@@ -268,6 +292,8 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
             placeholder={t('cmd.placeholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={() => { imeGuardRef.current.onCompositionStart(); setComposing(true) }}
+            onCompositionEnd={() => { imeGuardRef.current.onCompositionEnd(); setComposing(false) }}
             onKeyDown={onInputKeyDown}
           />
           {searching && <Loader2 size={15} className="cmd-spin" aria-label={t('cmd.searching')} />}

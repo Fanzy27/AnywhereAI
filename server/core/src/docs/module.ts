@@ -66,7 +66,7 @@ export function parseModule(path: string, body: string): ModuleParse {
   if (f['doc_type']) def.docType = f['doc_type']
   if (f['shard']) def.shard = f['shard']
 
-  const lines = body.split('\n')
+  const lines = body.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l))
   let section: 'fields' | 'rules' | null = null
   let fence: string | null = null
   for (let i = fm.end + 1; i < lines.length; i++) {

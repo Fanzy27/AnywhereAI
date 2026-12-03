@@ -14,7 +14,7 @@ import type { Log } from '../util/logger.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { guideBodies, receiptsOf } from './guides.ts'
 import { DELETED_HASH, type ApprovalNeed, type ApprovalVerifier } from './approvals.ts'
-import { agentLockOf, coreRootOf, shardIssueOf } from './paths.ts'
+import { agentLockOf, coreRootOf, isSealedPath, shardIssueOf } from './paths.ts'
 import { validateDocBody } from './validate.ts'
 import { checkAgainstModule, fmValue, isModulePath, loadModules, parseModule, uniqueClashes, type ModuleDef } from './module.ts'
 import { CommitInputSchema, DeleteSchema, Lang, SessionStr, WriteSchema, type AgentAccess, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type CommitWarning, type DocEventSink, type DocWrittenEvent, type PathWarnings } from './types.ts'
@@ -163,6 +163,10 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
           if (sh) add(p, 'C', { code: 'E_SHARD_PATH', line: 1, params: { path: p, expected: sh.expected, kind: sh.kind, legacy: sh.legacy ? 1 : 0 },
             expected: sh.legacy ? `new journal documents use the sharded path "${sh.expected}" (the flat path is read-only legacy)` : `journal paths follow the date: ${sh.expected}`,
             fix: `write the document at "${sh.expected}"` })
+          else if (p.startsWith('calendar/')) {
+            const sw = shardWarningOf(p, w.body)
+            if (sw) addWarn(p, sw)
+          }
           for (const ti of findAgentTodoDoneIssues(p, cur.get(p)?.body, w.body)) add(p, 'C', ti)
         }
       }
@@ -181,7 +185,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       const acc = await c.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])', [effective])
       const restricted = new Map(acc.rows.filter((r) => r.agent_access !== 'open').map((r) => [r.path, r.agent_access]))
       for (const p of effective) {
-        const a = restricted.get(p) ?? (p.startsWith('sealed/') ? 'none' : undefined)
+        const a = restricted.get(p) ?? (isSealedPath(p) ? 'none' : undefined)
         if (a !== undefined) add(p, 'C', { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: a },
           expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
       }
@@ -193,7 +197,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
     const mods = allDocsForMods.length > 0 ? await loadModules(c, allDocsForMods.map((w) => w.path), pendingForMods) : new Map<string, ModuleDef | undefined>()
     for (const w of allDocsForMods) {
       const m = mods.get(w.path)
-      if (m && (m.shard === 'YYYY' || m.shard === 'YYYY/MM')) {
+      if (m && (m.shard === 'YYYY' || m.shard === 'YYYY/MM') && !(warningsByPath.get(w.path)?.some((x) => x.code === 'W_SHARD_PATH'))) {
         const sw = shardWarningOf(w.path, w.body, { shard: m.shard, moduleDir: m.dir })
         if (sw) addWarn(w.path, sw)
       }
@@ -261,7 +265,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       const hash = sha256hex(w.body)
       const ftsText = isHtmlDocPath(w.path) ? stripHtmlToText(w.body) : w.body
       const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(w.path) ? ftsText.slice(0, 65_536) : '')
-      const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path)
+      const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path) ?? (isSealedPath(w.path) ? 'none' : undefined)
       if (explicitAccess !== undefined) {
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)
@@ -323,11 +327,14 @@ function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, a
   const out: CommitIssue[] = []
   const openById = new Set<string>()
   const openByText = new Set<string>()
+  const alreadyDoneById = new Set<string>()
   if (beforeBody !== undefined) {
     for (const t of parseTodos(path, beforeBody)) {
       if (!t.done) {
         openById.add(t.id)
         openByText.add(t.text)
+      } else {
+        alreadyDoneById.add(t.id)
       }
     }
   }
@@ -355,8 +362,8 @@ function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, a
     const ln = l.i + 1
     if (reportedLines.has(ln)) continue
     const { comment } = splitTail(m[4]!, 'todo')
-    if (comment?.fields?.state === 'done' && (m[2] === ' ' || !beforeBody || openById.has(comment.id ?? ''))) {
-      const tid = comment.id ?? ''
+    const tid = comment?.id ?? ''
+    if (comment?.fields?.state === 'done' && (m[2] === ' ' || !beforeBody || openById.has(tid) || !alreadyDoneById.has(tid))) {
       out.push({
         code: 'E_AGENT_TODO_DONE',
         line: ln,
@@ -382,7 +389,14 @@ function fail(found: Found[], approvalPaths: string[] | undefined): CommitFail {
   else if (has('E_DOC_NOT_FOUND')) code = 'E_DOC_NOT_FOUND'
   else {
     const s = sorted[0]!.stage
-    code = s === 'G' ? 'E_GUIDE_UNREAD' : s === 'C' ? (sorted[0]!.issue.code === 'E_SHARD_PATH' ? 'E_SHARD_PATH' : 'E_CORE_LOCKED') : s === 'P' ? 'E_APPROVAL_REQUIRED' : 'E_DOC_INVALID'
+    const firstCode = sorted[0]!.issue.code
+    code = s === 'G'
+      ? 'E_GUIDE_UNREAD'
+      : s === 'C'
+        ? (firstCode === 'E_SHARD_PATH' ? 'E_SHARD_PATH' : firstCode === 'E_AGENT_ACCESS' ? 'E_AGENT_ACCESS' : 'E_CORE_LOCKED')
+        : s === 'P'
+          ? 'E_APPROVAL_REQUIRED'
+          : 'E_DOC_INVALID'
   }
   return { ok: false, code, issues: [...byPath].map(([path, issues]) => ({ path, issues })), ...(approvalPaths ? { approvalPaths } : {}) }
 }

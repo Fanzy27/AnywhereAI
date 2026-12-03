@@ -10,7 +10,7 @@ export interface DocInfo { path: string; type?: string; title?: string }
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
 
 const bodyType = (path: string, md: string | undefined): string | undefined =>
-  isHtmlDocPath(path) ? 'html' : md?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1]
+  isHtmlDocPath(path) ? 'html' : md?.match(/^\uFEFF?---\r?\n[\s\S]*?^type:\s*["']?([\w-]+)["']?/m)?.[1]
 const bodyTitle = (path: string, md: string | undefined): string | undefined =>
   isHtmlDocPath(path) ? extractHtmlTitle(md, path) : (md?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop())
 

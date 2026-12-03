@@ -43,6 +43,7 @@ import { MAX_PROJECT_NESTING, orderFromBody, projectAncestorsOf, shapeTree } fro
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
 import { type MdCtx } from './markdown'
 import { LiveDoc, type LiveDocHandle } from './LiveDoc'
+import { isH1Line } from './liveEdit'
 import { DocsImageLightbox, type LightboxImage } from './DocsImageLightbox'
 import { HtmlDocView } from './HtmlDocView'
 import { isHtmlDocPath, replaceHtmlTitle, stripHtmlToText } from './docMedia'
@@ -112,7 +113,7 @@ function replaceH1(body: string, title: string): string {
   for (let i = start; i < lines.length; i++) {
     const l = lines[i]!.trim()
     if (!l) continue
-    if (/^#\s*/.test(l)) { lines[i] = `# ${title}`; return lines.join('\n') }
+    if (isH1Line(l)) { lines[i] = `# ${title}`; return lines.join('\n') }
     break
   }
   lines.splice(start, 0, `# ${title}`, '')
@@ -156,6 +157,27 @@ function loadSideWidth(): number {
     if (Number.isFinite(n) && n >= 200 && n <= 420) return n
   } catch { /* ignore */ }
   return 248
+}
+
+function waitForDocIdle(path: string, timeoutMs = 4000): Promise<void> {
+  if (!docSync.inFlight(path)) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    let done = false
+    let poll: ReturnType<typeof setInterval> | undefined
+    const finish = () => {
+      if (done) return
+      done = true
+      unsub()
+      clearTimeout(timer)
+      if (poll) clearInterval(poll)
+      resolve()
+    }
+    const check = () => { if (!docSync.inFlight(path)) finish() }
+    const unsub = docSync.subscribe(() => { queueMicrotask(check) })
+    poll = setInterval(check, 25)
+    const timer = setTimeout(finish, timeoutMs)
+    check()
+  })
 }
 
 export default function Page(props: PageProps) {
@@ -202,6 +224,17 @@ function DocsPageInner({ param, go }: PageProps) {
   const [deleteTarget, setDeleteTarget] = useState<{ node: DocNode; childCount: number } | null>(null)
   const [justCreatedPath, setJustCreatedPath] = useState<string | null>(null)
   const autoRenamePaths = useRef<Set<string>>(new Set())
+  const movedPathsRef = useRef<Map<string, string>>(new Map())
+  const deletedPathsRef = useRef<Set<string>>(new Set())
+  const editorKeyRef = useRef<Map<string, string>>(new Map())
+  const editorKeySeqRef = useRef(0)
+  const movingPathsRef = useRef<Set<string>>(new Set())
+  const pendingMoveSavesRef = useRef<Map<string, string>>(new Map())
+  const recordMovedPath = useCallback((from: string, to: string) => {
+    movedPathsRef.current.delete(to)
+    deletedPathsRef.current.delete(to)
+    movedPathsRef.current.set(from, to)
+  }, [])
 
   /* ---------- real 1:1 filesystem tree ---------- */
   const docsShaped = useMemo<DocNode[]>(() => {
@@ -542,6 +575,9 @@ function DocsPageInner({ param, go }: PageProps) {
     const body = templateId
       ? templateById(templateId).body(defaultTitle, ymd(0))
       : `---\ntype: note\ncreated: ${ymd(0)}\n---\n# ${defaultTitle}\n\n`
+    movedPathsRef.current.delete(path)
+    deletedPathsRef.current.delete(path)
+    if (!isHtml) editorKeyRef.current.set(path, `new:${++editorKeySeqRef.current}`)
     putDocumentBody(path, body, { updatedAt: localIso(nowDate), by: 'human' })
     if (!isHtml) {
       autoRenamePaths.current.add(path)
@@ -610,9 +646,32 @@ function DocsPageInner({ param, go }: PageProps) {
     const others = new Set([...takenPaths].filter((p) => p !== docPath))
     const target = uniqueDocPath(parent, trimmed, others, t('docs.untitled'))
     if (target === docPath) return
-    const res = await moveDoc(docPath, target, 'doc')
-    if (res.ok) go('docs', target)
-  }, [t, takenPaths, moveDoc, go])
+    if (live) await waitForDocIdle(docPath)
+    movingPathsRef.current.add(docPath)
+    let res: Awaited<ReturnType<typeof moveDoc>>
+    try {
+      res = await moveDoc(docPath, target, 'doc')
+    } finally {
+      movingPathsRef.current.delete(docPath)
+    }
+    const buffered = pendingMoveSavesRef.current.get(docPath)
+    pendingMoveSavesRef.current.delete(docPath)
+    if (res.ok) {
+      const stableKey = editorKeyRef.current.get(docPath) ?? docPath
+      editorKeyRef.current.delete(docPath)
+      editorKeyRef.current.set(target, stableKey)
+      recordMovedPath(docPath, target)
+      for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
+      go('docs', target)
+      if (buffered !== undefined) {
+        putDocumentBody(target, buffered, { updatedAt: localIso(currentTime()), by: 'human' })
+        setMetaEdits((m) => ({ ...m, [target]: { by: 'human', ago: 0 } }))
+      }
+    } else if (buffered !== undefined) {
+      putDocumentBody(docPath, buffered, { updatedAt: localIso(currentTime()), by: 'human' })
+      setMetaEdits((m) => ({ ...m, [docPath]: { by: 'human', ago: 0 } }))
+    }
+  }, [live, t, takenPaths, moveDoc, recordMovedPath, go, putDocumentBody])
 
   /* ---------- inline new folder ---------- */
   const startNewFolder = useCallback((parentDir: string) => {
@@ -677,6 +736,8 @@ function DocsPageInner({ param, go }: PageProps) {
       if (target === path) return
       const res = await moveDoc(path, target, 'folder')
       if (res.ok) {
+        recordMovedPath(path, target)
+        for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
         const nLinks = res.updatedLinks?.length ?? 0
         toast(nLinks > 0 ? t('docs.toast.movedLinks', { to: target, n: nLinks }) : t('docs.rename.done'), {
           tone: 'ok',
@@ -693,12 +754,15 @@ function DocsPageInner({ param, go }: PageProps) {
     // Document rename: move path if slug changed, and update H1 / HTML <title>
     let finalPath = path
     if (target !== path) {
+      if (live) await waitForDocIdle(path)
       const res = await moveDoc(path, target, 'doc')
       if (!res.ok) {
         toast(t('docs.toast.moveFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
         return
       }
       finalPath = target
+      recordMovedPath(path, target)
+      for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
       const nLinks = res.updatedLinks?.length ?? 0
       toast(nLinks > 0 ? t('docs.toast.movedLinks', { to: target, n: nLinks }) : t('docs.rename.done'), {
         tone: 'ok',
@@ -712,7 +776,7 @@ function DocsPageInner({ param, go }: PageProps) {
     if (nextB !== curB) putDocumentBody(finalPath, nextB, { updatedAt: localIso(currentTime()), by: 'human' })
     if (curPath === path && finalPath !== path) go('docs', finalPath)
     else if (curPath?.startsWith(path + '/') && finalPath !== path) go('docs', `${finalPath}${curPath.slice(path.length)}`)
-  }, [renamingPath, renameValue, byPath, moveDoc, toast, t, curPath, go, edits, bodyOf, putDocumentBody])
+  }, [live, renamingPath, renameValue, byPath, moveDoc, recordMovedPath, toast, t, curPath, go, edits, bodyOf, putDocumentBody])
 
   /* ---------- drag & drop move / sibling reorder ---------- */
   const handleDropMove = useCallback(async (srcPath: string, targetPath: string, pos: 'into' | 'before' | 'after') => {
@@ -729,12 +793,15 @@ function DocsPageInner({ param, go }: PageProps) {
       const base = baseNameOf(srcPath)
       const dest = desiredParent ? `${desiredParent}/${base}` : base
       if (dest !== srcPath) {
+        if (live && src.node.type !== 'folder') await waitForDocIdle(srcPath)
         const res = await moveDoc(srcPath, dest, src.node.type === 'folder' ? 'folder' : 'doc')
         if (!res.ok) {
           toast(t('docs.toast.moveFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
           return
         }
         currentSrcPath = dest
+        recordMovedPath(srcPath, dest)
+        for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
         const nLinks = res.updatedLinks?.length ?? 0
         toast(nLinks > 0 ? t('docs.toast.movedLinks', { to: dest, n: nLinks }) : t('docs.toast.moved', { to: dest }), {
           tone: 'ok',
@@ -769,7 +836,7 @@ function DocsPageInner({ param, go }: PageProps) {
         if (desiredParent === srcParent) toast(t('docs.toast.reordered'))
       }
     }
-  }, [byPath, moveDoc, toast, t, expandAncestors, curPath, go, docsShaped, edits, live, lang, putDocumentBody])
+  }, [byPath, moveDoc, recordMovedPath, toast, t, expandAncestors, curPath, go, docsShaped, edits, live, lang, putDocumentBody])
 
   /* ---------- open / create folder AGENTS.md rules ---------- */
   const openFolderRules = useCallback((folderPath: string) => {
@@ -817,8 +884,11 @@ function DocsPageInner({ param, go }: PageProps) {
     setDeleteTarget(null)
     const prefix = `${node.path}/`
     if (node.type === 'folder') {
+      const folderDocs = files.filter((f) => f.node.path.startsWith(prefix)).map((f) => f.node.path)
       const res = await deleteFolder(node.path, true)
       if (res.ok) {
+        deletedPathsRef.current.add(node.path)
+        for (const fp of folderDocs) deletedPathsRef.current.add(fp)
         toast(t('docs.toast.folderDeleted', { name: node.title }), {
           tone: 'ok',
           ...(res.changesetId ? { undo: () => { void docSync.revert(res.changesetId!, '') } } : {}),
@@ -831,7 +901,13 @@ function DocsPageInner({ param, go }: PageProps) {
     }
     // Delete document + any owned child docs
     const ownedKids = files.filter((f) => f.node.path.startsWith(prefix)).map((f) => f.node.path)
-    for (const kp of ownedKids) putDocumentBody(kp, undefined, { updatedAt: localIso(currentTime()), by: 'human' })
+    for (const kp of ownedKids) {
+      deletedPathsRef.current.add(kp)
+      editorKeyRef.current.delete(kp)
+      putDocumentBody(kp, undefined, { updatedAt: localIso(currentTime()), by: 'human' })
+    }
+    deletedPathsRef.current.add(node.path)
+    editorKeyRef.current.delete(node.path)
     putDocumentBody(node.path, undefined, { updatedAt: localIso(currentTime()), by: 'human' })
     if (curPath === node.path || curPath?.startsWith(prefix)) go('docs')
     toast(t('docs.delete.done', { name: node.title }))
@@ -1019,8 +1095,19 @@ function DocsPageInner({ param, go }: PageProps) {
     setEditing(null); setDrafts((d) => { const n = { ...d }; delete n[cur.node.path]; return n })
   }
   const saveLive = (f: Flat, next: string) => {
-    putDocumentBody(f.node.path, next, { updatedAt: localIso(currentTime()), by: 'human' })
-    setMetaEdits((m) => ({ ...m, [f.node.path]: { by: 'human', ago: 0 } }))
+    let targetPath = f.node.path
+    for (let hop = 0; hop < 4; hop++) {
+      const moved = movedPathsRef.current.get(targetPath)
+      if (!moved || moved === targetPath) break
+      targetPath = moved
+    }
+    if (deletedPathsRef.current.has(f.node.path) || deletedPathsRef.current.has(targetPath)) return
+    if (movingPathsRef.current.has(targetPath)) {
+      pendingMoveSavesRef.current.set(targetPath, next)
+      return
+    }
+    putDocumentBody(targetPath, next, { updatedAt: localIso(currentTime()), by: 'human' })
+    setMetaEdits((m) => ({ ...m, [targetPath]: { by: 'human', ago: 0 } }))
   }
   const liveEditable = (f: Flat) => f.node.zone !== 'system' && f.node.zone !== 'sealed'
   const discard = () => { if (!cur) return; setEditing(null); setAttempted(false); setDrafts((d) => { const n = { ...d }; delete n[cur.node.path]; return n }) }
@@ -1223,8 +1310,11 @@ function DocsPageInner({ param, go }: PageProps) {
   }
 
   const handleMoveExpectedShard = useCallback(async (fromPath: string, targetPath: string) => {
+    if (live) await waitForDocIdle(fromPath)
     const res = await moveDoc(fromPath, targetPath, 'doc')
     if (res.ok) {
+      recordMovedPath(fromPath, targetPath)
+      for (const m of res.moved ?? []) recordMovedPath(m.from, m.to)
       docSync.dismissWarning(fromPath)
       toast(t('docs.shard.moved', { path: targetPath }), {
         tone: 'ok',
@@ -1234,7 +1324,7 @@ function DocsPageInner({ param, go }: PageProps) {
     } else {
       toast(t('docs.shard.moveFailed', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
     }
-  }, [go, moveDoc, t, toast])
+  }, [live, go, moveDoc, recordMovedPath, t, toast])
 
   const projectBindingBar = (p: ProjectView): ReactNode => (
     <div className="docs-projbar" role="region" aria-label={p.name}>
@@ -1284,13 +1374,14 @@ function DocsPageInner({ param, go }: PageProps) {
         {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
         <LiveDoc
           ref={liveDocRef}
-          key={f.node.path}
+          key={editorKeyRef.current.get(f.node.path) ?? f.node.path}
           path={f.node.path}
           body={curBody}
           ctx={ctx}
           live={live}
           readOnly={!liveEditable(f)}
           source={sourceMode}
+          pageActive={onActive}
           autoFocusTitle={justCreatedPath === f.node.path}
           onTitleCommit={(title) => { void handleTitleCommit(f.node.path, title) }}
           onMoveExpected={(target) => handleMoveExpectedShard(f.node.path, target)}

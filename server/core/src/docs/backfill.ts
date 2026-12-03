@@ -2,6 +2,7 @@
  * Keyset-paginated, idempotent backfill utility for `documents.fts_tokens` (via nodejieba/tokenizer)
  * and optional `documents.embedding` (via pgvector + EmbeddingClient). Own work.
  */
+import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { detectPgvectorReady, formatDocEmbeddingInput, vectorLiteral, type EmbeddingClient } from './embeddings.ts'
@@ -77,19 +78,20 @@ export async function backfillDocs(db: Db, opts: BackfillOpts = {}): Promise<Bac
     scanned += r.rows.length
     after = r.rows[r.rows.length - 1]!.path
 
-    // 1. FTS tokens backfill
-    if (opts.tokenize) {
-      for (const row of r.rows) {
-        if (!opts.forceFts && row.fts_tokens !== '') continue
-        const tokens = opts.tokenize(row.body)
-        if (tokens === row.fts_tokens) continue
-        ftsUpdated++
-        if (!opts.dryRun) {
-          await db.query(
-            `UPDATE documents SET fts_tokens = $2 WHERE path = $1 AND fts_tokens IS DISTINCT FROM $2`,
-            [row.path, tokens],
-          )
-        }
+    // 1. FTS tokens backfill (strips HTML tags/CSS/JS for .html/.htm documents to match commit.ts)
+    for (const row of r.rows) {
+      const isHtml = isHtmlDocPath(row.path)
+      if (!opts.tokenize && !isHtml) continue
+      if (!opts.forceFts && row.fts_tokens !== '') continue
+      const ftsText = isHtml ? stripHtmlToText(row.body) : row.body
+      const tokens = opts.tokenize ? opts.tokenize(ftsText) : ftsText.slice(0, 65_536)
+      if (tokens === row.fts_tokens) continue
+      ftsUpdated++
+      if (!opts.dryRun) {
+        await db.query(
+          `UPDATE documents SET fts_tokens = $2 WHERE path = $1 AND fts_tokens IS DISTINCT FROM $2`,
+          [row.path, tokens],
+        )
       }
     }
 
@@ -100,7 +102,7 @@ export async function backfillDocs(db: Db, opts: BackfillOpts = {}): Promise<Bac
       } else {
         const toEmbed: BackfillRow[] = []
         for (const row of r.rows) {
-          if (row.agent_access === 'none' || row.path.startsWith('sealed/')) {
+          if (row.agent_access === 'none' || /^sealed(\/|$)/i.test(row.path)) {
             embeddingsSkipped++
             continue
           }
@@ -125,11 +127,12 @@ export async function backfillDocs(db: Db, opts: BackfillOpts = {}): Promise<Bac
                   continue
                 }
                 const lit = vectorLiteral(vec)
-                await db.query(
+                const upd = await db.query(
                   `UPDATE documents SET embedding = $2::vector, embedding_model = $3, embedding_hash = $4 WHERE path = $1 AND body_hash = $5`,
                   [row.path, lit, opts.embedder.model, row.body_hash, row.body_hash],
                 )
-                embeddingsUpdated++
+                if ((upd.rowCount ?? 0) > 0) embeddingsUpdated++
+                else embeddingsSkipped++
               }
             } catch (err) {
               opts.log?.warn({ err: (err as Error).message, batch: toEmbed.length }, 'backfill embeddings batch failed')

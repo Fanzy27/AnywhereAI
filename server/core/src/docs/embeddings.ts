@@ -2,6 +2,7 @@
  * OpenAI-compatible embeddings client, pgvector availability probe, and async post-commit indexer (`DocEmbedder`).
  * Own work. Zero external SDK dependencies: uses native `fetch` with `AbortController`.
  */
+import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -131,7 +132,8 @@ export function embeddingClientFromConfig(cfg: Config, fetchImpl?: typeof fetch)
 }
 
 export function formatDocEmbeddingInput(path: string, body: string): string {
-  return `${path}\n${body.slice(0, 16_000)}`
+  const text = isHtmlDocPath(path) ? stripHtmlToText(body) : body
+  return `${path}\n${text.slice(0, 16_000)}`
 }
 
 export interface DocEmbedderOpts {

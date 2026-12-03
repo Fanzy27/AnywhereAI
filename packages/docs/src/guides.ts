@@ -20,7 +20,15 @@ export interface GuideBundle { guides: AttachedGuide[]; receipts: GuideReceipt[]
 export type WriteSource = 'human' | 'agent' | 'sync'
 export interface GuideIssue { code: 'E_GUIDE_UNREAD'; line: number; params: { paths: string; doc: string }; expected: string; fix: string }
 
-const norm = (p: string) => p.replace(/^\/+/, '').replace(/\/+$/, '')
+const norm = (p: string): string => {
+  const segs: string[] = []
+  for (const seg of p.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') { if (segs.length > 0) segs.pop(); continue }
+    segs.push(seg)
+  }
+  return segs.join('/')
+}
 export const guideHash = (body: string) => hash36(body)
 export const isGuidePath = (p: string) => { const n = norm(p); return n === GUIDE_FILE || n.endsWith('/' + GUIDE_FILE) }
 

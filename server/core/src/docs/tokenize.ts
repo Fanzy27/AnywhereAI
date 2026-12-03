@@ -14,6 +14,8 @@ interface Jieba { cutForSearch(s: string): string[]; load?(): void }
 const HAS_WORDCHAR = /[\p{L}\p{N}]/u
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu
 const ASCII_WORD_RE = /[a-z0-9_]+/g
+/** Non-CJK Unicode word runs (Latin, digits, underscore, accented scripts) preserved intact without passing through CJK HMM segmentation. */
+const NON_CJK_WORD_RE = /[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\s\p{P}\p{S}]+(?:_[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\s\p{P}\p{S}]+)*/gu
 const engines = new WeakMap<Tokenizer, 'nodejieba' | 'custom'>()
 
 /** Report which tokenization engine a Tokenizer hook uses (`'nodejieba'`, `'custom'`, or `'none'`). */
@@ -56,7 +58,16 @@ export function loadJiebaTokenizer(log?: Log, opts?: { requireFn?: (id: string) 
     }
     j.cutForSearch('预热')                                  // forces the dictionaries to load now (a broken install throws here, not at the first write)
     log?.info('nodejieba tokenizer enabled')
-    const tok: Tokenizer = (text) => joinTokens((s) => j.cutForSearch(s), text)
+    // Only pass CJK runs to nodejieba's cutForSearch(): nodejieba 3.5.x shatters ASCII/Latin words
+    // (e.g. "PostgreSQL" -> ['P','o','s','t',...]) into single letters, turning English FTS queries into letter-soup matches.
+    const tok: Tokenizer = (text) => joinTokens((s) => {
+      const out: string[] = []
+      for (const m of s.matchAll(NON_CJK_WORD_RE)) out.push(m[0])
+      for (const m of s.matchAll(CJK_RUN_RE)) {
+        for (const seg of j.cutForSearch(m[0])) out.push(seg)
+      }
+      return out
+    }, text)
     engines.set(tok, 'nodejieba')
     return tok
   } catch (e) {

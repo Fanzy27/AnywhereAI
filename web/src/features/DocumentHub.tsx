@@ -8,6 +8,7 @@ import { useT } from '../lib/i18n'
 import { buildProjectTree, isClosedProjectStatus, orderFromBody } from '../lib/docTree'
 import { parseFrontmatter } from '../pages/docs/validate'
 import { BODIES } from '../pages/docs/data'
+import { isTemplatePlaceholderText } from '../../../packages/docs/src/templates.ts'
 import './document-hub.css'
 
 export type DocumentArea = 'projects' | 'knowledge' | 'life' | 'journal' | 'inbox'
@@ -15,13 +16,48 @@ const AREAS: { id: DocumentArea; icon: LucideIcon }[] = [
   { id: 'projects', icon: Briefcase }, { id: 'knowledge', icon: BookOpen },
   { id: 'life', icon: Heart }, { id: 'journal', icon: CalendarDays }, { id: 'inbox', icon: Inbox },
 ]
-export const documentFiles = (nodes: DocNode[]): DocNode[] => nodes.filter((node) => node.zone !== 'sealed').flatMap((node) => node.type === 'folder' ? documentFiles(node.children ?? []) : [node, ...documentFiles(node.children ?? [])])
+const isSealedNode = (node: DocNode) =>
+  node.zone === 'sealed' || /^sealed(\/|$)/i.test(node.path)
+export const documentFiles = (nodes: DocNode[]): DocNode[] =>
+  nodes
+    .filter((node) => !isSealedNode(node))
+    .flatMap((node) => (node.type === 'folder' ? documentFiles(node.children ?? []) : [node, ...documentFiles(node.children ?? [])]))
 export const documentArea = (node: DocNode): DocumentArea | undefined => {
   if (node.path.startsWith('projects/') || node.type.startsWith('project')) return 'projects'
   if (node.path.startsWith('journal/') || node.type === 'daily') return 'journal'
   if (node.path.startsWith('inbox/') || node.type === 'tasks') return 'inbox'
   if (node.path.startsWith('life/') || node.path.startsWith('areas/') || node.path.startsWith('people/') || ['person', 'area', 'book', 'travel', 'wish', 'recipe', 'checklist'].includes(node.type)) return 'life'
   if (node.zone !== 'system' && node.path !== 'memory') return 'knowledge'
+}
+
+/** Extract a concise, user-authored next action from a project doc, skipping template hints, blockquotes, and headings. */
+export function extractProjectNextAction(body: string): string {
+  const fm = parseFrontmatter(body)
+  if (fm && !('unclosed' in fm) && fm.fields.next_action) {
+    const cleanFm = fm.fields.next_action.replace(/^["']|["']$/g, '').trim()
+    if (cleanFm && !isTemplatePlaceholderText(cleanFm)) return cleanFm
+  }
+  const lines = body.replace(/\r\n?/g, '\n').split('\n')
+  const startLine = fm && !('unclosed' in fm) ? fm.end + 1 : 0
+  let inNext = false
+  let inFence = false
+  for (let i = startLine; i < lines.length; i++) {
+    const raw = lines[i] ?? ''
+    if (/^\s*`{3,}/.test(raw)) { inFence = !inFence; continue }
+    if (inFence) continue
+    if (/^##\s+(?:下一步|Next action|Next steps)\s*$/i.test(raw.trim())) {
+      inNext = true
+      continue
+    }
+    if (!inNext) continue
+    if (/^#{1,6}\s+/.test(raw.trim())) break
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('>') || trimmed.startsWith('<!--')) continue
+    const cleaned = trimmed.replace(/^(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)、]\s+)/, '').trim()
+    if (!cleaned || isTemplatePlaceholderText(cleaned)) continue
+    return cleaned
+  }
+  return ''
 }
 
 /** The homepage joins today's actions to the documents they belong to, like the Obsidian workbench. */
@@ -42,8 +78,7 @@ export function DocumentHub({ go, navigationOnly = false, showNavigation = true 
     .slice(0, 3)
   const nextAction = (node: DocNode) => {
     const body = documentBodies[node.path] ?? (demo ? BODIES[lang][node.path] : undefined) ?? ''
-    const match = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
-    return (match?.[1] ?? match?.[2] ?? '').replace(/^[-*]\s*/, '').trim()
+    return extractProjectNextAction(body)
   }
   return <div className="document-hub">
     {showNavigation && <nav className="document-areas" aria-label={t('docs.hub.areas')}>

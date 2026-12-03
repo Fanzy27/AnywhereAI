@@ -3,6 +3,7 @@ import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { currentOf, emitAll, lockPaths, type DocDeps } from './commit.ts'
+import { isSealedPath } from './paths.ts'
 import type { RevertResult } from './types.ts'
 
 interface CsRow { id: string; reverted_at: number | null }
@@ -26,8 +27,19 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
     const drifted = docs.filter((d) => (cur.get(d.path)?.body ?? null) !== d.next_body).map((d) => d.path)
     if (drifted.length > 0) return { ok: false, code: 'E_CONFLICT', message: 'documents changed after this changeset; revert would overwrite later edits', paths: drifted }
 
-    const lang = async (path: string): Promise<'zh' | 'en'> =>
-      cur.get(path)?.lang ?? (await c.query<{ lang: 'zh' | 'en' }>('SELECT lang FROM document_revisions WHERE path = $1 ORDER BY revision DESC LIMIT 1', [path])).rows[0]?.lang ?? 'zh'
+    const lang = async (path: string): Promise<'zh' | 'en'> => {
+      const prevRow = (await c.query<{ lang: 'zh' | 'en' }>(
+        `SELECT lang FROM document_revisions
+          WHERE path = $1
+            AND revision < COALESCE((SELECT min(revision) FROM document_revisions WHERE path = $1 AND changeset_id = $2), 9223372036854775807)
+          ORDER BY revision DESC LIMIT 1`,
+        [path, changesetId],
+      )).rows[0]
+      if (prevRow) return prevRow.lang
+      return cur.get(path)?.lang
+        ?? (await c.query<{ lang: 'zh' | 'en' }>('SELECT lang FROM document_revisions WHERE path = $1 ORDER BY revision DESC LIMIT 1', [path])).rows[0]?.lang
+        ?? 'zh'
+    }
 
     const newCs = newId('cs')
     await c.query('INSERT INTO changesets (id, session, description, reverts_id, created_at) VALUES ($1,$2,$3,$4,$5)', [newCs, session, `revert ${changesetId}`, changesetId, now])
@@ -45,16 +57,25 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
         const hash = sha256hex(d.prev_body)
         const ftsText = isHtmlDocPath(d.path) ? stripHtmlToText(d.prev_body) : d.prev_body
         const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(d.path) ? ftsText.slice(0, 65_536) : '')
-        await c.query(
-          `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-           ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
-          [d.path, session, l, rev, d.prev_body, hash, tokenized, now])
+        if (isSealedPath(d.path)) {
+          await c.query(
+            `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,'none')
+             ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at, agent_access = 'none'`,
+            [d.path, session, l, rev, d.prev_body, hash, tokenized, now])
+        } else {
+          await c.query(
+            `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+             ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
+            [d.path, session, l, rev, d.prev_body, hash, tokenized, now])
+        }
         await c.query(`INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'revert',$8,$9)`,
           [d.path, session, l, rev, d.prev_body, hash, prev === 0 ? null : prev, newCs, now])
       }
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)', [newCs, d.path, d.next_body, d.prev_body])
       revisions.push({ path: d.path, revision: rev, change: 'revert' })
     }
+    // Remove move redirects recorded by the reverted changeset so restored old paths do not redirect to deleted targets.
+    await c.query('DELETE FROM document_redirects WHERE changeset_id = $1', [changesetId])
     await c.query('UPDATE changesets SET reverted_at = $2 WHERE id = $1', [changesetId, now])
     written = revisions
     return { ok: true, changeset_id: newCs, revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })) }
