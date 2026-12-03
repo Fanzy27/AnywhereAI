@@ -1589,11 +1589,260 @@ async function provisionServer(input, hooks = {}) {
       listenPort,
       manageCommand,
       logPath,
+      codeCommand: typeof card.codeCommand === "string" && card.codeCommand ? card.codeCommand : "sudo anywhereai-code",
       ...(notices.length ? { notices } : {}),
       dataDir: card.dataDir || "/var/lib/anywhereai/data",
       installRoot: card.installRoot || "/opt/anywhereai",
       healthCheck,
     };
+  } finally {
+    ctx.cleanup();
+  }
+}
+
+function scrubDiagnosticText(text, secrets = []) {
+  let out = scrubSecrets(String(text ?? ""), secrets);
+  out = out.replace(/\b(aa-admin-[A-Za-z0-9_-]{8,})/g, "[REDACTED]");
+  out = out.replace(/(AA_ADMIN_TOKEN|ANYWHERE_AGENT_TOKEN|AA_PAIR_CODE)\s*=\s*\S+/g, "$1=[REDACTED]");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/gi, "$1[REDACTED]");
+  return out;
+}
+
+const DIAGNOSE_SCRIPT = [
+  "sh -c '",
+  "RUN_PRIV() { if [ \"$(id -u)\" = 0 ]; then \"$@\"; elif sudo -n true >/dev/null 2>&1; then sudo -n \"$@\"; else \"$@\"; fi; };",
+  "HAS_SYS=$(command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system && echo 1 || echo 0);",
+  "SM=$([ \"$HAS_SYS\" = 1 ] && echo systemd || echo supervisor);",
+  "CONT=none; if [ -f /.dockerenv ]; then CONT=docker; elif [ -f /run/.containerenv ]; then CONT=podman; elif grep -qiE \"microsoft|wsl\" /proc/version 2>/dev/null; then CONT=wsl; elif grep -qaE \"docker|kubepods|containerd|lxc|podman\" /proc/1/cgroup 2>/dev/null; then CONT=container; fi;",
+  "echo AA_SERVICE_MANAGER=$SM;",
+  "echo AA_CONTAINER=$CONT;",
+  "echo AA_INSTALLED=$(test -e /opt/anywhereai/current && echo 1 || echo 0);",
+  "echo AA_HAS_CODE_CLI=$( (test -x /usr/local/bin/anywhereai-code || test -x /opt/anywhereai/bin/anywhereai-code) && echo 1 || echo 0);",
+  "MEM_AVAIL=$(awk \"/^MemAvailable:/{print \\$2}\" /proc/meminfo 2>/dev/null || echo 0);",
+  "echo AA_MEM_AVAIL_MB=$((MEM_AVAIL / 1024));",
+  "echo AA_DISK_MB=$(df -Pm / 2>/dev/null | awk \"NR==2{print \\$4}\" || echo 0);",
+  "ENV_SAFE=$(RUN_PRIV grep -E \"^(AA_HOST|AA_PORT|AA_PUBLIC_URL|AA_ADVERTISE_URL|AA_LOG_LEVEL)=\" /etc/anywhereai/core.env 2>/dev/null || true);",
+  "AA_PORT_VAL=$(printf \"%s\\n\" \"$ENV_SAFE\" | sed -n \"s/^AA_PORT=//p\" | head -1);",
+  "AA_PORT_VAL=${AA_PORT_VAL:-8787};",
+  "echo AA_ENV_HOST=$(printf \"%s\\n\" \"$ENV_SAFE\" | sed -n \"s/^AA_HOST=//p\" | head -1);",
+  "echo AA_ENV_PORT=$AA_PORT_VAL;",
+  "echo AA_ENV_PUBLIC_URL=$(printf \"%s\\n\" \"$ENV_SAFE\" | sed -n \"s/^AA_PUBLIC_URL=//p\" | head -1);",
+  "echo AA_ENV_ADVERTISE_URL=$(printf \"%s\\n\" \"$ENV_SAFE\" | sed -n \"s/^AA_ADVERTISE_URL=//p\" | head -1);",
+  "if [ \"$SM\" = systemd ]; then",
+  "  echo AA_CORE_STATUS=$(systemctl is-active anywhereai-core 2>/dev/null || echo inactive);",
+  "  echo AA_CHIEF_STATUS=$(systemctl is-active anywhereai-chief 2>/dev/null || echo inactive);",
+  "  echo AA_CADDY_STATUS=$(systemctl is-active caddy 2>/dev/null || echo inactive);",
+  "else",
+  "  CHK_SUP() { F=\"/var/lib/anywhereai/run/$1.sup.pid\"; if [ -s \"$F\" ] && kill -0 \"$(cat \"$F\" 2>/dev/null)\" 2>/dev/null; then echo active; else echo inactive; fi; };",
+  "  echo AA_CORE_STATUS=$(CHK_SUP core);",
+  "  echo AA_CHIEF_STATUS=$(CHK_SUP chief);",
+  "  echo AA_CADDY_STATUS=$(CHK_SUP caddy);",
+  "fi;",
+  "H_OUT=$(curl -fsS --max-time 4 --noproxy \"*\" \"http://127.0.0.1:${AA_PORT_VAL}/healthz\" 2>&1 && echo \"|OK\" || echo \"|FAIL\");",
+  "echo AA_LOCAL_HEALTH=$(printf \"%s\" \"$H_OUT\" | tr \"\\r\\n\" \"  \" | cut -c1-160);",
+  "GH_OK=$(curl -fsSI --max-time 5 https://github.com >/dev/null 2>&1 && echo 1 || echo 0);",
+  "echo AA_GITHUB_OK=$GH_OK;",
+  "echo \"---AA_PORTS_START---\";",
+  "if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null | grep -E \":(80|443|8787|${AA_PORT_VAL})\\b\" | head -20 || true; elif command -v netstat >/dev/null 2>&1; then netstat -tlnp 2>/dev/null | grep -E \":(80|443|8787|${AA_PORT_VAL})\\b\" | head -20 || true; fi;",
+  "echo \"---AA_PORTS_END---\";",
+  "echo \"---AA_CORE_LOGS_START---\";",
+  "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u anywhereai-core -n 40 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 40 /var/log/anywhereai/core.log 2>/dev/null || true; fi;",
+  "echo \"---AA_CORE_LOGS_END---\";",
+  "echo \"---AA_CHIEF_LOGS_START---\";",
+  "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u anywhereai-chief -n 25 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 25 /var/log/anywhereai/chief.log 2>/dev/null || true; fi;",
+  "echo \"---AA_CHIEF_LOGS_END---\";",
+  "echo \"---AA_CADDY_LOGS_START---\";",
+  "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u caddy -n 20 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 20 /var/log/anywhereai/caddy.log 2>/dev/null || true; fi;",
+  "echo \"---AA_CADDY_LOGS_END---\";",
+  "'",
+].join(" ");
+
+function extractSection(text, startMarker, endMarker) {
+  const s = text.indexOf(startMarker);
+  if (s < 0) return "";
+  const bodyStart = s + startMarker.length;
+  const e = text.indexOf(endMarker, bodyStart);
+  if (e < 0) return text.slice(bodyStart).trim();
+  return text.slice(bodyStart, e).trim();
+}
+
+/**
+ * Strictly read-only remote server diagnostics over SSH (for troubleshooting installs,
+ * service crashes, port conflicts, container restarts, or connectivity issues).
+ * Never reads or returns secrets (AA_ADMIN_TOKEN, tokens, keys, passwords).
+ */
+async function diagnoseServer(input, hooks = {}) {
+  const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
+  const sshBin = hooks.sshBin || "ssh";
+  const ctx = createEphemeralSshContext(cfg);
+  try {
+    const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, DIAGNOSE_SCRIPT], {
+      env: ctx.env,
+      detached: ctx.detached,
+      timeoutMs: hooks.diagnoseTimeoutMs || 35_000,
+      secrets: cfg.secrets,
+    });
+    if (res.code !== 0 && !res.stdout.includes("AA_SERVICE_MANAGER=")) {
+      const errCode = classifySshError(res.stderr, res.stdout, "E_SSH_FAILED");
+      throw makeError(errCode, {
+        phase: "diagnose",
+        detail: scrubDiagnosticText(res.stderr.slice(-600) || res.stdout.slice(-600), cfg.secrets),
+      });
+    }
+    const cleanOut = scrubDiagnosticText(res.stdout, cfg.secrets);
+    const kv = parseProbeOutput(cleanOut);
+    const serviceManager = kv.AA_SERVICE_MANAGER === "systemd" ? "systemd" : "supervisor";
+    const containerType = kv.AA_CONTAINER || "none";
+    const listenPort = Number(kv.AA_ENV_PORT || "8787") || 8787;
+    const localHealthRaw = kv.AA_LOCAL_HEALTH || "";
+    const localHealthy = localHealthRaw.endsWith("|OK");
+    return {
+      ok: true,
+      target: cfg.target,
+      installed: kv.AA_INSTALLED === "1",
+      hasCodeCli: kv.AA_HAS_CODE_CLI === "1",
+      serviceManager,
+      containerType,
+      resources: {
+        memAvailableMb: Number(kv.AA_MEM_AVAIL_MB || 0) || 0,
+        diskFreeMb: Number(kv.AA_DISK_MB || 0) || 0,
+      },
+      config: {
+        host: kv.AA_ENV_HOST || null,
+        port: listenPort,
+        publicUrl: kv.AA_ENV_PUBLIC_URL || null,
+        advertiseUrl: kv.AA_ENV_ADVERTISE_URL || null,
+      },
+      services: {
+        core: kv.AA_CORE_STATUS || "unknown",
+        chief: kv.AA_CHIEF_STATUS || "unknown",
+        caddy: kv.AA_CADDY_STATUS || "unknown",
+      },
+      localHealth: {
+        ok: localHealthy,
+        summary: localHealthRaw.replace(/\|(OK|FAIL)$/, "").trim(),
+      },
+      githubReachable: kv.AA_GITHUB_OK === "1",
+      listeningPorts: extractSection(cleanOut, "---AA_PORTS_START---", "---AA_PORTS_END---").slice(0, 1500),
+      logs: {
+        core: extractSection(cleanOut, "---AA_CORE_LOGS_START---", "---AA_CORE_LOGS_END---").slice(-3000),
+        chief: extractSection(cleanOut, "---AA_CHIEF_LOGS_START---", "---AA_CHIEF_LOGS_END---").slice(-2000),
+        caddy: extractSection(cleanOut, "---AA_CADDY_LOGS_START---", "---AA_CADDY_LOGS_END---").slice(-1500),
+      },
+    };
+  } finally {
+    ctx.cleanup();
+  }
+}
+
+function shellQuote(s) {
+  return "'" + String(s ?? "").replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * Mint a fresh connection code (desktop/mobile/both) or client token from an already-installed
+ * AnywhereAI server over SSH using `/usr/local/bin/anywhereai-code` (with inline Node fallback
+ * for servers installed before `anywhereai-code` existed). Never returns `AA_ADMIN_TOKEN`.
+ */
+async function mintServerCode(input, hooks = {}) {
+  const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
+  const mode = ["both", "desktop", "mobile", "token"].includes(input?.mode) ? input.mode : "both";
+  const ttlSeconds = Number.isInteger(Number(input?.ttlSeconds))
+    ? Math.min(86400, Math.max(60, Number(input.ttlSeconds)))
+    : 3600;
+  const urlOverride = typeof input?.urlOverride === "string" ? input.urlOverride.trim() : "";
+  if (urlOverride && !/^https?:\/\/[^\s'"\\`$;|&<>]+$/i.test(urlOverride)) {
+    throw makeError("E_VALIDATION", { phase: "mint", detail: "Invalid urlOverride." });
+  }
+
+  const sshBin = hooks.sshBin || "ssh";
+  const ctx = createEphemeralSshContext(cfg);
+  try {
+    const who = await runCommand(
+      sshBin,
+      [...ctx.sshArgs, cfg.target, "sh -c 'echo UID=$(id -u); echo SUDO_NP=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0)'"],
+      { env: ctx.env, detached: ctx.detached, timeoutMs: 25_000, secrets: cfg.secrets },
+    );
+    if (who.code !== 0) {
+      throw makeError(classifySshError(who.stderr, who.stdout, "E_SSH_FAILED"), {
+        phase: "mint",
+        detail: scrubDiagnosticText(who.stderr.slice(-500) || who.stdout.slice(-500), cfg.secrets),
+      });
+    }
+    const uid = Number((who.stdout.match(/UID=(\d+)/) || [])[1] ?? "1000");
+    const sudoNp = /SUDO_NP=1/.test(who.stdout);
+    let sudoPrefix = "";
+    let useSudoStdin = false;
+    if (uid === 0) {
+      sudoPrefix = "";
+    } else if (sudoNp) {
+      sudoPrefix = "sudo -n ";
+    } else if (cfg.sudoPassword) {
+      sudoPrefix = "sudo -S -p '' ";
+      useSudoStdin = true;
+    } else {
+      throw makeError("E_SSH_SUDO", {
+        phase: "mint",
+        detail: "Non-root user requires passwordless sudo or a sudo password to mint a server code.",
+      });
+    }
+
+    const cliFlags = [mode, "--json", "--ttl", String(ttlSeconds), ...(urlOverride ? ["--url", shellQuote(urlOverride)] : [])].join(" ");
+    const fallbackScript = [
+      'const fs=require("node:fs"),http=require("node:http");',
+      'const env={};for(const l of fs.readFileSync("/etc/anywhereai/core.env","utf8").split(/\\r?\\n/)){const i=l.indexOf("=");if(i>0)env[l.slice(0,i).trim()]=l.slice(i+1).trim();}',
+      'const port=Number(env.AA_PORT||"8787"),tok=env.AA_ADMIN_TOKEN||"";',
+      'if(!tok)throw new Error("missing AA_ADMIN_TOKEN");',
+      'const post=(p,b,auth)=>new Promise((res,rej)=>{const d=JSON.stringify(b);const h={"content-type":"application/json","content-length":Buffer.byteLength(d)};if(auth)h.authorization="Bearer "+auth;const q=http.request({host:"127.0.0.1",port,path:p,method:"POST",headers:h,timeout:10000},r=>{let s="";r.on("data",c=>s+=c);r.on("end",()=>{let j=null;try{j=JSON.parse(s)}catch{}if(r.statusCode>=200&&r.statusCode<300&&j)res(j);else rej(new Error(s||String(r.statusCode)));});});q.on("error",rej);q.end(d);});',
+      '(async()=>{',
+      'const mode=process.env.AA_MINT_MODE||"both",ttl=Number(process.env.AA_MINT_TTL||"3600");',
+      'const url=(process.env.AA_MINT_URL||env.AA_PUBLIC_URL||env.AA_ADVERTISE_URL||("http://"+(process.env.AA_MINT_IP||"127.0.0.1")+":"+port)).replace(/\\/+$/,"");',
+      'const out={ok:true,mode,url,ttlSeconds:ttl};',
+      'if(mode==="desktop"||mode==="both"){const r=await post("/api/v1/pairing",{role:"device",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.deviceCode=r.pairingCode;out.deepLink="anywhereai://connect?url="+encodeURIComponent(url)+"&code="+encodeURIComponent(r.pairingCode);}',
+      'if(mode==="mobile"||mode==="both"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:ttl,label:"agent mint"},tok);out.clientCode=r.pairingCode;}',
+      'if(mode==="token"){const r=await post("/api/v1/pairing",{role:"client",scope:"full",ttlSeconds:300,label:"agent token"},tok);const j=await post("/api/v1/join",{code:r.pairingCode,deviceName:"Agent Client Token",platform:"web",appVersion:"0.1.0"});out.clientToken=j.deviceToken;out.deviceId=j.deviceId||"";delete out.ttlSeconds;}',
+      'process.stdout.write(JSON.stringify(out)+"\\n");',
+      '})().catch(e=>{console.error(e.message);process.exit(1);});',
+    ].join("");
+
+    const innerCmd = [
+      `if [ -x /usr/local/bin/anywhereai-code ]; then ${sudoPrefix}/usr/local/bin/anywhereai-code ${cliFlags};`,
+      `elif [ -x /opt/anywhereai/bin/anywhereai-code ]; then ${sudoPrefix}/opt/anywhereai/bin/anywhereai-code ${cliFlags};`,
+      `else`,
+      `  NBIN=$([ -x /opt/anywhereai/node/bin/node ] && echo /opt/anywhereai/node/bin/node || command -v node);`,
+      `  LIP=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\\./ && $i ~ /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/) {print $i; exit}}' || echo 127.0.0.1);`,
+      `  ${sudoPrefix}env AA_MINT_MODE=${shellQuote(mode)} AA_MINT_TTL=${shellQuote(String(ttlSeconds))} AA_MINT_URL=${shellQuote(urlOverride)} AA_MINT_IP="$LIP" "$NBIN" -e ${shellQuote(fallbackScript)};`,
+      `fi`,
+    ].join(" ");
+
+    const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, `sh -c ${shellQuote(innerCmd)}`], {
+      env: ctx.env,
+      detached: ctx.detached,
+      stdinData: useSudoStdin ? cfg.sudoPassword + "\n" : null,
+      timeoutMs: hooks.mintTimeoutMs || 30_000,
+      secrets: cfg.secrets,
+    });
+    if (res.code !== 0) {
+      throw makeError(classifySshError(res.stderr, res.stdout, "E_SSH_FAILED"), {
+        phase: "mint",
+        detail: scrubDiagnosticText(res.stderr.slice(-600) || res.stdout.slice(-600), cfg.secrets),
+      });
+    }
+    const lines = res.stdout.trim().split(/\r?\n/).reverse();
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line.trim());
+        if (parsed && parsed.ok === true && typeof parsed.url === "string") {
+          return parsed;
+        }
+      } catch {
+        /* keep scanning */
+      }
+    }
+    throw makeError("E_MINT_NO_OUTPUT", {
+      phase: "mint",
+      detail: scrubDiagnosticText(res.stdout.slice(-500), cfg.secrets),
+    });
   } finally {
     ctx.cleanup();
   }
@@ -1613,4 +1862,6 @@ module.exports = {
   classifySshError,
   probeServer,
   provisionServer,
+  diagnoseServer,
+  mintServerCode,
 };

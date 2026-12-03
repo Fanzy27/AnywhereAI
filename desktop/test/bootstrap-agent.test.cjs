@@ -239,3 +239,74 @@ test("BootstrapAgent: propagates container supervisor & intranet notices onto co
   assert.deepEqual(connected.notices, ["container_supervisor_mode", "intranet_direct_http_mode"]);
   await manager.close({ sessionId });
 });
+
+test("BootstrapAgent: supports direct personal server info (empty sshHosts), runs diagnose_server and mint_server_code", async () => {
+  const SECRET_PASS = "PersonalVpsPwd!88";
+  const events = [];
+  const calls = [];
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  let step = 0;
+  let manager;
+  manager = createBootstrapAgentManager({
+    setup: {
+      getModelConfigInternal: () => null,
+      status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      diagnoseServer: async (input) => {
+        calls.push({ op: "diagnoseServer", host: input.host, passwordOk: input.password === SECRET_PASS });
+        return {
+          ok: true,
+          installed: true,
+          hasCodeCli: true,
+          serviceManager: "systemd",
+          services: { core: "active", chief: "active", caddy: "active" },
+          localHealth: { ok: true, summary: '{"ok":true}' },
+          config: { host: "127.0.0.1", port: 8787, publicUrl: "https://198.51.100.7" },
+        };
+      },
+      mintServerCode: async (input) => {
+        calls.push({ op: "mintServerCode", host: input.host, mode: input.mode, passwordOk: input.password === SECRET_PASS });
+        return {
+          ok: true,
+          mode: "both",
+          url: "https://198.51.100.7",
+          deviceCode: "DEV-FRESH-1",
+          clientCode: "MOB-FRESH-2",
+          deepLink: "anywhereai://connect?url=https%3A%2F%2F198.51.100.7&code=DEV-FRESH-1",
+        };
+      },
+      joinRemote: async (input) => {
+        calls.push({ op: "joinRemote", url: input.url, code: input.code });
+        return { hub: { url: input.url, token: "tok_fresh" }, deviceId: "dev_fresh" };
+      },
+      syncModelToServer: async () => ({ synced: true }),
+    },
+    runCliImpl: async (_cliId, prompt) => {
+      assert.ok(!prompt.includes(SECRET_PASS), "Password must never enter CLI prompt");
+      step++;
+      if (step === 1) return JSON.stringify({ tool_call: { name: "scan_local_env", args: {} } });
+      if (step === 2) return JSON.stringify({ reply: "收到你的服务器 IP，请通过安全卡片输入密码。", tool_call: { name: "request_secret_card", args: { hostLabel: "198.51.100.7", user: "root", fields: ["password"] } } });
+      if (step === 3) return JSON.stringify({ tool_call: { name: "diagnose_server", args: { host: "198.51.100.7", user: "root", credentialRef: "cred_1" } } });
+      if (step === 4) return JSON.stringify({ tool_call: { name: "mint_server_code", args: { host: "198.51.100.7", user: "root", credentialRef: "cred_1", mode: "both" } } });
+      if (step === 5) return JSON.stringify({ tool_call: { name: "connect_client_and_sync", args: { url: "https://198.51.100.7", deviceCode: "DEV-FRESH-1", clientCode: "MOB-FRESH-2" } } });
+      return JSON.stringify({ reply: "已诊断服务器健康并直接签发新连接码连上本机！", tool_call: null });
+    },
+    emitEvent: (evt) => {
+      events.push(evt);
+      if (evt.type === "secret_card") {
+        void manager.submitSecret({ sessionId: evt.sessionId, requestId: evt.requestId, secrets: { password: SECRET_PASS } });
+      } else if (evt.type === "thinking" && evt.active === false) {
+        doneResolve();
+      }
+    },
+  });
+
+  const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "cli", cliId: "claude" });
+  await done;
+  assert.ok(calls.some((c) => c.op === "diagnoseServer" && c.host === "198.51.100.7" && c.passwordOk));
+  assert.ok(calls.some((c) => c.op === "mintServerCode" && c.host === "198.51.100.7" && c.passwordOk));
+  assert.ok(calls.some((c) => c.op === "joinRemote" && c.code === "DEV-FRESH-1"));
+  assert.ok(!JSON.stringify(events).includes(SECRET_PASS));
+  await manager.close({ sessionId });
+});

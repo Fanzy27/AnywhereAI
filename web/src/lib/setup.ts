@@ -139,6 +139,7 @@ export type BootstrapAgentEvent =
       listenPort?: number
       manageCommand?: string
       logPath?: string
+      codeCommand?: string
       notices?: string[]
     }
   | { sessionId: string; type: 'error'; message: string }
@@ -263,6 +264,7 @@ export interface ServerProvisionResult {
   listenPort?: number
   manageCommand?: string
   logPath?: string
+  codeCommand?: string
   notices?: string[]
   dataDir?: string
   installRoot?: string

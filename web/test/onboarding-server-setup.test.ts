@@ -239,13 +239,15 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
     assert.ok(agentHtml.includes(lang === 'zh' ? '粘贴私钥' : 'Paste private key'))
     assert.ok(agentHtml.includes(lang === 'zh' ? '探测服务器' : 'Probe server'))
 
-    // Desktop Onboarding directly on step 2 (connect) shows all 3 scenario cards
-    mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 2, mode: 'remote', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
+    // Desktop Onboarding Scheme 1 landing renders airy hero + 3 clear entry actions (and never calls Local Edition a "trial")
+    mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 1, mode: 'remote', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
     const onbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
     assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Onboarding (${lang})`)
-    assert.ok(onbHtml.includes(lang === 'zh' ? '我有服务器，还没装服务端' : 'I have a server, not installed yet'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '我有服务器，已经装好了' : 'Server is already installed'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '我想先在本机试试' : 'Try locally on this computer'))
+    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.)/.test(onbHtml), `Untranslated landing key in Onboarding (${lang})`)
+    assert.ok(onbHtml.includes(lang === 'zh' ? '部署 7×24 个人服务器' : 'Deploy 24/7 personal server'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '连接已有服务器' : 'Connect existing server'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '使用本地版' : 'Use Local Edition'))
+    assert.ok(!onbHtml.includes(lang === 'zh' ? '在本机试试' : 'Try locally'))
 
     // Mobile Onboarding view
     ensureDomStubs(false)

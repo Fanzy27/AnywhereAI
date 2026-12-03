@@ -4,7 +4,7 @@
 >
 > **Architecture (Read First — Do Not Confuse Server and Client)**:
 > - **Server (`anywhereai-core` + `anywhereai-chief`)**: Runs 24/7 with Chief, Project Bots, external source monitoring, scheduled digests, and the synced Markdown vault. **Recommended to install on an always-on Linux server** so everything keeps working when laptops sleep.
-> - **Desktop Client (`macOS` / `Windows` / `Linux`)**: Serves two roles in one app — **the user's frontend UI** and **the local node that connects work agents installed on that computer** (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **DeepSeek Harness (DSH)**, **CodeBuddy**; other ACP CLI agents are theoretically compatible though not individually tested). Users install the desktop client on every computer where they want agents to run, pointing all of them at the same Server. *(It also bundles a local server for single-machine trials.)*
+> - **Desktop Client (`macOS` / `Windows` / `Linux`)**: Serves two roles in one app — **the user's frontend UI** and **the local node that connects work agents installed on that computer** (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **DeepSeek Harness (DSH)**, **CodeBuddy**; other ACP CLI agents are theoretically compatible though not individually tested). Users install the desktop client on every computer where they want agents to run, pointing all of them at the same Server. *(It also includes a full standalone Local Edition for single-machine use without an external server.)*
 > - **Mobile Client (`iOS` / `Android`)**: Official mobile app paired to the same Server for briefings, reviewing deliverables in Inbox, approvals, and chat.
 >
 > **Golden Rules**:
@@ -20,7 +20,7 @@ Before taking any action, scan the local machine read-only (`uname -sm`, check `
 
 > **How would you like to install AnywhereAI?**
 > 1. **Remote 24/7 Server + Client (Recommended)** — Installs the 24/7 Server (`Core + Chief + Markdown Vault + automatic HTTPS`) on your Linux server so monitoring and orchestration stay online even when your laptop is closed, then installs and pairs the Desktop Client on this computer (your UI + the bridge that connects your local work agents) and prints the QR/code for your phone.
-> 2. **Single-Machine Local Mode (Quick Trial)** — Installs only the Desktop Client and starts its built-in local server on this computer. Ready in ~1 minute with zero external server. *(Note: pauses when this computer sleeps/shuts down; phones cannot connect remotely.)*
+> 2. **Local Edition (Single-Machine Standalone)** — Installs only the Desktop Client and runs the complete server locally on this computer with zero external cloud server. *(Note: this is a full local edition, not a trial, but it has no multi-device sync by default — self-configure Tailscale / Cloudflare Tunnel / reverse proxy if needed — and pauses when this computer sleeps or shuts down.)*
 
 If the user chooses **Option 2 (Remote 24/7 Server)**, confirm these minimal non-secret details in one follow-up:
 - **Target Linux server**: Offer any host aliases already found in `~/.ssh/config`, or ask for `<user>@<ip>` (and SSH port if not `22`, plus local `.pem` / `~/.ssh/id_*` key path).
@@ -60,7 +60,7 @@ If the user chooses **Option 2 (Remote 24/7 Server)**, confirm these minimal non
    ```
    *(If macOS Gatekeeper warns that the unsigned app cannot be verified, tell the user to run `xattr -cr /Applications/AnywhereAI.app` or Right-click → Open.)*
 3. **Complete setup in app**:
-   - Tell the user: In the opened **AnywhereAI** window, pick **Try locally on this computer (Local mode)** and click **Start local mode** (or click **Let AI Assistant set up local mode** if they want to customize storage folders).
+   - Tell the user: In the opened **AnywhereAI** window, click **Use Local Edition** and **Start Local Edition** (or click **Let AI Assistant configure Local Edition** if they want to customize storage folders).
    - Once started, prompt them to configure a Model API (DeepSeek / OpenAI / Anthropic / custom gateway) or connect already-installed local work agents (**Claude Code**, **OpenAI Codex**, **Cursor**, **Antigravity**, **DeepSeek Harness**, **CodeBuddy**, or another ACP CLI agent).
 
 > **Fallback (if no GitHub Release binary is published yet)**: Clone the repo, verify `node -v` is `>= 24.9`, run `npm ci && npm run build && (cd agents && npm run build) && (cd web && npm ci && npm run build) && (cd desktop && npm ci && npm run start)`.
@@ -140,7 +140,9 @@ curl -fsS "<url>/healthz"
    - **Desktop connection code**: `<url>|<deviceCode>`
    - **Mobile connection code**: `<url>|<clientCode>`
    - **Mobile setup**: Install the official **Android** (`.apk` from GitHub Releases) or **iOS** (TestFlight / official build) app, then scan the QR code or paste the mobile connection code.
-4. Remind the user: Once connected in the Desktop App, saving their **Model API** in **Settings → Agents** (or during onboarding) automatically syncs to the remote 24/7 **Chief (Super Agent)** — no SSH editing of `/etc/anywhereai/chief.env` needed!
+4. Remind the user:
+   - Once connected in the Desktop App, saving their **Model API** in **Settings → Agents** (or during onboarding) automatically syncs to the remote 24/7 **Chief (Super Agent)** — no SSH editing of `/etc/anywhereai/chief.env` needed!
+   - Anytime later, they can run **`sudo anywhereai-code`** (`desktop|mobile|both|token`) on the server to mint fresh connection codes or a long-lived client token (never prints `AA_ADMIN_TOKEN`).
 
 ---
 
@@ -148,9 +150,10 @@ curl -fsS "<url>/healthz"
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| Connection code expired or lost | One-time codes expire after 1 hour | Run `sudo anywhereai-code` (or `sudo anywhereai-code mobile` / `sudo anywhereai-code token`) on the server anytime |
 | `curl` times out downloading from `github.com` | Restricted network / mainland China VPS | Pass `--mirror https://ghfast.top/` (or your own mirror prefix via `AA_MIRROR_PREFIX`) |
-| `tlsMode: "http-local-only"` / IP HTTPS cert failed | TCP 80/443 closed in cloud security group, private IP, or mainland China ICP block | Open TCP 80 & 443 and re-run, OR re-run with `--tunnel tailscale` |
-| `anywhereai-chief` active but Chief not showing in chat yet | Chief is in standby awaiting Model API | Save Model API once in Desktop App (auto-syncs via `PUT /api/v1/server/chief-model`), or check `journalctl -u anywhereai-chief -n 40` |
-| `anywhereai-core` failed to start | Check logs / port 8787 conflict | `sudo journalctl -u anywhereai-core -n 60 --no-pager` |
+| `tlsMode: "http-local-only"` / IP HTTPS cert failed | TCP 80/443 closed in cloud security group, private IP, or mainland China ICP block | Open TCP 80 & 443 and re-run, OR re-run with `--tunnel tailscale` (personal hosts only; never use VPN/tunnels on restricted corporate intranets) |
+| `anywhereai-chief` active but Chief not showing in chat yet | Chief is in standby awaiting Model API | Save Model API once in Desktop App (auto-syncs via `PUT /api/v1/server/chief-model`), or check `journalctl -u anywhereai-chief -n 40` / `tail -n 40 /var/log/anywhereai/chief.log` |
+| `anywhereai-core` failed to start | Check logs / port 8787 conflict | `sudo journalctl -u anywhereai-core -n 60 --no-pager` (or `/opt/anywhereai/bin/anywhereai-ctl logs core` on container supervisor); pass `--port <free-port>` to switch port |
 | Non-root user fails `sudo -n` | Sudo requires password | Ask user to run the one-line `sudo bash /tmp/aa-install.sh ...` command in their own terminal |
 | macOS says app is damaged / unverified | Unsigned DMG quarantine attribute | User runs `xattr -cr /Applications/AnywhereAI.app` or Right-click → Open |

@@ -1286,12 +1286,260 @@ else
   fi
 fi
 
-# Keep AA_PUBLIC_URL in sync with resolved HTTPS origin so OAuth callbacks work cleanly
-if [ "$DRY_RUN" = 0 ] && [[ "$EXTERNAL_URL" == https://* ]]; then
-  upsert_env "$ENV_FILE" "AA_PUBLIC_URL" "$EXTERNAL_URL"
-  svc_restart anywhereai-core
-  wait_health || die "core failed to restart after updating AA_PUBLIC_URL"
+# Keep AA_ADVERTISE_URL in sync so `anywhereai-code` always knows the resolved address;
+# keep AA_PUBLIC_URL strictly for https:// origins so OAuth callbacks work cleanly.
+if [ "$DRY_RUN" = 0 ] && [ -n "$EXTERNAL_URL" ]; then
+  upsert_env "$ENV_FILE" "AA_ADVERTISE_URL" "$EXTERNAL_URL"
+  if [[ "$EXTERNAL_URL" == https://* ]]; then
+    upsert_env "$ENV_FILE" "AA_PUBLIC_URL" "$EXTERNAL_URL"
+    svc_restart anywhereai-core
+    wait_health || die "core failed to restart after updating AA_PUBLIC_URL"
+  fi
 fi
+
+# ── 7b. Install permanent `anywhereai-code` CLI (works on both systemd and supervisor) ──────────────────────
+install_code_cli() {
+  if [ "$DRY_RUN" = 1 ]; then
+    say "DRY: install $ROOT/bin/anywhereai-code and symlink /usr/local/bin/anywhereai-code"
+    return 0
+  fi
+  install -d -m 0755 "$ROOT/bin" /usr/local/bin
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'ROOT=%q\n' "$ROOT"
+    printf 'ENV_FILE=%q\n' "$ENV_FILE"
+    printf 'DEFAULT_NODE_BIN=%q\n' "$NODE_BIN"
+    cat <<'CODEEOF'
+usage() {
+  cat <<'HELP'
+Usage: sudo anywhereai-code [desktop|mobile|both|token] [options]
+
+Mint a fresh one-time connection code or client access token anytime after install
+(never prints or exposes AA_ADMIN_TOKEN).
+
+Modes:
+  both     (default) Mint both a desktop connection code and a mobile connection code
+  desktop  Mint a one-time desktop connection code + deep link
+  mobile   Mint a one-time mobile connection code (+ terminal QR if qrencode is installed)
+  token    Mint a fresh long-lived client token (for "URL + Token" manual connection)
+
+Options:
+  --ttl <seconds>   Code expiry in seconds (60..86400, default: 3600)
+  --label <name>    Label recorded for this code or token (default: anywhereai-code)
+  --url <origin>    Override advertised server URL (e.g. https://ai.example.com)
+  --json            Print machine-readable JSON only
+  -h, --help        Show this help
+HELP
+}
+
+MODE="both"
+TTL=3600
+LABEL="anywhereai-code"
+URL_OVERRIDE=""
+JSON_OUT=0
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    desktop|mobile|both|token) MODE="$1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+  esac
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ttl) TTL="${2:?missing value for --ttl}"; shift 2 ;;
+    --label) LABEL="${2:?missing value for --label}"; shift 2 ;;
+    --url) URL_OVERRIDE="${2:?missing value for --url}"; shift 2 ;;
+    --json) JSON_OUT=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$TTL" in
+  ''|*[!0-9]*) echo "Invalid --ttl: $TTL (must be integer 60..86400)" >&2; exit 2 ;;
+esac
+if [ "$TTL" -lt 60 ] || [ "$TTL" -gt 86400 ]; then
+  echo "Invalid --ttl: $TTL (must be between 60 and 86400)" >&2
+  exit 2
+fi
+
+if [ ! -f "$ENV_FILE" ]; then
+  echo "AnywhereAI server config not found at $ENV_FILE." >&2
+  exit 1
+fi
+if [ ! -r "$ENV_FILE" ]; then
+  echo "Permission denied reading $ENV_FILE. Run with sudo: sudo anywhereai-code $MODE" >&2
+  exit 1
+fi
+
+NODE_BIN=""
+for cand in "$DEFAULT_NODE_BIN" "$ROOT/node/bin/node" "$(command -v node 2>/dev/null || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    NODE_BIN="$cand"
+    break
+  fi
+done
+if [ -z "$NODE_BIN" ]; then
+  echo "Node.js runtime not found (checked $DEFAULT_NODE_BIN and PATH)." >&2
+  exit 1
+fi
+
+LOCAL_IP=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\./ && $i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' || true)
+
+AA_ENV_FILE="$ENV_FILE" \
+AA_CODE_MODE="$MODE" \
+AA_CODE_TTL="$TTL" \
+AA_CODE_LABEL="$LABEL" \
+AA_CODE_URL_OVERRIDE="$URL_OVERRIDE" \
+AA_CODE_JSON="$JSON_OUT" \
+AA_CODE_LOCAL_IP="${LOCAL_IP:-127.0.0.1}" \
+"$NODE_BIN" -e '
+const fs = require("node:fs");
+const http = require("node:http");
+
+function readEnv(file) {
+  const out = {};
+  for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+function postJson(port, path, body, bearer) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const headers = {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(payload),
+    };
+    if (bearer) headers.authorization = `Bearer ${bearer}`;
+    const req = http.request(
+      { host: "127.0.0.1", port, path, method: "POST", headers, timeout: 10000 },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (data += c));
+        res.on("end", () => {
+          let parsed = null;
+          try { parsed = JSON.parse(data); } catch {}
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed) {
+            resolve(parsed);
+          } else {
+            const msg = parsed?.error?.message || parsed?.error?.code || data.slice(0, 200) || `HTTP ${res.statusCode}`;
+            reject(new Error(`Core API ${path} failed (${res.statusCode}): ${msg}`));
+          }
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error(`Core API ${path} timed out on 127.0.0.1:${port}`)));
+    req.on("error", (err) => reject(new Error(`Cannot reach AnywhereAI Core on 127.0.0.1:${port}: ${err.message}`)));
+    req.end(payload);
+  });
+}
+
+(async () => {
+  const env = readEnv(process.env.AA_ENV_FILE);
+  const port = Number(env.AA_PORT || "8787");
+  const adminToken = env.AA_ADMIN_TOKEN || "";
+  if (!adminToken) {
+    throw new Error("AA_ADMIN_TOKEN is missing from core.env");
+  }
+  const mode = process.env.AA_CODE_MODE || "both";
+  const ttlSeconds = Number(process.env.AA_CODE_TTL || "3600");
+  const label = process.env.AA_CODE_LABEL || "anywhereai-code";
+  const jsonOut = process.env.AA_CODE_JSON === "1";
+  const url = (
+    process.env.AA_CODE_URL_OVERRIDE ||
+    env.AA_PUBLIC_URL ||
+    env.AA_ADVERTISE_URL ||
+    `http://${process.env.AA_CODE_LOCAL_IP || "127.0.0.1"}:${port}`
+  ).replace(/\/+$/, "");
+
+  const out = { ok: true, mode, url, ttlSeconds };
+
+  if (mode === "desktop" || mode === "both") {
+    const r = await postJson(port, "/api/v1/pairing", { role: "device", scope: "full", ttlSeconds, label }, adminToken);
+    if (!r.pairingCode) throw new Error("Server returned empty desktop pairingCode");
+    out.deviceCode = r.pairingCode;
+    out.desktopPairString = `${url}|${r.pairingCode}`;
+    out.deepLink = `anywhereai://connect?url=${encodeURIComponent(url)}&code=${encodeURIComponent(r.pairingCode)}`;
+  }
+
+  if (mode === "mobile" || mode === "both") {
+    const r = await postJson(port, "/api/v1/pairing", { role: "client", scope: "full", ttlSeconds, label }, adminToken);
+    if (!r.pairingCode) throw new Error("Server returned empty mobile pairingCode");
+    out.clientCode = r.pairingCode;
+    out.mobilePairString = `${url}|${r.pairingCode}`;
+  }
+
+  if (mode === "token") {
+    const r = await postJson(port, "/api/v1/pairing", { role: "client", scope: "full", ttlSeconds: 300, label }, adminToken);
+    if (!r.pairingCode) throw new Error("Server returned empty client pairingCode");
+    const joined = await postJson(port, "/api/v1/join", {
+      code: r.pairingCode,
+      deviceName: label,
+      platform: "web",
+      appVersion: "0.1.0",
+    });
+    if (!joined.deviceToken) throw new Error("Server returned empty clientToken");
+    out.clientToken = joined.deviceToken;
+    out.deviceId = joined.deviceId || "";
+    delete out.ttlSeconds;
+  }
+
+  if (jsonOut) {
+    process.stdout.write(JSON.stringify(out) + "\n");
+    return;
+  }
+
+  const ttlDesc = ttlSeconds >= 3600 ? `${Math.round(ttlSeconds / 3600)} 小时` : `${ttlSeconds} 秒`;
+  console.log("");
+  console.log("============================================================");
+  console.log(` AnywhereAI 连接凭证 · ${url}`);
+  if (out.desktopPairString) {
+    console.log("");
+    console.log(` 电脑连接码 (${ttlDesc}内有效，一次性):`);
+    console.log(`   ${out.desktopPairString}`);
+    console.log(` 电脑一键拉起链接:`);
+    console.log(`   ${out.deepLink}`);
+  }
+  if (out.mobilePairString) {
+    console.log("");
+    console.log(` 手机连接码 (${ttlDesc}内有效，一次性):`);
+    console.log(`   ${out.mobilePairString}`);
+  }
+  if (out.clientToken) {
+    console.log("");
+    console.log(" 长期客户端访问令牌（用于「地址 + 令牌」方式，请妥善保管）:");
+    console.log(`   地址: ${url}`);
+    console.log(`   令牌: ${out.clientToken}`);
+  }
+  console.log("============================================================");
+  if (out.mobilePairString) {
+    try {
+      const { execFileSync } = require("node:child_process");
+      console.log("\n手机扫码（客户端连接码）:");
+      execFileSync("qrencode", ["-t", "ANSIUTF8", out.mobilePairString], { stdio: "inherit" });
+    } catch {}
+  }
+})().catch((err) => {
+  console.error("anywhereai-code error:", err.message || String(err));
+  process.exit(1);
+});
+'
+CODEEOF
+  } > "$ROOT/bin/anywhereai-code"
+  chmod 0755 "$ROOT/bin/anywhereai-code"
+  ln -sfn "$ROOT/bin/anywhereai-code" /usr/local/bin/anywhereai-code
+}
+
+install_code_cli
 
 # ── 8. Connection codes, Deep Link & Connection Card ─────────────────────────────────────────────────────────
 mkcode() {
@@ -1349,6 +1597,7 @@ print_json() {
       listenPort: Number(process.argv[14] || "8787"),
       manageCommand: process.argv[15],
       logPath: process.argv[16],
+      codeCommand: "sudo anywhereai-code",
       ...(notices.length ? { notices } : {}),
     };
     process.stdout.write(JSON.stringify(out) + "\n");
@@ -1367,14 +1616,19 @@ print_card() {
  电脑连接码: $DEVICE_CODE   （$( [ "$CODE_TTL" -ge 3600 ] && echo "$((CODE_TTL/3600)) 小时" || echo "$CODE_TTL 秒" )内有效，用一次）
  手机连接码: $CLIENT_CODE
 
- 1) 打开桌面/手机客户端 →「连接已装好的服务器」→ 粘贴下面任意一行:
+ 1) 打开桌面/手机客户端 →「连接已有服务器」→ 粘贴下面任意一行:
     电脑: $u|$DEVICE_CODE
     手机: $u|$CLIENT_CODE
 
  2) 电脑端一键拉起配对链接:
     $DEEP_LINK
 
- 3) 管理命令:
+ 3) 随时重新获取连接码或客户端令牌:
+    sudo anywhereai-code              # 重新签发电脑 + 手机连接码
+    sudo anywhereai-code mobile       # 仅签发手机连接码（含扫码）
+    sudo anywhereai-code token        # 签发长期访问令牌（地址 + 令牌方式）
+
+ 4) 管理命令:
     $MANAGE_CMD
     日志位置: $LOG_HINT
     安装目录: $ROOT   数据目录: $DATA_DIR

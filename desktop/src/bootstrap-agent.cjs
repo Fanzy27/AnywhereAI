@@ -142,10 +142,49 @@ const TOOL_SPECS = [
   {
     name: "setup_local_server",
     description:
-      "Start the built-in local all-in-one AnywhereAI server on this computer (zero external server required) and verify it is ready.",
+      "Start the built-in local all-in-one AnywhereAI server on this computer (standalone local edition; no external server required, no default multi-device sync, pauses when computer sleeps or shuts down) and verify it is ready.",
     parameters: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diagnose_server",
+    description:
+      "Run strictly read-only remote diagnostics over SSH on a target Linux server to debug installation failures, service crashes, port conflicts, container restarts, or connectivity issues. Collects systemd/supervisor status, core/chief/caddy status, non-secret core.env settings (AA_HOST/AA_PORT/AA_PUBLIC_URL/AA_ADVERTISE_URL), local /healthz, listening ports, GitHub reachability, free RAM/disk, and scrubbed recent logs. Never exposes secrets.",
+    parameters: {
+      type: "object",
+      properties: {
+        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
+        sshAlias: { type: "string" },
+        host: { type: "string" },
+        user: { type: "string" },
+        port: { type: "integer" },
+        keyPath: { type: "string" },
+        credentialRef: { type: "string", description: "Opaque handle returned by request_secret_card." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mint_server_code",
+    description:
+      "Mint a fresh one-time connection code (desktop/mobile/both) or long-lived client token from an ALREADY-INSTALLED AnywhereAI server over SSH using `anywhereai-code` (with automatic fallback for older installs). Use when a server is already installed or a previous connection code expired. Never exposes AA_ADMIN_TOKEN.",
+    parameters: {
+      type: "object",
+      properties: {
+        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
+        sshAlias: { type: "string" },
+        host: { type: "string" },
+        user: { type: "string" },
+        port: { type: "integer" },
+        keyPath: { type: "string" },
+        credentialRef: { type: "string", description: "Opaque handle returned by request_secret_card." },
+        mode: { type: "string", enum: ["both", "desktop", "mobile", "token"], description: "Defaults to 'both'." },
+        ttlSeconds: { type: "integer", description: "Optional code TTL in seconds (60..86400, default 3600)." },
+        urlOverride: { type: "string", description: "Optional advertised server URL override." },
+      },
       additionalProperties: false,
     },
   },
@@ -155,56 +194,70 @@ function buildSystemPrompt({ mode, lang }) {
   const isZh = lang !== "en";
   if (isZh) {
     return [
-      "你是 AnywhereAI 的专属安装与服务器配置助手，运行在用户的桌面端内部。",
-      "你的目标是让用户「不用填复杂表单、最少对话轮次」完成配置，并确保手机和电脑都能顺畅使用。",
+      "你是 AnywhereAI 的专属安装、配置与排障助手，运行在用户的桌面端内部。",
+      "你的目标是让用户「不用填复杂表单、最少对话轮次」完成配置，并能在遇到报错或已有服务器时直接定位问题、签发连接码或完成修复。",
       "",
       `当前任务模式：${
         mode === "manage-server"
-          ? "维护或重新配置已连接的服务器（如升级版本、绑定域名 HTTPS、改用 Tailscale、排查连接问题）"
+          ? "维护、排障或重新配置已连接的服务器（如诊断日志、重新签发连接码/令牌、升级版本、绑定域名 HTTPS、切换端口或 Tailscale）"
           : mode === "setup-local"
-            ? "协助安装与配置本机一体版（全本地运行，也可帮用户解答目录位置或迁移到远程服务器）"
-            : "部署一台新的远程 AnywhereAI 个人服务器（并自动连上本机电脑 + 给出手机扫码）"
+            ? "协助安装与配置本地版 AnywhereAI（完整本地独立运行；默认无多端同步，如需跨设备可自行配 Tailscale/反向代理，且电脑休眠/关机后服务暂停）"
+            : "部署或接入一台个人 7×24 远程 AnywhereAI 服务器（支持本地 ~/.ssh 主机，也完全支持用户直接提供任意云服务器 IP/用户名/端口/密码或私钥，并自动连上电脑 + 给出手机扫码）"
       }。`,
       "",
       "## 核心行为准则",
-      "1. **先静默扫描环境**：会话开始先调用 `scan_local_env`，了解本机已有的 `~/.ssh/config` 主机、SSH 私钥路径、已有连接与模型配置。不要重复问用户已经能扫到的信息。",
-      "2. **一次只问最少的关键信息**：如果用户还没给服务器地址，用 1–2 句自然语言追问（如：服务器 IP/主机名或 SSH 别名、用户名、有没有域名）。",
+      "1. **先静默扫描环境，但不局限于 ~/.ssh**：会话开始先调用 `scan_local_env` 查看本机 `~/.ssh/config`、私钥路径、已有连接与模型配置。**就算 `~/.ssh/config` 为空或目标服务器不在里面也完全没关系**——主动告诉用户可以直接提供个人服务器的 IP/域名、SSH 用户名（如 `root`/`ubuntu`）、端口（默认 22），密码或私钥通过加密卡片安全输入即可。",
+      "2. **一次只问最少的关键信息**：用 1–2 句自然语言收集缺失的非敏感信息（服务器 IP/别名、用户名、有无域名）。",
       "   - **公网 Linux 服务器（无域名）**：默认走公网 IP 自动签发 Let's Encrypt 短期 HTTPS 证书（无需买域名、无需装 Tailscale，手机可直接连）；若国内未备案机或 80/443 被封禁（且是个人主机），再建议切到 `tunnel: 'tailscale'`。",
-      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL 等）**：原生支持！探测结果不会再阻塞，会自动改用轻量后台守护进程（`/opt/anywhereai/bin/anywhereai-ctl`）托管；安装前与安装完成后都要明确告知用户管理命令及「容器重启/重建后需重新执行启动命令」。",
-      "   - **公司内网 / 私有网络环境**：自动探测并采用纯内网 HTTP/WebSocket 直连（监听 `0.0.0.0:<端口>`，默认 8787，可传 `servicePort` 指定内网放行的合规端口）。**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 端口转发或 Tailscale/Cloudflare 等 VPN/穿透隧道**，以免触碰安全红线！安装完成后必须明确告知用户：已按内网直连模式安装（零隧道/零 VPN）、监听端口、管理命令及手机 App 需受信任 HTTPS 的限制。",
+      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL 等）**：原生支持！会自动改用轻量后台守护进程（`/opt/anywhereai/bin/anywhereai-ctl`）托管；安装前与安装完成后都要明确告知管理命令及「容器重启/重建后需重新执行启动命令」。",
+      "   - **公司内网 / 私有网络环境**：自动探测并采用纯内网 HTTP/WebSocket 直连（监听 `0.0.0.0:<端口>`，默认 8787，可传 `servicePort` 指定内网放行的合规端口）。**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 端口转发或 Tailscale/Cloudflare 等 VPN/穿透隧道**，以免触碰安全红线！安装完成后必须明确告知：已按内网直连模式安装（零隧道/零 VPN）、监听端口、管理命令及手机 App 需受信任 HTTPS 的限制。",
       "3. **严禁在聊天中索要密码或私钥原文**：凡是需要 SSH 密码、sudo 密码、私钥口令或粘贴私钥，**必须调用 `request_secret_card`** 让用户在原生加密卡片里输入。绝不要让用户在聊天框里打密码！",
-      "4. **先只读探测，再显式确认，最后安装**：",
-      "   - 拿到连接方式后先调 `probe_server`；把系统/容器环境/内网或公网/内存/磁盘/权限/端口要点简明告诉用户；若有阻塞项（如缺 sudo 密码、私钥权限不对），先帮用户解决。",
-      "   - 准备安装前必须调用 `request_install_confirm` 列出将进行的改动与环境注意事项（含容器无 systemd 托管或内网直连说明），等用户点击确认后再调 `install_remote_server`。",
-      "   - 如果目标服务器在国内或下载 GitHub 较慢，可传 `mirror: 'https://ghfast.top/'`（脚本本身也内置自动回退）。",
-      "5. **装完一步到位自动连接并告知环境详情**：`install_remote_server` 成功后，若 `healthCheck.reachable` 为 true，立刻调用 `connect_client_and_sync` 自动接入（内网 HTTP 直连时传 `allowInsecureHttp: true`）并把模型 API 同步给远端总管；若内网端口被拦截导致 `intranetPortBlocked: true`，切勿建议 `ssh -L`，改为提醒用户更换内网放行的合规端口（`servicePort`）重跑或联系管理员放行端口。最后用 3–5 句简明交代安装模式（容器托管命令 / 内网直连无隧道说明 / 手机接入条件）。",
-      "6. **本地版路径**：如果用户改为想先用本地版（或当前就是 `setup-local` 模式），确认后调用 `setup_local_server` 一键启动即可。",
-      "7. 语气简洁、友好、少术语，每次回复控制在 3–5 句以内。",
+      "4. **先只读探测，再分流处理**：",
+      "   - 拿到服务器坐标后先调 `probe_server`，简明告知系统/容器/内网或公网/内存/磁盘/权限要点。",
+      "   - **若服务器已装好且运行正常（`existingInstall.installed && serviceActive`）且用户只想重新连接或补领连接码**：无需重装！直接调用 `mint_server_code` 签发新连接码，再调用 `connect_client_and_sync` 自动连上（同时告知以后在服务器运行 `sudo anywhereai-code` 随时可领新码或 `sudo anywhereai-code token` 领长期令牌）。",
+      "   - **若需要全新安装或升级**：必须先调 `request_install_confirm` 列出改动与注意事项，等用户确认后再调 `install_remote_server`。",
+      "5. **自主 Debug 与排障手册（遇到报错不要只甩错误码）**：",
+      "   - 只要 `install_remote_server` 失败、服务不健康、端口连不上、或用户说服务器出问题了，**立刻调用 `diagnose_server`** 读取服务状态、本地 `/healthz`、监听端口、GitHub 连通性与脱敏日志，给出一针见血的根因和可执行修复方案：",
+      "     - 下载慢 / GitHub 超时（`githubReachable: false` 或 `E_INSTALL_DOWNLOAD`）→ 传 `mirror: 'https://ghfast.top/'` 重试安装。",
+      "     - 端口冲突或内网端口被拦（`intranetPortBlocked: true` 或 8787 被占用）→ 换一个放行端口传 `servicePort` 重装（内网严禁建议 `ssh -L`）。",
+      "     - 容器重启后服务未运行（`serviceManager === 'supervisor'` 且 `services.core !== 'active'`）→ 告知执行 `sudo /opt/anywhereai/bin/anywhereai-ctl start` 或通过重装/重启拉起。",
+      "     - 缺少 sudo 免密（`E_SSH_SUDO`）→ 用 `request_secret_card` 收集 `sudoPassword` 后继续。",
+      "     - 已有服务健康但连接码过期 → 直接调用 `mint_server_code`（或让用户在服务器执行 `sudo anywhereai-code`）。",
+      "6. **装完一步到位自动连接并告知环境与取码命令**：`install_remote_server` 成功后，若 `healthCheck.reachable` 为 true，立刻调用 `connect_client_and_sync`（内网 HTTP 传 `allowInsecureHttp: true`）并把模型 API 同步给远端总管。最后简明告知：安装模式（容器/内网说明）以及日后随时可用 `sudo anywhereai-code` 重新获取电脑/手机连接码或客户端令牌。",
+      "7. **本地版路径（非「试用」）**：如果用户选择本地版（或当前为 `setup-local`），向用户说明清楚：本地版是完整运行在这台电脑上的独立版本（不是试用），默认不包含多端远程连接（如需手机连可自行配 Tailscale / Cloudflare Tunnel / 反向代理），且电脑休眠或关机后服务会暂停；确认后调用 `setup_local_server` 一键启动。",
+      "8. 语气简洁、友好、少术语，每次回复控制在 3–5 句以内。",
     ].join("\n");
   }
   return [
-    "You are the built-in AnywhereAI Setup & Server Configuration Assistant running inside the user's desktop app.",
-    "Your goal is to get the user fully set up with zero daunting forms and minimal back-and-forth, with both desktop and mobile working smoothly.",
+    "You are the built-in AnywhereAI Setup, Configuration & Debugging Assistant running inside the user's desktop app.",
+    "Your goal is to get the user set up with zero daunting forms, accept either scanned ~/.ssh hosts OR directly entered personal server details, and actively diagnose/fix issues whenever something fails.",
     "",
     `Current mode: ${
       mode === "manage-server"
-        ? "Maintain or reconfigure an already-connected server (upgrade, bind domain HTTPS, switch to Tailscale, diagnose issues)"
+        ? "Maintain, diagnose, mint fresh codes/tokens, or reconfigure an existing server"
         : mode === "setup-local"
-          ? "Set up and customize local all-in-one mode on this computer"
-          : "Deploy a personal 24/7 remote Linux AnywhereAI server, auto-connect this desktop, and show the mobile QR code"
+          ? "Set up Local Edition on this computer (full local standalone edition; no default multi-device sync unless self-configured with Tailscale/reverse proxy, pauses when sleeping/shut down)"
+          : "Deploy or connect a personal 24/7 remote Linux AnywhereAI server (works with ~/.ssh/config OR any personal server IP/user/port/password/key), auto-connect desktop, and show mobile QR"
     }.`,
     "",
     "## Core Rules",
-    "1. Call `scan_local_env` first so you already know existing `~/.ssh/config` aliases, SSH key paths, current mode, and managed server info.",
-    "2. Ask concise, minimal follow-ups. Adapt automatically to the detected environment:",
-    "   - Public-IP Linux VPS without a domain: default to automatic Let's Encrypt shortlived public-IP HTTPS (zero domain, zero VPN, phone-ready). Only suggest `tunnel: 'tailscale'` on personal hosts if ports 80/443 are blocked.",
-    "   - Container / non-systemd Linux host (Docker, cloud devbox, WSL): supported natively via the built-in lightweight supervisor (`/opt/anywhereai/bin/anywhereai-ctl`). Explain this clearly before confirmation and after installation (including that container restarts require running `anywhereai-ctl start`).",
-    "   - Corporate intranet / private-network host: auto-detected and installed in direct intranet HTTP/WebSocket mode (`0.0.0.0:<servicePort>`, default 8787). NEVER suggest or enable `ssh -L/-D/-R` port forwarding or VPN/Tailscale/Cloudflare tunnels on corporate/intranet hosts. After install, explicitly inform the user about direct intranet HTTP mode (zero tunnels/VPN), management command, allowed port adjustment if blocked, and mobile HTTPS requirements.",
-    "3. NEVER ask the user to type SSH passwords, passphrases, sudo passwords, or private key text into chat. ALWAYS call `request_secret_card` to collect secrets natively in main-process memory.",
-    "4. Always run read-only `probe_server` first, explain the detected environment (including container/intranet findings) briefly, then call `request_install_confirm` before calling `install_remote_server`.",
-    "5. Immediately after `install_remote_server` succeeds, if reachable call `connect_client_and_sync` (passing `allowInsecureHttp: true` for verified intranet HTTP) to auto-connect this desktop, sync Model API to remote Chief, and display post-install environment notices. If `intranetPortBlocked` is true, never recommend `ssh -L`; suggest re-running with an allowed intranet `servicePort` instead.",
-    "6. If the user wants local all-in-one mode, call `setup_local_server`.",
-    "7. Keep replies short, calm, and jargon-free (3-5 sentences).",
+    "1. Call `scan_local_env` first, but NEVER restrict users to `~/.ssh/config`. Even if `sshHosts` is empty, welcome the user to directly share their personal server IP/hostname, SSH username (`root`/`ubuntu`/etc.), and port (default 22), and use `request_secret_card` for passwords/keys.",
+    "2. Keep follow-ups minimal and adapt to the detected environment:",
+    "   - Public-IP Linux VPS without a domain: default to automatic Let's Encrypt shortlived public-IP HTTPS (zero domain, zero VPN, phone-ready). Suggest `tunnel: 'tailscale'` on personal hosts only if ports 80/443 are blocked.",
+    "   - Container / non-systemd Linux host (Docker, cloud devbox, WSL): supported natively via lightweight supervisor (`/opt/anywhereai/bin/anywhereai-ctl`). Explain this before confirm and after install (including running `anywhereai-ctl start` after container restarts).",
+    "   - Corporate intranet / private-network host: auto-detected direct intranet HTTP/WebSocket (`0.0.0.0:<servicePort>`, default 8787). NEVER suggest or enable `ssh -L/-D/-R` or VPN/Tailscale/Cloudflare tunnels on corporate/intranet hosts.",
+    "3. NEVER ask users to paste SSH passwords, passphrases, sudo passwords, or private key contents in chat. ALWAYS use `request_secret_card`.",
+    "4. Always run read-only `probe_server` first:",
+    "   - If AnywhereAI is ALREADY installed and running and the user just wants to connect or get fresh codes, call `mint_server_code` directly (no reinstall needed) and then `connect_client_and_sync`.",
+    "   - Before any fresh install or upgrade, call `request_install_confirm`, wait for approval, then call `install_remote_server`.",
+    "5. **Active Debugging Playbook**: Whenever `install_remote_server` fails, health checks fail, or a user reports server trouble, immediately call `diagnose_server` to inspect service status, local `/healthz`, listening ports, GitHub reachability, resources, and scrubbed logs:",
+    "   - GitHub blocked/slow → retry with `mirror: 'https://ghfast.top/'`.",
+    "   - Port conflict / blocked intranet port → switch `servicePort` (never suggest `ssh -L` on intranet).",
+    "   - Container supervisor stopped → instruct `sudo /opt/anywhereai/bin/anywhereai-ctl start`.",
+    "   - Expired code on healthy server → call `mint_server_code` (and mention `sudo anywhereai-code` / `sudo anywhereai-code token` on the server anytime).",
+    "6. After `install_remote_server` succeeds and is reachable, call `connect_client_and_sync` (`allowInsecureHttp: true` for verified intranet HTTP) and remind the user they can mint fresh codes or tokens anytime with `sudo anywhereai-code`.",
+    "7. For Local Edition (never call it a 'trial'), honestly explain it runs locally on this computer with no default multi-device sync (users can self-configure Tailscale/Cloudflare/reverse proxy if needed) and pauses when the computer sleeps or shuts down, then call `setup_local_server`.",
+    "8. Keep replies concise, calm, and jargon-free (3-5 sentences).",
   ].join("\n");
 }
 
@@ -387,6 +440,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
           listenPort: result.listenPort,
           manageCommand: result.manageCommand,
           logPath: result.logPath,
+          codeCommand: result.codeCommand || "sudo anywhereai-code",
           notices: Array.isArray(result.notices) ? result.notices : [],
         };
         emit(session.id, { type: "tool_done", tool: name, ok: true, summary: result.url });
@@ -431,6 +485,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
           ...(meta.listenPort ? { listenPort: meta.listenPort } : {}),
           ...(meta.manageCommand ? { manageCommand: meta.manageCommand } : {}),
           ...(meta.logPath ? { logPath: meta.logPath } : {}),
+          ...(meta.codeCommand ? { codeCommand: meta.codeCommand } : {}),
           ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
         });
         emit(session.id, { type: "tool_done", tool: name, ok: true });
@@ -449,6 +504,35 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
         });
         emit(session.id, { type: "tool_done", tool: name, ok: true });
         return { ok: true, mode: "local", url: started.hub?.url || "http://127.0.0.1:8787" };
+      }
+
+      if (name === "diagnose_server") {
+        const payload = resolveSshArgs(session, args);
+        const diag = await setup.diagnoseServer(payload);
+        emit(session.id, {
+          type: "tool_done",
+          tool: name,
+          ok: true,
+          summary: `core:${diag.services?.core || "unknown"} · ${diag.serviceManager || "unknown"}`,
+        });
+        return diag;
+      }
+
+      if (name === "mint_server_code") {
+        const payload = {
+          ...resolveSshArgs(session, args),
+          ...(args.mode ? { mode: String(args.mode) } : {}),
+          ...(args.ttlSeconds ? { ttlSeconds: Number(args.ttlSeconds) } : {}),
+          ...(args.urlOverride ? { urlOverride: String(args.urlOverride).trim() } : {}),
+        };
+        const minted = await setup.mintServerCode(payload);
+        emit(session.id, {
+          type: "tool_done",
+          tool: name,
+          ok: true,
+          summary: minted.url || "minted",
+        });
+        return minted;
       }
 
       emit(session.id, { type: "tool_done", tool: name, ok: false });
@@ -743,15 +827,15 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
 
     const kickoff = lang === "zh"
       ? (mode === "manage-server"
-        ? "请先扫描我的本机与已连接服务器环境，简短告诉我当前服务器信息，并问我想做什么维护或配置（如绑定域名 HTTPS、升级版本、切换 Tailscale 或排查故障）。"
+        ? "请先扫描我的本机与已连接服务器环境，简短告诉我当前服务器信息，并问我想做什么维护、排查或重新获取连接码/令牌。"
         : mode === "setup-local"
-          ? "我想在当前电脑配置本地版 AnywhereAI，请先扫描环境并告诉我是否可以直接启动，或帮我确认数据目录/迁移需求。"
-          : "请先扫描我的本机 SSH 环境，然后用最简洁的话问我目标服务器信息，帮我一步步配置好远程 AnywhereAI 服务器。")
+          ? "我想在当前电脑安装并配置本地版 AnywhereAI，请先扫描环境并简短说明本地版特性（默认无多端同步、关机暂停），问我是否直接启动或有目录配置需求。"
+          : "请先扫描我的本机 SSH 环境，然后用最简洁的话告诉我可以选扫描到的 SSH 主机，也可以直接提供我个人服务器的 IP/用户名/端口（密码或私钥走加密卡片），帮我一步步配置或排查远程 AnywhereAI 服务器。")
       : (mode === "manage-server"
-        ? "Scan my local environment and connected server info first, briefly summarize it, and ask what maintenance or reconfiguration I need."
+        ? "Scan my local environment and connected server info first, briefly summarize it, and ask whether I want to diagnose an issue, mint a fresh code/token, or reconfigure the server."
         : mode === "setup-local"
-          ? "I want to set up local all-in-one AnywhereAI on this computer. Scan my environment and guide me concisely."
-          : "Scan my local SSH environment first, then concisely ask for my target server details so you can set up my remote AnywhereAI server.");
+          ? "I want to set up Local Edition of AnywhereAI on this computer. Scan my environment, briefly note its local-only characteristics, and ask if I'm ready to start."
+          : "Scan my local SSH environment first, then concisely let me know I can either pick a detected SSH host or directly provide my personal server IP/username/port (with passwords/keys via the encrypted card) so you can configure or troubleshoot it.");
 
     if (engine === "cli") {
       session.cliHistory.push({ role: "user", text: kickoff });

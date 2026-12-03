@@ -62,6 +62,7 @@ type FeedItem =
       listenPort?: number
       manageCommand?: string
       logPath?: string
+      codeCommand?: string
       notices?: string[]
     }
   | { id: string; kind: 'error'; text: string }
@@ -252,6 +253,12 @@ function ConnectedCardInline({
         </div>
       )}
 
+      {item.mode === 'remote' && (
+        <div className="settings-hint">
+          {t('serverSetup.codeCmdHint')}：<code>{item.codeCommand || 'sudo anywhereai-code'}</code>
+        </div>
+      )}
+
       {mobilePayload && (
         <div className="bs-qr-row">
           {qrUrl && <img src={qrUrl} alt={t('live.pair.qr')} className="bs-qr-img" width={132} height={132} />}
@@ -372,6 +379,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
           listenPort: evt.listenPort,
           manageCommand: evt.manageCommand,
           logPath: evt.logPath,
+          codeCommand: evt.codeCommand,
           notices: evt.notices,
         }])
         if (evt.hub) {

@@ -58,6 +58,8 @@ export interface AgentSetupChatProps {
   onConfigureModel?: () => void
   onConnected?: (hub: HubConfig, verified?: { devices: number; documents: number; latencyMs: number }) => void | Promise<void>
   agentMode?: BootstrapAgentMode
+  /** `'full'` (default, Settings › Server) shows Agent hero + guide + folded SSH form; `'ssh'` renders the guided SSH installer directly open inside an overlay. */
+  view?: 'full' | 'ssh'
 }
 
 export interface TargetPromptInfo {
@@ -126,7 +128,7 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
       '1. 如果我还没配好 SSH 密钥，先教我从云厂商控制台下载密钥或用 ssh-copy-id 配好免密登录，再核对主机指纹与 SSH 连通性。',
       '2. 只读检查系统（Linux x86_64/arm64、是否容器/有无 systemd、公网或内网网络环境、curl、tar、内存/磁盘、sudo 权限、是否已有旧安装和端口）。',
       '3. 在改动服务器前，先向我列出所有将进行的改动（安装/升级 /opt/anywhereai、systemd 或容器轻量守护托管、HTTPS 或内网直连端口）并等我确认；若为公司内网主机，请使用纯内网 HTTP 直连，不要使用 SSH -L 端口转发或 VPN/隧道。',
-      '4. 执行官方安装脚本（`install-server.sh --print-json`），验证 `/healthz` 连通，明确告知我最终运行模式（容器托管命令 / 内网直连说明），并把电脑与手机连接码清晰发给我。',
+      '4. 执行官方安装脚本（`install-server.sh --print-json`），验证 `/healthz` 连通，明确告知我最终运行模式（容器托管命令 / 内网直连说明），并把电脑与手机连接码清晰发给我（同时告诉我以后随时可用 `sudo anywhereai-code` 获取新连接码或令牌）。',
     ].join('\n')
   }
   return [
@@ -138,7 +140,7 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
     '1. If SSH key login is not ready yet, guide me to get a key from my cloud console or run ssh-copy-id, then verify host key fingerprint and SSH connectivity.',
     '2. Run read-only checks first (Linux x86_64/arm64, container/systemd status, public vs intranet network, curl, tar, RAM/disk, sudo access, existing install, firewall/ports).',
     '3. Before modifying the server, list every planned change (/opt/anywhereai, systemd or container lightweight supervisor, Caddy/HTTPS or direct intranet HTTP port) and wait for my confirmation. For corporate intranet hosts, use direct intranet HTTP only — never SSH -L port forwarding or VPN tunnels.',
-    '4. Run the official installer (`install-server.sh --print-json`), verify `/healthz`, clearly report the deployment mode (supervisor commands / intranet notes), and return the computer & mobile connection codes.',
+    '4. Run the official installer (`install-server.sh --print-json`), verify `/healthz`, clearly report the deployment mode (supervisor commands / intranet notes), and return the computer & mobile connection codes (plus note that `sudo anywhereai-code` can mint fresh codes or client tokens anytime).',
   ].join('\n')
 }
 
@@ -178,18 +180,19 @@ interface FailureState {
   detail?: string
 }
 
-export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnected, agentMode = 'install-remote' }: AgentSetupChatProps) {
+export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnected, agentMode = 'install-remote', view = 'full' }: AgentSetupChatProps) {
   const t = useT()
   const hub = useHub()
   const { lang, toast } = useStore()
   const bridge = window.aaSetup
   const desktop = Boolean(bridge)
+  const sshOnly = view === 'ssh'
 
   const [quickApiOpen, setQuickApiOpen] = useState(false)
   const [setupAgentOpen, setSetupAgentOpen] = useState(false)
   const [setupEngine, setSetupEngine] = useState<'api' | 'cli'>('api')
   const [setupCliId, setSetupCliId] = useState<'claude' | 'codex'>('claude')
-  const [manualFormOpen, setManualFormOpen] = useState(false)
+  const [manualFormOpen, setManualFormOpen] = useState(sshOnly)
 
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
   const [sshScanning, setSshScanning] = useState(false)
@@ -542,6 +545,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   return (
     <div className="agent-setup">
       {/* 1. Primary hero: Interactive AI Agent setup */}
+      {!sshOnly && (
       <div className="agent-setup-hero">
         <div className="agent-setup-hero-head">
           <span className="agent-setup-hero-mark" aria-hidden><AiMark size={18} strokeWidth={1.9} /></span>
@@ -612,6 +616,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         {agentError !== '' && <p className="settings-err" role="alert">{errText(t, agentError)}</p>}
         {!desktop && <p className="settings-hint">{t('serverSetup.agentHero.browserNote')}</p>}
       </div>
+      )}
 
       {/* Inline 30s Quick API modal & Conversational Bootstrap Setup Agent modal */}
       <QuickApiModal
@@ -658,19 +663,21 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       />
 
       {/* 2. Built-in guidance covering cloud credentials, SSH fields, installed server, prerequisites */}
-      <ServerSetupGuide defaultTab="credentials" />
+      {!sshOnly && <ServerSetupGuide defaultTab="credentials" />}
 
       {/* 3 & 4. Desktop: Folded manual SSH installer (keeps main view clean & form-free by default) */}
       {desktop && (
         <details
-          className="server-advanced-fold"
-          open={manualFormOpen}
-          onToggle={(e) => setManualFormOpen((e.target as HTMLDetailsElement).open)}
+          className={cx('server-advanced-fold', sshOnly && 'is-flat')}
+          open={sshOnly ? true : manualFormOpen}
+          onToggle={(e) => { if (!sshOnly) setManualFormOpen((e.target as HTMLDetailsElement).open) }}
         >
-          <summary className="server-guide-summary">
-            <span>{t('serverSetup.manualFoldSummary')}</span>
-          </summary>
-          <div className="stack gap-3" style={{ paddingTop: 12 }}>
+          {!sshOnly && (
+            <summary className="server-guide-summary">
+              <span>{t('serverSetup.manualFoldSummary')}</span>
+            </summary>
+          )}
+          <div className="stack gap-3" style={{ paddingTop: sshOnly ? 0 : 12 }}>
       {sshHosts.length > 0 && (
         <div className="ssh-hosts-panel">
           <div className="stack gap-1">
@@ -1220,6 +1227,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
               <div className="settings-hint">{t('serverSetup.serverUrl')}：<code>{card.url}</code></div>
               <div className="settings-hint">{t('serverSetup.computerCode')}：<code>{card.deviceCode}</code></div>
               <div className="settings-hint">{t('serverSetup.mobileCode')}：<code>{card.clientCode}</code></div>
+              <div className="settings-hint">{t('serverSetup.codeCmdHint')}：<code>{card.codeCommand || 'sudo anywhereai-code'}</code></div>
 
               {!verifiedInfo && card.healthCheck && !card.healthCheck.reachable && card.healthCheck.intranetPortBlocked && (
                 <div className="server-tunnel-box">

@@ -14,6 +14,8 @@ const { UI_CSP, HTML_SANDBOX_CSP, isHtmlSandboxUrl, resolveDevOrigin } = require
 const {
   probeServer: probeServerImpl,
   provisionServer: provisionServerImpl,
+  diagnoseServer: diagnoseServerImpl,
+  mintServerCode: mintServerCodeImpl,
 } = require('./server-provisioner.cjs');
 const {
   DEFAULT_SERVER_INSTALLER_URL,
@@ -412,7 +414,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         "   - Present two ready-to-paste lines clearly to the user:",
         "     - **Computer connection code**: `<url>|<deviceCode>`",
         "     - **Mobile connection code**: `<url>|<clientCode>`",
-        "   - Tell the user they can paste the computer code directly into Onboarding or Settings › Server to finish connecting this computer.",
+        "   - Tell the user they can paste the computer code directly into Onboarding or Settings › Server to finish connecting this computer, and that anytime later they can run `sudo anywhereai-code` (or `sudo anywhereai-code mobile` / `sudo anywhereai-code token`) on the server to mint fresh codes or tokens.",
+        "",
+        "## Troubleshooting & Debugging Playbook",
+        "- **User has no `~/.ssh/config` entry**: completely fine — ask for their server IP/hostname, SSH username, port (default 22), and key path (or guide them to use the native password card / Direct SSH panel).",
+        "- **Server already installed, user needs a fresh code or token**: run `sudo anywhereai-code` (or `sudo anywhereai-code token --json`) over SSH instead of reinstalling.",
+        "- **Service not healthy / won't connect**: inspect read-only logs (`journalctl -u anywhereai-core -n 40` on systemd, or `tail -n 40 /var/log/anywhereai/core.log` + `/opt/anywhereai/bin/anywhereai-ctl status` on container supervisor), check `curl -fsS --noproxy '*' http://127.0.0.1:${PORT}/healthz`, check listening ports via `ss -tlnp`, and if in a container that restarted, start with `/opt/anywhereai/bin/anywhereai-ctl start`.",
+        "- **GitHub download slow/blocked**: pass `--mirror https://ghfast.top/` to `install-server.sh`.",
+        "- **Port conflict or intranet port blocked**: pass `--port <allowed-port>` (never suggest `ssh -L/-D/-R` or VPN tunnels on corporate intranet hosts).",
         "",
         "## Security Rules (Strict)",
         "- NEVER ask the user to paste SSH passwords, passphrases, or private key file contents into chat.",
@@ -650,6 +659,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       },
       { homeDir },
     );
+  }
+  async function diagnoseServer(input) {
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    return diagnoseServerImpl(input, { homeDir });
+  }
+  async function mintServerCode(input) {
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    return mintServerCodeImpl(input, { homeDir });
   }
   /**
    * Agent / 桌面引导安装服务器（个人版）：支持 SSH 别名、私钥文件、临时粘贴私钥、SSH 密码及 sudo -S；
@@ -1552,6 +1569,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     joinRemote,
     probeServer,
     provisionServer,
+    diagnoseServer,
+    mintServerCode,
     disconnectAgent,
     listCustomAcp,
     saveCustomAcp,

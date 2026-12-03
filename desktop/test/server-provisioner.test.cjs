@@ -13,6 +13,8 @@ const {
   inspectLocalKeyFile,
   probeServer,
   provisionServer,
+  diagnoseServer,
+  mintServerCode,
 } = require("../src/server-provisioner.cjs");
 const { createSetupRuntime } = require("../src/setup.cjs");
 
@@ -675,4 +677,108 @@ process.exit(0);
   assert.ok(installCmd.includes("--intranet"));
   assert.ok(installCmd.includes("--port 8080"));
   assert.ok(installCmd.includes("--advertise-host 'devbox.internal.example'"));
+});
+
+test("diagnoseServer & mintServerCode: read-only log/port diagnostics with secret scrubbing and fresh code/token minting", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-diag-mint-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const fakeSsh = path.join(tmpDir, "fake-ssh-diag.cjs");
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const remoteCmd = process.argv[process.argv.length - 1] || "";
+if (remoteCmd.includes("AA_SERVICE_MANAGER=")) {
+  console.log([
+    "AA_SERVICE_MANAGER=systemd",
+    "AA_CONTAINER=none",
+    "AA_INSTALLED=1",
+    "AA_HAS_CODE_CLI=1",
+    "AA_MEM_AVAIL_MB=1500",
+    "AA_DISK_MB=12000",
+    "AA_ENV_HOST=127.0.0.1",
+    "AA_ENV_PORT=8787",
+    "AA_ENV_PUBLIC_URL=https://203.0.113.20",
+    "AA_ENV_ADVERTISE_URL=https://203.0.113.20",
+    "AA_CORE_STATUS=active",
+    "AA_CHIEF_STATUS=active",
+    "AA_CADDY_STATUS=active",
+    "AA_LOCAL_HEALTH={\\"ok\\":true}|OK",
+    "AA_GITHUB_OK=1",
+    "---AA_PORTS_START---",
+    "LISTEN 0 511 127.0.0.1:8787 0.0.0.0:*",
+    "---AA_PORTS_END---",
+    "---AA_CORE_LOGS_START---",
+    "info: boot ok Authorization: Bearer secret_bearer_token_123456 AA_ADMIN_TOKEN=aa-admin-topsecret999999",
+    "---AA_CORE_LOGS_END---",
+    "---AA_CHIEF_LOGS_START---",
+    "info: chief online",
+    "---AA_CHIEF_LOGS_END---",
+    "---AA_CADDY_LOGS_START---",
+    "info: tls ready",
+    "---AA_CADDY_LOGS_END---",
+  ].join("\\n"));
+  process.exit(0);
+}
+if (remoteCmd.includes("UID=$(id -u)")) {
+  console.log("UID=0\\nSUDO_NP=1");
+  process.exit(0);
+}
+if (remoteCmd.includes("anywhereai-code")) {
+  if (remoteCmd.includes("token --json")) {
+    console.log(JSON.stringify({
+      ok: true,
+      mode: "token",
+      url: "https://203.0.113.20",
+      clientToken: "aa-client-fresh-token-xyz",
+      deviceId: "cli-01",
+    }));
+  } else {
+    console.log(JSON.stringify({
+      ok: true,
+      mode: "both",
+      url: "https://203.0.113.20",
+      deviceCode: "DEV2-MINT",
+      clientCode: "MOB2-MINT",
+      deepLink: "anywhereai://connect?url=https%3A%2F%2F203.0.113.20&code=DEV2-MINT",
+    }));
+  }
+  process.exit(0);
+}
+process.exit(1);
+`,
+  );
+
+  // 1. Diagnose direct personal server IP + password (no ~/.ssh/config required) and verify secret scrubbing
+  const diag = await diagnoseServer(
+    { authMode: "password", host: "203.0.113.20", user: "root", password: "MyDirectPass!42" },
+    { homeDir: tmpDir, sshBin: fakeSsh },
+  );
+  assert.equal(diag.ok, true);
+  assert.equal(diag.installed, true);
+  assert.equal(diag.hasCodeCli, true);
+  assert.equal(diag.services.core, "active");
+  assert.equal(diag.localHealth.ok, true);
+  assert.equal(diag.config.publicUrl, "https://203.0.113.20");
+  assert.ok(diag.listeningPorts.includes("127.0.0.1:8787"));
+  assert.ok(!diag.logs.core.includes("secret_bearer_token_123456"), "Bearer token must be scrubbed from logs");
+  assert.ok(!diag.logs.core.includes("aa-admin-topsecret999999"), "AA_ADMIN_TOKEN must be scrubbed from logs");
+  assert.ok(!diag.logs.core.includes("MyDirectPass!42"), "SSH password must never appear in diagnostic output");
+
+  // 2. Mint fresh desktop + mobile connection codes
+  const mintedBoth = await mintServerCode(
+    { authMode: "password", host: "203.0.113.20", user: "root", password: "MyDirectPass!42", mode: "both" },
+    { homeDir: tmpDir, sshBin: fakeSsh },
+  );
+  assert.equal(mintedBoth.ok, true);
+  assert.equal(mintedBoth.deviceCode, "DEV2-MINT");
+  assert.equal(mintedBoth.clientCode, "MOB2-MINT");
+
+  // 3. Mint fresh long-lived client token
+  const mintedTok = await mintServerCode(
+    { authMode: "password", host: "203.0.113.20", user: "root", password: "MyDirectPass!42", mode: "token" },
+    { homeDir: tmpDir, sshBin: fakeSsh },
+  );
+  assert.equal(mintedTok.ok, true);
+  assert.equal(mintedTok.clientToken, "aa-client-fresh-token-xyz");
 });
