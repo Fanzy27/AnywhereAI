@@ -320,9 +320,10 @@ function validateServerInput(input, homeDir = os.homedir()) {
     if (sshAlias) authMode = "alias";
     else if (password) authMode = "password";
     else if (keyContent.trim()) authMode = "keyPaste";
-    else authMode = "keyFile";
+    else if (keyPath) authMode = "keyFile";
+    else authMode = "agent";
   }
-  if (!["alias", "keyFile", "keyPaste", "password"].includes(authMode)) {
+  if (!["alias", "keyFile", "keyPaste", "password", "agent"].includes(authMode)) {
     throw makeError("E_VALIDATION");
   }
 
@@ -1848,6 +1849,144 @@ async function mintServerCode(input, hooks = {}) {
   }
 }
 
+function truncateMiddle(text, maxChars = 16_000) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  const head = Math.floor(maxChars * 0.45);
+  const tail = maxChars - head;
+  return {
+    text: `${s.slice(0, head)}\n... [truncated ${s.length - maxChars} chars] ...\n${s.slice(-tail)}`,
+    truncated: true,
+  };
+}
+
+/**
+ * Execute an arbitrary shell command on a remote Linux server over SSH.
+ * Reuses validateServerInput + createEphemeralSshContext (alias / keyFile / keyPaste / password / ssh-agent,
+ * SSH_ASKPASS, 0600 ephemeral key cleanup, host-key change protection, and optional sudo -S / sudo -n).
+ */
+async function runSshCommand(input, hooks = {}) {
+  const homeDir = hooks.homeDir || os.homedir();
+  const sshBin = hooks.sshBin || "ssh";
+  const command = String(input?.command ?? "").trim();
+  if (!command) throw makeError("E_VALIDATION", { detail: "command is required" });
+
+  const cfg = validateServerInput(input, homeDir);
+  const hostCheck = await checkHostKeyFingerprint(cfg, hooks);
+  if (hostCheck.changed) {
+    throw makeError("E_SSH_HOST_KEY_CHANGED", {
+      phase: "ssh",
+      detail: hostCheck.detail,
+    });
+  }
+
+  const useSudo = input?.sudo === true;
+  const timeoutSec = Math.max(5, Math.min(600, Number(input?.timeoutSec) || 60));
+  const ctx = createEphemeralSshContext(cfg);
+  try {
+    let remoteCmd;
+    let stdinData = null;
+    if (useSudo) {
+      if (cfg.sudoPassword) {
+        remoteCmd = `if [ "$(id -u)" -eq 0 ]; then sh -c ${shellQuote(command)}; else sudo -S -p '' sh -c ${shellQuote(command)}; fi`;
+        stdinData = cfg.sudoPassword + "\n";
+      } else {
+        remoteCmd = `if [ "$(id -u)" -eq 0 ]; then sh -c ${shellQuote(command)}; else sudo -n sh -c ${shellQuote(command)}; fi`;
+      }
+    } else {
+      remoteCmd = `sh -c ${shellQuote(command)}`;
+    }
+
+    const res = await runCommand(sshBin, [...ctx.sshArgs, cfg.target, remoteCmd], {
+      env: ctx.env,
+      detached: ctx.detached,
+      stdinData,
+      timeoutMs: hooks.commandTimeoutMs || timeoutSec * 1000,
+      secrets: cfg.secrets,
+    });
+
+    const out = truncateMiddle(res.stdout, 16_000);
+    const err = truncateMiddle(res.stderr, 8_000);
+    return {
+      ok: res.code === 0,
+      exitCode: res.code,
+      target: cfg.target,
+      stdout: out.text,
+      stderr: err.text,
+      truncated: out.truncated || err.truncated,
+    };
+  } finally {
+    ctx.cleanup();
+  }
+}
+
+/**
+ * Upload a local file to a remote Linux server via SCP using the same SSH auth context
+ * (supports alias, keyFile, keyPaste, password via SSH_ASKPASS, and ssh-agent).
+ */
+async function uploadFileToServer(input, hooks = {}) {
+  const homeDir = hooks.homeDir || os.homedir();
+  const scpBin = hooks.scpBin || "scp";
+  const rawLocal = String(input?.localPath ?? "").trim();
+  const remotePath = String(input?.remotePath ?? "").trim();
+  if (!rawLocal || !remotePath) {
+    throw makeError("E_VALIDATION", { detail: "localPath and remotePath are required" });
+  }
+  const localPath = rawLocal.replace(/^~(?=[/\\]|$)/, homeDir);
+  if (!fs.existsSync(localPath) || !fs.statSync(localPath).isFile()) {
+    throw makeError("E_FILE_NOT_FOUND", { detail: `Local file not found: ${localPath}` });
+  }
+  const bytes = fs.statSync(localPath).size;
+
+  const cfg = validateServerInput(input, homeDir);
+  const hostCheck = await checkHostKeyFingerprint(cfg, hooks);
+  if (hostCheck.changed) {
+    throw makeError("E_SSH_HOST_KEY_CHANGED", {
+      phase: "scp",
+      detail: hostCheck.detail,
+    });
+  }
+
+  const timeoutSec = Math.max(10, Math.min(600, Number(input?.timeoutSec) || 120));
+  const ctx = createEphemeralSshContext(cfg);
+  try {
+    // Translate ssh flags to scp flags: `-p <port>` -> `-P <port>`, `-l <user>` -> `-o User=<user>`.
+    const scpArgs = [];
+    for (let i = 0; i < ctx.sshArgs.length; i++) {
+      const arg = ctx.sshArgs[i];
+      if (arg === "-p" && i + 1 < ctx.sshArgs.length) {
+        scpArgs.push("-P", ctx.sshArgs[++i]);
+      } else if (arg === "-l" && i + 1 < ctx.sshArgs.length) {
+        scpArgs.push("-o", `User=${ctx.sshArgs[++i]}`);
+      } else {
+        scpArgs.push(arg);
+      }
+    }
+
+    const res = await runCommand(scpBin, [...scpArgs, localPath, `${cfg.target}:${remotePath}`], {
+      env: ctx.env,
+      detached: ctx.detached,
+      timeoutMs: hooks.uploadTimeoutMs || timeoutSec * 1000,
+      secrets: cfg.secrets,
+    });
+    if (res.code !== 0) {
+      throw makeError(classifySshError(res.stderr, res.stdout, "E_SSH_FAILED"), {
+        phase: "scp",
+        detail: truncateMiddle(res.stderr || res.stdout, 1000).text,
+      });
+    }
+    return {
+      ok: true,
+      target: cfg.target,
+      localPath,
+      remotePath,
+      bytes,
+    };
+  } finally {
+    ctx.cleanup();
+  }
+}
+
 module.exports = {
   DEFAULT_SERVER_INSTALLER_URL,
   DEFAULT_SERVER_BUNDLE_URL,
@@ -1864,4 +2003,6 @@ module.exports = {
   provisionServer,
   diagnoseServer,
   mintServerCode,
+  runSshCommand,
+  uploadFileToServer,
 };

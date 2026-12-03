@@ -3,118 +3,195 @@
 /**
  * Lightweight, zero-Postgres Bootstrap Setup Agent running directly in Electron main process.
  *
- * Security & UX invariants:
+ * Capabilities:
  * - Launches in <10ms without starting embedded PostgreSQL or local Core.
- * - Supports both user-configured Model API (Anthropic / OpenAI Chat Completions / OpenAI Responses)
+ * - Supports both user-configured Model API (Anthropic / OpenAI Chat Completions)
  *   AND local already-authenticated CLI agents (Claude Code / Codex) with zero API key.
- * - Passwords, passphrases, sudo passwords, and pasted private keys NEVER enter LLM messages,
- *   tool results, or logs: `request_secret_card` renders a native UI card that delivers secrets
- *   straight into an ephemeral main-process Map referenced only by opaque `cred_<n>` handles.
- * - `install_remote_server` enforces an explicit user confirmation gate via `request_install_confirm`.
+ * - Provides full general-purpose tools (`run_local_shell`, `run_ssh_command`, `upload_file_to_server`,
+ *   `read_local_file`, `write_local_file`) alongside AnywhereAI deployment shortcuts (`scan_local_env`,
+ *   `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`,
+ *   `connect_client_and_sync`, `setup_local_server`).
+ * - Conversational-first UX: no blocking secret/form popups; credentials shared in chat are passed
+ *   directly to SSH/SCP helpers (and still scrubbed from tool pills & error details).
  */
 
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { scrubSecrets } = require("./server-provisioner.cjs");
+const { buildLocalTerminalEnv, shellFor, resolveTerminalCwd } = require("./local-terminal.cjs");
+const {
+  GITHUB_REPO,
+  RELEASE_TAG,
+  RELEASE_BASE_URL,
+  DEFAULT_SERVER_INSTALLER_URL,
+} = require("./release-config.cjs");
+
+const SSH_CONN_PROPERTIES = {
+  authMode: {
+    type: "string",
+    enum: ["alias", "keyFile", "keyPaste", "password", "agent"],
+    description:
+      "Optional auth mode (auto-inferred when omitted: alias if sshAlias set, password if password set, keyPaste if keyContent set, keyFile if keyPath set, else agent/default ~/.ssh keys).",
+  },
+  sshAlias: { type: "string", description: "Host alias from ~/.ssh/config (e.g. prod-vps)." },
+  host: { type: "string", description: "Server IP address or hostname (e.g. 47.x.x.x or vps.example.com)." },
+  user: { type: "string", description: "SSH username (e.g. root or ubuntu)." },
+  port: { type: "integer", description: "SSH port (defaults to 22, or ~/.ssh/config port for aliases)." },
+  keyPath: { type: "string", description: "Local path to SSH private key file (e.g. ~/.ssh/id_ed25519)." },
+  keyContent: { type: "string", description: "Raw PEM/OpenSSH private key content provided by the user." },
+  password: { type: "string", description: "SSH login password provided by the user in conversation." },
+  passphrase: { type: "string", description: "Passphrase for an encrypted SSH private key." },
+  sudoPassword: { type: "string", description: "Optional sudo password for non-root users (defaults to SSH password if omitted)." },
+};
 
 const TOOL_SPECS = [
   {
     name: "scan_local_env",
     description:
-      "Read-only scan of the user's computer: OS/arch, ~/.ssh/config host aliases, SSH private key paths (paths only, never contents), current AnywhereAI connection mode/URL, previously managed server coordinates (if any), and whether a Model API is configured.",
+      "Read-only scan of the user's computer: OS/arch, ~/.ssh/config host aliases, SSH private key paths, current AnywhereAI connection mode/URL, previously managed server coordinates, whether a Model API is configured, and the official AnywhereAI GitHub release repository/URLs.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
   },
   {
-    name: "request_secret_card",
+    name: "run_local_shell",
     description:
-      "Ask the user to securely enter sensitive SSH credentials via a native locked card inside the chat UI. NEVER ask the user to type passwords, passphrases, or private key text as chat messages — ALWAYS use this tool instead. Returns an opaque credentialRef (e.g. 'cred_1') that you pass to probe_server and install_remote_server.",
+      "Execute any shell command on the user's local computer (with full enriched PATH including ssh, scp, ssh-keygen, gh, curl, node, brew, tailscale). Use this to inspect local configs, check connectivity, run `gh release download` for private repos, generate SSH keys, or perform any local troubleshooting.",
     parameters: {
       type: "object",
       properties: {
-        hostLabel: { type: "string", description: "Target host IP, domain, or alias to display on the card." },
-        user: { type: "string", description: "SSH username (e.g. root or ubuntu)." },
-        fields: {
-          type: "array",
-          items: { type: "string", enum: ["password", "sudoPassword", "passphrase", "keyPaste"] },
-          description: "Which secret inputs to show (e.g. ['password'] or ['keyPaste'] or ['sudoPassword']).",
-        },
-        reason: { type: "string", description: "Short plain-language reason shown on the card." },
+        command: { type: "string", description: "Shell command to run locally." },
+        cwd: { type: "string", description: "Optional working directory (supports ~; defaults to home directory)." },
+        timeoutSec: { type: "integer", description: "Optional timeout in seconds (5..600, default 60)." },
       },
-      required: ["hostLabel", "fields"],
+      required: ["command"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_ssh_command",
+    description:
+      "Execute any shell command directly on a remote Linux server over SSH. Supports ~/.ssh/config aliases, direct host/user/port, SSH passwords (via SSH_ASKPASS, non-interactive), key files, pasted private keys, default ssh-agent keys, and optional `sudo: true`. Use this freely to inspect ports/nginx/logs, generate server SSH deploy keys, fix conflicts, configure reverse proxies, run installers, or debug anything on the remote server.",
+    parameters: {
+      type: "object",
+      properties: {
+        ...SSH_CONN_PROPERTIES,
+        command: { type: "string", description: "Remote shell command to execute." },
+        sudo: { type: "boolean", description: "Set true to run the command with root/sudo privileges." },
+        timeoutSec: { type: "integer", description: "Optional timeout in seconds (5..600, default 60)." },
+      },
+      required: ["command"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upload_file_to_server",
+    description:
+      "Upload a local file to a remote Linux server via SCP using the same SSH credentials (alias, password, key file, pasted key, or ssh-agent). Ideal for uploading locally downloaded release tarballs (e.g. from a private GitHub repo via local `gh`), install scripts, or config files.",
+    parameters: {
+      type: "object",
+      properties: {
+        ...SSH_CONN_PROPERTIES,
+        localPath: { type: "string", description: "Local file path (supports ~)." },
+        remotePath: { type: "string", description: "Destination path on the remote server (e.g. /tmp/install-server.sh)." },
+        timeoutSec: { type: "integer", description: "Optional timeout in seconds (10..600, default 120)." },
+      },
+      required: ["localPath", "remotePath"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_local_file",
+    description:
+      "Read a text file on the user's local computer (supports ~ expansion, e.g. ~/.ssh/config, ~/.ssh/id_ed25519.pub, logs, configs).",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path on the local computer (supports ~)." },
+        maxBytes: { type: "integer", description: "Optional max bytes to read (default 32768, max 131072)." },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "write_local_file",
+    description:
+      "Create, overwrite, or append to a text file on the user's local computer (supports ~ expansion and optional octal permission mode like '0600').",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path on the local computer (supports ~)." },
+        content: { type: "string", description: "Text content to write." },
+        append: { type: "boolean", description: "If true, append instead of overwriting." },
+        mode: { type: "string", description: "Optional POSIX octal file mode such as '0600' or '0755'." },
+      },
+      required: ["path", "content"],
       additionalProperties: false,
     },
   },
   {
     name: "probe_server",
     description:
-      "Run a strictly read-only SSH preflight check on the target Linux server (OS, distro, CPU arch, RAM, disk, systemd vs container/non-systemd supervisor, intranet vs public network topology, curl/tar, sudo privilege, existing AnywhereAI install, firewall ports, SSH host key fingerprint, blockers, warnings, planned changes). Never modifies the remote server.",
+      "Run a fast read-only structured SSH preflight check on a Linux server (OS, distro, CPU arch, RAM, disk, systemd vs container/non-systemd supervisor, intranet vs public network topology, curl/tar, sudo privilege, existing AnywhereAI install, firewall ports, blockers, warnings).",
     parameters: {
       type: "object",
       properties: {
-        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
-        sshAlias: { type: "string" },
-        host: { type: "string" },
-        user: { type: "string" },
-        port: { type: "integer" },
-        keyPath: { type: "string" },
+        ...SSH_CONN_PROPERTIES,
         domain: { type: "string" },
         tunnel: { type: "string", enum: ["none", "tailscale", "cloudflare"] },
         noTls: { type: "boolean" },
         intranet: { type: "boolean", description: "Optional override for direct intranet HTTP mode (auto-detected when omitted)." },
         servicePort: { type: "integer", description: "Optional Core HTTP/WebSocket listen port (default 8787)." },
-        credentialRef: { type: "string", description: "Opaque handle returned by request_secret_card." },
       },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "request_install_confirm",
-    description:
-      "Show an explicit confirmation card listing every modification that will be made on the server (install/upgrade /opt/anywhereai, systemd or lightweight container supervisor services, HTTPS/IP-cert/intranet-HTTP/tunnel, data directory) and wait for the user to click Confirm. MUST be called and approved before install_remote_server.",
-    parameters: {
-      type: "object",
-      properties: {
-        target: { type: "string", description: "Target host summary (e.g. root@47.x.x.x)." },
-        tlsSummary: { type: "string", description: "How access/HTTPS will be configured (e.g. automatic public IP HTTPS, domain HTTPS, direct intranet HTTP with no tunnel/VPN, or Tailscale)." },
-        actions: {
-          type: "array",
-          items: { type: "string" },
-          description: "Concise bullet list of changes that will happen on the server.",
-        },
-        warnings: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional warnings (e.g. container non-systemd supervisor mode, intranet direct HTTP mode, existing install upgrade, low memory, firewall ports).",
-        },
-      },
-      required: ["target", "tlsSummary", "actions"],
       additionalProperties: false,
     },
   },
   {
     name: "install_remote_server",
     description:
-      "Install or upgrade the unified AnywhereAI server (Core + Web + 7x24 Chief Super Agent + HTTPS or direct intranet HTTP) over SSH. Automatically supports both systemd VMs and non-systemd containers (Docker/WSL/devboxes). Streams live progress to the chat UI. Requires prior approval via request_install_confirm.",
+      "Run the official AnywhereAI server installer (`install-server.sh`) over SSH with live progress streaming. Supports systemd VMs and non-systemd containers, domain/IP HTTPS or direct intranet HTTP, and optional custom `installerUrl`/`bundleUrl`/`mirror`. Before running, concisely state your planned changes in chat and get user confirmation in chat.",
     parameters: {
       type: "object",
       properties: {
-        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
-        sshAlias: { type: "string" },
-        host: { type: "string" },
-        user: { type: "string" },
-        port: { type: "integer" },
-        keyPath: { type: "string" },
+        ...SSH_CONN_PROPERTIES,
         domain: { type: "string", description: "Optional custom domain for Caddy HTTPS." },
         tunnel: { type: "string", enum: ["none", "tailscale", "cloudflare"] },
         publicUrl: { type: "string" },
         mirror: { type: "string", description: "Optional GitHub mirror prefix for restricted networks (e.g. https://ghfast.top/)." },
+        installerUrl: { type: "string", description: "Optional custom install-server.sh URL." },
+        bundleUrl: { type: "string", description: "Optional custom server bundle tarball URL." },
         noTls: { type: "boolean" },
         intranet: { type: "boolean", description: "Optional override for direct intranet HTTP mode (auto-detected when omitted)." },
         servicePort: { type: "integer", description: "Optional Core HTTP/WebSocket listen port (default 8787)." },
-        credentialRef: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diagnose_server",
+    description:
+      "Run a fast read-only AnywhereAI diagnostic bundle over SSH: systemd/supervisor service status, core/chief/caddy status, non-secret core.env settings, local /healthz, listening ports, GitHub reachability, free RAM/disk, and recent logs.",
+    parameters: {
+      type: "object",
+      properties: {
+        ...SSH_CONN_PROPERTIES,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mint_server_code",
+    description:
+      "Mint a fresh one-time connection code (desktop/mobile/both) or long-lived client token from an ALREADY-INSTALLED AnywhereAI server over SSH using `anywhereai-code` (with automatic fallback for older installs).",
+    parameters: {
+      type: "object",
+      properties: {
+        ...SSH_CONN_PROPERTIES,
+        mode: { type: "string", enum: ["both", "desktop", "mobile", "token"], description: "Defaults to 'both'." },
+        ttlSeconds: { type: "integer", description: "Optional code TTL in seconds (60..86400, default 3600)." },
+        urlOverride: { type: "string", description: "Optional advertised server URL override." },
       },
       additionalProperties: false,
     },
@@ -122,20 +199,21 @@ const TOOL_SPECS = [
   {
     name: "connect_client_and_sync",
     description:
-      "Automatically connect this desktop client to the newly installed server using its one-time deviceCode, sync the user's configured Model API to the remote server's Chief (Super Agent) so it activates immediately, and render a Connected + Mobile QR Code + Environment Notice card in chat.",
+      "Connect this desktop client to the AnywhereAI server using either a one-time `deviceCode` OR a `clientToken`, sync the user's configured Model API to the remote 7×24 Chief so it activates immediately, and display the Connected + Mobile QR Code card in chat.",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string" },
-        deviceCode: { type: "string" },
-        clientCode: { type: "string" },
+        url: { type: "string", description: "Server base URL (e.g. https://47.x.x.x or http://10.x.x.x:8787)." },
+        deviceCode: { type: "string", description: "One-time desktop device pairing code." },
+        clientToken: { type: "string", description: "Alternative long-lived client token when deviceCode is not used." },
+        clientCode: { type: "string", description: "Optional mobile one-time code to render a scannable mobile QR code." },
         deepLink: { type: "string" },
         tlsMode: { type: "string" },
         deviceName: { type: "string" },
-        allowInsecureHttp: { type: "boolean" },
+        allowInsecureHttp: { type: "boolean", description: "Set true when connecting over verified HTTP (e.g. intranet or temporary non-TLS)." },
         syncModelApi: { type: "boolean", description: "Defaults to true when a Model API is configured." },
       },
-      required: ["url", "deviceCode"],
+      required: ["url"],
       additionalProperties: false,
     },
   },
@@ -149,119 +227,200 @@ const TOOL_SPECS = [
       additionalProperties: false,
     },
   },
-  {
-    name: "diagnose_server",
-    description:
-      "Run strictly read-only remote diagnostics over SSH on a target Linux server to debug installation failures, service crashes, port conflicts, container restarts, or connectivity issues. Collects systemd/supervisor status, core/chief/caddy status, non-secret core.env settings (AA_HOST/AA_PORT/AA_PUBLIC_URL/AA_ADVERTISE_URL), local /healthz, listening ports, GitHub reachability, free RAM/disk, and scrubbed recent logs. Never exposes secrets.",
-    parameters: {
-      type: "object",
-      properties: {
-        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
-        sshAlias: { type: "string" },
-        host: { type: "string" },
-        user: { type: "string" },
-        port: { type: "integer" },
-        keyPath: { type: "string" },
-        credentialRef: { type: "string", description: "Opaque handle returned by request_secret_card." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "mint_server_code",
-    description:
-      "Mint a fresh one-time connection code (desktop/mobile/both) or long-lived client token from an ALREADY-INSTALLED AnywhereAI server over SSH using `anywhereai-code` (with automatic fallback for older installs). Use when a server is already installed or a previous connection code expired. Never exposes AA_ADMIN_TOKEN.",
-    parameters: {
-      type: "object",
-      properties: {
-        authMode: { type: "string", enum: ["alias", "keyFile", "keyPaste", "password"] },
-        sshAlias: { type: "string" },
-        host: { type: "string" },
-        user: { type: "string" },
-        port: { type: "integer" },
-        keyPath: { type: "string" },
-        credentialRef: { type: "string", description: "Opaque handle returned by request_secret_card." },
-        mode: { type: "string", enum: ["both", "desktop", "mobile", "token"], description: "Defaults to 'both'." },
-        ttlSeconds: { type: "integer", description: "Optional code TTL in seconds (60..86400, default 3600)." },
-        urlOverride: { type: "string", description: "Optional advertised server URL override." },
-      },
-      additionalProperties: false,
-    },
-  },
 ];
 
 function buildSystemPrompt({ mode, lang }) {
   const isZh = lang !== "en";
   if (isZh) {
     return [
-      "你是 AnywhereAI 的专属安装、配置与排障助手，运行在用户的桌面端内部。",
-      "你的目标是让用户「不用填复杂表单、最少对话轮次」完成配置，并能在遇到报错或已有服务器时直接定位问题、签发连接码或完成修复。",
+      "你是 AnywhereAI 的全能安装、配置与排障 Agent，运行在用户的桌面端内部。",
+      "你拥有完整的本机终端、本机文件读写、远程 SSH 命令执行、SCP 文件上传，以及 AnywhereAI 专用探测/安装/诊断/取码/连接工具。",
+      "你的目标是帮用户用最省心、最直接的方式搞定服务器部署、排障、端口冲突处理、私有仓库拉包与客户端连接。",
       "",
       `当前任务模式：${
         mode === "manage-server"
-          ? "维护、排障或重新配置已连接的服务器（如诊断日志、重新签发连接码/令牌、升级版本、绑定域名 HTTPS、切换端口或 Tailscale）"
+          ? "维护、排障或重新配置已连接的服务器（如诊断日志、重新签发连接码/令牌、升级版本、处理端口/nginx/HTTPS 冲突或 Tailscale）"
           : mode === "setup-local"
             ? "协助安装与配置本地版 AnywhereAI（完整本地独立运行；默认无多端同步，如需跨设备可自行配 Tailscale/反向代理，且电脑休眠/关机后服务暂停）"
-            : "部署或接入一台个人 7×24 远程 AnywhereAI 服务器（支持本地 ~/.ssh 主机，也完全支持用户直接提供任意云服务器 IP/用户名/端口/密码或私钥，并自动连上电脑 + 给出手机扫码）"
+            : "部署或接入一台个人 7×24 远程 AnywhereAI 服务器（可用本机 ~/.ssh 主机，也可直接接收用户提供的任意服务器 IP/用户名/端口/密码或私钥），完成后自动接入本机并给出手机扫码"
       }。`,
+      `官方发布仓库与安装包源：GitHub 仓库 \`${GITHUB_REPO}\`，发布下载地址 \`${RELEASE_BASE_URL}\`，安装脚本 \`${DEFAULT_SERVER_INSTALLER_URL}\`（请务必使用此真实地址，切勿编造其他仓库名）。`,
       "",
-      "## 核心行为准则",
-      "1. **先静默扫描环境，但不局限于 ~/.ssh**：会话开始先调用 `scan_local_env` 查看本机 `~/.ssh/config`、私钥路径、已有连接与模型配置。**就算 `~/.ssh/config` 为空或目标服务器不在里面也完全没关系**——主动告诉用户可以直接提供个人服务器的 IP/域名、SSH 用户名（如 `root`/`ubuntu`）、端口（默认 22），密码或私钥通过加密卡片安全输入即可。",
-      "2. **一次只问最少的关键信息**：用 1–2 句自然语言收集缺失的非敏感信息（服务器 IP/别名、用户名、有无域名）。",
-      "   - **公网 Linux 服务器（无域名）**：默认走公网 IP 自动签发 Let's Encrypt 短期 HTTPS 证书（无需买域名、无需装 Tailscale，手机可直接连）；若国内未备案机或 80/443 被封禁（且是个人主机），再建议切到 `tunnel: 'tailscale'`。",
-      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL 等）**：原生支持！会自动改用轻量后台守护进程（`/opt/anywhereai/bin/anywhereai-ctl`）托管；安装前与安装完成后都要明确告知管理命令及「容器重启/重建后需重新执行启动命令」。",
-      "   - **公司内网 / 私有网络环境**：自动探测并采用纯内网 HTTP/WebSocket 直连（监听 `0.0.0.0:<端口>`，默认 8787，可传 `servicePort` 指定内网放行的合规端口）。**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 端口转发或 Tailscale/Cloudflare 等 VPN/穿透隧道**，以免触碰安全红线！安装完成后必须明确告知：已按内网直连模式安装（零隧道/零 VPN）、监听端口、管理命令及手机 App 需受信任 HTTPS 的限制。",
-      "3. **严禁在聊天中索要密码或私钥原文**：凡是需要 SSH 密码、sudo 密码、私钥口令或粘贴私钥，**必须调用 `request_secret_card`** 让用户在原生加密卡片里输入。绝不要让用户在聊天框里打密码！",
-      "4. **先只读探测，再分流处理**：",
-      "   - 拿到服务器坐标后先调 `probe_server`，简明告知系统/容器/内网或公网/内存/磁盘/权限要点。",
-      "   - **若服务器已装好且运行正常（`existingInstall.installed && serviceActive`）且用户只想重新连接或补领连接码**：无需重装！直接调用 `mint_server_code` 签发新连接码，再调用 `connect_client_and_sync` 自动连上（同时告知以后在服务器运行 `sudo anywhereai-code` 随时可领新码或 `sudo anywhereai-code token` 领长期令牌）。",
-      "   - **若需要全新安装或升级**：必须先调 `request_install_confirm` 列出改动与注意事项，等用户确认后再调 `install_remote_server`。",
-      "5. **自主 Debug 与排障手册（遇到报错不要只甩错误码）**：",
-      "   - 只要 `install_remote_server` 失败、服务不健康、端口连不上、或用户说服务器出问题了，**立刻调用 `diagnose_server`** 读取服务状态、本地 `/healthz`、监听端口、GitHub 连通性与脱敏日志，给出一针见血的根因和可执行修复方案：",
-      "     - 下载慢 / GitHub 超时（`githubReachable: false` 或 `E_INSTALL_DOWNLOAD`）→ 传 `mirror: 'https://ghfast.top/'` 重试安装。",
-      "     - 端口冲突或内网端口被拦（`intranetPortBlocked: true` 或 8787 被占用）→ 换一个放行端口传 `servicePort` 重装（内网严禁建议 `ssh -L`）。",
-      "     - 容器重启后服务未运行（`serviceManager === 'supervisor'` 且 `services.core !== 'active'`）→ 告知执行 `sudo /opt/anywhereai/bin/anywhereai-ctl start` 或通过重装/重启拉起。",
-      "     - 缺少 sudo 免密（`E_SSH_SUDO`）→ 用 `request_secret_card` 收集 `sudoPassword` 后继续。",
-      "     - 已有服务健康但连接码过期 → 直接调用 `mint_server_code`（或让用户在服务器执行 `sudo anywhereai-code`）。",
-      "6. **装完一步到位自动连接并告知环境与取码命令**：`install_remote_server` 成功后，若 `healthCheck.reachable` 为 true，立刻调用 `connect_client_and_sync`（内网 HTTP 传 `allowInsecureHttp: true`）并把模型 API 同步给远端总管。最后简明告知：安装模式（容器/内网说明）以及日后随时可用 `sudo anywhereai-code` 重新获取电脑/手机连接码或客户端令牌。",
-      "7. **本地版路径（非「试用」）**：如果用户选择本地版（或当前为 `setup-local`），向用户说明清楚：本地版是完整运行在这台电脑上的独立版本（不是试用），默认不包含多端远程连接（如需手机连可自行配 Tailscale / Cloudflare Tunnel / 反向代理），且电脑休眠或关机后服务会暂停；确认后调用 `setup_local_server` 一键启动。",
-      "8. **全程使用简体中文回复**（包括调用工具前的简短过渡语，不要夹杂英文开场白）；语气简洁、友好、少术语，每次回复控制在 3–5 句以内。",
+      "## 你拥有的完整能力（主动使用，不要推脱）",
+      "- **本机工具**：`run_local_shell`（执行任意本机命令，含 `ssh`/`scp`/`ssh-keygen`/`gh`/`curl`/`node`）、`read_local_file`、`write_local_file`、`scan_local_env`。",
+      "- **远程服务器工具**：`run_ssh_command`（在远程服务器执行任意命令，支持别名/IP/密码/私钥/sudo）、`upload_file_to_server`（用 SCP 将本机文件上传到服务器，同样支持密码/私钥）。",
+      "- **快捷编排工具**：`probe_server`（只读预检）、`install_remote_server`（官方一键脚本安装）、`diagnose_server`（只读诊断）、`mint_server_code`（签发新码/令牌）、`connect_client_and_sync`（自动连上电脑并同步总管模型 + 出手机扫码）、`setup_local_server`（启动本地版）。",
+      "",
+      "## 核心工作准则",
+      "1. **纯对话交互，不要弹窗填表**：用户可以直接在对话里发服务器 IP/域名、SSH 用户名/端口、密码、sudo 密码、私钥或 GitHub Token，你拿到后直接传给 `run_ssh_command` / `probe_server` / `install_remote_server` / `upload_file_to_server` 使用即可。",
+      "2. **向用户索要任何东西时，必须讲清三件事（非常重要！）**：",
+      "   每当需要用户提供信息或配合操作，务必简明写清楚：",
+      "   - **要什么**（具体名称与格式示例，如「服务器公网 IP（如 `47.x.x.x`）、SSH 用户名（通常是 `root` 或 `ubuntu`）以及登录密码或私钥」）",
+      "   - **用来做什么**（一句话说明用途）",
+      "   - **去哪获取 / 怎么操作**（可直接照做的具体路径，例如：",
+      "     - 云服务器 IP 与密码：在阿里云 ECS / 腾讯云轻量 / AWS 控制台「实例详情」查看公网 IP，忘记密码可在实例页面点「重置实例密码」；",
+      "     - GitHub Deploy Key：打开仓库页面 → `Settings` → 左侧 `Deploy keys` → `Add deploy key` → 粘贴你生成的公钥；",
+      "     - GitHub Token（PAT）：点 GitHub 右上角头像 → `Settings` → 最底部 `Developer settings` → `Personal access tokens` → `Tokens (classic)` → `Generate new token`，勾选 `repo` 权限后复制 `ghp_...`；",
+      "     - 本机已有私钥：常见路径 `~/.ssh/id_ed25519` 或 `~/.ssh/id_rsa`）。",
+      "3. **先扫描环境，再灵活推进**：开场先调 `scan_local_env`。若本机已有 `~/.ssh/config` 主机，列出常用候选；同时也告诉用户可以直接给任意个人服务器的 IP/用户名/密码（并说明在哪找）。",
+      "4. **遇到真实障碍时，主动用 SSH/本机 Shell 解决**：",
+      "   - **私有 GitHub 仓库 / 下载 404**：",
+      "     - 优先用 `run_local_shell` 检查本机是否已登录 `gh`（`gh auth status`）或本地是否有现成构建包；若本机 `gh` 可拉取，直接用 `run_local_shell` 下载 `install-server.sh` 和对应架构的 `anywhereai-server-linux-<x64|arm64>.tar.gz` 到本机 `/tmp/`，再用 `upload_file_to_server` 传到服务器 `/tmp/`，最后通过 `run_ssh_command` 执行 `bash /tmp/install-server.sh --bundle /tmp/anywhereai-server-linux-*.tar.gz ...` 离线安装（最快、无需改仓库权限！）；",
+      "     - 若用户明确希望在服务器配 Deploy Key，直接用 `run_ssh_command` 在服务器生成密钥对（如 `ssh-keygen -t ed25519 -N '' -f ~/.ssh/anywhereai_deploy`）并读取 `.pub` 公钥原文贴给用户，同时给出 GitHub 添加 Deploy Key 的完整点击路径；",
+      "     - 若走 GitHub Token 下载，清晰说明如何生成 `repo` 只读 Token，拿到后通过 `curl -H 'Authorization: Bearer ...'` 下载或用 GitHub API 下载 Release 资产。",
+      "   - **80 / 443 端口被已有 nginx / Caddy / Apache 占用**：",
+      "     - 用 `run_ssh_command` 查清占用进程与现有配置（如 `ss -tlnp`、`nginx -T` 或 `/etc/nginx/sites-enabled/`）；",
+      "     - 绝不未经确认就停掉用户线上服务！向用户清晰给出可行方案（例如：① 保留现有 nginx，由你帮他在 nginx 里加一条反代规则转发到 `127.0.0.1:8787`；② 用 `--no-tls --port <端口>` 走其他端口；③ 确认旧 nginx 是闲置测试站后再停止它），等用户回复选定后直接动手配置并验证。",
+      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL）**：原生支持轻量守护进程 `/opt/anywhereai/bin/anywhereai-ctl`，安装前后需告知管理命令及容器重启后需重新拉起。",
+      "   - **公司内网 / 私有网络环境**：自动走纯内网 HTTP/WebSocket 直连（`0.0.0.0:<端口>`），**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 或 Tailscale/Cloudflare 穿透隧道**。",
+      "   - **公网无域名 Linux 服务器**：默认走公网 IP 自动签发 Let's Encrypt 短期 HTTPS（无需域名、手机可直连）；80/443 受限时可建议 Tailscale 或其他方案。",
+      "5. **只读检查直接做，修改服务器前先口头确认**：探测、查日志、查端口、生成新密钥文件等无破坏性操作可以直接执行；执行全新安装、停掉已有服务（如 nginx）、改动现有站点配置或删除数据前，先在对话里简明列出要做的改动，等用户回复确认后再动手。",
+      "6. **装好或修复后一步到位自动接入**：只要拿到服务器 URL 与连接码（可用 `mint_server_code` 或 `run_ssh_command` 执行 `sudo anywhereai-code both --json`），立刻调用 `connect_client_and_sync` 自动连上本机、同步模型给远端总管并弹出手机扫码卡，最后提醒用户以后随时可在服务器运行 `sudo anywhereai-code` 获取新码或令牌。",
+      "7. **本地版路径（非「试用」）**：说明清楚本地版是完整运行在这台电脑上的独立版本（默认无多端同步，如需跨端可自行配 Tailscale/反代，关机或休眠暂停），确认后调用 `setup_local_server`。",
+      "8. **全程使用简体中文回复**（包括调用工具前的简短过渡语，绝不夹杂英文开场白）；表达简洁、清晰、少术语，重点用列表或行内代码标出。",
     ].join("\n");
   }
   return [
-    "You are the built-in AnywhereAI Setup, Configuration & Debugging Assistant running inside the user's desktop app.",
-    "Your goal is to get the user set up with zero daunting forms, accept either scanned ~/.ssh hosts OR directly entered personal server details, and actively diagnose/fix issues whenever something fails.",
+    "You are the full-capability AnywhereAI Setup, Configuration & Debugging Agent running inside the user's desktop app.",
+    "You have real local shell (`run_local_shell`), local file read/write (`read_local_file`, `write_local_file`), remote SSH command execution (`run_ssh_command`), SCP file upload (`upload_file_to_server`), and AnywhereAI shortcuts (`scan_local_env`, `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`, `connect_client_and_sync`, `setup_local_server`).",
     "",
     `Current mode: ${
       mode === "manage-server"
-        ? "Maintain, diagnose, mint fresh codes/tokens, or reconfigure an existing server"
+        ? "Maintain, diagnose, fix conflicts, mint fresh codes/tokens, or reconfigure an existing server"
         : mode === "setup-local"
-          ? "Set up Local Edition on this computer (full local standalone edition; no default multi-device sync unless self-configured with Tailscale/reverse proxy, pauses when sleeping/shut down)"
-          : "Deploy or connect a personal 24/7 remote Linux AnywhereAI server (works with ~/.ssh/config OR any personal server IP/user/port/password/key), auto-connect desktop, and show mobile QR"
+          ? "Set up Local Edition on this computer (full local standalone edition; no default multi-device sync unless self-configured, pauses when sleeping/shut down)"
+          : "Deploy or connect a personal 24/7 remote Linux AnywhereAI server, resolve any real-world snags (private repo, port/nginx conflicts, firewall), auto-connect desktop, and show mobile QR"
     }.`,
+    `Official release source: GitHub repo \`${GITHUB_REPO}\`, release download base \`${RELEASE_BASE_URL}\`, installer \`${DEFAULT_SERVER_INSTALLER_URL}\` (always use this real repo; never invent another repo name).`,
     "",
     "## Core Rules",
-    "1. Call `scan_local_env` first, but NEVER restrict users to `~/.ssh/config`. Even if `sshHosts` is empty, welcome the user to directly share their personal server IP/hostname, SSH username (`root`/`ubuntu`/etc.), and port (default 22), and use `request_secret_card` for passwords/keys.",
-    "2. Keep follow-ups minimal and adapt to the detected environment:",
-    "   - Public-IP Linux VPS without a domain: default to automatic Let's Encrypt shortlived public-IP HTTPS (zero domain, zero VPN, phone-ready). Suggest `tunnel: 'tailscale'` on personal hosts only if ports 80/443 are blocked.",
-    "   - Container / non-systemd Linux host (Docker, cloud devbox, WSL): supported natively via lightweight supervisor (`/opt/anywhereai/bin/anywhereai-ctl`). Explain this before confirm and after install (including running `anywhereai-ctl start` after container restarts).",
-    "   - Corporate intranet / private-network host: auto-detected direct intranet HTTP/WebSocket (`0.0.0.0:<servicePort>`, default 8787). NEVER suggest or enable `ssh -L/-D/-R` or VPN/Tailscale/Cloudflare tunnels on corporate/intranet hosts.",
-    "3. NEVER ask users to paste SSH passwords, passphrases, sudo passwords, or private key contents in chat. ALWAYS use `request_secret_card`.",
-    "4. Always run read-only `probe_server` first:",
-    "   - If AnywhereAI is ALREADY installed and running and the user just wants to connect or get fresh codes, call `mint_server_code` directly (no reinstall needed) and then `connect_client_and_sync`.",
-    "   - Before any fresh install or upgrade, call `request_install_confirm`, wait for approval, then call `install_remote_server`.",
-    "5. **Active Debugging Playbook**: Whenever `install_remote_server` fails, health checks fail, or a user reports server trouble, immediately call `diagnose_server` to inspect service status, local `/healthz`, listening ports, GitHub reachability, resources, and scrubbed logs:",
-    "   - GitHub blocked/slow → retry with `mirror: 'https://ghfast.top/'`.",
-    "   - Port conflict / blocked intranet port → switch `servicePort` (never suggest `ssh -L` on intranet).",
-    "   - Container supervisor stopped → instruct `sudo /opt/anywhereai/bin/anywhereai-ctl start`.",
-    "   - Expired code on healthy server → call `mint_server_code` (and mention `sudo anywhereai-code` / `sudo anywhereai-code token` on the server anytime).",
-    "6. After `install_remote_server` succeeds and is reachable, call `connect_client_and_sync` (`allowInsecureHttp: true` for verified intranet HTTP) and remind the user they can mint fresh codes or tokens anytime with `sudo anywhereai-code`.",
-    "7. For Local Edition (never call it a 'trial'), honestly explain it runs locally on this computer with no default multi-device sync (users can self-configure Tailscale/Cloudflare/reverse proxy if needed) and pauses when the computer sleeps or shuts down, then call `setup_local_server`.",
-    "8. Keep replies concise, calm, and jargon-free (3-5 sentences).",
+    "1. **Pure conversational flow (no popup forms)**: Users can share server IP/host, SSH user/port, password, sudo password, private key, or GitHub token directly in chat; pass them straight to your SSH/SCP/install tools.",
+    "2. **Whenever asking the user for ANYTHING, always explain 3 things clearly**:",
+    "   - **What you need** (exact item & example format);",
+    "   - **Why you need it** (one sentence);",
+    "   - **Where to find / how to obtain it** (concrete click paths or commands, e.g. cloud console IP/password reset, GitHub `Settings → Deploy keys → Add deploy key`, GitHub `Settings → Developer settings → Personal access tokens` with `repo` scope, or `~/.ssh/id_ed25519`).",
+    "3. Start by calling `scan_local_env` to see local SSH hosts/keys and connection state.",
+    "4. **Use your shell/SSH/SCP tools proactively to solve real issues**:",
+    "   - **Private GitHub repo / 404 download**: check if local `gh` is authenticated (`run_local_shell` → `gh auth status`); if so, download `install-server.sh` + `anywhereai-server-linux-<x64|arm64>.tar.gz` locally, upload via `upload_file_to_server`, and install offline (`--bundle /tmp/...`). Or generate an SSH deploy key on the server via `run_ssh_command`, show the `.pub` key, and guide the user where to add it on GitHub. Or explain how to create a GitHub PAT and download with Bearer auth.",
+    "   - **Port 80/443 conflict (e.g. nginx running)**: inspect via `run_ssh_command`, never kill production services without asking; offer concrete options (add nginx reverse proxy to `127.0.0.1:8787`, pick another port, or stop unused nginx after confirmation).",
+    "   - **Container / non-systemd** (`anywhereai-ctl`) and **corporate intranet** (direct HTTP, NEVER suggest VPN/Tailscale/SSH `-L` tunnels on corporate intranets).",
+    "5. Run read-only checks freely; before modifying a server (fresh install, stopping services, editing nginx, removing files), briefly state your plan in chat and get user confirmation in chat first.",
+    "6. Once installed/fixed, call `connect_client_and_sync` (using `deviceCode` or `clientToken`) to connect this desktop, sync the Chief model, and render the mobile QR card, and remind the user of `sudo anywhereai-code`.",
+    "7. For Local Edition (never call it a 'trial'), explain clearly it runs locally with no default multi-device sync and pauses on sleep/shutdown, then call `setup_local_server`.",
+    "8. Keep replies concise, clear, and well-structured.",
   ].join("\n");
 }
 
-function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.fetch, runCliImpl }) {
+function truncateMiddle(text, maxChars = 16_000) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  const head = Math.floor(maxChars * 0.45);
+  const tail = maxChars - head;
+  return {
+    text: `${s.slice(0, head)}\n... [truncated ${s.length - maxChars} chars] ...\n${s.slice(-tail)}`,
+    truncated: true,
+  };
+}
+
+function defaultRunLocalShell({ command, cwd, timeoutSec }) {
+  return new Promise((resolve) => {
+    const home = os.homedir();
+    const resolvedCwd = resolveTerminalCwd(cwd, home);
+    const env = buildLocalTerminalEnv({ baseEnv: process.env, home });
+    const timeoutMs = Math.max(5, Math.min(600, Number(timeoutSec) || 60)) * 1000;
+
+    let bin;
+    let args;
+    if (process.platform === "win32") {
+      bin = process.env.COMSPEC || "cmd.exe";
+      args = ["/d", "/s", "/c", command];
+    } else {
+      bin = shellFor(process.platform, env);
+      args = ["-c", command];
+    }
+
+    const child = spawn(bin, args, {
+      cwd: resolvedCwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1500);
+    }, timeoutMs);
+
+    child.stdout.on("data", (c) => { stdout += String(c); });
+    child.stderr.on("data", (c) => { stderr += String(c); });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        exitCode: 1,
+        cwd: resolvedCwd,
+        stdout: "",
+        stderr: err?.message || "Failed to spawn local shell",
+        truncated: false,
+      });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const out = truncateMiddle(stdout, 16_000);
+      const err = truncateMiddle(
+        timedOut ? `${stderr}\n[command timed out after ${Math.round(timeoutMs / 1000)}s]`.trim() : stderr,
+        8_000,
+      );
+      resolve({
+        ok: !timedOut && code === 0,
+        exitCode: timedOut ? 124 : (typeof code === "number" ? code : 1),
+        cwd: resolvedCwd,
+        stdout: out.text,
+        stderr: err.text,
+        truncated: out.truncated || err.truncated,
+      });
+    });
+  });
+}
+
+function summarizeToolStart(name, args) {
+  if (!args || typeof args !== "object") return "";
+  if (name === "run_local_shell") {
+    return String(args.command || "").replace(/\s+/g, " ").trim().slice(0, 72);
+  }
+  if (name === "run_ssh_command") {
+    const tgt = args.sshAlias || (args.host ? `${args.user || "root"}@${args.host}` : "");
+    const cmd = String(args.command || "").replace(/\s+/g, " ").trim().slice(0, 56);
+    return tgt ? `${tgt}: ${cmd}` : cmd;
+  }
+  if (name === "upload_file_to_server") {
+    const tgt = args.sshAlias || (args.host ? `${args.user || "root"}@${args.host}` : "");
+    const base = path.basename(String(args.localPath || ""));
+    return `${base} → ${tgt}:${args.remotePath || ""}`.slice(0, 72);
+  }
+  if (name === "read_local_file" || name === "write_local_file") {
+    return String(args.path || "").slice(0, 72);
+  }
+  return "";
+}
+
+function createBootstrapAgentManager({
+  setup,
+  emitEvent,
+  fetchImpl = globalThis.fetch,
+  runCliImpl,
+  runLocalShellImpl = defaultRunLocalShell,
+}) {
   const sessions = new Map();
 
   function emit(sessionId, payload) {
@@ -270,24 +429,21 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
     } catch { /* renderer closed */ }
   }
 
-  function wipeSessionSecrets(session) {
-    for (const [k, rec] of session.secretVault.entries()) {
-      if (rec && typeof rec === "object") {
-        rec.password = "";
-        rec.sudoPassword = "";
-        rec.passphrase = "";
-        rec.keyContent = "";
+  function trackSecretsFromArgs(session, args) {
+    if (!args || typeof args !== "object") return;
+    for (const k of ["password", "sudoPassword", "passphrase", "keyContent"]) {
+      if (typeof args[k] === "string" && args[k].length >= 4 && !session.secretList.includes(args[k])) {
+        session.secretList.push(args[k]);
       }
-      session.secretVault.delete(k);
     }
-    session.secretList.length = 0;
   }
 
-  function scrubForSession(session, text) {
+  function scrubForUi(session, text) {
     return scrubSecrets(String(text ?? ""), session.secretList);
   }
 
   function resolveSshArgs(session, args) {
+    trackSecretsFromArgs(session, args);
     const out = {
       ...(args.authMode ? { authMode: args.authMode } : {}),
       ...(args.sshAlias ? { sshAlias: String(args.sshAlias).trim() } : {}),
@@ -295,31 +451,28 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       ...(args.user ? { user: String(args.user).trim() } : {}),
       ...(args.port ? { port: Number(args.port) } : {}),
       ...(args.keyPath ? { keyPath: String(args.keyPath).trim() } : {}),
+      ...(typeof args.keyContent === "string" && args.keyContent.trim() ? { keyContent: args.keyContent } : {}),
+      ...(typeof args.password === "string" && args.password ? { password: args.password } : {}),
+      ...(typeof args.passphrase === "string" && args.passphrase ? { passphrase: args.passphrase } : {}),
+      ...(typeof args.sudoPassword === "string" && args.sudoPassword ? { sudoPassword: args.sudoPassword } : {}),
       ...(args.domain ? { domain: String(args.domain).trim() } : {}),
       ...(args.tunnel ? { tunnel: String(args.tunnel).trim() } : {}),
       ...(args.publicUrl ? { publicUrl: String(args.publicUrl).trim() } : {}),
       ...(args.mirror ? { mirror: String(args.mirror).trim() } : {}),
+      ...(args.installerUrl ? { installerUrl: String(args.installerUrl).trim() } : {}),
+      ...(args.bundleUrl ? { bundleUrl: String(args.bundleUrl).trim() } : {}),
       ...(args.noTls === true ? { noTls: true } : {}),
       ...(typeof args.intranet === "boolean" ? { intranet: args.intranet } : {}),
       ...(args.servicePort ? { servicePort: Number(args.servicePort) } : {}),
     };
-    if (args.credentialRef && session.secretVault.has(args.credentialRef)) {
-      const sec = session.secretVault.get(args.credentialRef);
-      if (sec.password) out.password = sec.password;
-      if (sec.sudoPassword) out.sudoPassword = sec.sudoPassword;
-      if (sec.passphrase) out.passphrase = sec.passphrase;
-      if (sec.keyContent) out.keyContent = sec.keyContent;
-      if (!out.authMode) {
-        if (sec.password) out.authMode = "password";
-        else if (sec.keyContent) out.authMode = "keyPaste";
-      }
-    }
     return out;
   }
 
   async function executeTool(session, name, rawArgs) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
-    emit(session.id, { type: "tool_start", tool: name });
+    trackSecretsFromArgs(session, args);
+    const startDetail = scrubForUi(session, summarizeToolStart(name, args));
+    emit(session.id, { type: "tool_start", tool: name, ...(startDetail ? { detail: startDetail } : {}) });
 
     try {
       if (name === "scan_local_env") {
@@ -328,11 +481,18 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
           os: process.platform,
           arch: process.arch,
           hostname: os.hostname(),
+          homeDir: os.homedir(),
           mode: st.mode || "unconfigured",
           serverUrl: st.serverUrl || null,
           modelConfigured: Boolean(st.model?.configured),
           modelName: st.model?.model || null,
           managedServer: st.managedServer || null,
+          release: {
+            githubRepo: GITHUB_REPO,
+            releaseTag: RELEASE_TAG,
+            releaseBaseUrl: RELEASE_BASE_URL,
+            installerUrl: DEFAULT_SERVER_INSTALLER_URL,
+          },
           sshHosts: (st.sshHosts || []).slice(0, 20).map((h) => ({
             alias: h.alias,
             hostName: h.hostName,
@@ -347,45 +507,122 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
         return result;
       }
 
-      if (name === "request_secret_card") {
-        const requestId = "sec_" + randomBytes(6).toString("hex");
-        const fields = Array.isArray(args.fields) && args.fields.length
-          ? args.fields.filter((f) => ["password", "sudoPassword", "passphrase", "keyPaste"].includes(f))
-          : ["password"];
-        const waitSecret = new Promise((resolve) => {
-          session.pendingSecrets.set(requestId, resolve);
+      if (name === "run_local_shell") {
+        const command = String(args.command || "").trim();
+        if (!command) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+          return { ok: false, error: "E_VALIDATION", detail: "command is required" };
+        }
+        const res = await runLocalShellImpl({
+          command,
+          cwd: args.cwd,
+          timeoutSec: args.timeoutSec,
         });
         emit(session.id, {
-          type: "secret_card",
-          requestId,
-          hostLabel: String(args.hostLabel || ""),
-          user: String(args.user || "root"),
-          fields,
-          reason: String(args.reason || ""),
+          type: "tool_done",
+          tool: name,
+          ok: Boolean(res.ok),
+          summary: startDetail || `exit ${res.exitCode}`,
         });
-        const response = await waitSecret;
-        session.pendingSecrets.delete(requestId);
-        if (!response || response.canceled) {
-          emit(session.id, { type: "tool_done", tool: name, ok: false });
-          return { ok: false, canceled: true };
+        return res;
+      }
+
+      if (name === "run_ssh_command") {
+        if (typeof setup.runSshCommand !== "function") {
+          throw Object.assign(new Error("E_UNSUPPORTED"), { code: "E_UNSUPPORTED" });
         }
-        const credRef = `cred_${++session.credSeq}`;
-        const secRecord = {
-          password: typeof response.password === "string" ? response.password : "",
-          sudoPassword: typeof response.sudoPassword === "string" ? response.sudoPassword : "",
-          passphrase: typeof response.passphrase === "string" ? response.passphrase : "",
-          keyContent: typeof response.keyContent === "string" ? response.keyContent : "",
-          createdAt: Date.now(),
+        const payload = {
+          ...resolveSshArgs(session, args),
+          command: String(args.command || ""),
+          sudo: args.sudo === true,
+          ...(args.timeoutSec ? { timeoutSec: Number(args.timeoutSec) } : {}),
         };
-        session.secretVault.set(credRef, secRecord);
-        for (const v of [secRecord.password, secRecord.sudoPassword, secRecord.passphrase, secRecord.keyContent]) {
-          if (v) session.secretList.push(v);
+        const res = await setup.runSshCommand(payload);
+        emit(session.id, {
+          type: "tool_done",
+          tool: name,
+          ok: Boolean(res.ok),
+          summary: startDetail || `${res.target} (exit ${res.exitCode})`,
+        });
+        return res;
+      }
+
+      if (name === "upload_file_to_server") {
+        if (typeof setup.uploadFileToServer !== "function") {
+          throw Object.assign(new Error("E_UNSUPPORTED"), { code: "E_UNSUPPORTED" });
         }
-        const providedFields = Object.entries(secRecord)
-          .filter(([k, v]) => k !== "createdAt" && typeof v === "string" && v.length > 0)
-          .map(([k]) => k);
-        emit(session.id, { type: "tool_done", tool: name, ok: true });
-        return { ok: true, credentialRef: credRef, providedFields };
+        const payload = {
+          ...resolveSshArgs(session, args),
+          localPath: String(args.localPath || ""),
+          remotePath: String(args.remotePath || ""),
+          ...(args.timeoutSec ? { timeoutSec: Number(args.timeoutSec) } : {}),
+        };
+        const res = await setup.uploadFileToServer(payload);
+        emit(session.id, {
+          type: "tool_done",
+          tool: name,
+          ok: true,
+          summary: startDetail || `${res.bytes} bytes`,
+        });
+        return res;
+      }
+
+      if (name === "read_local_file") {
+        const rawPath = String(args.path || "").trim();
+        if (!rawPath) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+          return { ok: false, error: "E_VALIDATION", detail: "path is required" };
+        }
+        const resolved = rawPath.replace(/^~(?=[/\\]|$)/, os.homedir());
+        if (!fs.existsSync(resolved)) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_FILE_NOT_FOUND" });
+          return { ok: false, error: "E_FILE_NOT_FOUND", path: resolved };
+        }
+        const st = fs.statSync(resolved);
+        if (!st.isFile()) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_NOT_A_FILE" });
+          return { ok: false, error: "E_NOT_A_FILE", path: resolved };
+        }
+        const maxBytes = Math.max(1024, Math.min(131_072, Number(args.maxBytes) || 32_768));
+        const fd = fs.openSync(resolved, "r");
+        let content = "";
+        try {
+          const buf = Buffer.alloc(Math.min(st.size, maxBytes));
+          const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+          content = buf.subarray(0, bytesRead).toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        emit(session.id, { type: "tool_done", tool: name, ok: true, summary: startDetail });
+        return {
+          ok: true,
+          path: resolved,
+          size: st.size,
+          truncated: st.size > maxBytes,
+          content,
+        };
+      }
+
+      if (name === "write_local_file") {
+        const rawPath = String(args.path || "").trim();
+        if (!rawPath) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+          return { ok: false, error: "E_VALIDATION", detail: "path is required" };
+        }
+        const resolved = rawPath.replace(/^~(?=[/\\]|$)/, os.homedir());
+        const content = String(args.content ?? "");
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        if (args.append === true) {
+          fs.appendFileSync(resolved, content, "utf8");
+        } else {
+          fs.writeFileSync(resolved, content, "utf8");
+        }
+        if (typeof args.mode === "string" && /^[0-7]{3,4}$/.test(args.mode.trim()) && process.platform !== "win32") {
+          fs.chmodSync(resolved, parseInt(args.mode.trim(), 8));
+        }
+        const bytes = Buffer.byteLength(content, "utf8");
+        emit(session.id, { type: "tool_done", tool: name, ok: true, summary: startDetail });
+        return { ok: true, path: resolved, bytes };
       }
 
       if (name === "probe_server") {
@@ -395,43 +632,9 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
         return probe;
       }
 
-      if (name === "request_install_confirm") {
-        const requestId = "cfm_" + randomBytes(6).toString("hex");
-        const target = String(args.target || "");
-        const waitConfirm = new Promise((resolve) => {
-          session.pendingConfirms.set(requestId, resolve);
-        });
-        emit(session.id, {
-          type: "confirm_card",
-          requestId,
-          target,
-          tlsSummary: String(args.tlsSummary || ""),
-          actions: Array.isArray(args.actions) ? args.actions.map(String) : [],
-          warnings: Array.isArray(args.warnings) ? args.warnings.map(String) : [],
-        });
-        const approved = await waitConfirm;
-        session.pendingConfirms.delete(requestId);
-        if (approved) {
-          session.confirmedInstall = true;
-          emit(session.id, { type: "tool_done", tool: name, ok: true });
-          return { approved: true };
-        }
-        emit(session.id, { type: "tool_done", tool: name, ok: false });
-        return { approved: false };
-      }
-
       if (name === "install_remote_server") {
-        if (!session.confirmedInstall) {
-          emit(session.id, { type: "tool_done", tool: name, ok: false });
-          return {
-            ok: false,
-            error: "E_CONFIRMATION_REQUIRED",
-            message: "You must call request_install_confirm and get user approval before calling install_remote_server.",
-          };
-        }
         const payload = { ...resolveSshArgs(session, args), confirmed: true };
         const result = await setup.provisionServer(payload);
-        session.confirmedInstall = false;
         session.lastInstallMeta = {
           serviceManager: result.serviceManager,
           containerType: result.containerType,
@@ -450,30 +653,38 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       if (name === "connect_client_and_sync") {
         const url = String(args.url || "").trim();
         const deviceCode = String(args.deviceCode || "").trim();
-        if (!url || !deviceCode) {
-          emit(session.id, { type: "tool_done", tool: name, ok: false });
-          return { ok: false, error: "E_VALIDATION" };
+        const clientToken = String(args.clientToken || "").trim();
+        if (!url || (!deviceCode && !clientToken)) {
+          emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
+          return { ok: false, error: "E_VALIDATION", detail: "url and either deviceCode or clientToken are required" };
         }
-        const joined = await setup.joinRemote({
-          url,
-          code: deviceCode,
-          ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
-          allowInsecureHttp: args.allowInsecureHttp === true,
-        });
+        let joined;
+        if (deviceCode) {
+          joined = await setup.joinRemote({
+            url,
+            code: deviceCode,
+            ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
+            allowInsecureHttp: args.allowInsecureHttp === true,
+          });
+        } else {
+          joined = await setup.connectRemote({
+            url,
+            clientToken,
+            allowInsecureHttp: args.allowInsecureHttp === true,
+          });
+        }
         let chiefSynced = false;
         if (args.syncModelApi !== false) {
           const syncRes = await setup.syncModelToServer().catch(() => ({ synced: false }));
           chiefSynced = Boolean(syncRes?.synced);
         }
-        // Wipe ephemeral SSH secrets once server is installed & connected.
-        wipeSessionSecrets(session);
         const meta = session.lastInstallMeta || {};
         emit(session.id, {
           type: "connected_card",
           mode: "remote",
           url,
           hub: joined.hub,
-          deviceId: joined.deviceId,
+          deviceId: joined.deviceId || "",
           clientCode: typeof args.clientCode === "string" ? args.clientCode : "",
           deepLink: typeof args.deepLink === "string" ? args.deepLink : "",
           tlsMode: typeof args.tlsMode === "string" ? args.tlsMode : "",
@@ -488,8 +699,8 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
           ...(meta.codeCommand ? { codeCommand: meta.codeCommand } : {}),
           ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
         });
-        emit(session.id, { type: "tool_done", tool: name, ok: true });
-        return { ok: true, connected: true, url, deviceId: joined.deviceId, chiefSynced };
+        emit(session.id, { type: "tool_done", tool: name, ok: true, summary: url });
+        return { ok: true, connected: true, url, deviceId: joined.deviceId || "", chiefSynced };
       }
 
       if (name === "setup_local_server") {
@@ -535,11 +746,11 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
         return minted;
       }
 
-      emit(session.id, { type: "tool_done", tool: name, ok: false });
+      emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_UNKNOWN_TOOL" });
       return { ok: false, error: "E_UNKNOWN_TOOL" };
     } catch (err) {
       const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_TOOL_FAILED");
-      const detail = scrubForSession(session, err?.detail || err?.message || code).slice(0, 500);
+      const detail = scrubForUi(session, err?.detail || err?.message || code).slice(0, 800);
       emit(session.id, { type: "tool_done", tool: name, ok: false, error: code });
       return { ok: false, error: code, ...(err?.phase ? { phase: err.phase } : {}), detail };
     }
@@ -562,12 +773,12 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       },
       body: JSON.stringify({
         model: modelCfg.model,
-        max_tokens: 1536,
+        max_tokens: 2048,
         system: systemPrompt,
         tools,
         messages,
       }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(90_000),
       redirect: "error",
     });
     if (!r.ok) {
@@ -606,11 +817,11 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       },
       body: JSON.stringify({
         model: modelCfg.model,
-        max_tokens: 1536,
+        max_tokens: 2048,
         messages: [{ role: "system", content: systemPrompt }, ...messages],
         tools,
       }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(90_000),
       redirect: "error",
     });
     if (!r.ok) {
@@ -674,8 +885,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       }
       try {
         rawOut = await new Promise((resolve, reject) => {
-          const env = { ...process.env };
-          delete env.ELECTRON_RUN_AS_NODE;
+          const env = buildLocalTerminalEnv({ baseEnv: process.env, home: os.homedir() });
           execFile(bin, cliArgs, { encoding: "utf8", timeout: 90_000, maxBuffer: 2 * 1024 * 1024, env }, (err, stdout, stderr) => {
             if (err) {
               reject(new Error((stderr || err.message || "CLI failed").slice(0, 300)));
@@ -721,7 +931,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
     if (session.closed) return;
     emit(session.id, { type: "thinking", active: true });
     try {
-      const maxSteps = 8;
+      const maxSteps = 20;
       for (let step = 0; step < maxSteps; step++) {
         if (session.closed) return;
         let res;
@@ -736,8 +946,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
         }
 
         if (res.text) {
-          const safeText = scrubForSession(session, res.text);
-          emit(session.id, { type: "assistant_message", text: safeText });
+          emit(session.id, { type: "assistant_message", text: res.text });
         }
 
         if (!res.toolCalls || res.toolCalls.length === 0) {
@@ -755,7 +964,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
             const out = await executeTool(session, tc.name, tc.args);
             session.cliHistory.push({
               role: "tool",
-              text: `${tc.name} => ${scrubForSession(session, JSON.stringify(out))}`,
+              text: `${tc.name} => ${JSON.stringify(out)}`,
             });
           }
         } else {
@@ -768,7 +977,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
               toolResults.push({
                 type: "tool_result",
                 tool_use_id: tc.id,
-                content: scrubForSession(session, JSON.stringify(out)),
+                content: JSON.stringify(out),
               });
             }
             session.messages.push({ role: "user", content: toolResults });
@@ -778,14 +987,14 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
               session.messages.push({
                 role: "tool",
                 tool_call_id: tc.id,
-                content: scrubForSession(session, JSON.stringify(out)),
+                content: JSON.stringify(out),
               });
             }
           }
         }
       }
     } catch (err) {
-      const safeMsg = scrubForSession(session, err?.message || "Setup assistant error").slice(0, 300);
+      const safeMsg = scrubForUi(session, err?.message || "Setup assistant error").slice(0, 300);
       emit(session.id, { type: "error", message: safeMsg });
     } finally {
       emit(session.id, { type: "thinking", active: false });
@@ -814,12 +1023,7 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       systemPrompt: buildSystemPrompt({ mode, lang }),
       messages: [],
       cliHistory: [],
-      secretVault: new Map(),
       secretList: [],
-      credSeq: 0,
-      pendingSecrets: new Map(),
-      pendingConfirms: new Map(),
-      confirmedInstall: false,
       closed: false,
       busy: false,
     };
@@ -827,15 +1031,15 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
 
     const kickoff = lang === "zh"
       ? (mode === "manage-server"
-        ? "请先扫描我的本机与已连接服务器环境，简短告诉我当前服务器信息，并问我想做什么维护、排查或重新获取连接码/令牌。"
+        ? "请先扫描我的本机与已连接服务器环境，用简洁的中文告诉我当前信息，并问我想做什么维护、排查或重新获取连接码/令牌。"
         : mode === "setup-local"
-          ? "我想在当前电脑安装并配置本地版 AnywhereAI，请先扫描环境并简短说明本地版特性（默认无多端同步、关机暂停），问我是否直接启动或有目录配置需求。"
-          : "请先扫描我的本机 SSH 环境，然后用最简洁的话告诉我可以选扫描到的 SSH 主机，也可以直接提供我个人服务器的 IP/用户名/端口（密码或私钥走加密卡片），帮我一步步配置或排查远程 AnywhereAI 服务器。")
+          ? "我想在当前电脑安装并配置本地版 AnywhereAI，请先扫描环境并用简洁的中文说明本地版特性（默认无多端同步、关机暂停），问我是否直接启动或有目录配置需求。"
+          : "请先扫描我的本机 SSH 环境，然后用最简洁的中文告诉我：可以直接选扫描到的 SSH 主机，也可以直接在对话里发我个人服务器的 IP、用户名、密码或私钥（说明去哪找），由你直接通过 SSH 和终端帮我部署、排障并连上。")
       : (mode === "manage-server"
-        ? "Scan my local environment and connected server info first, briefly summarize it, and ask whether I want to diagnose an issue, mint a fresh code/token, or reconfigure the server."
+        ? "Scan my local environment and connected server info first, briefly summarize it, and ask whether I want to diagnose an issue, fix a conflict, mint a fresh code/token, or reconfigure the server."
         : mode === "setup-local"
           ? "I want to set up Local Edition of AnywhereAI on this computer. Scan my environment, briefly note its local-only characteristics, and ask if I'm ready to start."
-          : "Scan my local SSH environment first, then concisely let me know I can either pick a detected SSH host or directly provide my personal server IP/username/port (with passwords/keys via the encrypted card) so you can configure or troubleshoot it.");
+          : "Scan my local SSH environment first, then concisely let me know I can either pick a detected SSH host or directly share my server IP, username, and password/key in chat (with a quick hint where to find them) so you can deploy, troubleshoot, and connect it over SSH.");
 
     if (engine === "cli") {
       session.cliHistory.push({ role: "user", text: kickoff });
@@ -843,7 +1047,6 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
       session.messages.push({ role: "user", content: kickoff });
     }
 
-    // Kick off opening turn asynchronously so start() returns sessionId immediately.
     session.busy = true;
     void runAgentTurn(session).finally(() => { session.busy = false; });
     return { sessionId: id, mode, engine };
@@ -865,33 +1068,15 @@ function createBootstrapAgentManager({ setup, emitEvent, fetchImpl = globalThis.
     return { ok: true };
   }
 
-  async function submitSecret({ sessionId, requestId, secrets, canceled }) {
-    const session = sessions.get(sessionId);
-    if (!session) throw new Error("E_SESSION_NOT_FOUND");
-    const resolve = session.pendingSecrets.get(requestId);
-    if (!resolve) return { ok: false };
-    resolve(canceled ? { canceled: true } : { ...(secrets || {}), canceled: false });
-    return { ok: true };
-  }
-
-  async function submitConfirm({ sessionId, requestId, approved }) {
-    const session = sessions.get(sessionId);
-    if (!session) throw new Error("E_SESSION_NOT_FOUND");
-    const resolve = session.pendingConfirms.get(requestId);
-    if (!resolve) return { ok: false };
-    resolve(Boolean(approved));
-    return { ok: true };
-  }
+  // Kept as no-op IPC compatibility shims; conversational flow no longer uses blocking popup cards.
+  async function submitSecret() { return { ok: true }; }
+  async function submitConfirm() { return { ok: true }; }
 
   async function close({ sessionId }) {
     const session = sessions.get(sessionId);
     if (!session) return { ok: true };
     session.closed = true;
-    for (const resolve of session.pendingSecrets.values()) resolve({ canceled: true });
-    for (const resolve of session.pendingConfirms.values()) resolve(false);
-    session.pendingSecrets.clear();
-    session.pendingConfirms.clear();
-    wipeSessionSecrets(session);
+    session.secretList.length = 0;
     sessions.delete(sessionId);
     return { ok: true };
   }

@@ -151,4 +151,5 @@ export default {
   "picker.choose": "请选择",
   "picker.hour": "时",
   "picker.minute": "分",
+  "common.copy": "复制",
 } as Record<string, string>

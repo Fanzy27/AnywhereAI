@@ -151,4 +151,5 @@ export default {
   "picker.choose": "Select",
   "picker.hour": "Hour",
   "picker.minute": "Min",
+  "common.copy": "Copy",
 } as Record<string, string>

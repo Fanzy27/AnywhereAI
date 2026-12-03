@@ -117,7 +117,7 @@ export type BootstrapAgentMode = 'install-remote' | 'manage-server' | 'setup-loc
 export type BootstrapAgentEvent =
   | { sessionId: string; type: 'thinking'; active: boolean }
   | { sessionId: string; type: 'assistant_message'; text: string }
-  | { sessionId: string; type: 'tool_start'; tool: string }
+  | { sessionId: string; type: 'tool_start'; tool: string; detail?: string }
   | { sessionId: string; type: 'tool_done'; tool: string; ok: boolean; summary?: string; error?: string }
   | { sessionId: string; type: 'secret_card'; requestId: string; hostLabel: string; user: string; fields: ('password' | 'sudoPassword' | 'passphrase' | 'keyPaste')[]; reason?: string }
   | { sessionId: string; type: 'confirm_card'; requestId: string; target: string; tlsSummary: string; actions: string[]; warnings?: string[] }

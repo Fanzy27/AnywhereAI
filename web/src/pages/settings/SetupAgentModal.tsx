@@ -1,14 +1,14 @@
 /**
  * Conversational Bootstrap Setup Agent modal (powered by desktop/src/bootstrap-agent.cjs):
- * - Zero daunting SSH forms: the agent scans local SSH, asks minimal follow-up questions in plain language,
- *   pops native locked secret cards inside the thread (0 bytes of password ever reach the LLM),
- *   requests explicit confirmation before modifying the server, streams live install progress,
- *   auto-connects this desktop, syncs Model API to remote 24/7 Chief, and shows a scannable mobile QR code.
+ * - Full-capability conversational setup & troubleshooting agent with local shell, remote SSH,
+ *   SCP upload, local file read/write, and AnywhereAI deploy/diagnose/mint/connect shortcuts.
+ * - Pure chat flow (no blocking secret or confirmation popups); auto-connects this desktop,
+ *   syncs Model API to remote 24/7 Chief, and shows a scannable mobile QR code when ready.
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import QRCode from 'qrcode'
-import { Loader2, Lock, Send, ShieldCheck, Smartphone } from 'lucide-react'
+import { Loader2, Send, Smartphone } from 'lucide-react'
 import { AiMark, Check, Copy, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -26,26 +26,6 @@ type FeedItem =
   | { id: string; kind: 'user'; text: string }
   | { id: string; kind: 'assistant'; text: string }
   | { id: string; kind: 'tool'; tool: string; status: 'running' | 'ok' | 'fail'; detail?: string }
-  | {
-      id: string
-      kind: 'secret'
-      requestId: string
-      hostLabel: string
-      user: string
-      fields: ('password' | 'sudoPassword' | 'passphrase' | 'keyPaste')[]
-      reason?: string
-      resolved?: 'submitted' | 'canceled'
-    }
-  | {
-      id: string
-      kind: 'confirm'
-      requestId: string
-      target: string
-      tlsSummary: string
-      actions: string[]
-      warnings?: string[]
-      resolved?: 'approved' | 'rejected'
-    }
   | {
       id: string
       kind: 'connected'
@@ -98,114 +78,49 @@ function renderBubbleInline(text: string): ReactNode[] {
   return out
 }
 
-function SecretCardInline({
-  item,
-  onSubmit,
-}: {
-  item: Extract<FeedItem, { kind: 'secret' }>
-  onSubmit: (requestId: string, secrets: { password?: string; sudoPassword?: string; passphrase?: string; keyContent?: string }, canceled?: boolean) => void
-}) {
+function AssistantBubbleBody({ text }: { text: string }) {
   const t = useT()
-  const [password, setPassword] = useState('')
-  const [sudoPassword, setSudoPassword] = useState('')
-  const [passphrase, setPassphrase] = useState('')
-  const [keyContent, setKeyContent] = useState('')
-
-  if (item.resolved === 'submitted') {
-    return (
-      <div className="bs-card bs-card-done">
-        <Lock size={14} aria-hidden />
-        <span>{t('setupAgent.secretSubmitted', { host: item.hostLabel })}</span>
-      </div>
-    )
-  }
-  if (item.resolved === 'canceled') {
-    return (
-      <div className="bs-card bs-card-muted">
-        <Lock size={14} aria-hidden />
-        <span>{t('setupAgent.secretCanceled')}</span>
-      </div>
-    )
-  }
-
-  const submit = () => {
-    const payload = {
-      ...(password ? { password } : {}),
-      ...(sudoPassword ? { sudoPassword } : {}),
-      ...(passphrase ? { passphrase } : {}),
-      ...(keyContent ? { keyContent } : {}),
+  const { toast } = useStore()
+  const segments: Array<{ kind: 'text'; body: string } | { kind: 'code'; lang: string; body: string }> = []
+  const fenceRe = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = fenceRe.exec(text)) !== null) {
+    if (m.index > last) {
+      const before = text.slice(last, m.index).replace(/\n+$/, '')
+      if (before) segments.push({ kind: 'text', body: before })
     }
-    setPassword('')
-    setSudoPassword('')
-    setPassphrase('')
-    setKeyContent('')
-    onSubmit(item.requestId, payload, false)
+    segments.push({ kind: 'code', lang: m[1] || '', body: m[2].replace(/\n$/, '') })
+    last = m.index + m[0].length
   }
-
-  const hasAny = Boolean(password || sudoPassword || passphrase || keyContent.trim())
+  if (last < text.length) {
+    const rest = text.slice(last).replace(/^\n+/, '')
+    if (rest) segments.push({ kind: 'text', body: rest })
+  }
+  if (segments.length === 0) return <>{renderBubbleInline(text)}</>
 
   return (
-    <div className="bs-card bs-secret-card">
-      <div className="row between gap-2" style={{ alignItems: 'center' }}>
-        <div className="row gap-2" style={{ alignItems: 'center' }}>
-          <Lock size={15} aria-hidden />
-          <strong>{t('setupAgent.secretTitle', { target: `${item.user}@${item.hostLabel}` })}</strong>
-        </div>
-        <Pill tone="ok">{t('setupAgent.secretZeroLlm')}</Pill>
-      </div>
-      {item.reason && <p className="settings-hint" style={{ margin: 0 }}>{item.reason}</p>}
-      <div className="stack gap-2">
-        {item.fields.includes('password') && (
-          <input
-            className="input"
-            type="password"
-            autoComplete="new-password"
-            autoFocus
-            value={password}
-            placeholder={t('serverSetup.passwordPh')}
-            onChange={(e) => setPassword(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && hasAny) submit() }}
-          />
-        )}
-        {item.fields.includes('sudoPassword') && (
-          <input
-            className="input"
-            type="password"
-            autoComplete="new-password"
-            value={sudoPassword}
-            placeholder={t('serverSetup.sudoPasswordPh')}
-            onChange={(e) => setSudoPassword(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && hasAny) submit() }}
-          />
-        )}
-        {item.fields.includes('passphrase') && (
-          <input
-            className="input"
-            type="password"
-            autoComplete="new-password"
-            value={passphrase}
-            placeholder={t('serverSetup.passphrasePh')}
-            onChange={(e) => setPassphrase(e.target.value)}
-          />
-        )}
-        {item.fields.includes('keyPaste') && (
-          <textarea
-            className="textarea ssh-key-textarea"
-            rows={4}
-            spellCheck={false}
-            value={keyContent}
-            placeholder={t('serverSetup.keyPastePh')}
-            onChange={(e) => setKeyContent(e.target.value)}
-          />
-        )}
-      </div>
-      <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-        <span className="settings-hint">{t('setupAgent.secretPrivacy')}</span>
-        <div className="row gap-2">
-          <Button size="sm" variant="ghost" onClick={() => onSubmit(item.requestId, {}, true)}>{t('common.cancel')}</Button>
-          <Button size="sm" variant="primary" disabled={!hasAny} onClick={submit}>{t('setupAgent.secretSubmit')}</Button>
-        </div>
-      </div>
+    <div className="bs-bubble-content">
+      {segments.map((seg, idx) => (
+        seg.kind === 'code' ? (
+          <div key={idx} className="bs-code-block">
+            <div className="bs-code-head">
+              <span>{seg.lang || 'text'}</span>
+              <button
+                type="button"
+                className="bs-code-copy"
+                onClick={() => void copyText(seg.body).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }))}
+              >
+                <Copy size={12} aria-hidden />
+                <span>{t('common.copy')}</span>
+              </button>
+            </div>
+            <pre><code>{seg.body}</code></pre>
+          </div>
+        ) : (
+          <div key={idx} className="bs-bubble-text">{renderBubbleInline(seg.body)}</div>
+        )
+      ))}
     </div>
   )
 }
@@ -323,6 +238,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
   const [input, setInput] = useState('')
   const [connectedResult, setConnectedResult] = useState<{ hub?: HubConfig; mode: 'remote' | 'local' } | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sidRef = useRef<string | null>(null)
   const seqRef = useRef(0)
   const nextId = () => `bsi_${++seqRef.current}`
@@ -348,7 +264,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
           setInstallProgress({ phase: 'ssh', step: 1, totalSteps: 5, percent: 10, messageKey: 'setup.agentSetup.progressSsh' })
           setInstallLogs([])
         }
-        setFeed((prev) => [...prev, { id: nextId(), kind: 'tool', tool: evt.tool, status: 'running' }])
+        setFeed((prev) => [...prev, { id: nextId(), kind: 'tool', tool: evt.tool, status: 'running', detail: evt.detail }])
       } else if (evt.type === 'tool_done') {
         if (evt.tool === 'install_remote_server' && evt.ok) {
           setInstallProgress((p) => (p ? { ...p, percent: 100, step: 5, messageKey: 'setup.agentSetup.progressDone' } : p))
@@ -359,29 +275,9 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
           const realIdx = prev.length - 1 - idx
           const copy = [...prev]
           const cur = copy[realIdx] as Extract<FeedItem, { kind: 'tool' }>
-          copy[realIdx] = { ...cur, status: evt.ok ? 'ok' : 'fail', detail: evt.summary || evt.error }
+          copy[realIdx] = { ...cur, status: evt.ok ? 'ok' : 'fail', detail: evt.summary || cur.detail || evt.error }
           return copy
         })
-      } else if (evt.type === 'secret_card') {
-        setFeed((prev) => [...prev, {
-          id: nextId(),
-          kind: 'secret',
-          requestId: evt.requestId,
-          hostLabel: evt.hostLabel,
-          user: evt.user,
-          fields: evt.fields,
-          reason: evt.reason,
-        }])
-      } else if (evt.type === 'confirm_card') {
-        setFeed((prev) => [...prev, {
-          id: nextId(),
-          kind: 'confirm',
-          requestId: evt.requestId,
-          target: evt.target,
-          tlsSummary: evt.tlsSummary,
-          actions: evt.actions,
-          warnings: evt.warnings,
-        }])
       } else if (evt.type === 'connected_card') {
         setConnectedResult({ hub: evt.hub, mode: evt.mode })
         setFeed((prev) => [...prev, {
@@ -450,6 +346,13 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
   }, [feed, thinking, installProgress])
 
   useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 132)}px`
+  }, [input])
+
+  useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !installProgress) {
@@ -475,31 +378,17 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
     }
   }
 
-  const handleSecretSubmit = (
-    requestId: string,
-    secrets: { password?: string; sudoPassword?: string; passphrase?: string; keyContent?: string },
-    canceled?: boolean,
-  ) => {
-    if (!sessionId || !bridge?.bootstrapSubmitSecret) return
-    setFeed((prev) => prev.map((it) => (it.kind === 'secret' && it.requestId === requestId
-      ? { ...it, resolved: canceled ? 'canceled' : 'submitted' }
-      : it)))
-    void bridge.bootstrapSubmitSecret({ sessionId, requestId, secrets, canceled })
-  }
-
-  const handleConfirm = (requestId: string, approved: boolean) => {
-    if (!sessionId || !bridge?.bootstrapConfirm) return
-    setFeed((prev) => prev.map((it) => (it.kind === 'confirm' && it.requestId === requestId
-      ? { ...it, resolved: approved ? 'approved' : 'rejected' }
-      : it)))
-    void bridge.bootstrapConfirm({ sessionId, requestId, approved })
-  }
-
   const titleKey = mode === 'manage-server'
     ? 'setupAgent.titleManage'
     : mode === 'setup-local'
       ? 'setupAgent.titleLocal'
       : 'setupAgent.titleRemote'
+
+  const toolLabel = (toolName: string) => {
+    const key = `setupAgent.tool.${toolName}`
+    const translated = t(key)
+    return translated === key ? toolName : translated
+  }
 
   const modal = (
     <div className="setup-modal-backdrop" role="dialog" aria-modal="true" aria-label={t(titleKey)}>
@@ -526,46 +415,18 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
               return <div key={item.id} className="bs-bubble is-user">{item.text}</div>
             }
             if (item.kind === 'assistant') {
-              return <div key={item.id} className="bs-bubble is-ai">{renderBubbleInline(item.text)}</div>
+              return (
+                <div key={item.id} className="bs-bubble is-ai">
+                  <AssistantBubbleBody text={item.text} />
+                </div>
+              )
             }
             if (item.kind === 'tool') {
               return (
                 <div key={item.id} className={cx('bs-tool-pill', item.status === 'ok' && 'is-ok', item.status === 'fail' && 'is-fail')}>
                   {item.status === 'running' ? <Loader2 size={12} className="spin" aria-hidden /> : <Check size={12} aria-hidden />}
-                  <span>{t(`setupAgent.tool.${item.tool}`)}</span>
+                  <span>{toolLabel(item.tool)}</span>
                   {item.detail && <code>{item.detail}</code>}
-                </div>
-              )
-            }
-            if (item.kind === 'secret') {
-              return <SecretCardInline key={item.id} item={item} onSubmit={handleSecretSubmit} />
-            }
-            if (item.kind === 'confirm') {
-              return (
-                <div key={item.id} className="bs-card bs-confirm-card">
-                  <div className="row gap-2" style={{ alignItems: 'center' }}>
-                    <ShieldCheck size={15} aria-hidden />
-                    <strong>{t('setupAgent.confirmTitle', { target: item.target })}</strong>
-                  </div>
-                  <p className="settings-hint" style={{ margin: 0 }}>{item.tlsSummary}</p>
-                  <ul className="bs-action-list">
-                    {item.actions.map((a, i) => <li key={i}>{a}</li>)}
-                  </ul>
-                  {item.warnings && item.warnings.length > 0 && (
-                    <ul className="bs-warn-list">
-                      {item.warnings.map((w, i) => <li key={i}>{w}</li>)}
-                    </ul>
-                  )}
-                  {item.resolved ? (
-                    <span className="settings-hint">
-                      {item.resolved === 'approved' ? t('setupAgent.confirmApproved') : t('setupAgent.confirmRejected')}
-                    </span>
-                  ) : (
-                    <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-                      <Button size="sm" variant="ghost" onClick={() => handleConfirm(item.requestId, false)}>{t('common.cancel')}</Button>
-                      <Button size="sm" variant="primary" onClick={() => handleConfirm(item.requestId, true)}>{t('setupAgent.confirmStart')}</Button>
-                    </div>
-                  )}
                 </div>
               )
             }
@@ -597,13 +458,20 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
         </div>
 
         <footer className="bs-composer">
-          <input
-            className="input grow"
+          <textarea
+            ref={textareaRef}
+            className="input bs-composer-input grow"
+            rows={1}
             value={input}
             disabled={!sessionId || thinking}
             placeholder={t('setupAgent.inputPh')}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendText() } }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                void sendText()
+              }
+            }}
           />
           <Button variant="primary" icon={Send} disabled={!sessionId || thinking || !input.trim()} onClick={() => void sendText()}>
             {t('serverChat.send')}

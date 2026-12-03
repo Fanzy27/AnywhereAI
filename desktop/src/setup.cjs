@@ -16,6 +16,8 @@ const {
   provisionServer: provisionServerImpl,
   diagnoseServer: diagnoseServerImpl,
   mintServerCode: mintServerCodeImpl,
+  runSshCommand: runSshCommandImpl,
+  uploadFileToServer: uploadFileToServerImpl,
 } = require('./server-provisioner.cjs');
 const {
   DEFAULT_SERVER_INSTALLER_URL,
@@ -667,6 +669,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function mintServerCode(input) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
     return mintServerCodeImpl(input, { homeDir });
+  }
+  async function runSshCommand(input) {
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    return runSshCommandImpl(input, { homeDir });
+  }
+  async function uploadFileToServer(input) {
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    return uploadFileToServerImpl(input, { homeDir });
   }
   /**
    * Agent / 桌面引导安装服务器（个人版）：支持 SSH 别名、私钥文件、临时粘贴私钥、SSH 密码及 sudo -S；
@@ -1571,6 +1581,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     provisionServer,
     diagnoseServer,
     mintServerCode,
+    runSshCommand,
+    uploadFileToServer,
     disconnectAgent,
     listCustomAcp,
     saveCustomAcp,
