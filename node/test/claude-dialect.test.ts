@@ -14,6 +14,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
 import { createClaudeAdapter } from '../src/adapters/claude.ts'
+import { rewriteClaudeTranscriptForFork } from '../src/adapters/claude-sdk.ts'
+import { spawnSupervisedProcess } from '../src/runtime/supervisor.ts'
+import type { RemoteSpawnTransport } from '../src/adapters/types.ts'
 
 const REC = fileURLToPath(new URL('./fake/claude-recorder.mjs', import.meta.url))
 const waitFor = async (pred: () => boolean, ms = 4000) => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 15)) } }
@@ -167,6 +170,154 @@ rl.on('line', (line) => {
     assert.ok(argv.includes('--allow-dangerously-skip-permissions'))
     const modeReq = entries.filter((e) => e.kind === 'stdin').map((e) => e.v).find((v) => v.request?.subtype === 'set_permission_mode')
     assert.equal(modeReq?.request?.mode, 'bypassPermissions')
+  } finally {
+    await a.dispose()
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('claude transcript fork rewrites UUID chain, skips undo/title/sidechain, slices by upToAt, and supports mid-turn last_turn_end', () => {
+  const srcId = '11111111-1111-4111-8111-111111111111'
+  const t1 = '2026-12-01T10:00:00.000Z'
+  const t2 = '2026-12-01T10:00:05.000Z'
+  const t3 = '2026-12-01T10:00:10.000Z'
+  const t4 = '2026-12-01T10:00:15.000Z'
+  const t5 = '2026-12-01T10:00:20.000Z'
+  const lines = [
+    JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: t1, sessionId: srcId }),
+    JSON.stringify({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: t1, sessionId: srcId, isSidechain: false, message: { role: 'user', content: 'turn 1' } }),
+    JSON.stringify({ type: 'file-history-snapshot', uuid: 'snap1', parentUuid: 'u1', timestamp: t1, sessionId: srcId }),
+    JSON.stringify({ type: 'assistant', uuid: 'a1', parentUuid: 'snap1', timestamp: t2, sessionId: srcId, isSidechain: false, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'reply 1' }] } }),
+    JSON.stringify({ type: 'custom-title', sessionId: srcId, customTitle: 'Old Title' }),
+    JSON.stringify({ type: 'assistant', uuid: 'side1', parentUuid: 'a1', timestamp: t2, sessionId: srcId, isSidechain: true, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'side' }] } }),
+    JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: t3, sessionId: srcId }),
+    JSON.stringify({ type: 'user', uuid: 'u2', parentUuid: 'a1', timestamp: t3, sessionId: srcId, isSidechain: false, message: { role: 'user', content: 'turn 2' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'a2_tool', parentUuid: 'u2', timestamp: t4, sessionId: srcId, isSidechain: false, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: {} }] } }),
+    JSON.stringify({ type: 'user', uuid: 'u2_tr', parentUuid: 'a2_tool', timestamp: t5, sessionId: srcId, isSidechain: false, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } }),
+  ].join('\n') + '\n'
+
+  // 1) Message-level fork at turn 1 (upToAt = t1): keeps turn 1 only, drops turn 2 + trailing queue-operation,
+  //    remaps UUIDs, repairs parentUuid across skipped file-history-snapshot, drops custom-title & sidechain.
+  const sliced = rewriteClaudeTranscriptForFork(lines, srcId, { upToAt: Date.parse(t1) })
+  assert.equal(sliced.sliced, true)
+  assert.equal(sliced.hasCompletedTurn, true)
+  const slicedRows = sliced.rewritten.trim().split('\n').map((l) => JSON.parse(l) as Record<string, any>)
+  assert.equal(slicedRows.some((r) => r.type === 'file-history-snapshot'), false)
+  assert.equal(slicedRows.some((r) => r.type === 'custom-title'), false)
+  assert.equal(slicedRows.some((r) => r.isSidechain === true), false)
+  assert.equal(slicedRows.some((r) => r.message?.content === 'turn 2'), false)
+  const u1 = slicedRows.find((r) => r.type === 'user')!
+  const a1 = slicedRows.find((r) => r.type === 'assistant')!
+  assert.equal(u1.sessionId, sliced.forkRef)
+  assert.notEqual(u1.uuid, 'u1')
+  assert.notEqual(a1.uuid, 'a1')
+  assert.equal(a1.parentUuid, u1.uuid, 'parentUuid must skip over removed file-history-snapshot and link to remapped u1')
+
+  // 2) Running mid-turn (`onlyCompletedTurns: true`): turn 2 is still in-flight (no end_turn), so fork immediately
+  //    at turn 1 without waiting for turn 2 to complete!
+  const midTurn = rewriteClaudeTranscriptForFork(lines, srcId, { onlyCompletedTurns: true })
+  assert.equal(midTurn.hasCompletedTurn, true)
+  assert.equal(midTurn.sliced, true)
+  const midRows = midTurn.rewritten.trim().split('\n').map((l) => JSON.parse(l) as Record<string, any>)
+  assert.equal(midRows.some((r) => r.message?.content === 'turn 2'), false)
+  assert.equal(midRows.some((r) => r.type === 'assistant' && r.message?.stop_reason === 'end_turn'), true)
+})
+
+test('claude fork: empty / unpersisted / custom claudeRoot / running-with-completed-turn never misreport E_FORK_UNSUPPORTED', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-fork-err-')))
+  const customRoot = join(d, 'custom-claude')
+  const project = join(customRoot, 'projects', '-proj')
+  mkdirSync(project, { recursive: true })
+  const srcId = '22222222-2222-4222-8222-222222222222'
+  const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: join(d, 'log') } }, { claudeRoot: customRoot })
+  try {
+    // 1) Brand-new idle session with no engineRef fails immediately with E_NO_ENGINE_REF (never hangs or reports E_FORK_UNSUPPORTED)
+    const empty = await a.open({ sessionId: 's-empty', cwd: d })
+    const t0 = Date.now()
+    await assert.rejects(
+      empty.fork!('last_turn_end'),
+      (e: any) => e.code === 'E_NO_ENGINE_REF' && e.details?.reason === 'fork_no_engine_ref',
+    )
+    assert.ok(Date.now() - t0 < 2_000, 'fork on empty session must fail immediately, not hang on whenEngineRef')
+
+    // 2) Resumed session whose JSONL does not exist yet fails with E_NO_ENGINE_REF (not E_FORK_UNSUPPORTED)
+    const unpersisted = await a.open({ sessionId: 's-unpersisted', cwd: d, engineRef: '33333333-3333-4333-8333-333333333333' })
+    await assert.rejects(
+      unpersisted.fork!('last_turn_end'),
+      (e: any) => e.code === 'E_NO_ENGINE_REF' && e.details?.reason === 'fork_not_persisted',
+    )
+
+    // 3) Custom options.claudeRoot (without spec.env.CLAUDE_CONFIG_DIR) is honored for local fork
+    writeFileSync(
+      join(project, `${srcId}.jsonl`),
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-12-01T10:00:00.000Z', sessionId: srcId, message: { role: 'user', content: 'hi' } }),
+        JSON.stringify({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-12-01T10:00:02.000Z', sessionId: srcId, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'hello' }] } }),
+      ].join('\n') + '\n',
+    )
+    const custom = await a.open({ sessionId: 's-custom-root', cwd: d, engineRef: srcId })
+    const { forkRef } = await custom.fork!('last_turn_end')
+    assert.match(forkRef, /^[0-9a-f-]{36}$/)
+    assert.ok(existsSync(join(project, `${forkRef}.jsonl`)), 'fork file must be written under options.claudeRoot')
+  } finally {
+    await a.dispose()
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('claude remote SSH adapter advertises native fork and clones remote JSONL atomically', async () => {
+  const srcId = '44444444-4444-4444-8444-444444444444'
+  const remotePath = `/home/ubuntu/.claude/projects/-app/${srcId}.jsonl`
+  const remoteBody = [
+    JSON.stringify({ type: 'user', uuid: 'ru1', parentUuid: null, timestamp: '2026-12-01T10:00:00.000Z', sessionId: srcId, message: { role: 'user', content: 'turn 1' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'ra1', parentUuid: 'ru1', timestamp: '2026-12-01T10:00:01.000Z', sessionId: srcId, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'ans 1' }] } }),
+    JSON.stringify({ type: 'user', uuid: 'ru2', parentUuid: 'ra1', timestamp: '2026-12-01T10:00:10.000Z', sessionId: srcId, message: { role: 'user', content: 'turn 2' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'ra2', parentUuid: 'ru2', timestamp: '2026-12-01T10:00:11.000Z', sessionId: srcId, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'ans 2' }] } }),
+  ].join('\n') + '\n'
+  const written: Array<{ dir: string; forkRef: string; content: string }> = []
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-rem-')))
+  const fakeRemote: RemoteSpawnTransport = {
+    id: 'ssh_test',
+    label: 'test@remote',
+    async which() { return process.execPath },
+    spawn(opts) {
+      return spawnSupervisedProcess({
+        command: process.execPath,
+        args: [REC, ...opts.args],
+        cwd: d,
+        env: { ...process.env, FAKE_CLAUDE_LOG: join(d, 'rem-log') },
+        lifetime: 'session',
+      })
+    },
+    async exec(opts) {
+      const script = opts.args?.[1] ?? ''
+      if (script.includes('__AA_PATH__:')) {
+        return { code: 0, stdout: `__AA_PATH__:${remotePath}\n${remoteBody}`, stderr: '' }
+      }
+      if (script.includes('.jsonl.pending')) {
+        written.push({ dir: opts.args?.[3] ?? '', forkRef: opts.args?.[4] ?? '', content: opts.stdin ?? '' })
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return { code: 0, stdout: '2.1.330', stderr: '' }
+    },
+  }
+  const a = createClaudeAdapter({ command: 'claude' }, { remote: fakeRemote, transport: 'stream-json' })
+  try {
+    const caps = a.capabilities()
+    assert.equal(caps.fork, 'native', 'SSH remote Claude must advertise native fork')
+    assert.equal((caps as any).forkProbe, 'verified')
+
+    const s = await a.open({ sessionId: 's-rem', cwd: d, engineRef: srcId })
+    const { forkRef } = await s.fork!('last_turn_end', { upToAt: Date.parse('2026-12-01T10:00:01.000Z') })
+    assert.match(forkRef, /^[0-9a-f-]{36}$/)
+    assert.equal(written.length, 1)
+    assert.equal(written[0]!.dir, '/home/ubuntu/.claude/projects/-app')
+    assert.equal(written[0]!.forkRef, forkRef)
+    const rows = written[0]!.content.trim().split('\n').map((l) => JSON.parse(l) as Record<string, any>)
+    assert.equal(rows.length, 2, 'upToAt must slice remote Claude transcript to turn 1')
+    assert.equal(rows[0]!.sessionId, forkRef)
+    assert.notEqual(rows[0]!.uuid, 'ru1')
+    assert.equal(rows[1]!.parentUuid, rows[0]!.uuid)
   } finally {
     await a.dispose()
     rmSync(d, { recursive: true, force: true })

@@ -316,6 +316,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     return origin;
   }
   const hub = () => ({ url: origin, token: data.clientToken });
+  // Only use the local embedded-core adminToken while in local mode; remote servers must receive clientToken.
+  const hubAuthToken = () => (data.mode === "local" ? (data.adminToken || data.clientToken) : data.clientToken);
   const runtimeEntry = () => path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'node_modules', '@anywhereai', 'agents', 'runtime', 'adapter.mjs');
   const dshAvailable = () => fs.existsSync(path.join(path.dirname(runtimeEntry()), 'host.mjs'));
   async function stopManager() {
@@ -410,19 +412,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         "   - Execute over SSH (use POSIX `set -eu` so `/bin/sh` login shells also work):",
         `     \`set -eu && curl -fsSL '${DEFAULT_SERVER_INSTALLER_URL}' -o /tmp/aa-install.sh && sudo -n bash /tmp/aa-install.sh --bundle '${DEFAULT_SERVER_BUNDLE_URL}' [optional flags] --print-json\``,
         "   - Parse the final JSON line containing `{\"ok\":true,\"url\":...,\"deviceCode\":...,\"clientCode\":...,\"serviceManager\":...,\"isIntranet\":...,\"notices\":...}`.",
-        "5. **Verify connectivity, inform user of environment mode & hand off connection codes**:",
+        "5. **Verify Core AND Chief (Super Agent), inform user of environment mode & hand off connection codes**:",
+        "   - **Mandatory Chief Gate**: Never consider a server install succeeded just because `/healthz` returns `200 OK`! Verify BOTH `anywhereai-core` and `anywhereai-chief` are active (`systemctl is-active anywhereai-core anywhereai-chief` or `/opt/anywhereai/bin/anywhereai-ctl status`), verify `/var/lib/anywhereai-chief/node/device-token.json` exists and `/var/lib/anywhereai-chief/node/status.json` reports `awaiting_model` or `online` (NOT `error`), and verify `chiefInstalled: true` in the installer JSON.",
         "   - Verify `<url>/healthz` responds `200 OK`. On corporate/intranet hosts, NEVER recommend `ssh -L/-D/-R` or VPN/Tailscale tunnels — if the port is blocked, suggest re-running with an allowed intranet `--port <port>`.",
         "   - Always explicitly inform the user after installation if container/non-systemd supervisor mode (`manageCommand`, container restart caveat) or intranet direct HTTP mode (zero tunnel/VPN, mobile HTTPS requirement) was used.",
         "   - Present two ready-to-paste lines clearly to the user:",
         "     - **Computer connection code**: `<url>|<deviceCode>`",
         "     - **Mobile connection code**: `<url>|<clientCode>`",
-        "   - Tell the user they can paste the computer code directly into Onboarding or Settings › Server to finish connecting this computer, and that anytime later they can run `sudo anywhereai-code` (or `sudo anywhereai-code mobile` / `sudo anywhereai-code token`) on the server to mint fresh codes or tokens.",
+        "   - Tell the user they can paste the computer code directly into Onboarding or Settings › Server to finish connecting this computer, that saving a Model API in Settings › Agents activates the 24/7 Chief (confirm it appears at top-left as Anywhere / 总管), and that anytime later they can run `sudo anywhereai-code` (or `sudo anywhereai-code mobile` / `sudo anywhereai-code token`) on the server to mint fresh codes or tokens.",
         "",
-        "## Troubleshooting & Debugging Playbook",
+        "## Installation Pitfalls & Troubleshooting Playbook (Prevent & Fix)",
+        "- **Chief missing from top-left after connecting & configuring Model API**:",
+        "  1. Check `GET http://127.0.0.1:<port>/api/v1/server/chief-model` (with `AA_ADMIN_TOKEN`) and `journalctl -u anywhereai-chief -n 40` (or `/var/log/anywhereai/chief.log`).",
+        "  2. **HTTP 500 `column \"revoked\" does not exist`**: Older `v0.1.0` core bug triggered whenever any device is online. Fix: upgrade with the latest `install-server.sh` (or replace `WHERE revoked = false` with `WHERE revoked_at IS NULL` in `/opt/anywhereai/current/packages/core/dist/chief/routes.js`, restart `anywhereai-core`, and re-sync Model API from Desktop).",
+        "  3. **Expired 1-hour `AA_PAIR_CODE` (`E_PAIRING_INVALID`)**: Older installs left a 1-hour `AA_PAIR_CODE` in `/etc/anywhereai/chief.env` instead of pre-exchanging `/var/lib/anywhereai-chief/node/device-token.json`. Fix: re-run latest `install-server.sh` (auto-provisions durable `device-token.json` and strips `AA_PAIR_CODE`), or exchange a fresh device pairing code into `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai`, `0600`) and restart `anywhereai-chief`.",
+        "  4. **Chief `203/EXEC` / `EACCES` (Node under `/root/.nvm` or `/home/...`)**: `anywhereai-chief.service` uses `ProtectHome=true` and runs as `anywhereai-chief`. Fix: re-run latest `install-server.sh` (avoids `/root` & `/home` Node and installs isolated runtime under `/opt/anywhereai/runtime/`).",
+        "  5. **Chief healthy in `awaiting_model` standby**: User only connected local Claude Code / Codex CLI and never saved a Model API. Tell the user to configure a Model API once in Settings › Agents so it encrypt-syncs to server Chief.",
+        "- **Existing Nginx/Caddy occupying 80/443**: Never stop production services without confirmation; if adding an Nginx reverse proxy to `127.0.0.1:<port>`, MUST configure `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `proxy_buffering off`, and `proxy_read_timeout 3600s` (otherwise WebSocket & SSE break).",
+        "- **Low-RAM VPS (<1GB) OOM kills / Vault permissions**: Check `dmesg` / Chief logs for OOM (recommend 1–2GB swap); ensure `/var/lib/anywhereai/data/vault` is `2770 anywhereai:anywhereai` and `/var/lib/anywhereai-chief` is owned by `anywhereai-chief:anywhereai`.",
         "- **User has no `~/.ssh/config` entry**: completely fine — ask for their server IP/hostname, SSH username, port (default 22), and key path (or guide them to use the native password card / Direct SSH panel).",
         "- **Server already installed, user needs a fresh code or token**: run `sudo anywhereai-code` (or `sudo anywhereai-code token --json`) over SSH instead of reinstalling.",
-        "- **Service not healthy / won't connect**: inspect read-only logs (`journalctl -u anywhereai-core -n 40` on systemd, or `tail -n 40 /var/log/anywhereai/core.log` + `/opt/anywhereai/bin/anywhereai-ctl status` on container supervisor), check `curl -fsS --noproxy '*' http://127.0.0.1:${PORT}/healthz`, check listening ports via `ss -tlnp`, and if in a container that restarted, start with `/opt/anywhereai/bin/anywhereai-ctl start`.",
-        "- **GitHub download slow/blocked**: pass `--mirror https://ghfast.top/` to `install-server.sh`.",
+        "- **Service not healthy / won't connect**: inspect read-only logs (`journalctl -u anywhereai-core -n 40` + `journalctl -u anywhereai-chief -n 40` on systemd, or `tail -n 40 /var/log/anywhereai/core.log /var/log/anywhereai/chief.log` + `/opt/anywhereai/bin/anywhereai-ctl status` on container supervisor), check `curl -fsS --noproxy '*' http://127.0.0.1:${PORT}/healthz`, check listening ports via `ss -tlnp`, and if in a container that restarted, start with `/opt/anywhereai/bin/anywhereai-ctl start`.",
+        "- **GitHub download slow/blocked / private repo 404**: pass `--mirror https://ghfast.top/` to `install-server.sh`, or download release bundle locally via `gh` and upload + install offline with `--bundle /tmp/...`.",
         "- **Port conflict or intranet port blocked**: pass `--port <allowed-port>` (never suggest `ssh -L/-D/-R` or VPN tunnels on corporate intranet hosts).",
         "",
         "## Security Rules (Strict)",
@@ -649,7 +660,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   /**
    * 首次配置引导：只读探测服务器环境（系统/架构/内存/磁盘/sudo/已有安装/防火墙/主机指纹），不改动任何远程文件。
    */
-  async function probeServer(input) {
+  async function probeServer(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
     return probeServerImpl(
       {
@@ -659,30 +670,30 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           ? { bundleUrl: input?.bundleUrl || DEFAULT_SERVER_BUNDLE_URL }
           : {}),
       },
-      { homeDir },
+      { homeDir, ...(opts?.signal ? { signal: opts.signal } : {}) },
     );
   }
-  async function diagnoseServer(input) {
+  async function diagnoseServer(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    return diagnoseServerImpl(input, { homeDir });
+    return diagnoseServerImpl(input, { homeDir, ...(opts?.signal ? { signal: opts.signal } : {}) });
   }
-  async function mintServerCode(input) {
+  async function mintServerCode(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    return mintServerCodeImpl(input, { homeDir });
+    return mintServerCodeImpl(input, { homeDir, ...(opts?.signal ? { signal: opts.signal } : {}) });
   }
-  async function runSshCommand(input) {
+  async function runSshCommand(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    return runSshCommandImpl(input, { homeDir });
+    return runSshCommandImpl(input, { homeDir, ...(opts?.signal ? { signal: opts.signal } : {}) });
   }
-  async function uploadFileToServer(input) {
+  async function uploadFileToServer(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
-    return uploadFileToServerImpl(input, { homeDir });
+    return uploadFileToServerImpl(input, { homeDir, ...(opts?.signal ? { signal: opts.signal } : {}) });
   }
   /**
    * Agent / 桌面引导安装服务器（个人版）：支持 SSH 别名、私钥文件、临时粘贴私钥、SSH 密码及 sudo -S；
    * 必须经用户显式确认（confirmed: true）后才执行远端安装，通过事件流汇报真实进度，凭证绝不落盘或入日志。
    */
-  async function provisionServer(input) {
+  async function provisionServer(input, opts = {}) {
     const homeDir = app.getPath("home") || require("node:os").homedir();
     const result = await provisionServerImpl(
       {
@@ -694,9 +705,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       },
       {
         homeDir,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
         onProgress: (evt) => {
           try {
-            onProvisionProgress?.(evt);
+            if (typeof opts?.onProgress === "function") {
+              opts.onProgress(evt);
+            } else {
+              onProvisionProgress?.(evt);
+            }
           } catch { /* ignore */ }
         },
       },
@@ -762,6 +778,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           // up to one poll interval even though the node is still connecting. Bounded so a real outage still loads.
           await Promise.race([waitOnline(manager), new Promise((resolve) => setTimeout(resolve, 4000))]).catch(() => undefined);
           void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+        }
+        if (data.model?.url && data.model?.model && data.clientToken) {
+          void getChiefModelStatus()
+            .then((st) => {
+              if (st?.ok && st.configured === false) return syncModelToServer();
+            })
+            .catch(() => undefined);
         }
       }
       if (data.clientToken) {
@@ -1011,11 +1034,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   }
   async function syncDigestGateway() {
     load();
-    const token = data.adminToken || data.clientToken;
-    if (!target || !token || !data.model?.url || !data.model?.protocol) return;
+    const base = target || data.target;
+    const token = hubAuthToken();
+    if (!base || !token || !data.model?.url || !data.model?.protocol) return;
     try {
       await request(
-        target,
+        base,
         "/api/v1/digest/settings/gateway-sync",
         {
           protocol: data.model.protocol,
@@ -1030,16 +1054,53 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       // Best-effort sync; never block desktop boot or model setup.
     }
   }
+  async function getChiefModelStatus() {
+    load();
+    const base = target || data.target;
+    const token = hubAuthToken();
+    if (!base || !token) return { ok: false, status: 0, error: "not_connected" };
+    try {
+      const r = await fetch(base + "/api/v1/server/chief-model", {
+        method: "GET",
+        headers: {
+          authorization: "Bearer " + token,
+          accept: "application/json",
+        },
+        signal: AbortSignal.timeout(8000),
+        redirect: "error",
+      });
+      const body = await r.json().catch(() => null);
+      if (r.ok && body && typeof body === "object") {
+        return { ok: true, status: r.status, ...body };
+      }
+      return {
+        ok: false,
+        status: r.status,
+        error: typeof body?.error?.code === "string" ? body.error.code : `HTTP_${r.status}`,
+        detail: typeof body?.error?.message === "string" ? body.error.message : `HTTP ${r.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: "E_NETWORK",
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
   async function syncModelToServer() {
     load();
-    const token = data.adminToken || data.clientToken;
-    if (!target || !token || !data.model?.url || !data.model?.protocol || !data.model?.model) {
+    const base = target || data.target;
+    const token = hubAuthToken();
+    if (!base || !token || !data.model?.url || !data.model?.protocol || !data.model?.model) {
       return { synced: false, reason: "not_ready" };
     }
     const wireApi = data.model.wireApi || (data.model.protocol === "anthropic" ? "anthropic-messages" : (/^https:\/\/api\.openai\.com(\/|$)/i.test(data.model.url) ? "openai-responses" : "openai-completions"));
     let chiefResult = null;
+    let syncError = null;
+    let httpStatus = 0;
     try {
-      const r = await fetch(target + "/api/v1/server/chief-model", {
+      const r = await fetch(base + "/api/v1/server/chief-model", {
         method: "PUT",
         headers: {
           authorization: "Bearer " + token,
@@ -1056,12 +1117,30 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         signal: AbortSignal.timeout(12000),
         redirect: "error",
       });
-      if (r.ok) chiefResult = await r.json().catch(() => null);
-    } catch {
-      // Older hubs without /server/chief-model still receive gateway-sync below.
+      httpStatus = r.status;
+      const body = await r.json().catch(() => null);
+      if (r.ok && body) {
+        chiefResult = body;
+      } else {
+        syncError = {
+          status: r.status,
+          code: typeof body?.error?.code === "string" ? body.error.code : `HTTP_${r.status}`,
+          message: typeof body?.error?.message === "string" ? body.error.message : `HTTP ${r.status}`,
+        };
+      }
+    } catch (err) {
+      syncError = {
+        status: 0,
+        code: "E_NETWORK",
+        message: err instanceof Error ? err.message : String(err),
+      };
     }
     await syncDigestGateway();
-    return { synced: Boolean(chiefResult), ...(chiefResult ? { chief: chiefResult } : {}) };
+    return {
+      synced: Boolean(chiefResult),
+      ...(chiefResult ? { chief: chiefResult } : {}),
+      ...(syncError ? { status: httpStatus, error: syncError.code, detail: syncError.message } : {}),
+    };
   }
   async function configureModel(i) {
     load();
@@ -1478,7 +1557,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       requestPairingCode: async (deviceName) => {
         load();
         const base = target || data.target;
-        const tok = data.adminToken || data.clientToken;
+        const tok = hubAuthToken();
         if (!base || !tok) throw new Error("E_PAIRING_REQUIRED");
         const r = await request(base, "/api/v1/pairing", { role: "device", scope: "full", ttlSeconds: 300, label: deviceName }, tok);
         if (!r || typeof r.pairingCode !== "string") throw new Error("E_PAIRING_FAILED");
@@ -1488,14 +1567,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         if (!deviceId) return;
         load();
         const base = target || data.target;
-        const tok = data.adminToken || data.clientToken;
+        const tok = hubAuthToken();
         if (!base || !tok) return;
         await request(base, `/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {}, tok).catch(() => undefined);
       },
       getRevokedDeviceIds: async () => {
         load();
         const base = target || data.target;
-        const tok = data.adminToken || data.clientToken;
+        const tok = hubAuthToken();
         if (!base || !tok) return new Set();
         try {
           const res = await request(base, "/api/v1/devices", null, tok);
@@ -1570,6 +1649,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     scanSshHosts: async () => listSshHosts(),
     configureModel,
     syncModelToServer,
+    getChiefModelStatus,
     listModels,
     getModelConfigInternal: () => { load(); return data.model ? { ...data.model } : null; },
     getManagedServer: () => { load(); return data.managedServer ? { ...data.managedServer } : null; },

@@ -623,6 +623,91 @@ export class SessionStore {
   }
 
   /**
+   * Copy displayable source events into a forked session inside the target session's lane and row lock.
+   * Any early resume events already appended to `targetId` (e.g. `commands_updated` / `mode_changed` emitted
+   * during `node.session.open`) are shifted cleanly after the copied history so `UNIQUE (session_id, seq)`
+   * never collides and chronological order is preserved.
+   */
+  async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number): Promise<void> {
+    type Row = { seq: number; agent_path: unknown; kind: string; payload: unknown; received_at: number }
+    const all = (await this.db.query<Row>(
+      `SELECT seq, agent_path, kind, payload, received_at FROM session_events
+        WHERE session_id=$1
+          AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
+        ORDER BY seq ASC`,
+      [sourceId],
+    )).rows
+    // A message-level fork cuts at the assistant message's timestamp, which is usually INSIDE a turn. Copy through
+    // the following root turn_ended too; otherwise the cloned transcript ends in streaming deltas and the new session
+    // is painted as "working" forever. This keeps the fork looking like a completed conversation.
+    let rows = all
+    if (upToAt !== undefined) {
+      const cut = all.filter((r) => r.received_at <= upToAt)
+      const last = cut.at(-1)
+      if (last === undefined) rows = []
+      else {
+        const end = all.find((r) => r.seq > last.seq && r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0)
+        rows = end ? all.filter((r) => r.seq <= end.seq) : cut
+      }
+    }
+    await this.lanes.run(targetId, async () => {
+      await this.db.tx(async (c) => {
+        const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [targetId])).rows[0]
+        if (!cur) return
+        if (rows.length === 0) {
+          await c.query(`UPDATE sessions SET parent_session_id=COALESCE(parent_session_id, $2) WHERE id=$1`, [targetId, sourceId])
+          return
+        }
+        const hasExisting = cur.last_seq > 0
+        const copyCount = rows.length
+        if (hasExisting) {
+          await c.query(`UPDATE session_events SET seq = -seq WHERE session_id=$1 AND seq > 0`, [targetId])
+        }
+        let seq = 0
+        const seqs: number[] = []
+        const aps: string[] = []
+        const kinds: string[] = []
+        const payloads: string[] = []
+        const ras: number[] = []
+        let turns = 0
+        let lastAt = 0
+        for (const r of rows) {
+          seq += 1
+          if (r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0) turns += 1
+          lastAt = Math.max(lastAt, r.received_at)
+          seqs.push(seq)
+          aps.push(JSON.stringify(r.agent_path))
+          kinds.push(r.kind)
+          payloads.push(JSON.stringify(r.payload))
+          ras.push(r.received_at)
+        }
+        await c.query(
+          `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
+           SELECT $1, u.seq, u.ap::jsonb, u.kind, u.payload::jsonb, NULL, u.ra
+             FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bigint[]) AS u(seq, ap, kind, payload, ra)`,
+          [targetId, seqs, aps, kinds, payloads, ras],
+        )
+        let finalLastSeq = copyCount
+        if (hasExisting) {
+          await c.query(`UPDATE session_events SET seq = (-seq) + $2 WHERE session_id=$1 AND seq < 0`, [targetId, copyCount])
+          const maxRow = (await c.query<{ max_seq: string | number | null }>(
+            `SELECT MAX(seq) AS max_seq FROM session_events WHERE session_id=$1`,
+            [targetId],
+          )).rows[0]
+          finalLastSeq = Math.max(copyCount, Number(maxRow?.max_seq ?? copyCount))
+        }
+        await c.query(
+          `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), turn_count=$4, turn_active=false,
+                  pending_requests='[]'::jsonb, queue='[]'::jsonb, queued_count=0, state='idle',
+                  parent_session_id=COALESCE(parent_session_id, $5)
+            WHERE id=$1`,
+          [targetId, finalLastSeq, lastAt, turns, sourceId],
+        )
+      })
+    })
+  }
+
+  /**
    * Cross-session inbox: every open approval/question, derived from durable state (bugfix-contract §3.3).
    * The source of truth is the `pending_requests` column plus the `app_request` events, so the list survives a hub restart and a device reconnect -
    * it is deliberately NOT a hub-process memory map.

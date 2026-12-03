@@ -168,7 +168,7 @@ body[data-mode="idle"] .pet-stage {
   border-radius: 999px;
   border: 2px dashed var(--pet-accent);
   background: rgba(217, 119, 87, 0.16);
-  pointer-events: auto;
+  pointer-events: none;
   -webkit-app-region: no-drag;
   z-index: 30;
   animation: dropPulse 1.05s ease-in-out infinite;

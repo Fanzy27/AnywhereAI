@@ -38,6 +38,7 @@ export const GUIDE_STEPS: Record<GuideFlowId, readonly [GuideStepSpec, GuideStep
       page: 'chat',
       selectors: [
         '.page-slot[data-page="chat"][data-active="on"] .chat-conv',
+        '.page-slot[data-page="chat"][data-active="on"] .chat-draft',
         '.page-slot[data-page="chat"][data-active="on"] .chat-no-selection',
         '.page-slot[data-page="chat"][data-active="on"] .chat',
         '[data-tour-nav="chat"]',
@@ -235,6 +236,10 @@ export function nextGuideTransition(
   return { kind: 'finish' }
 }
 
+/**
+ * Explicit opt-in trigger for the full-screen spotlight guide (`?aa-guide=1` / `#...?guide=1`).
+ * First-run entry no longer forces a blocking modal overlay — it uses the calm Today starter checklist instead.
+ */
 export function shouldAutoOpenGuide(
   prefs: { onboardingDone: boolean; guideDone?: boolean },
   search = '',
@@ -244,7 +249,14 @@ export function shouldAutoOpenGuide(
   const sp = new URLSearchParams(search)
   if (sp.get('aa-guide') === '1' || sp.has('aa-guide')) return true
   if (/[?&]guide=1(?:&|$)/.test(hash)) return true
-  return prefs.guideDone === false
+  return false
+}
+
+/** Whether Today should show the non-blocking 3-item starter checklist right after first-run setup. */
+export function shouldShowStarterChecklist(
+  prefs: { onboardingDone: boolean; guideDone?: boolean },
+): boolean {
+  return Boolean(prefs.onboardingDone && prefs.guideDone === false)
 }
 
 /* ---------------- Tiny external store so Shell / Settings / CommandPalette can open the guide ---------------- */

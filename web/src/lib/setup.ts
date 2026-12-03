@@ -114,11 +114,27 @@ export interface ManagedServerInfo {
   updatedAt?: number
 }
 export type BootstrapAgentMode = 'install-remote' | 'manage-server' | 'setup-local'
+export type BootstrapProgressStatus = 'running' | 'done' | 'error' | 'paused'
 export type BootstrapAgentEvent =
   | { sessionId: string; type: 'thinking'; active: boolean }
   | { sessionId: string; type: 'assistant_message'; text: string }
   | { sessionId: string; type: 'tool_start'; tool: string; detail?: string }
-  | { sessionId: string; type: 'tool_done'; tool: string; ok: boolean; summary?: string; error?: string }
+  | { sessionId: string; type: 'tool_done'; tool: string; ok: boolean; aborted?: boolean; summary?: string; error?: string }
+  | {
+      sessionId: string
+      type: 'progress'
+      phase?: ServerProvisionProgress['phase'] | 'done'
+      step?: number
+      totalSteps?: number
+      percent?: number
+      status?: BootstrapProgressStatus
+      messageKey?: string
+      label?: string
+      logLine?: string
+      resetLogs?: boolean
+      clear?: boolean
+    }
+  | { sessionId: string; type: 'aborted' }
   | { sessionId: string; type: 'secret_card'; requestId: string; hostLabel: string; user: string; fields: ('password' | 'sudoPassword' | 'passphrase' | 'keyPaste')[]; reason?: string }
   | { sessionId: string; type: 'confirm_card'; requestId: string; target: string; tlsSummary: string; actions: string[]; warnings?: string[] }
   | {
@@ -132,6 +148,8 @@ export type BootstrapAgentEvent =
       deepLink?: string
       tlsMode?: string
       chiefSynced?: boolean
+      chiefOnline?: boolean
+      chiefStatus?: 'online' | 'activating' | 'awaiting_model' | 'sync_failed'
       serviceManager?: 'systemd' | 'supervisor'
       containerType?: 'none' | 'docker' | 'podman' | 'wsl' | 'container'
       isIntranet?: boolean
@@ -301,11 +319,12 @@ export interface SetupBridge {
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
   scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
   configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[]; wireApi?: string }>>
-  syncModelToServer?(): Promise<SetupResult<{ synced: boolean; chief?: Record<string, unknown> }>>
+  syncModelToServer?(): Promise<SetupResult<{ synced: boolean; reason?: string; status?: number; error?: string; detail?: string; chief?: Record<string, unknown> }>>
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
   bootstrapStart?(input: { mode: BootstrapAgentMode; lang?: 'zh' | 'en'; engine?: 'api' | 'cli'; cliId?: 'claude' | 'codex' }): Promise<SetupResult<{ sessionId: string; mode: BootstrapAgentMode; engine: 'api' | 'cli' }>>
   bootstrapSend?(input: { sessionId: string; text: string }): Promise<SetupResult<{ ok: boolean }>>
+  bootstrapStop?(input: { sessionId: string }): Promise<SetupResult<{ ok: boolean; stopped?: boolean }>>
   bootstrapSubmitSecret?(input: { sessionId: string; requestId: string; secrets?: { password?: string; sudoPassword?: string; passphrase?: string; keyContent?: string }; canceled?: boolean }): Promise<SetupResult<{ ok: boolean }>>
   bootstrapConfirm?(input: { sessionId: string; requestId: string; approved: boolean }): Promise<SetupResult<{ ok: boolean }>>
   bootstrapClose?(input: { sessionId: string }): Promise<SetupResult<{ ok: boolean }>>

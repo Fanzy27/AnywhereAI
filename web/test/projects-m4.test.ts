@@ -682,7 +682,9 @@ test('Switch inside <form> renders type="button", ProjectModal doc modes switch 
   assert.ok(formStart >= 0 && formEnd > formStart)
   const formHtml = createHtml.slice(formStart, formEnd)
   const renderedButtons = formHtml.match(/<button\b[^>]*>/g) ?? []
-  assert.ok(renderedButtons.length >= 10, `expected >= 10 buttons in ProjectModal form, got ${renderedButtons.length}`)
+  assert.ok(renderedButtons.length >= 4, `expected >= 4 buttons in streamlined ProjectModal create form, got ${renderedButtons.length}`)
+  assert.match(formHtml, /class="prj-summary-card"/, 'create mode renders compact smart default summary card')
+  assert.doesNotMatch(formHtml, /class="prj-bot-box"/, 'create mode keeps Keeper customization collapsed by default')
   const submitButtons = renderedButtons.filter((b) => /\btype="submit"/.test(b))
   assert.equal(submitButtons.length, 1, 'only Save/Create button may have type="submit"')
   for (const b of renderedButtons) {

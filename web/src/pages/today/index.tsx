@@ -28,6 +28,7 @@ import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
 import { IconButton, cx } from '../../ui'
 import { HomeCardView, useHomeCtx } from './Cards'
+import { StarterChecklist } from './StarterChecklist'
 
 // ---- main page --------------------------------------------------------------
 
@@ -145,6 +146,8 @@ export default function Page({ go }: PageProps) {
           )}
         </div>
       </header>
+
+      <StarterChecklist go={go} />
 
       {docError && (
         <div className="wb-banner" role="status">

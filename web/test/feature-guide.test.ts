@@ -15,15 +15,21 @@ import {
   resetGuideStateForTest,
   selectGuideFlow,
   shouldAutoOpenGuide,
+  shouldShowStarterChecklist,
 } from '../src/features/guide/guideModel.ts'
 
-test('shouldAutoOpenGuide opens once right after first-run setup, respects guideDone, and honors explicit query triggers', () => {
+test('shouldAutoOpenGuide only opens on explicit query triggers while shouldShowStarterChecklist handles first-run Today guidance', () => {
   assert.equal(shouldAutoOpenGuide({ onboardingDone: false, guideDone: false }), false)
-  assert.equal(shouldAutoOpenGuide({ onboardingDone: true, guideDone: false }), true)
+  assert.equal(shouldAutoOpenGuide({ onboardingDone: true, guideDone: false }), false)
   assert.equal(shouldAutoOpenGuide({ onboardingDone: true, guideDone: true }), false)
   assert.equal(shouldAutoOpenGuide({ onboardingDone: true, guideDone: true }, '?aa-guide=1'), true)
   assert.equal(shouldAutoOpenGuide({ onboardingDone: true, guideDone: true }, '', '#/today?guide=1'), true)
   assert.equal(shouldAutoOpenGuide({ onboardingDone: false, guideDone: false }, '?aa-guide=1'), false)
+
+  assert.equal(shouldShowStarterChecklist({ onboardingDone: false, guideDone: false }), false)
+  assert.equal(shouldShowStarterChecklist({ onboardingDone: true, guideDone: false }), true)
+  assert.equal(shouldShowStarterChecklist({ onboardingDone: true, guideDone: true }), false)
+  assert.equal(shouldShowStarterChecklist({ onboardingDone: true }), false)
 })
 
 test('Plan 2 covers all 3 real flows with 2 steps each and deterministic flow transitions', () => {

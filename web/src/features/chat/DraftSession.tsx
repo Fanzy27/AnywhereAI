@@ -14,6 +14,7 @@ import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
@@ -68,6 +69,7 @@ export function DraftSession({
   onAgentsChanged?: () => void
 }) {
   const t = useT()
+  const liveOn = useLiveMode()
   const { devices, toast, online } = useStore()
   const device = devices.find((d) => d.id === agent.deviceId)
   const deviceOnline = online && device?.state !== 'offline' && agent.state !== 'offline'
@@ -121,7 +123,7 @@ export function DraftSession({
     initialResolved.effort,
   ])
   const persistPref = (patch: AgentPreferencePatch) => {
-    if (!agent.deviceId) return
+    if (!liveOn || !agent.deviceId) return
     const filtered: AgentPreferencePatch = {}
     if (patch.permissionMode !== undefined && !lockedProject) filtered.permissionMode = patch.permissionMode
     if (patch.modeId !== undefined && !lockedProject) filtered.modeId = patch.modeId
@@ -212,7 +214,7 @@ export function DraftSession({
   const submit = (text: string, attachments: UserAttachment[]) => {
     const body = text.trim()
     if (!body && attachments.length === 0) return
-    if (!agent.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
+    if (liveOn && !agent.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
       {
@@ -251,7 +253,7 @@ export function DraftSession({
   }, [loginNeeded, deviceOnline, catalog, cmdState])
 
   const handleRecheck = useCallback(async () => {
-    if (!agent.deviceId || rechecking) return
+    if (!liveOn || !agent.deviceId || rechecking) return
     setRechecking(true)
     try {
       const res = await recheckAgentAuth(agent.id, agent.deviceId)
@@ -267,7 +269,7 @@ export function DraftSession({
     } finally {
       setRechecking(false)
     }
-  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, onAgentsChanged, rechecking, t, toast])
+  }, [agent.deviceId, agent.id, agent.name, catalog, cmdState, liveOn, onAgentsChanged, rechecking, t, toast])
 
   const copyLoginCommand = useCallback(() => {
     const text = loginSpec.command ?? agent.loginHint
@@ -339,7 +341,7 @@ export function DraftSession({
           name={agent.name}
           agentLabel={agent.name}
           cli={cli}
-          liveUpload
+          liveUpload={liveOn}
           draft={draft}
           onDraft={setDraft}
           prefs={prefs}
@@ -397,7 +399,7 @@ export function DraftSession({
             permission: cli ? permissionLabel(permissionView({ engine, tier: mode, modeId, planMode }), t) : '',
             hint: t('cx.model.current'),
           }}
-          footerControls={agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}
+          footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}
           attachDisabled={offlineReason}
           allowNew={false}
         />

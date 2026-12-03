@@ -65,10 +65,6 @@
       {
         "from": "runtime",
         "to": "runtime"
-      },
-      {
-        "from": "../node/dist",
-        "to": "node/dist"
       }
     ],
     "mac": {

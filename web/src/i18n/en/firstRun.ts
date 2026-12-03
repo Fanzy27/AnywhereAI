@@ -162,6 +162,7 @@ export default {
   "first.personalize.readyTitle": "Set your daily digest & start",
   "first.personalize.readySub": "Connected to your existing documents. Confirm your daily digest time and jump right in.",
   "first.personalize.advanced": "Advanced options (document types & local folders)",
+  "first.personalize.moreInSettings": "Appearance, desktop pet, document types, and storage folders can be adjusted anytime in Settings.",
   "first.personalize.saveEnter": "Save & enter AnywhereAI",
   "first.daily.title": "Automatic daily digest",
   "first.daily.badge": "Core feature",

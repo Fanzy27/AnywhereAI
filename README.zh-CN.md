@@ -262,6 +262,31 @@ curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/instal
 
 装完后会输出桌面端与手机端的配对链接和连接码。打开上面下载好的桌面/手机客户端扫码或粘贴连接码即可接入；在客户端保存一次模型 API，会自动加密同步给远端 7×24 总管生效。
 
+### 更新与升级（服务端 & 客户端安装包）
+
+推荐顺序：**先更新服务端，再更新各端客户端安装包**。无论服务端还是客户端，原地覆盖升级都会**自动保留全部数据、文档库、模型配置与配对凭证，无需重新配对**。
+
+- **更新 7×24 服务端（二选一）**：
+  1. **桌面端一键让 AI 升级**：打开桌面端 **设置 → 服务器 → 让 AI 助手维护此服务器**，直接说「帮我升级服务器到最新版本」。
+  2. **服务器命令行原地升级**：在服务器上重新运行一次 `install-server.sh`（幂等升级，自动保留 `/var/lib/anywhereai/data` 数据库与文档库、`/etc/anywhereai/*.env`、TLS 证书与所有已配对设备；若原安装使用了自定义域名 / Tailscale / 内网模式，记得带上相同参数）：
+     ```bash
+     # 公网 IP HTTPS 默认部署：
+     curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
+
+     # 自有域名 / Tailscale / 国内镜像示例（按你原部署方式附加参数）：
+     curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+       | sudo bash -s -- --domain hub.example.com --email you@example.com
+     # 国内加速：curl -fsSL https://ghfast.top/https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash -s -- --mirror https://ghfast.top/
+     ```
+     升级脚本会自动切换 `/opt/anywhereai/current`、执行数据库迁移、自动修复旧版总管配对状态并强制验收 `anywhereai-core` 与 `anywhereai-chief` 均健康就绪；如从早期 `v0.1.0` 升级后总管仍在待机，在桌面端 **设置 → 服务器** 点一次 **「一键同步模型到总管」** 即可。
+- **更新客户端安装包**（前往 **[GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest)** 下载最新版直接覆盖安装，本地配置与配对信息均保留）：
+  - **macOS**：完全退出 AnywhereAI（`⌘Q`），打开新版 `.dmg` 将 `AnywhereAI.app` 拖入「应用程序」选择 **替换** 后重新打开。
+  - **Windows**：先完全退出程序（含右下角托盘图标），运行新版 `AnywhereAI-win-x64.exe` 直接覆盖安装。
+  - **Linux 桌面**：`.deb` 执行 `sudo apt install ./AnywhereAI-linux-x64.deb`；`.AppImage` 退出后直接替换原文件并 `chmod +x`。
+  - **Android**：下载新版 `AnywhereAI-android.apk` 直接覆盖安装；**iOS**：在 **TestFlight** 中点击「更新」；**Web / PWA**：随服务端自动更新，强制刷新页面即可。
+
+也可以把本仓库链接发给你的 AI Agent 直接说 **「帮我把 AnywhereAI 服务端和客户端更新到最新版本」**（详见 [安装与更新指南](docs/AGENT_INSTALL.md) 与 [自托管指南](docs/guide/getting-started.md#upgrading-anywhereai-server--clients)）。
+
 <details>
 <summary><strong>只想先看演示界面，或从源码运行？展开查看</strong></summary>
 

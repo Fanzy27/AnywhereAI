@@ -10,8 +10,9 @@
 .capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); }
 .capture-cta:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
 .side-nav { display: flex; flex-direction: column; gap: 3px; width: 100%; align-items: center; }
-.side-sep { height: 1px; width: 22px; background: var(--line); margin: 5px auto; }
+.side-sep { height: 1px; width: 20px; background: var(--line-strong); opacity: .7; margin: 5px auto; flex: none; }
 .side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); width: 100%; }
+.side-item.is-system:not(.active):not(:hover) { color: var(--text-3); }
 .app-compact .side-item { justify-content: center; padding: 0; width: 34px; height: 34px; min-height: 34px; border-radius: 8px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
 .side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }

@@ -128,7 +128,7 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
       '1. 如果我还没配好 SSH 密钥，先教我从云厂商控制台下载密钥或用 ssh-copy-id 配好免密登录，再核对主机指纹与 SSH 连通性。',
       '2. 只读检查系统（Linux x86_64/arm64、是否容器/有无 systemd、公网或内网网络环境、curl、tar、内存/磁盘、sudo 权限、是否已有旧安装和端口）。',
       '3. 在改动服务器前，先向我列出所有将进行的改动（安装/升级 /opt/anywhereai、systemd 或容器轻量守护托管、HTTPS 或内网直连端口）并等我确认；若为公司内网主机，请使用纯内网 HTTP 直连，不要使用 SSH -L 端口转发或 VPN/隧道。',
-      '4. 执行官方安装脚本（`install-server.sh --print-json`），验证 `/healthz` 连通，明确告知我最终运行模式（容器托管命令 / 内网直连说明），并把电脑与手机连接码清晰发给我（同时告诉我以后随时可用 `sudo anywhereai-code` 获取新连接码或令牌）。',
+      '4. 执行官方安装脚本（`install-server.sh --print-json`），不仅要验证 `/healthz` 连通，还**必须验证内置总管 `anywhereai-chief` 正常运行且 `/var/lib/anywhereai-chief/node/device-token.json` 与 `status.json` 就绪**（若遇到总管未出现/500/配对码过期/`203/EXEC` 等常见坑请直接排查修好），明确告知我最终运行模式（容器托管命令 / 内网直连说明），并把电脑与手机连接码清晰发给我（同时告诉我以后随时可用 `sudo anywhereai-code` 获取新连接码或令牌）。',
     ].join('\n')
   }
   return [
@@ -140,7 +140,7 @@ export function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptIn
     '1. If SSH key login is not ready yet, guide me to get a key from my cloud console or run ssh-copy-id, then verify host key fingerprint and SSH connectivity.',
     '2. Run read-only checks first (Linux x86_64/arm64, container/systemd status, public vs intranet network, curl, tar, RAM/disk, sudo access, existing install, firewall/ports).',
     '3. Before modifying the server, list every planned change (/opt/anywhereai, systemd or container lightweight supervisor, Caddy/HTTPS or direct intranet HTTP port) and wait for my confirmation. For corporate intranet hosts, use direct intranet HTTP only — never SSH -L port forwarding or VPN tunnels.',
-    '4. Run the official installer (`install-server.sh --print-json`), verify `/healthz`, clearly report the deployment mode (supervisor commands / intranet notes), and return the computer & mobile connection codes (plus note that `sudo anywhereai-code` can mint fresh codes or client tokens anytime).',
+    '4. Run the official installer (`install-server.sh --print-json`), verify BOTH `/healthz` AND that the built-in Chief (`anywhereai-chief`) is active with `/var/lib/anywhereai-chief/node/device-token.json` and a healthy `status.json` (fix any Chief startup/sync/pairing/Node-path issues before concluding), clearly report the deployment mode (supervisor commands / intranet notes), and return the computer & mobile connection codes (plus note that `sudo anywhereai-code` can mint fresh codes or client tokens anytime).',
   ].join('\n')
 }
 
@@ -167,6 +167,7 @@ export function getInstallFailureSuggestions(code: string): string[] {
     case 'E_INSTALL_DOWNLOAD':
       return ['serverSetup.fix.dl1', 'serverSetup.fix.dl2']
     case 'E_INSTALL_HEALTH':
+    case 'E_INSTALL_CHIEF_FAILED':
     case 'E_INSTALL_NO_CARD':
       return ['serverSetup.fix.health1', 'serverSetup.fix.health2']
     default:

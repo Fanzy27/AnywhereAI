@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Query as ClaudeSdkQuery, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
@@ -252,5 +254,64 @@ test('ClaudeSdkSession: clamps oversized Bash approval detail, enables allowDang
     await session2.close()
   } finally {
     await adapter.dispose()
+  }
+})
+
+test('ClaudeSdkSession.fork clones completed turn immediately while a later turn is actively running', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-sdk-fork-'))
+  const projDir = join(root, 'projects', '-work')
+  mkdirSync(projDir, { recursive: true })
+  const srcId = '55555555-5555-4555-8555-555555555555'
+  writeFileSync(
+    join(projDir, `${srcId}.jsonl`),
+    [
+      JSON.stringify({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-12-01T12:00:00.000Z', sessionId: srcId, message: { role: 'user', content: 'first prompt' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-12-01T12:00:02.000Z', sessionId: srcId, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'first reply' }] } }),
+      JSON.stringify({ type: 'user', uuid: 'u2', parentUuid: 'a1', timestamp: '2026-12-01T12:00:10.000Z', sessionId: srcId, message: { role: 'user', content: 'in-flight second prompt' } }),
+    ].join('\n') + '\n',
+  )
+
+  const fakeQueryImpl = (({ prompt }: any): ClaudeSdkQuery => {
+    void (async () => { for await (const _m of prompt) { /* hold open */ } })()
+    let closed = false
+    let waiter: ((r: IteratorResult<SDKMessage>) => void) | undefined
+    const endStream = () => {
+      closed = true
+      if (waiter) { const w = waiter; waiter = undefined; w({ value: undefined as unknown as SDKMessage, done: true }) }
+    }
+    return {
+      async next(): Promise<IteratorResult<SDKMessage>> {
+        if (closed) return { value: undefined as unknown as SDKMessage, done: true }
+        return new Promise((resolve) => { waiter = resolve })
+      },
+      async return() { endStream(); return { value: undefined, done: true } },
+      async throw(e: unknown) { endStream(); throw e },
+      [Symbol.asyncIterator]() { return this },
+      interrupt: async () => undefined,
+      setModel: async () => undefined,
+      setPermissionMode: async () => undefined,
+      close: () => endStream(),
+    } as unknown as ClaudeSdkQuery
+  }) as any
+
+  const adapter = createClaudeAdapter({ command: 'claude' }, { transport: 'sdk', queryImpl: fakeQueryImpl, claudeRoot: root })
+  try {
+    const session = await adapter.open({ sessionId: 'ses_sdk_fork_running', cwd: tmpdir(), engineRef: srcId, mode: 'full' })
+    // Start a long-running second turn that never finishes during this test
+    await session.prompt('11111111-1111-4111-8111-111111111112', 'in-flight second prompt', { kind: 'user' })
+    assert.equal(session.state(), 'running')
+
+    const t0 = Date.now()
+    const { forkRef } = await session.fork!('last_turn_end')
+    assert.ok(Date.now() - t0 < 2_000, 'mid-turn fork must complete immediately from the last completed turn')
+    assert.match(forkRef, /^[0-9a-f-]{36}$/)
+    const rows = readFileSync(join(projDir, `${forkRef}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, any>)
+    assert.equal(rows.length, 2, 'only completed turn 1 is cloned; in-flight turn 2 is excluded')
+    assert.equal(rows[0]!.sessionId, forkRef)
+    assert.equal(rows[1]!.parentUuid, rows[0]!.uuid)
+    assert.equal(session.state(), 'running', 'target session remains undisturbed')
+  } finally {
+    await adapter.dispose()
+    rmSync(root, { recursive: true, force: true })
   }
 })

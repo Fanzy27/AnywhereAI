@@ -1,5 +1,6 @@
 "use strict";
 
+const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -10,6 +11,31 @@ function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
   hash.update(fs.readFileSync(filePath));
   return hash.digest("hex");
+}
+
+function isFatMachO(filePath) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(8);
+    if (fs.readSync(fd, buf, 0, 8, 0) < 8) return false;
+    const magic = buf.readUInt32BE(0);
+    if (magic === 0xcafebabe) {
+      const nfat = buf.readUInt32BE(4);
+      return nfat >= 2 && nfat < 20;
+    }
+    if (magic === 0xbebafeca) {
+      const nfat = buf.readUInt32LE(4);
+      return nfat >= 2 && nfat < 20;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
 
 /**
@@ -98,4 +124,82 @@ function dedupeEmbeddedPgLibs(nodeModulesDir, opts = {}) {
   return { linked, savedBytes, dirsScanned };
 }
 
-module.exports = { dedupeEmbeddedPgLibs };
+/**
+ * Strips the unused architecture slice from macOS universal (x86_64 + arm64) binaries inside
+ * `@embedded-postgres/darwin-*\/native` via Apple's `lipo -thin`.
+ * Run AFTER `dedupeEmbeddedPgLibs` so symlinks are skipped and each canonical binary is thinned once.
+ */
+function thinEmbeddedPgBinaries(nodeModulesDir, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const lipoBin = opts.lipoBin ?? "lipo";
+  if (platform !== "darwin") {
+    return { thinned: 0, savedBytes: 0 };
+  }
+  const lipoArch = arch === "arm64" ? "arm64" : arch === "x64" ? "x86_64" : null;
+  if (!lipoArch) return { thinned: 0, savedBytes: 0 };
+
+  const pgScopeDir = path.join(nodeModulesDir, "@embedded-postgres");
+  if (!fs.existsSync(pgScopeDir)) {
+    return { thinned: 0, savedBytes: 0 };
+  }
+
+  let thinned = 0;
+  let savedBytes = 0;
+
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile() && st.size > 4096 && isFatMachO(full)) {
+        const tmp = `${full}.aa-thin`;
+        try {
+          execFileSync(lipoBin, ["-thin", lipoArch, full, "-output", tmp], {
+            stdio: ["ignore", "ignore", "pipe"],
+          });
+          const newSize = fs.statSync(tmp).size;
+          if (newSize > 0 && newSize < st.size) {
+            fs.chmodSync(tmp, st.mode & 0o777);
+            fs.renameSync(tmp, full);
+            thinned++;
+            savedBytes += st.size - newSize;
+          } else {
+            fs.rmSync(tmp, { force: true });
+          }
+        } catch {
+          try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        }
+      }
+    }
+  };
+
+  let pkgEntries;
+  try {
+    pkgEntries = fs.readdirSync(pgScopeDir);
+  } catch {
+    return { thinned: 0, savedBytes: 0 };
+  }
+  for (const pkgName of pkgEntries) {
+    if (!pkgName.startsWith("darwin-")) continue;
+    const nativeDir = path.join(pgScopeDir, pkgName, "native");
+    if (fs.existsSync(nativeDir)) walk(nativeDir);
+  }
+
+  return { thinned, savedBytes };
+}
+
+module.exports = { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries, isFatMachO };

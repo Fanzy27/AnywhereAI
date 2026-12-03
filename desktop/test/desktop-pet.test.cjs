@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url')
 
 const {
   resolvePetDock,
+  resolvePetAlwaysOnTopLevel,
   computePetWindowBounds,
   isCursorInPetZone,
   normalizePetConfig,
@@ -19,6 +20,7 @@ const {
   extractPathsFromUriList,
   readLocalFilesSafe,
   readClipboardAttachments,
+  createDesktopPetManager,
 } = require('../src/desktop-pet.cjs')
 const { renderMarkdown, renderInline, safeExternalUrl } = require('../src/pet/pet-markdown.js')
 
@@ -287,6 +289,151 @@ test('file URI decoding, macOS plist parsing, readLocalFilesSafe, and Electron 4
     const textClipRes = await readClipboardAttachments({ clipboard: textClip })
     assert.equal(textClipRes.files.length, 0)
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('resolvePetAlwaysOnTopLevel uses floating on macOS (below kCGDraggingWindowLevel) and screen-saver elsewhere', () => {
+  assert.equal(resolvePetAlwaysOnTopLevel('darwin'), 'floating')
+  assert.equal(resolvePetAlwaysOnTopLevel('win32'), 'screen-saver')
+  assert.equal(resolvePetAlwaysOnTopLevel('linux'), 'screen-saver')
+})
+
+test('createDesktopPetManager uses standard focusable window (not NSPanel), floating level on macOS, and reliably collapses panel on blur', async () => {
+  const { EventEmitter } = require('node:events')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aa-pet-mgr-'))
+  const sampleFile = path.join(tmpDir, 'drop-note.txt')
+  fs.writeFileSync(sampleFile, 'dropped content', 'utf8')
+
+  const createdWindows = []
+  class MockBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super()
+      this.opts = opts
+      this.destroyed = false
+      this.visible = false
+      this.focused = false
+      this.bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height }
+      this.alwaysOnTopCalls = []
+      this.workspaceCalls = []
+      this.ignoreMouseCalls = []
+      this.focusCalls = 0
+      this.showCalls = 0
+      this.webFocusCalls = 0
+      this.sent = []
+      this.bgThrottling = null
+      const self = this
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: { id: 1 },
+        setWindowOpenHandler: () => {},
+        setBackgroundThrottling: (v) => { self.bgThrottling = v },
+        send: (ch, payload) => { self.sent.push({ ch, payload }) },
+        focus: () => { self.webFocusCalls++ },
+      })
+      createdWindows.push(this)
+    }
+    isDestroyed() { return this.destroyed }
+    isMinimized() { return false }
+    isVisible() { return this.visible }
+    isFocused() { return this.focused }
+    setBounds(b) { this.bounds = { ...b } }
+    setFocusable() {}
+    setAlwaysOnTop(flag, level, rel) { this.alwaysOnTopCalls.push({ flag, level, rel }) }
+    setVisibleOnAllWorkspaces(flag, opts) { this.workspaceCalls.push({ flag, opts }) }
+    setIgnoreMouseEvents(ignore, opts) { this.ignoreMouseCalls.push({ ignore, opts }) }
+    showInactive() { this.visible = true }
+    show() { this.visible = true; this.showCalls++ }
+    focus() { this.focused = true; this.focusCalls++; this.emit('focus') }
+    loadFile() {}
+    destroy() { this.destroyed = true; this.emit('closed') }
+  }
+
+  const ipcOnHandlers = new Map()
+  const ipcHandleHandlers = new Map()
+  const ipcMain = {
+    on: (ch, fn) => ipcOnHandlers.set(ch, fn),
+    handle: (ch, fn) => ipcHandleHandlers.set(ch, fn),
+    removeListener: () => {},
+  }
+  const screen = Object.assign(new EventEmitter(), {
+    getPrimaryDisplay: () => ({ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }),
+    getAllDisplays: () => [{ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }],
+    getDisplayNearestPoint: () => ({ id: 1, workArea: WA, bounds: WA, scaleFactor: 2 }),
+    getCursorScreenPoint: () => ({ x: 500, y: 500 }),
+  })
+  const app = {
+    isReady: () => true,
+    getPath: () => tmpDir,
+  }
+
+  const mgr = createDesktopPetManager({
+    app,
+    BrowserWindow: MockBrowserWindow,
+    screen,
+    ipcMain,
+    trusted: () => {},
+    getMainWindow: () => null,
+    showWindow: () => {},
+    capture: () => {},
+    onConfigChange: () => {},
+  })
+
+  try {
+    mgr.configure({ enabled: true })
+    assert.equal(createdWindows.length, 1)
+    const petWin = createdWindows[0]
+    const petEvent = { sender: petWin.webContents, senderFrame: petWin.webContents.mainFrame }
+
+    // 1. Standard focusable frameless window (NO type: 'panel') & floating level on macOS for Finder drops
+    assert.equal(petWin.opts.type, undefined, 'must not use non-activating NSPanel type on macOS')
+    assert.equal(petWin.opts.focusable, true)
+    assert.equal(petWin.opts.enableLargerThanScreen, true)
+    assert.equal(petWin.opts.webPreferences.navigateOnDragDrop, false)
+    assert.equal(petWin.bgThrottling, false)
+    assert.equal(petWin.alwaysOnTopCalls[0].level, resolvePetAlwaysOnTopLevel(process.platform))
+    if (process.platform === 'darwin') {
+      assert.equal(petWin.alwaysOnTopCalls[0].level, 'floating')
+      assert.equal(petWin.workspaceCalls.length, 1, 'setVisibleOnAllWorkspaces called once at creation')
+    }
+
+    // 2. Opening panel focuses the window (show + focus + webContents.focus)
+    ipcOnHandlers.get('aa:pet-win:mode')(petEvent, { mode: 'panel', focus: true })
+    assert.equal(petWin.showCalls >= 1, true)
+    assert.equal(petWin.focusCalls >= 1, true)
+    assert.equal(petWin.webFocusCalls >= 1, true)
+    assert.equal(petWin.sent.at(-1).payload.viewMode, 'panel')
+
+    // 3. Even if blur happens DURING the brief 150ms post-open grace window, deferred recheck still collapses panel!
+    petWin.focused = false
+    petWin.emit('blur')
+    await new Promise((r) => setTimeout(r, 220))
+    assert.equal(petWin.sent.at(-1).payload.viewMode, 'idle', 'fast outside-click blur collapses after grace')
+
+    // 4. Blur after grace collapses immediately (0ms)
+    ipcOnHandlers.get('aa:pet-win:mode')(petEvent, { mode: 'panel', focus: true })
+    assert.equal(petWin.sent.at(-1).payload.viewMode, 'panel')
+    await new Promise((r) => setTimeout(r, 180))
+    petWin.focused = false
+    petWin.emit('blur')
+    assert.equal(petWin.sent.at(-1).payload.viewMode, 'idle', 'outside-click blur collapses panel immediately')
+
+    // 5. Pinned / pending-attachment panel (`keepPanelOpen = true`) stays open on blur
+    ipcOnHandlers.get('aa:pet-win:keep-open')(petEvent, true)
+    ipcOnHandlers.get('aa:pet-win:mode')(petEvent, { mode: 'panel', focus: true })
+    await new Promise((r) => setTimeout(r, 180))
+    petWin.focused = false
+    petWin.emit('blur')
+    assert.equal(petWin.sent.at(-1).payload.viewMode, 'panel', 'pinned panel stays open on blur')
+    ipcOnHandlers.get('aa:pet-win:keep-open')(petEvent, false)
+
+    // 6. Dropped file IPC reads local file cleanly
+    const dropRes = await ipcHandleHandlers.get('aa:pet-win:read-dropped-files')(petEvent, { paths: [sampleFile] })
+    assert.equal(dropRes.ok, true)
+    assert.equal(dropRes.files.length, 1)
+    assert.equal(dropRes.files[0].name, 'drop-note.txt')
+    assert.equal(Buffer.from(dropRes.files[0].dataBase64, 'base64').toString('utf8'), 'dropped content')
+  } finally {
+    mgr.shutdown()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

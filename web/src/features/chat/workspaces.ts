@@ -173,6 +173,50 @@ export function draftProjectOf(param: string | undefined): string | undefined {
   return pid.length > 0 ? pid : undefined
 }
 
+export interface DraftCandidateAgent {
+  readonly id: string
+  readonly kind: string
+  readonly deviceId?: string | null
+  readonly state?: string
+}
+
+/**
+ * Fallback agent to display the unsaved "Start a new session" (`DraftSession`) screen for when no
+ * active session or explicit `new~<agent>` route is matched:
+ *  - Explicit `#/chat/<agentId>` (from Console, archive, deep-link, or browser Back) for a non-Bot
+ *    agent with no sessions -> show that agent's draft composer immediately (never a dead-end empty screen).
+ *  - Bare desktop `#/chat` when zero sessions exist across all agents -> pick the first available
+ *    non-Bot agent (preferring non-offline) so the user lands directly on an interactive composer.
+ *  - Never overrides an active session, explicit `new~` draft, loading state, bare mobile root,
+ *    single-session Bot, or unattached live agent lacking a `deviceId`.
+ */
+export function resolveImplicitDraftAgent<T extends DraftCandidateAgent>(opts: {
+  param?: string
+  hasSelected: boolean
+  hasExplicitDraft: boolean
+  loading: boolean
+  phone: boolean
+  liveOn: boolean
+  agents: readonly T[]
+  sidebarAgents?: readonly T[]
+}): T | undefined {
+  const { param, hasSelected, hasExplicitDraft, loading, phone, liveOn, agents, sidebarAgents } = opts
+  if (hasSelected || hasExplicitDraft || loading) return undefined
+  const isDraftEligible = (agent: T): boolean =>
+    agent.kind !== 'super' && agent.kind !== 'server-bot' && (!liveOn || Boolean(agent.deviceId))
+
+  if (param) {
+    const matched = agents.find((agent) => agent.id === param)
+    return matched && isDraftEligible(matched) ? matched : undefined
+  }
+  if (phone) return undefined
+  const pool = sidebarAgents && sidebarAgents.length > 0 ? sidebarAgents : agents
+  return (
+    pool.find((agent) => isDraftEligible(agent) && agent.state !== 'offline')
+    ?? pool.find((agent) => isDraftEligible(agent))
+  )
+}
+
 /** Route prefix for mobile Level 2 pushed Project Detail: `#/chat/prj~<projectId>`. */
 export const PROJECT_PARAM_PREFIX = 'prj~'
 export function projectParamOf(projectId: string): string {

@@ -262,11 +262,17 @@ export interface AdapterSession {
   /** Release the process / thread. A later `open` with the engine ref resumes. */
   close(): Promise<void>
   /** Native fork of this session's engine conversation (a NEW engine session id); absent = the runtime cannot fork. */
-  fork?(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }>
+  fork?(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }>
   /** List slash commands, skills, and modes available in this live session. */
   listCommands?(): Promise<CommandListResult>
   /** Execute a slash command or skill inside this live session. */
   executeCommand?(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult>
+}
+
+/** Optional parameters for native session fork. */
+export interface ForkOptions {
+  /** Optional epoch ms cutoff for message-level fork (slice transcript after the enclosing completed turn). */
+  upToAt?: number | undefined
 }
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */

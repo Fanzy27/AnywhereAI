@@ -393,6 +393,7 @@ ipcMain.handle('aa:setup:pickSshKeyFile', async (e) => {
 for (const [ipcName, fn] of [
   ['bootstrapStart', (input) => bootstrapAgent.start(input)],
   ['bootstrapSend', (input) => bootstrapAgent.send(input)],
+  ['bootstrapStop', (input) => bootstrapAgent.stop(input)],
   ['bootstrapSubmitSecret', (input) => bootstrapAgent.submitSecret(input)],
   ['bootstrapConfirm', (input) => bootstrapAgent.submitConfirm(input)],
   ['bootstrapClose', (input) => bootstrapAgent.close(input)],

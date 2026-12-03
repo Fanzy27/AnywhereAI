@@ -101,7 +101,7 @@ async function resolveSshTargetHost(cfg, hooks = {}) {
         "-G",
         cfg.sshAlias,
       ];
-      const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000 });
+      const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000, signal: hooks.signal });
       if (resolved.code === 0) {
         const lines = resolved.stdout.split(/\r?\n/);
         for (const line of lines) {
@@ -114,7 +114,8 @@ async function resolveSshTargetHost(cfg, hooks = {}) {
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (hooks.signal?.aborted || err?.code === "E_ABORTED") throw err;
       /* fallback to alias */
     }
   }
@@ -197,6 +198,15 @@ function makeError(code, extra = {}) {
   err.code = code;
   Object.assign(err, extra);
   return err;
+}
+
+function throwIfAborted(signal, phase) {
+  if (signal?.aborted) {
+    throw makeError("E_ABORTED", {
+      ...(phase ? { phase } : {}),
+      detail: "Operation aborted by user",
+    });
+  }
 }
 
 function scrubSecrets(text, secrets = []) {
@@ -636,14 +646,20 @@ function runCommand(bin, args, opts = {}) {
     timeoutMs = 30_000,
     detached = false,
     secrets = [],
+    signal = null,
     onStdoutLine,
     onStderrLine,
   } = opts;
 
+  if (signal?.aborted) {
+    return Promise.reject(makeError("E_ABORTED", { detail: "Operation aborted by user" }));
+  }
+
   return new Promise((resolve, reject) => {
+    const useProcessGroup = Boolean(detached) || process.platform !== "win32";
     const child = spawn(bin, args, {
       env,
-      detached,
+      detached: useProcessGroup,
       stdio: [stdinData !== null ? "pipe" : "ignore", "pipe", "pipe"],
     });
 
@@ -652,10 +668,11 @@ function runCommand(bin, args, opts = {}) {
     let outBuf = "";
     let errBuf = "";
     let settled = false;
+    let killFallbackTimer = null;
 
     const killChild = () => {
       try {
-        if (detached && child.pid) process.kill(-child.pid, "SIGTERM");
+        if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGTERM");
         else child.kill("SIGTERM");
       } catch {
         try {
@@ -664,11 +681,47 @@ function runCommand(bin, args, opts = {}) {
           /* ignore */
         }
       }
+      killFallbackTimer = setTimeout(() => {
+        try {
+          if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }, 1200);
+      killFallbackTimer.unref?.();
     };
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (signal) {
+        try {
+          signal.removeEventListener("abort", onAbort);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      killChild();
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      reject(makeError("E_ABORTED", { detail: "Operation aborted by user" }));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanupListeners();
       killChild();
       reject(
         makeError("E_SSH_TIMEOUT", {
@@ -706,9 +759,10 @@ function runCommand(bin, args, opts = {}) {
     });
 
     child.on("error", (err) => {
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       reject(
         makeError(err?.code === "ENOENT" ? "E_SSH_BIN_MISSING" : "E_SSH_FAILED", {
           detail: scrubSecrets(err?.message || "spawn error", secrets),
@@ -717,9 +771,10 @@ function runCommand(bin, args, opts = {}) {
     });
 
     child.on("close", (code) => {
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       if (outBuf && onStdoutLine) onStdoutLine(scrubSecrets(outBuf, secrets));
       if (errBuf && onStderrLine) onStderrLine(scrubSecrets(errBuf, secrets));
       resolve({
@@ -777,6 +832,7 @@ function classifySshError(stderr, stdout = "", fallbackCode = "E_SSH_FAILED") {
 }
 
 async function checkHostKeyFingerprint(cfg, hooks = {}) {
+  throwIfAborted(hooks.signal, "ssh");
   const sshBin = hooks.sshBin || "ssh";
   const keyscanBin = hooks.keyscanBin || "ssh-keyscan";
   const keygenBin = hooks.keygenBin || "ssh-keygen";
@@ -791,7 +847,7 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
         "-G",
         cfg.sshAlias,
       ];
-      const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000 });
+      const resolved = await runCommand(sshBin, gArgs, { timeoutMs: 5000, signal: hooks.signal });
       if (resolved.code === 0) {
         const lines = resolved.stdout.split(/\r?\n/);
         let viaProxy = false;
@@ -808,7 +864,8 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
           return { status: "unknown", host: scanHost || cfg.sshAlias, port: scanPort, viaProxy: true };
         }
       }
-    } catch {
+    } catch (err) {
+      if (hooks.signal?.aborted || err?.code === "E_ABORTED") throw err;
       return { status: "unknown", host: cfg.sshAlias, port: scanPort };
     }
   }
@@ -822,6 +879,7 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
   try {
     const known = await runCommand(keygenBin, ["-F", lookupHost, "-l"], {
       timeoutMs: 5000,
+      signal: hooks.signal,
     });
     if (known.code === 0 && known.stdout.trim()) {
       knownFingerprints = known.stdout
@@ -829,7 +887,8 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
         .map((l) => l.match(/SHA256:[A-Za-z0-9+/=]+/)?.[0])
         .filter(Boolean);
     }
-  } catch {
+  } catch (err) {
+    if (hooks.signal?.aborted || err?.code === "E_ABORTED") throw err;
     /* known_hosts missing or ssh-keygen unavailable */
   }
 
@@ -837,7 +896,7 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
     const scanned = await runCommand(
       keyscanBin,
       ["-T", "5", "-p", String(scanPort), scanHost],
-      { timeoutMs: 8000 },
+      { timeoutMs: 8000, signal: hooks.signal },
     );
     const keyLines = scanned.stdout
       .split(/\r?\n/)
@@ -853,6 +912,7 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
     const fpRes = await runCommand(keygenBin, ["-lf", "-"], {
       stdinData: keyLines.join("\n") + "\n",
       timeoutMs: 5000,
+      signal: hooks.signal,
     });
     const scannedLines = fpRes.stdout
       .split(/\r?\n/)
@@ -885,7 +945,8 @@ async function checkHostKeyFingerprint(cfg, hooks = {}) {
       fingerprint: primaryFp || undefined,
       keyType,
     };
-  } catch {
+  } catch (err) {
+    if (hooks.signal?.aborted || err?.code === "E_ABORTED") throw err;
     return {
       status: knownFingerprints.length > 0 ? "known" : "unknown",
       host: scanHost,
@@ -1019,6 +1080,7 @@ function buildPlannedActions(info, cfg) {
  * Read-only server preflight probe. Never modifies remote state.
  */
 async function probeServer(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "ssh");
   const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
   const sshBin = hooks.sshBin || "ssh";
   const hostKey = await checkHostKeyFingerprint(cfg, hooks);
@@ -1043,6 +1105,7 @@ async function probeServer(input, hooks = {}) {
         detached: ctx.detached,
         timeoutMs: hooks.probeTimeoutMs || 30_000,
         secrets: cfg.secrets,
+        signal: hooks.signal,
       },
     );
     if (res.code !== 0) {
@@ -1078,6 +1141,7 @@ async function probeServer(input, hooks = {}) {
             stdinData: cfg.sudoPassword + "\n",
             timeoutMs: 15_000,
             secrets: cfg.secrets,
+            signal: hooks.signal,
           },
         );
         sudoMode = sudoCheck.code === 0 ? "password_verified" : "password_invalid";
@@ -1197,13 +1261,18 @@ async function probeServer(input, hooks = {}) {
   }
 }
 
-async function verifyRemoteHealth(url, fetchImpl = globalThis.fetch) {
+async function verifyRemoteHealth(url, fetchImpl = globalThis.fetch, signal = null) {
+  throwIfAborted(signal, "verify");
   const started = Date.now();
   const checkedUrl = String(url || "").replace(/\/$/, "") + "/healthz";
   try {
+    const timeoutSig = AbortSignal.timeout(8000);
+    const combinedSig = signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([timeoutSig, signal])
+      : signal || timeoutSig;
     const res = await fetchImpl(checkedUrl, {
       method: "GET",
-      signal: AbortSignal.timeout(8000),
+      signal: combinedSig,
       redirect: "error",
     });
     if (res.ok) {
@@ -1222,6 +1291,9 @@ async function verifyRemoteHealth(url, fetchImpl = globalThis.fetch) {
       reason: "E_HEALTH_NON_200",
     };
   } catch (err) {
+    if (signal?.aborted || err?.code === "E_ABORTED") {
+      throw makeError("E_ABORTED", { phase: "verify", detail: "Operation aborted by user" });
+    }
     return {
       reachable: false,
       remoteHealthy: true,
@@ -1317,6 +1389,7 @@ function detectPhaseFromLine(line, currentPhase) {
  * post-install connectivity verification.
  */
 async function provisionServer(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "ssh");
   const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
   if (!cfg.confirmed) {
     throw makeError("E_CONFIRMATION_REQUIRED", {
@@ -1329,6 +1402,7 @@ async function provisionServer(input, hooks = {}) {
   const sshBin = hooks.sshBin || "ssh";
   let currentPhase = "ssh";
   const emit = (phase, step, percent, messageKey, logLine) => {
+    if (hooks.signal?.aborted) return;
     currentPhase = phase;
     try {
       onProgress({
@@ -1347,6 +1421,7 @@ async function provisionServer(input, hooks = {}) {
   emit("ssh", 1, 10, "setup.agentSetup.progressSsh");
 
   const resolvedTarget = await resolveSshTargetHost(cfg, hooks);
+  throwIfAborted(hooks.signal, "ssh");
   const targetIpPromise = resolveHostIpv4(resolvedTarget.targetHost, hooks);
 
   const ctx = createEphemeralSshContext(cfg);
@@ -1367,6 +1442,7 @@ async function provisionServer(input, hooks = {}) {
         detached: ctx.detached,
         timeoutMs: hooks.checkTimeoutMs || 45_000,
         secrets: cfg.secrets,
+        signal: hooks.signal,
       },
     );
     if (who.code !== 0) {
@@ -1411,6 +1487,7 @@ async function provisionServer(input, hooks = {}) {
           stdinData: cfg.sudoPassword + "\n",
           timeoutMs: 20_000,
           secrets: cfg.secrets,
+          signal: hooks.signal,
         },
       );
       if (verifySudo.code !== 0) {
@@ -1428,6 +1505,7 @@ async function provisionServer(input, hooks = {}) {
       });
     }
 
+    throwIfAborted(hooks.signal, "download");
     emit("download", 2, 25, "setup.agentSetup.progressDownload");
 
     const cmd = buildInstallCommand(cfg, useSudo, useSudoStdin, hooks, {
@@ -1440,6 +1518,7 @@ async function provisionServer(input, hooks = {}) {
       stdinData: useSudoStdin ? cfg.sudoPassword + "\n" : null,
       timeoutMs: hooks.installTimeoutMs || 30 * 60_000,
       secrets: cfg.secrets,
+      signal: hooks.signal,
       onStdoutLine: (line) => {
         if (!line.trim()) return;
         const next = detectPhaseFromLine(line, currentPhase);
@@ -1556,7 +1635,7 @@ async function provisionServer(input, hooks = {}) {
     }
 
     emit("verify", 5, 95, "setup.agentSetup.progressVerify");
-    const healthCheck = await verifyRemoteHealth(card.url, hooks.fetch);
+    const healthCheck = await verifyRemoteHealth(card.url, hooks.fetch, hooks.signal);
     const isPlainHttpRemote =
       card.url.startsWith("http://") &&
       !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(card.url);
@@ -1572,6 +1651,13 @@ async function provisionServer(input, hooks = {}) {
       }
     }
 
+    if (card.chiefInstalled === false || card.chiefStatus === "error") {
+      throw makeError("E_INSTALL_CHIEF_FAILED", {
+        phase: "verify",
+        detail: "Server Core started, but Chief (Super Agent) failed to install or start cleanly. Inspect anywhereai-chief logs and re-run installer.",
+      });
+    }
+
     const notices = [...noticeSet];
     emit("verify", 5, 100, "setup.agentSetup.progressDone");
     return {
@@ -1583,6 +1669,7 @@ async function provisionServer(input, hooks = {}) {
       ...(typeof card.tlsMode === "string" && card.tlsMode ? { tlsMode: card.tlsMode } : {}),
       ...(typeof card.tlsWarning === "string" && card.tlsWarning ? { tlsWarning: card.tlsWarning } : {}),
       ...(typeof card.chiefInstalled === "boolean" ? { chiefInstalled: card.chiefInstalled } : {}),
+      ...(typeof card.chiefStatus === "string" && card.chiefStatus ? { chiefStatus: card.chiefStatus } : {}),
       serviceManager,
       containerType,
       isIntranet,
@@ -1641,6 +1728,18 @@ const DIAGNOSE_SCRIPT = [
   "fi;",
   "H_OUT=$(curl -fsS --max-time 4 --noproxy \"*\" \"http://127.0.0.1:${AA_PORT_VAL}/healthz\" 2>&1 && echo \"|OK\" || echo \"|FAIL\");",
   "echo AA_LOCAL_HEALTH=$(printf \"%s\" \"$H_OUT\" | tr \"\\r\\n\" \"  \" | cut -c1-160);",
+  "CHIEF_ENV_OK=$(RUN_PRIV test -f /etc/anywhereai/chief.env && echo 1 || echo 0);",
+  "CHIEF_TOK_OK=$(RUN_PRIV test -s /var/lib/anywhereai-chief/node/device-token.json && echo 1 || echo 0);",
+  "CHIEF_STALE_PAIR=$([ \"$CHIEF_TOK_OK\" = 0 ] && RUN_PRIV grep -q \"^AA_PAIR_CODE=\" /etc/anywhereai/chief.env 2>/dev/null && echo 1 || echo 0);",
+  "echo AA_CHIEF_ENV_EXISTS=$CHIEF_ENV_OK;",
+  "echo AA_CHIEF_HAS_DEVICE_TOKEN=$CHIEF_TOK_OK;",
+  "echo AA_CHIEF_STALE_PAIR_CODE=$CHIEF_STALE_PAIR;",
+  "CHIEF_EXEC=$(RUN_PRIV sed -n \"s/^ExecStart=//p\" /etc/systemd/system/anywhereai-chief.service 2>/dev/null | head -1 | awk \"{print \\$1}\" || true);",
+  "echo AA_CHIEF_NODE_BIN=$CHIEF_EXEC;",
+  "CHIEF_ST_LINE=$(RUN_PRIV cat /var/lib/anywhereai-chief/node/status.json 2>/dev/null | tr \"\\r\\n\" \"  \" | cut -c1-240 || true);",
+  "echo AA_CHIEF_STATUS_JSON=$CHIEF_ST_LINE;",
+  "ADMIN_TOK=$(RUN_PRIV sed -n \"s/^AA_ADMIN_TOKEN=//p\" /etc/anywhereai/core.env 2>/dev/null | head -1 || true);",
+  "if [ -n \"$ADMIN_TOK\" ]; then CM_RESP=$(curl -sS --max-time 4 --noproxy \"*\" -w \"\\n%{http_code}\" -H \"authorization: Bearer $ADMIN_TOK\" \"http://127.0.0.1:${AA_PORT_VAL}/api/v1/server/chief-model\" 2>/dev/null || true); CM_CODE=$(printf \"%s\" \"$CM_RESP\" | tail -n 1); CM_BODY=$(printf \"%s\" \"$CM_RESP\" | sed \"\\$d\" | tr \"\\r\\n\" \"  \" | cut -c1-220); echo \"AA_CHIEF_MODEL_API=http=${CM_CODE} body=${CM_BODY}\"; fi;",
   "GH_OK=$(curl -fsSI --max-time 5 https://github.com >/dev/null 2>&1 && echo 1 || echo 0);",
   "echo AA_GITHUB_OK=$GH_OK;",
   "echo \"---AA_PORTS_START---\";",
@@ -1650,7 +1749,7 @@ const DIAGNOSE_SCRIPT = [
   "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u anywhereai-core -n 40 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 40 /var/log/anywhereai/core.log 2>/dev/null || true; fi;",
   "echo \"---AA_CORE_LOGS_END---\";",
   "echo \"---AA_CHIEF_LOGS_START---\";",
-  "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u anywhereai-chief -n 25 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 25 /var/log/anywhereai/chief.log 2>/dev/null || true; fi;",
+  "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u anywhereai-chief -n 40 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 40 /var/log/anywhereai/chief.log 2>/dev/null || true; fi;",
   "echo \"---AA_CHIEF_LOGS_END---\";",
   "echo \"---AA_CADDY_LOGS_START---\";",
   "if [ \"$SM\" = systemd ]; then RUN_PRIV journalctl -u caddy -n 20 --no-pager 2>/dev/null || true; else RUN_PRIV tail -n 20 /var/log/anywhereai/caddy.log 2>/dev/null || true; fi;",
@@ -1673,6 +1772,7 @@ function extractSection(text, startMarker, endMarker) {
  * Never reads or returns secrets (AA_ADMIN_TOKEN, tokens, keys, passwords).
  */
 async function diagnoseServer(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "diagnose");
   const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
   const sshBin = hooks.sshBin || "ssh";
   const ctx = createEphemeralSshContext(cfg);
@@ -1682,6 +1782,7 @@ async function diagnoseServer(input, hooks = {}) {
       detached: ctx.detached,
       timeoutMs: hooks.diagnoseTimeoutMs || 35_000,
       secrets: cfg.secrets,
+      signal: hooks.signal,
     });
     if (res.code !== 0 && !res.stdout.includes("AA_SERVICE_MANAGER=")) {
       const errCode = classifySshError(res.stderr, res.stdout, "E_SSH_FAILED");
@@ -1697,6 +1798,15 @@ async function diagnoseServer(input, hooks = {}) {
     const listenPort = Number(kv.AA_ENV_PORT || "8787") || 8787;
     const localHealthRaw = kv.AA_LOCAL_HEALTH || "";
     const localHealthy = localHealthRaw.endsWith("|OK");
+    let chiefStatusParsed = null;
+    if (kv.AA_CHIEF_STATUS_JSON) {
+      try { chiefStatusParsed = JSON.parse(kv.AA_CHIEF_STATUS_JSON); } catch {}
+    }
+    const chiefNodeBin = kv.AA_CHIEF_NODE_BIN || null;
+    const chiefNodeInHome = Boolean(chiefNodeBin && /^\/(root|home)\//.test(chiefNodeBin));
+    const chiefModelApiRaw = kv.AA_CHIEF_MODEL_API || "";
+    const chiefModelHttpMatch = chiefModelApiRaw.match(/^http=(\d+)/);
+    const chiefModelHttp = chiefModelHttpMatch ? Number(chiefModelHttpMatch[1]) : null;
     return {
       ok: true,
       target: cfg.target,
@@ -1719,6 +1829,17 @@ async function diagnoseServer(input, hooks = {}) {
         chief: kv.AA_CHIEF_STATUS || "unknown",
         caddy: kv.AA_CADDY_STATUS || "unknown",
       },
+      chief: {
+        envExists: kv.AA_CHIEF_ENV_EXISTS === "1",
+        hasDeviceToken: kv.AA_CHIEF_HAS_DEVICE_TOKEN === "1",
+        hasStalePairCode: kv.AA_CHIEF_STALE_PAIR_CODE === "1",
+        nodeBin: chiefNodeBin,
+        nodeBinBlockedByProtectHome: chiefNodeInHome,
+        runtimeState: chiefStatusParsed?.state || null,
+        runtimeError: chiefStatusParsed?.error || null,
+        modelApiHttpStatus: chiefModelHttp,
+        modelApiRaw: chiefModelApiRaw || null,
+      },
       localHealth: {
         ok: localHealthy,
         summary: localHealthRaw.replace(/\|(OK|FAIL)$/, "").trim(),
@@ -1727,7 +1848,7 @@ async function diagnoseServer(input, hooks = {}) {
       listeningPorts: extractSection(cleanOut, "---AA_PORTS_START---", "---AA_PORTS_END---").slice(0, 1500),
       logs: {
         core: extractSection(cleanOut, "---AA_CORE_LOGS_START---", "---AA_CORE_LOGS_END---").slice(-3000),
-        chief: extractSection(cleanOut, "---AA_CHIEF_LOGS_START---", "---AA_CHIEF_LOGS_END---").slice(-2000),
+        chief: extractSection(cleanOut, "---AA_CHIEF_LOGS_START---", "---AA_CHIEF_LOGS_END---").slice(-3000),
         caddy: extractSection(cleanOut, "---AA_CADDY_LOGS_START---", "---AA_CADDY_LOGS_END---").slice(-1500),
       },
     };
@@ -1746,6 +1867,7 @@ function shellQuote(s) {
  * for servers installed before `anywhereai-code` existed). Never returns `AA_ADMIN_TOKEN`.
  */
 async function mintServerCode(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "mint");
   const cfg = validateServerInput(input, hooks.homeDir || os.homedir());
   const mode = ["both", "desktop", "mobile", "token"].includes(input?.mode) ? input.mode : "both";
   const ttlSeconds = Number.isInteger(Number(input?.ttlSeconds))
@@ -1762,7 +1884,7 @@ async function mintServerCode(input, hooks = {}) {
     const who = await runCommand(
       sshBin,
       [...ctx.sshArgs, cfg.target, "sh -c 'echo UID=$(id -u); echo SUDO_NP=$(sudo -n true >/dev/null 2>&1 && echo 1 || echo 0)'"],
-      { env: ctx.env, detached: ctx.detached, timeoutMs: 25_000, secrets: cfg.secrets },
+      { env: ctx.env, detached: ctx.detached, timeoutMs: 25_000, secrets: cfg.secrets, signal: hooks.signal },
     );
     if (who.code !== 0) {
       throw makeError(classifySshError(who.stderr, who.stdout, "E_SSH_FAILED"), {
@@ -1822,6 +1944,7 @@ async function mintServerCode(input, hooks = {}) {
       stdinData: useSudoStdin ? cfg.sudoPassword + "\n" : null,
       timeoutMs: hooks.mintTimeoutMs || 30_000,
       secrets: cfg.secrets,
+      signal: hooks.signal,
     });
     if (res.code !== 0) {
       throw makeError(classifySshError(res.stderr, res.stdout, "E_SSH_FAILED"), {
@@ -1866,6 +1989,7 @@ function truncateMiddle(text, maxChars = 16_000) {
  * SSH_ASKPASS, 0600 ephemeral key cleanup, host-key change protection, and optional sudo -S / sudo -n).
  */
 async function runSshCommand(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "ssh");
   const homeDir = hooks.homeDir || os.homedir();
   const sshBin = hooks.sshBin || "ssh";
   const command = String(input?.command ?? "").trim();
@@ -1903,6 +2027,7 @@ async function runSshCommand(input, hooks = {}) {
       stdinData,
       timeoutMs: hooks.commandTimeoutMs || timeoutSec * 1000,
       secrets: cfg.secrets,
+      signal: hooks.signal,
     });
 
     const out = truncateMiddle(res.stdout, 16_000);
@@ -1925,6 +2050,7 @@ async function runSshCommand(input, hooks = {}) {
  * (supports alias, keyFile, keyPaste, password via SSH_ASKPASS, and ssh-agent).
  */
 async function uploadFileToServer(input, hooks = {}) {
+  throwIfAborted(hooks.signal, "scp");
   const homeDir = hooks.homeDir || os.homedir();
   const scpBin = hooks.scpBin || "scp";
   const rawLocal = String(input?.localPath ?? "").trim();
@@ -1968,6 +2094,7 @@ async function uploadFileToServer(input, hooks = {}) {
       detached: ctx.detached,
       timeoutMs: hooks.uploadTimeoutMs || timeoutSec * 1000,
       secrets: cfg.secrets,
+      signal: hooks.signal,
     });
     if (res.code !== 0) {
       throw makeError(classifySshError(res.stderr, res.stdout, "E_SSH_FAILED"), {

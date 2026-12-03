@@ -105,8 +105,11 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
         toast(t('live.server.chiefSyncedOk'), { tone: 'ok' })
         const next = await hubClient.get<{ configured: boolean; primaryModel: string | null; chiefOnline: boolean }>('/api/v1/server/chief-model').catch(() => null)
         if (next) setChiefModelState(next)
-      } else {
+      } else if (res.reason === 'not_ready') {
         toast(t('live.server.chiefSyncNeedModel'), { tone: 'danger' })
+      } else {
+        const msg = res.error && /^E_[A-Z_]+$/.test(res.error) ? errText(t, res.error) : (res.detail || t('live.err.E_NETWORK'))
+        toast(msg, { tone: 'danger' })
       }
     } catch {
       toast(t('live.err.E_NETWORK'), { tone: 'danger' })
@@ -317,7 +320,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
                   : t('live.server.chiefModelMissing')}
               </span>
             </div>
-            {window.aaSetup?.syncModelToServer && desktopModelReady && !chiefModelState.configured && (
+            {window.aaSetup?.syncModelToServer && desktopModelReady && (!chiefModelState.configured || !chiefModelState.chiefOnline) && (
               <Button size="sm" variant="secondary" disabled={syncingChief} onClick={() => void syncChiefModelNow()}>
                 {syncingChief ? t('first.busy') : t('live.server.syncChiefBtn')}
               </Button>

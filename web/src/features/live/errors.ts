@@ -117,6 +117,13 @@ export function errText(t: TFn, code: string, details?: unknown, message?: strin
       const toolName = typeof d?.publicName === 'string' ? d.publicName : typeof d?.tool === 'string' ? d.tool : ''
       return t('live.err.mcp.duplicateTool', { tool: toolName || 'mcp_tool' })
     }
+    if (reason === 'fork_busy') return t('live.err.fork.busy')
+    if (reason === 'fork_transcript_empty') return t('live.err.fork.empty')
+  }
+  if (code === 'E_NO_ENGINE_REF') {
+    if (reason === 'fork_no_engine_ref' || reason === 'fork_not_persisted') {
+      return t('live.err.fork.notPersisted')
+    }
   }
   if (code === 'E_PAYLOAD_TOO_LARGE' || reason === 'exceeds_max_bytes') {
     const maxBytes = typeof d?.maxBytes === 'number' && Number.isFinite(d.maxBytes) ? d.maxBytes : undefined

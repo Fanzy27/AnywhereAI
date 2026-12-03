@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
 import type {
   CanUseTool,
@@ -47,7 +47,7 @@ import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
+import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, RemoteSpawnTransport, SubagentListOutcome } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { clampChars } from '../link/sanitize.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
@@ -246,14 +246,15 @@ export interface ClaudeSdkSessionDeps {
   queryImpl?: typeof ClaudeSdkModule.query
 }
 
-function claudeConfigDirFor(spec: LaunchSpec): string {
+export function claudeConfigDirFor(spec: LaunchSpec, claudeRoot?: string): string {
+  if (claudeRoot) return claudeRoot
   const env = cleanEnv(process.env, spec.env ?? {})
   return env['CLAUDE_CONFIG_DIR'] ?? join(env['HOME'] ?? homedir(), '.claude')
 }
 
-export function findClaudeTranscriptPath(spec: LaunchSpec, engineRef: string): string | undefined {
+export function findClaudeTranscriptPath(spec: LaunchSpec, engineRef: string, claudeRoot?: string): string | undefined {
   if (!/^[A-Za-z0-9_-]+$/u.test(engineRef)) return undefined
-  const projects = join(claudeConfigDirFor(spec), 'projects')
+  const projects = join(claudeConfigDirFor(spec, claudeRoot), 'projects')
   let dirs: string[]
   try {
     dirs = readdirSync(projects, { withFileTypes: true })
@@ -269,18 +270,247 @@ export function findClaudeTranscriptPath(spec: LaunchSpec, engineRef: string): s
   return undefined
 }
 
-/** Non-blocking atomic clone of a Claude JSONL transcript to a new session UUID. */
-export async function cloneClaudeTranscriptAsync(sourcePath: string, sourceId: string): Promise<string> {
-  const forkRef = randomUUID()
-  const target = join(dirname(sourcePath), `${forkRef}.jsonl`)
-  const pending = `${target}.pending`
+const CLAUDE_TERMINAL_STOPS = new Set(['end_turn', 'max_tokens', 'stop_sequence', 'refusal'])
+const CLAUDE_FORK_SKIP_TYPES = new Set(['file-history-snapshot', 'custom-title', 'ai-title'])
+const CLAUDE_STALE_FORK_FIELDS = ['teamName', 'agentName', 'slug', 'sourceToolAssistantUUID'] as const
+
+function extractClaudePlainText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'string') parts.push(item)
+    else if (isRec(item) && item['type'] === 'text' && typeof item['text'] === 'string') parts.push(item['text'])
+  }
+  return parts.join('\n')
+}
+
+function isClaudeUserTurnStart(obj: Record<string, unknown>): boolean {
+  if (obj['type'] !== 'user' || obj['isSidechain'] === true || obj['isMeta'] === true) return false
+  const msg = isRec(obj['message']) ? obj['message'] : undefined
+  const content = msg ? msg['content'] : obj['content']
+  if (Array.isArray(content) && content.some((b) => isRec(b) && b['type'] === 'tool_result')) return false
+  const text = extractClaudePlainText(content).trim()
+  if (text.startsWith('<task-notification')) return false
+  return true
+}
+
+function isClaudeCompletedAssistant(obj: Record<string, unknown>): boolean {
+  if (obj['type'] !== 'assistant' || obj['isSidechain'] === true) return false
+  const msg = isRec(obj['message']) ? obj['message'] : undefined
+  if (!msg) return true
+  const stop = msg['stop_reason']
+  return typeof stop === 'string' && CLAUDE_TERMINAL_STOPS.has(stop)
+}
+
+export interface RewrittenClaudeTranscript {
+  forkRef: string
+  rewritten: string
+  hasCompletedTurn: boolean
+  sliced: boolean
+}
+
+/**
+ * Rewrite a Claude Code JSONL transcript for a forked session:
+ *  - Optionally slices to the completed turn enclosing `upToAt` (message-level fork) or the latest completed turn
+ *    (`onlyCompletedTurns`, so an in-flight turn can be forked at `last_turn_end` without waiting or leaking partial state).
+ *  - Drops sidechain entries, undo snapshots (`file-history-snapshot`), and old session titles (`custom-title`/`ai-title`).
+ *  - Remaps every message `uuid` and repairs `parentUuid` / `logicalParentUuid` chains to fresh UUIDs so the fork has an
+ *    independent identity (parity with `@anthropic-ai/claude-agent-sdk`'s `forkSession`).
+ */
+export function rewriteClaudeTranscriptForFork(
+  body: string,
+  sourceId: string,
+  opts: { upToAt?: number | undefined; onlyCompletedTurns?: boolean | undefined; forkRef?: string | undefined } = {},
+): RewrittenClaudeTranscript {
+  const forkRef = opts.forkRef ?? randomUUID()
+  const rawLines = body.split(/\r?\n/u).filter((l) => l.trim().length > 0)
+  type ParsedLine = { raw: string; obj: Record<string, unknown> | null; ts: number | undefined }
+  const parsed: ParsedLine[] = rawLines.map((raw) => {
+    try {
+      const v: unknown = JSON.parse(raw)
+      if (isRec(v)) {
+        const rawTs = typeof v['timestamp'] === 'string' ? Date.parse(v['timestamp']) : NaN
+        return { raw, obj: v, ts: Number.isFinite(rawTs) ? rawTs : undefined }
+      }
+    } catch { /* preserve unparseable line via raw rewrite */ }
+    return { raw, obj: null, ts: undefined }
+  })
+
+  const turnStarts: number[] = []
+  for (let i = 0; i < parsed.length; i++) {
+    const obj = parsed[i]!.obj
+    if (obj && isClaudeUserTurnStart(obj)) turnStarts.push(i)
+  }
+
+  interface TurnSpan { start: number; rawEnd: number; cleanEnd: number; completed: boolean }
+  const turns: TurnSpan[] = []
+  for (let t = 0; t < turnStarts.length; t++) {
+    const start = t === 0 ? 0 : turnStarts[t]!
+    const rawEnd = (t + 1 < turnStarts.length ? turnStarts[t + 1]! : parsed.length) - 1
+    let cleanEnd = rawEnd
+    while (cleanEnd > start && parsed[cleanEnd]!.obj?.['type'] === 'queue-operation') {
+      cleanEnd -= 1
+    }
+    let completed = t < turnStarts.length - 1
+    if (!completed) {
+      for (let i = start; i <= rawEnd; i++) {
+        const obj = parsed[i]!.obj
+        if (obj && isClaudeCompletedAssistant(obj)) {
+          completed = true
+          break
+        }
+      }
+    }
+    turns.push({ start, rawEnd, cleanEnd, completed })
+  }
+
+  const hasCompletedTurn = turns.length > 0
+    ? turns.some((t) => t.completed)
+    : parsed.some((p) => p.obj !== null && isClaudeCompletedAssistant(p.obj))
+
+  let sliceEnd = parsed.length
+  if (opts.upToAt !== undefined) {
+    if (turns.length > 0) {
+      const anyTs = parsed.some((p) => p.ts !== undefined && p.obj?.['type'] !== 'queue-operation')
+      if (anyTs) {
+        let selectedTurn = -1
+        for (let t = 0; t < turns.length; t++) {
+          const span = turns[t]!
+          for (let i = span.start; i <= span.cleanEnd; i++) {
+            const p = parsed[i]!
+            if (p.obj?.['type'] === 'queue-operation') continue
+            if (p.ts !== undefined && p.ts <= opts.upToAt) {
+              selectedTurn = t
+            }
+          }
+        }
+        if (selectedTurn < 0) selectedTurn = 0
+        if (opts.onlyCompletedTurns && !turns[selectedTurn]!.completed) {
+          let fallback = -1
+          for (let t = selectedTurn - 1; t >= 0; t--) {
+            if (turns[t]!.completed) { fallback = t; break }
+          }
+          if (fallback < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: true }
+          selectedTurn = fallback
+        }
+        sliceEnd = turns[selectedTurn]!.cleanEnd + 1
+      }
+    } else {
+      const anyTs = parsed.some((p) => p.ts !== undefined)
+      if (anyTs) {
+        let lastMatch = -1
+        for (let i = 0; i < parsed.length; i++) {
+          if (parsed[i]!.ts !== undefined && parsed[i]!.ts! <= opts.upToAt) lastMatch = i
+        }
+        sliceEnd = lastMatch >= 0 ? lastMatch + 1 : parsed.length
+      }
+    }
+  } else if (opts.onlyCompletedTurns) {
+    if (turns.length > 0) {
+      let lastCompleted = -1
+      for (let t = turns.length - 1; t >= 0; t--) {
+        if (turns[t]!.completed) { lastCompleted = t; break }
+      }
+      if (lastCompleted < 0) return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
+      sliceEnd = turns[lastCompleted]!.cleanEnd + 1
+    } else if (!hasCompletedTurn) {
+      return { forkRef, rewritten: '', hasCompletedTurn: false, sliced: false }
+    }
+  }
+
+  const window = parsed.slice(0, sliceEnd)
   const oldField = `"sessionId":${JSON.stringify(sourceId)}`
   const newField = `"sessionId":${JSON.stringify(forkRef)}`
-  const body = await readFile(sourcePath, 'utf8')
-  if (!body.includes(oldField)) {
-    throw Object.assign(new Error('Claude transcript has no session id'), { code: 'E_FORK_UNSUPPORTED' })
+  const hasSessionId = window.some((p) => (
+    p.obj !== null
+      ? p.obj['sessionId'] === sourceId || p.obj['session_id'] === sourceId
+      : p.raw.includes(oldField)
+  ))
+  if (!hasSessionId) {
+    throw Object.assign(new Error('Claude transcript has no session id'), {
+      code: 'E_CONFLICT',
+      details: { reason: 'fork_transcript_empty' },
+    })
   }
-  const rewritten = body.split(oldField).join(newField)
+
+  const parentLookup = new Map<string, string | null>()
+  for (const p of window) {
+    if (p.obj && typeof p.obj['uuid'] === 'string' && p.obj['uuid']) {
+      parentLookup.set(p.obj['uuid'], typeof p.obj['parentUuid'] === 'string' ? p.obj['parentUuid'] : null)
+    }
+  }
+
+  const kept = window.filter((p) => {
+    if (p.obj === null) return true
+    if (p.obj['isSidechain'] === true) return false
+    const t = typeof p.obj['type'] === 'string' ? p.obj['type'] : ''
+    if (CLAUDE_FORK_SKIP_TYPES.has(t)) return false
+    return true
+  })
+  if (kept.length === 0) {
+    throw Object.assign(new Error('Claude transcript has no forkable entries'), {
+      code: 'E_CONFLICT',
+      details: { reason: 'fork_transcript_empty' },
+    })
+  }
+
+  const uuidMap = new Map<string, string>()
+  for (const p of kept) {
+    if (p.obj && typeof p.obj['uuid'] === 'string' && p.obj['uuid']) {
+      uuidMap.set(p.obj['uuid'], randomUUID())
+    }
+  }
+
+  const remapParent = (rawParent: unknown): string | null => {
+    let cur = typeof rawParent === 'string' && rawParent ? rawParent : null
+    const seen = new Set<string>()
+    while (cur !== null) {
+      const mapped = uuidMap.get(cur)
+      if (mapped !== undefined) return mapped
+      if (seen.has(cur)) break
+      seen.add(cur)
+      cur = parentLookup.get(cur) ?? null
+    }
+    return null
+  }
+
+  const outLines: string[] = []
+  for (const p of kept) {
+    if (p.obj !== null) {
+      const next: Record<string, unknown> = { ...p.obj }
+      if (next['sessionId'] === sourceId) next['sessionId'] = forkRef
+      if (next['session_id'] === sourceId) next['session_id'] = forkRef
+      const hasUuid = typeof next['uuid'] === 'string' && uuidMap.has(next['uuid'])
+      if (hasUuid) {
+        next['uuid'] = uuidMap.get(next['uuid'] as string)
+        for (const field of CLAUDE_STALE_FORK_FIELDS) {
+          if (field in next) delete next[field]
+        }
+      }
+      if (typeof next['parentUuid'] === 'string') {
+        next['parentUuid'] = remapParent(next['parentUuid'])
+      }
+      if (typeof next['logicalParentUuid'] === 'string') {
+        next['logicalParentUuid'] = remapParent(next['logicalParentUuid'])
+      }
+      outLines.push(JSON.stringify(next))
+    } else {
+      outLines.push(p.raw.split(oldField).join(newField))
+    }
+  }
+
+  return {
+    forkRef,
+    rewritten: `${outLines.join('\n')}\n`,
+    hasCompletedTurn,
+    sliced: sliceEnd < parsed.length,
+  }
+}
+
+async function writeForkFileAtomic(sourcePath: string, forkRef: string, rewritten: string): Promise<string> {
+  const target = join(dirname(sourcePath), `${forkRef}.jsonl`)
+  const pending = `${target}.pending`
   try {
     await writeFile(pending, rewritten, { mode: 0o600 })
     await rename(pending, target)
@@ -289,6 +519,191 @@ export async function cloneClaudeTranscriptAsync(sourcePath: string, sourceId: s
     throw err
   }
   return forkRef
+}
+
+/** Non-blocking atomic clone of a Claude JSONL transcript to a new session UUID. */
+export async function cloneClaudeTranscriptAsync(
+  sourcePath: string,
+  sourceId: string,
+  opts: { upToAt?: number | undefined } = {},
+): Promise<string> {
+  const body = await readFile(sourcePath, 'utf8')
+  const { forkRef, rewritten } = rewriteClaudeTranscriptForFork(body, sourceId, {
+    ...(opts.upToAt !== undefined ? { upToAt: opts.upToAt } : {}),
+  })
+  return writeForkFileAtomic(sourcePath, forkRef, rewritten)
+}
+
+const REMOTE_READ_TRANSCRIPT_SH = [
+  'root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"',
+  'found=""',
+  'for f in "$root"/*/"$1.jsonl"; do',
+  '  if [ -f "$f" ]; then found="$f"; break; fi',
+  'done',
+  'if [ -z "$found" ]; then exit 44; fi',
+  'printf "__AA_PATH__:%s\\n" "$found"',
+  'cat "$found"',
+].join('\n')
+
+const REMOTE_WRITE_TRANSCRIPT_SH = [
+  'umask 077',
+  'tmp="$1/$2.jsonl.pending"',
+  'dst="$1/$2.jsonl"',
+  'if cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$dst"; then',
+  '  exit 0',
+  'else',
+  '  rm -f "$tmp"',
+  '  exit 1',
+  'fi',
+].join('\n')
+
+async function readRemoteClaudeTranscript(
+  remote: RemoteSpawnTransport,
+  spec: LaunchSpec,
+  sourceId: string,
+): Promise<{ path: string; body: string } | undefined> {
+  if (!/^[A-Za-z0-9_-]+$/u.test(sourceId)) return undefined
+  const res = await remote.exec({
+    command: 'sh',
+    args: ['-c', REMOTE_READ_TRANSCRIPT_SH, 'aa-claude-fork', sourceId],
+    ...(spec.env ? { env: { ...spec.env } } : {}),
+    timeoutMs: 15_000,
+  })
+  if (res.code === 44) return undefined
+  if (res.code !== 0) {
+    const detail = res.stderr.trim() || `exit ${String(res.code)}`
+    throw Object.assign(new Error(`Failed to read remote Claude transcript: ${detail}`), {
+      code: 'E_AGENT_UNAVAILABLE',
+      details: { reason: 'fork_remote_read_failed' },
+    })
+  }
+  const nl = res.stdout.indexOf('\n')
+  const head = nl >= 0 ? res.stdout.slice(0, nl).trim() : res.stdout.trim()
+  if (!head.startsWith('__AA_PATH__:')) return undefined
+  const remotePath = head.slice('__AA_PATH__:'.length).trim()
+  if (!remotePath) return undefined
+  const body = nl >= 0 ? res.stdout.slice(nl + 1) : ''
+  return { path: remotePath, body }
+}
+
+async function writeRemoteClaudeTranscript(
+  remote: RemoteSpawnTransport,
+  spec: LaunchSpec,
+  remotePath: string,
+  forkRef: string,
+  rewritten: string,
+): Promise<string> {
+  const targetDir = posix.dirname(remotePath)
+  const res = await remote.exec({
+    command: 'sh',
+    args: ['-c', REMOTE_WRITE_TRANSCRIPT_SH, 'aa-claude-fork', targetDir, forkRef],
+    ...(spec.env ? { env: { ...spec.env } } : {}),
+    stdin: rewritten,
+    timeoutMs: 15_000,
+  })
+  if (res.code !== 0) {
+    const detail = res.stderr.trim() || `exit ${String(res.code)}`
+    throw Object.assign(new Error(`Failed to write remote Claude transcript: ${detail}`), {
+      code: 'E_AGENT_UNAVAILABLE',
+      details: { reason: 'fork_remote_write_failed' },
+    })
+  }
+  return forkRef
+}
+
+/** Shared native fork flow for both local (SDK / stream-json) and SSH-remote Claude sessions. */
+export async function forkClaudeSessionTranscript(params: {
+  spec: LaunchSpec
+  claudeRoot?: string | undefined
+  remote?: RemoteSpawnTransport | undefined
+  isDead: () => boolean
+  isRunning: () => boolean
+  currentEngineRef: () => string | undefined
+  whenEngineRef: () => Promise<string | undefined>
+  waitIdle: (ms: number) => Promise<void>
+  boundary: 'last_turn_end' | 'now'
+  opts?: ForkOptions | undefined
+}): Promise<{ forkRef: string }> {
+  if (params.isDead()) {
+    throw Object.assign(new Error('Claude session is closed'), {
+      code: 'E_AGENT_UNAVAILABLE',
+      details: { reason: 'session_closed' },
+    })
+  }
+
+  let sourceId = params.currentEngineRef()
+  if (!sourceId) {
+    if (!params.isRunning()) {
+      throw Object.assign(new Error('Claude session has no conversation to fork yet; send a message first'), {
+        code: 'E_NO_ENGINE_REF',
+        details: { reason: 'fork_no_engine_ref' },
+      })
+    }
+    sourceId = await Promise.race([
+      params.whenEngineRef(),
+      new Promise<undefined>((resolve) => {
+        const t = setTimeout(() => resolve(undefined), 5_000)
+        t.unref()
+      }),
+    ])
+  }
+  if (!sourceId) {
+    const busy = params.isRunning()
+    throw Object.assign(
+      new Error(busy ? 'Claude is still initializing the first turn; wait for it to finish and retry' : 'Claude session has no engine id yet'),
+      { code: busy ? 'E_CONFLICT' : 'E_NO_ENGINE_REF', details: { reason: busy ? 'fork_busy' : 'fork_no_engine_ref' } },
+    )
+  }
+
+  const upToAt = params.opts?.upToAt
+
+  const loadSource = async (): Promise<{ path: string; body: string } | undefined> => {
+    if (params.remote) return readRemoteClaudeTranscript(params.remote, params.spec, sourceId)
+    const p = findClaudeTranscriptPath(params.spec, sourceId, params.claudeRoot)
+    if (!p) return undefined
+    const body = await readFile(p, 'utf8')
+    return { path: p, body }
+  }
+
+  const writeFork = async (sourcePath: string, forkRef: string, rewritten: string): Promise<{ forkRef: string }> => {
+    if (params.remote) {
+      await writeRemoteClaudeTranscript(params.remote, params.spec, sourcePath, forkRef, rewritten)
+      return { forkRef }
+    }
+    await writeForkFileAtomic(sourcePath, forkRef, rewritten)
+    return { forkRef }
+  }
+
+  // While a turn is running and the caller asked for `last_turn_end`, fork immediately from the already-persisted
+  // completed turn prefix on disk instead of stalling (and timing out) behind the active turn.
+  if (params.isRunning() && params.boundary === 'last_turn_end') {
+    const existing = await loadSource()
+    if (existing) {
+      const candidate = rewriteClaudeTranscriptForFork(existing.body, sourceId, {
+        ...(upToAt !== undefined ? { upToAt } : {}),
+        onlyCompletedTurns: true,
+      })
+      if (candidate.hasCompletedTurn && candidate.rewritten !== '') {
+        return writeFork(existing.path, candidate.forkRef, candidate.rewritten)
+      }
+    }
+    // No completed turn on disk yet (first turn still running): wait briefly for it to settle.
+    await params.waitIdle(12_000)
+  } else if (params.isRunning()) {
+    await params.waitIdle(12_000)
+  }
+
+  const source = await loadSource()
+  if (!source) {
+    throw Object.assign(new Error('Claude has not persisted this session yet; send a message first'), {
+      code: 'E_NO_ENGINE_REF',
+      details: { reason: 'fork_not_persisted' },
+    })
+  }
+  const { forkRef, rewritten } = rewriteClaudeTranscriptForFork(source.body, sourceId, {
+    ...(upToAt !== undefined ? { upToAt } : {}),
+  })
+  return writeFork(source.path, forkRef, rewritten)
 }
 
 export class ClaudeSdkSession implements AdapterSession {
@@ -1281,16 +1696,18 @@ export class ClaudeSdkSession implements AdapterSession {
     }
   }
 
-  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
-    void boundary
-    if (this.dead) throw Object.assign(new Error('Claude session is closed'), { code: 'E_FORK_UNSUPPORTED' })
-    const sourceId = await this.whenEngineRef()
-    if (!sourceId) throw Object.assign(new Error('Claude session has no engine id yet'), { code: 'E_FORK_UNSUPPORTED' })
-    if (this.running) await this.waitIdle(15_000)
-    const sourcePath = findClaudeTranscriptPath(this.deps.spec, sourceId)
-    if (!sourcePath) throw Object.assign(new Error('Claude has not persisted this session yet'), { code: 'E_FORK_UNSUPPORTED' })
-    const forkRef = await cloneClaudeTranscriptAsync(sourcePath, sourceId)
-    return { forkRef }
+  async fork(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }> {
+    return forkClaudeSessionTranscript({
+      spec: this.deps.spec,
+      claudeRoot: this.deps.claudeRoot,
+      isDead: () => this.dead,
+      isRunning: () => this.running,
+      currentEngineRef: () => this.engineId,
+      whenEngineRef: () => this.whenEngineRef(),
+      waitIdle: (ms) => this.waitIdle(ms),
+      boundary,
+      opts,
+    })
   }
 
   async close(): Promise<void> {
@@ -1362,7 +1779,13 @@ export class ClaudeSdkSession implements AdapterSession {
     return new Promise((resolve, reject) => {
       const done = (): void => { clearTimeout(timer); this.idleWaiters = this.idleWaiters.filter((x) => x !== onIdle) }
       const onIdle = (): void => { done(); resolve() }
-      const timer = setTimeout(() => { done(); reject(Object.assign(new Error('Claude is still working; fork timed out'), { code: 'E_FORK_UNSUPPORTED' })) }, ms)
+      const timer = setTimeout(() => {
+        done()
+        reject(Object.assign(new Error('Claude is still working; wait for the current turn to finish and retry'), {
+          code: 'E_CONFLICT',
+          details: { reason: 'fork_busy' },
+        }))
+      }, ms)
       timer.unref()
       this.idleWaiters.push(onIdle)
     })

@@ -2474,9 +2474,10 @@ export class Hub {
 
   // ── user-facing native session fork ──────────────────────────────────────────────────────────────────────────
   /**
-   * Fork one conversation natively: the DEVICE forks its engine session (codex thread/fork, DSH session fork) and the hub
-   * opens a NEW platform session bound to the fork (`engineRef`). Read-only by default: the source may hold the cwd's write
-   * lease and a fork must never silently steal it. `E_FORK_UNSUPPORTED` (with `details.hint`) when the agent cannot fork.
+   * Fork one conversation natively: the DEVICE forks its engine session (Claude JSONL fork, codex thread/fork, DSH
+   * session fork, ACP session/fork) and the hub opens a NEW platform session bound to the fork (`engineRef`). Read-only
+   * by default: the source may hold the cwd's write lease and a fork must never silently steal it. `E_FORK_UNSUPPORTED`
+   * (with `details.hint`) when the agent cannot fork.
    */
   async forkSession(sourceId: string, upToAt?: number): Promise<{ session: SessionMeta }> {
     const s = await this.store.require(sourceId)
@@ -2487,15 +2488,52 @@ export class Hub {
     const decl = (dev?.node_hello as NodeHello | undefined)?.agents?.find((a) => a.id === s.agent_id)
     const fork = decl?.capabilities?.fork ?? 'none'
     if (fork === 'none') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this agent cannot fork', { hint: 'the engine has no native fork; use a snapshot/ask instead', fork } as never)
-    const { forkRef } = await this.callDevice(deviceId, 'node.session.fork', { sessionId: sourceId, boundary: 'last_turn_end', writes: false }, 20_000)
+    const forkParams = {
+      sessionId: sourceId,
+      boundary: 'last_turn_end' as const,
+      writes: false as const,
+      ...(upToAt !== undefined ? { upToAt } : {}),
+    }
+    let forkRef: string
+    try {
+      const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 20_000)
+      forkRef = res.forkRef
+    } catch (e) {
+      if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND' && s.engine_ref) {
+        await this.ensureDeviceSession(sourceId, { forceOpen: true })
+        const res = await this.callDevice(deviceId, 'node.session.fork', forkParams, 20_000)
+        forkRef = res.forkRef
+      } else {
+        throw e
+      }
+    }
+    let forkProjectId: string | undefined
+    if (s.project_id) {
+      const proj = (await this.db.query<{ id: string; status: string; device_id: string; root_path: string }>(
+        `SELECT id, status, device_id, root_path FROM projects WHERE id=$1`,
+        [s.project_id],
+      )).rows[0]
+      if (
+        proj
+        && proj.status !== 'archived'
+        && proj.device_id === deviceId
+        && (!s.cwd || isPathWithinRoot(normalizeProjectPath(s.cwd), proj.root_path))
+      ) {
+        forkProjectId = proj.id
+      }
+    }
     const opened = await this.openSession({
       deviceId, agentId: s.agent_id, mode: 'resume', engineRef: forkRef, sessionId: newId('ses'),
       ...(s.title ? { title: `${s.title} (fork)` } : {}), startedBy: 'you', permissionMode: 'read', writes: false,
       ...(s.cwd ? { cwd: s.cwd } : {}),
+      ...(forkProjectId ? { projectId: forkProjectId } : s.no_project ? { noProject: true } : {}),
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.effort ? { effort: s.effort } : {}),
     })
     // A native engine fork keeps the model context, but its platform timeline starts empty. Clone the visible source
-    // history (up to the requested message) into the new session so the fork actually looks like a continuation.
-    await this.copyForkTimeline(sourceId, opened.session.id, upToAt)
+    // history (up to the requested message) into the new session inside the session lane so early resume metadata
+    // events never collide with copied sequence numbers.
+    await this.store.copyForkTimeline(sourceId, opened.session.id, upToAt)
     const meta = (await this.store.getMeta(opened.session.id))!
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
     this.analytics?.recordSessionLifecycle({
@@ -2507,51 +2545,6 @@ export class Hub {
       payload: { sourceSessionId: sourceId, upToAt: upToAt ?? null },
     })
     return { session: meta }
-  }
-
-  /** Copy displayable source events into a forked session, re-numbering seq from 1. Pending answers are not copied. */
-  private async copyForkTimeline(sourceId: string, targetId: string, upToAt?: number): Promise<void> {
-    type Row = { seq: number; agent_path: unknown; kind: string; payload: unknown; received_at: number }
-    const all = (await this.db.query<Row>(
-      `SELECT seq, agent_path, kind, payload, received_at FROM session_events
-        WHERE session_id=$1
-          AND kind NOT IN ('app_request','app_request_cancelled','app_request_answered','app_answered')
-        ORDER BY seq ASC`, [sourceId])).rows
-    if (all.length === 0) return
-    // A message-level fork cuts at the assistant message's timestamp, which is usually INSIDE a turn. Copy through
-    // the following root turn_ended too; otherwise the cloned transcript ends in streaming deltas and the new session
-    // is painted as "working" forever. This keeps the fork looking like a completed conversation.
-    let rows = all
-    if (upToAt !== undefined) {
-      const cut = all.filter((r) => r.received_at <= upToAt)
-      const last = cut.at(-1)
-      if (last === undefined) rows = []
-      else {
-        const end = all.find((r) => r.seq > last.seq && r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0)
-        rows = end ? all.filter((r) => r.seq <= end.seq) : cut
-      }
-    }
-    if (rows.length === 0) return
-    await this.db.tx(async (c) => {
-      let seq = 0
-      const seqs: number[] = []; const aps: string[] = []; const kinds: string[] = []; const payloads: string[] = []; const ras: number[] = []
-      let turns = 0, lastAt = 0
-      for (const r of rows) {
-        seq += 1
-        if (r.kind === 'turn_ended' && Array.isArray(r.agent_path) && r.agent_path.length === 0) turns += 1
-        lastAt = Math.max(lastAt, r.received_at)
-        seqs.push(seq); aps.push(JSON.stringify(r.agent_path)); kinds.push(r.kind); payloads.push(JSON.stringify(r.payload)); ras.push(r.received_at)
-      }
-      await c.query(
-        `INSERT INTO session_events(session_id, seq, agent_path, kind, payload, source, received_at)
-         SELECT $1, u.seq, u.ap::jsonb, u.kind, u.payload::jsonb, NULL, u.ra
-           FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bigint[]) AS u(seq, ap, kind, payload, ra)`,
-        [targetId, seqs, aps, kinds, payloads, ras])
-      await c.query(
-        `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), turn_count=$4, turn_active=false,
-                pending_requests='[]'::jsonb, queue='[]'::jsonb, queued_count=0, state='idle'
-          WHERE id=$1`, [targetId, seq, lastAt, turns])
-    })
   }
 
   /**

@@ -39,7 +39,7 @@ import { Composer } from '../../features/chat/Composer'
 import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
-import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf } from '../../features/chat/workspaces'
+import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { resolveSessionAgent } from '../../features/chat/sessionAgent'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
@@ -181,6 +181,8 @@ export default function Page({ param, go }: PageProps) {
   } | null>(null)
   /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
   const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
+  /** Demo mode: send the first message from a draft once the newly created local session is in `allSessions`. */
+  const [demoPendingSend, setDemoPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[] } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
@@ -444,7 +446,32 @@ export default function Page({ param, go }: PageProps) {
   /** Seed messages of the selected session, cached by id: `base(selected)` returns a fresh array on every call, which made
    *  `foldEvents([...chatToEvents(base), ...events])` re-fold the whole transcript on every render. */
   const baseMsgs = useMemo(() => (selected ? base(selected) : []), [base, selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
-  const selectedAgentId = selected?.agentId ?? (agents.some((a) => a.id === param) ? param : undefined)
+  /** `#/chat/new~<agent>`: an unsaved composer page; the session exists only after its first message. */
+  const explicitDraftAgent = useMemo(() => {
+    const id = draftAgentOf(param)
+    return id ? agents.find((a) => a.id === id) ?? ordered.find((a) => a.id === id) : undefined
+  }, [param, agents, ordered])
+  const implicitDraftAgent = useMemo(
+    () =>
+      resolveImplicitDraftAgent({
+        param,
+        hasSelected: Boolean(selected),
+        hasExplicitDraft: Boolean(explicitDraftAgent),
+        loading: loading || (liveOn && liveAgents.loading),
+        phone,
+        liveOn,
+        agents: ordered,
+        sidebarAgents,
+      }),
+    [param, selected, explicitDraftAgent, loading, liveOn, liveAgents.loading, phone, ordered, sidebarAgents],
+  )
+  const draftAgent = explicitDraftAgent ?? implicitDraftAgent
+  const draftLockedProject = useMemo(() => {
+    const pid = draftProjectOf(param)
+    return pid ? projects.find((p) => p.id === pid && p.status !== 'archived') : undefined
+  }, [param, projects])
+  const isDraft = draftAgent !== undefined
+  const selectedAgentId = selected?.agentId ?? draftAgent?.id ?? (agents.some((a) => a.id === param) ? param : undefined)
   useEffect(() => {
     if (!selected || !activelyViewing) return
     const lastAtMs = new Date(selected.lastAt).getTime()
@@ -468,42 +495,40 @@ export default function Page({ param, go }: PageProps) {
         }
       : null,
   )
+  // Canonicalize an implicit draft (e.g. `#/chat/<agentId>` with 0 sessions or bare `#/chat` with no sessions)
+  // to `#/chat/new~<agentId>` via replace so an incoming session from another device never wipes out an in-progress draft.
+  useEffect(() => {
+    if (!activePage || !liveOn || !implicitDraftAgent) return
+    go('chat', draftParamOf(implicitDraftAgent.id), { replace: true })
+  }, [activePage, liveOn, implicitDraftAgent, go])
   const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
-  /** `#/chat/new~<agent>`: an unsaved composer page; the session exists only after its first message. */
-  const draftAgent = useMemo(() => {
-    const id = draftAgentOf(param)
-    return id ? agents.find((a) => a.id === id) ?? ordered.find((a) => a.id === id) : undefined
-  }, [param, agents, ordered])
-  const draftLockedProject = useMemo(() => {
-    const pid = draftProjectOf(param)
-    return pid ? projects.find((p) => p.id === pid && p.status !== 'archived') : undefined
-  }, [param, projects])
-  const isDraft = draftAgent !== undefined
   const { markRead } = runs
   const selId = selected?.id
   useEffect(() => { if (selId) markRead(selId) }, [selId, markRead, runs.data.events])
 
+  const isDraftRef = useRef(isDraft)
+  isDraftRef.current = isDraft
   const quickNewRef = useRef<(a?: Agent) => void>(() => {})
   useEffect(() => {
     if (!activePage) return
-    const openNew = () => quickNewRef.current(newSessionAgent)
+    const openNew = () => {
+      if (isDraftRef.current) { document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus(); return }
+      quickNewRef.current(newSessionAgent)
+    }
     window.addEventListener('anywhereai:new-chat', openNew)
     return () => window.removeEventListener('anywhereai:new-chat', openNew)
   }, [activePage, newSessionAgent])
 
 
-  // One click = a new session in the agent's device default workspace. Live: no dialog — the agent's blank session is
-  // entered instead (DSH parity), otherwise the hub creates one (POST /sessions without a cwd → device default). Demo
-  // keeps creating inline.
+  // One click = a new session in the agent's device default workspace. Live & Demo open the unsaved draft composer for
+  // multi-session agents (nothing is created until the first message); Bots always enter or open their single thread.
   const inPhoneConv = phone && Boolean(param && !deepLinkProjId)
   const goChatSession = useCallback(
     (nextParam: string) => go('chat', nextParam, inPhoneConv ? { replace: true } : undefined),
     [go, inPhoneConv],
   )
   const quickNew = (a?: Agent) => {
-    if (!a || creating) return
-    // The unsaved draft page IS the new session: any "new session" request there is a no-op (including a Bot's).
-    if (isDraft) { document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus(); return }
+    if (!a) return
     if (isBot(a)) {
       // A Bot has ONE permanent conversation: when it already exists locally, enter it in 0ms (same fast path as
       // Project Keepers) instead of blocking navigation on `POST /sessions` + device RPC round-trip. Only call
@@ -515,8 +540,14 @@ export default function Page({ param, go }: PageProps) {
         goChatSession(current.id)
         return
       }
+      if (creating) return
       if (liveOn) { createLiveSession({ deviceId: a.deviceId ?? undefined, agentId: a.id }, a); return }
       createSession(a)
+      return
+    }
+    // Already showing the unsaved draft for this exact agent (not project-locked): keep it and focus the composer.
+    if (isDraft && draftAgent?.id === a.id && !draftLockedProject) {
+      document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus()
       return
     }
     if (liveOn) {
@@ -526,15 +557,16 @@ export default function Page({ param, go }: PageProps) {
         toast(t('live.chat.needDevice'))
         return
       }
-      // Live: `+` opens the unsaved composer page. Nothing is created until the first message.
+      // Live: `+` or picking a session-less agent opens the unsaved composer page. Nothing is created until the first message.
       setUnattachedAgent(null)
       setShowNavigation(false)
       goChatSession(draftParamOf(a.id))
       return
     }
-    const blank = selected?.agentId === a.id && (runs.data.events[selected.id]?.length ?? 0) === 0 && base(selected).length === 0 && !runs.data.queue[selected.id]?.length
-    if (blank) { document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(); return }
-    createSession(a)
+    // Demo: also open the unsaved draft composer so every session-less agent behaves consistently.
+    setUnattachedAgent(null)
+    setShowNavigation(false)
+    goChatSession(draftParamOf(a.id))
   }
   quickNewRef.current = quickNew
 
@@ -599,11 +631,44 @@ export default function Page({ param, go }: PageProps) {
     createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveOn, activePage, phoneDirect, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param])
+  useEffect(() => {
+    if (liveOn || !demoPendingSend) return
+    if (!allSessions.some((s) => s.id === demoPendingSend.sid)) return
+    const pending = demoPendingSend
+    setDemoPendingSend(null)
+    runs.send(pending.sid, pending.text, pending.attachments?.length ? pending.attachments : undefined)
+  }, [liveOn, demoPendingSend, allSessions, runs])
   /**
    * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
    */
   const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => {
+    if (!liveOn) {
+      const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
+      const prior = sessions.filter((s) => s.agentId === a.id).sort((x, y) => y.lastAt.localeCompare(x.lastAt))[0]
+      const sessionId = `se_new_${Date.now()}`
+      const title = firstMessage.trim().slice(0, 40) || t('chat.new.untitled')
+      const s: Session = {
+        id: sessionId,
+        agentId: a.id,
+        title,
+        cwd: start.cwd ?? prior?.cwd,
+        state: 'idle',
+        startedBy: 'you',
+        writes: start.permissionMode !== 'read',
+        permissionMode: start.permissionMode,
+        lastAt: localIso(new Date(previous + 1000)),
+        ...(start.model ? { model: start.model } : {}),
+        ...(start.effort ? { effort: start.effort } : {}),
+        ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
+        ...(start.modeId ? { modeId: start.modeId } : {}),
+      }
+      setCreated((c) => [...c, s])
+      setDemoPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}) })
+      setShowNavigation(false)
+      go('chat', sessionId, phone ? { replace: true } : undefined)
+      return
+    }
     if (!a.deviceId) {
       setUnattachedAgent(a)
       toast(t('live.chat.needDevice'), { tone: 'danger' })
@@ -700,14 +765,20 @@ export default function Page({ param, go }: PageProps) {
   }, [liveOn, liveSessions, toast, t])
   const archiveSessionById = useCallback(async (id: string) => {
     const target = sessions.find((session) => session.id === id)
-    if (!target || isBot(agents.find((agent) => agent.id === target.agentId) ?? ({} as Agent)) || archiving.current) return
+    const targetAgent = target ? agents.find((agent) => agent.id === target.agentId) : undefined
+    if (!target || isBot(targetAgent ?? ({} as Agent)) || archiving.current) return
+    const next = sessions
+      .filter((s) => s.agentId === target.agentId && s.id !== id && s.state !== 'archived')
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    const nextParam = next?.id
+      ?? (targetAgent && !isBot(targetAgent) && (!liveOn || targetAgent.deviceId) ? draftParamOf(targetAgent.id) : target.agentId)
     if (liveOn) {
       archiving.current = true
       try {
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {})
         await liveSessions.refresh()
         toast(t('chat.archived.toast'))
-        if (selected?.id === id) go('chat', target.agentId)
+        if (selected?.id === id) go('chat', nextParam)
       } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
       finally { archiving.current = false }
       return
@@ -715,7 +786,7 @@ export default function Page({ param, go }: PageProps) {
     setArchived((current) => [...current, id])
     tl.syncSession(id, 'archived')
     toast(t('chat.archived.toast'))
-    if (selected?.id === id) go('chat', target.agentId)
+    if (selected?.id === id) go('chat', nextParam)
   }, [sessions, agents, archiving, liveOn, liveSessions, toast, t, selected, go, tl])
   /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
   const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number) => {
@@ -728,12 +799,17 @@ export default function Page({ param, go }: PageProps) {
       if (r?.session?.id) goChatSession(r.session.id)
     } catch (e) {
       if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED') toast(t('chat.fork.unsupported'), { tone: 'danger' })
-      else toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      else if (isApiError(e)) toast(errText(t, e.code, e.details, e.message), { tone: 'danger' })
+      else toast(errText(t, 'E_NETWORK'), { tone: 'danger' })
     }
   }, [liveOn, liveSessions, toast, t, goChatSession])
   const archiveSelected = async () => {
     if (!selected || !selAgent || isBot(selAgent) || archiving.current) return
     const next = sessions.filter((s) => s.agentId === selAgent.id && s.id !== selected.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    const afterArchiveParam = next?.id
+      ?? (selAgentRegistered
+        ? (!isBot(selAgent) && (!liveOn || selAgent.deviceId) ? draftParamOf(selAgent.id) : selAgent.id)
+        : undefined)
     if (liveOn) {
       archiving.current = true
       try {
@@ -741,15 +817,15 @@ export default function Page({ param, go }: PageProps) {
         await liveSessions.refresh()
         toast(t('chat.archived.toast'))
         if (phone) convBack()
-        else go('chat', next?.id ?? (selAgentRegistered ? selAgent.id : undefined))
+        else go('chat', afterArchiveParam)
       } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
       finally { archiving.current = false }
       return
     }
     runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived')
-    toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } })
+    toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id); go('chat', selected.id) } })
     if (phone) convBack()
-    else go('chat', next?.id ?? (selAgentRegistered ? selAgent.id : undefined))
+    else go('chat', afterArchiveParam)
   }
 
   const unreadMap = useMemo(() => {
@@ -1473,13 +1549,28 @@ export default function Page({ param, go }: PageProps) {
           onFork={(s, a) => void forkSession(s, a)}
           onHoverSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
           onPickProjectKeeper={openProjectKeeper}
-          onPick={(id) => { setShowNavigation(false); setUnattachedAgent(null); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); setUnattachedAgent(null); const latest = findLatestAgentSession(agent, sessions); if (latest) { go('chat', latest.id); return } if (!isBot(agent)) go('chat', agent.id); quickNew(agent) }} />
+          onPick={(id) => { setShowNavigation(false); setUnattachedAgent(null); go('chat', id) }}
+          onPickAgent={(agent) => {
+            setShowNavigation(false)
+            setUnattachedAgent(null)
+            const latest = findLatestAgentSession(agent, sessions)
+            if (latest) { go('chat', latest.id); return }
+            quickNew(agent)
+          }} />
         {!phone && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.list')} onPointerDown={panes.startListDrag} />}
         </>
       )}
       {!phone && !inView && (() => {
         const chosen = selectedAgentId ? ordered.find((agent) => agent.id === selectedAgentId) : undefined
         const needsDevice = Boolean(liveOn && chosen && !chosen.deviceId)
+        if ((loading || (liveOn && liveAgents.loading) || creating) && !openError) {
+          return (
+            <section className="chat-no-selection" role="status" aria-label={t('common.loading')}>
+              <Skeleton w="36%" h={18} />
+              <Skeleton w="54%" h={14} />
+            </section>
+          )
+        }
         if (ordered.length === 0) {
           return (
             <section className="chat-no-selection">
@@ -1510,10 +1601,19 @@ export default function Page({ param, go }: PageProps) {
             </section>
           )
         }
+        const startTarget = chosen ?? newSessionAgent
+        const canStart = Boolean(startTarget && (!liveOn || startTarget.deviceId))
         return (
           <section className="chat-no-selection">
             <h2>{chosen ? t('chat.empty.agent.title', { name: chosen.name }) : t('chat.empty.choose.title')}</h2>
-            <p>{t('chat.empty.choose.body')}</p>
+            <p>{openError ?? t('chat.empty.choose.body')}</p>
+            {canStart && startTarget && (
+              <div className="row gap-2 wrap" style={{ marginTop: 'var(--s2)' }}>
+                <Button variant="primary" size="sm" disabled={creating} onClick={() => quickNew(startTarget)}>
+                  {openError ? t('common.retry') : t('chat.new.button')}
+                </Button>
+              </div>
+            )}
           </section>
         )
       })()}

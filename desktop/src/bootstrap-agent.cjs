@@ -19,7 +19,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
-const { execFile, spawn } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const { scrubSecrets } = require("./server-provisioner.cjs");
 const { buildLocalTerminalEnv, shellFor, resolveTerminalCwd } = require("./local-terminal.cjs");
 const {
@@ -227,6 +227,43 @@ const TOOL_SPECS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "update_setup_progress",
+    description:
+      "Update, complete, or clear the live setup progress bar shown below the chat. ALWAYS call this whenever you install, configure, or troubleshoot a server through alternative tools (e.g. local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or configuring nginx, verifying `/healthz`, or recovering after `install_remote_server` fails) so the progress bar reflects actual progress instead of getting stuck. Set `percent: 100` (status: 'done') when installation finishes, or `clear: true` to hide/reset the bar.",
+    parameters: {
+      type: "object",
+      properties: {
+        percent: {
+          type: "integer",
+          description: "Overall progress percentage from 0 to 100 (use 100 when installation/setup completes).",
+        },
+        label: {
+          type: "string",
+          description: "Short human-readable description of the current step in the user's language (e.g. '正在上传离线安装包到服务器…' or '服务端安装完成，正在自动接入本机').",
+        },
+        phase: {
+          type: "string",
+          enum: ["ssh", "download", "install", "tls", "verify", "done"],
+          description: "Optional setup phase.",
+        },
+        status: {
+          type: "string",
+          enum: ["running", "done", "error", "paused"],
+          description: "Optional status (defaults to 'done' when percent === 100, else 'running').",
+        },
+        logLine: {
+          type: "string",
+          description: "Optional single-line technical status detail shown beneath the progress bar.",
+        },
+        clear: {
+          type: "boolean",
+          description: "Set true to hide/clear the progress bar (e.g. when canceling installation or returning to general Q&A).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function buildSystemPrompt({ mode, lang }) {
@@ -249,7 +286,7 @@ function buildSystemPrompt({ mode, lang }) {
       "## 你拥有的完整能力（主动使用，不要推脱）",
       "- **本机工具**：`run_local_shell`（执行任意本机命令，含 `ssh`/`scp`/`ssh-keygen`/`gh`/`curl`/`node`）、`read_local_file`、`write_local_file`、`scan_local_env`。",
       "- **远程服务器工具**：`run_ssh_command`（在远程服务器执行任意命令，支持别名/IP/密码/私钥/sudo）、`upload_file_to_server`（用 SCP 将本机文件上传到服务器，同样支持密码/私钥）。",
-      "- **快捷编排工具**：`probe_server`（只读预检）、`install_remote_server`（官方一键脚本安装）、`diagnose_server`（只读诊断）、`mint_server_code`（签发新码/令牌）、`connect_client_and_sync`（自动连上电脑并同步总管模型 + 出手机扫码）、`setup_local_server`（启动本地版）。",
+      "- **快捷编排工具**：`probe_server`（只读预检）、`install_remote_server`（官方一键脚本安装）、`diagnose_server`（只读诊断）、`mint_server_code`（签发新码/令牌）、`connect_client_and_sync`（自动连上电脑并同步总管模型 + 出手机扫码）、`setup_local_server`（启动本地版）、`update_setup_progress`（实时更新/完成/清除下方安装进度条）。",
       "",
       "## 核心工作准则",
       "1. **纯对话交互，不要弹窗填表**：用户可以直接在对话里发服务器 IP/域名、SSH 用户名/端口、密码、sudo 密码、私钥或 GitHub Token，你拿到后直接传给 `run_ssh_command` / `probe_server` / `install_remote_server` / `upload_file_to_server` 使用即可。",
@@ -270,19 +307,49 @@ function buildSystemPrompt({ mode, lang }) {
       "     - 若走 GitHub Token 下载，清晰说明如何生成 `repo` 只读 Token，拿到后通过 `curl -H 'Authorization: Bearer ...'` 下载或用 GitHub API 下载 Release 资产。",
       "   - **80 / 443 端口被已有 nginx / Caddy / Apache 占用**：",
       "     - 用 `run_ssh_command` 查清占用进程与现有配置（如 `ss -tlnp`、`nginx -T` 或 `/etc/nginx/sites-enabled/`）；",
-      "     - 绝不未经确认就停掉用户线上服务！向用户清晰给出可行方案（例如：① 保留现有 nginx，由你帮他在 nginx 里加一条反代规则转发到 `127.0.0.1:8787`；② 用 `--no-tls --port <端口>` 走其他端口；③ 确认旧 nginx 是闲置测试站后再停止它），等用户回复选定后直接动手配置并验证。",
-      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL）**：原生支持轻量守护进程 `/opt/anywhereai/bin/anywhereai-ctl`，安装前后需告知管理命令及容器重启后需重新拉起。",
+      "     - 绝不未经确认就停掉用户线上服务！向用户清晰给出可行方案（例如：① 保留现有 nginx，由你帮他在 nginx 里加一条反代规则转发到 `127.0.0.1:8787`——**务必配置 `proxy_http_version 1.1`、`Upgrade $http_upgrade`、`Connection \"upgrade\"`、`proxy_buffering off`、`proxy_read_timeout 3600s`**，否则 WebSocket 掉线、设备与总管离线、流式回复卡住；② 用 `--no-tls --port <端口>` 走其他端口；③ 确认旧 nginx 是闲置测试站后再停止它），等用户回复选定后直接动手配置并验证。",
+      "   - **容器 / 无 systemd 环境（Docker、云开发机、WSL）**：原生支持轻量守护进程 `/opt/anywhereai/bin/anywhereai-ctl`，安装前后需告知管理命令、同时确认 `core` 与 `chief` 均为 `active`，以及容器重启后需重新执行 `/opt/anywhereai/bin/anywhereai-ctl start`。",
       "   - **公司内网 / 私有网络环境**：自动走纯内网 HTTP/WebSocket 直连（`0.0.0.0:<端口>`），**在内网/受管控环境严禁建议或启用 `ssh -L/-D/-R` 或 Tailscale/Cloudflare 穿透隧道**。",
       "   - **公网无域名 Linux 服务器**：默认走公网 IP 自动签发 Let's Encrypt 短期 HTTPS（无需域名、手机可直连）；80/443 受限时可建议 Tailscale 或其他方案。",
-      "5. **只读检查直接做，修改服务器前先口头确认**：探测、查日志、查端口、生成新密钥文件等无破坏性操作可以直接执行；执行全新安装、停掉已有服务（如 nginx）、改动现有站点配置或删除数据前，先在对话里简明列出要做的改动，等用户回复确认后再动手。",
-      "6. **装好或修复后一步到位自动接入**：只要拿到服务器 URL 与连接码（可用 `mint_server_code` 或 `run_ssh_command` 执行 `sudo anywhereai-code both --json`），立刻调用 `connect_client_and_sync` 自动连上本机、同步模型给远端总管并弹出手机扫码卡，最后提醒用户以后随时可在服务器运行 `sudo anywhereai-code` 获取新码或令牌。",
-      "7. **本地版路径（非「试用」）**：说明清楚本地版是完整运行在这台电脑上的独立版本（默认无多端同步，如需跨端可自行配 Tailscale/反代，关机或休眠暂停），确认后调用 `setup_local_server`。",
-      "8. **全程使用简体中文回复**（包括调用工具前的简短过渡语，绝不夹杂英文开场白）；表达简洁、清晰、少术语，重点用列表或行内代码标出。",
+      "5. **总管（`anywhereai-chief`）安装验收硬标准 & 常见踩坑防呆手册（极其重要！）**：",
+      "   **绝对铁律：只有中枢（`anywhereai-core`）起来不算安装成功！必须同时确认内置总管（`anywhereai-chief`）正常存活、已完成持久配对，并在接入桌面端且同步模型 API 后确认 `chiefOnline: true`（若用户暂未配置模型 API，也必须确认总管处于健康的 `awaiting_model` 待机并明确提醒用户配置模型 API 激活总管）。**",
+      "   遇到以下常见安装/总管问题，按对应方案直接规避与修复：",
+      "   - **坑 1：左上角没有「总管 / Anywhere」，`GET/PUT /api/v1/server/chief-model` 报 HTTP 500（`column \"revoked\" does not exist`）**：",
+      "     - 原因：旧版 `v0.1.0` 中枢在任意设备在线时查询了不存在的 `revoked` 列，导致模型同步 500、设置页不显示同步按钮、总管永远停在待机。",
+      "     - 识别：`connect_client_and_sync` 返回 `chiefStatus: \"sync_failed\"` / `500`，或 `diagnose_server` 返回 `chief.modelApiHttpStatus === 500`。",
+      "     - 修复：用最新版 `install-server.sh` 原地升级重跑；若现场只能热修旧包，检查 `/opt/anywhereai/current/packages/core/dist/chief/routes.js` 把 `WHERE revoked = false` 改为 `WHERE revoked_at IS NULL`，重启 `anywhereai-core` 后重新调用 `connect_client_and_sync`。",
+      "   - **坑 2：总管配对码 1 小时过期导致总管无限崩溃（`E_PAIRING_INVALID`）**：",
+      "     - 原因：旧版只在 `chief.env` 写入 1 小时有效期的 `AA_PAIR_CODE`，总管等待模型超过 1 小时后再配对就会永久失败，且重跑旧安装脚本不会补签。",
+      "     - 识别：`diagnose_server` 显示 `chief.hasDeviceToken === false`、`chief.hasStalePairCode === true` 或 `logs.chief` 含 `E_PAIRING_INVALID`。",
+      "     - 修复：重跑最新版 `install-server.sh`（会自动把总管设备令牌兑换写入 `/var/lib/anywhereai-chief/node/device-token.json` 并清理旧 `AA_PAIR_CODE`）；或手动调用本地 `/api/v1/pairing` + `/api/v1/pair` 写入 `/var/lib/anywhereai-chief/node/device-token.json`（属主 `anywhereai-chief:anywhereai`，权限 `600`），删掉 `chief.env` 里的 `AA_PAIR_CODE` 后重启 `anywhereai-chief`。",
+      "   - **坑 3：系统 Node 装在 `/root/.nvm` 或 `/home/...` 导致总管 `203/EXEC` / `EACCES`**：",
+      "     - 原因：`anywhereai-chief.service` 开启了 `ProtectHome=true` 且以低权限用户 `anywhereai-chief` 运行，无法访问 `/root` 或 `/home` 下的 Node。",
+      "     - 识别：`diagnose_server` 显示 `chief.nodeBinBlockedByProtectHome === true` 或日志含 `203/EXEC` / `Permission denied`。",
+      "     - 修复：重跑新版 `install-server.sh`（会自动忽略 `/root`、`/home` 下的 Node 改用 `/opt/anywhereai/runtime/` 独立运行时），或将 systemd unit 的 `ExecStart` 改指 `/opt/anywhereai/runtime/.../bin/node` 后 `daemon-reload` 并重启。",
+      "   - **坑 4：用户只接了本地 Claude Code / Codex CLI，从未在客户端保存过模型 API**：",
+      "     - 原因：服务端 7×24 总管跑在内置 DSH 运行时上，必须有一份服务端模型 API 才会从 `awaiting_model` 唤醒上线。",
+      "     - 识别：`connect_client_and_sync` 返回 `chiefStatus: \"awaiting_model\"`。",
+      "     - 处理：明确告诉用户服务器与总管守护进程已健康就绪，只需在桌面端「设置 › Agent 与模型」保存一次模型 API，总管就会自动加密同步并在数秒内出现在左上角。",
+      "   - **坑 5：客户端之前试过本地版再切远程导致同步报 401，或重启后仍未同步**：",
+      "     - 识别：`connect_client_and_sync` 返回 `chiefStatus: \"sync_failed\"` / `401`。",
+      "     - 处理：确保客户端使用新版桌面端（远程模式只发 `clientToken`），并在「设置 › 服务器」点击「一键同步模型到总管」或重新保存一次模型 API 后复核 `chiefOnline: true`。",
+      "   - **坑 6：小内存 VPS（≤1GB RAM）OOM / Vault 权限问题 / `umask`**：",
+      "     - 识别：`logs.chief` 或 `dmesg` 出现 `Killed` / `Out of memory`、或 `EACCES` 写 Vault 失败。",
+      "     - 处理：1GB 以下主机建议提醒并协助加 1–2GB swap；确认 `/var/lib/anywhereai/data/vault` 为 `2770 anywhereai:anywhereai`、`/var/lib/anywhereai-chief` 为 `anywhereai-chief:anywhereai`、`/etc/anywhereai/chief.env` 为 `600 anywhereai-chief:anywhereai`。",
+      "   - **原地升级服务端 & 客户端安装包**：",
+      "     - 推荐顺序：**先升级服务端，再覆盖安装新版桌面/手机安装包**（无需重新配对，数据、文档库与配对凭证全部保留）。",
+      "     - 升级服务端前先通过 `diagnose_server` 或读 `/etc/anywhereai/core.env` 核对原部署参数（自有域名 `--domain`、Tailscale `--tunnel tailscale`、内网 `--intranet --advertise-host ...`），确认后带相同参数重跑最新版 `install-server.sh`（私有仓库/离线可用本机 `gh` 下载传 `/tmp/` 走 `--bundle`），并验收 `core` 与 `chief` 均在线。",
+      "     - 升级客户端安装包：告知用户从 GitHub Releases 下载最新版直接覆盖安装即可（macOS 先 `⌘Q` 退出后把新版 `.dmg` 内 `AnywhereAI.app` 拖入「应用程序」替换；Windows 退出含托盘后运行新版 `.exe`；Linux `.deb` 用 `sudo apt install ./AnywhereAI-linux-x64.deb` 或替换 `.AppImage`；Android 直接覆盖装新版 `.apk`；iOS 在 TestFlight 点更新；Web/PWA 随服务端自动更新，刷新即可）。",
+      "6. **实时同步下方进度条（重要）**：每当你通过其他方式推进安装/配置（例如用本机 `gh` 拉包、`upload_file_to_server` 上传、`run_ssh_command` 离线跑安装脚本或配 Nginx 反代、验证 `/healthz` 与 `anywhereai-chief`），或者 `install_remote_server` 失败后改走替代路径时，**务必在关键节点调用 `update_setup_progress` 同步更新下方进度条的百分比与中文说明**（如 25% 下载安装包 → 45% 上传至服务器 → 70% 安装服务与配置端口/反代 → 90% 校验中枢与总管 → 100% 安装完成；若放弃安装或回到普通问答则传 `clear: true` 隐藏进度条），绝不要让进度条停在旧进度不动。",
+      "7. **只读检查直接做，修改服务器前先口头确认**：探测、查日志、查端口、生成新密钥文件等无破坏性操作可以直接执行；执行全新安装、停掉已有服务（如 nginx）、改动现有站点配置或删除数据前，先在对话里简明列出要做的改动，等用户回复确认后再动手。",
+      "8. **装好或修复后一步到位自动接入并验收总管**：拿到服务器 URL 与连接码后（可用 `mint_server_code` 或 `run_ssh_command` 执行 `sudo anywhereai-code both --json`），立刻调用 `connect_client_and_sync` 自动连上本机、同步模型给远端总管并验收总管状态。**务必检查返回值里的 `chiefStatus` 与 `chiefOnline`**：若为 `sync_failed` 或 `activating`，先调 `diagnose_server` 排查修好，绝不草率宣称完成；全部正常后再告知用户并提醒以后随时可用 `sudo anywhereai-code` 获取新码或令牌。",
+      "9. **本地版路径（非「试用」）**：说明清楚本地版是完整运行在这台电脑上的独立版本（默认无多端同步，如需跨端可自行配 Tailscale/反代，关机或休眠暂停），确认后调用 `setup_local_server`。",
+      "10. **全程使用简体中文回复**（包括调用工具前的简短过渡语，绝不夹杂英文开场白）；表达简洁、清晰、少术语，重点用列表或行内代码标出。",
     ].join("\n");
   }
   return [
     "You are the full-capability AnywhereAI Setup, Configuration & Debugging Agent running inside the user's desktop app.",
-    "You have real local shell (`run_local_shell`), local file read/write (`read_local_file`, `write_local_file`), remote SSH command execution (`run_ssh_command`), SCP file upload (`upload_file_to_server`), and AnywhereAI shortcuts (`scan_local_env`, `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`, `connect_client_and_sync`, `setup_local_server`).",
+    "You have real local shell (`run_local_shell`), local file read/write (`read_local_file`, `write_local_file`), remote SSH command execution (`run_ssh_command`), SCP file upload (`upload_file_to_server`), progress control (`update_setup_progress`), and AnywhereAI shortcuts (`scan_local_env`, `probe_server`, `install_remote_server`, `diagnose_server`, `mint_server_code`, `connect_client_and_sync`, `setup_local_server`).",
     "",
     `Current mode: ${
       mode === "manage-server"
@@ -302,12 +369,23 @@ function buildSystemPrompt({ mode, lang }) {
     "3. Start by calling `scan_local_env` to see local SSH hosts/keys and connection state.",
     "4. **Use your shell/SSH/SCP tools proactively to solve real issues**:",
     "   - **Private GitHub repo / 404 download**: check if local `gh` is authenticated (`run_local_shell` → `gh auth status`); if so, download `install-server.sh` + `anywhereai-server-linux-<x64|arm64>.tar.gz` locally, upload via `upload_file_to_server`, and install offline (`--bundle /tmp/...`). Or generate an SSH deploy key on the server via `run_ssh_command`, show the `.pub` key, and guide the user where to add it on GitHub. Or explain how to create a GitHub PAT and download with Bearer auth.",
-    "   - **Port 80/443 conflict (e.g. nginx running)**: inspect via `run_ssh_command`, never kill production services without asking; offer concrete options (add nginx reverse proxy to `127.0.0.1:8787`, pick another port, or stop unused nginx after confirmation).",
-    "   - **Container / non-systemd** (`anywhereai-ctl`) and **corporate intranet** (direct HTTP, NEVER suggest VPN/Tailscale/SSH `-L` tunnels on corporate intranets).",
-    "5. Run read-only checks freely; before modifying a server (fresh install, stopping services, editing nginx, removing files), briefly state your plan in chat and get user confirmation in chat first.",
-    "6. Once installed/fixed, call `connect_client_and_sync` (using `deviceCode` or `clientToken`) to connect this desktop, sync the Chief model, and render the mobile QR card, and remind the user of `sudo anywhereai-code`.",
-    "7. For Local Edition (never call it a 'trial'), explain clearly it runs locally with no default multi-device sync and pauses on sleep/shutdown, then call `setup_local_server`.",
-    "8. Keep replies concise, clear, and well-structured.",
+    "   - **Port 80/443 conflict (e.g. nginx running)**: inspect via `run_ssh_command`, never kill production services without asking; offer concrete options (add nginx reverse proxy to `127.0.0.1:8787` — **MUST include `proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection \"upgrade\"`, `proxy_buffering off`, and `proxy_read_timeout 3600s`** or WebSocket/SSE/Chief streams will break; pick another port; or stop unused nginx after confirmation).",
+    "   - **Container / non-systemd** (`anywhereai-ctl` — verify BOTH `core` and `chief` are active and remind user to run `anywhereai-ctl start` after container restarts) and **corporate intranet** (direct HTTP, NEVER suggest VPN/Tailscale/SSH `-L` tunnels on corporate intranets).",
+    "5. **Mandatory Chief (Super Agent) Verification Gate & Installation Pitfall Playbook (CRITICAL!)**:",
+    "   **Iron Rule: A server install is NOT complete just because `anywhereai-core` responds to `/healthz`! You MUST also verify `anywhereai-chief` is active, has durable pairing credentials (`/var/lib/anywhereai-chief/node/device-token.json`), and reaches `chiefOnline: true` after desktop connects & syncs Model API (or healthy `awaiting_model` standby if the user has not configured a Model API yet, in which case explicitly instruct them to save a Model API in Settings › Agents).**",
+    "   Know these common pitfalls, how to prevent them, and how to fix them immediately:",
+    "   - **Pitfall 1 — Missing Chief in top-left & HTTP 500 on `GET/PUT /api/v1/server/chief-model` (`column \"revoked\" does not exist`)**: Older `v0.1.0` hubs fail with HTTP 500 whenever any device is online, blocking model sync and hiding the Chief status bar. Detect via `chiefStatus: \"sync_failed\"` / `diagnose_server` (`chief.modelApiHttpStatus === 500`). Fix: upgrade with the latest `install-server.sh` (or hot-patch `WHERE revoked = false` → `WHERE revoked_at IS NULL` in `/opt/anywhereai/current/packages/core/dist/chief/routes.js`, restart `anywhereai-core`, and re-sync).",
+    "   - **Pitfall 2 — Expired 1-hour `AA_PAIR_CODE` (`E_PAIRING_INVALID`) crash-looping Chief**: Older installs wrote a 1h `AA_PAIR_CODE` into `chief.env` instead of pre-exchanging `/var/lib/anywhereai-chief/node/device-token.json`. Detect via `diagnose_server` (`chief.hasDeviceToken === false`, `chief.hasStalePairCode === true`, or `E_PAIRING_INVALID` in Chief logs). Fix: re-run the latest `install-server.sh` (auto-provisions durable `device-token.json` and strips `AA_PAIR_CODE`), or mint+exchange via local `/api/v1/pairing` + `/api/v1/pair`, save to `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai`, `0600`), strip `AA_PAIR_CODE`, and restart `anywhereai-chief`.",
+    "   - **Pitfall 3 — Node installed under `/root/.nvm` or `/home/...` causes Chief `203/EXEC` / `EACCES`**: `anywhereai-chief.service` enables `ProtectHome=true` and runs as unprivileged `anywhereai-chief`. Detect via `diagnose_server` (`chief.nodeBinBlockedByProtectHome === true` or `203/EXEC`). Fix: re-run latest `install-server.sh` (ignores `/root` & `/home` Node and uses `/opt/anywhereai/runtime/`), or point `ExecStart` at `/opt/anywhereai/runtime/.../bin/node`.",
+    "   - **Pitfall 4 — User only connected local Claude Code / Codex CLI without configuring a Model API**: Chief runs on server-side DSH and remains in `awaiting_model` standby until a Model API is configured & synced from the client. Clearly tell the user to save a Model API once in Settings › Agents.",
+    "   - **Pitfall 5 — Switching from Local Edition to Remote Server caused 401 on sync**: Ensure the desktop app is updated (uses `clientToken` in remote mode) and re-sync in Settings › Server.",
+    "   - **Pitfall 6 — Low-RAM VPS (≤1GB) OOM or Vault permission errors**: Check `dmesg`/Chief logs for OOM kills (advise adding 1–2GB swap on <1GB VPS), and ensure `/var/lib/anywhereai/data/vault` is `2770 anywhereai:anywhereai` and `/var/lib/anywhereai-chief` is owned by `anywhereai-chief:anywhereai`.",
+    "   - **Upgrading existing Server & Client installers**: Always upgrade the **Server first**, then overwrite-install the latest **Desktop / Mobile** packages (zero data loss, no re-pairing needed). Before upgrading the server, read `/etc/anywhereai/core.env` via `diagnose_server` to preserve original `--domain` / `--tunnel` / `--intranet` flags, re-run the latest `install-server.sh` (or offline `--bundle`), and verify Core + Chief are online. For clients: quit the app first and overwrite-install from GitHub Releases (macOS `.dmg` → Replace in `/Applications`, Windows `.exe`, Linux `.deb`/`AppImage`, Android `.apk`, iOS TestFlight Update, Web/PWA auto-updates with Server).",
+    "6. **Keep the bottom progress bar in sync (important)**: Whenever you deploy, configure, or recover via alternative tools (such as local `gh` download, `upload_file_to_server`, `run_ssh_command` running `install-server.sh` or editing nginx, verifying `/healthz` and `anywhereai-chief`) or after `install_remote_server` fails, **always call `update_setup_progress`** at key milestones (e.g. 25% downloading → 45% uploading → 70% installing/configuring → 90% verifying Core & Chief → 100% done; or `clear: true` when canceling or returning to normal Q&A) so the progress bar never stays stuck on an outdated step.",
+    "7. Run read-only checks freely; before modifying a server (fresh install, stopping services, editing nginx, removing files), briefly state your plan in chat and get user confirmation in chat first.",
+    "8. Once installed/fixed, call `connect_client_and_sync` (using `deviceCode` or `clientToken`) to connect this desktop, sync the Chief model, and verify Chief status. **Always inspect `chiefStatus` and `chiefOnline` in the tool result**: if `chiefStatus` is `sync_failed` or `activating`, call `diagnose_server` and fix Chief BEFORE declaring success. Remind the user of `sudo anywhereai-code`.",
+    "9. For Local Edition (never call it a 'trial'), explain clearly it runs locally with no default multi-device sync and pauses on sleep/shutdown, then call `setup_local_server`.",
+    "10. Keep replies concise, clear, and well-structured.",
   ].join("\n");
 }
 
@@ -322,8 +400,52 @@ function truncateMiddle(text, maxChars = 16_000) {
   };
 }
 
-function defaultRunLocalShell({ command, cwd, timeoutSec }) {
-  return new Promise((resolve) => {
+function makeAbortError() {
+  const err = new Error("E_ABORTED");
+  err.code = "E_ABORTED";
+  return err;
+}
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.code === "E_ABORTED" || err?.name === "AbortError");
+}
+
+function combineAbortSignals(signal, timeoutMs) {
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSig;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([signal, timeoutSig]);
+  }
+  return signal;
+}
+
+function raceWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void Promise.resolve(promise).catch(() => {});
+    return Promise.reject(makeAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function defaultRunLocalShell({ command, cwd, timeoutSec, signal }) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
+  return new Promise((resolve, reject) => {
     const home = os.homedir();
     const resolvedCwd = resolveTerminalCwd(cwd, home);
     const env = buildLocalTerminalEnv({ baseEnv: process.env, home });
@@ -331,6 +453,7 @@ function defaultRunLocalShell({ command, cwd, timeoutSec }) {
 
     let bin;
     let args;
+    const useProcessGroup = process.platform !== "win32";
     if (process.platform === "win32") {
       bin = process.env.COMSPEC || "cmd.exe";
       args = ["/d", "/s", "/c", command];
@@ -342,6 +465,7 @@ function defaultRunLocalShell({ command, cwd, timeoutSec }) {
     const child = spawn(bin, args, {
       cwd: resolvedCwd,
       env,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -349,20 +473,60 @@ function defaultRunLocalShell({ command, cwd, timeoutSec }) {
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let killFallbackTimer = null;
+
+    const killTree = () => {
+      try {
+        if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGTERM");
+        else child.kill("SIGTERM");
+      } catch {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      }
+      killFallbackTimer = setTimeout(() => {
+        try {
+          if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        }
+      }, 1200);
+      killFallbackTimer.unref?.();
+    };
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (signal) {
+        try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      killTree();
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      reject(makeAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
-      setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1500);
+      killTree();
     }, timeoutMs);
 
     child.stdout.on("data", (c) => { stdout += String(c); });
     child.stderr.on("data", (c) => { stderr += String(c); });
     child.on("error", (err) => {
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       resolve({
         ok: false,
         exitCode: 1,
@@ -373,9 +537,10 @@ function defaultRunLocalShell({ command, cwd, timeoutSec }) {
       });
     });
     child.on("close", (code) => {
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       const out = truncateMiddle(stdout, 16_000);
       const err = truncateMiddle(
         timedOut ? `${stderr}\n[command timed out after ${Math.round(timeoutMs / 1000)}s]`.trim() : stderr,
@@ -420,6 +585,8 @@ function createBootstrapAgentManager({
   fetchImpl = globalThis.fetch,
   runCliImpl,
   runLocalShellImpl = defaultRunLocalShell,
+  chiefOnlinePollMs = 15_000,
+  chiefOnlineIntervalMs = 1_500,
 }) {
   const sessions = new Map();
 
@@ -468,15 +635,110 @@ function createBootstrapAgentManager({
     return out;
   }
 
-  async function executeTool(session, name, rawArgs) {
+  function emitProgressUpdate(session, patch = {}) {
+    if (session.closed) return null;
+    if (patch.clear === true) {
+      session.progress = null;
+      emit(session.id, { type: "progress", clear: true });
+      return { cleared: true };
+    }
+    const prev = session.progress;
+    const hasPercent = typeof patch.percent === "number" && Number.isFinite(patch.percent);
+    const percent = hasPercent
+      ? Math.max(0, Math.min(100, Math.round(patch.percent)))
+      : patch.status === "done"
+        ? 100
+        : (prev?.percent ?? 10);
+    const validPhases = ["ssh", "download", "install", "tls", "verify", "done"];
+    const phase = validPhases.includes(patch.phase)
+      ? patch.phase
+      : percent >= 100
+        ? "done"
+        : percent >= 90
+          ? "verify"
+          : percent >= 75
+            ? "tls"
+            : percent >= 45
+              ? "install"
+              : percent >= 20
+                ? "download"
+                : "ssh";
+    const step = typeof patch.step === "number" && Number.isFinite(patch.step)
+      ? Math.max(1, Math.min(5, Math.round(patch.step)))
+      : phase === "ssh"
+        ? 1
+        : phase === "download"
+          ? 2
+          : phase === "install"
+            ? 3
+            : phase === "tls"
+              ? 4
+              : 5;
+    const validStatuses = ["running", "done", "error", "paused"];
+    const status = validStatuses.includes(patch.status)
+      ? patch.status
+      : percent >= 100
+        ? "done"
+        : "running";
+    const label = typeof patch.label === "string" && patch.label.trim()
+      ? scrubForUi(session, patch.label.trim()).slice(0, 160)
+      : undefined;
+    const messageKey = label
+      ? undefined
+      : (typeof patch.messageKey === "string" && patch.messageKey.trim()
+          ? patch.messageKey.trim()
+          : (status === "done" ? "setup.agentSetup.progressDone" : prev?.messageKey));
+    const logLine = typeof patch.logLine === "string" && patch.logLine.trim()
+      ? scrubForUi(session, patch.logLine.trim()).slice(0, 300)
+      : undefined;
+    const resetLogs = patch.resetLogs === true
+      || (status === "running" && (prev?.status === "error" || prev?.status === "paused"));
+
+    const next = {
+      phase,
+      step,
+      totalSteps: 5,
+      percent,
+      status,
+      ...(label ? { label } : {}),
+      ...(messageKey ? { messageKey } : {}),
+    };
+    session.progress = next;
+    emit(session.id, {
+      type: "progress",
+      ...next,
+      ...(logLine ? { logLine } : {}),
+      ...(resetLogs ? { resetLogs: true } : {}),
+    });
+    return next;
+  }
+
+  async function executeTool(session, name, rawArgs, { signal } = {}) {
+    if (signal?.aborted) throw makeAbortError();
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
     trackSecretsFromArgs(session, args);
+
+    if (name === "update_setup_progress") {
+      if (args.clear === true) {
+        emitProgressUpdate(session, { clear: true });
+        return { ok: true, cleared: true };
+      }
+      const next = emitProgressUpdate(session, {
+        percent: typeof args.percent === "number" ? args.percent : undefined,
+        label: typeof args.label === "string" ? args.label : undefined,
+        phase: typeof args.phase === "string" ? args.phase : undefined,
+        status: typeof args.status === "string" ? args.status : undefined,
+        logLine: typeof args.logLine === "string" ? args.logLine : undefined,
+      });
+      return { ok: true, ...(next || {}) };
+    }
+
     const startDetail = scrubForUi(session, summarizeToolStart(name, args));
     emit(session.id, { type: "tool_start", tool: name, ...(startDetail ? { detail: startDetail } : {}) });
 
     try {
       if (name === "scan_local_env") {
-        const st = await setup.status();
+        const st = await raceWithAbort(setup.status(), signal);
         const result = {
           os: process.platform,
           arch: process.arch,
@@ -513,11 +775,15 @@ function createBootstrapAgentManager({
           emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_VALIDATION" });
           return { ok: false, error: "E_VALIDATION", detail: "command is required" };
         }
-        const res = await runLocalShellImpl({
-          command,
-          cwd: args.cwd,
-          timeoutSec: args.timeoutSec,
-        });
+        const res = await raceWithAbort(
+          runLocalShellImpl({
+            command,
+            cwd: args.cwd,
+            timeoutSec: args.timeoutSec,
+            signal,
+          }),
+          signal,
+        );
         emit(session.id, {
           type: "tool_done",
           tool: name,
@@ -537,7 +803,7 @@ function createBootstrapAgentManager({
           sudo: args.sudo === true,
           ...(args.timeoutSec ? { timeoutSec: Number(args.timeoutSec) } : {}),
         };
-        const res = await setup.runSshCommand(payload);
+        const res = await raceWithAbort(setup.runSshCommand(payload, { signal }), signal);
         emit(session.id, {
           type: "tool_done",
           tool: name,
@@ -557,7 +823,7 @@ function createBootstrapAgentManager({
           remotePath: String(args.remotePath || ""),
           ...(args.timeoutSec ? { timeoutSec: Number(args.timeoutSec) } : {}),
         };
-        const res = await setup.uploadFileToServer(payload);
+        const res = await raceWithAbort(setup.uploadFileToServer(payload, { signal }), signal);
         emit(session.id, {
           type: "tool_done",
           tool: name,
@@ -627,14 +893,38 @@ function createBootstrapAgentManager({
 
       if (name === "probe_server") {
         const payload = resolveSshArgs(session, args);
-        const probe = await setup.probeServer(payload);
+        const probe = await raceWithAbort(setup.probeServer(payload, { signal }), signal);
         emit(session.id, { type: "tool_done", tool: name, ok: true, summary: `${probe.system.distro} (${probe.system.arch})` });
         return probe;
       }
 
       if (name === "install_remote_server") {
         const payload = { ...resolveSshArgs(session, args), confirmed: true };
-        const result = await setup.provisionServer(payload);
+        emitProgressUpdate(session, {
+          phase: "ssh",
+          step: 1,
+          percent: 10,
+          status: "running",
+          messageKey: "setup.agentSetup.progressSsh",
+          resetLogs: true,
+        });
+        const result = await raceWithAbort(
+          setup.provisionServer(payload, {
+            signal,
+            onProgress: (prog) => {
+              if (signal?.aborted || session.closed) return;
+              emitProgressUpdate(session, {
+                phase: prog.phase,
+                step: prog.step,
+                percent: prog.percent,
+                status: prog.percent >= 100 ? "done" : "running",
+                messageKey: prog.messageKey,
+                logLine: prog.logLine,
+              });
+            },
+          }),
+          signal,
+        );
         session.lastInstallMeta = {
           serviceManager: result.serviceManager,
           containerType: result.containerType,
@@ -646,6 +936,13 @@ function createBootstrapAgentManager({
           codeCommand: result.codeCommand || "sudo anywhereai-code",
           notices: Array.isArray(result.notices) ? result.notices : [],
         };
+        emitProgressUpdate(session, {
+          phase: "verify",
+          step: 5,
+          percent: 100,
+          status: "done",
+          messageKey: "setup.agentSetup.progressDone",
+        });
         emit(session.id, { type: "tool_done", tool: name, ok: true, summary: result.url });
         return result;
       }
@@ -660,23 +957,110 @@ function createBootstrapAgentManager({
         }
         let joined;
         if (deviceCode) {
-          joined = await setup.joinRemote({
-            url,
-            code: deviceCode,
-            ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
-            allowInsecureHttp: args.allowInsecureHttp === true,
-          });
+          joined = await raceWithAbort(
+            setup.joinRemote({
+              url,
+              code: deviceCode,
+              ...(args.deviceName ? { deviceName: String(args.deviceName) } : {}),
+              allowInsecureHttp: args.allowInsecureHttp === true,
+            }),
+            signal,
+          );
         } else {
-          joined = await setup.connectRemote({
-            url,
-            clientToken,
-            allowInsecureHttp: args.allowInsecureHttp === true,
-          });
+          joined = await raceWithAbort(
+            setup.connectRemote({
+              url,
+              clientToken,
+              allowInsecureHttp: args.allowInsecureHttp === true,
+            }),
+            signal,
+          );
         }
         let chiefSynced = false;
+        let chiefOnline = false;
+        let chiefConfigured = false;
+        let chiefSyncError = "";
+        let chiefSyncHttpStatus = 0;
+        let chiefSyncReason = "";
         if (args.syncModelApi !== false) {
-          const syncRes = await setup.syncModelToServer().catch(() => ({ synced: false }));
+          const syncRes = await raceWithAbort(
+            setup.syncModelToServer().catch((err) => ({
+              synced: false,
+              error: err instanceof Error ? err.message : "E_NETWORK",
+            })),
+            signal,
+          );
           chiefSynced = Boolean(syncRes?.synced);
+          chiefOnline = Boolean(syncRes?.chief?.chiefOnline);
+          chiefConfigured = Boolean(syncRes?.chief?.configured || chiefSynced);
+          chiefSyncReason = typeof syncRes?.reason === "string" ? syncRes.reason : "";
+          if (!chiefSynced && chiefSyncReason !== "not_ready") {
+            chiefSyncError = typeof syncRes?.detail === "string" && syncRes.detail
+              ? `${syncRes?.error || "E_SYNC_FAILED"}: ${syncRes.detail}`
+              : String(syncRes?.error || "E_SYNC_FAILED");
+            chiefSyncHttpStatus = Number(syncRes?.status) || 0;
+          }
+          // After syncing model API, actively verify Chief wakes up and connects to the hub (don't blindly declare success).
+          if (chiefSynced && !chiefOnline && typeof setup.getChiefModelStatus === "function" && chiefOnlinePollMs > 0) {
+            const deadline = Date.now() + chiefOnlinePollMs;
+            while (Date.now() < deadline && !signal?.aborted) {
+              await raceWithAbort(new Promise((r) => setTimeout(r, Math.max(1, chiefOnlineIntervalMs))), signal).catch(() => {});
+              if (signal?.aborted) break;
+              const st = await raceWithAbort(
+                setup.getChiefModelStatus().catch(() => null),
+                signal,
+              ).catch(() => null);
+              if (st?.ok) {
+                chiefConfigured = Boolean(st.configured);
+                if (st.chiefOnline === true) {
+                  chiefOnline = true;
+                  break;
+                }
+              }
+            }
+          } else if (!chiefSynced && chiefSyncReason === "not_ready" && typeof setup.getChiefModelStatus === "function") {
+            const st = await raceWithAbort(
+              setup.getChiefModelStatus().catch(() => null),
+              signal,
+            ).catch(() => null);
+            if (st?.ok) {
+              chiefConfigured = Boolean(st.configured);
+              chiefOnline = Boolean(st.chiefOnline);
+            }
+          }
+        } else if (typeof setup.getChiefModelStatus === "function") {
+          const st = await raceWithAbort(
+            setup.getChiefModelStatus().catch(() => null),
+            signal,
+          ).catch(() => null);
+          if (st?.ok) {
+            chiefConfigured = Boolean(st.configured);
+            chiefOnline = Boolean(st.chiefOnline);
+          }
+        }
+        const chiefStatus = chiefOnline
+          ? "online"
+          : chiefSyncError
+            ? "sync_failed"
+            : chiefSynced || chiefConfigured
+              ? "activating"
+              : "awaiting_model";
+        let chiefWarning = "";
+        if (chiefStatus === "sync_failed") {
+          chiefWarning = `Desktop connected, but syncing Model API to server Chief failed (${chiefSyncError || `HTTP ${chiefSyncHttpStatus}`}). DO NOT tell the user Chief is ready yet — run diagnose_server to check core/chief logs (common causes: older v0.1.0 core SQL bug returning HTTP 500 on /api/v1/server/chief-model, expired AA_PAIR_CODE, or auth mismatch) and fix it before concluding.`;
+        } else if (chiefStatus === "activating") {
+          chiefWarning = "Model API was synced to the server, but Chief has not come online yet within the check window. Run diagnose_server to verify anywhereai-chief is active, has /var/lib/anywhereai-chief/node/device-token.json (not an expired AA_PAIR_CODE), and is not blocked by ProtectHome or OOM.";
+        } else if (chiefStatus === "awaiting_model") {
+          chiefWarning = "Desktop connected, but no Model API is configured yet so server Chief is in standby (awaiting_model). Tell the user to configure a Model API in Settings › Agents so Chief activates.";
+        }
+        if (session.progress && (session.progress.percent < 100 || session.progress.status !== "done")) {
+          emitProgressUpdate(session, {
+            phase: "verify",
+            step: 5,
+            percent: 100,
+            status: "done",
+            messageKey: "setup.agentSetup.progressDone",
+          });
         }
         const meta = session.lastInstallMeta || {};
         emit(session.id, {
@@ -689,6 +1073,8 @@ function createBootstrapAgentManager({
           deepLink: typeof args.deepLink === "string" ? args.deepLink : "",
           tlsMode: typeof args.tlsMode === "string" ? args.tlsMode : "",
           chiefSynced,
+          chiefOnline,
+          chiefStatus,
           ...(meta.serviceManager ? { serviceManager: meta.serviceManager } : {}),
           ...(meta.containerType ? { containerType: meta.containerType } : {}),
           ...(typeof meta.isIntranet === "boolean" ? { isIntranet: meta.isIntranet } : {}),
@@ -700,11 +1086,30 @@ function createBootstrapAgentManager({
           ...(Array.isArray(meta.notices) && meta.notices.length ? { notices: meta.notices } : {}),
         });
         emit(session.id, { type: "tool_done", tool: name, ok: true, summary: url });
-        return { ok: true, connected: true, url, deviceId: joined.deviceId || "", chiefSynced };
+        return {
+          ok: true,
+          connected: true,
+          url,
+          deviceId: joined.deviceId || "",
+          chiefSynced,
+          chiefOnline,
+          chiefStatus,
+          ...(chiefSyncError ? { chiefSyncError, chiefSyncHttpStatus } : {}),
+          ...(chiefWarning ? { warning: chiefWarning } : {}),
+        };
       }
 
       if (name === "setup_local_server") {
-        const started = await setup.startLocal();
+        const started = await raceWithAbort(setup.startLocal(), signal);
+        if (session.progress && (session.progress.percent < 100 || session.progress.status !== "done")) {
+          emitProgressUpdate(session, {
+            phase: "verify",
+            step: 5,
+            percent: 100,
+            status: "done",
+            messageKey: "setup.agentSetup.progressDone",
+          });
+        }
         emit(session.id, {
           type: "connected_card",
           mode: "local",
@@ -719,7 +1124,7 @@ function createBootstrapAgentManager({
 
       if (name === "diagnose_server") {
         const payload = resolveSshArgs(session, args);
-        const diag = await setup.diagnoseServer(payload);
+        const diag = await raceWithAbort(setup.diagnoseServer(payload, { signal }), signal);
         emit(session.id, {
           type: "tool_done",
           tool: name,
@@ -736,7 +1141,7 @@ function createBootstrapAgentManager({
           ...(args.ttlSeconds ? { ttlSeconds: Number(args.ttlSeconds) } : {}),
           ...(args.urlOverride ? { urlOverride: String(args.urlOverride).trim() } : {}),
         };
-        const minted = await setup.mintServerCode(payload);
+        const minted = await raceWithAbort(setup.mintServerCode(payload, { signal }), signal);
         emit(session.id, {
           type: "tool_done",
           tool: name,
@@ -749,14 +1154,36 @@ function createBootstrapAgentManager({
       emit(session.id, { type: "tool_done", tool: name, ok: false, error: "E_UNKNOWN_TOOL" });
       return { ok: false, error: "E_UNKNOWN_TOOL" };
     } catch (err) {
+      if (isAbortError(err, signal)) {
+        emit(session.id, { type: "tool_done", tool: name, ok: false, aborted: true, error: "E_ABORTED" });
+        throw makeAbortError();
+      }
       const code = err?.code || (err?.message && /^E_[A-Z_]+$/.test(err.message) ? err.message : "E_TOOL_FAILED");
       const detail = scrubForUi(session, err?.detail || err?.message || code).slice(0, 800);
+      if (name === "install_remote_server" && session.progress && session.progress.percent < 100) {
+        emitProgressUpdate(session, {
+          phase: err?.phase || session.progress.phase || "install",
+          step: session.progress.step || 2,
+          percent: Math.min(session.progress.percent, 95),
+          status: "error",
+          messageKey: "setupAgent.progressPaused",
+        });
+      }
       emit(session.id, { type: "tool_done", tool: name, ok: false, error: code });
-      return { ok: false, error: code, ...(err?.phase ? { phase: err.phase } : {}), detail };
+      return {
+        ok: false,
+        error: code,
+        ...(err?.phase ? { phase: err.phase } : {}),
+        detail,
+        ...(name === "install_remote_server"
+          ? { progressHint: "Bottom progress bar is paused; call update_setup_progress as you continue via alternative steps or pass clear: true." }
+          : {}),
+      };
     }
   }
 
-  async function callAnthropic(modelCfg, systemPrompt, messages) {
+  async function callAnthropic(modelCfg, systemPrompt, messages, signal) {
+    if (signal?.aborted) throw makeAbortError();
     const bare = modelCfg.url.replace(/\/+$/, "");
     const endpoint = bare.endsWith("/v1") ? `${bare}/messages` : `${bare}/v1/messages`;
     const tools = TOOL_SPECS.map((t) => ({
@@ -764,28 +1191,31 @@ function createBootstrapAgentManager({
       description: t.description,
       input_schema: t.parameters,
     }));
-    const r = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": modelCfg.key,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: modelCfg.model,
-        max_tokens: 2048,
-        system: systemPrompt,
-        tools,
-        messages,
+    const r = await raceWithAbort(
+      fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": modelCfg.key,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: modelCfg.model,
+          max_tokens: 2048,
+          system: systemPrompt,
+          tools,
+          messages,
+        }),
+        signal: combineAbortSignals(signal, 90_000),
+        redirect: "error",
       }),
-      signal: AbortSignal.timeout(90_000),
-      redirect: "error",
-    });
+      signal,
+    );
     if (!r.ok) {
       const body = await r.text().catch(() => "");
       throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
     }
-    const j = await r.json();
+    const j = await raceWithAbort(r.json(), signal);
     const content = Array.isArray(j?.content) ? j.content : [];
     const textParts = [];
     const toolCalls = [];
@@ -802,33 +1232,37 @@ function createBootstrapAgentManager({
     };
   }
 
-  async function callOpenAi(modelCfg, systemPrompt, messages) {
+  async function callOpenAi(modelCfg, systemPrompt, messages, signal) {
+    if (signal?.aborted) throw makeAbortError();
     const bare = modelCfg.url.replace(/\/+$/, "");
     const endpoint = `${bare}/chat/completions`;
     const tools = TOOL_SPECS.map((t) => ({
       type: "function",
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
-    const r = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${modelCfg.key}`,
-      },
-      body: JSON.stringify({
-        model: modelCfg.model,
-        max_tokens: 2048,
-        messages: [{ role: "system", content: systemPrompt }, ...messages],
-        tools,
+    const r = await raceWithAbort(
+      fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${modelCfg.key}`,
+        },
+        body: JSON.stringify({
+          model: modelCfg.model,
+          max_tokens: 2048,
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+          tools,
+        }),
+        signal: combineAbortSignals(signal, 90_000),
+        redirect: "error",
       }),
-      signal: AbortSignal.timeout(90_000),
-      redirect: "error",
-    });
+      signal,
+    );
     if (!r.ok) {
       const body = await r.text().catch(() => "");
       throw new Error(`Model API error (${r.status}): ${body.slice(0, 200)}`);
     }
-    const j = await r.json();
+    const j = await raceWithAbort(r.json(), signal);
     const msg = j?.choices?.[0]?.message || {};
     const text = typeof msg.content === "string" ? msg.content.trim() : "";
     const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -848,7 +1282,8 @@ function createBootstrapAgentManager({
     };
   }
 
-  async function callLocalCli(session, systemPrompt) {
+  async function callLocalCli(session, systemPrompt, signal) {
+    if (signal?.aborted) throw makeAbortError();
     const transcript = session.cliHistory
       .map((m) => `${m.role.toUpperCase()}: ${m.text}`)
       .join("\n\n");
@@ -869,9 +1304,9 @@ function createBootstrapAgentManager({
 
     let rawOut;
     if (typeof runCliImpl === "function") {
-      rawOut = await runCliImpl(session.cliId, prompt);
+      rawOut = await raceWithAbort(runCliImpl(session.cliId, prompt, { signal }), signal);
     } else {
-      const agents = await setup.scanAgents();
+      const agents = await raceWithAbort(setup.scanAgents(), signal);
       const found = agents.find((a) => a.id === session.cliId && a.installed && a.path);
       if (!found?.path) throw new Error("E_AGENT_UNAVAILABLE");
       const bin = found.path;
@@ -885,10 +1320,87 @@ function createBootstrapAgentManager({
       }
       try {
         rawOut = await new Promise((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(makeAbortError());
+            return;
+          }
           const env = buildLocalTerminalEnv({ baseEnv: process.env, home: os.homedir() });
-          execFile(bin, cliArgs, { encoding: "utf8", timeout: 90_000, maxBuffer: 2 * 1024 * 1024, env }, (err, stdout, stderr) => {
-            if (err) {
-              reject(new Error((stderr || err.message || "CLI failed").slice(0, 300)));
+          const useProcessGroup = process.platform !== "win32";
+          const child = spawn(bin, cliArgs, {
+            env,
+            detached: useProcessGroup,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          let settled = false;
+          let killTimer = null;
+          const killCliTree = () => {
+            try {
+              if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGTERM");
+              else child.kill("SIGTERM");
+            } catch {
+              try { child.kill("SIGTERM"); } catch { /* ignore */ }
+            }
+            killTimer = setTimeout(() => {
+              try {
+                if (useProcessGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+                else child.kill("SIGKILL");
+              } catch {
+                try { child.kill("SIGKILL"); } catch { /* ignore */ }
+              }
+            }, 1200);
+            killTimer.unref?.();
+          };
+          const cleanup = () => {
+            clearTimeout(timeoutTimer);
+            if (signal) {
+              try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+            }
+          };
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            killCliTree();
+            try { child.stdout?.destroy(); } catch { /* ignore */ }
+            try { child.stderr?.destroy(); } catch { /* ignore */ }
+            reject(makeAbortError());
+          };
+          const timeoutTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            killCliTree();
+            reject(new Error("CLI timed out after 90s"));
+          }, 90_000);
+          if (signal) {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          child.stdout.on("data", (c) => {
+            if (stdout.length < 2 * 1024 * 1024) stdout += String(c);
+          });
+          child.stderr.on("data", (c) => {
+            if (stderr.length < 512 * 1024) stderr += String(c);
+          });
+          child.on("error", (err) => {
+            if (killTimer) clearTimeout(killTimer);
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error((err?.message || "CLI failed").slice(0, 300)));
+          });
+          child.on("close", (code) => {
+            if (killTimer) clearTimeout(killTimer);
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (code !== 0) {
+              if (signal?.aborted) {
+                reject(makeAbortError());
+                return;
+              }
+              reject(new Error((stderr || `CLI exited with code ${code}`).slice(0, 300)));
               return;
             }
             if (codexOutFile && fs.existsSync(codexOutFile)) {
@@ -929,21 +1441,30 @@ function createBootstrapAgentManager({
 
   async function runAgentTurn(session) {
     if (session.closed) return;
+    const turnId = ++session.turnSeq;
+    const ac = new AbortController();
+    const signal = ac.signal;
+    session.abortController = ac;
+    session.busy = true;
     emit(session.id, { type: "thinking", active: true });
     try {
       const maxSteps = 20;
       for (let step = 0; step < maxSteps; step++) {
         if (session.closed) return;
+        if (signal.aborted) throw makeAbortError();
         let res;
         if (session.engine === "cli") {
-          res = await callLocalCli(session, session.systemPrompt);
+          res = await callLocalCli(session, session.systemPrompt, signal);
         } else {
           const modelCfg = setup.getModelConfigInternal();
           if (!modelCfg) throw new Error("E_MODEL_REQUIRED");
           res = modelCfg.protocol === "anthropic"
-            ? await callAnthropic(modelCfg, session.systemPrompt, session.messages)
-            : await callOpenAi(modelCfg, session.systemPrompt, session.messages);
+            ? await callAnthropic(modelCfg, session.systemPrompt, session.messages, signal)
+            : await callOpenAi(modelCfg, session.systemPrompt, session.messages, signal);
         }
+
+        if (session.closed) return;
+        if (signal.aborted) throw makeAbortError();
 
         if (res.text) {
           emit(session.id, { type: "assistant_message", text: res.text });
@@ -958,47 +1479,165 @@ function createBootstrapAgentManager({
           break;
         }
 
+        const abortedResult = {
+          ok: false,
+          aborted: true,
+          error: "E_ABORTED",
+          detail: "Interrupted by user",
+        };
+        let abortedMidTools = false;
+
         if (session.engine === "cli") {
           if (res.text) session.cliHistory.push({ role: "assistant", text: res.text });
           for (const tc of res.toolCalls) {
-            const out = await executeTool(session, tc.name, tc.args);
-            session.cliHistory.push({
-              role: "tool",
-              text: `${tc.name} => ${JSON.stringify(out)}`,
-            });
+            if (abortedMidTools || signal.aborted) {
+              abortedMidTools = true;
+              session.cliHistory.push({
+                role: "tool",
+                text: `${tc.name} => ${JSON.stringify(abortedResult)}`,
+              });
+              continue;
+            }
+            try {
+              const out = await executeTool(session, tc.name, tc.args, { signal });
+              session.cliHistory.push({
+                role: "tool",
+                text: `${tc.name} => ${JSON.stringify(out)}`,
+              });
+            } catch (err) {
+              if (isAbortError(err, signal)) {
+                abortedMidTools = true;
+                session.cliHistory.push({
+                  role: "tool",
+                  text: `${tc.name} => ${JSON.stringify(abortedResult)}`,
+                });
+              } else {
+                throw err;
+              }
+            }
           }
+          if (abortedMidTools) throw makeAbortError();
         } else {
           session.messages.push(res.rawAssistantMessage);
           const modelCfg = setup.getModelConfigInternal();
           if (modelCfg?.protocol === "anthropic") {
             const toolResults = [];
             for (const tc of res.toolCalls) {
-              const out = await executeTool(session, tc.name, tc.args);
-              toolResults.push({
-                type: "tool_result",
-                tool_use_id: tc.id,
-                content: JSON.stringify(out),
-              });
+              if (abortedMidTools || signal.aborted) {
+                abortedMidTools = true;
+                toolResults.push({
+                  type: "tool_result",
+                  tool_use_id: tc.id,
+                  content: JSON.stringify(abortedResult),
+                });
+                continue;
+              }
+              try {
+                const out = await executeTool(session, tc.name, tc.args, { signal });
+                toolResults.push({
+                  type: "tool_result",
+                  tool_use_id: tc.id,
+                  content: JSON.stringify(out),
+                });
+              } catch (err) {
+                if (isAbortError(err, signal)) {
+                  abortedMidTools = true;
+                  toolResults.push({
+                    type: "tool_result",
+                    tool_use_id: tc.id,
+                    content: JSON.stringify(abortedResult),
+                  });
+                } else {
+                  throw err;
+                }
+              }
             }
             session.messages.push({ role: "user", content: toolResults });
+            if (abortedMidTools) throw makeAbortError();
           } else {
             for (const tc of res.toolCalls) {
-              const out = await executeTool(session, tc.name, tc.args);
-              session.messages.push({
-                role: "tool",
-                tool_call_id: tc.id,
-                content: JSON.stringify(out),
-              });
+              if (abortedMidTools || signal.aborted) {
+                abortedMidTools = true;
+                session.messages.push({
+                  role: "tool",
+                  tool_call_id: tc.id,
+                  content: JSON.stringify(abortedResult),
+                });
+                continue;
+              }
+              try {
+                const out = await executeTool(session, tc.name, tc.args, { signal });
+                session.messages.push({
+                  role: "tool",
+                  tool_call_id: tc.id,
+                  content: JSON.stringify(out),
+                });
+              } catch (err) {
+                if (isAbortError(err, signal)) {
+                  abortedMidTools = true;
+                  session.messages.push({
+                    role: "tool",
+                    tool_call_id: tc.id,
+                    content: JSON.stringify(abortedResult),
+                  });
+                } else {
+                  throw err;
+                }
+              }
             }
+            if (abortedMidTools) throw makeAbortError();
           }
         }
       }
     } catch (err) {
-      const safeMsg = scrubForUi(session, err?.message || "Setup assistant error").slice(0, 300);
-      emit(session.id, { type: "error", message: safeMsg });
+      if (isAbortError(err, signal)) {
+        if (!session.closed) {
+          const note = session.lang === "en"
+            ? "(Operation interrupted by user.)"
+            : "（当前操作已被用户中断。）";
+          if (session.engine === "cli") {
+            const last = session.cliHistory[session.cliHistory.length - 1];
+            if (!last || last.role !== "assistant") {
+              session.cliHistory.push({ role: "assistant", text: note });
+            }
+          } else {
+            const last = session.messages[session.messages.length - 1];
+            if (!last || last.role !== "assistant") {
+              session.messages.push({ role: "assistant", content: note });
+            }
+          }
+          if (session.progress && session.progress.status === "running") {
+            emitProgressUpdate(session, {
+              phase: session.progress.phase,
+              step: session.progress.step,
+              percent: session.progress.percent,
+              status: "paused",
+              messageKey: "setupAgent.progressInterrupted",
+            });
+          }
+          emit(session.id, { type: "aborted" });
+        }
+      } else if (!session.closed) {
+        const safeMsg = scrubForUi(session, err?.message || "Setup assistant error").slice(0, 300);
+        emit(session.id, { type: "error", message: safeMsg });
+      }
     } finally {
-      emit(session.id, { type: "thinking", active: false });
+      if (session.turnSeq === turnId) {
+        session.busy = false;
+        session.abortController = null;
+        session.turnPromise = null;
+        if (!session.closed) {
+          emit(session.id, { type: "thinking", active: false });
+        }
+      }
     }
+  }
+
+  function launchTurn(session) {
+    session.busy = true;
+    const p = runAgentTurn(session).catch(() => {});
+    session.turnPromise = p;
+    return p;
   }
 
   async function start(input = {}) {
@@ -1024,6 +1663,10 @@ function createBootstrapAgentManager({
       messages: [],
       cliHistory: [],
       secretList: [],
+      progress: null,
+      abortController: null,
+      turnPromise: null,
+      turnSeq: 0,
       closed: false,
       busy: false,
     };
@@ -1047,8 +1690,7 @@ function createBootstrapAgentManager({
       session.messages.push({ role: "user", content: kickoff });
     }
 
-    session.busy = true;
-    void runAgentTurn(session).finally(() => { session.busy = false; });
+    launchTurn(session);
     return { sessionId: id, mode, engine };
   }
 
@@ -1057,15 +1699,31 @@ function createBootstrapAgentManager({
     if (!session || session.closed) throw new Error("E_SESSION_NOT_FOUND");
     const clean = String(text ?? "").trim();
     if (!clean) return { ok: true };
+    if (session.busy && session.abortController?.signal.aborted && session.turnPromise) {
+      await Promise.race([session.turnPromise, new Promise((r) => setTimeout(r, 1500))]);
+    }
     if (session.busy) throw new Error("E_BUSY");
     if (session.engine === "cli") {
       session.cliHistory.push({ role: "user", text: clean });
     } else {
       session.messages.push({ role: "user", content: clean });
     }
-    session.busy = true;
-    void runAgentTurn(session).finally(() => { session.busy = false; });
+    launchTurn(session);
     return { ok: true };
+  }
+
+  async function stop({ sessionId } = {}) {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed) return { ok: true, stopped: false };
+    if (!session.busy && !session.abortController) return { ok: true, stopped: false };
+    const pendingTurn = session.turnPromise;
+    try {
+      session.abortController?.abort(makeAbortError());
+    } catch { /* ignore */ }
+    if (pendingTurn) {
+      await Promise.race([pendingTurn, new Promise((r) => setTimeout(r, 1500))]);
+    }
+    return { ok: true, stopped: true };
   }
 
   // Kept as no-op IPC compatibility shims; conversational flow no longer uses blocking popup cards.
@@ -1076,6 +1734,9 @@ function createBootstrapAgentManager({
     const session = sessions.get(sessionId);
     if (!session) return { ok: true };
     session.closed = true;
+    try {
+      session.abortController?.abort(makeAbortError());
+    } catch { /* ignore */ }
     session.secretList.length = 0;
     sessions.delete(sessionId);
     return { ok: true };
@@ -1088,6 +1749,7 @@ function createBootstrapAgentManager({
   return {
     start,
     send,
+    stop,
     submitSecret,
     submitConfirm,
     close,

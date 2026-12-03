@@ -82,12 +82,99 @@ sudo bash ops/install-server.sh --bundle ./dist/anywhereai-server-linux-x64.tar.
 ### 3. Verify Server Health
 
 ```bash
+# systemd hosts:
 systemctl is-active anywhereai-core anywhereai-chief
+sudo cat /var/lib/anywhereai-chief/node/status.json
+# container / non-systemd hosts:
+# /opt/anywhereai/bin/anywhereai-ctl status
+
 curl https://<your-domain-or-ip>/healthz
 # => {"ok":true}
 ```
 
-> **Using your own AI Agent to install?** Point Claude Code, Codex, Cursor, or Antigravity at [AGENT_INSTALL.md](../AGENT_INSTALL.md).
+> **Using your own AI Agent to install or upgrade?** Point Claude Code, Codex, Cursor, or Antigravity at [AGENT_INSTALL.md](../AGENT_INSTALL.md).
+
+---
+
+## Upgrading AnywhereAI (Server & Clients)
+
+Recommended upgrade order: **upgrade the 24/7 Server first, then upgrade your Desktop & Mobile clients**. All upgrades are in-place and preserve your data, Markdown Vault, model configuration, and device pairings — **no re-pairing is needed**.
+
+### 1. Upgrading the 24/7 Linux Server
+
+`install-server.sh` is fully idempotent: it unpacks the new release into `/opt/anywhereai/releases/<timestamp>`, atomically updates `/opt/anywhereai/current`, applies any new Postgres migrations automatically, preserves `/var/lib/anywhereai/data` (database + Markdown Vault), `/etc/anywhereai/*.env`, `/var/lib/anywhereai-chief/`, and TLS certificates, self-heals any missing/expired Chief device token, restarts `anywhereai-core` and `anywhereai-chief`, and verifies both services are healthy before exiting.
+
+- **Option A — Built-in AI Maintenance Assistant**: In the Desktop App, open **Settings → Server → Maintain server with AI** and ask it to upgrade the server.
+- **Option B — Re-run `install-server.sh` on the server** (pass the same `--domain`, `--tunnel`, `--intranet`, or `--mirror` flags you originally used; existing `AA_PORT` and `AA_HOST` in `/etc/anywhereai/core.env` are preserved automatically):
+
+```bash
+# Upgrade to latest release (default public-IP HTTPS):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
+
+# Upgrade with your original custom domain:
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --domain hub.example.com --email you@example.com
+
+# Upgrade via China mirror:
+curl -fsSL https://ghfast.top/https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+  | sudo bash -s -- --mirror https://ghfast.top/
+
+# Upgrade to a specific release tag (e.g. v0.2.0):
+curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/download/v0.2.0/install-server.sh \
+  | sudo env AA_RELEASE_TAG=v0.2.0 bash
+
+# Offline upgrade from a locally downloaded or custom-built tarball:
+sudo bash ops/install-server.sh --bundle /tmp/anywhereai-server-linux-x64.tar.gz --domain hub.example.com
+```
+
+> **Upgrading from early `v0.1.0`?** Re-running the latest `install-server.sh` automatically fixes Chief model sync and provisions a durable `/var/lib/anywhereai-chief/node/device-token.json` (clearing any expired `AA_PAIR_CODE`). Once upgraded, open **Settings → Server** in Desktop — if Chief still shows standby, click **Sync model to Chief** once and it will appear in the top-left Agent list within seconds.
+
+> **Previous release snapshots**: Older unpacked bundles remain under `/opt/anywhereai/releases/<timestamp>/`. Note that database migrations run forward on boot, so back up `/var/lib/anywhereai/data` before jumping across major versions if you need guaranteed rollback.
+
+### 2. Upgrading Desktop Client Installers
+
+All Desktop settings, encrypted pairing tokens (`setup-secrets.bin`), agent selections, and Local Edition data live in your user data directory outside the application bundle — overwriting the app keeps everything intact.
+
+- **macOS (`.dmg`)**:
+  1. Quit AnywhereAI completely (`⌘Q`).
+  2. Download the latest `AnywhereAI-mac-arm64.dmg` (Apple Silicon) or `AnywhereAI-mac-x64.dmg` (Intel) from [GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest).
+  3. Open the `.dmg`, drag **AnywhereAI.app** into `/Applications`, click **Replace**, and reopen.
+  *(CLI update on macOS:)*
+  ```bash
+  osascript -e 'quit app "AnywhereAI"' 2>/dev/null || true
+  ARCH=$([ "$(uname -m)" = "arm64" ] && echo "arm64" || echo "x64")
+  URL="https://github.com/Fanzy27/AnywhereAI/releases/latest/download/AnywhereAI-mac-${ARCH}.dmg"
+  curl -fsSL "$URL" -o /tmp/AnywhereAI.dmg || curl -fsSL "https://ghfast.top/${URL}" -o /tmp/AnywhereAI.dmg
+  MOUNT=$(hdiutil attach /tmp/AnywhereAI.dmg -nobrowse | awk '/\/Volumes\// {for (i=3;i<=NF;i++) printf "%s%s",$i,(i<NF?" ":""); print ""}' | tail -n 1)
+  rm -rf /Applications/AnywhereAI.app && cp -R "${MOUNT}/AnywhereAI.app" /Applications/AnywhereAI.app
+  hdiutil detach "$MOUNT" -quiet && rm -f /tmp/AnywhereAI.dmg
+  open /Applications/AnywhereAI.app
+  ```
+- **Windows (`.exe`)**:
+  1. Exit AnywhereAI completely (right-click the system tray icon → **Quit**).
+  2. Download and run the latest `AnywhereAI-win-x64.exe` — it upgrades the existing installation in place.
+- **Linux Desktop (`.deb` / `.AppImage`)**:
+  - **`.deb`**:
+    ```bash
+    curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/AnywhereAI-linux-x64.deb -o /tmp/AnywhereAI.deb
+    sudo apt install -y /tmp/AnywhereAI.deb && rm -f /tmp/AnywhereAI.deb
+    ```
+  - **`.AppImage`**: Quit the running app, download the latest `AnywhereAI-linux-x64.AppImage`, `chmod +x`, and overwrite your previous `.AppImage`.
+
+### 3. Upgrading Mobile & Web Clients
+
+- **Android (`.apk`)**: Download the latest `AnywhereAI-android.apk` from [GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest) and install over the existing app (all pairings and settings stay intact).
+- **iOS (TestFlight)**: Open **TestFlight** and tap **Update** on AnywhereAI.
+- **Web / PWA**: Bundled directly inside the Server package (`/opt/anywhereai/current/web`), so it updates automatically when you upgrade the Server — hard-refresh the browser (`⌘⇧R` / `Ctrl+Shift+R`) or reopen the PWA.
+
+### 4. Upgrading a Source Checkout (Developers)
+
+```bash
+git pull --ff-only
+npm ci && npm run build
+(cd agents && npm run build)
+(cd web && npm ci && npm run build)
+```
 
 ---
 

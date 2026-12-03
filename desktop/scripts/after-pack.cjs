@@ -3,12 +3,14 @@
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
-const { dedupeEmbeddedPgLibs } = require("./pg-dedupe.cjs");
+const { Arch } = require("builder-util");
+const { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries } = require("./pg-dedupe.cjs");
 
 /**
  * Post-pack hook (runs BEFORE electron-builder's macOS Developer ID signing phase):
  * 1. Deduplicates byte-identical `@embedded-postgres/*\/native/lib` `.dylib`/`.so` copies into
- *    relative symlinks (in case electron-builder dereferenced symlinks while copying extraResources).
+ *    relative symlinks (in case electron-builder dereferenced symlinks while copying extraResources)
+ *    and strips unused architecture slices from macOS universal Mach-O binaries via `lipo -thin`.
  * 2. Ensures unsigned macOS builds receive a clean ad-hoc signature (`codesign --force --deep --sign -`)
  *    instead of retaining Electron's broken template signature ("code has no resources but signature
  *    indicates they must be present"). Signed Developer ID builds skip ad-hoc signing and let
@@ -35,6 +37,15 @@ module.exports = async (context) => {
       console.log(
         `[afterPack] deduplicated ${pgDedupe.linked} @embedded-postgres shared lib(s) (saved ${(pgDedupe.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
       );
+    }
+    if (platform === "darwin") {
+      const targetArch = Arch[context.arch] || process.arch;
+      const pgThin = thinEmbeddedPgBinaries(runtimeNodeModules, { platform, arch: targetArch });
+      if (pgThin.thinned > 0) {
+        console.log(
+          `[afterPack] thinned ${pgThin.thinned} universal @embedded-postgres Mach-O file(s) to ${targetArch} (saved ${(pgThin.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
+        );
+      }
     }
   }
 

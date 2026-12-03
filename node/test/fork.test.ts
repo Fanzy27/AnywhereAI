@@ -9,12 +9,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DeviceNode } from '../src/node.ts'
 import { DraftEmitter } from '../src/adapters/emitter.ts'
-import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
+import type { AgentAdapter, AdapterSession, ForkOptions } from '../src/adapters/types.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
-function sessionFor(sessionId: string, fork?: (boundary: 'last_turn_end' | 'now') => Promise<{ forkRef: string }>): AdapterSession {
+function sessionFor(sessionId: string, fork?: (boundary: 'last_turn_end' | 'now', opts?: ForkOptions) => Promise<{ forkRef: string }>): AdapterSession {
   const emitter = new DraftEmitter(sessionId)
   return {
     sessionId, engineRef: () => 'native-' + sessionId, whenEngineRef: async () => 'native-' + sessionId,
@@ -25,7 +25,7 @@ function sessionFor(sessionId: string, fork?: (boundary: 'last_turn_end' | 'now'
   }
 }
 
-async function setup(fork?: (boundary: 'last_turn_end' | 'now') => Promise<{ forkRef: string }>) {
+async function setup(fork?: (boundary: 'last_turn_end' | 'now', opts?: ForkOptions) => Promise<{ forkRef: string }>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-fork-')))
   const homeDir = join(root, 'home'); mkdirSync(homeDir)
   const workspace = join(root, 'workspace'); mkdirSync(workspace)
@@ -80,5 +80,29 @@ test('fork: unknown session is E_SESSION_NOT_FOUND', async () => {
   try {
     await assert.rejects(hub.call('node.session.fork', { sessionId: 'nope', boundary: 'last_turn_end', writes: false }),
       (e: any) => e.code === 'E_SESSION_NOT_FOUND')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('fork: forwards upToAt and preserves structured error details from adapter', async () => {
+  const received: Array<{ boundary: string; upToAt?: number }> = []
+  let failOnce = false
+  const { hub, node, workspace } = await setup(async (boundary, opts) => {
+    received.push({ boundary, ...(opts?.upToAt !== undefined ? { upToAt: opts.upToAt } : {}) })
+    if (failOnce) {
+      throw Object.assign(new Error('busy'), { code: 'E_CONFLICT', details: { reason: 'fork_busy' } })
+    }
+    return { forkRef: 'native-fork-2' }
+  })
+  try {
+    await openSession(hub, workspace)
+    const out = await hub.call('node.session.fork', { sessionId: 'F1', boundary: 'last_turn_end', writes: false, upToAt: 123456 })
+    assert.deepEqual(out, { forkRef: 'native-fork-2' })
+    assert.deepEqual(received, [{ boundary: 'last_turn_end', upToAt: 123456 }])
+
+    failOnce = true
+    await assert.rejects(
+      hub.call('node.session.fork', { sessionId: 'F1', boundary: 'last_turn_end', writes: false }),
+      (e: any) => e.code === 'E_CONFLICT' && e.details?.reason === 'fork_busy',
+    )
   } finally { await node.stop(); await hub.close() }
 })

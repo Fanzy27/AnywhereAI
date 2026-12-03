@@ -94,4 +94,65 @@ test('message-level fork includes the enclosing turn end (not a permanent workin
   assert.equal(snap.body.session.state, 'idle')
   assert.ok(snap.body.events.some((e: { kind: string }) => e.kind === 'turn_ended'), 'fork must close the copied turn')
   assert.equal(r.body.session.turnCount, 1)
+  assert.equal(forkCalls[0].upToAt, 3000, 'hub must forward upToAt to node.session.fork')
+})
+
+test('fork survives early resume events on target session without seq collision and inherits model/effort/parentSessionId', async () => {
+  reset()
+  await dev.upsertSession('src6', { agentId: 'codex', title: 'Race fork', model: 'claude-opus-4-6', effort: 'high', engineRef: 'eng-src6' })
+  await dev.append('src6', [
+    { ...ev('src6', 'user_message', 1, { input: 'turn 1', evidence: 'conversation' }), receivedAt: 1000 },
+    { ...ev('src6', 'turn_started', 2), receivedAt: 1100 },
+    { ...ev('src6', 'text_delta', 3, { text: 'reply 1' }), receivedAt: 1200 },
+    { ...ev('src6', 'turn_ended', 4), receivedAt: 1300 },
+  ])
+  // Simulate device forgetting src6 once (triggers ensureDeviceSession recovery) AND emitting commands_updated/mode_changed
+  // right after the new forked session is persisted, before copyForkTimeline runs.
+  let missedOnce = true
+  const origForkHandler = dev.handlers.get('node.session.fork')!
+  const origOpenHandler = dev.handlers.get('node.session.open')!
+  dev.handlers.set('node.session.fork', (params: any) => {
+    forkCalls.push(params)
+    if (missedOnce) {
+      missedOnce = false
+      throw Object.assign(new Error('unknown session'), { code: 'E_SESSION_NOT_FOUND' })
+    }
+    return forkReply
+  })
+  const origUpsert = env.hub.store.upsertSession.bind(env.hub.store)
+  let injectedEarly = false
+  env.hub.store.upsertSession = (async (...args: Parameters<typeof origUpsert>) => {
+    const saved = await origUpsert(...args)
+    if (!injectedEarly && saved.engineRef === 'native-fork-1') {
+      injectedEarly = true
+      await env.hub.store.append(saved.deviceId ?? null, saved.id, [
+        { ...ev(saved.id, 'commands_updated', 1, { commands: [{ name: 'plan' }] }) },
+        { ...ev(saved.id, 'mode_changed', 2, { planMode: true, modeId: 'plan' }) },
+      ])
+    }
+    return saved
+  }) as typeof origUpsert
+  try {
+    const r = await env.http('POST', '/api/v1/sessions/src6/fork', { body: {} })
+    assert.equal(r.status, 201, JSON.stringify(r.body))
+    assert.equal(injectedEarly, true, 'early resume events must have been injected before copyForkTimeline')
+    assert.equal(r.body.session.model, 'claude-opus-4-6')
+    assert.equal(r.body.session.effort, 'high')
+    assert.equal(r.body.session.parentSessionId, 'src6')
+    assert.equal(r.body.session.lastSeq, 6, '4 copied history events + 2 shifted resume events')
+    const snap = await env.http('GET', `/api/v1/sessions/${r.body.session.id}/snapshot`)
+    const kinds = snap.body.events.map((e: { kind: string; seq: number }) => `${e.seq}:${e.kind}`)
+    assert.deepEqual(kinds, [
+      '1:user_message',
+      '2:turn_started',
+      '3:text_delta',
+      '4:turn_ended',
+      '5:commands_updated',
+      '6:mode_changed',
+    ])
+  } finally {
+    env.hub.store.upsertSession = origUpsert
+    dev.handlers.set('node.session.fork', origForkHandler)
+    dev.handlers.set('node.session.open', origOpenHandler)
+  }
 })

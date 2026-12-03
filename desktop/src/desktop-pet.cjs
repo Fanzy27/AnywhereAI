@@ -3,8 +3,10 @@
  * AnywhereAI Desktop Pet host (Electron main process).
  *
  * Implements the "1+2 hybrid" Edge-Peeking Guardian Q-Cat with Scheme A (4-Tab Integrated Panel):
- *  - Always-on-top (`screen-saver` level) un-minimizable transparent BrowserWindow (`visibleOnAllWorkspaces`,
- *    including macOS Fullscreen Spaces); stays permanently on top even when AnywhereAI is minimized or hidden.
+ *  - Always-on-top (`floating` on macOS so Finder `kCGDraggingWindowLevel` drops land cleanly & screenshot
+ *    tools stay above it; `screen-saver` on Windows/Linux) un-minimizable transparent BrowserWindow
+ *    (`visibleOnAllWorkspaces`, including macOS Fullscreen Spaces); stays permanently on top even when
+ *    AnywhereAI is minimized or hidden.
  *  - Three pixel-locked window modes so idle footprint stays tiny while alerts & panel never clip `workArea`:
  *      1. `idle`  — snug Q-cat only (124×82 bottom / 82×124 side / 124×98 free), always ready to catch OS
  *                   Finder file drops cleanly without falling through to Finder behind the cat!
@@ -107,6 +109,18 @@ const MIME_BY_EXT = Object.freeze({
 })
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
+
+/**
+ * Resolve the always-on-top window level for the desktop pet.
+ * On macOS, `screen-saver` (level 1000) sits ABOVE `kCGDraggingWindowLevel` (500), which causes
+ * Finder's dragged file proxy to slide behind the pet and macOS CoreDrag to skip the pet window
+ * completely as a drag destination. Using `floating` (level 3, matching dsh-pet) keeps the pet
+ * above normal & fullscreen app windows (with `visibleOnFullScreen`) while natively accepting
+ * Finder file drops and yielding to system menus & screenshot overlays.
+ */
+function resolvePetAlwaysOnTopLevel(platform = process.platform) {
+  return platform === 'darwin' ? 'floating' : 'screen-saver'
+}
 
 function inferMimeFromName(name) {
   const ext = path.extname(String(name || '')).toLowerCase()
@@ -903,8 +917,37 @@ function createDesktopPetManager({
   let pickingFile = false
   let keepPanelOpen = false
   let panelFocusGraceUntil = 0
+  let blurRecheckTimer = null
   let destroyingPet = false
   let cursorPollTimer = null
+
+  function clearBlurRecheck() {
+    if (blurRecheckTimer) {
+      clearTimeout(blurRecheckTimer)
+      blurRecheckTimer = null
+    }
+  }
+
+  function collapsePanelIfStillUnfocused() {
+    clearBlurRecheck()
+    if (!petWin || petWin.isDestroyed()) return
+    if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile || keepPanelOpen) return
+    try {
+      if (typeof petWin.isFocused === 'function' && petWin.isFocused()) return
+    } catch { /* ignore */ }
+    viewMode = 'idle'
+    applyLayout()
+  }
+
+  function focusPetWindow() {
+    if (!petWin || petWin.isDestroyed()) return
+    try {
+      petWin.setFocusable(true)
+      if (typeof petWin.show === 'function') petWin.show()
+      petWin.focus()
+      petWin.webContents?.focus?.()
+    } catch { /* ignore */ }
+  }
 
   function getWorkAreaForPoint(x, y) {
     try {
@@ -934,8 +977,7 @@ function createDesktopPetManager({
     if (!petWin || petWin.isDestroyed() || destroyingPet || capturingScreen || !config.enabled) return
     try {
       if (petWin.isMinimized()) petWin.restore()
-      if (MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
-      petWin.setAlwaysOnTop(true, 'screen-saver', 1)
+      petWin.setAlwaysOnTop(true, resolvePetAlwaysOnTopLevel(), MAC ? 0 : 1)
       if (showIfHidden && !petWin.isVisible()) {
         try { petWin.showInactive() } catch { petWin.show() }
       }
@@ -970,7 +1012,7 @@ function createDesktopPetManager({
       // In `alert` mode, flip interactive ON whenever cursor (or dragged Finder file) enters cat or alert card!
       try {
         const pt = screen.getCursorScreenPoint()
-        const hit = isCursorInPetZone(pt, lastLayout, 24)
+        const hit = isCursorInPetZone(pt, lastLayout, 36)
         setIgnoreMouse(!hit)
       } catch { /* ignore */ }
     }, 32)
@@ -1048,7 +1090,7 @@ function createDesktopPetManager({
       setIgnoreMouse(false)
     }
     if (focus) {
-      try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
+      focusPetWindow()
     }
     pushStateToPet()
   }
@@ -1093,9 +1135,10 @@ function createDesktopPetManager({
       closable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
+      focusable: true,
+      enableLargerThanScreen: true,
       hiddenInMissionControl: false,
       show: false,
-      type: MAC ? 'panel' : undefined,
       webPreferences: {
         preload: path.join(__dirname, 'pet-preload.cjs'),
         contextIsolation: true,
@@ -1106,10 +1149,12 @@ function createDesktopPetManager({
       },
     })
 
-    // Pin above ALL apps & macOS Fullscreen Spaces BEFORE showing.
+    // Pin above normal & macOS Fullscreen Spaces BEFORE showing, using `floating` on macOS so
+    // Finder drags (`kCGDraggingWindowLevel`) and standard window focus/blur work natively.
     try {
       if (MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
-      petWin.setAlwaysOnTop(true, 'screen-saver', 1)
+      petWin.setAlwaysOnTop(true, resolvePetAlwaysOnTopLevel(), MAC ? 0 : 1)
+      petWin.webContents.setBackgroundThrottling?.(false)
       // In snug `idle` mode, keep mouse events ON so Finder drops land immediately on the Q-cat!
       petWin.setIgnoreMouseEvents(false)
     } catch { /* platform optional */ }
@@ -1117,8 +1162,7 @@ function createDesktopPetManager({
     petWin.webContents.on('will-navigate', (e) => e.preventDefault())
     petWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
-    // Non-activating macOS `type: 'panel'` windows do not route Cmd+V/C/X/A/Z through the app menu bar.
-    // Intercept standard edit shortcuts here so Cmd+V pastes screenshots/copied files cleanly AND plain text pastes work!
+    // Intercept standard edit shortcuts so Cmd+V pastes screenshots/copied files cleanly AND plain text pastes work!
     petWin.webContents.on('before-input-event', (event, input) => {
       if (!input || input.type !== 'keyDown' || input.alt) return
       const mod = MAC ? (input.meta && !input.control) : (input.control && !input.meta)
@@ -1170,17 +1214,30 @@ function createDesktopPetManager({
       }
     })
 
+    petWin.on('focus', () => {
+      clearBlurRecheck()
+    })
+
     // Clicking outside an open Scheme A panel collapses the panel (NEVER collapses persistent `alert` cards,
     // pinned panels, panels with pending unsent attachments, nor during region screenshot / OS file picker / post-drop focus handoff!).
     petWin.on('blur', () => {
       if (viewMode !== 'panel' || dragOffset || capturingScreen || pickingFile || keepPanelOpen) return
-      if (Date.now() < panelFocusGraceUntil) return
+      const remaining = panelFocusGraceUntil - Date.now()
+      if (remaining > 0) {
+        // Never permanently drop a blur that fired during brief focus handoff:
+        // re-check right after the grace window ends and collapse if still unfocused.
+        clearBlurRecheck()
+        blurRecheckTimer = setTimeout(collapsePanelIfStillUnfocused, remaining + 24)
+        return
+      }
+      clearBlurRecheck()
       viewMode = 'idle'
       applyLayout()
     })
 
     petWin.on('closed', () => {
       stopCursorPoller()
+      clearBlurRecheck()
       petWin = null
       viewMode = 'idle'
       dragOffset = null
@@ -1198,7 +1255,7 @@ function createDesktopPetManager({
     const res = await readClipboardAttachments({ clipboard, nativeImage })
     if (!petWin || petWin.isDestroyed()) return
     if (res.files.length > 0 || res.skippedTooLarge > 0 || res.skippedNonFiles > 0) {
-      panelFocusGraceUntil = Date.now() + 700
+      panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 700)
       if (viewMode !== 'panel') {
         viewMode = 'panel'
         applyLayout({ focus: true })
@@ -1213,6 +1270,7 @@ function createDesktopPetManager({
   function destroyPetWindow() {
     destroyingPet = true
     stopCursorPoller()
+    clearBlurRecheck()
     destroySnipWindow()
     if (!petWin || petWin.isDestroyed()) { petWin = null; destroyingPet = false; return }
     try { petWin.destroy() } catch { /* ignore */ }
@@ -1408,11 +1466,10 @@ function createDesktopPetManager({
     } finally {
       capturingScreen = false
       if (wasVisible && petWin && !petWin.isDestroyed() && config.enabled) {
-        panelFocusGraceUntil = Date.now() + 700
+        panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 700)
         viewMode = 'panel'
         applyLayout({ focus: true })
         setIgnoreMouse(false)
-        try { petWin.show(); petWin.focus() } catch { /* ignore */ }
       }
     }
   }
@@ -1438,9 +1495,9 @@ function createDesktopPetManager({
       return { ok: false, code: 'E_PICK_FAILED', files: [] }
     } finally {
       pickingFile = false
-      panelFocusGraceUntil = Date.now() + 700
+      panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 700)
       if (petWin && !petWin.isDestroyed() && viewMode === 'panel') {
-        try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
+        focusPetWindow()
       }
     }
   }
@@ -1501,9 +1558,11 @@ function createDesktopPetManager({
     try { trustedPet(e) } catch { return }
     const raw = opts?.mode === 'spotlight' ? 'panel' : opts?.mode
     const nextMode = VALID_MODES.has(raw) ? raw : 'idle'
-    const wantFocus = Boolean(opts?.focus) && nextMode === 'panel'
+    const wantFocus = nextMode === 'panel' && opts?.focus !== false
     if (nextMode === 'panel') {
-      panelFocusGraceUntil = Date.now() + 600
+      panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 150)
+    } else {
+      clearBlurRecheck()
     }
     if (nextMode !== viewMode) {
       viewMode = nextMode
@@ -1511,7 +1570,7 @@ function createDesktopPetManager({
       if (nextMode === 'alert') {
         try {
           const pt = screen.getCursorScreenPoint()
-          setIgnoreMouse(!isCursorInPetZone(pt, lastLayout, 24))
+          setIgnoreMouse(!isCursorInPetZone(pt, lastLayout, 36))
         } catch {
           setIgnoreMouse(false)
         }
@@ -1519,7 +1578,7 @@ function createDesktopPetManager({
         setIgnoreMouse(false)
       }
     } else if (wantFocus && petWin && !petWin.isDestroyed()) {
-      try { petWin.setFocusable(true); petWin.focus() } catch { /* ignore */ }
+      focusPetWindow()
     }
   })
 
@@ -1542,7 +1601,7 @@ function createDesktopPetManager({
 
   ipcMain.handle('aa:pet-win:read-clipboard', async (e) => {
     trustedPet(e)
-    panelFocusGraceUntil = Date.now() + 600
+    panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 600)
     const res = await readClipboardAttachments({ clipboard, nativeImage })
     return {
       ok: res.files.length > 0 || res.skippedTooLarge > 0 || res.skippedNonFiles > 0,
@@ -1559,7 +1618,7 @@ function createDesktopPetManager({
 
   ipcMain.handle('aa:pet-win:read-dropped-files', (e, payload) => {
     trustedPet(e)
-    panelFocusGraceUntil = Date.now() + 800
+    panelFocusGraceUntil = Math.max(panelFocusGraceUntil, Date.now() + 800)
     const { files, skippedTooLarge, skippedNonFiles } = readLocalFilesSafe(payload?.paths, { nativeImage })
     return { ok: files.length > 0 || skippedTooLarge > 0 || skippedNonFiles > 0, files, skippedTooLarge, skippedNonFiles }
   })
@@ -1569,6 +1628,7 @@ function createDesktopPetManager({
     if (!petWin || petWin.isDestroyed()) return
     const sx = Number(pt?.screenX), sy = Number(pt?.screenY)
     if (!Number.isFinite(sx) || !Number.isFinite(sy)) return
+    clearBlurRecheck()
     if (viewMode !== 'idle') {
       viewMode = 'idle'
       applyLayout()
@@ -1712,6 +1772,7 @@ function createDesktopPetManager({
 module.exports = {
   DEFAULT_PET_CONFIG,
   SCALE_FACTORS,
+  resolvePetAlwaysOnTopLevel,
   normalizePetConfig,
   defaultAnchorForWorkArea,
   resolvePetDock,

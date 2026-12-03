@@ -136,6 +136,10 @@ export default {
   "live.err.E_CONNECTOR_CONFIG": "OAuth 回调地址或连接配置不匹配，请检查后重试",
   "live.err.E_CONNECTOR_UNAVAILABLE": "远程授权或连接服务暂时不可用",
   "live.err.E_NO_AGENT": "找不到指定的智能体",
+  "live.err.E_NO_ENGINE_REF": "该会话尚未生成引擎会话 ID，请先发送一条消息后再试",
+  "live.err.fork.busy": "该智能体正在执行当前回合，请等待完成后再分叉",
+  "live.err.fork.notPersisted": "该会话还没有可分叉的对话记录，请先发送一条消息",
+  "live.err.fork.empty": "当前会话记录暂无法分叉，请稍后重试",
   "live.err.E_DEVICE_AMBIGUOUS": "多台在线设备均可运行该命令，请先选择目标设备",
   "live.err.E_UNSUPPORTED_METHOD": "目标设备版本暂不支持该操作",
   "live.err.E_UNAVAILABLE": "服务暂时不可用",
@@ -201,4 +205,5 @@ export default {
   "live.err.E_CONFIRMATION_REQUIRED": "请先预览探测结果并勾选同意服务器变更清单，再启动安装",
   "live.err.E_INSTALL_DOWNLOAD": "服务器上下载安装脚本或服务端安装包失败，请检查服务器外网连通性与 DNS",
   "live.err.E_INSTALL_HEALTH": "服务端已安装但健康检查（/healthz）未就绪，请检查服务器日志与端口占用",
+  "live.err.E_INSTALL_CHIEF_FAILED": "服务端中枢已启动，但内置总管（anywhereai-chief）未能正常启动，请检查总管日志后重试",
 } as Record<string, string>

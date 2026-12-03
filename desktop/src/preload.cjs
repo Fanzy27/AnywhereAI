@@ -96,7 +96,7 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
 contextBridge.exposeInMainWorld('aaSetup', {
-  ...Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
+  ...Object.fromEntries(['status','startLocal','connectRemote','scanAgents','scanSshHosts','configureModel','syncModelToServer','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','probeServer','provisionServer','pickSshKeyFile','bootstrapStart','bootstrapSend','bootstrapStop','bootstrapSubmitSecret','bootstrapConfirm','bootstrapClose','listCustomAcp','saveCustomAcp','deleteCustomAcp','getInteropPrefs','setInteropPrefs'].map(method => [method, input => call('aa:setup:' + method, input)])),
   onProvisionProgress: (cb) => sub('aa:setup:provision-progress', cb),
   onBootstrapEvent: (cb) => sub('aa:setup:bootstrap-event', cb),
 })

@@ -782,3 +782,90 @@ process.exit(1);
   assert.equal(mintedTok.ok, true);
   assert.equal(mintedTok.clientToken, "aa-client-fresh-token-xyz");
 });
+
+test("provisionServer fails with E_INSTALL_CHIEF_FAILED when Chief is not installed, and diagnoseServer reports Chief pitfalls", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-chief-gate-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const fakeSsh = path.join(tmpDir, "fake-ssh-chief.cjs");
+  writeExecutableScript(
+    fakeSsh,
+    `#!${process.execPath}
+const remoteCmd = process.argv[process.argv.length - 1] || "";
+if (remoteCmd.includes("AA_SERVICE_MANAGER=")) {
+  console.log([
+    "AA_SERVICE_MANAGER=systemd",
+    "AA_CONTAINER=none",
+    "AA_INSTALLED=1",
+    "AA_HAS_CODE_CLI=1",
+    "AA_MEM_AVAIL_MB=800",
+    "AA_DISK_MB=10000",
+    "AA_ENV_HOST=127.0.0.1",
+    "AA_ENV_PORT=8787",
+    "AA_ENV_PUBLIC_URL=https://203.0.113.99",
+    "AA_ENV_ADVERTISE_URL=https://203.0.113.99",
+    "AA_CORE_STATUS=active",
+    "AA_CHIEF_STATUS=activating",
+    "AA_CADDY_STATUS=active",
+    "AA_LOCAL_HEALTH={\\"ok\\":true}|OK",
+    "AA_CHIEF_ENV_EXISTS=1",
+    "AA_CHIEF_HAS_DEVICE_TOKEN=0",
+    "AA_CHIEF_STALE_PAIR_CODE=1",
+    "AA_CHIEF_NODE_BIN=/root/.nvm/versions/node/v24.10.0/bin/node",
+    "AA_CHIEF_STATUS_JSON={\\"state\\":\\"error\\",\\"code\\":\\"E_PAIRING_INVALID\\",\\"error\\":\\"expired\\"}",
+    "AA_CHIEF_MODEL_API=http=500 body={\\"error\\":{\\"code\\":\\"E_INTERNAL\\"}}",
+    "AA_GITHUB_OK=1",
+    "---AA_PORTS_START---",
+    "LISTEN 0 511 127.0.0.1:8787 0.0.0.0:*",
+    "---AA_PORTS_END---",
+    "---AA_CORE_LOGS_START---",
+    "column revoked does not exist",
+    "---AA_CORE_LOGS_END---",
+    "---AA_CHIEF_LOGS_START---",
+    "E_PAIRING_INVALID",
+    "---AA_CHIEF_LOGS_END---",
+    "---AA_CADDY_LOGS_START---",
+    "ok",
+    "---AA_CADDY_LOGS_END---",
+  ].join("\\n"));
+  process.exit(0);
+}
+if (remoteCmd.includes("aa-install.sh")) {
+  console.log(JSON.stringify({
+    ok: true,
+    url: "https://203.0.113.99",
+    deviceCode: "DEV-1",
+    clientCode: "MOB-1",
+    chiefInstalled: false,
+    chiefStatus: "error",
+  }));
+  process.exit(0);
+}
+console.log("UID=0\\nSUDO_NP=1");
+process.exit(0);
+`,
+  );
+
+  // 1. diagnoseServer surfaces Chief pitfalls cleanly
+  const diag = await diagnoseServer(
+    { authMode: "password", host: "203.0.113.99", user: "root", password: "SecretPassword!1" },
+    { homeDir: tmpDir, sshBin: fakeSsh },
+  );
+  assert.equal(diag.ok, true);
+  assert.equal(diag.chief.envExists, true);
+  assert.equal(diag.chief.hasDeviceToken, false);
+  assert.equal(diag.chief.hasStalePairCode, true);
+  assert.equal(diag.chief.nodeBinBlockedByProtectHome, true);
+  assert.equal(diag.chief.runtimeState, "error");
+  assert.equal(diag.chief.runtimeError, "expired");
+  assert.equal(diag.chief.modelApiHttpStatus, 500);
+
+  // 2. provisionServer refuses to report success if chiefInstalled is false / chiefStatus is error
+  await assert.rejects(
+    provisionServer(
+      { authMode: "password", host: "203.0.113.99", user: "root", password: "SecretPassword!1", confirmed: true },
+      { homeDir: tmpDir, sshBin: fakeSsh, fetch: async () => ({ ok: true, status: 200 }) },
+    ),
+    (err) => err?.code === "E_INSTALL_CHIEF_FAILED",
+  );
+});

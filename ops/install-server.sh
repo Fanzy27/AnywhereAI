@@ -722,11 +722,20 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 
 # ── 2. Node 24 runtime ───────────────────────────────────────────────────────────────────────────────────────
-node_ok() { command -v node >/dev/null 2>&1 && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>24||(a===24&&b>=9)?0:1)' 2>/dev/null; }
+node_ok() {
+  command -v node >/dev/null 2>&1 || return 1
+  local cand real
+  cand=$(command -v node)
+  real=$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")
+  # Never bind systemd services (ProtectHome=true, unprivileged users) to a Node binary under /root or /home (e.g. nvm).
+  case "$cand" in /root/*|/home/*) return 1 ;; esac
+  case "$real" in /root/*|/home/*) return 1 ;; esac
+  "$cand" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>24||(a===24&&b>=9)?0:1)' 2>/dev/null
+}
 NODE_BIN=""
 if node_ok; then
   NODE_BIN=$(command -v node)
-  say "using existing Node $(node -v)"
+  say "using existing system Node $("$NODE_BIN" -v) ($NODE_BIN)"
 else
   NODE_DIR="$ROOT/runtime/node-v$NODE_VERSION-linux-$ARCH"
   if [ -x "$NODE_DIR/bin/node" ]; then
@@ -830,8 +839,9 @@ if [ ! -f "$ENV_FILE" ]; then
   if [ "$DRY_RUN" = 1 ]; then
     say "DRY: write $ENV_FILE (AA_HOST=$CORE_HOST AA_PORT=$CORE_PORT) with generated owner token"
   else
-    umask 077
-    cat > "$ENV_FILE" <<ENV
+    (
+      umask 077
+      cat > "$ENV_FILE" <<ENV
 AA_HOST=$CORE_HOST
 AA_PORT=$CORE_PORT
 AA_DATA_DIR=$DATA_DIR
@@ -840,6 +850,7 @@ AA_LOG_LEVEL=info
 AA_ADMIN_TOKEN=$ADMIN_TOKEN
 PLAYWRIGHT_BROWSERS_PATH=$DATA_DIR/browser/browsers
 ENV
+    )
     chown root:"$SERVICE_USER" "$ENV_FILE"
     chmod 640 "$ENV_FILE"
   fi
@@ -927,8 +938,9 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 api() { curl -fsS --noproxy '*' -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' "$@"; }
 
-# ── 6. Unified Chief (Super Agent) automatic provisioning ────────────────────────────────────────────────────
+# ── 6. Unified Chief (Super Agent) automatic provisioning & mandatory health gate ────────────────────────────
 CHIEF_INSTALLED=false
+CHIEF_STATUS="unknown"
 CHIEF_WORKDIR=""
 CHIEF_ENTRYPOINT=""
 
@@ -949,30 +961,166 @@ elif [ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/packages/agents/runtime/device.mjs" ]
   CHIEF_ENTRYPOINT="packages/agents/runtime/device.mjs"
 fi
 
-if [ -n "$CHIEF_WORKDIR" ]; then
-  CHIEF_ENV="$STATE_DIR/chief.env"
-  CHIEF_UNIT=/etc/systemd/system/anywhereai-chief.service
-  if [ "$DRY_RUN" = 1 ]; then
-    if [ "$SERVICE_MANAGER" = "systemd" ]; then
-      say "DRY: provision Chief pairing token, write $CHIEF_ENV, enable $CHIEF_UNIT"
-    else
-      say "DRY: provision Chief pairing token, write $CHIEF_ENV, start via $ROOT/bin/anywhereai-ctl restart chief"
-    fi
-    CHIEF_INSTALLED=true
-  else
-    if [ ! -f "$CHIEF_ENV" ]; then
-      say "provisioning Chief (7x24 Super Agent) credentials..."
-      CHIEF_PAIR_CODE=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
-        -d '{"role":"device","scope":"full","ttlSeconds":3600,"label":"server chief"}' \
-        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
-      AGENT_PAIR_CODE=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
-        -d '{"role":"client","scope":"write","agent":true,"ttlSeconds":900,"label":"server chief agent"}' \
-        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
-      CHIEF_AGENT_TOKEN=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pair" \
-        -H 'content-type: application/json' \
-        -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$AGENT_PAIR_CODE\",\"device\":{\"id\":\"server-chief-agent\",\"name\":\"AnywhereAI Chief\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}" \
-        | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.deviceToken||"")')
+if [ -z "$CHIEF_WORKDIR" ]; then
+  die "Chief (Super Agent) runtime (packages/agents/runtime/device.mjs) is missing from the server bundle; refusing to mark server installation as succeeded."
+fi
 
+CHIEF_ENV="$STATE_DIR/chief.env"
+CHIEF_UNIT=/etc/systemd/system/anywhereai-chief.service
+CHIEF_TOKEN_FILE="$CHIEF_HOME/node/device-token.json"
+CHIEF_STATUS_FILE="$CHIEF_HOME/node/status.json"
+
+dump_chief_logs() {
+  say "--- anywhereai-chief recent logs ---"
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    journalctl -u anywhereai-chief -n 40 --no-pager >&2 2>/dev/null || true
+  else
+    tail -n 40 "$LOG_DIR/chief.log" >&2 2>/dev/null || true
+  fi
+}
+
+provision_chief_device_token() {
+  local pair_code pair_json
+  pair_code=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
+    -d '{"role":"device","scope":"full","ttlSeconds":600,"label":"server chief"}' \
+    | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
+  [ -n "$pair_code" ] || die "failed to mint Chief device pairing code"
+  pair_json=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pair" \
+    -H 'content-type: application/json' \
+    -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$pair_code\",\"device\":{\"id\":\"server-chief-device\",\"name\":\"AnywhereAI Super Agent\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}")
+  install -d -m 0700 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/node"
+  (
+    umask 077
+    printf '%s' "$pair_json" | "$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const d = JSON.parse(fs.readFileSync(0, "utf8"));
+      if (!d.deviceId || !d.deviceToken) process.exit(1);
+      const out = {
+        deviceId: d.deviceId,
+        deviceToken: d.deviceToken,
+        ...(d.tokenId ? { tokenId: d.tokenId } : {}),
+        hubUrl: process.argv[1],
+      };
+      fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
+    ' "ws://127.0.0.1:${CORE_PORT}/api/v1/link" "$CHIEF_TOKEN_FILE"
+  ) || die "failed to exchange Chief device pairing code into $CHIEF_TOKEN_FILE"
+  chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_TOKEN_FILE"
+  chmod 600 "$CHIEF_TOKEN_FILE"
+}
+
+provision_chief_agent_token() {
+  local agent_pair_code tok
+  agent_pair_code=$(api -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pairing" \
+    -d '{"role":"client","scope":"write","agent":true,"ttlSeconds":600,"label":"server chief agent"}' \
+    | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.pairingCode||"")')
+  [ -n "$agent_pair_code" ] || die "failed to mint Chief agent pairing code"
+  tok=$(curl -fsS --noproxy '*' -X POST "http://127.0.0.1:${CORE_PORT}/api/v1/pair" \
+    -H 'content-type: application/json' \
+    -d "{\"protocolVersions\":[\"1.0\"],\"pairingCode\":\"$agent_pair_code\",\"device\":{\"id\":\"server-chief-agent\",\"name\":\"AnywhereAI Chief\",\"platform\":\"linux\",\"os\":{\"name\":\"linux\"},\"app\":{\"name\":\"AnywhereAI Chief\",\"version\":\"0.1.0\"}},\"client\":{\"kind\":\"node\",\"version\":\"0.1.0\"}}" \
+    | "$NODE_BIN" -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(d.deviceToken||"")')
+  [ -n "$tok" ] || die "failed to exchange Chief agent token"
+  printf '%s' "$tok"
+}
+
+chief_device_token_valid() {
+  [ -s "$CHIEF_TOKEN_FILE" ] || return 1
+  "$NODE_BIN" -e '
+    const fs = require("node:fs");
+    try {
+      const f = process.argv[1];
+      const wantHub = process.argv[2];
+      const d = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (!d || typeof d.deviceId !== "string" || !d.deviceId || typeof d.deviceToken !== "string" || !d.deviceToken) process.exit(1);
+      if (d.hubUrl !== wantHub) {
+        d.hubUrl = wantHub;
+        fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
+      }
+      process.exit(0);
+    } catch { process.exit(1); }
+  ' "$CHIEF_TOKEN_FILE" "ws://127.0.0.1:${CORE_PORT}/api/v1/link" 2>/dev/null
+}
+
+chief_agent_token_valid() {
+  local tok http_code
+  tok=$(sed -n 's/^ANYWHERE_AGENT_TOKEN=//p' "$CHIEF_ENV" 2>/dev/null | head -1 || true)
+  [ -n "$tok" ] || return 1
+  http_code=$(curl -sS --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' \
+    -H "authorization: Bearer $tok" "http://127.0.0.1:${CORE_PORT}/api/v1/chief/runtime-model" 2>/dev/null || echo "000")
+  [ "$http_code" = "200" ]
+}
+
+strip_env_key() {
+  local file=$1 key=$2
+  if grep -q "^${key}=" "$file" 2>/dev/null; then
+    local tmp="${file}.tmp.$$"
+    grep -v "^${key}=" "$file" > "$tmp" || true
+    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+    chown --reference="$file" "$tmp" 2>/dev/null || true
+    mv "$tmp" "$file"
+  fi
+}
+
+wait_chief_ready() {
+  local max_wait=75 elapsed=0 parsed state pid code err svc_state
+  for elapsed in $(seq 1 "$max_wait"); do
+    parsed=""
+    if [ -s "$CHIEF_STATUS_FILE" ]; then
+      parsed=$("$NODE_BIN" -e '
+        const fs = require("node:fs");
+        try {
+          const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const clean = (v) => String(v ?? "").replace(/[\r\n|]/g, " ").trim();
+          process.stdout.write([clean(d.state), clean(d.pid), clean(d.code), clean(d.error)].join("|"));
+        } catch {}
+      ' "$CHIEF_STATUS_FILE" 2>/dev/null || true)
+    fi
+    IFS='|' read -r state pid code err <<< "$parsed"
+    if [ "$state" = "awaiting_model" ] || [ "$state" = "online" ]; then
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if [ "$SERVICE_MANAGER" != "systemd" ] || systemctl is-active --quiet anywhereai-chief; then
+          CHIEF_STATUS="$state"
+          return 0
+        fi
+      fi
+    elif [ "$state" = "error" ]; then
+      dump_chief_logs
+      die "anywhereai-chief failed during startup (${code:-E_CHIEF_RUNTIME_START}: ${err:-unknown error})"
+    fi
+
+    # Fail fast after 20s if Chief never even wrote status.json (e.g. 203/EXEC, permission error, ESM crash)
+    if [ "$elapsed" -ge 20 ] && [ "$state" != "starting" ] && [ "$state" != "pairing" ]; then
+      if [ "$SERVICE_MANAGER" = "systemd" ]; then
+        svc_state=$(systemctl is-active anywhereai-chief 2>/dev/null || echo "inactive")
+        if [ "$svc_state" != "active" ]; then
+          dump_chief_logs
+          die "anywhereai-chief service is $svc_state (did not reach ready state; inspect logs above)"
+        fi
+      fi
+      if [ "$elapsed" -ge 30 ]; then
+        dump_chief_logs
+        die "anywhereai-chief did not report ready state within 30s (last state: ${state:-none})"
+      fi
+    fi
+    sleep 1
+  done
+  dump_chief_logs
+  die "anywhereai-chief did not become ready within ${max_wait}s (last state: ${state:-none})"
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    say "DRY: pre-exchange Chief device token ($CHIEF_TOKEN_FILE) + agent token, write $CHIEF_ENV, enable $CHIEF_UNIT, verify Chief ready"
+  else
+    say "DRY: pre-exchange Chief device token ($CHIEF_TOKEN_FILE) + agent token, write $CHIEF_ENV, start via $ROOT/bin/anywhereai-ctl restart chief, verify Chief ready"
+  fi
+  CHIEF_INSTALLED=true
+  CHIEF_STATUS="awaiting_model"
+else
+  if [ ! -f "$CHIEF_ENV" ]; then
+    say "provisioning Chief (7x24 Super Agent) durable device + agent credentials..."
+    provision_chief_device_token
+    CHIEF_AGENT_TOKEN=$(provision_chief_agent_token)
+    (
       umask 077
       cat > "$CHIEF_ENV" <<CENV
 ANYWHERE_HUB_URL=http://127.0.0.1:${CORE_PORT}
@@ -981,27 +1129,48 @@ AA_VAULT=$DATA_DIR/vault
 AA_DSH_ROLE=chief
 AA_DSH_INSTALL_ANCHOR=$CHIEF_WORKDIR/package.json
 ANYWHERE_AGENT_TOKEN=$CHIEF_AGENT_TOKEN
-AA_PAIR_CODE=$CHIEF_PAIR_CODE
 CENV
-      chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_ENV"
-      chmod 600 "$CHIEF_ENV"
+    )
+    chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_ENV"
+    chmod 600 "$CHIEF_ENV"
+  else
+    upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
+    upsert_env "$CHIEF_ENV" "AA_DSH_INSTALL_ANCHOR" "$CHIEF_WORKDIR/package.json"
+    if ! chief_device_token_valid; then
+      say "Chief device-token.json missing or invalid; provisioning durable Chief device credentials..."
+      provision_chief_device_token
     else
-      upsert_env "$CHIEF_ENV" "ANYWHERE_HUB_URL" "http://127.0.0.1:${CORE_PORT}"
+      chown "$CHIEF_USER:$SERVICE_USER" "$CHIEF_TOKEN_FILE" 2>/dev/null || true
+      chmod 600 "$CHIEF_TOKEN_FILE" 2>/dev/null || true
     fi
-
-    # Seed plain Markdown skills into the server's shared skills directory without overwriting local edits.
-    if [ -d "$ROOT/skills" ]; then
-      install -d -m 750 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/skills"
-      for skill_src in "$ROOT"/skills/*; do
-        [ -e "$skill_src" ] || continue
-        skill_name="$(basename "$skill_src")"
-        [ -e "$CHIEF_HOME/skills/$skill_name" ] || cp -a "$skill_src" "$CHIEF_HOME/skills/$skill_name"
-      done
-      chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME/skills"
+    # Remove any legacy 1-hour AA_PAIR_CODE left behind by older installers now that durable token is stored.
+    strip_env_key "$CHIEF_ENV" "AA_PAIR_CODE"
+    if ! chief_agent_token_valid; then
+      say "Chief agent token missing or rejected by hub; refreshing ANYWHERE_AGENT_TOKEN..."
+      CHIEF_AGENT_TOKEN=$(provision_chief_agent_token)
+      upsert_env "$CHIEF_ENV" "ANYWHERE_AGENT_TOKEN" "$CHIEF_AGENT_TOKEN"
     fi
+  fi
 
-    if [ "$SERVICE_MANAGER" = "systemd" ]; then
-      cat > "$CHIEF_UNIT" <<CUNIT
+  # Seed plain Markdown skills into the server's shared skills directory without overwriting local edits.
+  SKILLS_SEED_DIR=""
+  if [ -d "$ROOT/current/skills" ]; then
+    SKILLS_SEED_DIR="$ROOT/current/skills"
+  elif [ -d "$ROOT/skills" ]; then
+    SKILLS_SEED_DIR="$ROOT/skills"
+  fi
+  if [ -n "$SKILLS_SEED_DIR" ]; then
+    install -d -m 750 -o "$CHIEF_USER" -g "$SERVICE_USER" "$CHIEF_HOME/skills"
+    for skill_src in "$SKILLS_SEED_DIR"/*; do
+      [ -e "$skill_src" ] || continue
+      skill_name="$(basename "$skill_src")"
+      [ -e "$CHIEF_HOME/skills/$skill_name" ] || cp -a "$skill_src" "$CHIEF_HOME/skills/$skill_name"
+    done
+    chown -R "$CHIEF_USER:$SERVICE_USER" "$CHIEF_HOME/skills"
+  fi
+
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    cat > "$CHIEF_UNIT" <<CUNIT
 [Unit]
 Description=AnywhereAI Super Agent (Chief)
 After=network-online.target anywhereai-core.service
@@ -1028,12 +1197,18 @@ UMask=0007
 [Install]
 WantedBy=multi-user.target
 CUNIT
-    else
-      install_supervisor_scripts
-    fi
-    svc_restart anywhereai-chief
-    CHIEF_INSTALLED=true
-    say "Chief service enabled (awaits Model API from client if not preconfigured)"
+  else
+    install_supervisor_scripts
+  fi
+  rm -f "$CHIEF_STATUS_FILE"
+  svc_restart anywhereai-chief
+  say "verifying Chief (7x24 Super Agent) startup health..."
+  wait_chief_ready
+  CHIEF_INSTALLED=true
+  if [ "$CHIEF_STATUS" = "online" ]; then
+    say "Chief service verified ONLINE and connected to hub"
+  else
+    say "Chief service verified READY (paired & standing by; will activate automatically once Model API is synced from client)"
   fi
 fi
 
@@ -1560,6 +1735,11 @@ mkcode() {
 }
 DEVICE_CODE=""; CLIENT_CODE=""
 if [ "$DRY_RUN" = 0 ]; then
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    systemctl is-active --quiet anywhereai-chief || { dump_chief_logs; die "anywhereai-chief is no longer active after network/TLS setup"; }
+  else
+    [ -s "$RUN_DIR/chief.sup.pid" ] && kill -0 "$(cat "$RUN_DIR/chief.sup.pid" 2>/dev/null)" 2>/dev/null || { dump_chief_logs; die "anywhereai-chief supervisor is no longer active after network/TLS setup"; }
+  fi
   DEVICE_CODE=$(mkcode device)
   CLIENT_CODE=$(mkcode client)
   [ -n "$DEVICE_CODE" ] || die "failed to create the device connection code"
@@ -1599,6 +1779,7 @@ print_json() {
       tlsMode: process.argv[5],
       ...(process.argv[6] ? { tlsWarning: process.argv[6] } : {}),
       chiefInstalled: process.argv[7] === "true",
+      chiefStatus: process.argv[18] || "unknown",
       dataDir: process.argv[8],
       installRoot: process.argv[9],
       serviceManager: process.argv[10],
@@ -1613,7 +1794,7 @@ print_json() {
     };
     process.stdout.write(JSON.stringify(out) + "\n");
   ' "$u" "$DEVICE_CODE" "$CLIENT_CODE" "$DEEP_LINK" "$TLS_MODE" "$TLS_WARNING" "$CHIEF_INSTALLED" "$DATA_DIR" "$ROOT" \
-    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV"
+    "$SERVICE_MANAGER" "$CONTAINER_TYPE" "$IS_INTRANET" "$CORE_HOST" "$CORE_PORT" "$MANAGE_CMD" "$LOG_HINT" "$NOTICES_CSV" "$CHIEF_STATUS"
 }
 
 print_card() {
@@ -1621,7 +1802,7 @@ print_card() {
   cat <<CARD
 
 ============================================================
- AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · 托管: $SERVICE_MANAGER · Chief: $CHIEF_INSTALLED)
+ AnywhereAI 服务器已就绪 (TLS: $TLS_MODE · 托管: $SERVICE_MANAGER · Chief: $CHIEF_STATUS)
  地址: $u
 
  电脑连接码: $DEVICE_CODE   （$( [ "$CODE_TTL" -ge 3600 ] && echo "$((CODE_TTL/3600)) 小时" || echo "$CODE_TTL 秒" )内有效，用一次）

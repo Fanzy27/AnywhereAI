@@ -65,7 +65,9 @@
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-web": "0.2.2-rc.1"
+    "@deepseek-ai/dsh-web": "0.2.2-rc.1",
+    "zod": "4.6.7",
+    "node-pty": "1.2.0-beta.15"
   },
   "optionalDependencies": {
     "@deepseek-ai/dsh-experimental-cua-macos": "0.2.2-rc.1"

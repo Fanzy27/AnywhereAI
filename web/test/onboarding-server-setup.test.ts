@@ -121,6 +121,13 @@ async function _loadBundle() {
         import { setPrefs } from './src/pages/settings/prefs'
         import { ServerSetupGuide } from './src/pages/settings/ServerSetupGuide'
         import { AgentSetupChat, buildBundledDshPrompt, buildExternalAgentPrompt, getInstallFailureSuggestions } from './src/pages/settings/AgentSetupChat'
+        import {
+          SetupAgentModal,
+          clampModalBox,
+          computeResizedModalBox,
+          computeMovedModalBox,
+          computeExpandedModalBox,
+        } from './src/pages/settings/SetupAgentModal'
         import Onboarding from './src/pages/settings/Onboarding'
         import { MobileOnboarding } from './src/pages/settings/MobileOnboarding'
         import { checkServer } from './src/lib/setup'
@@ -139,6 +146,11 @@ async function _loadBundle() {
           setPrefs,
           ServerSetupGuide,
           AgentSetupChat,
+          SetupAgentModal,
+          clampModalBox,
+          computeResizedModalBox,
+          computeMovedModalBox,
+          computeExpandedModalBox,
           buildBundledDshPrompt,
           buildExternalAgentPrompt,
           getInstallFailureSuggestions,
@@ -239,6 +251,35 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
     assert.ok(agentHtml.includes(lang === 'zh' ? '粘贴私钥' : 'Paste private key'))
     assert.ok(agentHtml.includes(lang === 'zh' ? '探测服务器' : 'Probe server'))
 
+    const modalHtml = renderWithProviders(lang, mod.React.createElement(mod.SetupAgentModal, {
+      open: true,
+      mode: 'install-remote',
+      engine: 'api',
+      onClose: () => {},
+    }))
+    assert.ok(!rawKeyPattern.test(modalHtml), `Untranslated key in SetupAgentModal (${lang})`)
+    assert.ok(!/\bsetupAgent\./.test(modalHtml), `Untranslated setupAgent key in SetupAgentModal (${lang})`)
+    assert.ok(modalHtml.includes('setup-resize-handle is-se'), 'SetupAgentModal must render resize handles')
+    assert.ok(modalHtml.includes('setup-resize-handle is-nw'), 'SetupAgentModal must render all 8 resize handles')
+    for (const k of [
+      'setupAgent.stopBtn',
+      'setupAgent.stoppingBtn',
+      'setupAgent.stopHint',
+      'setupAgent.interruptedNotice',
+      'setupAgent.toolAborted',
+      'setupAgent.progressPaused',
+      'setupAgent.progressInterrupted',
+      'setupAgent.progressDismiss',
+      'setupAgent.expand',
+      'setupAgent.restore',
+      'setupAgent.resizeHint',
+      'setupAgent.tool.update_setup_progress',
+      'first.personalize.moreInSettings',
+    ]) {
+      assert.ok(mod.zh[k] && mod.zh[k].trim().length > 0, `Missing zh key: ${k}`)
+      assert.ok(mod.en[k] && mod.en[k].trim().length > 0, `Missing en key: ${k}`)
+    }
+
     // Desktop Onboarding Scheme 1 landing renders airy hero + 3 clear entry actions (and never calls Local Edition a "trial")
     mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 1, mode: 'remote', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
     const onbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
@@ -313,4 +354,45 @@ test('Path 2 (web/mobile already-installed server): connection code exchange + c
   assert.equal(checked.devices, 2)
   assert.equal(checked.documents, 2)
   assert.ok(checked.latencyMs >= 1)
+})
+
+test('SetupAgentModal resize/move geometry clamps cleanly & Onboarding excludes desktop pet and bloated initial options', async () => {
+  const mod = await loadBundle()
+  const vp = { width: 1280, height: 820, topInset: 40, pad: 12 }
+  const start = { x: 280, y: 70, w: 720, h: 680 }
+
+  // Bottom-right grow
+  const grown = mod.computeResizedModalBox(start, 'se', 120, 40, vp)
+  assert.deepEqual(grown, { x: 280, y: 70, w: 840, h: 720 })
+
+  // Top-left shrink enforces minimum width/height while keeping bottom-right corner anchored
+  const shrunk = mod.computeResizedModalBox(start, 'nw', 500, 500, vp)
+  assert.equal(shrunk.x + shrunk.w, start.x + start.w)
+  assert.equal(shrunk.y + shrunk.h, start.y + start.h)
+  assert.equal(shrunk.w, 440)
+  assert.equal(shrunk.h, 380)
+
+  // Top edge never intrudes into titlebar topInset
+  const topClamped = mod.computeResizedModalBox(start, 'n', 0, -200, vp)
+  assert.equal(topClamped.y, 40)
+  assert.equal(topClamped.y + topClamped.h, start.y + start.h)
+
+  // Header drag clamps within viewport
+  const moved = mod.computeMovedModalBox(start, -999, -999, vp)
+  assert.equal(moved.x, 12)
+  assert.equal(moved.y, 40)
+
+  // Expand & re-clamp on viewport shrink
+  const expanded = mod.computeExpandedModalBox(vp)
+  assert.equal(expanded.w, 1280 - 24)
+  assert.equal(expanded.h, 820 - 40 - 12)
+  const reclamped = mod.clampModalBox(expanded, { width: 900, height: 600, topInset: 40, pad: 12 })
+  assert.ok(reclamped.w <= 900 - 24 && reclamped.h <= 600 - 40 - 12)
+
+  // Onboarding must NOT show Desktop Pet or bulky advanced storage/doc-type options on initial setup
+  const onbSrc = readFileSync(resolve(webRoot, 'src/pages/settings/Onboarding.tsx'), 'utf8')
+  assert.ok(!onbSrc.includes('first.pet.title'), 'Desktop pet toggle must not appear in initial onboarding')
+  assert.ok(!onbSrc.includes('electronPet'), 'Onboarding must not mutate desktop pet config')
+  assert.ok(!onbSrc.includes('onb-showcase-grid'), 'Onboarding daily digest card should stay compact without showcase clutter')
+  assert.ok(!onbSrc.includes('first.personalize.advanced'), 'Onboarding should not include bulky advanced doc-type/folder pickers')
 })

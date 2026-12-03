@@ -160,6 +160,21 @@ test('errText maps E_INTERRUPT_UNSUPPORTED cleanly in zh and en', async () => {
   assert.match(enMsg, /does not support mid-turn interrupt/i)
 })
 
+test('errText maps fork runtime error reasons cleanly in zh and en without misreporting unsupported', async () => {
+  const errors = await loadTs<{ errText: (t: (k: string) => string, code: string, details?: unknown, message?: string) => string }>('../src/features/live/errors.ts')
+  const zhLive = await loadTs<{ default: Record<string, string> }>('../src/i18n/zh/live.ts')
+  const enLive = await loadTs<{ default: Record<string, string> }>('../src/i18n/en/live.ts')
+  const tz = (k: string) => zhLive.default[k] ?? k
+  const te = (k: string) => enLive.default[k] ?? k
+
+  assert.match(errors.errText(tz, 'E_CONFLICT', { reason: 'fork_busy' }), /正在执行当前回合/)
+  assert.match(errors.errText(te, 'E_CONFLICT', { reason: 'fork_busy' }), /still finishing the current turn/i)
+  assert.match(errors.errText(tz, 'E_NO_ENGINE_REF', { reason: 'fork_not_persisted' }), /还没有可分叉的对话记录/)
+  assert.match(errors.errText(te, 'E_NO_ENGINE_REF', { reason: 'fork_no_engine_ref' }), /No persisted conversation to fork/i)
+  assert.match(errors.errText(tz, 'E_CONFLICT', { reason: 'fork_transcript_empty' }), /暂无法分叉/)
+  assert.match(errors.errText(te, 'E_CONFLICT', { reason: 'fork_transcript_empty' }), /cannot be forked yet/i)
+})
+
 test('Composer SSR keeps busy composer clean without the legacy delivery-mode bar and defaults busy submit to queue', async () => {
   const mod = await loadInlineTsx<{
     renderBusyComposer: (opts: { agentLabel: string; canSteer: boolean; text?: string }) => string

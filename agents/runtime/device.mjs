@@ -10,27 +10,34 @@ import { createDshAdapter } from './adapter.mjs'
 import { bareModel, botList, removeMissingBotAgents, runBotAgentSync } from './bot-host.mjs'
 import { providerConfig } from './provider.mjs'
 import { HostChannel } from './channel.mjs'
+import { ensurePairedBeforeStandby, writeChiefStatus } from './chief-lifecycle.mjs'
 
 const root = process.env.AA_HOME
 if (!root || !process.env.ANYWHERE_HUB_URL) throw new Error('AA_HOME and ANYWHERE_HUB_URL are required')
 for (const d of ['home', 'node', 'workspace', 'vault', 'shell', 'dsh']) mkdirSync(join(root, d), { recursive: true, mode: 0o700 })
 const store = fileTokenStore(join(root, 'node', 'device-token.json'))
+const statusFile = join(root, 'node', 'status.json')
+const isChief = process.env.AA_DSH_ROLE !== 'agent'
 
 const hubBase = process.env.ANYWHERE_HUB_URL.replace(/\/+$/, '')
+const url = new URL(process.env.ANYWHERE_HUB_URL); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; url.pathname = '/api/v1/link'
+const currentSecrets = () => [process.env.AA_MODEL_API_KEY, process.env.DEEPSEEK_API_KEY, process.env.ANYWHERE_AGENT_TOKEN, process.env.AA_PAIR_CODE].filter(Boolean)
+const recordStatus = (payload) => writeChiefStatus(statusFile, { hubUrl: hubBase, ...payload }, currentSecrets())
+
 const fetchRemoteModelConfig = async () => {
   const token = process.env.ANYWHERE_AGENT_TOKEN
-  if (!token) return null
+  if (!token) return { ok: false, status: 0, config: null }
   try {
     const res = await fetch(`${hubBase}/api/v1/chief/runtime-model`, {
       method: 'GET',
       headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
       signal: AbortSignal.timeout(8000),
     })
-    if (!res.ok) return null
+    if (!res.ok) return { ok: false, status: res.status, config: null }
     const body = await res.json()
-    return body && typeof body === 'object' ? body : null
+    return { ok: true, status: res.status, config: body && typeof body === 'object' ? body : null }
   } catch {
-    return null
+    return { ok: false, status: 0, config: null }
   }
 }
 
@@ -38,6 +45,30 @@ let standbyAborted = false
 const onEarlyStop = () => { standbyAborted = true }
 process.once('SIGTERM', onEarlyStop)
 process.once('SIGINT', onEarlyStop)
+
+// Pair BEFORE entering the model-standby loop so a 1-hour AA_PAIR_CODE never expires while waiting for Model API.
+let pairedCreds
+try {
+  recordStatus({ state: 'pairing' })
+  const paired = await ensurePairedBeforeStandby({
+    hubBase,
+    hubWsUrl: url.toString(),
+    store,
+    pairCode: process.env.AA_PAIR_CODE,
+    isChief,
+    hostName: hostname(),
+    isAborted: () => standbyAborted,
+  })
+  pairedCreds = paired.credentials
+  delete process.env.AA_PAIR_CODE
+} catch (error) {
+  if (standbyAborted) process.exit(0)
+  const msg = error instanceof Error ? error.message : String(error)
+  const code = (error && typeof error === 'object' && typeof error.code === 'string') ? error.code : 'E_CHIEF_PAIR_FAILED'
+  recordStatus({ state: 'error', code, error: msg })
+  console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_RUNTIME_START', reasonCode: code, error: msg }))
+  process.exit(1)
+}
 
 let loadedRemoteModelStamp = 0
 const hasEnvModelKey = Boolean(
@@ -47,8 +78,11 @@ const hasEnvModelKey = Boolean(
 )
 if (!hasEnvModelKey && process.env.ANYWHERE_AGENT_TOKEN) {
   let announced = false
+  let authWarned = false
+  let lastHeartbeat = 0
   while (!standbyAborted) {
-    const remoteCfg = await fetchRemoteModelConfig()
+    const res = await fetchRemoteModelConfig()
+    const remoteCfg = res.config
     if (remoteCfg?.configured && remoteCfg.baseUrl && remoteCfg.apiKey && remoteCfg.primaryModel) {
       process.env.AA_MODEL_PROVIDER = 'user-configured'
       process.env.AA_MODEL_PROTOCOL = remoteCfg.wireApi || (remoteCfg.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-completions')
@@ -63,9 +97,23 @@ if (!hasEnvModelKey && process.env.ANYWHERE_AGENT_TOKEN) {
       console.log(JSON.stringify({ level: 'info', status: 'model_loaded', model: remoteCfg.primaryModel }))
       break
     }
-    if (!announced) {
-      announced = true
-      console.log(JSON.stringify({ level: 'info', status: 'awaiting_model', message: 'Chief standing by — configure Model API in the AnywhereAI client to activate.' }))
+    if (res.status === 401 || res.status === 403) {
+      recordStatus({ state: 'error', deviceId: pairedCreds?.deviceId, code: 'E_CHIEF_AGENT_TOKEN_INVALID', error: `ANYWHERE_AGENT_TOKEN rejected by hub (HTTP ${res.status})` })
+      if (!authWarned) {
+        authWarned = true
+        console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_AGENT_TOKEN_INVALID', status: res.status, message: 'Chief agent token was rejected by hub; re-run install-server.sh to refresh credentials.' }))
+      }
+    } else {
+      authWarned = false
+      const now = Date.now()
+      if (!announced || now - lastHeartbeat >= 30_000) {
+        lastHeartbeat = now
+        recordStatus({ state: 'awaiting_model', deviceId: pairedCreds?.deviceId, message: 'Chief paired and standing by for Model API.' })
+      }
+      if (!announced) {
+        announced = true
+        console.log(JSON.stringify({ level: 'info', status: 'awaiting_model', deviceId: pairedCreds?.deviceId, message: 'Chief standing by — configure Model API in the AnywhereAI client to activate.' }))
+      }
     }
     await new Promise((r) => setTimeout(r, 5000))
   }
@@ -73,10 +121,11 @@ if (!hasEnvModelKey && process.env.ANYWHERE_AGENT_TOKEN) {
 }
 process.off('SIGTERM', onEarlyStop)
 process.off('SIGINT', onEarlyStop)
+recordStatus({ state: 'starting', deviceId: pairedCreds?.deviceId, model: process.env.AA_MODEL_ID || process.env.AA_CHIEF_MODEL || 'deepseek-flash' })
 
 const hostEnv = { ...process.env, AA_VAULT: process.env.AA_VAULT || join(root,'vault'), HOME: join(root, 'home'), DSH_HOME: join(root, 'dsh') }; delete hostEnv.AA_PAIR_CODE
 const child = fork(fileURLToPath(new URL('./host.mjs', import.meta.url)), [], { cwd: join(root, 'workspace'), execArgv: ['--expose-internals'], env: hostEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
-const issuedSecrets = [process.env.AA_MODEL_API_KEY, process.env.DEEPSEEK_API_KEY, process.env.ANYWHERE_AGENT_TOKEN, process.env.AA_PAIR_CODE].filter(Boolean)
+const issuedSecrets = currentSecrets()
 // Structured status only: never relay third-party logs containing request bodies or credentials.
 child.stdout.on('data', () => {})
 child.stderr.on('data', bytes => {
@@ -95,12 +144,14 @@ child.stderr.on('data', bytes => {
 })
 const provider = providerConfig()
 const model = provider.model
-const isChief=process.env.AA_DSH_ROLE !== 'agent'
 let adapter
 const channel = new HostChannel(child, {
   onExit() {
     // A dead engine must not remain advertised as an online agent.
-    if (!stopping) void stop().then(() => { process.exitCode = 1 })
+    if (!stopping) {
+      recordStatus({ state: 'error', deviceId: pairedCreds?.deviceId, code: 'E_CHIEF_HOST_EXIT', error: 'Chief DSH host process exited unexpectedly' })
+      void stop().then(() => { process.exitCode = 1 })
+    }
   },
 })
 const ready = channel.ready
@@ -145,7 +196,6 @@ const botHost = isChief ? {
   },
 } : undefined
 const location = key => ({ path: key === 'vault' ? process.env.AA_VAULT || join(root,key) : join(root, key), source: 'env' })
-const url = new URL(process.env.ANYWHERE_HUB_URL); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; url.pathname = '/api/v1/link';
 const locations = { home: location('home'), workspace: location('workspace'), vault: location('vault'), shellData: location('shell') }
 // The built-in Super Agent is shown as `Anywhere`; DS-Bot keeps calling it Chief internally (host.mjs finds it by that name).
 const agents = [{ id: isChief ? 'chief' : 'dsh', name: isChief ? 'Anywhere' : 'DSH', kind: isChief ? 'super' : 'local', model, eagerResume: true, adapter }]
@@ -192,6 +242,7 @@ try {
   botsDirtyDuringStart = false
   await node.start()
   nodeStarted = true
+  recordStatus({ state: 'online', deviceId: pairedCreds?.deviceId, model })
   if (botsDirtyDuringStart && !stopping) {
     botsDirtyDuringStart = false
     void refreshAgents().catch(() => undefined)
@@ -203,7 +254,7 @@ try {
   if (loadedRemoteModelStamp > 0 && process.env.ANYWHERE_AGENT_TOKEN) {
     const watchTimer = setInterval(async () => {
       if (stopping) return
-      const next = await fetchRemoteModelConfig()
+      const next = (await fetchRemoteModelConfig()).config
       const nextStamp = Number(next?.updatedAt) || 0
       if (next?.configured && nextStamp > loadedRemoteModelStamp) {
         console.log(JSON.stringify({ level: 'info', status: 'model_updated', message: 'Remote model configuration updated; restarting Chief cleanly.' }))
@@ -215,6 +266,8 @@ try {
   }
   console.log(JSON.stringify({ level: 'info', message: 'Chief DeviceNode started', hostname: hostname(), model }))
 } catch (error) {
-  console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_RUNTIME_START', error: error instanceof Error ? error.message : String(error) }))
+  const errMsg = error instanceof Error ? error.message : String(error)
+  recordStatus({ state: 'error', deviceId: pairedCreds?.deviceId, code: 'E_CHIEF_RUNTIME_START', error: errMsg })
+  console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_RUNTIME_START', error: errMsg }))
   await stop(); process.exitCode = 1
 }

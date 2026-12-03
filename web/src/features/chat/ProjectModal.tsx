@@ -1,12 +1,14 @@
 /**
- * Create & Edit Project Modal (Feature 21):
- *  - Step 1: Single Device selector + DirectoryBrowser / recent workspaces + live auto-detect banner (sessions, Vault doc, device agents)
- *  - Step 2: Optional Management Bot toggle + Bot name/avatar + device-scoped default agent + 3-state Vault doc selector (existing / create_template / none)
- *  - Step 3: Collapsible advanced governance options (autonomyMode, defaultPermission, model/effort, routingHint)
- *  - Edit mode: preserves 1:1 (deviceId, rootPath), allows updating metadata/Bot/doc binding, and Archive Project with ConfirmDialog.
+ * Create & Edit Project Modal (Feature 21 — Streamlined Single-Page Create + Dynamic Model/Effort Inheritance):
+ *  - Create mode: Single Device + Directory -> Project Name -> Default Execution Agent with live inherited
+ *    Model/Effort bar (reads persisted `agent.preferences` -> live device catalog default, never hardcoded;
+ *    inline "Change" override synced two-way with `projects/<slug>/config.md`) -> 1-line Smart Default summary
+ *    strip with expandable "Customize" panel (Keeper toggle/avatar/doc, existing sessions, MCP, advanced governance).
+ *  - Edit mode: preserves 1:1 (deviceId, rootPath), surfaces metadata/agent/model/Keeper/doc bindings directly,
+ *    collapsible governance + direct `config.md` link, and Archive Project with ConfirmDialog.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, Plug, RefreshCw, Shield } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, Plug, RefreshCw, Shield, Sparkles } from 'lucide-react'
 import type {
   Agent,
   ProjectAutonomyMode,
@@ -64,6 +66,7 @@ import { collectProjectBotIds, isDeviceExecutionAgent } from './botUi'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { derivePermissionTierFromModeId, resolveModeDesc, resolveModeLabel } from './modeControl'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
+import { resolveProjectModelDisplay } from './projectModelDefaults'
 import './chat-ext.css'
 
 type DeviceWorkspaces = { defaultCwd: string; recentProjects: string[]; home?: string }
@@ -137,6 +140,8 @@ export function ProjectModal({
   const [avatar, setAvatar] = useState<BotAvatarSpec>(() => suggestBotAvatar('', '', takenAvatars))
   const [avatarTouched, setAvatarTouched] = useState(false)
 
+  const [customOpen, setCustomOpen] = useState(false)
+  const [modelOverrideOpen, setModelOverrideOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [autonomyMode, setAutonomyMode] = useState<ProjectAutonomyMode>('auto_low_risk')
   const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('full')
@@ -185,6 +190,8 @@ export function ProjectModal({
     setError('')
     setBusy(false)
     setArchiveConfirm(false)
+    setCustomOpen(false)
+    setModelOverrideOpen(false)
     setAdvancedOpen(false)
     setSelectedMcpIds([])
     setMcpOpen(false)
@@ -357,7 +364,21 @@ export function ProjectModal({
     rootPath.trim() && !rootPath.trim().startsWith('~') ? rootPath.trim() : undefined,
   )
   const models = catalog.data?.models ?? []
-  const efforts = useMemo(() => effortsOf(catalog.data, defaultModel || undefined), [catalog.data, defaultModel])
+  const modelDisplay = useMemo(
+    () => resolveProjectModelDisplay({
+      agent: selectedExecAgent,
+      catalog: catalog.data,
+      loading: catalog.loading,
+      deviceOnline: devOnline,
+      overrideModel: defaultModel,
+      overrideEffort: defaultEffort,
+    }),
+    [selectedExecAgent, catalog.data, catalog.loading, devOnline, defaultModel, defaultEffort],
+  )
+  const efforts = useMemo(
+    () => effortsOf(catalog.data, modelDisplay.effectiveModelId),
+    [catalog.data, modelDisplay.effectiveModelId],
+  )
   const selectedEngine = useMemo(() => permissionEngineOf(selectedExecAgent), [selectedExecAgent])
   const nativeModes = useMemo<AgentModeDecl[]>(() => {
     const live = cmdState.data?.modes
@@ -619,6 +640,495 @@ export function ProjectModal({
   const visibleError = error || (serverProjectsUnsupported ? errText(t, 'E_NOT_FOUND', { reason: 'no_such_route', scope: 'project' }, projects.error?.message) : '')
 
   const noExistingDocs = vaultProjectDocs.length === 0
+  const resolvedBotDisplayName = botName.trim() || (name.trim() ? `${name.trim()} ${t('projects.modal.keeperSuffix')}` : t('projects.sidebar.keeper'))
+  const modelInheritLead = (() => {
+    const agName = selectedExecAgent?.name ?? t('common.agent')
+    if (modelDisplay.source === 'override') {
+      return { prefix: t('projects.modal.modelSourceOverride'), value: modelDisplay.summary || defaultModel || defaultEffort }
+    }
+    if (modelDisplay.source === 'preference') {
+      return { prefix: t('projects.modal.modelSourcePref'), value: modelDisplay.summary }
+    }
+    if (modelDisplay.source === 'agent_default') {
+      return { prefix: t('projects.modal.modelSourceAgentDefault', { agent: agName }), value: modelDisplay.summary }
+    }
+    if (modelDisplay.source === 'loading') {
+      return { prefix: t('projects.modal.modelSourceLoading', { agent: agName }), value: '' }
+    }
+    if (modelDisplay.source === 'offline') {
+      return { prefix: t('projects.modal.modelSourceOffline', { agent: agName }), value: '' }
+    }
+    return { prefix: t('projects.modal.modelSourceNative', { agent: agName }), value: '' }
+  })()
+
+  const canCustomizeModel = Boolean(selectedExecAgent && (models.length > 0 || defaultModel || defaultEffort))
+  const modelDefaultOptLabel = modelDisplay.inheritedModelLabel
+    ? t('projects.modal.followDefaultWith', { value: modelDisplay.inheritedModelLabel })
+    : t('projects.modal.followDefault')
+  const effortDefaultOptLabel = modelDisplay.inheritedEffortLabel
+    ? t('projects.modal.followDefaultWith', { value: modelDisplay.inheritedEffortLabel })
+    : t('projects.modal.followDefault')
+
+  const createSummaryText = !enableBot
+    ? t('projects.modal.summaryPlain')
+    : docMode === 'none'
+      ? t('projects.modal.summaryKeeperNoDoc', { bot: resolvedBotDisplayName })
+      : docMode === 'existing'
+        ? t('projects.modal.summaryKeeperExisting', { bot: resolvedBotDisplayName, doc: `${(docPath || docDefault.matchedPath || `projects/${effectiveSlug}`)}.md` })
+        : t('projects.modal.summaryKeeperTemplate', { bot: resolvedBotDisplayName })
+
+  const agentAndModelSection = deviceId ? (
+    <div className="prj-modal-section">
+      <div className="prj-modal-row-head">
+        <label className="field-label">{t('projects.modal.defaultAgentShort')}</label>
+        <span className="prj-modal-meta">{t('projects.modal.onDevice', { device: deviceName })}</span>
+      </div>
+
+      {deviceAgents.length > 0 ? (
+        <div className="prj-agent-pills" role="radiogroup" aria-label={t('projects.modal.defaultAgent', { device: deviceName })}>
+          {deviceAgents.map((a) => {
+            const active = selectedExecAgent?.id === a.id
+            return (
+              <button
+                key={a.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={busy}
+                className={cx('prj-agent-pill', active && 'is-active')}
+                onClick={() => handleSelectDefaultAgent(a.id)}
+              >
+                {a.name}
+              </button>
+            )
+          })}
+        </div>
+      ) : (
+        <div className="prj-model-bar is-muted">{t('projects.modal.noDeviceAgents')}</div>
+      )}
+
+      {selectedExecAgent && (
+        <div className={cx('prj-model-bar', modelDisplay.isOverride && 'is-override')}>
+          <div className="prj-model-bar-head">
+            <span className="prj-model-bar-copy">
+              <span className="prj-model-bar-prefix">{modelInheritLead.prefix}</span>
+              {modelInheritLead.value && <strong className="prj-model-bar-val">{modelInheritLead.value}</strong>}
+            </span>
+            <div className="prj-model-bar-acts">
+              {canCustomizeModel ? (
+                <button
+                  type="button"
+                  className="prj-inline-toggle"
+                  aria-expanded={modelOverrideOpen}
+                  disabled={busy}
+                  onClick={() => setModelOverrideOpen((v) => !v)}
+                >
+                  <span>{modelOverrideOpen ? t('projects.modal.collapse') : t('projects.modal.changeModel')}</span>
+                  {modelOverrideOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                </button>
+              ) : devOnline && !catalog.loading ? (
+                <button
+                  type="button"
+                  className="prj-inline-toggle"
+                  disabled={busy}
+                  onClick={() => void catalog.refresh()}
+                >
+                  <RefreshCw size={12} aria-hidden />
+                  <span>{t('common.retry')}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {modelOverrideOpen && canCustomizeModel && (
+            <div className="prj-model-bar-body">
+              <div className="prj-modal-grid-2">
+                <div className="prj-modal-field">
+                  <label className="field-label" htmlFor="prj-model">{t('chat.bot.model')}</label>
+                  <SelectField
+                    id="prj-model"
+                    value={defaultModel}
+                    disabled={busy}
+                    ariaLabel={t('chat.bot.model')}
+                    sheetTitle={t('chat.bot.model')}
+                    options={[
+                      { value: '', label: modelDefaultOptLabel },
+                      ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+                    ]}
+                    onChange={(v) => { setDefaultModel(v); setDefaultEffort('') }}
+                  />
+                </div>
+                {efforts.length > 0 && (
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-effort">{t('chat.bot.effort')}</label>
+                    <SelectField
+                      id="prj-effort"
+                      value={defaultEffort}
+                      disabled={busy}
+                      ariaLabel={t('chat.bot.effort')}
+                      sheetTitle={t('chat.bot.effort')}
+                      options={[
+                        { value: '', label: effortDefaultOptLabel },
+                        ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
+                      ]}
+                      onChange={setDefaultEffort}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="prj-model-bar-foot">
+                <span className="prj-adv-sub">{t('projects.modal.modelDocNote')}</span>
+                {modelDisplay.isOverride && (
+                  <button
+                    type="button"
+                    className="prj-inline-toggle"
+                    disabled={busy}
+                    onClick={() => { setDefaultModel(''); setDefaultEffort('') }}
+                  >
+                    {t('projects.modal.resetModelDefault')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  ) : null
+
+  const matchedSessionsSection = mode === 'create' && matchedSessions.length > 0 ? (
+    <div className="prj-collect-box">
+      <div className="prj-collect-head">
+        <span className="prj-collect-title">
+          {t('projects.modal.collectPickTitle', { n: selectedExistingIds.size, total: matchedSessions.length })}
+        </span>
+        <button
+          type="button"
+          className="prj-collect-toggle"
+          disabled={busy}
+          onClick={() => {
+            if (selectedExistingIds.size === matchedSessions.length) setSelectedExistingIds(new Set())
+            else setSelectedExistingIds(new Set(matchedSessions.map((s) => s.id)))
+          }}
+        >
+          {selectedExistingIds.size === matchedSessions.length ? t('chat.import.clearSel') : t('chat.import.selectAll')}
+        </button>
+      </div>
+      <div className="prj-collect-list">
+        {matchedSessions.map((s) => {
+          const ag = agents.data.find((a) => a.id === s.agentId)
+          const checked = selectedExistingIds.has(s.id)
+          return (
+            <label key={s.id} className="prj-collect-row">
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={busy}
+                onChange={(ev) => {
+                  setSelectedExistingIds((cur) => {
+                    const next = new Set(cur)
+                    if (ev.target.checked) next.add(s.id)
+                    else next.delete(s.id)
+                    return next
+                  })
+                }}
+              />
+              <span className="prj-collect-name clamp-1">{sessionTitle(s.title, t)}</span>
+              {ag && <span className="prj-collect-agent">{ag.name}</span>}
+            </label>
+          )
+        })}
+      </div>
+    </div>
+  ) : null
+
+  const keeperAndDocSection = (
+    <div className="prj-bot-box">
+      <div className="prj-bot-toggle-head">
+        <div>
+          <div className="prj-bot-toggle-title">{t('projects.modal.enableBot')}</div>
+          <div className="prj-bot-toggle-sub">{t('projects.modal.enableBotSub')}</div>
+        </div>
+        <Switch
+          checked={enableBot}
+          onChange={(v) => setEnableBot(v)}
+          label={t('projects.modal.enableBot')}
+        />
+      </div>
+
+      {enableBot ? (
+        <div className="prj-bot-body">
+          <div className="prj-modal-field">
+            <label className="field-label" htmlFor="prj-bot-name">{t('projects.modal.botName')}</label>
+            <input
+              id="prj-bot-name"
+              className="input"
+              value={botName}
+              maxLength={80}
+              disabled={busy}
+              onChange={(e) => { setBotName(e.target.value); setBotNameTouched(true) }}
+            />
+          </div>
+
+          <div className="prj-modal-field">
+            <span className="field-label">{t('chat.bot.avatar')}</span>
+            <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
+          </div>
+
+          {/* 3-State Project Doc Selector */}
+          <div className="prj-doc-selector">
+            <label className="field-label">{t('projects.modal.docLabel')}</label>
+            <div className="prj-doc-tabs" role="radiogroup" aria-label={t('projects.modal.docLabel')}>
+              {([
+                ['existing', t('projects.modal.docExisting')],
+                ['create_template', t('projects.modal.docCreateTemplate')],
+                ['none', t('projects.modal.docNone')],
+              ] as const).map(([m, label]) => {
+                const disabledOpt = m === 'existing' && noExistingDocs
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={docMode === m}
+                    disabled={disabledOpt || busy}
+                    className={cx('prj-doc-tab', docMode === m && 'is-active')}
+                    onClick={() => {
+                      setDocMode(m)
+                      setDocModeTouched(true)
+                      setDocPath(resolveDocPathOnModeSelect({
+                        nextMode: m,
+                        currentDocPath: docPath,
+                        effectiveSlug,
+                        matchedDocPath: docDefault.matchedPath,
+                        availableDocs: vaultProjectDocs,
+                      }))
+                    }}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {docMode === 'existing' && (
+              <div className="prj-doc-detail">
+                <SelectField
+                  mono
+                  value={docPath || docDefault.matchedPath || vaultProjectDocs[0] || ''}
+                  disabled={busy}
+                  ariaLabel={t('projects.modal.docExisting')}
+                  sheetTitle={t('projects.modal.docExisting')}
+                  options={vaultProjectDocs.map((p) => ({ value: p, label: `${p}.md` }))}
+                  onChange={setDocPath}
+                />
+                <span className="prj-doc-badge is-ok">{t('projects.modal.docExistingHint')}</span>
+              </div>
+            )}
+
+            {docMode === 'create_template' && (
+              <div className="prj-doc-detail">
+                <span className="prj-mono">{(docPath || `projects/${effectiveSlug}`)}.md</span>
+                <span className="prj-doc-badge is-agent">{t('projects.modal.docTemplateHint')}</span>
+              </div>
+            )}
+
+            {docMode === 'none' && (
+              <div className="card card-dashed prj-doc-unbound-warn">
+                {t('projects.modal.docNoneWarning', { slug: effectiveSlug })}
+              </div>
+            )}
+          </div>
+
+          {(existingBotId ? mcpServers.length > 0 : mcpServers.some((s) => s.enabled)) && (
+            <div className="settings-collapse">
+              <button
+                type="button"
+                className="settings-collapse-head"
+                aria-expanded={mcpOpen}
+                onClick={() => setMcpOpen((v) => !v)}
+              >
+                <Plug size={15} aria-hidden />
+                <span className="grow stack gap-1">
+                  <span className="row gap-2">
+                    <strong>{t('mcp.botPicker.title')}</strong>
+                    {(existingBotId
+                      ? liveBotMcp.bindings.filter((b) => b.enabled).length
+                      : selectedMcpIds.length) > 0 && (
+                      <Pill tone="accent">
+                        {t('mcp.botPicker.selectedCount', {
+                          n: existingBotId
+                            ? liveBotMcp.bindings.filter((b) => b.enabled).length
+                            : selectedMcpIds.length,
+                        })}
+                      </Pill>
+                    )}
+                  </span>
+                  <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
+                </span>
+                <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
+              </button>
+              {mcpOpen && (
+                <div className="settings-collapse-body">
+                  {existingBotId ? (
+                    <BotMcpBindingPicker mode="live" agentId={existingBotId} />
+                  ) : (
+                    <BotMcpBindingPicker
+                      mode="draft"
+                      selectedServerIds={selectedMcpIds}
+                      disabled={busy}
+                      onChange={setSelectedMcpIds}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="prj-bot-shield-foot">
+            <Shield size={13} strokeWidth={1.75} aria-hidden />
+            <span>
+              {docMode === 'none'
+                ? t('projects.modal.shieldUnbound', { device: deviceName, autonomy: t(`projects.autonomy.${autonomyMode}`) })
+                : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
+            </span>
+          </div>
+        </div>
+      ) : (
+        <div className="prj-plain-note">
+          <p>{t('projects.modal.plainDesc')}</p>
+          {plainDocOptions.length > 0 && (
+            <div className="prj-modal-field">
+              <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
+              <SelectField
+                id="prj-plain-doc"
+                mono
+                value={plainDocValue}
+                disabled={busy}
+                ariaLabel={t('projects.modal.plainDocOptional')}
+                sheetTitle={t('projects.modal.plainDocOptional')}
+                options={[
+                  { value: '', label: t('projects.modal.docNone') },
+                  ...plainDocOptions.map((p) => ({ value: p, label: `${p}.md` })),
+                ]}
+                onChange={(v) => {
+                  if (v) { setDocMode('existing'); setDocPath(v); setDocModeTouched(true) }
+                  else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+
+  const advancedGovernanceSection = (
+    <div className="prj-adv-wrap">
+      <button
+        type="button"
+        className="prj-adv-toggle"
+        aria-expanded={advancedOpen}
+        onClick={() => setAdvancedOpen((v) => !v)}
+      >
+        {advancedOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+        <span>{t('projects.modal.advancedTitle')}</span>
+      </button>
+      {advancedOpen && (
+        <div className="prj-adv-body">
+          <div className="prj-adv-row">
+            <div>
+              <div className="prj-adv-label">{t('projects.modal.autonomyTitle')}</div>
+              <div className="prj-adv-sub">{t('projects.modal.autonomySub')}</div>
+            </div>
+            <div className="prj-seg" role="radiogroup" aria-label={t('projects.modal.autonomyTitle')}>
+              {(['auto_low_risk', 'ask_all'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={autonomyMode === m}
+                  className={cx('prj-seg-btn', autonomyMode === m && 'is-active')}
+                  onClick={() => setAutonomyMode(m)}
+                >
+                  {t(`projects.autonomy.${m}`)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="prj-modal-field">
+            <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
+            {nativeModes.length > 0 ? (
+              <SelectField
+                id="prj-perm"
+                value={effectiveDefaultModeId}
+                disabled={busy}
+                ariaLabel={t('projects.modal.defaultPerm')}
+                sheetTitle={t('projects.modal.defaultPerm')}
+                options={nativeModes.map((m) => ({
+                  value: m.id,
+                  label: resolveModeLabel(m, t),
+                  meta: m.id,
+                  hint: resolveModeDesc(m, t),
+                }))}
+                onChange={handleSelectNativeMode}
+              />
+            ) : (
+              <SelectField
+                id="prj-perm"
+                value={defaultPermission}
+                disabled={busy}
+                ariaLabel={t('projects.modal.defaultPerm')}
+                sheetTitle={t('projects.modal.defaultPerm')}
+                options={(['full', 'write', 'read'] as const).map((perm) => ({
+                  value: perm,
+                  label: permissionLabel(permissionView({ engine: selectedEngine, tier: perm }), t),
+                }))}
+                onChange={(v) => { setDefaultPermission(v as ProjectPermission); setDefaultModeId('') }}
+              />
+            )}
+            {defaultPermission === 'full' && <p className="prj-adv-sub" role="note">{t('cx.perm.full.hint')}</p>}
+          </div>
+
+          <div className="prj-modal-field">
+            <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
+            <AutoGrowTextarea
+              id="prj-routing-hint"
+              className="textarea"
+              minRows={2}
+              maxLength={1000}
+              disabled={busy}
+              placeholder={t('projects.modal.routingHintPh')}
+              value={routingHint}
+              onChange={(e) => setRoutingHint(e.target.value)}
+            />
+            <p className="prj-adv-sub">{t('projects.modal.routingHintPriority')}</p>
+          </div>
+
+          {mode === 'edit' && project && (
+            <div className="prj-doc-detail">
+              <FileText size={13} aria-hidden />
+              <span className="prj-mono grow">
+                {(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}.md
+              </span>
+              {onOpenDoc && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => onOpenDoc(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}
+                >
+                  {t('projects.modal.openConfigDoc')}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 
   return (
     <>
@@ -629,9 +1139,7 @@ export function ProjectModal({
         wide
       >
         <form className="prj-modal-form" onSubmit={(e) => void submit(e)}>
-          <p className="prj-modal-sub">{t('projects.modal.subtitle')}</p>
-
-          {/* Step 1: Single Device + Single Directory */}
+          {/* Device + Working Directory */}
           <div className="prj-modal-section">
             <div className="prj-modal-row-head">
               <label className="field-label">{t('projects.modal.step1')}</label>
@@ -700,68 +1208,10 @@ export function ProjectModal({
                 </Button>
               )}
             </div>
-
-            {deviceId && rootPath.trim() && (
-              <div className="prj-detect-banner" role="status">
-                <span>
-                  {t('projects.modal.detectSummary', {
-                    device: deviceName,
-                    sessions: matchedSessionsCount,
-                    doc: docDefault.matchedPath ? `${docDefault.matchedPath}` : t('projects.modal.detectNoDoc'),
-                    agents: deviceAgents.map((a) => a.name).join(' · ') || t('projects.modal.noDeviceAgents'),
-                  })}
-                </span>
-              </div>
-            )}
-
-            {mode === 'create' && matchedSessions.length > 0 && (
-              <div className="prj-collect-box">
-                <div className="prj-collect-head">
-                  <span className="prj-collect-title">
-                    {t('projects.modal.collectPickTitle', { n: selectedExistingIds.size, total: matchedSessions.length })}
-                  </span>
-                  <button
-                    type="button"
-                    className="prj-collect-toggle"
-                    disabled={busy}
-                    onClick={() => {
-                      if (selectedExistingIds.size === matchedSessions.length) setSelectedExistingIds(new Set())
-                      else setSelectedExistingIds(new Set(matchedSessions.map((s) => s.id)))
-                    }}
-                  >
-                    {selectedExistingIds.size === matchedSessions.length ? t('chat.import.clearSel') : t('chat.import.selectAll')}
-                  </button>
-                </div>
-                <div className="prj-collect-list">
-                  {matchedSessions.map((s) => {
-                    const ag = agents.data.find((a) => a.id === s.agentId)
-                    const checked = selectedExistingIds.has(s.id)
-                    return (
-                      <label key={s.id} className="prj-collect-row">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={busy}
-                          onChange={(ev) => {
-                            setSelectedExistingIds((cur) => {
-                              const next = new Set(cur)
-                              if (ev.target.checked) next.add(s.id)
-                              else next.delete(s.id)
-                              return next
-                            })
-                          }}
-                        />
-                        <span className="prj-collect-name clamp-1">{sessionTitle(s.title, t)}</span>
-                        {ag && <span className="prj-collect-agent">{ag.name}</span>}
-                      </label>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
           </div>
 
-          <div className="prj-modal-grid-2">
+          {/* Name (+ Description in edit mode) */}
+          {mode === 'create' ? (
             <div className="prj-modal-field">
               <label className="field-label" htmlFor="prj-name-input">{t('projects.modal.name')}</label>
               <input
@@ -774,381 +1224,102 @@ export function ProjectModal({
                 onChange={(e) => { setName(e.target.value); setNameTouched(true) }}
               />
             </div>
-            <div className="prj-modal-field">
-              <label className="field-label" htmlFor="prj-desc-input">{t('projects.modal.description')}</label>
-              <input
-                id="prj-desc-input"
-                className="input"
-                value={description}
-                maxLength={500}
-                disabled={busy}
-                placeholder={t('projects.modal.descriptionPh')}
-                onChange={(e) => setDescription(e.target.value)}
-              />
+          ) : (
+            <div className="prj-modal-grid-2">
+              <div className="prj-modal-field">
+                <label className="field-label" htmlFor="prj-name-input">{t('projects.modal.name')}</label>
+                <input
+                  id="prj-name-input"
+                  className="input"
+                  value={name}
+                  maxLength={120}
+                  disabled={busy}
+                  placeholder={t('projects.modal.namePh')}
+                  onChange={(e) => { setName(e.target.value); setNameTouched(true) }}
+                />
+              </div>
+              <div className="prj-modal-field">
+                <label className="field-label" htmlFor="prj-desc-input">{t('projects.modal.description')}</label>
+                <input
+                  id="prj-desc-input"
+                  className="input"
+                  value={description}
+                  maxLength={500}
+                  disabled={busy}
+                  placeholder={t('projects.modal.descriptionPh')}
+                  onChange={(e) => setDescription(e.target.value)}
+                />
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Step 2: Optional Management Bot Toggle + 3-State Vault Doc Selector */}
-          <div className="prj-bot-box">
-            <div className="prj-bot-toggle-head">
-              <div>
-                <div className="prj-bot-toggle-title">{t('projects.modal.enableBot')}</div>
-                <div className="prj-bot-toggle-sub">{t('projects.modal.enableBotSub')}</div>
+          {/* Default Execution Agent + Live Inherited Model & Effort Bar */}
+          {agentAndModelSection}
+
+          {/* Create Mode: Smart Default Summary Strip + Expandable Customize Panel; Edit Mode: Direct Sections */}
+          {mode === 'create' ? (
+            <div className="prj-summary-card">
+              <div className="prj-summary-head">
+                <span className="prj-summary-ic" aria-hidden><Sparkles size={13} strokeWidth={1.9} /></span>
+                <span className="prj-summary-copy">{createSummaryText}</span>
+                <button
+                  type="button"
+                  className="prj-summary-toggle"
+                  aria-expanded={customOpen}
+                  disabled={busy}
+                  onClick={() => setCustomOpen((v) => !v)}
+                >
+                  <span>{customOpen ? t('projects.modal.collapse') : t('projects.modal.customize')}</span>
+                  {customOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+                </button>
               </div>
-              <Switch
-                checked={enableBot}
-                onChange={(v) => setEnableBot(v)}
-                label={t('projects.modal.enableBot')}
-              />
-            </div>
 
-            {enableBot ? (
-              <div className="prj-bot-body">
-                <div className="prj-modal-grid-2">
-                  <div className="prj-modal-field">
-                    <label className="field-label" htmlFor="prj-bot-name">{t('projects.modal.botName')}</label>
-                    <input
-                      id="prj-bot-name"
-                      className="input"
-                      value={botName}
-                      maxLength={80}
-                      disabled={busy}
-                      onChange={(e) => { setBotName(e.target.value); setBotNameTouched(true) }}
-                    />
-                  </div>
-                  <div className="prj-modal-field">
-                    <label className="field-label" htmlFor="prj-default-agent">{t('projects.modal.defaultAgent', { device: deviceName })}</label>
-                    <SelectField
-                      id="prj-default-agent"
-                      value={selectedExecAgent?.id ?? ''}
-                      disabled={busy || deviceAgents.length === 0}
-                      ariaLabel={t('projects.modal.defaultAgent', { device: deviceName })}
-                      sheetTitle={t('projects.modal.defaultAgent', { device: deviceName })}
-                      placeholder={t('projects.modal.noDeviceAgents')}
-                      options={deviceAgents.length === 0
-                        ? [{ value: '', label: t('projects.modal.noDeviceAgents') }]
-                        : deviceAgents.map((a) => ({ value: a.id, label: a.name }))}
-                      onChange={handleSelectDefaultAgent}
-                    />
-                  </div>
-                </div>
-
-                <div className="prj-modal-field">
-                  <span className="field-label">{t('chat.bot.avatar')}</span>
-                  <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
-                </div>
-
-                {/* 3-State Vault Doc Selector */}
-                <div className="prj-doc-selector">
-                  <label className="field-label">{t('projects.modal.docLabel')}</label>
-                  <div className="prj-doc-tabs" role="radiogroup" aria-label={t('projects.modal.docLabel')}>
-                    {([
-                      ['existing', t('projects.modal.docExisting')],
-                      ['create_template', t('projects.modal.docCreateTemplate')],
-                      ['none', t('projects.modal.docNone')],
-                    ] as const).map(([m, label]) => {
-                      const disabledOpt = m === 'existing' && noExistingDocs
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          role="radio"
-                          aria-checked={docMode === m}
-                          disabled={disabledOpt || busy}
-                          className={cx('prj-doc-tab', docMode === m && 'is-active')}
-                          onClick={() => {
-                            setDocMode(m)
-                            setDocModeTouched(true)
-                            setDocPath(resolveDocPathOnModeSelect({
-                              nextMode: m,
-                              currentDocPath: docPath,
-                              effectiveSlug,
-                              matchedDocPath: docDefault.matchedPath,
-                              availableDocs: vaultProjectDocs,
-                            }))
-                          }}
-                        >
-                          {label}
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  {docMode === 'existing' && (
-                    <div className="prj-doc-detail">
-                      <SelectField
-                        mono
-                        value={docPath || docDefault.matchedPath || vaultProjectDocs[0] || ''}
-                        disabled={busy}
-                        ariaLabel={t('projects.modal.docExisting')}
-                        sheetTitle={t('projects.modal.docExisting')}
-                        options={vaultProjectDocs.map((p) => ({ value: p, label: `${p}.md` }))}
-                        onChange={setDocPath}
-                      />
-                      <span className="prj-doc-badge is-ok">{t('projects.modal.docExistingHint')}</span>
-                    </div>
-                  )}
-
-                  {docMode === 'create_template' && (
-                    <div className="prj-doc-detail">
-                      <span className="prj-mono">{(docPath || `projects/${effectiveSlug}`)}.md</span>
-                      <span className="prj-doc-badge is-agent">{t('projects.modal.docTemplateHint')}</span>
-                    </div>
-                  )}
-
-                  {docMode === 'none' && (
-                    <div className="card card-dashed prj-doc-unbound-warn">
-                      {t('projects.modal.docNoneWarning', { slug: effectiveSlug })}
-                    </div>
-                  )}
-                </div>
-
-                {(existingBotId ? mcpServers.length > 0 : mcpServers.some((s) => s.enabled)) && (
-                  <div className="settings-collapse">
-                    <button
-                      type="button"
-                      className="settings-collapse-head"
-                      aria-expanded={mcpOpen}
-                      onClick={() => setMcpOpen((v) => !v)}
-                    >
-                      <Plug size={15} aria-hidden />
-                      <span className="grow stack gap-1">
-                        <span className="row gap-2">
-                          <strong>{t('mcp.botPicker.title')}</strong>
-                          {(existingBotId
-                            ? liveBotMcp.bindings.filter((b) => b.enabled).length
-                            : selectedMcpIds.length) > 0 && (
-                            <Pill tone="accent">
-                              {t('mcp.botPicker.selectedCount', {
-                                n: existingBotId
-                                  ? liveBotMcp.bindings.filter((b) => b.enabled).length
-                                  : selectedMcpIds.length,
-                              })}
-                            </Pill>
-                          )}
-                        </span>
-                        <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
-                      </span>
-                      <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
-                    </button>
-                    {mcpOpen && (
-                      <div className="settings-collapse-body">
-                        {existingBotId ? (
-                          <BotMcpBindingPicker mode="live" agentId={existingBotId} />
-                        ) : (
-                          <BotMcpBindingPicker
-                            mode="draft"
-                            selectedServerIds={selectedMcpIds}
-                            disabled={busy}
-                            onChange={setSelectedMcpIds}
-                          />
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="prj-bot-shield-foot">
-                  <Shield size={13} strokeWidth={1.75} aria-hidden />
-                  <span>
-                    {docMode === 'none'
-                      ? t('projects.modal.shieldUnbound', { device: deviceName, autonomy: t(`projects.autonomy.${autonomyMode}`) })
-                      : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <div className="prj-plain-note">
-                <p>{t('projects.modal.plainDesc')}</p>
-                {plainDocOptions.length > 0 && (
-                  <div className="prj-modal-field">
-                    <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
-                    <SelectField
-                      id="prj-plain-doc"
-                      mono
-                      value={plainDocValue}
-                      disabled={busy}
-                      ariaLabel={t('projects.modal.plainDocOptional')}
-                      sheetTitle={t('projects.modal.plainDocOptional')}
-                      options={[
-                        { value: '', label: t('projects.modal.docNone') },
-                        ...plainDocOptions.map((p) => ({ value: p, label: `${p}.md` })),
-                      ]}
-                      onChange={(v) => {
-                        if (v) { setDocMode('existing'); setDocPath(v); setDocModeTouched(true) }
-                        else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Step 3: Collapsible Advanced Governance Options */}
-          <div className="prj-adv-wrap">
-            <button
-              type="button"
-              className="prj-adv-toggle"
-              aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen((v) => !v)}
-            >
-              {advancedOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
-              <span>{t('projects.modal.advancedTitle')}</span>
-            </button>
-            {advancedOpen && (
-              <div className="prj-adv-body">
-                <div className="prj-adv-row">
-                  <div>
-                    <div className="prj-adv-label">{t('projects.modal.autonomyTitle')}</div>
-                    <div className="prj-adv-sub">{t('projects.modal.autonomySub')}</div>
-                  </div>
-                  <div className="prj-seg" role="radiogroup" aria-label={t('projects.modal.autonomyTitle')}>
-                    {(['auto_low_risk', 'ask_all'] as const).map((m) => (
+              {!customOpen && (
+                <div className="prj-summary-sub">
+                  {matchedSessionsCount > 0 ? (
+                    <>
+                      <span>{t('projects.modal.summarySessionsHint', { n: matchedSessionsCount })}</span>
                       <button
-                        key={m}
                         type="button"
-                        role="radio"
-                        aria-checked={autonomyMode === m}
-                        className={cx('prj-seg-btn', autonomyMode === m && 'is-active')}
-                        onClick={() => setAutonomyMode(m)}
+                        className="prj-inline-toggle"
+                        disabled={busy}
+                        onClick={() => setCustomOpen(true)}
                       >
-                        {t(`projects.autonomy.${m}`)}
+                        {t('projects.modal.pickSessionsAction')}
                       </button>
-                    ))}
-                  </div>
+                      <span>·</span>
+                    </>
+                  ) : null}
+                  <span>{t('projects.modal.summaryFoot')}</span>
                 </div>
+              )}
 
-                <div className="prj-modal-grid-2">
+              {customOpen && (
+                <div className="prj-summary-body">
                   <div className="prj-modal-field">
-                    <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
-                    {nativeModes.length > 0 ? (
-                      <SelectField
-                        id="prj-perm"
-                        value={effectiveDefaultModeId}
-                        disabled={busy}
-                        ariaLabel={t('projects.modal.defaultPerm')}
-                        sheetTitle={t('projects.modal.defaultPerm')}
-                        options={nativeModes.map((m) => ({
-                          value: m.id,
-                          label: resolveModeLabel(m, t),
-                          meta: m.id,
-                          hint: resolveModeDesc(m, t),
-                        }))}
-                        onChange={handleSelectNativeMode}
-                      />
-                    ) : (
-                      <SelectField
-                        id="prj-perm"
-                        value={defaultPermission}
-                        disabled={busy}
-                        ariaLabel={t('projects.modal.defaultPerm')}
-                        sheetTitle={t('projects.modal.defaultPerm')}
-                        options={(['full', 'write', 'read'] as const).map((perm) => ({
-                          value: perm,
-                          label: permissionLabel(permissionView({ engine: selectedEngine, tier: perm }), t),
-                        }))}
-                        onChange={(v) => { setDefaultPermission(v as ProjectPermission); setDefaultModeId('') }}
-                      />
-                    )}
-                    {defaultPermission === 'full' && <p className="prj-adv-sub" role="note">{t('cx.perm.full.hint')}</p>}
-                  </div>
-                  {selectedExecAgent && (
-                    <div className="prj-modal-field">
-                      <label className="field-label" htmlFor="prj-model">{t('chat.bot.model')}</label>
-                      {models.length > 0 ? (
-                        <SelectField
-                          id="prj-model"
-                          value={defaultModel}
-                          disabled={busy}
-                          ariaLabel={t('chat.bot.model')}
-                          sheetTitle={t('chat.bot.model')}
-                          options={[
-                            { value: '', label: t('chat.bot.inherit') },
-                            ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
-                          ]}
-                          onChange={(v) => { setDefaultModel(v); setDefaultEffort('') }}
-                        />
-                      ) : catalog.loading ? (
-                        <div className="prj-adv-sub">{t('projects.modal.catalogLoading')}</div>
-                      ) : (
-                        <div className="row gap-2">
-                          <span className="prj-adv-sub grow">
-                            {!devOnline ? t('projects.phone.deviceOffline') : t('projects.modal.catalogEmpty')}
-                          </span>
-                          {devOnline && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={busy}
-                              onClick={() => void catalog.refresh()}
-                            >
-                              <RefreshCw size={12} aria-hidden />
-                              <span>{t('common.retry')}</span>
-                            </Button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {efforts.length > 0 && (
-                  <div className="prj-modal-field">
-                    <label className="field-label" htmlFor="prj-effort">{t('chat.bot.effort')}</label>
-                    <SelectField
-                      id="prj-effort"
-                      value={defaultEffort}
+                    <label className="field-label" htmlFor="prj-desc-input">{t('projects.modal.description')}</label>
+                    <input
+                      id="prj-desc-input"
+                      className="input"
+                      value={description}
+                      maxLength={500}
                       disabled={busy}
-                      ariaLabel={t('chat.bot.effort')}
-                      sheetTitle={t('chat.bot.effort')}
-                      options={[
-                        { value: '', label: t('chat.bot.inherit') },
-                        ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
-                      ]}
-                      onChange={setDefaultEffort}
+                      placeholder={t('projects.modal.descriptionPh')}
+                      onChange={(e) => setDescription(e.target.value)}
                     />
                   </div>
-                )}
-
-                <div className="prj-modal-field">
-                  <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
-                  <AutoGrowTextarea
-                    id="prj-routing-hint"
-                    className="textarea"
-                    minRows={2}
-                    maxLength={1000}
-                    disabled={busy}
-                    placeholder={t('projects.modal.routingHintPh')}
-                    value={routingHint}
-                    onChange={(e) => setRoutingHint(e.target.value)}
-                  />
-                  <p className="prj-adv-sub">{t('projects.modal.routingHintPriority')}</p>
+                  {matchedSessionsSection}
+                  {keeperAndDocSection}
+                  {advancedGovernanceSection}
                 </div>
-
-                {mode === 'edit' && project && (
-                  <div className="prj-doc-detail">
-                    <FileText size={13} aria-hidden />
-                    <span className="prj-mono grow">
-                      {(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}.md
-                    </span>
-                    {onOpenDoc && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={() => onOpenDoc(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}
-                      >
-                        {t('projects.modal.openConfigDoc')}
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {keeperAndDocSection}
+              {advancedGovernanceSection}
+            </>
+          )}
 
           {visibleError && <p className="chat-bot-error" role="alert">{visibleError}</p>}
 

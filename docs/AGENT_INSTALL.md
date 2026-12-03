@@ -116,23 +116,31 @@ Parse the final JSON line from stdout:
   "clientCode": "AAAA-BBBB",
   "deepLink": "anywhereai://connect?url=https%3A%2F%2F203.0.113.10&code=XXXX-YYYY",
   "tlsMode": "ip-https",
-  "chiefInstalled": true
+  "chiefInstalled": true,
+  "chiefStatus": "awaiting_model"
 }
 ```
 
-### Step 2.4 — Verify Health & Services
+### Step 2.4 — Mandatory Core + Chief Health Verification (Do NOT Skip)
+
+**Never declare a server installation successful just because `/healthz` responds `200 OK`!** You MUST verify BOTH `anywhereai-core` AND `anywhereai-chief` (the built-in 24/7 Chief Super Agent):
 
 ```bash
-ssh <target> 'systemctl is-active anywhereai-core anywhereai-chief'
+# systemd hosts:
+ssh <target> 'systemctl is-active anywhereai-core anywhereai-chief && sudo test -s /var/lib/anywhereai-chief/node/device-token.json && sudo cat /var/lib/anywhereai-chief/node/status.json'
+# container / non-systemd hosts:
+# ssh <target> '/opt/anywhereai/bin/anywhereai-ctl status && sudo test -s /var/lib/anywhereai-chief/node/device-token.json && sudo cat /var/lib/anywhereai-chief/node/status.json'
+
 curl -fsS "<url>/healthz"
 # Expect: {"ok":true}
+# Expect status.json "state" to be "awaiting_model" (paired & waiting for Model API) or "online" — NEVER "error".
 ```
 
 > If `tlsMode` is `"http-local-only"` (ports 80/443 blocked or private IP), immediately tell the user:
 > - On a public overseas VPS: open TCP ports `80` and `443` in the cloud firewall/security group and re-run `install-server.sh`.
 > - On a mainland China VPS (no ICP filing) or home NAT machine: re-run with `--tunnel tailscale` so both desktop and phone get valid HTTPS.
 
-### Step 2.5 — Install Desktop Client & Trigger 1-Click Pairing
+### Step 2.5 — Install Desktop Client, Trigger 1-Click Pairing & Confirm Chief Comes Online
 
 1. Install the local Desktop App using the exact commands in **Phase 1** (skip if already installed).
 2. Trigger the 1-click desktop deep link returned in JSON (macOS: `open "<deepLink>"`, Linux: `xdg-open "<deepLink>"`, Windows: `start "" "<deepLink>"`) — the AnywhereAI Desktop App opens with the connection code prefilled!
@@ -140,20 +148,71 @@ curl -fsS "<url>/healthz"
    - **Desktop connection code**: `<url>|<deviceCode>`
    - **Mobile connection code**: `<url>|<clientCode>`
    - **Mobile setup**: Install the official **Android** (`.apk` from GitHub Releases) or **iOS** (TestFlight / official build) app, then scan the QR code or paste the mobile connection code.
-4. Remind the user:
-   - Once connected in the Desktop App, saving their **Model API** in **Settings → Agents** (or during onboarding) automatically syncs to the remote 24/7 **Chief (Super Agent)** — no SSH editing of `/etc/anywhereai/chief.env` needed!
-   - Anytime later, they can run **`sudo anywhereai-code`** (`desktop|mobile|both|token`) on the server to mint fresh connection codes or a long-lived client token (never prints `AA_ADMIN_TOKEN`).
+4. **Verify Chief activates in the client**:
+   - Once connected in the Desktop App, saving a **Model API** in **Settings → Agents** (or during onboarding) encrypt-syncs it to the remote 24/7 **Chief (Super Agent)** via `PUT /api/v1/server/chief-model` — no manual `/etc/anywhereai/chief.env` editing is needed.
+   - If the user only connected local CLIs (`Claude Code` / `Codex`) without configuring a Model API, explicitly tell them Chief remains in `awaiting_model` standby until one Model API is saved in Desktop.
+   - Verify **Anywhere (总管)** appears in the top-left Agent list (and `GET /api/v1/server/chief-model` returns `200` with `configured: true, chiefOnline: true`).
+   - Remind the user they can run **`sudo anywhereai-code`** (`desktop|mobile|both|token`) on the server anytime to mint fresh connection codes or a long-lived client token (never prints `AA_ADMIN_TOKEN`).
 
 ---
 
-## Phase 3 — Fast Troubleshooting Reference
+## Phase 2.6 — Upgrading an Existing Installation (Server & Client Installers)
 
-| Symptom | Cause | Fix |
+When the user asks you to **upgrade/update** AnywhereAI, follow this order: **upgrade the 24/7 Server first, then upgrade local/mobile client installers**. Re-pairing is **NOT** needed — all data, vaults, and device tokens are preserved in place.
+
+### Step U1 — Inspect Current Server Flags Before Upgrading (Read-Only)
+
+Always inspect existing server configuration first so you pass the matching network/TLS flags:
+```bash
+ssh <target> 'sudo grep -E "^(AA_HOST|AA_PORT|AA_PUBLIC_URL|AA_ADVERTISE_URL)=" /etc/anywhereai/core.env 2>/dev/null || true; cat /opt/anywhereai/current/RELEASE_MANIFEST.json 2>/dev/null || true'
+```
+- If `AA_PUBLIC_URL` uses a custom domain (`https://hub.example.com`), pass `--domain hub.example.com`.
+- If `AA_PUBLIC_URL` ends with `.ts.net`, pass `--tunnel tailscale`.
+- If `AA_HOST=0.0.0.0` with an `http://` `AA_ADVERTISE_URL`, pass `--intranet --advertise-host <host> --port <port>`.
+- If `AA_PUBLIC_URL` is a public IP (`https://<ip>`), no extra TLS flag is needed (default).
+
+### Step U2 — Confirm & Run In-Place Server Upgrade
+
+Briefly list the planned changes (`/opt/anywhereai/current` updated to latest release, DB migrations run automatically, `/var/lib/anywhereai/data` & `/etc/anywhereai/*.env` preserved, `anywhereai-core` & `anywhereai-chief` restarted) and get user confirmation, then run:
+
+```bash
+# Public / mirror upgrade (pass matching flags from Step U1):
+ssh <target> 'set -eu; U="https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh"; (curl -fsSL --connect-timeout 10 --max-time 30 "$U" -o /tmp/aa-install.sh || curl -fsSL --connect-timeout 10 --max-time 30 "https://ghfast.top/$U" -o /tmp/aa-install.sh) && sudo -n bash /tmp/aa-install.sh [original-flags] --print-json'
+
+# Private repo / offline fallback: download locally via `gh release download` -> `scp` to `/tmp/` ->
+# ssh <target> 'sudo -n bash /tmp/install-server.sh --bundle /tmp/anywhereai-server-linux-<x64|arm64>.tar.gz [original-flags] --print-json'
+```
+
+Then run **Step 2.4** mandatory verification (`anywhereai-core` + `anywhereai-chief` active, `/var/lib/anywhereai-chief/node/device-token.json` present, `status.json` is `online` or `awaiting_model`, and `GET /api/v1/server/chief-model` returns HTTP `200`).
+
+### Step U3 — Upgrade Client Installers (Zero Data / Pairing Loss)
+
+- **macOS (`.dmg`)**: Quit the app (`osascript -e 'quit app "AnywhereAI"'`), download the latest `AnywhereAI-mac-<arm64|x64>.dmg`, replace `/Applications/AnywhereAI.app`, detach DMG, and relaunch (`open /Applications/AnywhereAI.app`). Local settings, pairings, and Local Edition data stay intact.
+- **Windows (`.exe`)**: Ask the user to quit AnywhereAI (including tray icon) and run the latest `AnywhereAI-win-x64.exe` to overwrite in place.
+- **Linux Desktop**: Download latest `AnywhereAI-linux-x64.deb` (`sudo apt install -y /tmp/AnywhereAI.deb`) or replace the `.AppImage` file after quitting the app.
+- **Android / iOS / Web**:
+  - **Android**: Install latest `AnywhereAI-android.apk` directly over the existing app.
+  - **iOS**: Tap **Update** in **TestFlight**.
+  - **Web / PWA**: Automatically updated with the Server; hard-refresh the page.
+
+> If upgrading from `v0.1.0` where Chief was missing, verify after updating that **Settings → Server** shows **24/7 Chief online** (if it still says standby, click **Sync model to Chief** once).
+
+---
+
+## Phase 3 — Installation Pitfalls, Prevention & Fast Troubleshooting Reference
+
+| Symptom / Pitfall | Root Cause | Prevention & Fix |
 |---|---|---|
+| **Top-left missing Chief (总管) after connecting Desktop & saving Model API; `GET/PUT /api/v1/server/chief-model` returns HTTP 500 (`column "revoked" does not exist`)** | Known `v0.1.0` Core SQL bug triggered whenever any device is online (`WHERE revoked = false` instead of `revoked_at IS NULL`); blocks sync and hides the Chief status bar in Settings | **Prevent**: use the latest server bundle. **Fix existing server**: re-run latest `install-server.sh` (idempotent upgrade), or hot-patch `WHERE revoked = false` → `WHERE revoked_at IS NULL` in `/opt/anywhereai/current/packages/core/dist/chief/routes.js`, restart `anywhereai-core`, and re-sync Model API from Desktop |
+| **`anywhereai-chief` crash-looping with `E_PAIRING_INVALID` / missing `/var/lib/anywhereai-chief/node/device-token.json`** | Older installs wrote a 1-hour `AA_PAIR_CODE` into `/etc/anywhereai/chief.env` that expired before Model API was configured | **Prevent**: latest `install-server.sh` pre-exchanges a durable `device-token.json` at install time and `device.mjs` pairs before standby. **Fix**: re-run latest `install-server.sh` (auto-recovers missing `device-token.json` and removes stale `AA_PAIR_CODE`), or mint + exchange `/api/v1/pairing` → `/api/v1/pair` into `/var/lib/anywhereai-chief/node/device-token.json` (`anywhereai-chief:anywhereai`, `0600`) and restart `anywhereai-chief` |
+| **`anywhereai-chief` exits immediately with `203/EXEC` or `Permission denied`** | System `node` lives under `/root/.nvm` or `/home/...`, which `ProtectHome=true` and unprivileged user `anywhereai-chief` cannot access | **Prevent**: latest `install-server.sh` rejects `/root/*` and `/home/*` Node paths and installs isolated Node under `/opt/anywhereai/runtime/`. **Fix**: re-run latest `install-server.sh` or point `ExecStart` to `/opt/anywhereai/runtime/.../bin/node` |
+| **`anywhereai-chief` active (`status.json`: `awaiting_model`) but Chief not showing in chat yet** | No Model API has been synced to the server yet (e.g. user only enabled local Claude Code / Codex CLI, or desktop switched from Local Edition to Remote with an old client that sent stale `adminToken` → 401) | Save a Model API once in Desktop App (**Settings → Agents**) or click **Sync model to Chief** in **Settings → Server**; verify `GET /api/v1/server/chief-model` returns `configured: true, chiefOnline: true` |
+| **Ports 80/443 already used by existing Nginx / Caddy / Apache** | Existing web server bound on 80/443 | Never kill production services without confirmation. Add an Nginx reverse proxy to `127.0.0.1:<port>` with **mandatory** WebSocket & SSE directives (`proxy_http_version 1.1`, `Upgrade $http_upgrade`, `Connection "upgrade"`, `proxy_buffering off`, `proxy_read_timeout 3600s`), OR use `--no-tls --port <port>` / `--tunnel tailscale` |
+| **Chief / Postgres killed randomly on low-RAM VPS (`≤ 1GB`)** | OOM Killer terminates embedded Postgres or Chief DSH process | Check `dmesg -T \| grep -i oom` and `journalctl -u anywhereai-chief -n 40`; add 1–2GB swap on low-RAM hosts |
+| **Container restarted and services stopped** | Non-systemd containers do not auto-start supervisor processes on reboot | Run `/opt/anywhereai/bin/anywhereai-ctl start` and verify both `anywhereai-core` and `anywhereai-chief` are `active` |
 | Connection code expired or lost | One-time codes expire after 1 hour | Run `sudo anywhereai-code` (or `sudo anywhereai-code mobile` / `sudo anywhereai-code token`) on the server anytime |
-| `curl` times out downloading from `github.com` | Restricted network / mainland China VPS | Pass `--mirror https://ghfast.top/` (or your own mirror prefix via `AA_MIRROR_PREFIX`) |
+| `curl` times out downloading from `github.com` / private repo 404 | Restricted network, mainland China VPS, or private repo | Pass `--mirror https://ghfast.top/`, OR download bundle locally via `gh` and upload + install offline (`--bundle /tmp/anywhereai-server-linux-<arch>.tar.gz`) |
 | `tlsMode: "http-local-only"` / IP HTTPS cert failed | TCP 80/443 closed in cloud security group, private IP, or mainland China ICP block | Open TCP 80 & 443 and re-run, OR re-run with `--tunnel tailscale` (personal hosts only; never use VPN/tunnels on restricted corporate intranets) |
-| `anywhereai-chief` active but Chief not showing in chat yet | Chief is in standby awaiting Model API | Save Model API once in Desktop App (auto-syncs via `PUT /api/v1/server/chief-model`), or check `journalctl -u anywhereai-chief -n 40` / `tail -n 40 /var/log/anywhereai/chief.log` |
 | `anywhereai-core` failed to start | Check logs / port 8787 conflict | `sudo journalctl -u anywhereai-core -n 60 --no-pager` (or `/opt/anywhereai/bin/anywhereai-ctl logs core` on container supervisor); pass `--port <free-port>` to switch port |
 | Non-root user fails `sudo -n` | Sudo requires password | Ask user to run the one-line `sudo bash /tmp/aa-install.sh ...` command in their own terminal |
 | macOS says app is damaged / unverified | Unsigned DMG quarantine attribute | User runs `xattr -cr /Applications/AnywhereAI.app` or Right-click → Open |

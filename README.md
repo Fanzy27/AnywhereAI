@@ -262,6 +262,30 @@ curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/instal
 
 The installer prints ready-to-use **Desktop &amp; Mobile connection codes** and a 1-click `anywhereai://connect?...` deep link. Saving your Model API once in the client encrypts and syncs it to your remote 24/7 Chief automatically.
 
+### Upgrading (Server &amp; Client Installers)
+
+Recommended order: **upgrade the Server first, then update your Desktop and Mobile installers**. In-place upgrades automatically **preserve all databases, Markdown Vault files, model settings, and device pairings — no re-pairing required**.
+
+- **Upgrade the 24/7 Linux Server (either way)**:
+  1. **Inside Desktop App**: Open **Settings → Server → Maintain server with AI** and ask it to *"upgrade my server to the latest release"*.
+  2. **One-line in-place SSH upgrade**: Re-run `install-server.sh` on your server (fully idempotent — preserves `/var/lib/anywhereai/data`, Postgres, Markdown Vault, `/etc/anywhereai/*.env`, TLS certificates, and paired devices; keep the same flags if you used `--domain`, `--tunnel`, `--intranet`, or `--mirror`):
+     ```bash
+     # Default public-IP HTTPS deployment:
+     curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash
+
+     # Custom domain / mirror example (keep the flags you originally used):
+     curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh \
+       | sudo bash -s -- --domain hub.example.com --email you@example.com
+     ```
+     The script atomically switches `/opt/anywhereai/current`, runs any new DB migrations, auto-heals legacy Chief pairing state, and verifies both `anywhereai-core` and `anywhereai-chief` are healthy. If upgrading from early `v0.1.0` and Chief is still in standby, click **Sync model to Chief** once in **Settings → Server**.
+- **Upgrade Client Installers** (download the latest packages from **[GitHub Releases](https://github.com/Fanzy27/AnywhereAI/releases/latest)** and overwrite in place — all local data and pairings stay intact):
+  - **macOS**: Quit AnywhereAI (`⌘Q`), open the new `.dmg`, drag `AnywhereAI.app` into `/Applications`, choose **Replace**, and relaunch.
+  - **Windows**: Fully quit AnywhereAI (including the system tray icon) and run the new `AnywhereAI-win-x64.exe` to upgrade in place.
+  - **Linux Desktop**: For `.deb`, run `sudo apt install ./AnywhereAI-linux-x64.deb`; for `.AppImage`, quit the app, replace the file, and run `chmod +x`.
+  - **Android**: Install the new `AnywhereAI-android.apk` directly over the existing app; **iOS**: tap **Update** in **TestFlight**; **Web / PWA**: updates automatically with the Server (hard-refresh the tab).
+
+Or ask your AI coding agent *"Upgrade my AnywhereAI server and client to the latest release"* using [AGENT_INSTALL.md](docs/AGENT_INSTALL.md) (full details in [Getting Started &amp; Self-Hosting →](docs/guide/getting-started.md#upgrading-anywhereai-server--clients)).
+
 <details>
 <summary><strong>Want to preview the UI demo or build from source? Expand</strong></summary>
 

@@ -6,9 +6,9 @@
  *   - Bottom action dock: 1 primary CTA ("Deploy 24/7 personal server" on desktop; "Connect existing server" on web),
  *     2 quiet secondary pills ("Connect existing server" | "Use Local Edition"), and 1 subtle CLI/External Agent link.
  *   - Each choice opens a single-focus Overlay (Deploy options, Guided SSH, CLI/External Agent, Connect existing, Local Edition disclosure).
- * - Stage 2 (`setup`): Clean, single-focus multi-step personalization after connection:
- *   - Desktop: 1. AI & Local Tools (skippable) -> 2. Appearance & Language -> 3. Daily Digest, Desktop Pet & Document Templates -> Enter Today.
- *   - Web: 1. Appearance & Language -> 2. Daily Digest & Document Templates -> Enter Today.
+ * - Stage 2 (`setup`): Clean, minimal post-connect setup:
+ *   - Desktop: 1. AI & Local Tools (skippable) -> 2. Daily Digest & Starter Workspace -> Enter Today (Appearance stays one click away in the top bar; Desktop Pet and advanced options live in Settings).
+ *   - Web / narrow viewports: 1. Appearance & Layout -> 2. Daily Digest & Starter Workspace -> Enter Today.
  * - Preserves existing server Daily Digest schedule unless explicitly edited, and preserves existing documents untouched.
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
@@ -17,7 +17,6 @@ import {
   ArrowRight,
   CalendarClock,
   Cloud,
-  FolderOpen,
   HelpCircle,
   Info,
   Link2,
@@ -29,7 +28,7 @@ import {
   Terminal,
   WifiOff,
 } from 'lucide-react'
-import { AiMark, Check, Copy, FileText, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
+import { AiMark, Check, Copy, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
 import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
@@ -59,27 +58,17 @@ import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
-import { electronPet } from '../../lib/desktopPet'
 import './settings.css'
 
 const AssistantChat = lazy(() => import('../chat'))
 
 const INSTALL_ONE_LINER = 'curl -fsSL https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh | sudo bash'
 
-type StorageKey = 'home' | 'vault' | 'workspace' | 'shellData'
-type Location = { path: string } | string
-interface StorageBridge {
-  get(): Promise<{ ok: boolean; value?: { locations: Record<string, Location>; locked: StorageKey[] }; error?: { message: string } }>
-  move(key: StorageKey): Promise<{ ok: boolean; error?: { message: string } }>
-}
-const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge }).aaStorage
-
 export type OnboardingScenario = 'install' | 'connect' | 'local'
 type ConnectMethod = 'code' | 'manual'
 type ActiveSheet = null | 'look' | 'deploy' | 'deploy-ssh' | 'cli' | 'connect' | 'local' | 'guide'
 type SetupStepId = 'ai' | 'look' | 'workspace'
 
-const DOC_TYPES = ['project', 'daily', 'note', 'tasks', 'paper', 'person'] as const
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
 const resolveConnectFallbackUrl = (candidateUrl?: string, origin?: string, protocol?: string): string | undefined => {
   const trimmed = candidateUrl?.trim() ?? ''
@@ -111,12 +100,15 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const showMobileLayoutInSetup = !desktop || bp === 'phone'
 
   const setupSteps: SetupStepId[] = useMemo(
-    () => (desktop ? ['ai', 'look', 'workspace'] : ['look', 'workspace']),
-    [desktop],
+    () => (showMobileLayoutInSetup
+      ? (desktop ? ['ai', 'look', 'workspace'] : ['look', 'workspace'])
+      : (desktop ? ['ai', 'workspace'] : ['workspace'])),
+    [desktop, showMobileLayoutInSetup],
   )
   const [stage, setStage] = useState<'connect' | 'setup'>('connect')
   const [setupIdx, setSetupIdx] = useState(0)
-  const setupStepId: SetupStepId = setupSteps[setupIdx] ?? setupSteps[0]
+  const safeSetupIdx = Math.min(setupIdx, setupSteps.length - 1)
+  const setupStepId: SetupStepId = setupSteps[safeSetupIdx] ?? setupSteps[0]
   const [sheet, setSheet] = useState<ActiveSheet>(null)
 
   const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'remote') : 'remote')
@@ -144,10 +136,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
   const [dailyTz, setDailyTz] = useState(localTimeZone)
   const dailyTouchedRef = useRef(false)
-  const [petEnabled, setPetEnabled] = useState(p.desktopPet.enabled)
 
-  const [locations, setLocations] = useState<Record<string, Location>>({})
-  const [lockedLocations, setLockedLocations] = useState<StorageKey[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [paused, setPaused] = useState(false)
@@ -252,18 +241,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       .catch(() => undefined)
     return () => { live = false }
   }, [connection?.hub.url, connection?.hub.token, connection?.documents])
-
-  useEffect(() => {
-    if (stage !== 'setup' || setupStepId !== 'workspace' || !desktop) return
-    const s = storageBridge()
-    if (!s) return
-    void s.get().then((r) => {
-      if (r.ok) {
-        setLocations(r.value?.locations ?? {})
-        setLockedLocations(r.value?.locked ?? [])
-      }
-    }).catch(() => undefined)
-  }, [stage, setupStepId, desktop])
 
   const scan = async () => {
     if (!bridge) return
@@ -388,16 +365,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!connection) throw new Error('E_CONNECTION_REQUIRED')
     const checked = await checkServer(connection.hub)
     patch({ dailyEnabled, dailyTime })
-    if (desktop) {
-      const curPet = getPrefs().desktopPet
-      setPrefs({ desktopPet: { ...curPet, enabled: petEnabled } })
-      void electronPet()?.configure({
-        enabled: petEnabled,
-        scale: curPet.scale,
-        autoSleep: curPet.autoSleep,
-        showProactivePill: curPet.showProactivePill,
-      })
-    }
     if (checked.documents === 0 || dailyTouchedRef.current) await saveDailySchedule(checked.hub)
     if (checked.documents === 0) {
       const r = await initializeDocuments(checked.hub, p.pack, lang, p.setup.documentTypes)
@@ -408,7 +375,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       packApplied: true,
       onboardingDone: true,
       guideDone: cur.onboardingDone ? cur.guideDone : false,
-      desktopPet: { ...cur.desktopPet, enabled: petEnabled },
       setup: { ...cur.setup, version: 4, step: 1, mode, dailyEnabled, dailyTime },
     })
     toast(t('first.done'), { tone: 'ok' })
@@ -459,17 +425,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!dailyEnabled) setDailyEnabled(true)
     patch({ dailyTime: v, dailyEnabled: true })
   }
-  const updatePetEnabled = (v: boolean) => {
-    setPetEnabled(v)
-    const cur = getPrefs().desktopPet
-    setPrefs({ desktopPet: { ...cur, enabled: v } })
-    void electronPet()?.configure({
-      enabled: v,
-      scale: cur.scale,
-      autoSleep: cur.autoSleep,
-      showProactivePill: cur.showProactivePill,
-    })
-  }
 
   const copyInstallCmd = async () => {
     const ok = await copyText(INSTALL_ONE_LINER)
@@ -488,7 +443,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     : ''
 
   const showModelForm = modelExpanded || !modelSaved
-  const hasAdvancedOptions = !hasExistingDocs || (desktop && Object.keys(locations).length > 0)
 
   const setupStepMeta: Record<SetupStepId, { label: string; title: string; sub: string }> = {
     ai: {
@@ -691,16 +645,16 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                 )}
               </div>
 
-              <nav className="onb-stepper" aria-label={t('onboarding.step', { n: setupIdx + 1, m: setupSteps.length })}>
+              <nav className="onb-stepper" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
                 {setupSteps.map((s, idx) => {
-                  const clickable = !busy && idx !== setupIdx
-                  const isDone = idx < setupIdx
+                  const clickable = !busy && idx !== safeSetupIdx
+                  const isDone = idx < safeSetupIdx
                   return (
                     <button
                       key={s}
                       type="button"
                       disabled={!clickable}
-                      className={cx('onb-step-pill', idx === setupIdx && 'is-active', isDone && 'is-done', clickable && 'is-clickable')}
+                      className={cx('onb-step-pill', idx === safeSetupIdx && 'is-active', isDone && 'is-done', clickable && 'is-clickable')}
                       onClick={() => { if (clickable) { setSetupIdx(idx); setError('') } }}
                     >
                       <span className="onb-step-num">{isDone ? <Check size={11} strokeWidth={2.6} aria-hidden /> : idx + 1}</span>
@@ -711,6 +665,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               </nav>
 
               <div className="row gap-2" style={{ alignItems: 'center' }}>
+                {!showMobileLayoutInSetup && (
+                  <Button variant="ghost" size="sm" icon={Palette} disabled={busy} onClick={() => setSheet('look')}>
+                    {t('mobileSetup.look')}
+                  </Button>
+                )}
                 <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
                   {t('first.setup.switchServer')}
                 </Button>
@@ -923,120 +882,60 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     </div>
                   )}
 
-                  {/* ---------- Setup Step 3: Daily Digest, Desktop Pet & Document Templates ---------- */}
+                  {/* ---------- Final Setup Step: Daily Digest & Starter Workspace ---------- */}
                   {setupStepId === 'workspace' && (
                     <div className="stack gap-4">
-                      {/* Daily Digest */}
-                      <div className="onb-digest-card">
+                      {/* Compact Daily Digest */}
+                      <div className="onb-digest-card is-compact">
                         <div className="onb-digest-head">
                           <span className="onb-digest-icon" aria-hidden>
                             <CalendarClock size={18} strokeWidth={1.85} />
                           </span>
                           <div className="grow stack gap-1">
-                            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                              <strong>{t('first.daily.title')}</strong>
-                              <Pill tone="accent">{t('first.daily.badge')}</Pill>
-                            </div>
+                            <strong>{t('first.daily.title')}</strong>
                             <p className="settings-hint">{t('first.daily.lead')}</p>
                           </div>
                           <Switch checked={dailyEnabled} onChange={updateDailyEnabled} label={t('first.daily.title')} />
                         </div>
 
-                        <div className={cx('onb-digest-picker', !dailyEnabled && 'is-muted')}>
-                          <span className="onb-sec-label">{t('first.daily.pickTime')}</span>
-                          <div className="onb-time-row">
-                            <div className="onb-time-presets" role="radiogroup" aria-label={t('first.daily.pickTime')}>
-                              {DAILY_TIME_PRESETS.map((pr) => {
-                                const active = dailyEnabled && dailyTime === pr.time
-                                return (
-                                  <button
-                                    key={pr.time}
-                                    type="button"
-                                    role="radio"
-                                    aria-checked={active}
-                                    className={cx('onb-time-chip', active && 'is-on')}
-                                    onClick={() => updateDailyTime(pr.time)}
-                                  >
-                                    <strong className="num">{pr.time}</strong>
-                                    <span>{t(pr.labelKey)}</span>
-                                  </button>
-                                )
-                              })}
-                            </div>
-                            <div className="onb-time-custom">
-                              <TimeField
-                                id="setup-daily-time"
-                                value={dailyTime}
-                                ariaLabel={t('settings.daily.time')}
-                                sheetTitle={t('settings.daily.time')}
-                                onChange={updateDailyTime}
-                              />
-                              <span className="settings-hint">{dailyTz}</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="onb-showcase-grid">
-                          <div className="onb-showcase-item">
-                            <AiMark size={14} strokeWidth={1.8} aria-hidden />
-                            <div className="stack">
-                              <strong>{t('first.daily.feat1.title')}</strong>
-                              <span>{t('first.daily.feat1.sub')}</span>
+                        {dailyEnabled && (
+                          <div className="onb-digest-picker">
+                            <span className="onb-sec-label">{t('first.daily.pickTime')}</span>
+                            <div className="onb-time-row">
+                              <div className="onb-time-presets" role="radiogroup" aria-label={t('first.daily.pickTime')}>
+                                {DAILY_TIME_PRESETS.map((pr) => {
+                                  const active = dailyTime === pr.time
+                                  return (
+                                    <button
+                                      key={pr.time}
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={active}
+                                      className={cx('onb-time-chip', active && 'is-on')}
+                                      onClick={() => updateDailyTime(pr.time)}
+                                    >
+                                      <strong className="num">{pr.time}</strong>
+                                      <span>{t(pr.labelKey)}</span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                              <div className="onb-time-custom">
+                                <TimeField
+                                  id="setup-daily-time"
+                                  value={dailyTime}
+                                  ariaLabel={t('settings.daily.time')}
+                                  sheetTitle={t('settings.daily.time')}
+                                  onChange={updateDailyTime}
+                                />
+                                <span className="settings-hint">{dailyTz}</span>
+                              </div>
                             </div>
                           </div>
-                          <div className="onb-showcase-item">
-                            <FileText size={14} strokeWidth={1.8} aria-hidden />
-                            <div className="stack">
-                              <strong>{t('first.daily.feat2.title')}</strong>
-                              <span>{t('first.daily.feat2.sub')}</span>
-                            </div>
-                          </div>
-                          <div className="onb-showcase-item">
-                            <SlidersHorizontal size={14} strokeWidth={1.8} aria-hidden />
-                            <div className="stack">
-                              <strong>{t('first.daily.feat3.title')}</strong>
-                              <span>{t('first.daily.feat3.sub')}</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <p className="onb-digest-foot">
-                          {dailyEnabled
-                            ? t('first.daily.scheduleOn', { time: dailyTime, tz: dailyTz })
-                            : t('first.daily.scheduleOff')}
-                        </p>
+                        )}
                       </div>
 
-                      {/* Desktop Pet (Electron desktop only) */}
-                      {desktop && (
-                        <div className="onb-digest-card is-compact">
-                          <div className="onb-digest-head">
-                            <span className="onb-digest-icon" aria-hidden>
-                              <svg width="22" height="22" viewBox="0 0 28 24" fill="none">
-                                <path d="M5.5 19.5 C5.5 12 7 7.2 13 7.2 C19 7.2 20.5 12 20.5 19.5 Z" fill="currentColor" />
-                                <path d="M7 10 L6.2 4.2 L10.8 7.8 Z M19 10 L19.8 4.2 L15.2 7.8 Z" fill="currentColor" />
-                                <path d="M9.3 13.1 Q10.8 14.5 12.1 13.1 M13.9 13.1 Q15.2 14.5 16.7 13.1" stroke="var(--surface-2)" strokeWidth="1.45" strokeLinecap="round" />
-                                <ellipse cx="9" cy="19.5" rx="2.3" ry="1.3" fill="currentColor" />
-                                <ellipse cx="17" cy="19.5" rx="2.3" ry="1.3" fill="currentColor" />
-                                <circle cx="23.2" cy="14.2" r="2.3" fill="#d97757" />
-                              </svg>
-                            </span>
-                            <div className="grow stack gap-1">
-                              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                                <strong>{t('first.pet.title')}</strong>
-                                <Pill tone="accent">{t('first.pet.badge')}</Pill>
-                              </div>
-                              <p className="settings-hint">{t('first.pet.lead')}</p>
-                            </div>
-                            <Switch checked={petEnabled} onChange={updatePetEnabled} label={t('first.pet.title')} />
-                          </div>
-                          <p className="onb-digest-foot">
-                            {petEnabled ? t('first.pet.onFoot') : t('first.pet.offFoot')}
-                          </p>
-                        </div>
-                      )}
-
-                      {/* Document Templates OR existing docs notice */}
+                      {/* Starter Workspace Templates OR existing docs notice */}
                       {hasExistingDocs ? (
                         <div className="onb-connected-bar" role="status">
                           <Check size={16} aria-hidden />
@@ -1064,62 +963,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                         </div>
                       )}
 
-                      {/* Collapsible Advanced: Document Types + Local Storage Folders */}
-                      {hasAdvancedOptions && (
-                        <details className="agent-setup-help">
-                          <summary className="settings-hint">
-                            <FolderOpen size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} aria-hidden />
-                            {t('first.personalize.advanced')}
-                          </summary>
-                          <div className="stack gap-3" style={{ marginTop: 10 }}>
-                            {!hasExistingDocs && (
-                              <div className="stack gap-2">
-                                <span className="field-label" style={{ margin: 0 }}>{t('first.docs.types')}</span>
-                                <fieldset className="onb-types">
-                                  {DOC_TYPES.map((type) => (
-                                    <label key={type}>
-                                      <input
-                                        type="checkbox"
-                                        checked={p.setup.documentTypes.includes(type)}
-                                        onChange={(e) => patch({ documentTypes: e.target.checked ? [...p.setup.documentTypes, type] : p.setup.documentTypes.filter((k) => k !== type) })}
-                                      />
-                                      {t('first.docs.' + type)}
-                                    </label>
-                                  ))}
-                                </fieldset>
-                              </div>
-                            )}
-                            {desktop && Object.keys(locations).length > 0 && (
-                              <div className="stack gap-2">
-                                <span className="field-label" style={{ margin: 0 }}>{t('first.storage.title')}</span>
-                                {(['home', 'vault', 'workspace', 'shellData'] as const).map((k) => (
-                                  <div className="onb-location" key={k}>
-                                    <div className="grow">
-                                      <strong>{k === 'home' ? (lang === 'zh' ? '应用数据' : 'Application data') : k === 'vault' ? (lang === 'zh' ? '文档副本' : 'Document copies') : k === 'workspace' ? (lang === 'zh' ? '工作区' : 'Workspace') : (lang === 'zh' ? '界面数据' : 'UI data')}</strong>
-                                      <code>{typeof locations[k] === 'string' ? locations[k] as string : (locations[k] as { path?: string })?.path ?? '—'}</code>
-                                    </div>
-                                    <Button
-                                      disabled={busy || k === 'shellData' || lockedLocations.includes(k)}
-                                      size="sm"
-                                      onClick={() => void act(async () => {
-                                        const s = storageBridge()
-                                        if (!s) throw new Error('E_STORAGE')
-                                        const r = await s.move(k)
-                                        if (!r.ok) throw new Error('E_STORAGE')
-                                        const v = await s.get()
-                                        setLocations(v.value?.locations ?? {})
-                                        setLockedLocations(v.value?.locked ?? [])
-                                      })}
-                                    >
-                                      {t('first.storage.change')}
-                                    </Button>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        </details>
-                      )}
+                      <p className="settings-hint" style={{ margin: 0 }}>{t('first.personalize.moreInSettings')}</p>
                     </div>
                   )}
 
@@ -1137,7 +981,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                   onClick={() => {
                     if (setupStepId === 'ai') { void proceedFromAi(); return }
                     if (setupStepId === 'workspace') { void finishAndEnter(); return }
-                    setSetupIdx((i) => Math.min(i + 1, setupSteps.length - 1))
+                    setSetupIdx(Math.min(safeSetupIdx + 1, setupSteps.length - 1))
                     setError('')
                   }}
                 >
@@ -1150,8 +994,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                   )}
                 </Button>
                 <div className="onb-sec">
-                  {setupIdx > 0 ? (
-                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx((i) => Math.max(0, i - 1)); setError('') }}>
+                  {safeSetupIdx > 0 ? (
+                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx(Math.max(0, safeSetupIdx - 1)); setError('') }}>
                       {t('onboarding.back')}
                     </Button>
                   ) : (

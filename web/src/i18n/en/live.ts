@@ -136,6 +136,10 @@ export default {
   "live.err.E_CONNECTOR_CONFIG": "OAuth redirect or connector configuration mismatch",
   "live.err.E_CONNECTOR_UNAVAILABLE": "Remote authorization or connector service is unavailable",
   "live.err.E_NO_AGENT": "Target agent not found",
+  "live.err.E_NO_ENGINE_REF": "This session has no engine session ID yet — send a message first",
+  "live.err.fork.busy": "This agent is still finishing the current turn — try forking again once it finishes",
+  "live.err.fork.notPersisted": "No persisted conversation to fork yet — send a message first",
+  "live.err.fork.empty": "This session transcript cannot be forked yet — try again shortly",
   "live.err.E_DEVICE_AMBIGUOUS": "Multiple online devices can run this command — select a device",
   "live.err.E_UNSUPPORTED_METHOD": "The target device does not support this operation yet",
   "live.err.E_UNAVAILABLE": "Service temporarily unavailable",
@@ -201,4 +205,5 @@ export default {
   "live.err.E_CONFIRMATION_REQUIRED": "Review the probe results and confirm the server change list before installing",
   "live.err.E_INSTALL_DOWNLOAD": "Failed to download the installer or server bundle on the remote host — check outbound internet/DNS",
   "live.err.E_INSTALL_HEALTH": "Server installed but /healthz check did not become ready — inspect service logs",
+  "live.err.E_INSTALL_CHIEF_FAILED": "Server Core started, but the built-in Chief (anywhereai-chief) failed to start — inspect Chief logs and retry",
 } as Record<string, string>

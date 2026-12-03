@@ -82,8 +82,14 @@ export interface Prefs {
   importMap: Record<string, DocType>
   archiveCleared: boolean
   onboardingDone: boolean
-  /** Whether the post-setup interactive feature guide has been completed or dismissed. */
+  /** Whether the post-setup starter checklist / guide has been completed or dismissed. */
   guideDone: boolean
+  /** Lightweight progress flags for the non-blocking Today starter checklist. */
+  starterSteps: {
+    chat?: boolean
+    project?: boolean
+    source?: boolean
+  }
   /** Non-secret draft; an interrupted installation resumes at this step. */
   setup: {
     version: number
@@ -152,6 +158,7 @@ export const defaults: Prefs = {
   archiveCleared: false,
   onboardingDone: false,
   guideDone: false,
+  starterSteps: {},
   setup: {
     version: 4,
     step: 1,
@@ -178,6 +185,12 @@ const load = (): Prefs => {
     const raw = JSON.parse(readPrefs() || '{}') as Partial<Prefs>
     const p = { ...defaults, ...raw } as Prefs
     p.guideDone = typeof raw.guideDone === 'boolean' ? raw.guideDone : Boolean(p.onboardingDone)
+    const rawStarter = (raw.starterSteps && typeof raw.starterSteps === 'object') ? raw.starterSteps : {}
+    p.starterSteps = {
+      ...(rawStarter.chat ? { chat: true } : {}),
+      ...(rawStarter.project ? { project: true } : {}),
+      ...(rawStarter.source ? { source: true } : {}),
+    }
     p.setup = { ...defaults.setup, ...p.setup }
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack

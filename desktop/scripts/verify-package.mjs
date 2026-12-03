@@ -145,7 +145,10 @@ check(
 
 // 4. Verify core web & runtime resources
 check("packaged web/index.html exists", existsSync(join(resourcesDir, "web", "index.html")));
-check("packaged node/dist/index.js exists", existsSync(join(resourcesDir, "node", "dist", "index.js")));
+check(
+  "packaged runtime node/dist/index.js exists",
+  existsSync(join(resourcesDir, "runtime", "packages", "node", "dist", "index.js")),
+);
 check(
   "packaged runtime core/dist/index.js exists",
   existsSync(join(resourcesDir, "runtime", "packages", "core", "dist", "index.js")),

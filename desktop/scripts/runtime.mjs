@@ -15,7 +15,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { dedupeEmbeddedPgLibs } = require("./pg-dedupe.cjs");
+const { dedupeEmbeddedPgLibs, thinEmbeddedPgBinaries } = require("./pg-dedupe.cjs");
 const desktop = fileURLToPath(new URL("../", import.meta.url)),
   platform = join(desktop, ".."),
   root = join(desktop, "runtime");
@@ -102,12 +102,19 @@ if (existsSync(hydrate))
 const nmRoot = join(root, "node_modules");
 
 // 1) Deduplicate byte-identical versioned shared libraries inside @embedded-postgres/*/native/lib
-// (upstream ships physical duplicates such as 3×55MB libicudata*.dylib); after-pack.cjs re-runs this
-// inside the assembled app bundle in case electron-builder dereferences symlinks when copying extraResources.
+// (upstream ships physical duplicates such as 3×55MB libicudata*.dylib) and thin universal macOS
+// fat binaries (x86_64+arm64) to the target architecture. after-pack.cjs re-runs both inside the
+// assembled app bundle in case electron-builder dereferences symlinks when copying extraResources.
 const pgDedupe = dedupeEmbeddedPgLibs(nmRoot);
 if (pgDedupe.linked > 0) {
   console.log(
     `[runtime] deduplicated ${pgDedupe.linked} @embedded-postgres shared lib(s) (saved ${(pgDedupe.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
+  );
+}
+const pgThin = thinEmbeddedPgBinaries(nmRoot);
+if (pgThin.thinned > 0) {
+  console.log(
+    `[runtime] thinned ${pgThin.thinned} universal @embedded-postgres Mach-O file(s) to ${process.arch} (saved ${(pgThin.savedBytes / (1024 * 1024)).toFixed(1)} MB)`,
   );
 }
 
@@ -134,6 +141,74 @@ for (const unused of [
 ]) {
   if (existsSync(unused)) rmSync(unused, { recursive: true, force: true });
 }
+
+// 3) Strip cross-platform prebuilds & non-target architecture binaries (e.g. 73MB Windows .pdb files in node-pty).
+const targetPair = `${process.platform}-${process.arch}`;
+for (const prebuildsDir of [
+  join(nmRoot, "node-pty", "prebuilds"),
+  join(root, "packages", "node", "node_modules", "node-pty", "prebuilds"),
+]) {
+  if (!existsSync(prebuildsDir)) continue;
+  for (const ent of readdirSync(prebuildsDir, { withFileTypes: true })) {
+    if (ent.name !== targetPair) {
+      rmSync(join(prebuildsDir, ent.name), { recursive: true, force: true });
+    }
+  }
+}
+const cuaBinDir = join(nmRoot, "@deepseek-ai", "dsh-experimental-cua-macos", "native", "bin");
+if (existsSync(cuaBinDir)) {
+  for (const ent of readdirSync(cuaBinDir, { withFileTypes: true })) {
+    if (ent.name !== targetPair) {
+      rmSync(join(cuaBinDir, ent.name), { recursive: true, force: true });
+    }
+  }
+}
+const piTuiNative = join(nmRoot, "@earendil-works", "pi-tui", "native");
+if (existsSync(piTuiNative)) {
+  for (const ent of readdirSync(piTuiNative, { withFileTypes: true })) {
+    if (ent.name !== process.platform) {
+      rmSync(join(piTuiNative, ent.name), { recursive: true, force: true });
+    }
+  }
+}
+
+// 4) Strip unused browser-only DSH Web UI / Chrome DevTools / Document Preview assets (~57 MB):
+// AnywhereAI renders its own Orca frontend and runs DSH strictly headless (agents/runtime/host.mjs).
+// - dsh-experimental-inspector/lib/devtools (25 MB Chrome DevTools + Lighthouse worker): purely static web UI
+// - dsh-web-frontend/dist (5.7 MB): dsh-web-app only resolves package.json at boot; dist is request-time only
+// - dsh-*/lib/client*.js (26.6 MB, incl. client.js, client.browser.js, 7.2 MB Excel + 6.9 MB PDF previewers):
+//   stubbed to 2 bytes (`;\n`) so dsh-client-modules `statSync` baseline passes cleanly at boot for every declared entry
+for (const unusedUi of [
+  join(nmRoot, "@deepseek-ai", "dsh-experimental-inspector", "lib", "devtools"),
+  join(nmRoot, "@deepseek-ai", "dsh-web-frontend", "dist"),
+]) {
+  if (existsSync(unusedUi)) rmSync(unusedUi, { recursive: true, force: true });
+}
+const dsScope = join(nmRoot, "@deepseek-ai");
+if (existsSync(dsScope)) {
+  let stubbedClientBundles = 0;
+  for (const pkg of readdirSync(dsScope)) {
+    const libDir = join(dsScope, pkg, "lib");
+    if (!existsSync(libDir)) continue;
+    let files;
+    try { files = readdirSync(libDir); } catch { continue; }
+    for (const file of files) {
+      if (file === "client.js" || /^client\..+\.js$/.test(file)) {
+        const full = join(libDir, file);
+        try {
+          if (lstatSync(full).isFile() && lstatSync(full).size > 16) {
+            writeFileSync(full, ";\n", "utf8");
+            stubbedClientBundles++;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  console.log(
+    `[runtime] stripped unused DSH browser assets (stubbed ${stubbedClientBundles} client*.js bundles)`,
+  );
+}
+
 const pruneDir = (dir) => {
   let entries;
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
@@ -162,12 +237,20 @@ const pruneDir = (dir) => {
       }
       pruneDir(full);
     } else if (st.isFile()) {
+      const lower = ent.name.toLowerCase();
       if (
-        ent.name.endsWith(".map") ||
-        ent.name.endsWith(".d.ts") ||
-        ent.name.endsWith(".d.mts") ||
-        ent.name.endsWith(".d.cts") ||
-        ent.name.endsWith(".tsbuildinfo")
+        lower.endsWith(".map") ||
+        lower.endsWith(".pdb") ||
+        lower.endsWith(".d.ts") ||
+        lower.endsWith(".d.mts") ||
+        lower.endsWith(".d.cts") ||
+        lower.endsWith(".tsbuildinfo") ||
+        (!full.includes("@anywhereai") &&
+          (lower === "readme.md" ||
+            lower === "readme.zh.md" ||
+            lower === "readme.i18n.yaml" ||
+            lower === "changelog.md" ||
+            lower === "history.md"))
       ) {
         rmSync(full, { force: true });
       }

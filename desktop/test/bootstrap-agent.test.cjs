@@ -23,6 +23,7 @@ test("TOOL_SPECS exposes shell, SSH, SCP, and file tools without blocking secret
     "mint_server_code",
     "connect_client_and_sync",
     "setup_local_server",
+    "update_setup_progress",
   ]) {
     assert.ok(names.includes(required), `Missing tool: ${required}`);
   }
@@ -392,4 +393,472 @@ test("server-provisioner: runSshCommand & uploadFileToServer execute with passwo
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("BootstrapAgent: update_setup_progress adjusts progress across fallback install paths and auto-completes on connect", async () => {
+  const SECRET_PASS = "FallbackPwd!2026";
+  const events = [];
+  let doneResolve;
+  const done = new Promise((r) => { doneResolve = r; });
+
+  let step = 0;
+  const manager = createBootstrapAgentManager({
+    setup: {
+      getModelConfigInternal: () => ({
+        protocol: "openai",
+        url: "https://mock-llm.local/v1",
+        key: "sk-test",
+        model: "deepseek-chat",
+      }),
+      status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [], model: { configured: true, model: "deepseek-chat" } }),
+      provisionServer: async (_input, opts = {}) => {
+        opts.onProgress?.({ phase: "download", step: 2, totalSteps: 5, percent: 25, messageKey: "setup.agentSetup.progressDownload", logLine: "curl 404" });
+        const err = new Error("E_INSTALL_DOWNLOAD");
+        err.code = "E_INSTALL_DOWNLOAD";
+        err.phase = "download";
+        throw err;
+      },
+      uploadFileToServer: async () => ({ ok: true, target: "root@198.51.100.12", localPath: "/tmp/b.tgz", remotePath: "/tmp/b.tgz", bytes: 128 }),
+      runSshCommand: async () => ({ ok: true, exitCode: 0, target: "root@198.51.100.12", stdout: "installed ok", stderr: "", truncated: false }),
+      joinRemote: async (input) => ({ hub: { url: input.url, token: "tok_fallback" }, deviceId: "dev_fb" }),
+      syncModelToServer: async () => ({ synced: true }),
+    },
+    fetchImpl: async (_url, opts) => {
+      const bodyText = String(opts.body || "");
+      step++;
+      const reply = (content, toolCall) => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content,
+              ...(toolCall ? {
+                tool_calls: [{
+                  id: `tc_p_${step}`,
+                  type: "function",
+                  function: { name: toolCall.name, arguments: JSON.stringify(toolCall.args || {}) },
+                }],
+              } : {}),
+            },
+          }],
+        }),
+      });
+      if (step === 1) return reply(null, { name: "install_remote_server", args: { host: "198.51.100.12", user: "root", password: SECRET_PASS } });
+      if (step === 2) {
+        assert.ok(bodyText.includes("update_setup_progress"), "Failed install_remote_server should hint agent to update progress bar");
+        return reply(null, { name: "update_setup_progress", args: { percent: 45, phase: "download", label: `正在通过离线包上传到服务器 (${SECRET_PASS})` } });
+      }
+      if (step === 3) return reply(null, { name: "upload_file_to_server", args: { host: "198.51.100.12", user: "root", password: SECRET_PASS, localPath: "/tmp/b.tgz", remotePath: "/tmp/b.tgz" } });
+      if (step === 4) return reply(null, { name: "update_setup_progress", args: { percent: 80, phase: "install", label: "正在离线安装服务端并校验端口…", logLine: "running bash /tmp/install-server.sh" } });
+      if (step === 5) return reply(null, { name: "run_ssh_command", args: { host: "198.51.100.12", user: "root", password: SECRET_PASS, command: "bash /tmp/install-server.sh --bundle /tmp/b.tgz" } });
+      // Intentionally skip calling update_setup_progress(100) before connect_client_and_sync to test automatic 100% completion
+      if (step === 6) return reply(null, { name: "connect_client_and_sync", args: { url: "https://198.51.100.12", deviceCode: "DEV-OK-1", clientCode: "MOB-OK-2" } });
+      if (step === 7) return reply(null, { name: "update_setup_progress", args: { clear: true } });
+      return reply("已改用离线包完成安装并自动连上本机！");
+    },
+    emitEvent: (evt) => {
+      events.push(evt);
+      if (evt.type === "thinking" && evt.active === false) doneResolve();
+    },
+  });
+
+  const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  await done;
+
+  const progressEvents = events.filter((e) => e.type === "progress");
+  assert.ok(progressEvents.some((e) => e.percent === 10 && e.status === "running"), "Should start at 10%");
+  assert.ok(progressEvents.some((e) => e.percent === 25 && e.status === "running"), "Should stream provision progress");
+  assert.ok(progressEvents.some((e) => e.percent === 25 && e.status === "error" && e.messageKey === "setupAgent.progressPaused"), "Should mark progress error/paused on install failure");
+  const custom45 = progressEvents.find((e) => e.percent === 45 && e.status === "running");
+  assert.ok(custom45, "Agent update_setup_progress(45%) should emit progress event");
+  assert.equal(custom45.resetLogs, true, "Recovering from error should reset stale logs");
+  assert.ok(!custom45.label.includes(SECRET_PASS), "Progress label must scrub secrets");
+  assert.ok(progressEvents.some((e) => e.percent === 80 && e.logLine === "running bash /tmp/install-server.sh"));
+  assert.ok(progressEvents.some((e) => e.percent === 100 && e.status === "done"), "connect_client_and_sync must auto-complete progress bar to 100%");
+  assert.ok(progressEvents.some((e) => e.clear === true), "update_setup_progress(clear: true) must emit clear event");
+  // update_setup_progress should not spam tool_start/tool_done pills
+  assert.ok(!events.some((e) => (e.type === "tool_start" || e.type === "tool_done") && e.tool === "update_setup_progress"));
+
+  await manager.close({ sessionId });
+});
+
+test("BootstrapAgent: stop() interrupts in-flight tool immediately, repairs OpenAI/Anthropic history, and allows follow-up send()", async () => {
+  for (const protocol of ["openai", "anthropic"]) {
+    const events = [];
+    const seenBodies = [];
+    let toolStartedResolve;
+    const toolStarted = new Promise((r) => { toolStartedResolve = r; });
+    let sshSignalAborted = false;
+    let secondToolRan = false;
+    let turnCount = 0;
+    let secondTurnDoneResolve;
+    const secondTurnDone = new Promise((r) => { secondTurnDoneResolve = r; });
+
+    const manager = createBootstrapAgentManager({
+      setup: {
+        getModelConfigInternal: () => ({
+          protocol,
+          url: "https://mock-llm.local/v1",
+          key: "sk-test",
+          model: protocol === "anthropic" ? "claude-sonnet-4-5" : "deepseek-chat",
+        }),
+        status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+        runSshCommand: async (_input, opts = {}) => {
+          toolStartedResolve();
+          return await new Promise((_resolve, reject) => {
+            opts.signal?.addEventListener("abort", () => {
+              sshSignalAborted = true;
+              const e = new Error("E_ABORTED");
+              e.code = "E_ABORTED";
+              reject(e);
+            }, { once: true });
+          });
+        },
+        probeServer: async () => {
+          secondToolRan = true;
+          return { ok: true, system: { distro: "Ubuntu", arch: "x86_64" } };
+        },
+      },
+      fetchImpl: async (_url, opts) => {
+        const parsed = JSON.parse(String(opts.body || "{}"));
+        seenBodies.push(parsed);
+        turnCount++;
+        if (protocol === "anthropic") {
+          if (turnCount === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                content: [
+                  { type: "tool_use", id: "tu_1", name: "run_ssh_command", input: { host: "198.51.100.20", user: "root", command: "sleep 60" } },
+                  { type: "tool_use", id: "tu_2", name: "probe_server", input: { host: "198.51.100.20", user: "root" } },
+                ],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              content: [{ type: "text", text: "好的，已按新端口继续！" }],
+            }),
+          };
+        }
+        if (turnCount === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                message: {
+                  content: null,
+                  tool_calls: [
+                    { id: "tc_1", type: "function", function: { name: "run_ssh_command", arguments: JSON.stringify({ host: "198.51.100.20", user: "root", command: "sleep 60" }) } },
+                    { id: "tc_2", type: "function", function: { name: "probe_server", arguments: JSON.stringify({ host: "198.51.100.20", user: "root" }) } },
+                  ],
+                },
+              }],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: "好的，已按新端口继续！" } }],
+          }),
+        };
+      },
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "thinking" && evt.active === false && turnCount >= 2) {
+          secondTurnDoneResolve();
+        }
+      },
+    });
+
+    const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await toolStarted;
+
+    const stopRes = await manager.stop({ sessionId });
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.stopped, true);
+    assert.equal(sshSignalAborted, true, `${protocol}: underlying SSH signal must be aborted`);
+    assert.equal(secondToolRan, false, `${protocol}: subsequent queued tool call must not execute after abort`);
+    assert.ok(events.some((e) => e.type === "tool_done" && e.tool === "run_ssh_command" && e.aborted === true && e.error === "E_ABORTED"));
+    assert.ok(events.some((e) => e.type === "aborted"));
+    assert.ok(!events.some((e) => e.type === "error"), `${protocol}: user abort must not emit scary error event`);
+
+    // Immediately send a follow-up message on the same session and verify message history is strictly valid
+    await manager.send({ sessionId, text: "换端口 9000 重来" });
+    await secondTurnDone;
+
+    assert.equal(seenBodies.length, 2);
+    const followMsgs = seenBodies[1].messages;
+    if (protocol === "anthropic") {
+      const toolResultMsg = followMsgs.find((m) => m.role === "user" && Array.isArray(m.content));
+      assert.ok(toolResultMsg, "Anthropic history must include tool_result user message");
+      const ids = toolResultMsg.content.map((b) => b.tool_use_id);
+      assert.deepEqual(ids, ["tu_1", "tu_2"], "Every tool_use id must have a matching tool_result after abort");
+      assert.equal(followMsgs[followMsgs.length - 2].role, "assistant", "Must alternate assistant note before new user msg");
+      assert.equal(followMsgs[followMsgs.length - 1].content, "换端口 9000 重来");
+    } else {
+      const toolMsgs = followMsgs.filter((m) => m.role === "tool");
+      assert.deepEqual(toolMsgs.map((m) => m.tool_call_id), ["tc_1", "tc_2"], "Every OpenAI tool_call_id must have a matching tool response after abort");
+      assert.equal(followMsgs[followMsgs.length - 2].role, "assistant");
+      assert.equal(followMsgs[followMsgs.length - 1].content, "换端口 9000 重来");
+    }
+
+    await manager.close({ sessionId });
+  }
+});
+
+test("BootstrapAgent & server-provisioner: abort kills real local shell and SSH child processes quickly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aa-abort-proc-"));
+  const slowSsh = path.join(tmpDir, "slow-ssh.sh");
+  const fakeKeyscan = path.join(tmpDir, "fake-keyscan.sh");
+  fs.writeFileSync(fakeKeyscan, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  fs.writeFileSync(slowSsh, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+
+  try {
+    // 1) Aborting runSshCommand kills real child process immediately
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const sshPromise = runSshCommand(
+      { host: "198.51.100.30", user: "root", command: "sleep 30" },
+      { homeDir: tmpDir, sshBin: slowSsh, keyscanBin: fakeKeyscan, signal: ac.signal },
+    );
+    setTimeout(() => ac.abort(), 120);
+    await assert.rejects(sshPromise, (err) => err?.code === "E_ABORTED");
+    assert.ok(Date.now() - t0 < 3000, "Aborted SSH child process must terminate quickly");
+
+    // 2) Aborting BootstrapAgent during real defaultRunLocalShell kills shell child tree immediately
+    const events = [];
+    let shellStartedResolve;
+    const shellStarted = new Promise((r) => { shellStartedResolve = r; });
+    const manager = createBootstrapAgentManager({
+      setup: {
+        getModelConfigInternal: () => ({
+          protocol: "openai",
+          url: "https://mock-llm.local/v1",
+          key: "sk-test",
+          model: "deepseek-chat",
+        }),
+        status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: null,
+              tool_calls: [{
+                id: "tc_shell_1",
+                type: "function",
+                function: { name: "run_local_shell", arguments: JSON.stringify({ command: "sleep 30" }) },
+              }],
+            },
+          }],
+        }),
+      }),
+      emitEvent: (evt) => {
+        events.push(evt);
+        if (evt.type === "tool_start" && evt.tool === "run_local_shell") {
+          shellStartedResolve();
+        }
+      },
+    });
+
+    const { sessionId } = await manager.start({ mode: "install-remote", lang: "zh", engine: "api" });
+    await shellStarted;
+    await new Promise((r) => setTimeout(r, 120));
+    const t1 = Date.now();
+    await manager.stop({ sessionId });
+    assert.ok(Date.now() - t1 < 3000, "stop() must kill real local shell command quickly");
+    assert.ok(events.some((e) => e.type === "aborted"));
+    await manager.close({ sessionId });
+
+    // 3) Aborting during in-flight LLM fetch and closing modal aborts fetch signal cleanly
+    let fetchSignalAborted = false;
+    let fetchStartedResolve;
+    const fetchStarted = new Promise((r) => { fetchStartedResolve = r; });
+    const closeEvents = [];
+    const manager2 = createBootstrapAgentManager({
+      setup: {
+        getModelConfigInternal: () => ({
+          protocol: "openai",
+          url: "https://mock-llm.local/v1",
+          key: "sk-test",
+          model: "deepseek-chat",
+        }),
+        status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      },
+      fetchImpl: async (_url, opts) => {
+        fetchStartedResolve();
+        return await new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener("abort", () => {
+            fetchSignalAborted = true;
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          }, { once: true });
+        });
+      },
+      emitEvent: (evt) => closeEvents.push(evt),
+    });
+    const s2 = await manager2.start({ mode: "install-remote", lang: "en", engine: "api" });
+    await fetchStarted;
+    await manager2.close({ sessionId: s2.sessionId });
+    assert.equal(fetchSignalAborted, true, "close() must abort in-flight LLM fetch");
+    assert.ok(!closeEvents.some((e) => e.type === "error" || e.type === "aborted"), "close() must not emit post-close events");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("BootstrapAgent connect_client_and_sync verifies Chief online and surfaces sync failures + pitfall playbook", async () => {
+  // Case 1: Model sync succeeds and Chief flips online on second poll
+  const eventsOk = [];
+  let pollCount = 0;
+  let turnOk = 0;
+  let capturedSystemPrompt = "";
+  let toolResultOk = null;
+  const mgrOk = createBootstrapAgentManager({
+    chiefOnlinePollMs: 200,
+    chiefOnlineIntervalMs: 5,
+    setup: {
+      getModelConfigInternal: () => ({
+        protocol: "openai",
+        url: "https://mock-llm.local/v1",
+        key: "sk-test",
+        model: "deepseek-chat",
+      }),
+      status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      joinRemote: async () => ({ hub: { url: "https://srv.example", token: "tok_client" }, deviceId: "dev_mac" }),
+      syncModelToServer: async () => ({ synced: true, chief: { configured: true, chiefOnline: false } }),
+      getChiefModelStatus: async () => {
+        pollCount++;
+        return { ok: true, status: 200, configured: true, chiefOnline: pollCount >= 2 };
+      },
+    },
+    fetchImpl: async (_url, opts) => {
+      turnOk++;
+      const reqBody = JSON.parse(opts.body);
+      if (turnOk === 1) {
+        capturedSystemPrompt = reqBody.messages[0]?.content || "";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: null,
+                tool_calls: [{
+                  id: "tc_conn_1",
+                  type: "function",
+                  function: {
+                    name: "connect_client_and_sync",
+                    arguments: JSON.stringify({ url: "https://srv.example", deviceCode: "ABCD-1234" }),
+                  },
+                }],
+              },
+            }],
+          }),
+        };
+      }
+      const toolMsg = reqBody.messages.find((m) => m.role === "tool" && m.tool_call_id === "tc_conn_1");
+      toolResultOk = JSON.parse(toolMsg.content);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: "总管已上线。" } }] }),
+      };
+    },
+    emitEvent: (evt) => eventsOk.push(evt),
+  });
+
+  const sOk = await mgrOk.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  for (let i = 0; i < 60 && !eventsOk.some((e) => e.type === "done"); i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await mgrOk.close({ sessionId: sOk.sessionId });
+
+  assert.ok(capturedSystemPrompt.includes("revoked_at"), "System prompt must document the revoked_at SQL pitfall");
+  assert.ok(capturedSystemPrompt.includes("AA_PAIR_CODE"), "System prompt must document the expired AA_PAIR_CODE pitfall");
+  assert.ok(capturedSystemPrompt.includes("ProtectHome"), "System prompt must document the ProtectHome / 203/EXEC pitfall");
+  assert.equal(toolResultOk?.chiefSynced, true);
+  assert.equal(toolResultOk?.chiefOnline, true);
+  assert.equal(toolResultOk?.chiefStatus, "online");
+  const cardOk = eventsOk.find((e) => e.type === "connected_card");
+  assert.equal(cardOk?.chiefOnline, true);
+  assert.equal(cardOk?.chiefStatus, "online");
+
+  // Case 2: Model sync returns HTTP 500 (e.g. unpatched v0.1.0 hub) -> surfaces sync_failed + warning
+  const eventsFail = [];
+  let turnFail = 0;
+  let toolResultFail = null;
+  const mgrFail = createBootstrapAgentManager({
+    chiefOnlinePollMs: 50,
+    chiefOnlineIntervalMs: 5,
+    setup: {
+      getModelConfigInternal: () => ({
+        protocol: "openai",
+        url: "https://mock-llm.local/v1",
+        key: "sk-test",
+        model: "deepseek-chat",
+      }),
+      status: async () => ({ mode: undefined, sshHosts: [], sshKeys: [] }),
+      joinRemote: async () => ({ hub: { url: "https://old.example", token: "tok_client" }, deviceId: "dev_mac" }),
+      syncModelToServer: async () => ({ synced: false, status: 500, error: "E_INTERNAL", detail: 'column "revoked" does not exist' }),
+    },
+    fetchImpl: async (_url, opts) => {
+      turnFail++;
+      const reqBody = JSON.parse(opts.body);
+      if (turnFail === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                content: null,
+                tool_calls: [{
+                  id: "tc_conn_2",
+                  type: "function",
+                  function: {
+                    name: "connect_client_and_sync",
+                    arguments: JSON.stringify({ url: "https://old.example", deviceCode: "EFGH-5678" }),
+                  },
+                }],
+              },
+            }],
+          }),
+        };
+      }
+      const toolMsg = reqBody.messages.find((m) => m.role === "tool" && m.tool_call_id === "tc_conn_2");
+      toolResultFail = JSON.parse(toolMsg.content);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: "检测到总管同步失败，需要排查。" } }] }),
+      };
+    },
+    emitEvent: (evt) => eventsFail.push(evt),
+  });
+
+  const sFail = await mgrFail.start({ mode: "install-remote", lang: "zh", engine: "api" });
+  for (let i = 0; i < 60 && !eventsFail.some((e) => e.type === "done"); i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await mgrFail.close({ sessionId: sFail.sessionId });
+
+  assert.equal(toolResultFail?.chiefSynced, false);
+  assert.equal(toolResultFail?.chiefOnline, false);
+  assert.equal(toolResultFail?.chiefStatus, "sync_failed");
+  assert.equal(toolResultFail?.chiefSyncHttpStatus, 500);
+  assert.ok(String(toolResultFail?.warning || "").includes("diagnose_server"));
+  const cardFail = eventsFail.find((e) => e.type === "connected_card");
+  assert.equal(cardFail?.chiefStatus, "sync_failed");
 });

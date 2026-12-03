@@ -188,7 +188,12 @@ export const SessionAnswerParamsSchema = looseObject({
 /** `messageDelivered`: the adapter handed `message` to the engine with the decision itself (no follow-up message needed). */
 export const SessionAnswerResultSchema = looseObject({ accepted: z.boolean(), messageDelivered: z.boolean().optional() })
 
-export const SessionForkParamsSchema = looseObject({ sessionId: Id, boundary: z.enum(['last_turn_end', 'now']).default('last_turn_end'), writes: z.literal(false).default(false) })
+export const SessionForkParamsSchema = looseObject({
+  sessionId: Id,
+  boundary: z.enum(['last_turn_end', 'now']).default('last_turn_end'),
+  writes: z.literal(false).default(false),
+  upToAt: EpochMs.optional(),
+})
 export const SessionForkResultSchema = looseObject({ forkRef: Id })
 export const BasedOnSchema = looseObject({ turn: z.number().int().min(0), asOf: EpochMs, includesInflight: z.boolean() })
 export const SessionAskParamsSchema = looseObject({

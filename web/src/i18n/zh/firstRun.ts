@@ -162,6 +162,7 @@ export default {
   "first.personalize.readyTitle": "设置每日日报，准备出发",
   "first.personalize.readySub": "已连接到你的现有文档库。确认一下每日日报时间，即可进入工作台。",
   "first.personalize.advanced": "高级选项（文档类型与本机目录）",
+  "first.personalize.moreInSettings": "外观、桌宠、文档类型与存储目录等更多选项随时可在「设置」中调整。",
   "first.personalize.saveEnter": "保存并进入 AnywhereAI",
   "first.daily.title": "每日自动日报",
   "first.daily.badge": "平台亮点",

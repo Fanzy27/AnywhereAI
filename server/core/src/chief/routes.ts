@@ -158,7 +158,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const onlineIds = hub.onlineDevices
     if (onlineIds.length === 0) return false
     const rows = (await hub.db.query<{ id: string; node_hello: { agents?: { kind?: string }[] } | null }>(
-      `SELECT id, node_hello FROM devices WHERE revoked = false AND id = ANY($1::text[])`,
+      `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL AND id = ANY($1::text[])`,
       [onlineIds],
     )).rows
     return rows.some((r) => (r.node_hello?.agents ?? []).some((a) => a.kind === 'super'))

@@ -2485,6 +2485,7 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   background: rgba(0, 0, 0, 0.66);
 }
 .setup-modal-card {
+  position: relative;
   width: min(560px, 100%);
   max-height: min(100%, 720px);
   background: var(--surface-float, var(--surface));
@@ -2500,9 +2501,16 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   border-color: var(--line-strong);
 }
 .setup-modal-card.is-chat {
-  width: min(700px, 100%);
+  width: min(720px, 100%);
   height: min(100%, 680px);
   max-height: 100%;
+}
+.setup-modal-card.is-positioned {
+  animation: none;
+}
+.setup-modal-card.is-dragging {
+  animation: none;
+  user-select: none;
 }
 .setup-modal-head {
   flex: none;
@@ -2513,6 +2521,57 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   padding: 15px 18px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-2);
+}
+.setup-modal-head.is-draggable {
+  cursor: grab;
+  user-select: none;
+}
+.setup-modal-card.is-dragging .setup-modal-head.is-draggable {
+  cursor: grabbing;
+}
+.setup-resize-handle {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+.setup-resize-handle.is-n { top: 0; left: 12px; right: 12px; height: 7px; cursor: ns-resize; }
+.setup-resize-handle.is-s { bottom: 0; left: 12px; right: 12px; height: 7px; cursor: ns-resize; }
+.setup-resize-handle.is-w { left: 0; top: 12px; bottom: 12px; width: 7px; cursor: ew-resize; }
+.setup-resize-handle.is-e { right: 0; top: 12px; bottom: 12px; width: 7px; cursor: ew-resize; }
+.setup-resize-handle.is-nw { top: 0; left: 0; width: 22px; height: 22px; z-index: 7; cursor: nwse-resize; }
+.setup-resize-handle.is-ne { top: 0; right: 0; width: 22px; height: 22px; z-index: 7; cursor: nesw-resize; }
+.setup-resize-handle.is-sw { bottom: 0; left: 0; width: 22px; height: 22px; z-index: 7; cursor: nesw-resize; }
+.setup-resize-handle.is-se { bottom: 0; right: 0; width: 24px; height: 24px; z-index: 7; cursor: nwse-resize; }
+.setup-resize-handle.is-se::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 10px;
+  height: 10px;
+  opacity: 0.65;
+  pointer-events: none;
+  background: linear-gradient(
+    135deg,
+    transparent 38%,
+    var(--text-3) 38%,
+    var(--text-3) 48%,
+    transparent 48%,
+    transparent 68%,
+    var(--text-3) 68%,
+    var(--text-3) 78%,
+    transparent 78%
+  );
+  transition: opacity 0.15s ease;
+}
+.setup-resize-handle.is-se:hover::after,
+.setup-modal-card.is-dragging .setup-resize-handle.is-se::after {
+  opacity: 1;
+}
+@media (max-width: 640px) {
+  .setup-resize-handle {
+    display: none;
+  }
 }
 .setup-modal-head .icon-btn {
   flex: none;
@@ -2708,6 +2767,88 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 }
 .bs-tool-pill.is-fail {
   border-color: color-mix(in srgb, var(--danger, #c0392b) 45%, var(--line));
+}
+.bs-tool-pill.is-aborted {
+  border-color: color-mix(in srgb, var(--warn, #b45309) 42%, var(--line));
+  color: var(--text-3);
+}
+.bs-tool-aborted-tag {
+  font-size: 11px;
+  color: var(--warn, #b45309);
+}
+.bs-notice {
+  flex: none;
+  align-self: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.bs-progress-dock {
+  flex: none;
+  padding: 10px 18px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.bs-progress-dock + .bs-composer {
+  border-top: none;
+  padding-top: 4px;
+}
+.server-progress-box.is-docked {
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 10px;
+}
+.server-progress-box.is-docked .server-progress-log {
+  max-height: 80px;
+}
+.server-progress-box.is-done {
+  border-color: color-mix(in srgb, var(--ok, #266b44) 40%, var(--line));
+  background: color-mix(in srgb, var(--ok, #266b44) 6%, var(--surface-2));
+}
+.server-progress-box.is-done svg {
+  color: var(--ok, #266b44);
+}
+.server-progress-box.is-done .server-progress-fill {
+  background: var(--ok, #266b44);
+}
+.server-progress-box.is-paused,
+.server-progress-box.is-error {
+  border-color: color-mix(in srgb, var(--warn, #b45309) 42%, var(--line));
+}
+.server-progress-box.is-paused svg,
+.server-progress-box.is-error svg {
+  color: var(--warn, #b45309);
+}
+.server-progress-box.is-paused .server-progress-fill,
+.server-progress-box.is-error .server-progress-fill {
+  background: var(--warn, #b45309);
+}
+.bs-progress-label {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bs-progress-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.bs-progress-dismiss:hover {
+  background: var(--surface-3, var(--line));
+  color: var(--text);
 }
 .bs-tool-pill code {
   font-family: var(--mono);

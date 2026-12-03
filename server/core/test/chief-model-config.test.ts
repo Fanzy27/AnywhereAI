@@ -7,7 +7,7 @@
  */
 import { describe, test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { makeEnv, stopShared, ADMIN } from './helpers.ts'
+import { makeEnv, stopShared, ADMIN, TestDevice } from './helpers.ts'
 
 after(async () => { await stopShared() })
 
@@ -94,6 +94,58 @@ describe('chief remote model config sync', () => {
       assert.equal(rt2.body.apiKey, secretKey)
       assert.ok(rt2.body.updatedAt >= stamp1)
     } finally {
+      await env.close()
+    }
+  })
+
+  test('GET and PUT /api/v1/server/chief-model succeed while regular and super devices are online', async () => {
+    const env = await makeEnv()
+    const laptopPaired = await env.pairDevice('macbook-pro', 'device', 'full')
+    const laptop = new TestDevice(env, laptopPaired.token, 'macbook-pro')
+    const chiefPaired = await env.pairDevice('server-chief', 'device', 'full')
+    const chiefDev = new TestDevice(env, chiefPaired.token, 'server-chief')
+    chiefDev.agents = [{
+      id: 'chief',
+      name: 'Anywhere',
+      kind: 'super',
+      engine: { runtime: 'dsh' },
+      state: 'ready',
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    }]
+    try {
+      // Regression: when a regular desktop node is online (the exact real-world flow right after joinRemote/waitOnline),
+      // `hub.onlineDevices` is non-empty so `isChiefOnline()` queries `devices WHERE revoked_at IS NULL`.
+      await laptop.connect()
+      assert.ok(env.hub.onlineDevices.includes(laptopPaired.deviceId))
+
+      const before = await env.http('GET', '/api/v1/server/chief-model', { token: ADMIN })
+      assert.equal(before.status, 200)
+      assert.equal(before.body.configured, false)
+      assert.equal(before.body.chiefOnline, false)
+
+      const synced = await env.http('PUT', '/api/v1/server/chief-model', {
+        token: ADMIN,
+        body: {
+          protocol: 'openai',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-online-device-sync-key-123456',
+          primaryModel: 'deepseek-chat',
+          models: ['deepseek-chat'],
+        },
+      })
+      assert.equal(synced.status, 200)
+      assert.equal(synced.body.configured, true)
+      assert.equal(synced.body.chiefOnline, false)
+
+      // Once Chief (kind: 'super') connects over WS, chiefOnline flips to true.
+      await chiefDev.connect()
+      const afterChief = await env.http('GET', '/api/v1/server/chief-model', { token: ADMIN })
+      assert.equal(afterChief.status, 200)
+      assert.equal(afterChief.body.configured, true)
+      assert.equal(afterChief.body.chiefOnline, true)
+    } finally {
+      laptop.close()
+      chiefDev.close()
       await env.close()
     }
   })

@@ -10,9 +10,6 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
 import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, isNativePermissionMode, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
@@ -21,18 +18,13 @@ import { clampChars } from '../link/sanitize.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
-import { buildClaudeUserContent, ClaudeSdkSession, classifyClaudeTaskFrame, cloneClaudeTranscriptAsync, findClaudeTranscriptPath } from './claude-sdk.ts'
+import { buildClaudeUserContent, claudeConfigDirFor, ClaudeSdkSession, classifyClaudeTaskFrame, forkClaudeSessionTranscript } from './claude-sdk.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult, ForkOptions, PermissionTier, SideAskOptions, SideAskResult } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 import { extractToolCallDescription } from './background-helpers.ts'
-
-/** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
-function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
-  return findClaudeTranscriptPath(spec, engineRef)
-}
 
 /** Claude Code tools that only read; everything else may change files or run something. */
 export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -1048,7 +1040,7 @@ class ClaudeSession implements AdapterSession {
   async listCommands(): Promise<CommandListResult> {
     const configDir = this.remote
       ? this.spec.env?.['CLAUDE_CONFIG_DIR']
-      : (this.claudeRoot ?? cleanEnv(process.env, this.spec.env ?? {})['CLAUDE_CONFIG_DIR'] ?? join(homedir(), '.claude'))
+      : claudeConfigDirFor(this.spec, this.claudeRoot)
     this.fsCommands = await discoverClaudeFilesystemCommands({
       claudeConfigDir: configDir,
       cwd: this.cwd,
@@ -1186,20 +1178,23 @@ class ClaudeSession implements AdapterSession {
   }
 
   /**
-   * Native fork: Claude's on-disk transcript is the engine conversation. Copy it to a fresh session id (the same thing
-   * `--fork-session` does internally) and let the hub open a new session with `engineRef = forkRef`; no synthetic model
-   * turn or extra user message is needed. The CLI writes the source JSONL after each turn, so wait for an idle turn first.
+   * Native fork: Claude's on-disk transcript is the engine conversation. Copy it to a fresh session id (remapping message
+   * UUIDs and optionally slicing to the completed turn enclosing `upToAt`) and let the hub open a new session with
+   * `engineRef = forkRef`; works for both local and SSH-remote Claude sessions without disturbing an active turn.
    */
-  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
-    void boundary
-    if (this.dead) throw Object.assign(new Error('Claude session is closed'), { code: 'E_FORK_UNSUPPORTED' })
-    const sourceId = await this.whenEngineRef()
-    if (sourceId === undefined) throw Object.assign(new Error('Claude session has no engine id yet'), { code: 'E_FORK_UNSUPPORTED' })
-    if (this.running) await this.waitIdle(15_000)
-    const source = findClaudeTranscript(this.spec, sourceId)
-    if (source === undefined) throw Object.assign(new Error('Claude has not persisted this session yet'), { code: 'E_FORK_UNSUPPORTED' })
-    const forkRef = await cloneClaudeTranscriptAsync(source, sourceId)
-    return { forkRef }
+  async fork(boundary: 'last_turn_end' | 'now', opts?: ForkOptions): Promise<{ forkRef: string }> {
+    return forkClaudeSessionTranscript({
+      spec: this.spec,
+      claudeRoot: this.claudeRoot,
+      remote: this.remote,
+      isDead: () => this.dead,
+      isRunning: () => this.running,
+      currentEngineRef: () => this.cliSessionId,
+      whenEngineRef: () => this.whenEngineRef(),
+      waitIdle: (ms) => this.waitIdle(ms),
+      boundary,
+      opts,
+    })
   }
 
   private waitIdle(ms: number): Promise<void> {
@@ -1207,7 +1202,13 @@ class ClaudeSession implements AdapterSession {
     return new Promise((resolve, reject) => {
       const done = (): void => { clearTimeout(timer); this.idleWaiters = this.idleWaiters.filter((x) => x !== onIdle) }
       const onIdle = (): void => { done(); resolve() }
-      const timer = setTimeout(() => { done(); reject(Object.assign(new Error('Claude is still working; fork timed out'), { code: 'E_FORK_UNSUPPORTED' })) }, ms)
+      const timer = setTimeout(() => {
+        done()
+        reject(Object.assign(new Error('Claude is still working; wait for the current turn to finish and retry'), {
+          code: 'E_CONFLICT',
+          details: { reason: 'fork_busy' },
+        }))
+      }, ms)
       timer.unref()
       this.idleWaiters.push(onIdle)
     })
@@ -1219,6 +1220,7 @@ class ClaudeSession implements AdapterSession {
     this.dead = true
     this.running = false
     this.resolveIds(undefined)
+    for (const r of this.idleWaiters.splice(0)) r()
     for (const [reqId, fn] of this.pending) {
       this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
       fn(false, false)
@@ -1392,7 +1394,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
   const idleMs = options.idleReclaimMs ?? 600_000
   const useSdk = !options.remote && (options.transport === 'sdk' || options.queryImpl !== undefined || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0)))
   const sessions = new Map<string, ClaudeSession | ClaudeSdkSession>()
-  const claudeRoot = options.claudeRoot ?? spec.env?.['CLAUDE_CONFIG_DIR'] ?? process.env['CLAUDE_CONFIG_DIR'] ?? join(homedir(), '.claude')
+  const claudeRoot = claudeConfigDirFor(spec, options.claudeRoot)
   return {
     kind: 'claude',
     async detect(): Promise<DetectResult> {
@@ -1432,7 +1434,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
     defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
       return {
-        fork: options.remote ? 'none' : 'native', ask: ['snapshot'], forkProbe: options.remote ? 'not_advertised' : 'verified', steer: true,
+        fork: 'native', ask: ['snapshot'], forkProbe: 'verified', steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
         transport: useSdk ? 'sdk' : 'cli',
         compact: true, contextUsage: true, mcpServers: true, subagents: true,

@@ -31,7 +31,16 @@ contextBridge.exposeInMainWorld('aaPetWindow', {
   readClipboard: () => ipcRenderer.invoke('aa:pet-win:read-clipboard'),
   copyText: (text) => ipcRenderer.send('aa:pet-win:copy-text', typeof text === 'string' ? text.slice(0, 2000000) : ''),
   // Electron 32+ safe path extraction for OS Finder drops so files read cleanly even in sandboxed renderers.
-  // NOTE: Renderer must pass a plain Array<File> (never a raw FileList, which loses `.length` across contextBridge!).
+  // Exposes direct single-File lookup so renderer can resolve paths synchronously inside the `drop` event,
+  // plus batch readDroppedFiles (pass plain Array<File>, never a raw FileList, which loses `.length` across contextBridge!).
+  getPathForFile: (file) => {
+    if (!file) return ''
+    try {
+      const p = webUtils?.getPathForFile ? webUtils.getPathForFile(file) : ''
+      if (p) return p
+    } catch { /* non-backed JS File */ }
+    return typeof file.path === 'string' ? file.path : ''
+  },
   readDroppedFiles: (files, uriPaths) => {
     const paths = []
     const seen = new Set()

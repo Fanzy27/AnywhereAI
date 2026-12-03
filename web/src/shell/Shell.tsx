@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Compass, type LucideIcon } from 'lucide-react'
+import { type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Search, Settings, Radio } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
@@ -18,7 +18,7 @@ import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
 import { isImeComposing } from '../features/command/commandModel'
 import { FeatureGuide } from '../features/guide/FeatureGuide'
-import { openFeatureGuide, useGuideState } from '../features/guide/guideModel'
+import { useGuideState } from '../features/guide/guideModel'
 import { TopBarNotifications } from '../features/notifications/TopBarNotifications'
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
@@ -26,14 +26,16 @@ import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { usePrefs } from '../pages/settings/prefs'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
-export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
-  { id: 'today', icon: House, primary: true },
-  { id: 'inbox', icon: Inbox, primary: true },
-  { id: 'chat', icon: MessageCircle, primary: true },
-  { id: 'calendar', icon: CalendarDays, primary: true },
-  { id: 'docs', icon: FileText, primary: true },
-  { id: 'sources', icon: Radio, primary: false },
-  { id: 'settings', icon: Settings, primary: false },
+export type NavGroup = 'core' | 'library' | 'system'
+
+export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGroup; shortcut?: string }[] = [
+  { id: 'today', icon: House, primary: true, group: 'core', shortcut: '1' },
+  { id: 'inbox', icon: Inbox, primary: true, group: 'core', shortcut: '2' },
+  { id: 'chat', icon: MessageCircle, primary: true, group: 'core', shortcut: '3' },
+  { id: 'calendar', icon: CalendarDays, primary: false, group: 'library', shortcut: '4' },
+  { id: 'docs', icon: FileText, primary: false, group: 'library', shortcut: '5' },
+  { id: 'sources', icon: Radio, primary: false, group: 'system' },
+  { id: 'settings', icon: Settings, primary: false, group: 'system' },
 ]
 
 export function Shell({ page, param, go, onSelectPage, children, detail }: {
@@ -145,7 +147,6 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       panelWidth={windowBar.panelWidth}
       shortcutHint={shortcutHint}
       onOpenCommand={() => setCommandOpen(true)}
-      onOpenGuide={() => openFeatureGuide()}
       go={go}
       reminderCenter={reminderCenter}
       externalOverlayOpen={commandOpen || captureOpen || guideOpen}
@@ -198,12 +199,14 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
-        <nav className="side-nav">
-          {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+        <nav className="side-nav" data-nav-group="core">
+          {NAV.filter((n) => n.group === 'core').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
         <div className="grow" />
-        <nav className="side-nav" aria-label={t('nav.more')}>
-          {NAV.filter((n) => !n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+        <nav className="side-nav" data-nav-group="bottom" aria-label={t('nav.more')}>
+          {NAV.filter((n) => n.group === 'library').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          <div className="side-sep" role="separator" aria-hidden="true" />
+          {NAV.filter((n) => n.group === 'system').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
       </aside>
       <div className="content">
@@ -227,7 +230,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHint, onOpenCommand, onOpenGuide, go, reminderCenter, externalOverlayOpen }: {
+function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
   page: PageId
   phone: boolean
   showNotifications: boolean
@@ -235,7 +238,6 @@ function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHi
   panelWidth: number
   shortcutHint: string
   onOpenCommand: () => void
-  onOpenGuide: () => void
   go: (p: PageId, param?: string) => void
   reminderCenter: ReminderCenterController
   externalOverlayOpen: boolean
@@ -258,26 +260,15 @@ function TopStrip({ page, phone, showNotifications, refs, panelWidth, shortcutHi
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
         {!phone && (
-          <>
-            <button
-              type="button"
-              className="strip-action strip-guide"
-              onClick={onOpenGuide}
-              aria-label={t('guide.entry.title')}
-              title={t('guide.entry.title')}
-            >
-              <Compass size={14} strokeWidth={1.75} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="strip-action strip-search"
-              onClick={onOpenCommand}
-              aria-label={t('shell.search')}
-              title={`${t('shell.search')} (${shortcutHint})`}
-            >
-              <Search size={14} strokeWidth={1.75} aria-hidden />
-            </button>
-          </>
+          <button
+            type="button"
+            className="strip-action strip-search"
+            onClick={onOpenCommand}
+            aria-label={t('shell.search')}
+            title={`${t('shell.search')} (${shortcutHint})`}
+          >
+            <Search size={14} strokeWidth={1.75} aria-hidden />
+          </button>
         )}
         {!phone && showNotifications && (
           <TopBarNotifications
@@ -376,7 +367,7 @@ function usePhoneKeyboard(enabled: boolean): boolean {
  * title has scrolled away; pages without a large title show it at once. Pushed pages inside "More" get a "‹ More" back
  * button; a page can replace the title or put its own controls in the navigation / primary slots.
  */
-const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false }
+const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false, group: 'system' as NavGroup }
 function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpen, showNotifications = true }: {
   page: PageId
   param?: string
@@ -433,10 +424,11 @@ function PhoneTopBar({ page, param, go, refs, reminderCenter, externalOverlayOpe
    All props are primitives or stable module constants (NAV entries, the route callback), so the default shallow compare works. */
 const SideItem = memo(function SideItem({ n, active, go, badgeN, badgeTone, badgeDot }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; badgeDot?: boolean }) {
   const t = useT(); const I = n.icon
+  const label = t('nav.' + n.id)
   return (
-    <button className={cx('side-item', active && 'active')} data-tour-nav={n.id} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={t('nav.' + n.id)} title={t('nav.' + n.id)}
+    <button className={cx('side-item', active && 'active', n.group === 'system' && 'is-system')} data-tour-nav={n.id} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={label} title={n.shortcut ? `${label} (${n.shortcut})` : label}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
-      <I size={20} strokeWidth={1.8} aria-hidden /><span className="side-label">{t('nav.' + n.id)}</span>
+      <I size={20} strokeWidth={1.8} aria-hidden /><span className="side-label">{label}</span>
       {badgeN ? <span className="side-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="side-badge-dot" aria-hidden /> : null}
     </button>
   )

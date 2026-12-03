@@ -759,6 +759,7 @@ export class DeviceNode {
         || nextModel !== prev.engine.model
         || nextVersion !== prev.engine.version
         || loginHint !== prev.loginHint
+        || JSON.stringify(nextCaps) !== JSON.stringify(prev.capabilities)
       if (declChanged) {
         this.agentDecls = this.agentDecls.map((item) => item.id !== a.id ? item : {
           ...item,
@@ -2722,8 +2723,14 @@ export class DeviceNode {
   private subagentFailure(e: unknown, fallback: string): ProtocolError {
     if (e instanceof ProtocolError) return e
     const code = (e as { code?: unknown } | null)?.code
+    const rawDetails = (e as { details?: unknown } | null)?.details
+    const details = rawDetails && typeof rawDetails === 'object' && !Array.isArray(rawDetails)
+      ? (rawDetails as Record<string, unknown>)
+      : undefined
     const message = e instanceof Error ? e.message : fallback
-    return typeof code === 'string' && isKnownErrorCode(code) ? new ProtocolError(code, message) : new ProtocolError('E_INTERNAL', message)
+    return typeof code === 'string' && isKnownErrorCode(code)
+      ? new ProtocolError(code, message, details as never)
+      : new ProtocolError('E_INTERNAL', message)
   }
 
   /**
@@ -3841,7 +3848,7 @@ export class DeviceNode {
       const s = await this.ensureOpen(r)
       if (typeof s.fork !== 'function') throw new ProtocolError('E_FORK_UNSUPPORTED', 'this runtime cannot fork', { hint: 'use ask/snapshot' } as never)
       try {
-        const out = await s.fork(p.boundary)
+        const out = await s.fork(p.boundary, typeof p.upToAt === 'number' ? { upToAt: p.upToAt } : undefined)
         if (typeof out.forkRef !== 'string' || out.forkRef === '') throw new ProtocolError('E_INTERNAL', 'the runtime returned no fork reference')
         return { forkRef: out.forkRef }
       } catch (e) { throw this.subagentFailure(e, 'fork failed') }

@@ -280,13 +280,13 @@
   /* =====================================================================
    * View Mode Transitions (`idle` <-> `alert` <-> `panel`)
    * ===================================================================== */
-  function setMode(nextMode, focus = false) {
+  function setMode(nextMode, focus = false, focusInput = focus) {
     winState.viewMode = nextMode
     winState.panelOpen = nextMode === 'panel'
     if (nextMode !== 'panel') menuOpen = false
     bridge?.setViewMode(nextMode, focus)
     renderUI()
-    if (nextMode === 'panel' && focus) {
+    if (nextMode === 'panel' && focusInput) {
       setTimeout(() => $('pp-input')?.focus(), 70)
     }
   }
@@ -305,7 +305,9 @@
     activeTab = tab
     if (tab === 'chat') forceChatScrollBottom = true
     syncKeepOpen()
-    setMode('panel', focusInput)
+    // Always focus the pet window when opening the panel so clicking anywhere outside triggers `blur`
+    // and auto-dismisses the popup, while only focusing the chat input when requested on the chat tab.
+    setMode('panel', true, Boolean(focusInput) && tab === 'chat')
   }
 
   function collapsePanel() {
@@ -917,12 +919,25 @@
       }
     }
     const uriPaths = []
+    const seenUri = new Set()
+    const pushPath = (raw) => {
+      if (!raw || typeof raw !== 'string') return
+      const t = raw.trim()
+      if (!t || seenUri.has(t)) return
+      seenUri.add(t)
+      uriPaths.push(t)
+    }
+    if (bridge && typeof bridge.getPathForFile === 'function') {
+      for (const f of files) {
+        try { pushPath(bridge.getPathForFile(f)) } catch { /* ignore */ }
+      }
+    }
     const pushUriText = (raw) => {
       if (!raw || typeof raw !== 'string') return
       for (const line of raw.split(/\r?\n/)) {
         const t = line.trim()
         if (!t || t.startsWith('#')) continue
-        if (/^file:\/\//i.test(t) || t.startsWith('/')) uriPaths.push(t)
+        if (/^file:\/\//i.test(t) || t.startsWith('/')) pushPath(t)
       }
     }
     try { pushUriText(dt.getData('text/uri-list')) } catch { /* ignore */ }
@@ -935,6 +950,7 @@
 
   async function handleDroppedPayload({ files, uriPaths }) {
     if ((!files || files.length === 0) && (!uriPaths || uriPaths.length === 0)) {
+      openPanel('chat', true)
       showToast(L().dropUnreadable)
       return
     }
@@ -1314,6 +1330,8 @@
       const types = Array.from(dt.types)
       if (
         types.includes('Files') ||
+        types.includes('application/x-moz-file') ||
+        types.includes('NSFilenamesPboardType') ||
         types.includes('public.file-url') ||
         types.includes('text/uri-list') ||
         types.some((t) => typeof t === 'string' && t.startsWith('image/'))
@@ -1332,7 +1350,7 @@
           isDragOver = false
           updateDragVisuals()
         }
-      }, 360)
+      }, 650)
     }
     if (isDragOver === active) return
     isDragOver = active
@@ -1343,6 +1361,7 @@
   window.addEventListener('dragenter', (e) => {
     if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
+    e.stopPropagation()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
     setDragOverState(true)
   }, true)
@@ -1350,6 +1369,7 @@
   window.addEventListener('dragover', (e) => {
     if (!hasFilePayload(e.dataTransfer)) return
     e.preventDefault()
+    e.stopPropagation()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
     setDragOverState(true)
   }, true)
@@ -1360,6 +1380,10 @@
     }
   }, true)
 
+  window.addEventListener('dragend', () => {
+    setDragOverState(false)
+  }, true)
+
   window.addEventListener('drop', (e) => {
     const looksLikeFile = hasFilePayload(e.dataTransfer)
     const payload = extractDroppedPayloadSync(e.dataTransfer)
@@ -1368,6 +1392,17 @@
     e.stopPropagation()
     setDragOverState(false)
     void handleDroppedPayload(payload)
+  }, true)
+
+  // Clicking empty transparent space inside the pet window outside the panel collapses the panel
+  // (mirrors dsh-pet capture-phase outside-click dismissal, paired with OS window `blur` for clicks outside the window).
+  document.addEventListener('mousedown', (e) => {
+    if (winState.viewMode !== 'panel' || panelPinned || pendingAttachments.length > 0) return
+    const target = e.target
+    if (target && typeof target.closest === 'function') {
+      if (target.closest('#pet-panel, #pet-hitbox, #orb-hitbox, #pet-alert')) return
+    }
+    collapsePanel()
   }, true)
 
   window.addEventListener('paste', (e) => {
@@ -1389,38 +1424,54 @@
     }
   })
 
-  // Cat drag & click
+  // Cat drag & click — only invoke `bridge.dragStart` once movement crosses 4px so plain clicks on the cat
+  // cleanly toggle the panel closed instead of collapsing on pointerdown and immediately reopening on pointerup.
   const hitbox = $('pet-hitbox')
   let dragOrigin = null
+  let dragStarted = false
+  let panelOpenOnPointerDown = false
   hitbox.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return
     isDragging = true
     dragMoved = false
+    dragStarted = false
+    panelOpenOnPointerDown = winState.viewMode === 'panel'
     dragOrigin = { x: e.screenX, y: e.screenY }
-    hitbox.setPointerCapture(e.pointerId)
-    bridge?.dragStart(e.screenX, e.screenY)
+    try { hitbox.setPointerCapture(e.pointerId) } catch { /* ignore */ }
   })
 
   hitbox.addEventListener('pointermove', (e) => {
     if (!isDragging || !dragOrigin) return
     if (!dragMoved && Math.hypot(e.screenX - dragOrigin.x, e.screenY - dragOrigin.y) > 4) {
       dragMoved = true
+      if (!dragStarted) {
+        dragStarted = true
+        bridge?.dragStart(dragOrigin.x, dragOrigin.y)
+      }
     }
     if (dragMoved) bridge?.dragMove(e.screenX, e.screenY)
   })
 
   const finishDrag = (e) => {
     if (!isDragging) return
+    const wasDragging = dragMoved
+    const didStartDrag = dragStarted
+    const wasPanelOpen = panelOpenOnPointerDown
     isDragging = false
+    dragMoved = false
+    dragStarted = false
+    panelOpenOnPointerDown = false
     dragOrigin = null
-    bridge?.dragEnd(e.screenX, e.screenY)
-    if (dragMoved) {
+    if (didStartDrag) {
+      bridge?.dragEnd(e.screenX, e.screenY)
+    }
+    if (wasDragging) {
       reconcileViewMode()
       return
     }
     clearTimeout(clickTimer)
     clickTimer = setTimeout(() => {
-      if (winState.viewMode === 'panel') {
+      if (wasPanelOpen || winState.viewMode === 'panel') {
         collapsePanel()
       } else {
         triggerTempAnim('pet', 1200)
@@ -1430,6 +1481,14 @@
   }
   hitbox.addEventListener('pointerup', finishDrag)
   hitbox.addEventListener('pointercancel', finishDrag)
+  window.addEventListener('pointerup', finishDrag)
+  window.addEventListener('pointercancel', finishDrag)
+  hitbox.addEventListener('lostpointercapture', (e) => {
+    if (isDragging && e.buttons === 0) finishDrag(e)
+  })
+  window.addEventListener('blur', () => {
+    clearTimeout(clickTimer)
+  })
 
   hitbox.addEventListener('dblclick', (e) => {
     e.stopPropagation()
