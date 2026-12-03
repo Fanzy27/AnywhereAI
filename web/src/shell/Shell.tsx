@@ -23,7 +23,8 @@ import { TopBarNotifications } from '../features/notifications/TopBarNotificatio
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
-import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
+import { usePrefs } from '../pages/settings/prefs'
+import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'today', icon: House, primary: true },
@@ -152,12 +153,16 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   )
 
   const keyboard = usePhoneKeyboard(bp === 'phone')
+  const { mobileLayoutStyle } = usePrefs()
+  const directPushed = usePhoneDirectPushed()
   if (bp === 'phone') {
-    const immersive = phoneImmersive(page, param)
-    const ownBar = !immersive && phoneOwnBar(page, param)
-    const tab = phoneTabOf(page)
+    const immersive = phoneImmersive(page, param, { layout: mobileLayoutStyle, directPushed })
+    const ownBar = !immersive && phoneOwnBar(page, param, { layout: mobileLayoutStyle })
+    const directChatRoot = page === 'chat' && mobileLayoutStyle === 'direct' && !immersive
+    const tab = phoneTabOf(page, mobileLayoutStyle)
+    const primaryTabs = phoneTabsFor(mobileLayoutStyle)
     return (
-      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', keyboard && 'kb-open')} data-page={page}>
+      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', directChatRoot && 'is-direct-chat', keyboard && 'kb-open')} data-page={page} data-mobile-layout={mobileLayoutStyle}>
         {!immersive && !ownBar ? (
           <PhoneTopBar
             page={page}
@@ -179,7 +184,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         ) : null}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
-          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
           {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => navGo('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
         <Overlays page={page} go={go} />

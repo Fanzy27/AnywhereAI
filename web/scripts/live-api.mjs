@@ -1302,14 +1302,19 @@ await ok('monitor: monitorTone reflects configured/bot.online and isMonitorAgent
 })
 
 // ── approval inbox: extraction items notify once, proposals carry notes / model / effort ──
-await ok('extraction notifications: proposals, acceptances and document candidates are announced once; task candidates are not (they wait on Anywhere)', async () => {
+await ok('extraction notifications: proposals, acceptances and todo candidates are announced once; doc_patch (L3) and task candidates (L4) stay silent', async () => {
   const data = {
-    candidates: [{ id: 'c1', kind: 'doc_patch', status: 'pending', title: '补一条记录' }, { id: 'c2', kind: 'task', status: 'pending', title: '给 Anywhere 的任务' }],
+    candidates: [
+      { id: 'c1', kind: 'todo', status: 'pending', title: '补一条待办', payload: { line: { text: '补一条待办', prio: 'high' } } },
+      { id: 'c_doc', kind: 'doc_patch', status: 'pending', title: '静默文档修改' },
+      { id: 'c2', kind: 'task', status: 'pending', title: '给 Anywhere 的任务' },
+    ],
     proposals: [{ id: 'p1', title: '整理周报' }],
-    acceptances: [{ id: 'a1', summary: '周报已写好' }],
+    acceptances: [{ id: 'a1', status: 'pending', summary: '周报已写好' }],
   }
   const fresh = PN.newExtractionItems({}, data)
   assert.deepEqual(fresh.map((x) => x.key), ['ext:prop:p1', 'ext:acc:a1', 'ext:cand:c1'])
+  assert.equal(fresh.find((x) => x.key === 'ext:cand:c1')?.urgent, true, 'high-priority todo candidate is flagged urgent')
   assert.deepEqual(PN.newExtractionItems({ 'ext:prop:p1': 1, 'ext:acc:a1': 1, 'ext:cand:c1': 1 }, data), [], 'announced items never repeat')
   const t = (k, p = {}) => `${k}|${JSON.stringify(p)}`
   assert.match(PN.extNotification(t, [fresh[0]]).body, /inbox\.notify\.ext\.body/)

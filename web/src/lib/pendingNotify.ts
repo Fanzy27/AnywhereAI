@@ -24,7 +24,12 @@ import { inboxItemKey, useLiveInbox } from './api/inbox'
 import { installLiveIngest } from '../features/live/liveIngest'
 import { useExtractionInbox } from './api/extraction'
 import { syncProviderName, useCalendarSync } from './api/calendarSync'
-import { isReminderKeyRead } from '../features/notifications/reminderReadStore'
+import { claimOsNotificationSlot, getViewedTargets, isReminderKeyRead } from '../features/notifications/reminderReadStore'
+import {
+  isExtractionItemViewedByTargets,
+  isPendingItemViewedByTargets,
+  normalizeDocPathKey,
+} from '../features/notifications/reminderCenterModel'
 import { extNotification, newExtractionItems, newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
 
 export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
@@ -73,12 +78,16 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
     const now = Date.now()
     seen.current ??= loadSeen()
     const fresh = newPendingItems(seen.current, inbox.data)
-    const unreadFresh = fresh.filter((i) => !isReminderKeyRead(`inbox:${inboxItemKey(i)}`))
+    const viewed = getViewedTargets()
+    const unreadFresh = fresh.filter(
+      (i) => !isReminderKeyRead(`inbox:${inboxItemKey(i)}`) && !isPendingItemViewedByTargets(i, viewed),
+    )
     if (unreadFresh.length > 0) {
       const { title, body } = notificationFor(t, unreadFresh)
       const first = unreadFresh[0]!
-      const firstKey = `inbox:${inboxItemKey(first)}`
-      const tags = unreadFresh.flatMap((i) => [`inbox:${inboxItemKey(i)}`, `req:${i.requestId}`])
+      const sameSession = unreadFresh.every((i) => i.sessionId === first.sessionId)
+      const firstKey = sameSession ? `inbox:session:${first.sessionId}` : `inbox:${inboxItemKey(first)}`
+      const tags = unreadFresh.flatMap((i) => [`inbox:${inboxItemKey(i)}`, `req:${i.requestId}`, `inbox:session:${i.sessionId}`])
       void notifyNow(title, body, {
         hash: `#/inbox/${encodeURIComponent(inboxItemKey(first))}`,
         key: firstKey,
@@ -107,8 +116,13 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
         label: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
       }))
     if (fresh.length === 0 && freshConfs.length === 0) return
-    const unreadFresh = fresh.filter((n) => !isReminderKeyRead(n.key))
-    const unreadConfs = freshConfs.filter((c) => !isReminderKeyRead(c.key))
+    const viewed = getViewedTargets()
+    const unreadFresh = fresh.filter((n) => !isReminderKeyRead(n.key) && !isExtractionItemViewedByTargets(n, viewed))
+    const unreadConfs = freshConfs.filter((c) => {
+      if (isReminderKeyRead(c.key)) return false
+      if (viewed.some((vt) => vt.kind === 'inbox' && vt.entries.some((e) => e.type === 'confirmation' && e.id === c.id))) return false
+      return claimOsNotificationSlot(`conf:${c.id}`)
+    })
     if (unreadFresh.length > 0) {
       const { title, body } = extNotification(t, unreadFresh)
       const first = unreadFresh[0]!
@@ -151,7 +165,13 @@ export function usePendingNotifications(opts: { manageBadge?: boolean } = {}): n
     seen.current ??= loadSeen()
     const unseen = calSync.conflicts.filter((c) => seen.current![`calsync:${c.id}`] === undefined)
     if (unseen.length === 0) return
-    const unreadUnseen = unseen.filter((c) => !isReminderKeyRead(`calsync:${c.id}`))
+    const viewed = getViewedTargets()
+    const unreadUnseen = unseen.filter((c) => {
+      if (isReminderKeyRead(`calsync:${c.id}`)) return false
+      if (viewed.some((vt) => vt.kind === 'inbox' && vt.entries.some((e) => e.type === 'calsync' && e.id === c.id))) return false
+      const normDoc = normalizeDocPathKey(c.docPath)
+      return !normDoc || claimOsNotificationSlot(`calconf:${normDoc}`)
+    })
     if (unreadUnseen.length > 0) {
       const first = unreadUnseen[0]!
       const firstTitle = first.remote.title || first.local.title || t('inbox.sync.kind')

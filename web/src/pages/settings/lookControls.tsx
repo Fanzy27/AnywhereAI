@@ -2,12 +2,12 @@
  * Shared appearance & daily-digest controls reused across First-Run Onboarding,
  * Mobile Onboarding, and Settings (Appearance / DailyDigest) so every place stays consistent.
  */
-import { Monitor, Moon, Sun } from 'lucide-react'
-import { Check } from '../../ui/icons'
+import { ArrowUp, ChevronDown, Home, Inbox, MessageCircle, Mic, Monitor, Moon, MoreHorizontal, Plus, Sun, Terminal } from 'lucide-react'
+import { AiMark, Check } from '../../ui/icons'
 import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import type { AccentId, ThemePref } from '../../data/types'
-import type { MobileInboxStyle, SidebarStyle } from './prefs'
+import type { MobileInboxStyle, MobileLayoutStyle, SidebarStyle } from './prefs'
 
 export interface AccentSwatch {
   id: AccentId
@@ -191,6 +191,293 @@ export function SidebarStylePicker({
           </button>
         )
       })}
+    </div>
+  )
+}
+
+export function MobileLayoutStylePicker({
+  value,
+  onChange,
+  label,
+  variant = 'cards',
+}: {
+  value: MobileLayoutStyle
+  onChange: (v: MobileLayoutStyle) => void
+  label: string
+  variant?: 'cards' | 'segmented'
+}) {
+  const t = useT()
+  const items: { value: MobileLayoutStyle; titleKey: string; descKey: string; shortKey: string; isDefault?: boolean }[] = [
+    {
+      value: 'roster',
+      titleKey: 'settings.look.mobileLayoutStyle.roster',
+      descKey: 'settings.look.mobileLayoutStyle.roster.desc',
+      shortKey: 'settings.look.mobileLayoutStyle.roster.short',
+      isDefault: true,
+    },
+    {
+      value: 'direct',
+      titleKey: 'settings.look.mobileLayoutStyle.direct',
+      descKey: 'settings.look.mobileLayoutStyle.direct.desc',
+      shortKey: 'settings.look.mobileLayoutStyle.direct.short',
+    },
+  ]
+
+  if (variant === 'segmented') {
+    return (
+      <div className="look-layout-seg" role="radiogroup" aria-label={label}>
+        {items.map(({ value: v, titleKey, shortKey, isDefault }) => {
+          const active = value === v
+          return (
+            <button
+              key={v}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              data-mobile-layout-opt={v}
+              className={cx('look-layout-seg-btn', active && 'is-on')}
+              onClick={() => onChange(v)}
+            >
+              <span className="look-layout-seg-top">
+                <span className="look-layout-seg-title">{t(titleKey)}</span>
+                {isDefault && <span className="look-layout-seg-def">{t('mobileSetup.defaultTag')}</span>}
+                {active && <Check size={13} strokeWidth={2.5} className="look-sidebar-check" aria-hidden />}
+              </span>
+              <span className="look-layout-seg-sub">{t(shortKey)}</span>
+            </button>
+          )
+        })}
+      </div>
+    )
+  }
+
+  return (
+    <div className="look-inbox-styles" role="radiogroup" aria-label={label}>
+      {items.map(({ value: v, titleKey, descKey }) => {
+        const active = value === v
+        const title = t(titleKey)
+        const desc = t(descKey)
+        return (
+          <button
+            key={v}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            data-mobile-layout-opt={v}
+            className={cx('look-sidebar-opt look-inbox-opt', active && 'is-on')}
+            onClick={() => onChange(v)}
+          >
+            <span className={cx('look-sidebar-glyph', `is-mobile-layout-${v}`)} aria-hidden>
+              {v === 'direct' ? (
+                <svg viewBox="0 0 64 40" fill="none">
+                  {/* Top horizontal keeper switcher pills */}
+                  <rect x="4" y="3.5" width="18" height="6.5" rx="3.25" className="lsg-accent" />
+                  <rect x="24" y="3.5" width="16" height="6.5" rx="3.25" className="lsg-card" />
+                  <circle cx="37.5" cy="6.75" r="1.2" className="lsg-terra" />
+                  <rect x="42" y="3.5" width="14" height="6.5" rx="3.25" className="lsg-card" />
+                  {/* Continuous chat messages */}
+                  <rect x="26" y="13" width="32" height="5.5" rx="2.75" className="lsg-strong" />
+                  <rect x="6" y="21" width="38" height="3" rx="1.5" className="lsg-mid" />
+                  <rect x="6" y="25.5" width="28" height="2.4" rx="1.2" className="lsg-muted" />
+                  {/* Clean composer + 4-tab capsule dock */}
+                  <rect x="6" y="30.5" width="52" height="6.5" rx="3.25" className="lsg-card" />
+                  <circle cx="15" cy="33.75" r="1.3" className="lsg-accent" />
+                  <circle cx="26.5" cy="33.75" r="1.3" className="lsg-terra" />
+                  <circle cx="38" cy="33.75" r="1.3" className="lsg-muted" />
+                  <circle cx="49" cy="33.75" r="1.3" className="lsg-muted" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 64 40" fill="none">
+                  {/* Pinned Chief hero card */}
+                  <rect x="4" y="3" width="56" height="9.5" rx="3.5" className="lsg-card lsg-card-terra" />
+                  <circle cx="10" cy="7.75" r="2.2" className="lsg-terra" />
+                  <rect x="15" y="5.8" width="20" height="2.2" rx="1.1" className="lsg-strong" />
+                  <rect x="15" y="9.1" width="30" height="1.8" rx="0.9" className="lsg-muted" />
+                  {/* Clean Project Keepers group */}
+                  <rect x="4" y="14.5" width="56" height="15" rx="3.5" className="lsg-card" />
+                  <circle cx="10" cy="18.6" r="1.8" className="lsg-accent" />
+                  <rect x="15" y="17.5" width="26" height="2.2" rx="1.1" className="lsg-strong" />
+                  <line x1="15" y1="22" x2="57" y2="22" className="lsg-line" />
+                  <circle cx="10" cy="25.8" r="1.8" className="lsg-ok" />
+                  <rect x="15" y="24.7" width="22" height="2.2" rx="1.1" className="lsg-mid" />
+                  {/* 4-tab capsule dock */}
+                  <rect x="6" y="31.5" width="52" height="6" rx="3" className="lsg-card" />
+                  <circle cx="15" cy="34.5" r="1.2" className="lsg-muted" />
+                  <circle cx="26.5" cy="34.5" r="1.2" className="lsg-terra" />
+                  <circle cx="38" cy="34.5" r="1.2" className="lsg-accent" />
+                  <circle cx="49" cy="34.5" r="1.2" className="lsg-muted" />
+                </svg>
+              )}
+            </span>
+            <span className="look-sidebar-copy">
+              <span className="look-sidebar-title">
+                <span>{title}</span>
+                {active && <Check size={12} strokeWidth={2.5} className="look-sidebar-check" aria-hidden />}
+              </span>
+              <span className="look-inbox-desc">{desc}</span>
+            </span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * Clean, visual-first miniature phone screen diagram for onboarding ("Stage 2") so users grasp
+ * Contacts-style ("roster") vs Chat-first ("direct") at a glance without reading paragraphs.
+ */
+export function MobileLayoutPreview({
+  value,
+  compact = false,
+}: {
+  value: MobileLayoutStyle
+  compact?: boolean
+}) {
+  const t = useT()
+  const isRoster = value === 'roster'
+  const tabs = isRoster
+    ? ([
+        { id: 'today', label: t('nav.todayShort'), icon: Home, active: false },
+        { id: 'inbox', label: t('nav.inbox'), icon: Inbox, active: false, badge: 1 },
+        { id: 'chat', label: t('nav.keepers'), icon: MessageCircle, active: true },
+        { id: 'more', label: t('nav.more'), icon: MoreHorizontal, active: false },
+      ] as const)
+    : ([
+        { id: 'chat', label: t('nav.keepers'), icon: MessageCircle, active: true },
+        { id: 'inbox', label: t('nav.inbox'), icon: Inbox, active: false, badge: 1 },
+        { id: 'today', label: t('nav.todayShort'), icon: Home, active: false },
+        { id: 'more', label: t('nav.more'), icon: MoreHorizontal, active: false },
+      ] as const)
+
+  return (
+    <div
+      className={cx('ml-preview', compact && 'is-compact')}
+      data-testid="mobile-layout-preview"
+      data-layout={value}
+      aria-hidden="true"
+    >
+      <div className="ml-preview-phone">
+        <span className="ml-preview-notch" />
+        <div className="ml-preview-body">
+          {isRoster ? (
+            <div className="ml-pv-roster">
+              <div className="ml-pv-title">{t('nav.keepers')}</div>
+
+              <div className="ml-pv-chief">
+                <span className="ml-pv-av is-chief">
+                  <AiMark size={13} />
+                  <span className="ml-pv-dot is-ok" />
+                </span>
+                <span className="ml-pv-copy">
+                  <span className="ml-pv-row1">
+                    <b>{t('mobileSetup.preview.chief')}</b>
+                    <span className="ml-pv-bar is-xs" />
+                  </span>
+                  <span className="ml-pv-bar is-lg" />
+                </span>
+              </div>
+
+              <div className="ml-pv-group">
+                <div className="ml-pv-krow">
+                  <span className="ml-pv-av is-proj">
+                    <AiMark size={11} />
+                    <span className="ml-pv-dot is-ok" />
+                  </span>
+                  <span className="ml-pv-copy">
+                    <span className="ml-pv-row1">
+                      <b>{t('mobileSetup.preview.proj')}</b>
+                      <span className="ml-pv-dot-inline is-ok" />
+                    </span>
+                    <span className="ml-pv-bar is-md" />
+                  </span>
+                </div>
+                {!compact && (
+                  <div className="ml-pv-krow is-div">
+                    <span className="ml-pv-av is-bot">
+                      <AiMark size={11} />
+                    </span>
+                    <span className="ml-pv-copy">
+                      <span className="ml-pv-row1">
+                        <b>{t('mobileSetup.preview.bot')}</b>
+                      </span>
+                      <span className="ml-pv-bar is-sm" />
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="ml-pv-backstage">
+                <span className="ml-pv-backstage-l">
+                  <Terminal size={10} strokeWidth={2} />
+                  <span>{t('mobileSetup.preview.backstage')}</span>
+                </span>
+                <ChevronDown size={11} />
+              </div>
+            </div>
+          ) : (
+            <div className="ml-pv-direct">
+              <div className="ml-pv-rail">
+                <span className="ml-pv-kpill is-on">
+                  <AiMark size={10} />
+                  <span>{t('mobileSetup.preview.chief')}</span>
+                  <span className="ml-pv-dot-inline is-ok" />
+                </span>
+                <span className="ml-pv-kpill">
+                  <span>{t('mobileSetup.preview.proj')}</span>
+                  <span className="ml-pv-dot-inline is-ok" />
+                </span>
+                <span className="ml-pv-kpill is-muted">
+                  <span>{t('mobileSetup.preview.bot')}</span>
+                </span>
+                <MoreHorizontal size={12} className="ml-pv-more-ic" />
+              </div>
+
+              <div className="ml-pv-msgs">
+                <div className="ml-pv-ububble">
+                  <span className="ml-pv-bar is-dark is-w72" />
+                </div>
+                <div className="ml-pv-breply">
+                  <span className="ml-pv-bars">
+                    <span className="ml-pv-bar is-dark is-w88" />
+                    <span className="ml-pv-bar is-w55" />
+                  </span>
+                  <span className="ml-pv-approve">
+                    <Check size={9} strokeWidth={2.8} />
+                    {t('mobileSetup.preview.approve')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ml-pv-composer">
+                <span className="ml-pv-cplus"><Plus size={10} /></span>
+                <span className="ml-pv-cinput">
+                  <span className="ml-pv-bar is-sm" />
+                  <span className="ml-pv-cacts">
+                    <Mic size={10} />
+                    <span className="ml-pv-csend"><ArrowUp size={9} /></span>
+                  </span>
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="ml-pv-tabbar">
+            {tabs.map((tab) => {
+              const Icon = tab.icon
+              return (
+                <span key={tab.id} className={cx('ml-pv-tab', tab.active && 'is-on')}>
+                  <span className="ml-pv-tab-ic">
+                    <Icon size={11} strokeWidth={2} />
+                    {'badge' in tab && tab.badge ? <span className="ml-pv-tab-badge">{tab.badge}</span> : null}
+                  </span>
+                  <span>{tab.label}</span>
+                </span>
+              )
+            })}
+          </div>
+        </div>
+      </div>
     </div>
   )
 }

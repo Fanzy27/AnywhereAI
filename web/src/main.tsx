@@ -11,10 +11,11 @@ import { StoreProvider } from './lib/store'
 import { App } from './App'
 import { installBackButton, installChrome } from './lib/native'
 import { installGlobalCopyShortcut } from './lib/clipboard'
-import { applyAccent, applyFontSize, applyMobileInboxStyle, applySidebarStyle, getPrefs } from './pages/settings/prefs'
+import { applyAccent, applyFontSize, applyMobileInboxStyle, applyMobileLayoutStyle, applySidebarStyle, getPrefs } from './pages/settings/prefs'
 applyFontSize(getPrefs().fontSize)
 applyAccent(getPrefs().accent)
 applySidebarStyle(getPrefs().sidebarStyle)
+applyMobileLayoutStyle(getPrefs().mobileLayoutStyle)
 applyMobileInboxStyle(getPrefs().mobileInboxStyle)
 installChrome()   // window chrome (drag strip insets) before the first paint, so nothing shifts under the mouse
 installBackButton()

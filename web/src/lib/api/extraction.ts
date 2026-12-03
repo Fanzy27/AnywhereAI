@@ -220,9 +220,16 @@ export interface Acceptance {
   replies?: AcceptanceReply[]
   decisionNote?: string
   reason?: string
+  decidedBy?: 'user' | 'system'
+  decidedAt?: number
   createdAt: number
   updatedAt?: number
 }
+
+export type CompletedInboxItem =
+  | { kind: 'acceptance'; id: string; decidedAt: number; acceptance: Acceptance }
+  | { kind: 'proposal'; id: string; decidedAt: number; proposal: Proposal }
+  | { kind: 'confirmation'; id: string; decidedAt: number; confirmation: SessionConfirmation }
 
 export interface CandidateDiff { added: string[]; removed: string[] }
 export interface CandidatePreview {
@@ -851,6 +858,8 @@ export function parseAcceptance(raw: unknown): Acceptance | undefined {
     ...(replies.length > 0 ? { replies } : {}),
     ...(str(raw.decisionNote) ? { decisionNote: str(raw.decisionNote) as string } : {}),
     ...(str(raw.reason) ? { reason: str(raw.reason) as string } : {}),
+    ...(raw.decidedBy === 'user' || raw.decidedBy === 'system' ? { decidedBy: raw.decidedBy } : {}),
+    ...(num(raw.decidedAt) !== undefined ? { decidedAt: num(raw.decidedAt) as number } : {}),
     createdAt: num(raw.createdAt) ?? 0,
     ...(num(raw.updatedAt) !== undefined ? { updatedAt: num(raw.updatedAt) as number } : {}),
   }
@@ -919,6 +928,33 @@ export function parseExtractionInbox(raw: unknown): ExtractionInboxData {
     acceptances: parseAcceptanceList(raw.acceptances),
     confirmations: parseConfirmationList(raw.confirmations),
   }
+}
+
+/** Parse `GET /api/v1/inbox/completed` → flat reverse-chronological completed archive (acceptances + agent approvals only). */
+export function parseCompletedInbox(raw: unknown): CompletedInboxItem[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.items) ? raw.items : []
+  const out: CompletedInboxItem[] = []
+  for (const row of list) {
+    if (!isObj(row)) continue
+    const kind = row.kind
+    if (kind === 'acceptance') {
+      const acceptance = parseAcceptance(row.acceptance)
+      if (!acceptance) continue
+      const decidedAt = num(row.decidedAt) ?? acceptance.decidedAt ?? acceptance.updatedAt ?? acceptance.createdAt
+      out.push({ kind: 'acceptance', id: str(row.id) ?? acceptance.id, decidedAt, acceptance })
+    } else if (kind === 'proposal') {
+      const proposal = parseProposal(row.proposal)
+      if (!proposal) continue
+      const decidedAt = num(row.decidedAt) ?? proposal.updatedAt ?? proposal.createdAt
+      out.push({ kind: 'proposal', id: str(row.id) ?? proposal.id, decidedAt, proposal })
+    } else if (kind === 'confirmation') {
+      const confirmation = parseConfirmation(row.confirmation)
+      if (!confirmation) continue
+      const decidedAt = num(row.decidedAt) ?? confirmation.decidedAt ?? confirmation.createdAt
+      out.push({ kind: 'confirmation', id: str(row.id) ?? confirmation.id, decidedAt, confirmation })
+    }
+  }
+  return out
 }
 
 function parseDiff(raw: unknown): CandidateDiff {
@@ -1337,6 +1373,10 @@ export async function listWindows(sourceId?: string): Promise<SourceWindow[]> {
   return parseWindows(await hubClient.get<unknown>('/api/v1/windows', { query: sourceId ? { source: sourceId, limit: 20 } : { limit: 20 } }))
 }
 
+export async function listCompletedInbox(limit = 50): Promise<CompletedInboxItem[]> {
+  return parseCompletedInbox(await hubClient.get<unknown>('/api/v1/inbox/completed', { query: { limit } }))
+}
+
 export async function retryWindow(id: string): Promise<boolean> {
   const raw = await hubClient.post<unknown>(`/api/v1/windows/${seg(id)}/retry`, {})
   return isObj(raw) && raw.ok === true
@@ -1495,5 +1535,118 @@ export function useExtractionInbox(): LiveExtractionInbox {
     error: live ? snap.error : null,
     refresh,
     count: live ? extractionPendingCount(snap.data) : 0,
+  }
+}
+
+// ── completed inbox archive store (inert without a hub) ────────────────────────────────────────────────
+const EMPTY_COMPLETED: CompletedInboxItem[] = []
+
+export interface LiveCompletedInbox {
+  items: CompletedInboxItem[]
+  loading: boolean
+  error: ApiError | null
+  refresh(): Promise<void>
+}
+
+interface CompletedSnapshot { items: CompletedInboxItem[]; loading: boolean; error: ApiError | null }
+
+class CompletedInboxStore {
+  private snap: CompletedSnapshot = { items: EMPTY_COMPLETED, loading: false, error: null }
+  private readonly subs = new Set<() => void>()
+  private refs = 0
+  private key = ''
+  private teardown: (() => void) | null = null
+  private inflight: Promise<void> | null = null
+  private again = false
+  private everLoaded = false
+  private pushTimer: number | null = null
+  private lastAt = 0
+
+  getSnapshot = (): CompletedSnapshot => this.snap
+  subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
+  private set(next: CompletedSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  acquire(key: string): () => void {
+    this.refs++
+    if (this.key !== key) { this.stop(); this.key = key; this.start() }
+    else if (this.teardown === null) this.start()
+    return () => { this.refs--; if (this.refs <= 0) { this.refs = 0; this.stop(); this.key = '' } }
+  }
+
+  private start(): void {
+    this.everLoaded = false
+    this.set({ items: EMPTY_COMPLETED, loading: true, error: null })
+    void this.load()
+    const onVisible = (): void => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS) this.schedule() }
+    document.addEventListener('visibilitychange', onVisible)
+    const stream = clientStream()
+    let last = stream.state
+    const offPush = stream.subscribeInbox(() => this.schedule())
+    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    this.teardown = () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      offPush(); offState()
+      if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
+    }
+  }
+
+  private stop(): void {
+    this.teardown?.(); this.teardown = null
+    this.inflight = null; this.again = false
+    if (this.snap.items.length || this.snap.loading || this.snap.error) this.set({ items: EMPTY_COMPLETED, loading: false, error: null })
+  }
+
+  private schedule(): void {
+    if (this.pushTimer !== null) return
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, PUSH_DEBOUNCE_MS)
+  }
+
+  load = async (): Promise<void> => {
+    if (this.key === '') return
+    if (this.inflight) { this.again = true; return this.inflight }
+    const key = this.key
+    const run = (async () => {
+      try {
+        const next = await listCompletedInbox(50)
+        if (this.key !== key) return
+        const prev = this.snap
+        const byKey = new Map(prev.items.map((x) => [`${x.kind}:${x.id}`, x]))
+        let same = prev.items.length === next.length
+        const kept = next.map((n, i) => {
+          const p = byKey.get(`${n.kind}:${n.id}`)
+          const row = p !== undefined && JSON.stringify(p) === JSON.stringify(n) ? p : n
+          if (same && prev.items[i] !== row) same = false
+          return row
+        })
+        this.everLoaded = true; this.lastAt = Date.now()
+        if (!same || prev.loading || prev.error) this.set({ items: same ? prev.items : kept, loading: false, error: null })
+      } catch (e) {
+        if (this.key !== key) return
+        const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
+      }
+    })()
+    this.inflight = run
+    await run
+    this.inflight = null
+    if (this.again) { this.again = false; await this.load() }
+  }
+}
+
+const completedInboxStore = new CompletedInboxStore()
+
+/** Flat completed archive for the Inbox "已完成" tab (acceptances + agent-initiated proposals/confirmations only). */
+export function useCompletedInbox(): LiveCompletedInbox {
+  const hub = useHub()
+  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  useEffect(() => (key ? completedInboxStore.acquire(key) : undefined), [key])
+  const snap = useSyncExternalStore(completedInboxStore.subscribe, completedInboxStore.getSnapshot)
+  const refresh = useCallback(() => completedInboxStore.load(), [])
+  const live = key !== ''
+  return {
+    items: live ? snap.items : EMPTY_COMPLETED,
+    loading: live ? snap.loading : false,
+    error: live ? snap.error : null,
+    refresh,
   }
 }

@@ -180,7 +180,7 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   )
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0 }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
@@ -215,6 +215,10 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   includeDocsSkills?: boolean
   onTogglePlan?: (next: boolean) => void
   onExecuteCommand?: (command: string, args: string, attachments: UserAttachment[], rawText?: string) => void | Promise<void>
+  /** Phone keeper chats hide the model/context/permission gear button from the input pill (still accessible via Keeper Profile Sheet). */
+  hidePhoneOptions?: boolean
+  /** Incrementing trigger from the Keeper Profile Sheet to open the low-frequency session options sheet on demand. */
+  openOptionsSeq?: number
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -249,6 +253,13 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const nativeMobile = nativePlatform() === 'ios' || nativePlatform() === 'android'
   const newlineOnEnter = shouldEnterInsertNewline({ phoneBreakpoint: phone, nativeMobile, coarseTouchOnly })
   const [optsOpen, setOptsOpen] = useState(false)
+  const lastOpenOptionsSeqRef = useRef(openOptionsSeq)
+  useEffect(() => {
+    if (openOptionsSeq > lastOpenOptionsSeqRef.current) {
+      lastOpenOptionsSeqRef.current = openOptionsSeq
+      setOptsOpen(true)
+    }
+  }, [openOptionsSeq])
   const { attachments } = draft
   const sessionKey = sessionId ?? '__draft__'
   const [localText, setLocalText] = useState(draft.text)
@@ -1492,10 +1503,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             {voiceBar}
             <div className="ph-field-row">
               {input}
-              {/* session settings (model · effort · mode) live in the field, next to voice and send: no extra 44pt row */}
-              <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
-                <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
-              </button>
+              {/* session settings (model · effort · mode): hidden in calm phone keeper chats, reachable via Keeper Profile sheet */}
+              {!hidePhoneOptions && (
+                <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
+                  <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
+                </button>
+              )}
               <button
                 type="button"
                 className={cx('ph-voice-btn', voicePhase === 'recording' && 'is-recording', (voicePhase === 'requesting' || voicePhase === 'preparing') && 'is-requesting')}

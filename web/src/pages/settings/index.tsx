@@ -5,7 +5,7 @@
  */
 import { useEffect, type ReactNode } from 'react'
 import { Activity, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { Bell, Bot, CalendarDays, ChevronRight, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
+import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -181,8 +181,9 @@ export default function Page({ param, go }: PageProps) {
             </div>
           )}
           <ul className="ph-group has-tiles">
-            {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
+            {row('docs', FileText, 't-blue', t('nav.docs'), () => go('docs'))}
             {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
+            {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
             {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
             {row('console', Activity, 't-orange', t('nav.console'), () => go('console'))}
           </ul>

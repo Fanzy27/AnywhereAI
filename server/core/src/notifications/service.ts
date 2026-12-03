@@ -9,7 +9,7 @@ export interface CreateNotification { kind: string; title: string; body: string;
 
 const PUSH_NOTIFICATION_KINDS = new Set([
   'task_review', 'acceptance_stale', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
-  'approval_waiting', 'agent_stuck', 'task_stall',
+  'approval_waiting', 'agent_stuck', 'task_stall', 'project_escalation', 'calendar_conflict', 'watcher_failed',
   'morning_brief', 'evening_brief', 'daily_digest', 'weekly_review', 'monthly_review', 'report_handoff', 'quiet_digest',
 ])
 
@@ -39,6 +39,9 @@ export function mapPushNotification(n: Pick<CreateNotification, 'kind' | 'ref'>)
   if (n.kind === 'acceptance_stale') return { kind: 'task_review', url: '#/inbox' }
   if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? chatUrl ?? '#/today' }
   if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: docUrl ?? '#/today' }
+  if (n.kind === 'calendar_conflict') return { kind: 'notice', url: '#/inbox' }
+  if (n.kind === 'project_escalation') return { kind: 'notice', url: chatUrl ?? '#/chat/se_chief' }
+  if (n.kind === 'watcher_failed') return { kind: 'notice', url: chatUrl ?? '#/settings/notifications' }
   if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: chatUrl ?? '#/inbox' }
   if (REPORT_NOTIFICATION_KINDS.has(n.kind)) return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/chat/se_chief' }
   return { kind: 'notice', url: docUrl ?? chatUrl ?? '#/today' }

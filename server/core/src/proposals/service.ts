@@ -216,6 +216,18 @@ export async function listProposals(db: Db, f: { status?: string | undefined; li
   return (await db.query<ProposalRow>(`SELECT * FROM proposals ${where} ORDER BY created_at DESC LIMIT $${String(args.length)}`, args)).rows.map(proposalView)
 }
 
+/** Decided agent-initiated task proposals for the Inbox Completed archive. */
+export async function listCompletedProposals(db: Db, limit = 50): Promise<Proposal[]> {
+  const lim = Math.min(Math.max(limit, 1), 100)
+  return (await db.query<ProposalRow>(
+    `SELECT * FROM proposals
+      WHERE status IN ('approved', 'dispatched', 'running', 'awaiting_acceptance', 'done', 'failed', 'rejected')
+      ORDER BY updated_at DESC, created_at DESC
+      LIMIT $1`,
+    [lim],
+  )).rows.map(proposalView)
+}
+
 export async function getProposalRow(db: Db, id: string): Promise<ProposalRow | undefined> {
   return (await db.query<ProposalRow>(`SELECT * FROM proposals WHERE id=$1`, [id])).rows[0]
 }
@@ -1954,6 +1966,20 @@ export async function listAcceptances(db: Db, f: { status?: string | undefined; 
   if (f.status !== undefined) { args.push(f.status); where = `WHERE a.status = $${String(args.length)}` }
   args.push(Math.min(Math.max(f.limit, 1), 100))
   const rows = (await db.query<AcceptanceRow>(`${ACCEPTANCE_SELECT} ${where} ORDER BY COALESCE(a.updated_at, a.created_at) DESC, a.created_at DESC LIMIT $${String(args.length)}`, args)).rows
+  const names = await resolveDeviceNamesForAcceptances(db, rows)
+  return rows.map((r) => acceptanceView(r, names))
+}
+
+/** Decided delivery acceptances and agent-initiated blocker cards for the Inbox Completed archive. */
+export async function listCompletedAcceptances(db: Db, limit = 50): Promise<Acceptance[]> {
+  const lim = Math.min(Math.max(limit, 1), 100)
+  const rows = (await db.query<AcceptanceRow>(
+    `${ACCEPTANCE_SELECT}
+      WHERE a.status IN ('accepted', 'rejected')
+      ORDER BY COALESCE(a.decided_at, a.updated_at, a.created_at) DESC, a.created_at DESC
+      LIMIT $1`,
+    [lim],
+  )).rows
   const names = await resolveDeviceNamesForAcceptances(db, rows)
   return rows.map((r) => acceptanceView(r, names))
 }

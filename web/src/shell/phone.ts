@@ -1,7 +1,32 @@
 // Phone (iOS-first) chrome rules shared by the shell (top bar) and the page slots (large titles).
+import { useSyncExternalStore } from 'react'
 import type { PageId } from '../lib/router'
+import type { MobileLayoutStyle } from '../pages/settings/prefs'
 
 const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'widgets', 'voice', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'sources', 'home', 'appearance', 'data', 'about'])
+
+/* Reactive signal for Scheme A (direct layout): true only when the user explicitly drills down into
+ * a non-keeper detail/CLI terminal from direct chat, so the shell can switch to full-screen pushed chrome. */
+let directPushed = false
+const directPushedSubs = new Set<() => void>()
+export function setPhoneDirectPushed(next: boolean): void {
+  if (directPushed === next) return
+  directPushed = next
+  directPushedSubs.forEach((fn) => fn())
+}
+export function usePhoneDirectPushed(): boolean {
+  return useSyncExternalStore(
+    (cb) => { directPushedSubs.add(cb); return () => { directPushedSubs.delete(cb) } },
+    () => directPushed,
+    () => false,
+  )
+}
+
+/** True for chat route params that always open a pushed secondary view (project detail or new CLI draft). */
+export function isDirectSecondaryChatParam(param?: string): boolean {
+  if (!param) return false
+  return param.startsWith('new~') || param.startsWith('prj~') || param.startsWith('project:')
+}
 
 /**
  * i18n key of the iOS large title the page slot renders above the page, or null when the page draws its own header
@@ -22,28 +47,54 @@ export function phoneHasLargeTitle(page: PageId, param?: string): boolean {
 }
 
 /** Full-screen pushed pages: no tab bar and no shared top bar (the page draws its own navigation bar). */
-export function phoneImmersive(page: PageId, param?: string): boolean {
-  return page === 'chat' && !!param
+export function phoneImmersive(
+  page: PageId,
+  param?: string,
+  opts?: { layout?: MobileLayoutStyle; directPushed?: boolean },
+): boolean {
+  if (page !== 'chat') return false
+  if (opts?.layout === 'direct') {
+    return Boolean(opts.directPushed || isDirectSecondaryChatParam(param))
+  }
+  return !!param
 }
 
-/** Pages that draw their own navigation bar (keep the tab bar): an open document or folder has the docs toolbar; the
- *  chat list puts its "new" button on its large-title row, and Home's greeting is its own title: neither needs an empty
- *  bar above the title (Home's bar only ever held a scroll-in title). Same for the Inbox, Docs and More roots, whose
- *  large title is drawn by the page slot; their pushed pages (a settings section, Calendar…) keep the bar with "‹ Back". */
-export function phoneOwnBar(page: PageId, param?: string): boolean {
-  // Tab roots with a large title (Inbox, Docs, More) never put anything in the bar either: the title row is the header.
-  return page === 'docs' || (page === 'chat' && !param) || page === 'today' || page === 'inbox' || (page === 'settings' && !param)
+/** Pages that draw their own navigation bar (keep the tab bar): an open document has the docs toolbar;
+ *  chat in direct mode draws its own keeper-switcher header; roster chat, Home, Inbox, and More draw their own titles. */
+export function phoneOwnBar(
+  page: PageId,
+  param?: string,
+  opts?: { layout?: MobileLayoutStyle },
+): boolean {
+  if (page === 'docs') return Boolean(param)
+  if (page === 'chat') return opts?.layout === 'direct' ? true : !param
+  return page === 'today' || page === 'inbox' || (page === 'settings' && !param)
 }
 
-/** Which tab is lit: the 5th tab ("More") owns every page that is not one of the first four. */
-export const PHONE_TABS: PageId[] = ['today', 'inbox', 'chat', 'docs']
-export function phoneTabOf(page: PageId): PageId | 'more' {
-  return (PHONE_TABS as string[]).includes(page) ? page : 'more'
+/** Bottom primary tabs (the 4th tab "More" always follows in Shell):
+ *  - 'roster' (Scheme C, default): Today · Inbox · Keepers · More (clean roster)
+ *  - 'direct' (Scheme A): Keepers · Inbox · Today · More (chat-first) */
+export const PHONE_TABS: PageId[] = ['today', 'inbox', 'chat']
+export function phoneTabsFor(layout: MobileLayoutStyle = 'roster'): PageId[] {
+  return layout === 'roster' ? ['today', 'inbox', 'chat'] : ['chat', 'inbox', 'today']
+}
+
+/** Tab label i18n key tailored to the keeper-first mobile vocabulary. */
+export function phoneTabLabelKey(id: PageId): string {
+  if (id === 'chat') return 'nav.keepers'
+  if (id === 'today') return 'nav.todayShort'
+  return `nav.${id}`
+}
+
+/** Which tab is lit: the last tab ("More") owns every page that is not one of the primary tabs. */
+export function phoneTabOf(page: PageId, layout: MobileLayoutStyle = 'roster'): PageId | 'more' {
+  return (phoneTabsFor(layout) as string[]).includes(page) ? page : 'more'
 }
 
 /** A back target for pushed pages inside the "More" tab. */
 export function phoneBackOf(page: PageId, param?: string): { page: PageId; param?: string; label: string } | null {
   if (page === 'settings' && param && param !== 'onboarding') return { page: 'settings', label: 'nav.more' }
+  if (page === 'docs' && !param) return { page: 'settings', label: 'nav.more' }
   if (page === 'calendar' || page === 'sources' || page === 'console') return { page: 'settings', label: 'nav.more' }
   return null
 }

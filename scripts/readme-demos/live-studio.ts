@@ -892,10 +892,10 @@ async function main() {
 
     const feishuTarget = { id: 'grp_paper_a', kind: 'group' as const, label: L('论文推进群', 'Paper-A Group') }
     const clinicTarget = { id: 'sms_clinic', kind: 'person' as const, label: L('仁和口腔诊所', 'City Dental Clinic') }
-    const srcFeishu = await createSrc(L('飞书 · 论文推进群', 'Feishu · Paper-A Group'), 'feishu', feishuTarget)
-    const srcClinic = await createSrc(L('短信 · 口腔诊所', 'SMS · Dental Clinic'), 'webhook', clinicTarget)
     await createSrc(L('Gmail 邮箱（只读）', 'Gmail (Read-only)'), 'email', { id: 'mb_inbox', kind: 'mailbox', label: 'Inbox' }).catch(() => {})
     await createSrc(L('微信 · 实验室群（WeFlow）', 'WeChat · Lab Group (WeFlow)'), 'wechat', { id: 'wx_lab', kind: 'group', label: L('实验室群', 'Lab Group') }).catch(() => {})
+    const srcClinic = await createSrc(L('短信 · 口腔诊所', 'SMS · Dental Clinic'), 'webhook', clinicTarget)
+    const srcFeishu = await createSrc(L('飞书 · 论文推进群', 'Feishu · Paper-A Group'), 'feishu', feishuTarget)
 
     const tOld = Date.now() - 3600_000 * 2
     await api(coreBase, srcFeishu.token, 'POST', '/api/v1/ingest/events', {
@@ -1018,19 +1018,16 @@ async function main() {
       return { ctx, page }
     }
 
-    // Helper: inject subtle cursor + calm bottom caption pill for recording clips
+    // Helper: inject ONLY the subtle cursor dot inside the app (captions are rendered in a dedicated
+    // studio footer bar BELOW the app frame during encoding so they NEVER cover Accept/Reject or Composer!)
     const installOverlay = async (page: Page) => {
       await page.evaluate(() => {
         if (document.getElementById('rec-cursor')) return
         const c = document.createElement('div')
         c.id = 'rec-cursor'
         c.style.cssText =
-          'position:fixed;left:720px;top:450px;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:rgba(217,119,87,.24);border:2px solid #d97757;z-index:2147483647;pointer-events:none;opacity:0;transition:left .52s cubic-bezier(.4,0,.2,1),top .52s cubic-bezier(.4,0,.2,1),transform .15s,opacity .25s'
-        const cap = document.createElement('div')
-        cap.id = 'rec-cap'
-        cap.style.cssText =
-          'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:9px 20px;border-radius:999px;background:rgba(23,23,23,.86);backdrop-filter:blur(8px);color:#faf8f5;font:500 15.5px/1.35 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;letter-spacing:0.01em;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity .28s;white-space:nowrap;box-shadow:0 6px 24px rgba(0,0,0,.18)'
-        document.documentElement.append(c, cap)
+          'position:fixed;left:720px;top:420px;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:rgba(217,119,87,.24);border:2px solid #d97757;z-index:2147483647;pointer-events:none;opacity:0;transition:left .52s cubic-bezier(.4,0,.2,1),top .52s cubic-bezier(.4,0,.2,1),transform .15s,opacity .25s'
+        document.documentElement.append(c)
         const tick = document.createElement('div')
         tick.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;z-index:2147483647;pointer-events:none'
         document.documentElement.append(tick)
@@ -1039,13 +1036,10 @@ async function main() {
       })
     }
 
-    const setCaption = (page: Page, text: string) =>
-      page.evaluate((t) => {
-        const el = document.getElementById('rec-cap')
-        if (!el) return
-        el.style.opacity = t ? '1' : '0'
-        if (t) el.textContent = t
-      }, text)
+    let activeCaption = ''
+    const setCaption = async (_page: Page, text: string) => {
+      activeCaption = text
+    }
 
     const hideCursor = (page: Page) =>
       page.evaluate(() => {
@@ -1055,7 +1049,7 @@ async function main() {
 
     const pointAt = async (page: Page, sel: string, fallbackPos?: [number, number]) => {
       let x = fallbackPos?.[0] ?? 720
-      let y = fallbackPos?.[1] ?? 450
+      let y = fallbackPos?.[1] ?? 420
       try {
         const loc = page.locator(sel).first()
         const box = await loc.boundingBox({ timeout: 2500 })
@@ -1092,49 +1086,53 @@ async function main() {
       await page.waitForTimeout(220)
     }
 
-    const recordClip = async (page: Page, name: string, fn: () => Promise<void>) => {
+    const recordClip = async (page: Page, name: string, theme: 'light' | 'dark', initialCaption: string, fn: () => Promise<void>) => {
       const dir = path.join(FRAME_ROOT, name)
       fs.rmSync(dir, { recursive: true, force: true })
       fs.mkdirSync(dir, { recursive: true })
       const cdp = await page.context().newCDPSession(page)
-      const frames: Array<[string, number]> = []
+      const frames: Array<{ file: string; ts: number; caption: string }> = []
       let idx = 0
+      activeCaption = initialCaption
       cdp.on('Page.screencastFrame', async ({ data, metadata, sessionId }: any) => {
         const f = path.join(dir, `${String(idx++).padStart(5, '0')}.jpg`)
         fs.writeFileSync(f, Buffer.from(data, 'base64'))
-        frames.push([f, metadata.timestamp])
+        frames.push({ file: f, ts: metadata.timestamp, caption: activeCaption })
         await cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
       })
       await installOverlay(page)
       await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 92, everyNthFrame: 1 })
       await page.waitForTimeout(260)
       await fn()
-      await setCaption(page, '')
       await hideCursor(page)
-      await page.waitForTimeout(350)
+      await page.waitForTimeout(300)
       await cdp.send('Page.stopScreencast')
       await page.waitForTimeout(200)
       await cdp.detach().catch(() => {})
+      const manifest = frames.map((fr, i) => ({
+        file: fr.file,
+        duration: Number(Math.max(0.01, Math.min(i + 1 < frames.length ? frames[i + 1].ts - fr.ts : 0.05, 1.5)).toFixed(4)),
+        caption: fr.caption,
+      }))
+      fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ theme, lang, frames: manifest }, null, 2))
       const lines: string[] = []
-      for (let i = 0; i < frames.length; i++) {
-        const d = i + 1 < frames.length ? frames[i + 1][1] - frames[i][1] : 0.05
-        lines.push(`file '${frames[i][0]}'`, `duration ${Math.max(0.01, Math.min(d, 1.5)).toFixed(4)}`)
+      for (const m of manifest) {
+        lines.push(`file '${m.file}'`, `duration ${m.duration.toFixed(4)}`)
       }
-      if (frames.length) lines.push(`file '${frames[frames.length - 1][0]}'`)
+      if (manifest.length) lines.push(`file '${manifest[manifest.length - 1].file}'`)
       fs.writeFileSync(path.join(dir, 'list.txt'), lines.join('\n'))
-      // Save crisp middle/key poster image
       if (frames.length) {
         const posterIdx = Math.min(frames.length - 1, Math.floor(frames.length * 0.45))
-        fs.copyFileSync(frames[posterIdx][0], path.join(dir, 'poster.jpg'))
+        fs.copyFileSync(frames[posterIdx].file, path.join(dir, 'poster.jpg'))
       }
-      const dur = frames.length > 1 ? frames[frames.length - 1][1] - frames[0][1] : 0
+      const dur = frames.length > 1 ? frames[frames.length - 1].ts - frames[0].ts : 0
       console.log(`[studio:${lang}] recorded ${name}: ${frames.length} frames (${dur.toFixed(1)}s)`)
     }
 
     // =========================================================================
     // A. DESKTOP LIGHT SESSION: Fresh screenshots + Clips 1, 2, 4
     // =========================================================================
-    const { ctx: dLightCtx, page: dLight } = await openAppPage({ width: 1440, height: 900, dpr: 2, theme: 'light' })
+    const { ctx: dLightCtx, page: dLight } = await openAppPage({ width: 1440, height: 846, dpr: 2, theme: 'light' })
 
     // Warm all pages first so switching is instantaneous
     for (const h of ['#/today', '#/inbox', '#/calendar', '#/chat/ses_pbot_pa', '#/docs/projects/paper-a/log', '#/sources', '#/today']) {
@@ -1172,18 +1170,17 @@ async function main() {
     // --- CLIP 4: Markdown Vault (before we mutate anything!) ---
     await dLight.evaluate(() => { location.hash = '#/docs/projects/paper-a' })
     await dLight.waitForTimeout(700)
-    await recordClip(dLight, 'markdown-vault', async () => {
-      await setCaption(dLight, L('项目、待办、日程与知识，全部是可同步的 Markdown 文件', 'Projects, to-dos, calendar, and notes — all synced plain Markdown'))
+    await recordClip(dLight, 'markdown-vault', 'light', L('项目、待办、日程与知识，全部是可同步的 Markdown 文件', 'Projects, to-dos, calendar, and notes — all synced plain Markdown'), async () => {
       await dLight.waitForTimeout(2200)
+      await setCaption(dLight, L('支持内嵌图片、AI 修改标记与一键撤销', 'Embedded images, AI edit attribution, and one-click Undo'))
       await clickAt(dLight, `text=${L('论文项目 A · 实验日志', 'Paper-A · Experiment Log')}`)
       await dLight.evaluate(() => { location.hash = '#/docs/projects/paper-a/log' })
       await dLight.waitForTimeout(1200)
-      await setCaption(dLight, L('支持内嵌图片、AI 修改标记与一键撤销', 'Embedded images, AI edit attribution, and one-click Undo'))
       await dLight.evaluate(() => {
         const sc = document.querySelector('.docs-main, .doc-body, main')
         if (sc) sc.scrollBy({ top: 240, behavior: 'smooth' })
       })
-      await dLight.waitForTimeout(2600)
+      await dLight.waitForTimeout(2500)
       await setCaption(dLight, L('交互式 HTML 报告也能直接在文档库沙箱预览', 'Interactive HTML reports preview right inside the Vault sandbox'))
       await dLight.evaluate(() => { location.hash = '#/docs/projects/paper-a/cross-exp-report.html' })
       await dLight.waitForTimeout(2900)
@@ -1191,22 +1188,23 @@ async function main() {
 
     // --- CLIP 2: Source Monitoring ---
     await dLight.evaluate(() => { location.hash = '#/sources' })
-    await dLight.waitForTimeout(800)
-    await recordClip(dLight, 'source-monitoring', async () => {
-      await setCaption(dLight, L('只读接入你勾选的邮箱、飞书、微信与日历', 'Read-only connectors for the email, chats, and calendars you pick'))
+    await dLight.waitForTimeout(900)
+    // Ensure top of Sources page is visible cleanly without scrolling sidebar off-screen
+    await dLight.evaluate(() => {
+      for (const el of document.querySelectorAll('main, aside, .sources-side, .sources-main, .sources-list')) {
+        ;(el as HTMLElement).scrollTop = 0
+      }
+    })
+    await dLight.waitForTimeout(200)
+    await recordClip(dLight, 'source-monitoring', 'light', L('只读接入你勾选的邮箱、飞书、微信与日历', 'Read-only connectors for the email, chats, and calendars you pick'), async () => {
       await dLight.waitForTimeout(2300)
+      await setCaption(dLight, L('群聊需求与诊所短信自动整理成待确认卡片并附原文', 'Group requests and clinic texts arrive as cards quoting the source'))
       await dLight.evaluate(() => { location.hash = '#/inbox' })
       await dLight.waitForTimeout(700)
-      await setCaption(dLight, L('群聊需求与诊所短信自动整理成待确认卡片并附原文', 'Group requests and clinic texts arrive as cards quoting the source'))
-      const fsRow = `.inbox-qrow:has-text("${L('对齐 Rebuttal', 'Sync Rebuttal')}")`
-      if (await dLight.locator(fsRow).count()) {
-        await clickAt(dLight, fsRow)
-        await dLight.waitForTimeout(1900)
-      }
       const clRow = `.inbox-qrow:has-text("${L('牙医复诊', 'Dentist follow-up')}")`
       if (await dLight.locator(clRow).count()) {
         await clickAt(dLight, clRow)
-        await dLight.waitForTimeout(1600)
+        await dLight.waitForTimeout(1900)
         await setCaption(dLight, L('确认后自动写进日历，并提前标出时间冲突', 'Approve to write onto Calendar; overlapping events are flagged early'))
         await clickAt(dLight, 'main button.btn-primary:visible')
         await dLight.waitForTimeout(1000)
@@ -1218,8 +1216,7 @@ async function main() {
     // --- CLIP 1: Tiered Routing & Centralized Inbox Acceptance ---
     await dLight.evaluate(() => { location.hash = '#/chat/ses_pbot_pa' })
     await dLight.waitForTimeout(800)
-    await recordClip(dLight, 'routing-and-acceptance', async () => {
-      await setCaption(dLight, L('推进具体项目时，只跟专属项目管家说清目标', 'For focused projects, just tell your Project Bot the goal'))
+    await recordClip(dLight, 'routing-and-acceptance', 'light', L('推进具体项目时，只跟专属项目管家说清目标', 'For focused projects, just tell your Project Bot the goal'), async () => {
       await dLight.waitForTimeout(2400)
       await setCaption(dLight, L('管家自动检索历史会话、搬运上下文，派给本机 Agent 执行', 'It searches past sessions, carries context forward, and dispatches'))
       await dLight.evaluate(() => { location.hash = '#/chat/ses_mac_cc_cross' })
@@ -1248,7 +1245,7 @@ async function main() {
     // =========================================================================
     // B. DESKTOP DARK SESSION: Clip 3 (Multi-Agent & Multi-Device + Inspector)
     // =========================================================================
-    const { ctx: dDarkCtx, page: dDark } = await openAppPage({ width: 1440, height: 900, dpr: 2, theme: 'dark' })
+    const { ctx: dDarkCtx, page: dDark } = await openAppPage({ width: 1440, height: 846, dpr: 2, theme: 'dark' })
     await dDark.evaluate(() => { location.hash = '#/chat/ses_mac_cc_cross' })
     await dDark.waitForTimeout(1400)
 
@@ -1270,8 +1267,7 @@ async function main() {
     // Save crisp dark chat screenshot with expanded 6 Work Agents + real diff!
     await dDark.screenshot({ path: path.join(FRAME_ROOT, 'shot-chat-dark.jpg'), type: 'jpeg', quality: 92 })
 
-    await recordClip(dDark, 'multi-agent-devices', async () => {
-      await setCaption(dDark, L('把多台电脑上的主力 Agent 收进同一个界面统一使用与调度', 'Use and dispatch your agents across machines from one place'))
+    await recordClip(dDark, 'multi-agent-devices', 'dark', L('把多台电脑上的主力 Agent 收进同一个界面统一使用与调度', 'Use and dispatch your agents across machines from one place'), async () => {
       await dDark.waitForTimeout(2300)
       await setCaption(dDark, L('保留原生模型、思考强度与权限模式，并附右侧文件/终端检查器', 'Native model, effort, and permission controls plus a side Inspector'))
       // Open right-side inspector toggle if present
@@ -1497,7 +1493,7 @@ async function main() {
 <html><head><meta charset="utf-8"><style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    width: 1920px; height: 1080px; background: radial-gradient(1200px 760px at 50% 35%, #fffdf9 0%, #f6f2ea 65%, #eee8dd 100%);
+    width: 1920px; height: 1080px; background: #faf8f5;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif; color: #171717;
   }

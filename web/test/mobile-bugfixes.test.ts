@@ -390,7 +390,7 @@ test('Bug #5 & #3: PhoneChatList distinguishes agents on different devices in ra
   assert.ok(html.includes('class="ph-list-conn"') && html.includes('中枢响应超时'), 'list shows inline network error banner with retry')
 })
 
-test('MobileOnboarding: single style bar on connect screen only & inherits desktop/server daily digest when server already initialized', async () => {
+test('MobileOnboarding (Plan A): appearance & manual setup stay in on-demand sheets (connect stage only) & inherits desktop/server daily digest', async () => {
   const src = readFileSync(resolve(webDir, 'src/pages/settings/MobileOnboarding.tsx'), 'utf8')
   const onbSrc = readFileSync(resolve(webDir, 'src/pages/settings/Onboarding.tsx'), 'utf8')
   const zhSettings = readFileSync(resolve(webDir, 'src/i18n/zh/settings.ts'), 'utf8')
@@ -406,13 +406,17 @@ test('MobileOnboarding: single style bar on connect screen only & inherits deskt
   assert.equal(shouldSkipMobileDailySetup({ documents: 1, devices: 1 }), true, 'existing workspace skips duplicate mobile daily setup')
   assert.equal(shouldSkipMobileDailySetup({ documents: 8, devices: 2 }), true, 'desktop-configured server skips duplicate mobile daily setup')
 
-  // `.mobile-look-bar` must be strictly inside the `stage === 'connect'` branch (never repeated after connecting)
+  // Plan A: no inline `.mobile-look-bar` cluttering the landing screen; ThemeModePicker lives inside the
+  // on-demand `sheet === 'look'` Overlay strictly inside `stage === 'connect'` (never repeated in daily stage)
+  assert.equal(src.includes('mobile-look-bar'), false, 'Plan A removes the inline mobile-look-bar from the landing canvas')
   const connectIdx = src.indexOf("stage === 'connect' ?")
-  const lookBarIdx = src.indexOf('className="mobile-look-bar"')
-  const secondLookBarIdx = src.indexOf('className="mobile-look-bar"', lookBarIdx + 1)
-  const elseIdx = src.indexOf(') : (', connectIdx)
-  assert.ok(connectIdx > 0 && lookBarIdx > connectIdx && lookBarIdx < elseIdx, 'mobile-look-bar must render inside stage === connect only')
-  assert.equal(secondLookBarIdx, -1, 'mobile-look-bar must appear only once in MobileOnboarding')
+  const lookSheetIdx = src.indexOf("open={sheet === 'look'}")
+  const themePickerIdx = src.indexOf('<ThemeModePicker')
+  const secondThemePickerIdx = src.indexOf('<ThemeModePicker', themePickerIdx + 1)
+  const dailyStageIdx = src.indexOf('className="mobile-daily-stage"', connectIdx)
+  assert.ok(connectIdx > 0 && lookSheetIdx > connectIdx && lookSheetIdx < dailyStageIdx, 'look Overlay must live inside stage === connect only')
+  assert.ok(themePickerIdx > lookSheetIdx && themePickerIdx < dailyStageIdx, 'ThemeModePicker must render inside the look Overlay only')
+  assert.equal(secondThemePickerIdx, -1, 'ThemeModePicker must appear only once in MobileOnboarding')
 
   // Desktop/web Onboarding must also avoid clobbering existing server daily digest when untouched
   assert.ok(
@@ -421,6 +425,84 @@ test('MobileOnboarding: single style bar on connect screen only & inherits deskt
   )
   assert.ok(zhSettings.includes('"mobileSetup.connectedSynced"'), 'zh settings i18n defines mobileSetup.connectedSynced')
   assert.ok(enSettings.includes('"mobileSetup.connectedSynced"'), 'en settings i18n defines mobileSetup.connectedSynced')
+})
+
+test('ScanCode: native Capacitor scanner bypasses WebView Overlay (zero black-box flash) and silences user cancel', async () => {
+  const scanSrc = readFileSync(resolve(webDir, 'src/ui/ScanCode.tsx'), 'utf8')
+  assert.ok(scanSrc.includes('{!nativeAvailable && ('), 'Overlay must not mount at all when native scanner is available')
+
+  const mod = await loadInlineTsx<{
+    isNativeScanAvailable: () => boolean
+    isScanCancelError: (err: unknown) => boolean
+    runNativeQrScan: (t: (k: string) => string) => Promise<{ value?: string; cancelled?: boolean; error?: string }>
+  }>(`
+    export { isNativeScanAvailable, isScanCancelError, runNativeQrScan } from './src/ui/ScanCode.tsx'
+  `)
+
+  assert.equal(mod.isScanCancelError(new Error('scan canceled.')), true)
+  assert.equal(mod.isScanCancelError('User canceled'), true)
+  assert.equal(mod.isScanCancelError(new Error('User denied access to camera.')), false)
+
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  try {
+    // Android: skips app-level requestPermissions and returns scanned QR directly
+    let androidPermCalled = false
+    ;(globalThis as Record<string, unknown>).window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        getPlatform: () => 'android',
+        Plugins: {
+          BarcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            isGoogleBarcodeScannerModuleAvailable: async () => ({ available: true }),
+            requestPermissions: async () => { androidPermCalled = true; return { camera: 'granted' } },
+            scan: async () => ({ barcodes: [{ rawValue: 'https://hub.example.com|ABCD-1234' }] }),
+          },
+        },
+      },
+    }
+    assert.equal(mod.isNativeScanAvailable(), true)
+    const okRes = await mod.runNativeQrScan((k) => k)
+    assert.equal(okRes.value, 'https://hub.example.com|ABCD-1234')
+    assert.equal(androidPermCalled, false, 'Android Google Code Scanner does not trigger redundant app camera permission prompt')
+
+    // User cancels native scan → silent cancelled flag, no error
+    ;(globalThis as Record<string, unknown>).window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          BarcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: 'granted' }),
+            scan: async () => { throw new Error('scan canceled.') },
+          },
+        },
+      },
+    }
+    const cancelRes = await mod.runNativeQrScan((k) => k)
+    assert.deepEqual(cancelRes, { cancelled: true })
+
+    // iOS camera permission denied → clean scan.camera error
+    ;(globalThis as Record<string, unknown>).window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          BarcodeScanner: {
+            isSupported: async () => ({ supported: true }),
+            requestPermissions: async () => ({ camera: 'denied' }),
+            scan: async () => ({ barcodes: [] }),
+          },
+        },
+      },
+    }
+    const deniedRes = await mod.runNativeQrScan((k) => k)
+    assert.deepEqual(deniedRes, { error: 'scan.camera' })
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+    else (globalThis as Record<string, unknown>).window = prevWindow
+  }
 })
 
 test('Mobile UX Polish #1: TodoDetailSheet uses lightweight SelectField/DateField/AutoGrowTextarea and zero raw selects/date inputs', async () => {

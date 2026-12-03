@@ -892,3 +892,56 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   .ui-sel-trigger.is-compact { min-height: 36px; font-size: 13.5px; }
   .ui-date-clear { width: 34px; height: 34px; right: 4px; }
 }
+
+/* ---------- Browser QR Scan Viewfinder (non-native BarcodeDetector fallback) ---------- */
+.scan-viewfinder {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 16px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 45%, #1d222c 0%, #0b0d12 85%);
+}
+.scan-viewfinder-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+.scan-viewfinder.is-ready .scan-viewfinder-video { opacity: 1; }
+.scan-viewfinder-reticle {
+  position: absolute;
+  inset: 14% 20%;
+  pointer-events: none;
+}
+.scan-corner {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-color: rgba(255, 255, 255, 0.9);
+  border-style: solid;
+  border-width: 0;
+}
+.scan-corner.is-tl { top: 0; left: 0; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 10px; }
+.scan-corner.is-tr { top: 0; right: 0; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 10px; }
+.scan-corner.is-bl { bottom: 0; left: 0; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 10px; }
+.scan-corner.is-br { bottom: 0; right: 0; border-bottom-width: 3px; border-right-width: 3px; border-bottom-right-radius: 10px; }
+.scan-laser {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #60a5fa, transparent);
+  box-shadow: 0 0 10px rgba(96, 165, 250, 0.85);
+  animation: scan-laser-sweep 2s ease-in-out infinite;
+}
+@keyframes scan-laser-sweep {
+  0%, 100% { transform: translateY(0); opacity: .35; }
+  50% { transform: translateY(120px); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-laser { animation: none; top: 50%; }
+}

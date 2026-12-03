@@ -63,6 +63,9 @@ export interface MobileInboxBatchProps {
 export interface MobileInboxViewProps {
   style: MobileInboxStyle
   items: readonly MobileInboxCardItem[]
+  completedItems?: readonly MobileInboxCardItem[]
+  completedLoading?: boolean
+  completedEmptyState?: ReactNode
   filter: MobileInboxFilterId
   onFilterChange: (filter: MobileInboxFilterId) => void
   totalCount: number
@@ -103,6 +106,9 @@ function CardIcon({ name, size = 13 }: { name: MobileCardIcon; size?: number }) 
 export function MobileInboxView({
   style,
   items,
+  completedItems,
+  completedLoading,
+  completedEmptyState,
   filter,
   onFilterChange,
   totalCount,
@@ -135,13 +141,25 @@ export function MobileInboxView({
   const dragStartYRef = useRef<number | null>(null)
   const detScrollRef = useRef<HTMLDivElement>(null)
 
+  const hasCompletedTab = completedItems !== undefined
+  const completedList = useMemo(
+    () => (completedItems ? sortMobileInboxByTime(completedItems) : []),
+    [completedItems],
+  )
+  const isCompletedView = hasCompletedTab && filter === 'completed'
+  const showFilterChrome = items.length > 0 || (hasCompletedTab && (completedList.length > 0 || isCompletedView))
+  const allLookupItems = useMemo(
+    () => (completedItems ? [...items, ...completedItems] : items),
+    [items, completedItems],
+  )
+
   const counts = useMemo(() => countMobileInboxFilters(items), [items])
   const { active: activeItems, waiting: waitingItems } = useMemo(
     () => splitActiveAndWaitingMobileItems(items),
     [items],
   )
-  const activeFiltered = useMemo(() => filterMobileInboxItems(activeItems, filter), [activeItems, filter])
-  const waitingFiltered = useMemo(() => filterMobileInboxItems(waitingItems, filter), [waitingItems, filter])
+  const activeFiltered = useMemo(() => filterMobileInboxItems(activeItems, isCompletedView ? 'all' : filter), [activeItems, filter, isCompletedView])
+  const waitingFiltered = useMemo(() => filterMobileInboxItems(waitingItems, isCompletedView ? 'all' : filter), [waitingItems, filter, isCompletedView])
   const filtered = useMemo(() => [...activeFiltered, ...waitingFiltered], [activeFiltered, waitingFiltered])
   const blockingFiltered = useMemo(() => activeFiltered.filter((i) => i.blocking), [activeFiltered])
   const normalFiltered = useMemo(() => activeFiltered.filter((i) => !i.blocking), [activeFiltered])
@@ -168,18 +186,19 @@ export function MobileInboxView({
   )
   const timeSorted = useMemo(() => sortMobileInboxByTime(activeItems), [activeItems])
 
-  // Exit batch mode automatically once no eligible items remain
+  // Exit batch mode automatically once no eligible items remain or when viewing completed archive
   useEffect(() => {
-    if (batchMode && (!batch || batch.eligibleCount === 0)) setBatchMode(false)
-  }, [batchMode, batch])
+    if (batchMode && (isCompletedView || !batch || batch.eligibleCount === 0)) setBatchMode(false)
+  }, [batchMode, batch, isCompletedView])
 
   // Snapshot of the active queue so prev/next & auto-advance behave predictably
   const activeQueue = useMemo(() => {
     if (pinnedQueueKeys && pinnedQueueKeys.length > 0) {
-      const byKey = new Map(items.map((i) => [i.key, i]))
+      const byKey = new Map(allLookupItems.map((i) => [i.key, i]))
       const live = pinnedQueueKeys.map((k) => byKey.get(k)).filter((x): x is MobileInboxCardItem => x !== undefined)
       if (live.length > 0) return live
     }
+    if (isCompletedView) return completedList
     if (style === 'focus') return [...focusSplit.urgent, ...focusSplit.rest, ...focusSplit.waiting]
     if (style === 'project') {
       if (groupMode === 'time') return [...timeSorted, ...waitingItems]
@@ -187,19 +206,19 @@ export function MobileInboxView({
       return [...gs.flatMap((g) => g.items), ...waitingItems]
     }
     return filtered
-  }, [pinnedQueueKeys, items, style, focusSplit, groupMode, timeSorted, projectGroups, typeGroups, waitingItems, filtered])
+  }, [pinnedQueueKeys, allLookupItems, isCompletedView, completedList, style, focusSplit, groupMode, timeSorted, projectGroups, typeGroups, waitingItems, filtered])
 
   const prevOpenRef = useRef<{ key: string | null; queueKeys: string[] }>({ key: null, queueKeys: [] })
   useEffect(() => {
-    if (openKey && items.some((i) => i.key === openKey)) {
+    if (openKey && allLookupItems.some((i) => i.key === openKey)) {
       prevOpenRef.current = { key: openKey, queueKeys: activeQueue.map((x) => x.key) }
     }
-  }, [openKey, items, activeQueue])
+  }, [openKey, allLookupItems, activeQueue])
 
   // Auto-advance when the currently-open item is resolved & disappears from `items`
   useEffect(() => {
     if (!openKey) return
-    if (items.some((i) => i.key === openKey)) return
+    if (allLookupItems.some((i) => i.key === openKey)) return
     const prevKeys = prevOpenRef.current.queueKeys.length > 0
       ? prevOpenRef.current.queueKeys
       : (pinnedQueueKeys ?? [])
@@ -224,7 +243,7 @@ export function MobileInboxView({
       setClearedGroup(null)
       onOpenKeyChange(null)
     }
-  }, [openKey, items, pinnedQueueKeys, style, contextLabel, groupMode, fallbackProjName, fallbackProjOwner, onOpenKeyChange])
+  }, [openKey, items, allLookupItems, pinnedQueueKeys, style, contextLabel, groupMode, fallbackProjName, fallbackProjOwner, onOpenKeyChange])
 
   // Scroll detail body back to top when switching items
   useEffect(() => {
@@ -319,6 +338,7 @@ export function MobileInboxView({
     { id: 'acceptances', label: t('inbox.live.filter.acceptances'), n: counts.acceptances },
     { id: 'proposals', label: t('inbox.live.filter.proposals'), n: counts.proposals },
     { id: 'candidates', label: t('inbox.live.filter.candidates'), n: counts.candidates },
+    ...(hasCompletedTab ? [{ id: 'completed' as const, label: t('inbox.live.filter.completed'), n: completedList.length }] : []),
   ]
 
   const cardFilterPills: { id: MobileInboxFilterId; label: string; n: number }[] = [
@@ -327,6 +347,7 @@ export function MobileInboxView({
     { id: 'acceptances', label: t('inbox.mobile.pill.acceptances'), n: counts.acceptances },
     { id: 'proposals', label: t('inbox.mobile.pill.proposals'), n: counts.proposals },
     { id: 'candidates', label: t('inbox.mobile.pill.candidates'), n: counts.candidates },
+    ...(hasCompletedTab ? [{ id: 'completed' as const, label: t('inbox.mobile.pill.completed'), n: completedList.length }] : []),
   ]
 
   const batchBar = batchMode && batch && batch.eligibleCount > 0 ? (
@@ -397,6 +418,11 @@ export function MobileInboxView({
           <div className="mob-a-top">
             {it.blocking && !it.waitingAgent && <span className="mob-dot-terra" aria-label={t('inbox.blocking')} />}
             <span className={cx('mob-a-kind', kindTone)}>{it.kindLabel}</span>
+            {it.outcomeLabel && (
+              <span className={cx('mob-outcome-pill', it.outcomeTone === 'ok' ? 'is-ok' : it.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
+                {it.outcomeLabel}
+              </span>
+            )}
             {it.sourceDisplay && <span className="mob-a-src">{it.sourceDisplay}</span>}
             {it.time && <span className="mob-a-time">{it.time}</span>}
             <ChevronRight size={13} strokeWidth={2} className="mob-chev" aria-hidden />
@@ -458,6 +484,11 @@ export function MobileInboxView({
               <div className="mob-b-top">
                 <span className={cx('mob-b-tile', tileTone)}><CardIcon name={it.icon} size={13} /></span>
                 <span className="mob-b-kind">{it.kindLabel}</span>
+                {it.outcomeLabel && (
+                  <span className={cx('mob-outcome-pill', it.outcomeTone === 'ok' ? 'is-ok' : it.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
+                    {it.outcomeLabel}
+                  </span>
+                )}
                 {it.waitingAgent && <span className="mob-pill-waiting">{t('inbox.extract.acceptance.waitingAgentShort')}</span>}
                 {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
                 {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
@@ -548,8 +579,13 @@ export function MobileInboxView({
           </span>
           <div className="mob-c-body">
             <div className="mob-c-title clamp-2">{it.title}</div>
-            {(it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || subText) && (
+            {(it.outcomeLabel || it.waitingAgent || it.staleNoReply || it.hasNewAgentReply || it.highRisk || subText) && (
               <div className="mob-c-sub">
+                {it.outcomeLabel && (
+                  <span className={cx('mob-outcome-pill', it.outcomeTone === 'ok' ? 'is-ok' : it.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
+                    {it.outcomeLabel}
+                  </span>
+                )}
                 {it.waitingAgent && <span className="mob-pill-waiting">{t('inbox.extract.acceptance.waitingAgentShort')}</span>}
                 {it.staleNoReply && <span className="mob-pill-stale">{t('inbox.extract.acceptance.staleBadge')}</span>}
                 {!it.waitingAgent && !it.staleNoReply && it.hasNewAgentReply && <span className="mob-pill-replied">{t('inbox.extract.acceptance.repliedBadge')}</span>}
@@ -604,6 +640,11 @@ export function MobileInboxView({
             </div>
             {line2 && (
               <div className="mob-d-l2">
+                {it.outcomeLabel && (
+                  <span className={cx('mob-outcome-pill', it.outcomeTone === 'ok' ? 'is-ok' : it.outcomeTone === 'rej' ? 'is-rej' : 'is-muted')}>
+                    {it.outcomeLabel}
+                  </span>
+                )}
                 <span className="clamp-1">{line2}</span>
               </div>
             )}
@@ -656,7 +697,7 @@ export function MobileInboxView({
       )
     }
 
-    const activeItem = openKey ? items.find((i) => i.key === openKey) : undefined
+    const activeItem = openKey ? allLookupItems.find((i) => i.key === openKey) : undefined
     if (!activeItem) return null
     const idx = Math.max(0, activeQueue.findIndex((i) => i.key === activeItem.key))
     const queueTotal = Math.max(1, activeQueue.length)
@@ -806,7 +847,7 @@ export function MobileInboxView({
             ) : null}
           </div>
           <div className="mob-head-actions">
-            {style === 'focus' && (focusSplit.urgent.length + focusSplit.rest.length) > 0 && (
+            {!isCompletedView && style === 'focus' && (focusSplit.urgent.length + focusSplit.rest.length) > 0 && (
               <button
                 type="button"
                 className="mob-pill-btn is-primary"
@@ -817,7 +858,7 @@ export function MobileInboxView({
                 <span>{t('inbox.mobile.triageStart')}</span>
               </button>
             )}
-            {batch && batch.eligibleCount > 0 && (
+            {!isCompletedView && batch && batch.eligibleCount > 0 && (
               <button
                 type="button"
                 className={cx('mob-pill-btn', batchMode && 'is-on')}
@@ -847,7 +888,7 @@ export function MobileInboxView({
         )}
 
         {/* Style-specific top filter / view switcher */}
-        {style === 'compact' && items.length > 0 && (
+        {style === 'compact' && showFilterChrome && (
           <div className="mob-seg-scroll">
             <div className="mob-seg" role="tablist" aria-label={t('inbox.filter.label')}>
               {filterTabs.map((tab) => (
@@ -867,7 +908,7 @@ export function MobileInboxView({
           </div>
         )}
 
-        {style === 'cards' && items.length > 0 && (
+        {style === 'cards' && showFilterChrome && (
           <div className="mob-pills" role="tablist" aria-label={t('inbox.filter.label')}>
             {cardFilterPills.map((p) => (
               <button
@@ -885,20 +926,60 @@ export function MobileInboxView({
           </div>
         )}
 
-        {style === 'project' && items.length > 0 && (
+        {style === 'project' && showFilterChrome && (
           <div className="mob-seg" role="tablist" aria-label={t('inbox.mobile.groupByLabel')}>
             {(['project', 'type', 'time'] as const).map((gm) => (
               <button
                 key={gm}
                 type="button"
                 role="tab"
-                aria-selected={groupMode === gm}
-                className={cx('mob-seg-item', groupMode === gm && 'is-active')}
-                onClick={() => setGroupMode(gm)}
+                aria-selected={!isCompletedView && groupMode === gm}
+                className={cx('mob-seg-item', !isCompletedView && groupMode === gm && 'is-active')}
+                onClick={() => {
+                  setGroupMode(gm)
+                  if (isCompletedView) onFilterChange('all')
+                }}
               >
                 {t(`inbox.mobile.groupBy.${gm}`)}
               </button>
             ))}
+            {hasCompletedTab && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isCompletedView}
+                className={cx('mob-seg-item', isCompletedView && 'is-active')}
+                onClick={() => onFilterChange('completed')}
+              >
+                <span>{t('inbox.live.filter.completed')}</span>
+                {completedList.length > 0 && <span className="mob-seg-n">{completedList.length}</span>}
+              </button>
+            )}
+          </div>
+        )}
+
+        {style === 'focus' && hasCompletedTab && showFilterChrome && (
+          <div className="mob-pills" role="tablist" aria-label={t('inbox.filter.label')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isCompletedView}
+              className={cx('mob-chip-filter', !isCompletedView && 'is-active')}
+              onClick={() => onFilterChange('all')}
+            >
+              <span>{t('inbox.live.filter.all')}</span>
+              {counts.all > 0 && <span className="mob-seg-n">{counts.all}</span>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isCompletedView}
+              className={cx('mob-chip-filter', isCompletedView && 'is-active')}
+              onClick={() => onFilterChange('completed')}
+            >
+              <span>{t('inbox.mobile.pill.completed')}</span>
+              {completedList.length > 0 && <span className="mob-seg-n">{completedList.length}</span>}
+            </button>
           </div>
         )}
 
@@ -907,7 +988,42 @@ export function MobileInboxView({
 
       {batchBar}
 
-      {loading ? (
+      {isCompletedView ? (
+        completedLoading && completedList.length === 0 ? (
+          <div className="mob-skel-list" role="status" aria-label={t('inbox.live.loading')}>
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="mob-skel-card">
+                <Skeleton h={11} w="42%" />
+                <Skeleton h={15} w="88%" />
+                <Skeleton h={11} w="54%" />
+              </div>
+            ))}
+          </div>
+        ) : completedList.length === 0 ? (
+          completedEmptyState ?? (
+            <div className="mob-filter-empty">
+              <p>{t('inbox.completed.emptyTitle')}</p>
+            </div>
+          )
+        ) : (
+          <>
+            {style === 'compact' ? (
+              <div className="mob-a-group" data-testid="mob-completed-list">{completedList.map(renderCompactRow)}</div>
+            ) : style === 'cards' ? (
+              <div className="mob-b-list" role="list" data-testid="mob-completed-list" aria-label={t('inbox.live.filter.completed')}>
+                {completedList.map(renderLightCard)}
+              </div>
+            ) : style === 'project' ? (
+              <div className="mob-c-card" data-testid="mob-completed-list">
+                {completedList.map((it) => renderProjectRow(it, t('inbox.live.filter.completed'), completedList.map((x) => x.key)))}
+              </div>
+            ) : (
+              <div className="mob-d-feed-card" data-testid="mob-completed-list">{completedList.map(renderFocusRestRow)}</div>
+            )}
+            <p className="mob-waiting-hint" role="note">{t('inbox.completed.retentionHint')}</p>
+          </>
+        )
+      ) : loading ? (
         <div className="mob-skel-list" role="status" aria-label={t('inbox.live.loading')}>
           {[0, 1, 2, 3].map((i) => (
             <div key={i} className="mob-skel-card">

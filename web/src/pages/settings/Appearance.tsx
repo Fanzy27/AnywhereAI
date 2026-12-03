@@ -7,6 +7,7 @@ import { electronPet } from '../../lib/desktopPet'
 import {
   applyFontSize,
   applyMobileInboxStyle,
+  applyMobileLayoutStyle,
   applySidebarStyle,
   getPrefs,
   setPrefs,
@@ -14,7 +15,7 @@ import {
   type DesktopPetScale,
   type FontSize,
 } from './prefs'
-import { AccentSwatchPicker, MobileInboxStylePicker, SidebarStylePicker, ThemeModePicker } from './lookControls'
+import { AccentSwatchPicker, MobileInboxStylePicker, MobileLayoutStylePicker, SidebarStylePicker, ThemeModePicker } from './lookControls'
 import { Row } from './shared'
 
 export function Appearance() {
@@ -51,6 +52,13 @@ export function Appearance() {
             label={t('settings.look.sidebarStyle')}
             value={p.sidebarStyle}
             onChange={(v) => { applySidebarStyle(v); setPrefs({ sidebarStyle: v }, 'sidebarStyle') }}
+          />
+        </Row>
+        <Row label={t('settings.look.mobileLayoutStyle')} hint={t('settings.look.mobileLayoutStyle.hint')} savedId="mobileLayoutStyle">
+          <MobileLayoutStylePicker
+            label={t('settings.look.mobileLayoutStyle')}
+            value={p.mobileLayoutStyle}
+            onChange={(v) => { applyMobileLayoutStyle(v); setPrefs({ mobileLayoutStyle: v }, 'mobileLayoutStyle') }}
           />
         </Row>
         <Row label={t('settings.look.mobileInboxStyle')} hint={t('settings.look.mobileInboxStyle.hint')} savedId="mobileInboxStyle">

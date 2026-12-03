@@ -31,7 +31,7 @@ import {
 } from 'lucide-react'
 import { AiMark, Check, Copy, FileText, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
 import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
-import type { PageId } from '../../lib/router'
+import { useBreakpoint, type PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { PACKS, packFolders } from '../../lib/presets'
@@ -58,7 +58,7 @@ import { ServerSetupGuide } from './ServerSetupGuide'
 import { ModelApiForm } from './ModelConfiguration'
 import { QuickApiModal } from './QuickApiModal'
 import { SetupAgentModal } from './SetupAgentModal'
-import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
 import { electronPet } from '../../lib/desktopPet'
 import './settings.css'
 
@@ -105,8 +105,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const t = useT()
   const { toast, lang, setLang, theme, setTheme, accent, setAccent } = useStore()
   const p = usePrefs()
+  const bp = useBreakpoint()
   const bridge = window.aaSetup
   const desktop = Boolean(bridge)
+  const showMobileLayoutInSetup = !desktop || bp === 'phone'
 
   const setupSteps: SetupStepId[] = useMemo(
     () => (desktop ? ['ai', 'look', 'workspace'] : ['look', 'workspace']),
@@ -410,7 +412,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       setup: { ...cur.setup, version: 4, step: 1, mode, dailyEnabled, dailyTime },
     })
     toast(t('first.done'), { tone: 'ok' })
-    go('today')
+    go(bp === 'phone' && cur.mobileLayoutStyle === 'direct' ? 'chat' : 'today')
   })
 
   const proceedFromAi = () => act(async () => {
@@ -539,10 +541,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                 type="button"
                 className="mobile-util-pill"
                 onClick={() => setSheet('look')}
-                aria-label={t('mobileSetup.lookBtn')}
+                aria-label={t('mobileSetup.lookTitle')}
               >
                 <Palette size={15} strokeWidth={1.9} aria-hidden />
-                <span>{t('mobileSetup.lookBtn')}</span>
+                <span>{t('mobileSetup.look')}</span>
               </button>
               <button
                 type="button"
@@ -884,6 +886,25 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                           <AccentSwatchPicker label={t('settings.look.accent')} value={accent} onChange={setAccent} />
                         </div>
 
+                        {showMobileLayoutInSetup && (
+                          <>
+                            <div className="onb-look-divider" />
+                            <div className="stack gap-2">
+                              <div className="row between gap-2 wrap" style={{ alignItems: 'baseline' }}>
+                                <span className="onb-sec-label">{t('settings.look.mobileLayoutStyle')}</span>
+                                <span className="settings-hint">{t('mobileSetup.layoutSectionHint')}</span>
+                              </div>
+                              <MobileLayoutPreview value={p.mobileLayoutStyle} compact />
+                              <MobileLayoutStylePicker
+                                variant="segmented"
+                                label={t('settings.look.mobileLayoutStyle')}
+                                value={p.mobileLayoutStyle}
+                                onChange={(v) => setPrefs({ mobileLayoutStyle: v })}
+                              />
+                            </div>
+                          </>
+                        )}
+
                         <div className="onb-look-preview" aria-hidden>
                           <div className="onb-pv-bar">
                             <span className="onb-pv-dot" />
@@ -1149,7 +1170,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       )}
 
       {/* ================= OVERLAY: QUICK APPEARANCE & LANGUAGE ================= */}
-      <Overlay open={sheet === 'look'} onClose={() => setSheet(null)} title={t('mobileSetup.lookSheetTitle')} compact>
+      <Overlay open={sheet === 'look'} onClose={() => setSheet(null)} title={t('mobileSetup.lookTitle')} compact>
         <div className="mobile-sheet-stack">
           <div className="mobile-sheet-sec">
             <span className="mobile-sheet-label">{t('first.welcome.langLabel')}</span>
@@ -1170,6 +1191,16 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
             <span className="mobile-sheet-label">{t('settings.look.accent')}</span>
             <AccentSwatchPicker label={t('settings.look.accent')} value={accent} onChange={setAccent} />
           </div>
+          {showMobileLayoutInSetup && (
+            <div className="mobile-sheet-sec">
+              <span className="mobile-sheet-label">{t('settings.look.mobileLayoutStyle')}</span>
+              <MobileLayoutStylePicker
+                label={t('settings.look.mobileLayoutStyle')}
+                value={p.mobileLayoutStyle}
+                onChange={(v) => setPrefs({ mobileLayoutStyle: v })}
+              />
+            </div>
+          )}
           <Button variant="primary" size="lg" block onClick={() => setSheet(null)}>
             {t('common.done')}
           </Button>

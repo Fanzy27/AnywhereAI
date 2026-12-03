@@ -306,8 +306,10 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
     for (const item of batch) {
       batchIdSet.add(item.id)
       if (!localOnly && live) {
-        if (item.source === 'notification' && item.notificationId !== undefined) {
+        if (item.notificationId !== undefined) {
           notifIds.add(item.notificationId)
+        }
+        if (item.source === 'notification' && item.notificationId !== undefined) {
           if (item.notificationKind === 'acceptance_stale' && item.target.page === 'inbox' && item.target.param) {
             accIds.add(item.target.param)
           }
@@ -366,7 +368,7 @@ export function useReminderCenter(opts: { enabled?: boolean } = {}): ReminderCen
       return
     }
     if (live) {
-      if (unreadItems.some((x) => x.source === 'notification')) {
+      if (unreadItems.some((x) => x.source === 'notification' || x.notificationId !== undefined)) {
         void markAllUserNotificationsRead()
       }
       const accIds = new Set<string>()

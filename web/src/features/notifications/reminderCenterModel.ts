@@ -92,6 +92,28 @@ export type ViewedTarget =
   | { kind: 'session'; sessionId: string; isChief?: boolean; isBotSession?: boolean }
   | { kind: 'inbox'; entries: readonly ViewedInboxEntry[] }
   | { kind: 'doc'; docPath: string }
+  | { kind: 'today' }
+  | { kind: 'calendar' }
+
+function localYmd(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getFullYear())}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** True when a `todo` candidate is high-priority or due today / overdue (L1 urgent). */
+export function isUrgentTodoCandidate(
+  c: { kind: string; payload?: unknown },
+  now = Date.now(),
+): boolean {
+  if (c.kind !== 'todo') return false
+  const line = (c.payload && typeof c.payload === 'object' ? (c.payload as { line?: unknown }).line : undefined)
+  if (!line || typeof line !== 'object') return false
+  const prio = typeof (line as { prio?: unknown }).prio === 'string' ? String((line as { prio?: unknown }).prio).trim().toLowerCase() : ''
+  if (prio === 'high') return true
+  const due = typeof (line as { due?: unknown }).due === 'string' ? String((line as { due?: unknown }).due).trim() : ''
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(due)
+  return Boolean(m && m[1]! <= localYmd(now))
+}
 
 export function normalizeDocPathKey(raw: string | undefined | null): string {
   if (!raw) return ''
@@ -207,6 +229,9 @@ export function resolveNotificationTarget(n: Pick<UserNotification, 'id' | 'kind
   if (kind === 'acceptance_stale') return { page: 'inbox' }
   if (kind === 'reminder_due') return docTarget ?? sessionTarget ?? { page: 'today' }
   if (kind === 'calendar_soon') return docTarget ?? { page: 'calendar' }
+  if (kind === 'calendar_conflict') return { page: 'inbox' }
+  if (kind === 'project_escalation') return sessionTarget ?? { page: 'chat', param: 'se_chief' }
+  if (kind === 'watcher_failed') return sessionTarget ?? { page: 'settings', param: 'notifications' }
   if (kind === 'todo_due') return docTarget ?? { page: 'today' }
   if (kind === 'approval_waiting') return sessionTarget ?? { page: 'inbox' }
   if (kind === 'agent_stuck' || kind === 'task_failed' || kind === 'task_stall') {
@@ -315,6 +340,31 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
     })
   }
 
+  // Pre-index confirmation & calendar conflict notifications so each underlying item renders ONCE (zero duplicates)
+  // while still carrying `notificationId` so reading clears both the server `user_notifications` row and `reminder_reads`.
+  const confNotifByRef = new Map<string, UserNotification>()
+  const calConflictNotifByDoc = new Map<string, UserNotification>()
+  const mergedNotifIds = new Set<number>()
+  const confIdSet = new Set((extraction.confirmations ?? []).map((c) => c.id))
+  const calDocSet = new Set(calendarConflicts.map((c) => normalizeDocPathKey(c.docPath)).filter(Boolean))
+
+  for (const n of notifications) {
+    const kind = (n.kind ?? '').trim()
+    const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
+    if (kind === 'approval_waiting' && ref && confIdSet.has(ref) && !confNotifByRef.has(ref)) {
+      confNotifByRef.set(ref, n)
+      mergedNotifIds.add(n.id)
+      continue
+    }
+    if (kind === 'calendar_conflict' && ref.startsWith('doc:')) {
+      const norm = normalizeDocPathKey(ref.slice(4))
+      if (norm && calDocSet.has(norm) && !calConflictNotifByDoc.has(norm)) {
+        calConflictNotifByDoc.set(norm, n)
+        mergedNotifIds.add(n.id)
+      }
+    }
+  }
+
   // 2. Due server reminders captured by `useReminderAlerts`
   for (const r of triggeredReminders) {
     const id = `rem:${r.id}`
@@ -334,6 +384,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
 
   // 3. Durable server `user_notifications`
   for (const n of notifications) {
+    if (mergedNotifIds.has(n.id)) continue
     const id = `notif:${n.id}`
     const kind = (n.kind ?? '').trim()
     const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
@@ -454,6 +505,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
 
   for (const c of extraction.confirmations ?? []) {
     const id = `ext:conf:${c.id}`
+    const linked = confNotifByRef.get(c.id)
     const title = c.privacy === 'normal'
       ? (cleanText(c.sessionTitle, 160) || t('inbox.live.untitled'))
       : t('inbox.extract.confirm.privateTitle')
@@ -466,21 +518,25 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       body: actionLabel,
       createdAt: c.createdAt || 0,
       urgent: true,
-      read: readMap[id] !== undefined,
+      read: (linked?.readAt != null) || readMap[id] !== undefined,
       target: { page: 'inbox', param: c.id },
+      ...(linked ? { notificationId: linked.id, notificationKind: linked.kind, notificationRef: c.id } : {}),
       ...(c.sessionId ? { sessionId: c.sessionId } : {}),
     })
   }
 
-  for (const c of extraction.candidates.filter((x) => x.kind !== 'task')) {
+  // Only `todo` candidates enter notifications (high-prio / due-today = L1 urgent, normal = L2);
+  // `doc_patch` candidates stay silent L3 in Inbox and `task` candidates wait on Anywhere.
+  for (const c of extraction.candidates.filter((x) => x.kind === 'todo')) {
     const id = `ext:cand:${c.id}`
+    const urgent = isUrgentTodoCandidate(c)
     push({
       id,
       source: 'extraction',
       category: 'candidate',
       ...summaryFields(c.title, t('inbox.notify.ext.candidate'), c.evidence?.[0]?.quote),
       createdAt: c.createdAt || 0,
-      urgent: false,
+      urgent,
       read: readMap[id] !== undefined,
       target: { page: 'inbox', param: c.id },
     })
@@ -492,6 +548,7 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
     const title = cleanText(c.remote.title || c.local.title, 160) || t('inbox.sync.kind')
     const provider = c.connectionName || (providerLabel ? providerLabel(c.provider) : c.provider)
     const docPath = normalizeDocPathKey(c.docPath)
+    const linked = docPath ? calConflictNotifByDoc.get(docPath) : undefined
     push({
       id,
       source: 'calsync',
@@ -500,8 +557,9 @@ export function buildLiveReminderFeed(input: BuildLiveFeedInput): ReminderFeedIt
       body: t('inbox.notify.sync.body', { title, provider }),
       createdAt: c.createdAt || 0,
       urgent: true,
-      read: readMap[id] !== undefined,
+      read: (linked?.readAt != null) || readMap[id] !== undefined,
       target: { page: 'inbox', param: c.id },
+      ...(linked ? { notificationId: linked.id, notificationKind: linked.kind } : {}),
       ...(docPath ? { docPath } : {}),
       meta: provider,
     })
@@ -778,7 +836,108 @@ export function matchingUnreadForViewedTarget(
     return matched
   }
 
+  if (target.kind === 'today') {
+    for (const item of items) {
+      if (item.read) continue
+      if (
+        item.source === 'notification'
+        && (item.notificationKind === 'todo_due' || (item.notificationKind === 'reminder_due' && item.target.page === 'today'))
+      ) {
+        add(item)
+        continue
+      }
+      if (item.source === 'reminder' && item.target.page === 'today') {
+        add(item)
+      }
+    }
+    return matched
+  }
+
+  if (target.kind === 'calendar') {
+    for (const item of items) {
+      if (item.read) continue
+      if (item.source === 'notification' && (item.notificationKind === 'calendar_soon' || item.target.page === 'calendar')) {
+        add(item)
+      }
+    }
+    return matched
+  }
+
   return matched
+}
+
+/** True when an incoming server notification's target is currently focused in the foreground window (suppress OS toast). */
+export function isNotificationViewedByTargets(
+  n: Pick<UserNotification, 'id' | 'kind' | 'ref'>,
+  targets: readonly ViewedTarget[],
+): boolean {
+  if (targets.length === 0) return false
+  const kind = (n.kind ?? '').trim()
+  const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
+  const resolved = resolveNotificationTarget(n)
+  const docPath = resolved.page === 'docs' && resolved.param
+    ? normalizeDocPathKey(resolved.param)
+    : (ref.startsWith('doc:') && ref.length > 4 ? normalizeDocPathKey(ref.slice(4)) : '')
+  const sessionId = resolved.page === 'chat' && resolved.param
+    ? resolved.param
+    : (ref === 'se_chief' || ref.startsWith('ses_') ? ref : '')
+
+  for (const vt of targets) {
+    if (vt.kind === 'session') {
+      if (sessionId && (sessionId === vt.sessionId || (vt.isChief && sessionId === 'se_chief'))) return true
+    } else if (vt.kind === 'doc') {
+      if (docPath && normalizeDocPathKey(vt.docPath) === docPath) return true
+    } else if (vt.kind === 'today') {
+      if (kind === 'todo_due' || (kind === 'reminder_due' && resolved.page === 'today')) return true
+    } else if (vt.kind === 'calendar') {
+      if (kind === 'calendar_soon' || resolved.page === 'calendar') return true
+    } else if (vt.kind === 'inbox') {
+      for (const e of vt.entries) {
+        if (e.type === 'confirmation' && ref === e.id) return true
+        if (e.type === 'acceptance' && resolved.page === 'inbox' && resolved.param === e.id) return true
+        if (e.type === 'review' && e.notificationId === n.id) return true
+        if (e.type === 'pending' && kind === 'approval_waiting' && sessionId === e.sessionId) return true
+        if (e.type === 'calsync' && kind === 'calendar_conflict' && docPath && normalizeDocPathKey(e.docPath) === docPath) return true
+      }
+    }
+  }
+  return false
+}
+
+/** True when a pending `app_request` is currently focused in Chat or Inbox (suppress redundant OS toast). */
+export function isPendingItemViewedByTargets(
+  p: Pick<InboxPending, 'sessionId' | 'requestId'>,
+  targets: readonly ViewedTarget[],
+): boolean {
+  for (const vt of targets) {
+    if (vt.kind === 'session' && vt.sessionId === p.sessionId) return true
+    if (vt.kind === 'inbox' && vt.entries.some((e) => e.type === 'pending' && e.sessionId === p.sessionId && e.requestId === p.requestId)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** True when an extraction item (proposal / acceptance / blocker / todo candidate) is currently open in Inbox. */
+export function isExtractionItemViewedByTargets(
+  item: { key?: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; entityId?: string },
+  targets: readonly ViewedTarget[],
+): boolean {
+  const derivedId = item.entityId
+    ?? (item.key?.startsWith('ext:prop:') ? item.key.slice('ext:prop:'.length)
+      : item.key?.startsWith('ext:cand:') ? item.key.slice('ext:cand:'.length)
+      : item.key?.startsWith('ext:acc:') ? item.key.slice('ext:acc:'.length).split(':rep:')[0]
+      : undefined)
+  if (!derivedId) return false
+  for (const vt of targets) {
+    if (vt.kind !== 'inbox') continue
+    for (const e of vt.entries) {
+      if (item.kind === 'proposal' && e.type === 'proposal' && e.id === derivedId) return true
+      if (item.kind === 'candidate' && e.type === 'candidate' && e.id === derivedId) return true
+      if ((item.kind === 'acceptance' || item.kind === 'blocker' || item.kind === 'reply') && e.type === 'acceptance' && e.id === derivedId) return true
+    }
+  }
+  return false
 }
 
 export interface NotificationDismissSpec {
@@ -792,6 +951,7 @@ export function notificationDismissSpec(items: readonly ReminderFeedItem[]): Not
   const hashes = new Set<string>()
   for (const item of items) {
     keys.add(item.id)
+    if (item.notificationId !== undefined) keys.add(`notif:${item.notificationId}`)
     if (item.requestId) keys.add(`req:${item.requestId}`)
     if (item.acceptanceId) {
       keys.add(`acc:${item.acceptanceId}`)

@@ -22,6 +22,7 @@ import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
 import { useActivePage } from '../../lib/active'
+import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { EventDetail, EventForm, defaultSlot, findDocPath, type FormValues, type Provenance } from './parts'
 import { CalendarSyncDrawer } from './CalendarSyncDrawer'
 import './calendar.css'
@@ -37,6 +38,8 @@ export default function Page({ param, go }: PageProps) {
   const { events, inbox, agents, docs, toast, putEvent, putDocumentBody } = useStore()
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
+  const activelyViewingCal = useDocActiveViewing(onActive, phone)
+  useReportViewedTarget('calendar', activelyViewingCal ? { kind: 'calendar' } : null)
   const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
   const liveMode = useLiveMode()
   const calSync = useCalendarSync()

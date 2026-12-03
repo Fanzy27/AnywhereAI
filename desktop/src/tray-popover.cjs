@@ -605,7 +605,7 @@ function createTrayPopoverManager({
     })
     try {
       trayWin.setAlwaysOnTop(true, MAC ? 'pop-up-menu' : 'screen-saver')
-      if (MAC) trayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+      if (MAC) trayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     } catch { /* ignore */ }
     trayWin.webContents.on('will-navigate', (e) => e.preventDefault())
     trayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))

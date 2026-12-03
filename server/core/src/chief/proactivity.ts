@@ -165,6 +165,7 @@ const APPROVAL_QUIET_KINDS = new Set([
 const URGENT_QUIET_KINDS = new Set([
   'reminder_due',
   'calendar_soon',
+  'todo_candidate_urgent',
 ])
 
 export function parseTimeMinutes(hhmm: string): number {

@@ -8,6 +8,7 @@ export type Autonomy = 'ask' | 'auto' | 'notify'
 export type TierPick = 'read' | 'act' | 'control'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type SidebarStyle = 'cards' | 'rail'
+export type MobileLayoutStyle = 'direct' | 'roster'
 export type MobileInboxStyle = 'cards' | 'compact' | 'project' | 'focus'
 export type DocType = 'project' | 'daily' | 'person' | 'paper' | 'note' | 'skip'
 export type VoiceDownloadSource = 'auto' | 'huggingface' | 'hf-mirror'
@@ -47,6 +48,7 @@ export interface VoiceInputPrefs {
 
 export const ACCENT_IDS: readonly AccentId[] = ['ink', 'terracotta', 'sage', 'cobalt', 'iris']
 export const SIDEBAR_STYLES: readonly SidebarStyle[] = ['cards', 'rail']
+export const MOBILE_LAYOUT_STYLES: readonly MobileLayoutStyle[] = ['roster', 'direct']
 export const MOBILE_INBOX_STYLES: readonly MobileInboxStyle[] = ['cards', 'compact', 'project', 'focus']
 export const VOICE_DOWNLOAD_SOURCES: readonly VoiceDownloadSource[] = ['auto', 'huggingface', 'hf-mirror']
 export const VOICE_LANGUAGES: readonly VoiceLanguage[] = ['auto', 'zh', 'en', 'yue', 'ja', 'ko']
@@ -67,6 +69,8 @@ export interface Prefs {
   fontSize: FontSize
   /** Desktop chat sidebar visual presentation: soft project cards (default) or 1px threaded guide rail. */
   sidebarStyle: SidebarStyle
+  /** Mobile app primary navigation & keeper-chat style: chat-first direct switcher (Scheme A, default) or clean keeper roster (Scheme C). */
+  mobileLayoutStyle: MobileLayoutStyle
   /** Mobile inbox first-screen layout & detail presentation: light cards + sheet (default), compact stream, project-grouped, or focus rail. */
   mobileInboxStyle: MobileInboxStyle
   /** Persisted interface look (also mirrors to localStorage so Electron random loopback origins keep preferences). */
@@ -139,6 +143,7 @@ export const defaults: Prefs = {
   retention: 30,
   fontSize: 'md',
   sidebarStyle: 'cards',
+  mobileLayoutStyle: 'roster',
   mobileInboxStyle: 'cards',
   accent: 'ink',
   docLang: 'ui',
@@ -178,6 +183,7 @@ const load = (): Prefs => {
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
     if (!(ACCENT_IDS as readonly string[]).includes(p.accent)) p.accent = 'ink'
     if (!(SIDEBAR_STYLES as readonly string[]).includes(p.sidebarStyle)) p.sidebarStyle = 'cards'
+    if (!(MOBILE_LAYOUT_STYLES as readonly string[]).includes(p.mobileLayoutStyle)) p.mobileLayoutStyle = 'roster'
     if (!(MOBILE_INBOX_STYLES as readonly string[]).includes(p.mobileInboxStyle)) p.mobileInboxStyle = 'cards'
     if (typeof p.setup.dailyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(p.setup.dailyTime)) p.setup.dailyTime = '22:30'
     const rawVoice = (p.voiceInput && typeof p.voiceInput === 'object') ? p.voiceInput : {} as Partial<VoiceInputPrefs>
@@ -231,6 +237,10 @@ export const applyAccent = (accent: AccentId) => {
 export const applySidebarStyle = (style: SidebarStyle) => {
   if (typeof document === 'undefined') return
   document.documentElement.dataset.sidebarStyle = style
+}
+export const applyMobileLayoutStyle = (style: MobileLayoutStyle) => {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.mobileLayoutStyle = style
 }
 export const applyMobileInboxStyle = (style: MobileInboxStyle) => {
   if (typeof document === 'undefined') return

@@ -24,12 +24,13 @@ export type MobileCardIcon =
   | 'fileText'
   | 'alert'
 
-export type MobileInboxFilterId = 'all' | 'decisions' | 'acceptances' | 'proposals' | 'candidates'
+export type MobileInboxGroupId = 'decisions' | 'acceptances' | 'proposals' | 'candidates'
+export type MobileInboxFilterId = 'all' | MobileInboxGroupId | 'completed'
 export type MobileInboxGroupMode = 'project' | 'type' | 'time'
 
 export interface MobileInboxCardItem {
   key: string
-  group: Exclude<MobileInboxFilterId, 'all'>
+  group: MobileInboxGroupId | 'completed'
   blocking: boolean
   batchEligible: boolean
   kindLabel: string
@@ -58,6 +59,10 @@ export interface MobileInboxCardItem {
   waitingAgent?: boolean
   /** True when a waiting card timed out with no assistant reply and was re-activated once. */
   staleNoReply?: boolean
+  /** Historical completed item shown in the flat "已完成" tab. */
+  completed?: boolean
+  outcomeLabel?: string
+  outcomeTone?: 'ok' | 'rej' | 'muted'
 }
 
 export interface MobileInboxGroup {
@@ -215,9 +220,9 @@ export function groupMobileInboxByProject(
 
 export function groupMobileInboxByType(
   items: readonly MobileInboxCardItem[],
-  labels: Record<Exclude<MobileInboxFilterId, 'all'>, { name: string; owner: string }>,
+  labels: Record<MobileInboxGroupId, { name: string; owner: string }>,
 ): MobileInboxGroup[] {
-  const order: Exclude<MobileInboxFilterId, 'all'>[] = ['decisions', 'acceptances', 'proposals', 'candidates']
+  const order: MobileInboxGroupId[] = ['decisions', 'acceptances', 'proposals', 'candidates']
   const out: MobileInboxGroup[] = []
   for (const id of order) {
     const list = sortMobileInboxItems(items.filter((i) => i.group === id))

@@ -21,6 +21,8 @@ import { getHub, useLiveMode } from '../../lib/api/hub'
 import { computeSilentSources, useWeeklyDigest } from '../../lib/api/weeklyDigest'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
+import { useActivePage } from '../../lib/active'
+import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { NOW } from '../../lib/clock'
 import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
@@ -30,12 +32,15 @@ import { HomeCardView, useHomeCtx } from './Cards'
 // ---- main page --------------------------------------------------------------
 
 export default function Page({ go }: PageProps) {
+  const onActive = useActivePage()
   const s = useStore()
   const t = useT()
   const lang = useLang()
   const bp = useBreakpoint()
   const live = useLiveMode()
   const ctx = useHomeCtx(go)
+  const activelyViewingToday = useDocActiveViewing(onActive, bp === 'phone')
+  useReportViewedTarget('today', activelyViewingToday ? { kind: 'today' } : null)
 
   // No artificial loading state: the home layout is parsed synchronously from the document (or the packaged default),
   // so a kept-alive home paints in the same frame as the click.

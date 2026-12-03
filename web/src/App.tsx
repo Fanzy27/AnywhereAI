@@ -47,16 +47,33 @@ interface Slot { page: PageId; param?: string; key: number; visited: number }
 export function App() {
   const prefs = usePrefs()
   const t = useT()
+  const bp = useBreakpoint()
   const [setupPaused, setSetupPaused] = useState(false)
   const [route, go] = useRoute()
   const tick = useRef(0)
+  // Phone Scheme A ("direct"): bare root launch opens straight into keeper chat instead of Today.
+  const bareLaunchRef = useRef(typeof window !== 'undefined' && (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/'))
+  const appliedDirectLandingRef = useRef(false)
+  useEffect(() => {
+    if (appliedDirectLandingRef.current) return
+    if (!prefs.onboardingDone) return
+    if (bp !== 'phone' || prefs.mobileLayoutStyle !== 'direct') return
+    if (!bareLaunchRef.current || route.page !== 'today' || route.param) return
+    appliedDirectLandingRef.current = true
+    go('chat', undefined, { replace: true })
+  }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, go])
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, key: 0, visited: ++tick.current }])
   const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
   lastParamByPageRef.current[route.page] = route.param
 
   // Top-level navigation returns to the last active Chat route (e.g. `#/chat/<sessionId>`) instead of resetting to `#/chat`.
+  // Exception: in phone Scheme C ("roster"), tapping the Keepers tab always lands on the clean roster list root.
   const goNav = useCallback((target: PageId) => {
     if (target === 'chat') {
+      if (bp === 'phone' && prefs.mobileLayoutStyle === 'roster') {
+        go('chat')
+        return
+      }
       const remembered = lastParamByPageRef.current.chat
       if (remembered) {
         go('chat', remembered)
@@ -64,7 +81,7 @@ export function App() {
       }
     }
     go(target)
-  }, [go])
+  }, [go, bp, prefs.mobileLayoutStyle])
 
   // Handle `anywhereai://connect?url=...&code=...` deep links sent by Electron desktop shell (e.g. from external AI Agents or installer).
   useEffect(() => {

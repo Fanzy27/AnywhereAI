@@ -541,3 +541,77 @@ test('SSR: AcceptanceCard mobileNewestFirst surfaces latest files & replies abov
   assert.ok(deskHtml.indexOf('REPLY_OLDEST_1') < deskHtml.indexOf('REPLY_MIDDLE_2'), 'desktop: replies stay oldest-first')
   assert.ok(deskHtml.indexOf('REPLY_MIDDLE_2') < deskHtml.indexOf('REPLY_NEWEST_3'), 'desktop: replies stay oldest-first (2)')
 })
+
+test('SSR: MobileInboxView shows flat Completed tab even at Inbox Zero and renders outcome badges without sub-categories', async () => {
+  const mod = await loadInlineTsx<{ renderCompleted: () => string }>(`
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { I18nProvider } from './src/lib/i18n'
+    import { MobileInboxView } from './src/pages/inbox/MobileInboxView'
+
+    export function renderCompleted() {
+      return renderToStaticMarkup(
+        <I18nProvider lang="zh">
+          <MobileInboxView
+            style="cards"
+            items={[]}
+            completedItems={[
+              {
+                key: 'done:acceptance:a1',
+                group: 'completed',
+                completed: true,
+                blocking: false,
+                batchEligible: false,
+                kindLabel: '交付验收',
+                shortTag: '验收',
+                tone: 'ok',
+                icon: 'checkCircle',
+                title: '支付模块重构验收',
+                ownerName: 'Alpha 管家',
+                sourceDisplay: 'Alpha 管家',
+                time: '1 小时前',
+                sortTs: 2000,
+                outcomeLabel: '已通过',
+                outcomeTone: 'ok',
+              },
+              {
+                key: 'done:proposal:p1',
+                group: 'completed',
+                completed: true,
+                blocking: false,
+                batchEligible: false,
+                kindLabel: '任务提案',
+                shortTag: '提案',
+                tone: 'terra',
+                icon: 'zap',
+                title: '清理旧分支提案',
+                sourceDisplay: '',
+                time: '2 小时前',
+                sortTs: 1000,
+                outcomeLabel: '已拒绝',
+                outcomeTone: 'rej',
+              },
+            ]}
+            filter="completed"
+            onFilterChange={() => {}}
+            totalCount={0}
+            emptyState={<div>INBOX_ZERO</div>}
+            renderDetail={() => null}
+            openKey={null}
+            onOpenKeyChange={() => {}}
+            onActive
+          />
+        </I18nProvider>
+      )
+    }
+  `)
+
+  const html = mod.renderCompleted()
+  assert.match(html, /已完成/)
+  assert.match(html, /data-testid="mob-completed-list"/)
+  assert.match(html, /支付模块重构验收/)
+  assert.match(html, /已通过/)
+  assert.match(html, /清理旧分支提案/)
+  assert.match(html, /已拒绝/)
+  assert.ok(html.indexOf('支付模块重构验收') < html.indexOf('清理旧分支提案'), 'newest completed item first')
+  assert.doesNotMatch(html, /INBOX_ZERO/, 'completed tab renders completed items even when pending count is 0')
+})

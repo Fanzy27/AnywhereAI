@@ -22,10 +22,12 @@ import { loadPolicy, savePolicy } from './policy.ts'
 import type { SourceRow } from '../sources/types.ts'
 import {
   listProposals,
+  listCompletedProposals,
   getProposalRow,
   proposalView,
   decideProposal,
   listAcceptances,
+  listCompletedAcceptances,
   getAcceptanceView,
   decideAcceptance,
   markAcceptanceRead,
@@ -36,7 +38,7 @@ import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
 import { inboxBus } from './inbox-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
 import { buildAutonomySummary } from './autonomy.ts'
-import { listSessionConfirmations } from '../chief/confirmations.ts'
+import { listCompletedSessionConfirmations, listSessionConfirmations } from '../chief/confirmations.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { CandidateDraft } from '@anywhereai/protocol'
@@ -495,6 +497,48 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
     const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
     return { candidates, proposals, acceptances, confirmations, calendarConflicts }
+  })
+
+  // ── completed archive for the inbox page (acceptances + agent-initiated approvals only) ───────────────
+  app.get('/api/v1/inbox/completed', async (req) => {
+    await client(req)
+    const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query ?? {})
+    const [acceptances, proposals, confirmations] = await Promise.all([
+      listCompletedAcceptances(hub.db, q.limit),
+      listCompletedProposals(hub.db, q.limit),
+      listCompletedSessionConfirmations(hub.db, q.limit),
+    ])
+    type CompletedEntry =
+      | { kind: 'acceptance'; id: string; decidedAt: number; createdAt: number; acceptance: (typeof acceptances)[number] }
+      | { kind: 'proposal'; id: string; decidedAt: number; createdAt: number; proposal: (typeof proposals)[number] }
+      | { kind: 'confirmation'; id: string; decidedAt: number; createdAt: number; confirmation: (typeof confirmations)[number] }
+    const merged: CompletedEntry[] = [
+      ...acceptances.map((acceptance): CompletedEntry => ({
+        kind: 'acceptance',
+        id: acceptance.id,
+        decidedAt: acceptance.decidedAt ?? acceptance.updatedAt ?? acceptance.createdAt,
+        createdAt: acceptance.createdAt,
+        acceptance,
+      })),
+      ...proposals.map((proposal): CompletedEntry => ({
+        kind: 'proposal',
+        id: proposal.id,
+        decidedAt: proposal.updatedAt || proposal.createdAt,
+        createdAt: proposal.createdAt,
+        proposal,
+      })),
+      ...confirmations.map((confirmation): CompletedEntry => ({
+        kind: 'confirmation',
+        id: confirmation.id,
+        decidedAt: confirmation.decidedAt ?? confirmation.createdAt,
+        createdAt: confirmation.createdAt,
+        confirmation,
+      })),
+    ]
+    merged.sort((a, b) => (b.decidedAt - a.decidedAt) || (b.createdAt - a.createdAt) || b.id.localeCompare(a.id))
+    return {
+      items: merged.slice(0, q.limit).map(({ createdAt: _createdAt, ...rest }) => rest),
+    }
   })
 
   // ── autonomy summary (calibration + per-source policy + agent×device permission matrix) ───────────────

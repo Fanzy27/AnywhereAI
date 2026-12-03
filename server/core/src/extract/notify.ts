@@ -7,9 +7,76 @@
 import type { Candidate, CandidateKind, PolicyLevel, TaskUrgency } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { ChiefEvents } from '../chief/events.ts'
+import type { PushService } from '../push/service.ts'
 
 /** High-precision production emergency detector used as a fallback when Monitor omits `urgency="critical"`. */
 const EMERGENCY_RE = /\b(sev-?1|p0|production\s+down|outage|security\s+breach)\b|生产故障|核心故障|线上故障|安全入侵/i
+
+/** Format a local `YYYY-MM-DD` date string without external deps. */
+function localYmd(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${String(y)}-${m}-${day}`
+}
+
+/**
+ * True when an extracted `todo` candidate is high-priority or due today / overdue (L1 urgent push),
+ * so urgent todos penetrate quiet hours while normal todos stay L2 quiet-respecting.
+ */
+export function isUrgentTodoCandidate(
+  candidate: Pick<Candidate, 'kind' | 'title' | 'payload'>,
+  now = Date.now(),
+): boolean {
+  if (candidate.kind !== 'todo') return false
+  const payload = (candidate.payload ?? {}) as { line?: { prio?: unknown; due?: unknown; text?: unknown } }
+  const line = payload.line
+  const prio = typeof line?.prio === 'string' ? line.prio.trim().toLowerCase() : ''
+  if (prio === 'high') return true
+  const due = typeof line?.due === 'string' ? line.due.trim() : ''
+  const dateMatch = /^(\d{4}-\d{2}-\d{2})/.exec(due)
+  if (dateMatch && dateMatch[1]! <= localYmd(now)) return true
+  const text = `${candidate.title}\n${typeof line?.text === 'string' ? line.text : ''}`
+  return EMERGENCY_RE.test(text)
+}
+
+/**
+ * Push a pending `todo` candidate (L1 for urgent/high/due-today, L2 for regular).
+ * `doc_patch` candidates are intentionally silent (L3 inbox-only) and ignored here.
+ */
+export function dispatchTodoCandidatePush(
+  push: PushService | undefined,
+  candidate: Pick<Candidate, 'id' | 'kind' | 'title' | 'payload' | 'evidence'>,
+  sourceName?: string,
+  now = Date.now(),
+): void {
+  if (!push || candidate.kind !== 'todo') return
+  const payload = (candidate.payload ?? {}) as { line?: { text?: unknown; due?: unknown; prio?: unknown }; why?: unknown }
+  const urgent = isUrgentTodoCandidate(candidate, now)
+  const lineText = typeof payload.line?.text === 'string' && payload.line.text.trim() !== ''
+    ? payload.line.text.trim()
+    : candidate.title.trim()
+  const due = typeof payload.line?.due === 'string' && payload.line.due.trim() !== '' ? `截止 ${payload.line.due.trim()}` : ''
+  const src = sourceName?.trim() ? `来源：${sourceName.trim()}` : ''
+  const quote = candidate.evidence?.[0]?.quote?.trim() ?? ''
+  const body = [src, due, quote || (typeof payload.why === 'string' ? payload.why.trim() : '')].filter(Boolean).join(' · ') || lineText
+  push.dispatchAsync({
+    payload: {
+      title: `${urgent ? '紧急待办建议' : '待办建议'}：${lineText}`.slice(0, 120),
+      body: body.slice(0, 220),
+      kind: urgent ? 'waiting_user' : 'reminder_due',
+      tag: `cand:${candidate.id}`,
+      url: `#/inbox/${candidate.id}`,
+      priority: urgent ? 90 : 72,
+      ts: now,
+    },
+    sourceKind: urgent ? 'todo_candidate_urgent' : 'todo_candidate',
+    dedupeKey: `push:cand:${candidate.id}`,
+    urgency: urgent ? 'high' : 'normal',
+    ...(urgent ? { bypassQuiet: true } : {}),
+  })
+}
 
 function resolveTaskUrgency(candidate: Candidate, payload: { goal?: unknown; urgency?: unknown }): TaskUrgency {
   const raw = typeof payload.urgency === 'string' ? payload.urgency.trim().toLowerCase() : ''

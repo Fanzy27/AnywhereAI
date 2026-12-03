@@ -22,7 +22,7 @@ import { buildInventory, createProposal, dispatchProposal, decideProposal, decid
 import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
-import { emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
+import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
 
 export const MONITOR_BOT_NAME = '监控员'
 export const MONITOR_BOT_TOOLS = [
@@ -586,6 +586,9 @@ export class ExtractionWorker {
           autoApplied++
           continue
         }
+      }
+      if (row.kind === 'todo') {
+        dispatchTodoCandidatePush(this.d.hub.push, c, sourceRow.name, this.now())
       }
       if (row.kind === 'doc_patch') {
         pendingPatches.push({

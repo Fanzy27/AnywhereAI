@@ -1,0 +1,731 @@
+/**
+ * Keeper-centric mobile chat surfaces:
+ *  - Scheme A ("direct", default): PhoneDirectHeader (top horizontal keeper switcher pills + quiet live worker pulse)
+ *  - Scheme C ("roster"): PhoneKeeperRoster (clean pinned Chief + Project Keepers list + collapsed background terminals)
+ *  - Shared sheets: PhoneKeeperProfileSheet (background runs, project doc, low-frequency model options, layout switch)
+ *                   & PhoneWorkerPeekSheet (background CLI executions & device terminals).
+ */
+import { memo, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, Cpu, FileText, Files, Folder, FolderPlus, Loader2, Palette, SlidersHorizontal, Zap } from 'lucide-react'
+import { Bot, Ellipsis, Plus, Search, Server, Terminal, X } from '../../ui/icons'
+import type { Agent, ProjectView } from '../../data/types'
+import { useLang, useT } from '../../lib/i18n'
+import { relTime } from '../../lib/format'
+import { BotAvatar, BrandIcon, Button, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent } from '../../ui'
+import type { PhoneKeeperItem, PhoneKeepersModel, PhoneWorkerItem } from '../../features/chat/phoneKeepers'
+import { agentTone } from './PhoneChat'
+
+function KeeperGlyph({ agent, size }: { agent?: Agent; size: number }) {
+  if (isQuietCatAgent(agent) || !agent) {
+    return <BotAvatar agent={agent ?? { kind: 'super', name: 'Anywhere' }} size={size} />
+  }
+  const brand = brandOfAgent(agent)
+  if (brand) return <BrandIcon brand={brand} variant="mono" size={size} />
+  const Icon = agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
+  return <Icon size={Math.round(size * 0.85)} strokeWidth={1.9} aria-hidden />
+}
+
+/* ============================================================================
+ * Scheme A ("direct"): Top Horizontal Keeper Switcher + Quiet Live Worker Pulse
+ * ============================================================================ */
+export const PhoneDirectHeader = memo(function PhoneDirectHeader({
+  keepers,
+  activeKeeper,
+  pulseWorker,
+  openFilesCount = 0,
+  onOpenFiles,
+  onSelectKeeper,
+  onPrefetchKeeper,
+  onOpenProfile,
+  onOpenWorkers,
+}: {
+  keepers: readonly PhoneKeeperItem[]
+  activeKeeper?: PhoneKeeperItem
+  pulseWorker?: PhoneWorkerItem
+  openFilesCount?: number
+  onOpenFiles?: () => void
+  onSelectKeeper: (keeper: PhoneKeeperItem) => void
+  onPrefetchKeeper?: (keeper: PhoneKeeperItem) => void
+  onOpenProfile: () => void
+  onOpenWorkers: () => void
+}) {
+  const t = useT()
+  return (
+    <header className="ph-direct-head" data-testid="phone-direct-header">
+      <div className="ph-direct-row">
+        <div className="ph-direct-rail" role="tablist" aria-label={t('chat.ph.switcherLabel')}>
+          {keepers.map((k) => {
+            const active = activeKeeper?.id === k.id
+            const showDot = k.waiting || k.running || k.unread
+            return (
+              <button
+                key={k.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-keeper-pill={k.id}
+                className={cx('ph-direct-pill', active && 'is-active', k.running && 'is-running', k.waiting && 'is-waiting')}
+                onPointerDown={() => onPrefetchKeeper?.(k)}
+                onClick={() => onSelectKeeper(k)}
+              >
+                <span className={cx('ph-direct-pill-av', agentTone(k.agent))}>
+                  <KeeperGlyph agent={k.agent} size={16} />
+                </span>
+                <span className="ph-direct-pill-name">{k.shortName}</span>
+                {showDot && (
+                  <span
+                    className={cx('ph-direct-pill-dot', k.waiting ? 'is-waiting' : k.running ? 'is-running' : 'is-unread')}
+                    aria-hidden
+                  />
+                )}
+              </button>
+            )
+          })}
+        </div>
+        <div className="ph-direct-end">
+          {openFilesCount > 0 && onOpenFiles && (
+            <button
+              type="button"
+              className="ph-icon-btn ph-files-btn"
+              data-testid="phone-open-files"
+              aria-label={t('insp.files.list')}
+              onClick={onOpenFiles}
+            >
+              <Files size={19} strokeWidth={1.85} aria-hidden />
+              <span className="ph-files-badge" aria-hidden>{openFilesCount > 99 ? '99+' : openFilesCount}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ph-icon-btn ph-direct-more"
+            data-testid="phone-keeper-profile-btn"
+            aria-label={t('chat.ph.keeperCardTitle')}
+            onClick={onOpenProfile}
+          >
+            <Ellipsis size={22} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {pulseWorker && (
+        <button
+          type="button"
+          className={cx('ph-worker-pulse', pulseWorker.waiting && 'is-waiting')}
+          data-testid="phone-worker-pulse"
+          onClick={onOpenWorkers}
+        >
+          <span className="ph-worker-pulse-left">
+            {pulseWorker.waiting ? (
+              <span className="ph-dot-terra" aria-hidden />
+            ) : (
+              <Zap size={13} strokeWidth={2.2} className="ph-worker-pulse-ic" aria-hidden />
+            )}
+            <span className="ph-worker-pulse-copy clamp-1">
+              {pulseWorker.agentShortName && <b>{pulseWorker.agentShortName}</b>}
+              {pulseWorker.agentShortName ? ' · ' : ''}
+              {pulseWorker.title}
+            </span>
+          </span>
+          <span className="ph-worker-pulse-cta">
+            {t('chat.ph.workerPulsePeek')}
+            <ChevronRight size={13} strokeWidth={2.2} aria-hidden />
+          </span>
+        </button>
+      )}
+    </header>
+  )
+})
+
+/* ============================================================================
+ * Scheme C ("roster"): Clean WeChat-Style Permanent Keepers List
+ * ============================================================================ */
+export const PhoneKeeperRoster = memo(function PhoneKeeperRoster({
+  model,
+  query,
+  onQueryChange,
+  loading,
+  liveOn,
+  online = true,
+  sessionsError,
+  onRetrySessions,
+  onSelectKeeper,
+  onPrefetchKeeper,
+  onPickWorkerSession,
+  onPrefetchSession,
+  onPickPlainProject,
+  onPickDeviceAgent,
+  onAddBot,
+  onCreateProject,
+  onConnectDevices,
+  onConnectServer,
+}: {
+  model: PhoneKeepersModel
+  query: string
+  onQueryChange: (q: string) => void
+  loading?: boolean
+  liveOn?: boolean
+  online?: boolean
+  sessionsError?: string | null
+  onRetrySessions?: () => void
+  onSelectKeeper: (keeper: PhoneKeeperItem) => void
+  onPrefetchKeeper?: (keeper: PhoneKeeperItem) => void
+  onPickWorkerSession: (sessionId: string) => void
+  onPrefetchSession?: (sessionId: string) => void
+  onPickPlainProject?: (projectId: string) => void
+  onPickDeviceAgent: (agent: Agent) => void
+  onAddBot: () => void
+  onCreateProject?: () => void
+  onConnectDevices?: () => void
+  onConnectServer?: () => void
+}) {
+  const t = useT()
+  const lang = useLang()
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [workersExpanded, setWorkersExpanded] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  const hasQuery = query.trim().length > 0
+  const showWorkersBody = workersExpanded || (hasQuery && (model.allWorkers.length > 0 || model.plainProjects.length > 0))
+  const activeWorkerCount = model.activeWorkers.length
+  const totalBackstageCount = model.allWorkers.length + model.plainProjects.length
+
+  const subtitleOf = (k: PhoneKeeperItem): string => {
+    const statusPrefix = k.waiting
+      ? t('chat.s.waiting')
+      : k.runningWorkerCount > 0
+        ? t('chat.ph.keeperWorkersRunning', { n: k.runningWorkerCount })
+        : k.running
+          ? t('chat.s.running')
+          : ''
+    const base = k.preview.trim()
+      || (k.kind === 'chief'
+        ? t('chat.ph.chiefRole')
+        : k.kind === 'project' && k.deviceLabel
+          ? t('chat.ph.projectKeeperRole', { device: k.deviceLabel })
+          : t('chat.ph.botRole'))
+    return statusPrefix ? `${statusPrefix} · ${base}` : base
+  }
+
+  return (
+    <nav className="ph-chat-list ph-keeper-roster" aria-label={t('chat.ph.keepersTitle')} data-testid="phone-keeper-roster">
+      <div className="ph-list-head ph-roster-head">
+        <div className="ph-roster-head-copy">
+          <span className="ph-roster-eyebrow">{t('chat.ph.keepersSub')}</span>
+          <h1 className="phone-large-title">{t('chat.ph.keepersTitle')}</h1>
+        </div>
+        <div className="ph-list-head-acts">
+          <button
+            type="button"
+            className={cx('ph-icon-btn ph-list-search-btn', (searchOpen || hasQuery) && 'is-active')}
+            aria-label={t('chat.ph.keepersSearchPh')}
+            aria-expanded={searchOpen || hasQuery}
+            onClick={() => {
+              if (searchOpen || hasQuery) {
+                onQueryChange('')
+                setSearchOpen(false)
+              } else {
+                setSearchOpen(true)
+                requestAnimationFrame(() => searchRef.current?.focus())
+              }
+            }}
+          >
+            <Search size={19} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
+      </div>
+
+      {(searchOpen || hasQuery) && (
+        <label className="ph-search">
+          <Search size={16} strokeWidth={2} aria-hidden />
+          <input
+            ref={searchRef}
+            type="search"
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            placeholder={t('chat.ph.keepersSearchPh')}
+            aria-label={t('chat.ph.keepersSearchPh')}
+            enterKeyHint="search"
+          />
+          <button
+            type="button"
+            className="ph-search-clear"
+            aria-label={t('common.close')}
+            onClick={() => { onQueryChange(''); setSearchOpen(false) }}
+          >
+            <X size={14} strokeWidth={2.4} />
+          </button>
+        </label>
+      )}
+
+      {(sessionsError || (liveOn && !online)) && (
+        <div className="ph-list-conn" role="status" aria-live="polite">
+          <span className="ph-list-conn-copy">
+            <span className="ph-status-dot" />
+            <span>{sessionsError || t('live.conn.offline.hint')}</span>
+          </span>
+          {onRetrySessions && (
+            <Button size="sm" variant="ghost" onClick={onRetrySessions}>{t('live.conn.retry')}</Button>
+          )}
+        </div>
+      )}
+
+      {loading && model.keepers.length === 0 && (
+        <div className="ph-proj-skel" role="status" aria-label={t('common.loading')}>
+          <Skeleton h={68} />
+          <Skeleton h={56} />
+          <Skeleton h={56} />
+        </div>
+      )}
+
+      {/* Pinned Chief Hero Card */}
+      {model.chief && (
+        <button
+          type="button"
+          className={cx('ph-roster-chief', model.chief.running && 'is-running', model.chief.waiting && 'is-waiting')}
+          data-roster-keeper={model.chief.id}
+          onPointerDown={() => onPrefetchKeeper?.(model.chief!)}
+          onClick={() => onSelectKeeper(model.chief!)}
+        >
+          <span className={cx('ph-roster-av is-chief', agentTone(model.chief.agent), model.chief.running && 'is-running')}>
+            <KeeperGlyph agent={model.chief.agent} size={26} />
+            <span className={cx('ph-presence', model.chief.offline ? 'is-off' : model.chief.waiting ? 'is-busy' : model.chief.running ? 'is-running' : 'is-on')} />
+          </span>
+          <span className="ph-roster-copy">
+            <span className="ph-roster-l1">
+              <b className={cx(model.chief.unread && 'is-unread')}>{model.chief.name}</b>
+              {model.chief.lastAt && (
+                <time dateTime={model.chief.lastAt}>{relTime(model.chief.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+              )}
+              {model.chief.unread && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+            </span>
+            <span className="ph-roster-l2 clamp-1">{subtitleOf(model.chief)}</span>
+          </span>
+        </button>
+      )}
+
+      {/* Clean Grouped Project & Personal Keepers */}
+      {model.secondaryKeepers.length > 0 && (
+        <>
+          <div className="ph-section-h ph-roster-sec">
+            <span>{t('chat.ph.keepersGroup')} ({model.secondaryKeepers.length})</span>
+          </div>
+          <ul className="ph-sessions ph-roster-list" aria-label={t('chat.ph.keepersGroup')}>
+            {model.secondaryKeepers.map((k) => (
+              <li key={k.id}>
+                <button
+                  type="button"
+                  className={cx('ph-roster-row', k.running && 'is-running', k.waiting && 'is-waiting')}
+                  data-roster-keeper={k.id}
+                  onPointerDown={() => onPrefetchKeeper?.(k)}
+                  onClick={() => onSelectKeeper(k)}
+                >
+                  <span className={cx('ph-roster-av', agentTone(k.agent), k.running && 'is-running')}>
+                    <KeeperGlyph agent={k.agent} size={22} />
+                    {k.pendingCount > 0 && (
+                      <span className="ph-proj-badge" aria-label={t('projects.today.pendingBadge', { n: k.pendingCount })}>
+                        {k.pendingCount > 9 ? '9+' : k.pendingCount}
+                      </span>
+                    )}
+                    <span className={cx('ph-presence', k.offline ? 'is-off' : k.waiting ? 'is-busy' : k.running ? 'is-running' : 'is-on')} />
+                  </span>
+                  <span className="ph-roster-copy">
+                    <span className="ph-roster-l1">
+                      <b className={cx(k.unread && 'is-unread')}>{k.name}</b>
+                      {k.waiting ? (
+                        <span className="ph-live-pill is-waiting"><span className="ph-dot-terra" aria-hidden />{t('chat.s.waiting')}</span>
+                      ) : k.running ? (
+                        <span className="ph-live-pill is-running"><Loader2 size={10} className="ph-spin-ok" aria-hidden />{t('chat.s.running')}</span>
+                      ) : null}
+                      {k.lastAt && (
+                        <time dateTime={k.lastAt}>{relTime(k.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                      )}
+                      {k.unread && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+                    </span>
+                    <span className={cx('ph-roster-l2 clamp-1', (k.running || k.waiting) && 'is-active')}>
+                      {subtitleOf(k)}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      {/* Empty state when no keepers exist at all */}
+      {!loading && model.keepers.length === 0 && (
+        <div className="ph-none">
+          {hasQuery ? t('chat.ph.noMatch') : (
+            <div className="stack gap-2" style={{ alignItems: 'center' }}>
+              <strong style={{ color: 'var(--text)' }}>{t('chat.ph.directEmptyTitle')}</strong>
+              <span className="settings-hint">{t('chat.ph.directEmptyBody')}</span>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  if (liveOn) { onConnectDevices ? onConnectDevices() : (window.location.hash = '#/settings/devices') }
+                  else { onConnectServer ? onConnectServer() : (window.location.hash = '#/settings/server') }
+                }}
+              >
+                {t(liveOn ? 'live.chat.empty.connectDevice' : 'live.chat.empty.connectServer')}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsed Backstage: Background Runs, Plain Projects & Device Terminals */}
+      <div className="ph-roster-backstage">
+        <button
+          type="button"
+          className="ph-roster-backstage-toggle"
+          data-testid="phone-roster-backstage-toggle"
+          aria-expanded={showWorkersBody}
+          onClick={() => setWorkersExpanded((v) => !v)}
+        >
+          <span className="ph-roster-backstage-left">
+            <Terminal size={15} strokeWidth={1.9} aria-hidden />
+            <span>{t('chat.ph.workerDrawerTitle')}</span>
+            {activeWorkerCount > 0 ? (
+              <span className="ph-live-pill is-running">{t('chat.ph.workerDrawerRunning', { n: activeWorkerCount })}</span>
+            ) : totalBackstageCount > 0 ? (
+              <span className="ph-roster-backstage-count">{t('chat.ph.workerDrawerCount', { n: totalBackstageCount })}</span>
+            ) : null}
+          </span>
+          <ChevronDown size={16} className={cx('ph-roster-backstage-chev', showWorkersBody && 'is-open')} aria-hidden />
+        </button>
+
+        {showWorkersBody && (
+          <div className="ph-roster-backstage-body" data-testid="phone-roster-backstage-body">
+            {model.allWorkers.length > 0 && (
+              <ul className="ph-sessions ph-roster-workers-list">
+                {model.allWorkers.slice(0, 12).map((w) => (
+                  <li key={w.session.id}>
+                    <button
+                      type="button"
+                      className="ph-session"
+                      data-worker-session={w.session.id}
+                      onPointerDown={() => onPrefetchSession?.(w.session.id)}
+                      onClick={() => onPickWorkerSession(w.session.id)}
+                    >
+                      <span className={cx('ph-session-icon', agentTone(w.agent), w.running && 'is-running')}>
+                        <KeeperGlyph agent={w.agent} size={15} />
+                      </span>
+                      <span className="ph-session-copy">
+                        <span className="ph-session-l1">
+                          <b>{w.title}</b>
+                          {w.waiting ? (
+                            <span className="ph-live-pill is-waiting">{t('chat.s.waiting')}</span>
+                          ) : w.running ? (
+                            <span className="ph-live-pill is-running">{t('chat.s.running')}</span>
+                          ) : w.monitoring ? (
+                            <span className="ph-live-pill is-monitoring">{t('chat.s.monitoring')}</span>
+                          ) : null}
+                          <time dateTime={w.session.lastAt}>{relTime(w.session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                        </span>
+                        <span className="ph-session-meta">
+                          {[w.agentShortName, w.project?.name || w.deviceLabel].filter(Boolean).join(' · ')}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {model.plainProjects.length > 0 && onPickPlainProject && (
+              <>
+                <div className="ph-section-h">{t('chat.ph.workerPlainProjects')}</div>
+                <ul className="ph-sessions">
+                  {model.plainProjects.map((p) => (
+                    <li key={p.id}>
+                      <button type="button" className="ph-session" onClick={() => onPickPlainProject(p.id)}>
+                        <span className="ph-session-icon tone-slate"><Folder size={15} strokeWidth={1.85} aria-hidden /></span>
+                        <span className="ph-session-copy">
+                          <span className="ph-session-l1"><b>{p.name}</b></span>
+                          <span className="ph-session-meta">{p.deviceName || p.rootPath}</span>
+                        </span>
+                        <ChevronRight size={15} className="ph-chev" aria-hidden />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            {model.deviceAgents.length > 0 && (
+              <>
+                <div className="ph-section-h">{t('chat.ph.workerDeviceAgents')}</div>
+                <div className="ph-roster-dev-chips">
+                  {model.deviceAgents.map((a) => (
+                    <button key={a.id} type="button" className="ph-roster-dev-chip" onClick={() => onPickDeviceAgent(a)}>
+                      <KeeperGlyph agent={a} size={14} />
+                      <span>{a.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <div className="ph-roster-backstage-acts">
+              <Button size="sm" variant="secondary" onClick={onAddBot}>
+                <Plus size={14} aria-hidden /> {t('chat.bot.add')}
+              </Button>
+              {onCreateProject && (
+                <Button size="sm" variant="secondary" onClick={onCreateProject}>
+                  <FolderPlus size={14} aria-hidden /> {t('projects.sidebar.create')}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </nav>
+  )
+})
+
+/* ============================================================================
+ * Shared Bottom Sheet: Keeper Profile Card (replaces IDE clutter in composer/bar)
+ * ============================================================================ */
+export function PhoneKeeperProfileSheet({
+  open,
+  onClose,
+  keeper,
+  allWorkersCount,
+  activeWorkersCount,
+  onOpenWorkers,
+  onOpenDoc,
+  onEditProject,
+  onOpenModelOptions,
+  onAddBot,
+  onCreateProject,
+  onOpenAppearance,
+}: {
+  open: boolean
+  onClose: () => void
+  keeper?: PhoneKeeperItem
+  allWorkersCount: number
+  activeWorkersCount: number
+  onOpenWorkers: () => void
+  onOpenDoc?: (path: string) => void
+  onEditProject?: (project: ProjectView) => void
+  onOpenModelOptions?: () => void
+  onAddBot?: () => void
+  onCreateProject?: () => void
+  onOpenAppearance?: () => void
+}) {
+  const t = useT()
+  if (!keeper) return null
+  const roleLine = keeper.kind === 'chief'
+    ? t('chat.ph.chiefRole')
+    : keeper.kind === 'project' && keeper.deviceLabel
+      ? t('chat.ph.projectKeeperRole', { device: keeper.deviceLabel })
+      : t('chat.ph.botRole')
+  const workerSummary = keeper.runningWorkerCount > 0
+    ? t('chat.ph.keeperWorkersRunning', { n: keeper.runningWorkerCount })
+    : activeWorkersCount > 0 && keeper.kind === 'chief'
+      ? t('chat.ph.keeperWorkersRunning', { n: activeWorkersCount })
+      : allWorkersCount > 0
+        ? t('chat.ph.workerDrawerCount', { n: allWorkersCount })
+        : t('chat.ph.keeperWorkersEmpty')
+
+  return (
+    <Overlay open={open} onClose={onClose} title={t('chat.ph.keeperCardTitle')}>
+      <div className="ph-profile-sheet">
+        <div className="ph-profile-hero">
+          <span className={cx('ph-roster-av is-chief', agentTone(keeper.agent))}>
+            <KeeperGlyph agent={keeper.agent} size={26} />
+          </span>
+          <div className="ph-profile-hero-copy">
+            <strong>{keeper.name}</strong>
+            <span>{roleLine}</span>
+          </div>
+        </div>
+
+        <ul className="ph-group has-tiles">
+          <li>
+            <button type="button" className="ph-row" onClick={() => { onClose(); onOpenWorkers() }}>
+              <span className="ph-tile t-green" aria-hidden><Terminal strokeWidth={2} /></span>
+              <span className="ph-row-copy">
+                <span className="ph-row-title">{t('chat.ph.keeperWorkers')}</span>
+                <span className="ph-row-sub">{workerSummary}</span>
+              </span>
+              <ChevronRight size={18} className="ph-chev" aria-hidden />
+            </button>
+          </li>
+          {keeper.project?.docPath && onOpenDoc && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onOpenDoc(keeper.project!.docPath!) }}>
+                <span className="ph-tile t-blue" aria-hidden><FileText strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">{t('chat.ph.keeperDoc')}</span>
+                  <span className="ph-row-sub">{keeper.project.docPath}</span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+          {keeper.project && onEditProject && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onEditProject(keeper.project!) }}>
+                <span className="ph-tile t-indigo" aria-hidden><Folder strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">{t('chat.ph.keeperProjectSettings')}</span>
+                  <span className="ph-row-sub">{keeper.project.rootPath}</span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+          {onOpenModelOptions && (
+            <li>
+              <button type="button" className="ph-row" data-testid="phone-profile-model-opts" onClick={() => { onClose(); onOpenModelOptions() }}>
+                <span className="ph-tile t-gray" aria-hidden><SlidersHorizontal strokeWidth={2} /></span>
+                <span className="ph-row-copy">
+                  <span className="ph-row-title">{t('chat.ph.keeperModelOptions')}</span>
+                  <span className="ph-row-sub">{t('chat.ph.keeperModelOptionsHint')}</span>
+                </span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+        </ul>
+
+        <ul className="ph-group has-tiles">
+          {onCreateProject && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onCreateProject() }}>
+                <span className="ph-tile t-teal" aria-hidden><FolderPlus strokeWidth={2} /></span>
+                <span className="ph-row-copy"><span className="ph-row-title">{t('projects.sidebar.create')}</span></span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+          {onAddBot && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onAddBot() }}>
+                <span className="ph-tile t-orange" aria-hidden><Plus strokeWidth={2} /></span>
+                <span className="ph-row-copy"><span className="ph-row-title">{t('chat.bot.add')}</span></span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+          {onOpenAppearance && (
+            <li>
+              <button type="button" className="ph-row" onClick={() => { onClose(); onOpenAppearance() }}>
+                <span className="ph-tile t-violet" aria-hidden><Palette strokeWidth={2} /></span>
+                <span className="ph-row-copy"><span className="ph-row-title">{t('chat.ph.keeperAppearance')}</span></span>
+                <ChevronRight size={18} className="ph-chev" aria-hidden />
+              </button>
+            </li>
+          )}
+        </ul>
+      </div>
+    </Overlay>
+  )
+}
+
+/* ============================================================================
+ * Shared Bottom Sheet: Background Runs & Device Terminals (Backstage Escape Hatch)
+ * ============================================================================ */
+export function PhoneWorkerPeekSheet({
+  open,
+  onClose,
+  workers,
+  plainProjects,
+  deviceAgents,
+  onPickWorkerSession,
+  onPickPlainProject,
+  onPickDeviceAgent,
+}: {
+  open: boolean
+  onClose: () => void
+  workers: readonly PhoneWorkerItem[]
+  plainProjects: readonly ProjectView[]
+  deviceAgents: readonly Agent[]
+  onPickWorkerSession: (sessionId: string) => void
+  onPickPlainProject?: (projectId: string) => void
+  onPickDeviceAgent: (agent: Agent) => void
+}) {
+  const t = useT()
+  const lang = useLang()
+  const sorted = useMemo(() => workers.slice(0, 16), [workers])
+
+  return (
+    <Overlay open={open} onClose={onClose} title={t('chat.ph.workerPeekTitle')}>
+      <div className="ph-profile-sheet">
+        <p className="ph-worker-peek-hint">{t('chat.ph.workerPeekHint')}</p>
+        {sorted.length > 0 ? (
+          <ul className="ph-group">
+            {sorted.map((w) => (
+              <li key={w.session.id}>
+                <button
+                  type="button"
+                  className="ph-row"
+                  onClick={() => { onClose(); onPickWorkerSession(w.session.id) }}
+                >
+                  <span className={cx('ph-session-icon', agentTone(w.agent), w.running && 'is-running')}>
+                    <KeeperGlyph agent={w.agent} size={15} />
+                  </span>
+                  <span className="ph-row-copy">
+                    <span className="ph-row-title">{w.title}</span>
+                    <span className="ph-row-sub">
+                      {[
+                        w.waiting ? t('chat.s.waiting') : w.running ? t('chat.s.running') : w.monitoring ? t('chat.s.monitoring') : '',
+                        w.agentShortName,
+                        w.project?.name || w.deviceLabel,
+                        relTime(w.session.lastAt, lang).replace(/ ?(ago|前)$/, ''),
+                      ].filter(Boolean).join(' · ')}
+                    </span>
+                  </span>
+                  <ChevronRight size={18} className="ph-chev" aria-hidden />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="ph-worker-peek-empty">{t('chat.ph.workerEmpty')}</p>
+        )}
+
+        {plainProjects.length > 0 && onPickPlainProject && (
+          <>
+            <div className="ph-sec">{t('chat.ph.workerPlainProjects')}</div>
+            <ul className="ph-group">
+              {plainProjects.map((p) => (
+                <li key={p.id}>
+                  <button type="button" className="ph-row" onClick={() => { onClose(); onPickPlainProject(p.id) }}>
+                    <span className="ph-tile t-slate" aria-hidden><Folder strokeWidth={2} /></span>
+                    <span className="ph-row-copy">
+                      <span className="ph-row-title">{p.name}</span>
+                      <span className="ph-row-sub">{p.deviceName || p.rootPath}</span>
+                    </span>
+                    <ChevronRight size={18} className="ph-chev" aria-hidden />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+
+        {deviceAgents.length > 0 && (
+          <>
+            <div className="ph-sec">{t('chat.ph.workerDeviceAgents')}</div>
+            <div className="ph-roster-dev-chips is-in-sheet">
+              {deviceAgents.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="ph-roster-dev-chip"
+                  onClick={() => { onClose(); onPickDeviceAgent(a) }}
+                >
+                  <KeeperGlyph agent={a} size={14} />
+                  <span>{a.name}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+    </Overlay>
+  )
+}

@@ -803,8 +803,11 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
 }
 
 /* ---------- conversation navigation bar ---------- */
-export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, openFilesCount = 0, onOpenFiles, actions }: {
+export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, backLabel, keeperSubtitle, onOpenProfile, openFilesCount = 0, onOpenFiles, actions }: {
   title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode; onBack: () => void
+  backLabel?: string
+  keeperSubtitle?: string
+  onOpenProfile?: () => void
   openFilesCount?: number; onOpenFiles?: () => void
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
@@ -815,34 +818,43 @@ export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, 
   const isWaiting = !offline && sessionState === 'waiting_user'
   const isMonitoring = !offline && !isWaiting && workingMode === 'monitoring'
   const isRunning = !offline && !isWaiting && !isMonitoring && sessionState === 'running'
-  const sub = agent ? [agent.name, isBot(agent) ? t('chat.bot.badge') : device?.name ?? agent.deviceName].filter(Boolean).join(' · ') : ''
+  const sub = keeperSubtitle ?? (agent ? [agent.name, isBot(agent) ? t('chat.bot.badge') : device?.name ?? agent.deviceName].filter(Boolean).join(' · ') : '')
+  const titleBody = (
+    <>
+      <b className="clamp-1">{title}</b>
+      {isRunning ? (
+        <span className="ph-conv-live is-running clamp-1" role="status">
+          <Loader2 size={11} className="ph-spin-ok" aria-hidden />
+          <em>{t('chat.s.running')}</em>
+          {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+        </span>
+      ) : isWaiting ? (
+        <span className="ph-conv-live is-waiting clamp-1" role="status">
+          <span className="ph-dot-terra" aria-hidden />
+          <em>{t('chat.s.waiting')}</em>
+          {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+        </span>
+      ) : isMonitoring ? (
+        <span className="ph-conv-live is-monitoring clamp-1" role="status">
+          <span className="orca-monitoring-dot" aria-hidden />
+          <em>{t('chat.s.monitoring')}</em>
+          {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+        </span>
+      ) : sub ? (
+        <span className="clamp-1"><span className={cx('ph-status-dot', !offline && 'is-on')} />{sub}</span>
+      ) : null}
+    </>
+  )
   return (
     <header className={cx('ph-conv-bar', isRunning && 'is-running')}>
-      <button type="button" className="phone-back" onClick={onBack} aria-label={t('chat.back')}><ChevronLeft size={26} strokeWidth={2.2} aria-hidden /><span>{t('nav.chat')}</span></button>
-      <div className="ph-conv-title">
-        <b className="clamp-1">{title}</b>
-        {isRunning ? (
-          <span className="ph-conv-live is-running clamp-1" role="status">
-            <Loader2 size={11} className="ph-spin-ok" aria-hidden />
-            <em>{t('chat.s.running')}</em>
-            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
-          </span>
-        ) : isWaiting ? (
-          <span className="ph-conv-live is-waiting clamp-1" role="status">
-            <span className="ph-dot-terra" aria-hidden />
-            <em>{t('chat.s.waiting')}</em>
-            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
-          </span>
-        ) : isMonitoring ? (
-          <span className="ph-conv-live is-monitoring clamp-1" role="status">
-            <span className="orca-monitoring-dot" aria-hidden />
-            <em>{t('chat.s.monitoring')}</em>
-            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
-          </span>
-        ) : sub ? (
-          <span className="clamp-1"><span className={cx('ph-status-dot', !offline && 'is-on')} />{sub}</span>
-        ) : null}
-      </div>
+      <button type="button" className="phone-back" onClick={onBack} aria-label={t('chat.back')}><ChevronLeft size={26} strokeWidth={2.2} aria-hidden /><span>{backLabel ?? t('nav.chat')}</span></button>
+      {onOpenProfile ? (
+        <button type="button" className="ph-conv-title-btn" onClick={onOpenProfile} aria-label={t('chat.ph.keeperCardTitle')}>
+          {titleBody}
+        </button>
+      ) : (
+        <div className="ph-conv-title">{titleBody}</div>
+      )}
       <div className="ph-conv-end">
         {openFilesCount > 0 && onOpenFiles && (
           <button
@@ -857,10 +869,14 @@ export function PhoneConvBar({ title, agent, sessionState, workingMode, onBack, 
             <span className="ph-files-badge" aria-hidden>{openFilesCount > 99 ? '99+' : openFilesCount}</span>
           </button>
         )}
-        {actions && actions.length > 0 && <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.actions')} onClick={() => setSheet(true)}><Ellipsis size={24} strokeWidth={2} aria-hidden /></button>}
+        {onOpenProfile ? (
+          <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.keeperCardTitle')} onClick={onOpenProfile}><Ellipsis size={24} strokeWidth={2} aria-hidden /></button>
+        ) : actions && actions.length > 0 ? (
+          <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.actions')} onClick={() => setSheet(true)}><Ellipsis size={24} strokeWidth={2} aria-hidden /></button>
+        ) : null}
       </div>
       {isRunning && <span className="ph-conv-progress" aria-hidden />}
-      {actions && <PhoneActionSheet open={sheet} onClose={() => setSheet(false)} title={title} actions={actions} />}
+      {!onOpenProfile && actions && <PhoneActionSheet open={sheet} onClose={() => setSheet(false)} title={title} actions={actions} />}
     </header>
   )
 }

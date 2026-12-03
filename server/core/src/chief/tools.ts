@@ -55,7 +55,7 @@ import {
 } from '@anywhereai/protocol'
 import { newId } from '../util/ids.ts'
 import { forbiddenTarget, loadPolicy, resolveLevel, autoAppliedToday } from '../extract/policy.ts'
-import { emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from '../extract/notify.ts'
+import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from '../extract/notify.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import { commit, SYSTEM_SESSION } from '../docs/commit.ts'
 import { revert } from '../docs/revert.ts'
@@ -876,6 +876,9 @@ export class ToolRouter {
                 threshold: level.threshold,
                 blockedReason: skipReason,
               })
+              if (row.kind === 'todo') {
+                dispatchTodoCandidatePush(this.hub.push, c, src?.name, this.now())
+              }
             }
           }
           const handoffEmitted = await maybeEmitPendingPatchHandoff(this.hub.db, this.d.events, {
@@ -2917,6 +2920,9 @@ export class ToolRouter {
             applyError = res.message
           }
         }
+      }
+      if (!applied) {
+        dispatchTodoCandidatePush(this.hub.push, created, undefined, this.now())
       }
       const resolvedAt = this.now()
       await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (a.summary || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, resolvedAt)

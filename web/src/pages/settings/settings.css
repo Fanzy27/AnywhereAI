@@ -658,6 +658,204 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 
+/* Detailed live mobile-layout preview diagram (used in MobileOnboarding Stage 2 & Onboarding look step) */
+.ml-preview {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px; border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.ml-preview.is-compact { gap: 8px; padding: 10px; }
+.ml-preview-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.ml-preview-badge {
+  font-size: 10.5px; font-weight: 600; letter-spacing: .02em;
+  color: var(--text-2); padding: 2px 7px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.ml-preview-mode {
+  font-size: 11.5px; font-weight: 600; color: var(--text);
+}
+.ml-preview-phone {
+  position: relative;
+  border-radius: 18px;
+  padding: 10px 10px 8px;
+  background: var(--bg);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.ml-preview-notch {
+  display: block; width: 46px; height: 4px; border-radius: 999px;
+  background: var(--line-strong); margin: 0 auto 8px;
+}
+.ml-preview-body {
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+/* Scheme C (Roster) preview internals */
+.ml-pv-roster { display: flex; flex-direction: column; gap: 6px; }
+.ml-pv-title { font-size: 13px; font-weight: 700; color: var(--text); letter-spacing: -.01em; padding: 0 2px; }
+.ml-pv-chief {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 11px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.ml-pv-group {
+  border-radius: 11px; background: var(--surface); border: 1px solid var(--line); overflow: hidden;
+}
+.ml-pv-krow { display: flex; align-items: center; gap: 8px; padding: 6.5px 9px; }
+.ml-pv-krow.is-div { border-top: 1px solid var(--line); }
+.ml-pv-av {
+  position: relative; flex: none; width: 24px; height: 24px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface-2); color: var(--text);
+}
+.ml-pv-av.is-proj { background: color-mix(in srgb, var(--ok) 14%, var(--surface)); color: var(--ok); }
+.ml-pv-av.is-bot { background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent); }
+.ml-pv-dot {
+  position: absolute; right: -1px; bottom: -1px; width: 7px; height: 7px; border-radius: 999px;
+  border: 1.5px solid var(--surface);
+}
+.ml-pv-dot.is-ok, .ml-pv-dot-inline.is-ok { background: var(--ok); }
+.ml-pv-dot-inline { display: inline-block; width: 5px; height: 5px; border-radius: 999px; flex: none; }
+.ml-pv-dot-inline.is-warn { background: var(--warn); }
+.ml-pv-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.ml-pv-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--text); }
+.ml-pv-row1 b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ml-pv-time { font-size: 9.5px; color: var(--text-3); flex: none; }
+.ml-pv-sub { font-size: 10px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ml-pv-pill {
+  font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); flex: none;
+}
+.ml-pv-backstage {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 5px 8px; border-radius: 9px;
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  color: var(--text-2); font-size: 10px;
+}
+.ml-pv-backstage-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.ml-pv-backstage-l > span:nth-child(2) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Scheme A (Direct) preview internals */
+.ml-pv-direct { display: flex; flex-direction: column; gap: 6px; }
+.ml-pv-rail { display: flex; align-items: center; gap: 4px; overflow: hidden; }
+.ml-pv-kpill {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 3.5px 7px; border-radius: 999px; font-size: 10px; font-weight: 500;
+  background: var(--surface); border: 1px solid var(--line); color: var(--text);
+}
+.ml-pv-kpill.is-on {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600;
+}
+.ml-pv-kpill.is-muted { opacity: 0.75; }
+.ml-pv-more-ic { margin-left: auto; color: var(--text-3); flex: none; }
+.ml-pv-pulse {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 8px; border-radius: 8px; font-size: 9.5px;
+  background: color-mix(in srgb, var(--warn) 11%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent);
+  color: var(--text);
+}
+.ml-pv-pulse-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+.ml-pv-pulse-l span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ml-pv-peek { color: var(--warn); font-weight: 600; flex: none; }
+.ml-pv-msgs { display: flex; flex-direction: column; gap: 7px; padding: 6px 0; }
+.ml-pv-ububble {
+  align-self: flex-end; max-width: 82%; padding: 8px 10px; border-radius: 11px 11px 3px 11px;
+  background: var(--surface-3); color: var(--text); font-size: 10px; line-height: 1.3;
+}
+.ml-pv-breply {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: 11px; background: var(--surface); border: 1px solid var(--line);
+  font-size: 10px; color: var(--text); line-height: 1.3;
+}
+.ml-pv-approve {
+  display: inline-flex; align-items: center; gap: 3px; flex: none;
+  padding: 2.5px 7px; border-radius: 7px; font-size: 9.5px; font-weight: 600;
+  background: var(--accent); color: var(--on-accent);
+}
+.ml-pv-composer { display: flex; align-items: center; gap: 5px; }
+.ml-pv-cplus {
+  width: 22px; height: 22px; border-radius: 999px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface); border: 1px solid var(--line); color: var(--text-2);
+}
+.ml-pv-cinput {
+  flex: 1; height: 22px; padding: 0 4px 0 9px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10px; color: var(--text-3);
+}
+.ml-pv-cacts { display: inline-flex; align-items: center; gap: 4px; }
+.ml-pv-csend {
+  width: 16px; height: 16px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface-2); color: var(--text-3);
+}
+
+/* Shared 4-tab capsule bar inside mini preview */
+.ml-pv-tabbar {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px;
+  padding: 3px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.ml-pv-tab {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+  padding: 3px 2px; border-radius: 999px; font-size: 9px; color: var(--text-3);
+}
+.ml-pv-tab.is-on { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.ml-pv-tab-ic { position: relative; display: inline-flex; }
+.ml-pv-tab-badge {
+  position: absolute; top: -3px; right: -6px; min-width: 11px; height: 11px; padding: 0 2px;
+  border-radius: 999px; font-size: 7.5px; font-weight: 700; line-height: 11px; text-align: center;
+  background: var(--warn); color: var(--on-accent);
+}
+
+/* Compact 2-column segmented selector paired with MobileLayoutPreview */
+.look-layout-seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.look-layout-seg-btn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  padding: 11px 12px; border-radius: 13px; text-align: left;
+  background: var(--surface); border: 1.5px solid var(--line);
+  transition: border-color var(--t-micro), background var(--t-micro), box-shadow var(--t-micro);
+}
+.look-layout-seg-btn:hover { border-color: var(--line-strong); }
+.look-layout-seg-btn.is-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+.look-layout-seg-top { display: flex; align-items: center; gap: 6px; width: 100%; }
+.look-layout-seg-title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.look-layout-seg-def {
+  font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface-2); color: var(--text-2);
+}
+.look-layout-seg-top .look-sidebar-check { margin-left: auto; }
+.look-layout-seg-sub { font-size: 11.5px; color: var(--text-3); line-height: 1.3; }
+
+/* Minimal skeleton bars inside MobileLayoutPreview */
+.ml-pv-bars { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.ml-pv-bar { display: block; height: 5px; border-radius: 999px; background: var(--surface-3); }
+.ml-pv-bar.is-dark { background: color-mix(in srgb, var(--text) 24%, transparent); }
+.ml-pv-bar.is-xs { width: 22px; height: 4px; flex: none; }
+.ml-pv-bar.is-sm { width: 46%; }
+.ml-pv-bar.is-md { width: 64%; }
+.ml-pv-bar.is-lg { width: 78%; }
+.ml-pv-bar.is-w55 { width: 55%; }
+.ml-pv-bar.is-w72 { width: 88px; }
+.ml-pv-bar.is-w88 { width: 88%; }
+
+/* 3 highlight tags underneath the preview */
+.ml-preview-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.ml-preview-tag {
+  font-size: 10.5px; color: var(--text-2); padding: 2px 7px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+
 /* Live mini workspace preview inside Welcome */
 .onb-look-preview {
   display: flex; flex-direction: column; gap: 8px;
@@ -1193,9 +1391,9 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   flex: 1 0 auto;
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 16px;
-  padding: 12px 0 24px;
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 6px 0 18px;
 }
 .mobile-daily-title {
   margin: 0;

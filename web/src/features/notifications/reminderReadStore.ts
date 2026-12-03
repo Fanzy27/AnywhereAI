@@ -234,6 +234,8 @@ const subscribeTargets = (fn: () => void) => {
 function sameViewedTarget(a: ViewedTarget | undefined, b: ViewedTarget | null): boolean {
   if (!a && !b) return true
   if (!a || !b || a.kind !== b.kind) return false
+  if (a.kind === 'today' && b.kind === 'today') return true
+  if (a.kind === 'calendar' && b.kind === 'calendar') return true
   if (a.kind === 'session' && b.kind === 'session') {
     return a.sessionId === b.sessionId && Boolean(a.isChief) === Boolean(b.isChief) && Boolean(a.isBotSession) === Boolean(b.isBotSession)
   }
@@ -253,8 +255,34 @@ export function setViewedTarget(slot: string, target: ViewedTarget | null): void
   for (const fn of [...targetSubs]) fn()
 }
 
+export function getViewedTargets(): readonly ViewedTarget[] {
+  return targetSnapshot
+}
+
 export function useViewedTargets(): readonly ViewedTarget[] {
   return useSyncExternalStore(subscribeTargets, () => targetSnapshot)
+}
+
+/* ---------------- Cross-hook OS notification dedupe window ---------------- */
+const recentOsNotifAt = new Map<string, number>()
+
+/**
+ * Claim a short dedupe slot across all frontend OS notification hooks (`useNotificationPush`,
+ * `usePendingNotifications`, `useReminderAlerts`) so one underlying event (e.g. a due reminder,
+ * session confirmation, or calendar conflict) never pops two OS notifications.
+ */
+export function claimOsNotificationSlot(key: string, windowMs = 60_000, now = Date.now()): boolean {
+  const clean = key.trim()
+  if (!clean) return true
+  const prev = recentOsNotifAt.get(clean)
+  if (prev !== undefined && now - prev < windowMs) return false
+  recentOsNotifAt.set(clean, now)
+  if (recentOsNotifAt.size > 300) {
+    for (const [k, ts] of recentOsNotifAt) {
+      if (now - ts >= windowMs) recentOsNotifAt.delete(k)
+    }
+  }
+  return true
 }
 
 export function useReportViewedTarget(slot: string, target: ViewedTarget | null): void {

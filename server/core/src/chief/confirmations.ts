@@ -136,6 +136,25 @@ export async function listSessionConfirmations(
   return r.rows.map(toView)
 }
 
+export async function listCompletedSessionConfirmations(
+  db: Db,
+  limit = 50,
+): Promise<SessionActionConfirmationView[]> {
+  const lim = Math.min(Math.max(limit, 1), 100)
+  const r = await db.query<ConfirmationJoinedRow>(
+    `SELECT c.*, s.title AS session_title, s.state AS session_state, s.privacy AS session_privacy,
+            s.agent_id, s.device_id, d.name AS device_name
+       FROM session_action_confirmations c
+       JOIN sessions s ON s.id = c.session_id
+       LEFT JOIN devices d ON d.id = s.device_id
+      WHERE c.status IN ('approved', 'rejected')
+      ORDER BY COALESCE(c.decided_at, c.created_at) DESC, c.created_at DESC
+      LIMIT $1`,
+    [lim],
+  )
+  return r.rows.map(toView)
+}
+
 export async function markSessionConfirmation(
   db: Db,
   id: string,

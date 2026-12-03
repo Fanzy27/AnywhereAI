@@ -35,13 +35,39 @@ export function notificationFor(t: TFn, items: readonly InboxPending[]): { title
   return { title, body }
 }
 
-/** One thing in the extraction queue that is waiting on the user (proposal / blocker / delivery acceptance / reply / document or todo candidate). */
-export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string; entityId?: string }
+/** One thing in the extraction queue that is waiting on the user (proposal / blocker / delivery acceptance / reply / todo candidate). */
+export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'blocker' | 'reply' | 'candidate'; title: string; entityId?: string; urgent?: boolean }
 
-/** Extraction items the user has never been told about. Task candidates are excluded: they wait on Anywhere, not on the user. */
-export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): ExtNotice[] {
+function localYmd(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${String(y)}-${m}-${day}`
+}
+
+/** True when a pending `todo` candidate is high-priority or due today / overdue. */
+export function isUrgentTodoPayload(payload: unknown, now = Date.now()): boolean {
+  if (!payload || typeof payload !== 'object') return false
+  const line = (payload as { line?: unknown }).line
+  if (!line || typeof line !== 'object') return false
+  const prio = typeof (line as { prio?: unknown }).prio === 'string' ? String((line as { prio?: unknown }).prio).trim().toLowerCase() : ''
+  if (prio === 'high') return true
+  const due = typeof (line as { due?: unknown }).due === 'string' ? String((line as { due?: unknown }).due).trim() : ''
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(due)
+  if (m && m[1]! <= localYmd(now)) return true
+  return false
+}
+
+/**
+ * Extraction items the user has never been told about.
+ * - Task candidates wait on Anywhere (excluded).
+ * - Document patch candidates (`doc_patch`) stay silent L3 in Inbox (excluded from OS push noise).
+ * - Todo candidates (`todo`) DO notify so urgent or time-sensitive todos are never missed.
+ */
+export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData, now = Date.now()): ExtNotice[] {
   const out: ExtNotice[] = []
-  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title, entityId: p.id })
+  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title, entityId: p.id, urgent: p.risk === 'high' })
   for (const a of data.acceptances) {
     // Waiting-on-assistant cards are inactive; stale cards notify via the dedicated server `acceptance_stale` row.
     if (!isAcceptanceActiveForUser(a) || isAcceptanceStaleNoReply(a)) continue
@@ -61,13 +87,16 @@ export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): Ex
       if (seen[repKey] === undefined) {
         const owner = a.ownerName?.trim() || 'Anywhere'
         const preview = lastAgentReply.text.replace(/\s+/g, ' ').trim().slice(0, 60)
-        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle, entityId: a.id })
+        out.push({ key: repKey, kind: 'reply', title: preview ? `${owner}：${preview}` : baseTitle, entityId: a.id, urgent: true })
       }
     } else if (seen[baseKey] === undefined) {
-      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle, entityId: a.id })
+      out.push({ key: baseKey, kind: isBlocker ? 'blocker' : 'acceptance', title: baseTitle, entityId: a.id, urgent: isBlocker })
     }
   }
-  for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title, entityId: c.id })
+  for (const c of candidateCardsOf(data)) {
+    if (c.kind !== 'todo') continue
+    out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title, entityId: c.id, urgent: isUrgentTodoPayload(c.payload, now) })
+  }
   return out.filter((n) => seen[n.key] === undefined)
 }
 

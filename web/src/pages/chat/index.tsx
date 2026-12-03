@@ -81,7 +81,10 @@ import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { patchSessionInspectorUi, readSessionInspectorUi } from '../../features/inspector/fileSessionStore'
 import { baseName, type FileOpenRequest } from '../../features/inspector/model'
 import { browserAvailable } from '../../lib/browserNative'
-import { PhoneChatList, PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
+import { PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
+import { PhoneDirectHeader, PhoneKeeperProfileSheet, PhoneKeeperRoster, PhoneWorkerPeekSheet } from './PhoneKeepers'
+import { buildPhoneKeepersModel, findActivePhoneKeeper, type PhoneKeeperItem } from '../../features/chat/phoneKeepers'
+import { setPhoneDirectPushed } from '../../shell/phone'
 import { openFileKey, useInspector } from '../../features/inspector/useInspector'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 
@@ -153,6 +156,8 @@ export default function Page({ param, go }: PageProps) {
 
   const bp = useBreakpoint()
   const phone = bp === 'phone'
+  const { mobileLayoutStyle } = usePrefs()
+  const phoneDirect = phone && mobileLayoutStyle === 'direct'
   // Only the list waits for its first fetch; an open session paints from the local cache (never a timer-based skeleton).
   const loading = liveOn && liveSessions.loading
   const [saved] = useState(readSavedChatState)
@@ -212,6 +217,10 @@ export default function Page({ param, go }: PageProps) {
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
+  const [phoneOptsOpenReq, setPhoneOptsOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
+  const [phoneRosterQuery, setPhoneRosterQuery] = useState('')
+  const [phoneProfileOpen, setPhoneProfileOpen] = useState(false)
+  const [phoneWorkersOpen, setPhoneWorkersOpen] = useState(false)
   const handlePhoneFilesChange = useCallback((sid: string, count: number) => {
     setPhoneFiles((cur) => (cur?.sid === sid && cur.count === count ? cur : { sid, count }))
   }, [])
@@ -397,13 +406,34 @@ export default function Page({ param, go }: PageProps) {
   const bySession = sessions.find((s) => s.id === param)
   const byAgent = !bySession && !byProjectLink && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
   const byChiefAlias = liveOn && param === CHIEF_SESSION ? chiefSession : undefined
-  // Remember the last active desktop session so returning to `#/chat` (without a param) restores it instead of resetting to Chief.
+  // Remember the last active desktop session (and phone direct keeper session) so returning to `#/chat` restores it seamlessly.
   const lastDesktopSessionRef = useRef<{ scope: string; id: string } | null>(null)
+  const lastPhoneKeeperSessionRef = useRef<{ scope: string; id: string } | null>(null)
   const chatScope = liveOn && hub ? hubKey(hub) : 'demo'
   const rememberedDesktop = !param && !phone && lastDesktopSessionRef.current?.scope === chatScope
     ? sessions.find((s) => s.id === lastDesktopSessionRef.current!.id && s.state !== 'archived')
     : undefined
-  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byProjectLink ?? byAgent ?? byChiefAlias ?? rememberedDesktop ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  const rememberedPhoneKeeper = !param && phoneDirect && lastPhoneKeeperSessionRef.current?.scope === chatScope
+    ? sessions.find((s) => s.id === lastPhoneKeeperSessionRef.current!.id && s.state !== 'archived')
+    : undefined
+  const firstPhoneKeeperSession = !param && phoneDirect
+    ? (chiefSession
+        ?? sessions
+            .filter((s) => {
+              if (s.state === 'archived') return false
+              const a = agents.find((x) => x.id === s.agentId)
+              return Boolean(a && (isBot(a) || isProjectBotAgent(a, projectBotIds)))
+            })
+            .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0])
+    : undefined
+  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined)
+    ?? byProjectLink
+    ?? byAgent
+    ?? byChiefAlias
+    ?? rememberedDesktop
+    ?? rememberedPhoneKeeper
+    ?? firstPhoneKeeperSession
+    ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
   if (!phone && selected) lastDesktopSessionRef.current = { scope: chatScope, id: selected.id }
   const resolvedSelAgent = useMemo(
     () => resolveSessionAgent(selected, agents, liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
@@ -551,22 +581,24 @@ export default function Page({ param, go }: PageProps) {
     refreshedParamRef.current = param
     void liveSessions.refresh()
   }, [liveOn, activePage, param, bySession, liveSessions])
-  // If navigated to `se_chief` or Chief's agentId in Live Mode before Chief has a session, ensure-open Chief's single thread once.
+  // If navigated to `se_chief`, Chief's agentId, or bare `#/chat` in phone Scheme A ("direct") before Chief has a session, ensure-open Chief's single thread once.
   const autoOpenedChiefRef = useRef<string | null>(null)
   useEffect(() => {
     if (!liveOn || !activePage || !superAgent?.deviceId || chiefSession || liveSessions.loading || liveAgents.loading || creating) {
       if (chiefSession) autoOpenedChiefRef.current = null
       return
     }
-    if (param !== CHIEF_SESSION && param !== superAgent.id) {
+    const wantChief = param === CHIEF_SESSION || param === superAgent.id || (phoneDirect && !param)
+    if (!wantChief) {
       autoOpenedChiefRef.current = null
       return
     }
-    if (autoOpenedChiefRef.current === param) return
-    autoOpenedChiefRef.current = param
+    const openKey = param ?? '__direct_chief__'
+    if (autoOpenedChiefRef.current === openKey) return
+    autoOpenedChiefRef.current = openKey
     createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveOn, activePage, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param])
+  }, [liveOn, activePage, phoneDirect, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param])
   /**
    * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
@@ -747,6 +779,51 @@ export default function Page({ param, go }: PageProps) {
   const inView = !!selected || isDraft
   const windowAgent = draftAgent ?? (selAgentRegistered ? selAgent : undefined) ?? newSessionAgent
 
+  // Keeper-first mobile model shared by Scheme A ("direct") and Scheme C ("roster").
+  const phoneKeepersModel = useMemo(
+    () =>
+      phone
+        ? buildPhoneKeepersModel({
+            agents: ordered,
+            projects,
+            sessions,
+            devices: liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices,
+            unread: unreadMap,
+            previews,
+            projectBotIds,
+            translateTitle: (raw) => sessionTitle(raw, t),
+            keeperSuffix: t('projects.modal.keeperSuffix'),
+            query: phoneDirect ? '' : phoneRosterQuery,
+          })
+        : null,
+    [phone, phoneDirect, ordered, projects, sessions, liveOn, liveDevices.data, devices, unreadMap, previews, projectBotIds, t, phoneRosterQuery],
+  )
+  const activePhoneKeeper = useMemo(
+    () =>
+      phoneKeepersModel && !isDraft && !deepLinkProject
+        ? findActivePhoneKeeper(phoneKeepersModel.keepers, {
+            sessionId: selected?.id,
+            agentId: selAgent?.id ?? (param === CHIEF_SESSION ? superAgent?.id : param),
+          })
+        : undefined,
+    [phoneKeepersModel, isDraft, deepLinkProject, selected?.id, selAgent?.id, param, superAgent?.id],
+  )
+  // Remember the active keeper session in Scheme A so returning from a pushed CLI terminal or switching tabs resumes seamlessly.
+  if (phone && activePhoneKeeper && selected) {
+    lastPhoneKeeperSessionRef.current = { scope: chatScope, id: selected.id }
+  }
+  const phoneDirectTargetIsChiefAlias = Boolean(param && (param === CHIEF_SESSION || (superAgent && param === superAgent.id)))
+  const phoneDirectIsPushed = Boolean(
+    phoneDirect
+    && (deepLinkProject
+      || isDraft
+      || (param && !activePhoneKeeper && !phoneDirectTargetIsChiefAlias)),
+  )
+  useLayoutEffect(() => {
+    setPhoneDirectPushed(phoneDirectIsPushed)
+    return () => { setPhoneDirectPushed(false) }
+  }, [phoneDirectIsPushed])
+
   const openedProjectLinkRef = useRef<string | null>(null)
   const returnProjectIdRef = useRef<string | null>(null)
   useEffect(() => {
@@ -766,25 +843,79 @@ export default function Page({ param, go }: PageProps) {
     const rp = returnProjectIdRef.current
     returnProjectIdRef.current = null
     setOpenError(null)
+    if (phoneDirect && !rp) {
+      const remembered = lastPhoneKeeperSessionRef.current?.scope === chatScope ? lastPhoneKeeperSessionRef.current.id : undefined
+      navigatePhoneBack(remembered)
+      return
+    }
     navigatePhoneBack(rp ? projectParamOf(rp) : undefined)
-  }, [navigatePhoneBack])
+  }, [navigatePhoneBack, phoneDirect, chatScope])
 
   const projectBack = useCallback(() => {
     returnProjectIdRef.current = null
     setOpenError(null)
+    if (phoneDirect) {
+      const remembered = lastPhoneKeeperSessionRef.current?.scope === chatScope ? lastPhoneKeeperSessionRef.current.id : undefined
+      navigatePhoneBack(remembered)
+      return
+    }
     navigatePhoneBack(undefined)
-  }, [navigatePhoneBack])
+  }, [navigatePhoneBack, phoneDirect, chatScope])
 
-  // Android hardware/gesture Back inside a phone chat conversation or project detail always returns
-  // cleanly to the session list (or parent project detail) instead of stepping back into an older session.
+  // Android hardware/gesture Back: close open phone sheets first; inside a pushed conversation or project detail return cleanly.
+  // In Scheme A's top-level direct keeper view, don't trap Back inside `#/chat`.
   useEffect(() => {
-    if (!phone || !activePage || !param) return
+    if (!phone || !activePage) return
+    if (phoneProfileOpen || phoneWorkersOpen) {
+      return registerBackHandler(() => {
+        setPhoneProfileOpen(false)
+        setPhoneWorkersOpen(false)
+        return true
+      })
+    }
+    const hasPushedLayer = phoneDirect ? phoneDirectIsPushed : Boolean(param)
+    if (!hasPushedLayer) return
     return registerBackHandler(() => {
       if (deepLinkProject) projectBack()
       else convBack()
       return true
     })
-  }, [phone, activePage, param, deepLinkProject, projectBack, convBack])
+  }, [phone, activePage, phoneProfileOpen, phoneWorkersOpen, phoneDirect, phoneDirectIsPushed, param, deepLinkProject, projectBack, convBack])
+
+  const prefetchPhoneKeeper = (k: PhoneKeeperItem) => {
+    if (!liveOn || !hub) return
+    if (k.sessionId) prefetchSession(hubKey(hub), k.sessionId)
+    else if (k.agent) {
+      const latest = findLatestAgentSession(k.agent, sessions)
+      if (latest) prefetchSession(hubKey(hub), latest.id)
+    }
+  }
+  const openPhoneKeeper = (k: PhoneKeeperItem) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    returnProjectIdRef.current = null
+    if (k.projectKeeperEntry) {
+      const sid = k.sessionId ?? k.project?.botSessionId
+      if (sid) {
+        go('chat', sid, phoneDirect ? { replace: true } : undefined)
+        return
+      }
+      openProjectKeeper(k.projectKeeperEntry)
+      return
+    }
+    if (k.sessionId) {
+      go('chat', k.sessionId, phoneDirect ? { replace: true } : undefined)
+      return
+    }
+    if (k.agent) {
+      const latest = findLatestAgentSession(k.agent, sessions)
+      if (latest) {
+        go('chat', latest.id, phoneDirect ? { replace: true } : undefined)
+        return
+      }
+      quickNew(k.agent)
+    }
+  }
 
   const openProjectKeeper = (entry: ProjectKeeperEntry) => {
     setShowNavigation(false)
@@ -944,6 +1075,7 @@ export default function Page({ param, go }: PageProps) {
           onStatusChange={phone ? (state, workingMode) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state && cur.workingMode === workingMode ? cur : { sid: selected.id, state, ...(workingMode ? { workingMode } : {}) })) : undefined}
           onPhoneFilesChange={phone ? handlePhoneFilesChange : undefined}
           phoneOpenFilesSeq={phone && phoneFilesOpenReq.sid === selected.id ? phoneFilesOpenReq.seq : 0}
+          phoneOpenOptionsSeq={phone && phoneOptsOpenReq.sid === selected.id ? phoneOptsOpenReq.seq : 0}
           onArchive={() => void archiveSelected()} />
         </PaneErrorBoundary>
   ) : null
@@ -962,8 +1094,8 @@ export default function Page({ param, go }: PageProps) {
       }}
       onCreated={async (p) => {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
-        if (phone) go('chat', projectParamOf(p.id))
-        else if (p.hasBot && p.botSessionId) go('chat', p.botSessionId)
+        if (p.hasBot && p.botSessionId) go('chat', p.botSessionId)
+        else if (phone) go('chat', projectParamOf(p.id))
       }}
       onUpdated={async () => {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
@@ -1007,13 +1139,14 @@ export default function Page({ param, go }: PageProps) {
     />
   ) : null
 
-  /* Phone: the list is the page; Level 2 Project Detail (`prj~<id>`) or a conversation (or unsaved draft) is pushed over it full-screen. */
-  if (phone) {
+  /* Phone: two user-selectable keeper-first layouts (`Settings → Appearance`):
+   *  - Scheme A ("direct", default): top horizontal keeper switcher + direct continuous chat + 4-tab bar (Keepers · Inbox · Today · More).
+   *    Secondary CLI terminals / drafts / plain project details push full-screen over it.
+   *  - Scheme C ("roster"): clean pinned Chief + Project Keepers list + collapsed backstage drawer; tapping a keeper pushes full-screen. */
+  if (phone && phoneKeepersModel) {
     const pushedProject = deepLinkProject
     const pushed = inView && (isDraft ? draftEl : convEl)
     const orphanParam = Boolean(param && !pushedProject && !pushed)
-    const phoneInView = Boolean(pushedProject || pushed || orphanParam)
-    const phoneSessions = projectBotIds.size > 0 ? sessions.filter((s) => !projectBotIds.has(s.agentId)) : sessions
     const retryConnection = () => {
       if (liveOn) {
         clientStream().kick()
@@ -1025,7 +1158,7 @@ export default function Page({ param, go }: PageProps) {
       autoOpenedChiefRef.current = null
       refreshedParamRef.current = null
       retryConnection()
-      if (liveOn && superAgent?.deviceId && (param === CHIEF_SESSION || param === superAgent.id)) {
+      if (liveOn && superAgent?.deviceId && (!param || param === CHIEF_SESSION || param === superAgent.id)) {
         createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
       }
     }
@@ -1071,63 +1204,115 @@ export default function Page({ param, go }: PageProps) {
       ? (convStatus?.sid === selected.id ? convStatus.workingMode : selected.workingMode)
       : undefined
 
+    const handleCreateProject = () => {
+      if (!liveOn) { toast(t('chat.soon')); return }
+      setProjectModal({ open: true, mode: 'create' })
+    }
+    const handlePickDeviceAgent = (agent: Agent) => {
+      setUnattachedAgent(null)
+      returnProjectIdRef.current = null
+      const latest = findLatestAgentSession(agent, sessions)
+      if (latest) { go('chat', latest.id); return }
+      quickNew(agent)
+    }
+    const handlePickWorkerSession = (sid: string) => {
+      setUnattachedAgent(null)
+      returnProjectIdRef.current = null
+      go('chat', sid)
+    }
+    const handlePickPlainProject = (pid: string) => {
+      setUnattachedAgent(null)
+      returnProjectIdRef.current = null
+      go('chat', projectParamOf(pid))
+    }
+
+    // Scheme A quiet pulse strip: show the most urgent active background worker for this project keeper, or globally for Chief.
+    const directActiveKeeper = activePhoneKeeper ?? phoneKeepersModel.chief ?? phoneKeepersModel.keepers[0]
+    const directPulseWorker = directActiveKeeper?.kind === 'project'
+      ? directActiveKeeper.workers.find((w) => w.waiting || w.running || w.monitoring)
+      : directActiveKeeper?.kind === 'chief'
+        ? phoneKeepersModel.activeWorkers[0]
+        : undefined
+    const peekWorkers = directActiveKeeper?.kind === 'project' && directActiveKeeper.workers.length > 0
+      ? directActiveKeeper.workers
+      : phoneKeepersModel.allWorkers
+
+    const showPushedLayer = phoneDirect ? phoneDirectIsPushed : Boolean(pushedProject || pushed || orphanParam)
+    const isPushedKeeper = Boolean(!isDraft && activePhoneKeeper)
+    const activeOpenFilesCount = !isDraft && selected && phoneFiles?.sid === selected.id ? phoneFiles.count : 0
+    const openActiveFiles = activeOpenFilesCount > 0 && selected
+      ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
+      : undefined
+
     return (
-      <div className={cx('page page-full chat chat-phone', phoneInView && 'chat-in-view')}>
-        <PhoneChatList
-          agents={sidebarAgents}
-          allAgents={ordered}
-          projects={projects}
-          projectBotIds={projectBotIds}
-          sessions={phoneSessions}
-          allSessions={sessions}
-          unread={unreadMap}
-          previews={previews}
-          liveOn={liveOn}
-          loading={loading || (liveOn && liveProjects.loading)}
-          projectsError={liveOn && liveProjects.error ? errText(t, liveProjects.error.code) : null}
-          onRetryProjects={() => void liveProjects.refresh()}
-          sessionsError={liveOn && liveSessions.error ? errText(t, liveSessions.error.code) : null}
-          onRetrySessions={retryConnection}
-          online={online}
-          onCreateProject={() => {
-            if (!liveOn) { toast(t('chat.soon')); return }
-            setProjectModal({ open: true, mode: 'create' })
-          }}
-          onPickProject={(pid) => {
-            setUnattachedAgent(null)
-            returnProjectIdRef.current = null
-            go('chat', projectParamOf(pid))
-          }}
-          onPickProjectKeeper={openProjectKeeper}
-          noDeviceAgent={unattachedAgent}
-          onDismissNoDevice={() => setUnattachedAgent(null)}
-          onConnectDevices={() => go('settings', 'devices')}
-          onConnectServer={() => go('settings', 'server')}
-          onAddBot={() => setBotOpen(true)}
-          onNew={windowAgent ? () => quickNew(windowAgent) : undefined}
-          newDisabled={creating}
-          onPick={(id) => {
-            setUnattachedAgent(null)
-            returnProjectIdRef.current = null
-            go('chat', id)
-          }}
-          onPrefetchSession={(sid) => {
-            if (liveOn && hub) prefetchSession(hubKey(hub), sid)
-          }}
-          onPrefetchAgent={(agent) => {
-            if (!liveOn || !hub) return
-            const latest = findLatestAgentSession(agent, sessions)
-            if (latest) prefetchSession(hubKey(hub), latest.id)
-          }}
-          onPickAgent={(agent) => {
-            setUnattachedAgent(null)
-            returnProjectIdRef.current = null
-            const latest = findLatestAgentSession(agent, sessions)
-            if (latest) { go('chat', latest.id); return }
-            quickNew(agent)
-          }}
-        />
-        {pushedProject ? (
+      <div className={cx('page page-full chat chat-phone', showPushedLayer && 'chat-in-view')}>
+        {phoneDirect ? (
+          <div className="ph-direct-shell" data-testid="phone-direct-chat">
+            <PhoneDirectHeader
+              keepers={phoneKeepersModel.keepers}
+              activeKeeper={directActiveKeeper}
+              pulseWorker={directPulseWorker}
+              openFilesCount={!phoneDirectIsPushed ? activeOpenFilesCount : 0}
+              onOpenFiles={!phoneDirectIsPushed ? openActiveFiles : undefined}
+              onSelectKeeper={openPhoneKeeper}
+              onPrefetchKeeper={prefetchPhoneKeeper}
+              onOpenProfile={() => setPhoneProfileOpen(true)}
+              onOpenWorkers={() => setPhoneWorkersOpen(true)}
+            />
+            {!phoneDirectIsPushed && convEl ? (
+              convEl
+            ) : !phoneDirectIsPushed ? (
+              <div className="ph-direct-empty" role={orphanErr ? 'alert' : 'status'}>
+                {orphanBusy && !orphanErr ? (
+                  <>
+                    <Skeleton w="62%" h={18} />
+                    <span>{t('chat.ph.directLoading')}</span>
+                  </>
+                ) : orphanErr ? (
+                  <>
+                    <strong>{orphanErr}</strong>
+                    {liveOn && <Button size="sm" variant="primary" onClick={retryOrphanParam}>{t('common.retry')}</Button>}
+                  </>
+                ) : (
+                  <>
+                    <strong>{t('chat.ph.directEmptyTitle')}</strong>
+                    <span className="settings-hint">{t('chat.ph.directEmptyBody')}</span>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => go('settings', liveOn ? 'devices' : 'server')}
+                    >
+                      {t(liveOn ? 'live.chat.empty.connectDevice' : 'live.chat.empty.connectServer')}
+                    </Button>
+                  </>
+                )}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <PhoneKeeperRoster
+            model={phoneKeepersModel}
+            query={phoneRosterQuery}
+            onQueryChange={setPhoneRosterQuery}
+            loading={loading || (liveOn && liveProjects.loading)}
+            liveOn={liveOn}
+            online={online}
+            sessionsError={liveOn && liveSessions.error ? errText(t, liveSessions.error.code) : null}
+            onRetrySessions={retryConnection}
+            onSelectKeeper={openPhoneKeeper}
+            onPrefetchKeeper={prefetchPhoneKeeper}
+            onPickWorkerSession={handlePickWorkerSession}
+            onPrefetchSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
+            onPickPlainProject={handlePickPlainProject}
+            onPickDeviceAgent={handlePickDeviceAgent}
+            onAddBot={() => setBotOpen(true)}
+            onCreateProject={handleCreateProject}
+            onConnectDevices={() => go('settings', 'devices')}
+            onConnectServer={() => go('settings', 'server')}
+          />
+        )}
+
+        {showPushedLayer && (pushedProject ? (
           <PhonePush pushKey={param ?? ''} onBack={projectBack}>
             <PhoneProjectDetail
               project={pushedProject}
@@ -1166,16 +1351,17 @@ export default function Page({ param, go }: PageProps) {
         ) : pushed ? (
           <PhonePush pushKey={param ?? ''} onBack={convBack}>
             <PhoneConvBar
-              title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''}
+              title={isDraft ? t('chat.new.button') : isPushedKeeper && activePhoneKeeper ? activePhoneKeeper.name : selected ? sessionTitle(selected.title, t) : ''}
               agent={isDraft ? draftAgent : selAgent}
               sessionState={activePhoneState}
               workingMode={activePhoneWorkingMode}
               onBack={convBack}
-              openFilesCount={!isDraft && selected && phoneFiles?.sid === selected.id ? phoneFiles.count : 0}
-              onOpenFiles={!isDraft && selected && phoneFiles?.sid === selected.id && phoneFiles.count > 0
-                ? () => setPhoneFilesOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 }))
-                : undefined}
-              actions={!isDraft && selected && selAgent ? [
+              backLabel={t('nav.keepers')}
+              keeperSubtitle={isPushedKeeper ? t('chat.ph.keeperTapInfo') : undefined}
+              onOpenProfile={isPushedKeeper ? () => setPhoneProfileOpen(true) : undefined}
+              openFilesCount={activeOpenFilesCount}
+              onOpenFiles={openActiveFiles}
+              actions={!isPushedKeeper && !isDraft && selected && selAgent ? [
                 ...(activeSessionProject ? [
                   { label: t('projects.phone.viewProject'), onClick: () => { returnProjectIdRef.current = null; go('chat', projectParamOf(activeSessionProject.id)) } },
                   { label: t('projects.menu.settings'), onClick: () => setProjectModal({ open: true, mode: 'edit', project: activeSessionProject }) },
@@ -1190,8 +1376,9 @@ export default function Page({ param, go }: PageProps) {
         ) : orphanParam ? (
           <PhonePush pushKey={param ?? ''} onBack={convBack}>
             <PhoneConvBar
-              title={param === CHIEF_SESSION && superAgent ? superAgent.name : t('nav.chat')}
+              title={param === CHIEF_SESSION && superAgent ? superAgent.name : t('nav.keepers')}
               agent={param === CHIEF_SESSION ? superAgent : undefined}
+              backLabel={t('nav.keepers')}
               onBack={convBack}
             />
             <div className="ph-pushed-state" role={orphanErr ? 'alert' : 'status'}>
@@ -1211,7 +1398,32 @@ export default function Page({ param, go }: PageProps) {
               )}
             </div>
           </PhonePush>
-        ) : null}
+        ) : null)}
+
+        <PhoneKeeperProfileSheet
+          open={phoneProfileOpen}
+          onClose={() => setPhoneProfileOpen(false)}
+          keeper={directActiveKeeper}
+          allWorkersCount={phoneKeepersModel.allWorkers.length}
+          activeWorkersCount={phoneKeepersModel.activeWorkers.length}
+          onOpenWorkers={() => setPhoneWorkersOpen(true)}
+          onOpenDoc={(path) => go('docs', path)}
+          onEditProject={(proj) => setProjectModal({ open: true, mode: 'edit', project: proj })}
+          onOpenModelOptions={selected ? () => setPhoneOptsOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })) : undefined}
+          onAddBot={() => setBotOpen(true)}
+          onCreateProject={handleCreateProject}
+          onOpenAppearance={() => go('settings', 'appearance')}
+        />
+        <PhoneWorkerPeekSheet
+          open={phoneWorkersOpen}
+          onClose={() => setPhoneWorkersOpen(false)}
+          workers={peekWorkers}
+          plainProjects={phoneKeepersModel.plainProjects}
+          deviceAgents={phoneKeepersModel.deviceAgents}
+          onPickWorkerSession={handlePickWorkerSession}
+          onPickPlainProject={handlePickPlainProject}
+          onPickDeviceAgent={handlePickDeviceAgent}
+        />
         {botCreate}
         {projectModalEl}
         {archiveProjDialog}
@@ -2450,7 +2662,7 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, go }: {
+function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; sessions: Session[]; projects: ProjectView[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
@@ -2463,6 +2675,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   onPhoneFilesChange?: (sid: string, count: number) => void
   /** Incrementing trigger from PhoneConvBar to reopen the session's saved file preview modal. */
   phoneOpenFilesSeq?: number
+  /** Incrementing trigger from Keeper Profile Sheet to open the low-frequency session options sheet on demand. */
+  phoneOpenOptionsSeq?: number
 ; onTitle?: (title: string) => void
   /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
@@ -3013,6 +3227,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         onTogglePlan={togglePlan}
         onExecuteCommand={executeCommand}
         allowNew={!isBotAgent}
+        hidePhoneOptions={phone && isBotAgent}
+        openOptionsSeq={phoneOpenOptionsSeq}
         footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
           disabled={workspaceDisabled} disabledReason={workspaceReason}
           lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}

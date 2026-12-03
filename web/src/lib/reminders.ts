@@ -9,6 +9,7 @@ import { notifyNow } from './native'
 import { useStore } from './store'
 import { useT } from './i18n'
 import { formatReminderPlainText } from '../features/notifications/reminderSummary'
+import { claimOsNotificationSlot, getViewedTargets } from '../features/notifications/reminderReadStore'
 
 export interface ServerReminder {
   id: string
@@ -216,11 +217,19 @@ export function useReminderAlerts(): void {
           if (stop || alerted.current.has(item.id)) continue
           alerted.current.add(item.id)
           pushTriggeredReminder(item)
-          void notifyNow(t('reminders.notify.title'), fmt(item), {
-            hash: item.sessionId ? `#/chat/${encodeURIComponent(item.sessionId)}` : '#/today',
-            key: `rem:${item.id}`,
-            tags: [`rem:${item.id}`],
-          })
+          const viewed = getViewedTargets()
+          const alreadyViewing = item.sessionId
+            ? viewed.some((vt) => vt.kind === 'session' && vt.sessionId === item.sessionId)
+            : viewed.some((vt) => vt.kind === 'today')
+          const cleanTitle = formatReminderPlainText(item.title, 80).trim()
+          const canNotifyOs = !alreadyViewing && claimOsNotificationSlot(`rem_title:${cleanTitle || item.id}`, 120_000)
+          if (canNotifyOs) {
+            void notifyNow(t('reminders.notify.title'), fmt(item), {
+              hash: item.sessionId ? `#/chat/${encodeURIComponent(item.sessionId)}` : '#/today',
+              key: `rem:${item.id}`,
+              tags: [`rem:${item.id}`],
+            })
+          }
           toast(t('reminders.notify.toast', { title: formatReminderPlainText(item.title, 120) || item.title }), { tone: 'default' })
           try { await hubClient.post(`/api/v1/reminders/${encodeURIComponent(item.id)}/ack`, {}) } catch { alerted.current.delete(item.id) }
         }

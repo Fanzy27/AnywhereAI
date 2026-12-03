@@ -1,32 +1,57 @@
 /**
- * Mobile first-run: streamlined 1-step connect flow for already-configured servers.
- * - Stage 1 (`connect`): Language + compact theme/color bar (shown ONCE here) + scan/paste connection code.
- * - Once connected: Daily digest (`/api/v1/daily-digest`) is a single server-side configuration shared with desktop.
- *   When the server already has documents or another paired device, inherit the server's digest config directly and
- *   enter AnywhereAI immediately without showing a duplicate appearance bar or asking to configure daily digest again.
- * - Only on a brand-new uninitialized server (0 documents, <=1 device) does Stage 2 (`daily`) appear — without
- *   repeating the appearance bar.
+ * Mobile first-run (Plan A — Scan-First minimal layout with on-demand bottom sheets):
+ * - Landing (`connect`): Clean, airy hero + thumb-zone primary CTA ("Scan QR to connect")
+ *   with secondary "Paste code" and "Manual setup" actions.
+ * - Appearance & language live in an on-demand bottom sheet (top-right pill) so they never
+ *   clutter the pairing flow and never repeat after connecting.
+ * - Manual setup (connection code or URL + token + optional device name) and the 2-step guide
+ *   live in dedicated bottom sheets.
+ * - Once connected: Stage 2 lets the user confirm their preferred mobile chat layout
+ *   (Scheme C "Clean keeper roster" default vs Scheme A "Chat-first · Top switcher").
+ *   Daily digest (`/api/v1/daily-digest`) is inherited directly when the server already has
+ *   documents; only a brand-new empty server also shows the Daily Digest card in Stage 2.
  */
-import { useEffect, useRef, useState } from 'react'
-import { CalendarClock, ClipboardPaste } from 'lucide-react'
-import { AiMark, Check, X } from '../../ui/icons'
-import { AutoGrowTextarea, Button, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  CalendarClock,
+  ClipboardPaste,
+  HelpCircle,
+  Loader2,
+  Palette,
+  ScanLine,
+  SlidersHorizontal,
+} from 'lucide-react'
+import { AiMark, Check, Laptop, X } from '../../ui/icons'
+import { AutoGrowTextarea, Button, Overlay, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import { isScanSupported } from '../../ui/ScanCode'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { getHub, setHub, useHub, HubClient, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
+import {
+  parseConnectionCode,
+  exchangeConnectionCode,
+  consumePendingConnectCode,
+  subscribePendingConnectCode,
+} from '../../lib/api/join'
 import { checkServer, initializeDocuments } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
-import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, MobileLayoutPreview, MobileLayoutStylePicker, ThemeModePicker } from './lookControls'
 import { ServerSetupGuide } from './ServerSetupGuide'
 import './settings.css'
 
+type ActiveSheet = null | 'look' | 'manual' | 'guide'
+type ManualTab = 'code' | 'url'
+
 const localTimeZone = () => {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' } catch { return 'Asia/Shanghai' }
+}
+
+const hostLabel = (rawUrl: string): string => {
+  try { return new URL(rawUrl).host || rawUrl } catch { return rawUrl }
 }
 
 /**
@@ -38,19 +63,24 @@ export function shouldSkipMobileDailySetup(checked: { documents: number; devices
   return checked.documents > 0
 }
 
-export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void; onClose?: () => void }) {
+export function MobileOnboarding({ go, onClose }: { go: (page: 'today' | 'chat') => void; onClose?: () => void }) {
   const t = useT()
   const p = usePrefs()
   const { toast, lang, setLang, theme, setTheme, accent, setAccent } = useStore()
   const hub = useHub()
 
   const [stage, setStage] = useState<'connect' | 'daily'>('connect')
+  const [needsDailySetup, setNeedsDailySetup] = useState(true)
+  const [syncedDaily, setSyncedDaily] = useState(false)
+  const [remoteDailySnap, setRemoteDailySnap] = useState<{ enabled: boolean; localTime: string } | null>(null)
+  const [sheet, setSheet] = useState<ActiveSheet>(null)
+  const [manualTab, setManualTab] = useState<ManualTab>('code')
+
   const [code, setCode] = useState('')
   const codeRef = useRef<HTMLTextAreaElement | null>(null)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [advanced, setAdvanced] = useState(false)
   const [url, setUrl] = useState(getHub()?.url ?? '')
   const [token, setToken] = useState('')
   const [activeHub, setActiveHub] = useState<HubConfig | null>(hub)
@@ -60,25 +90,61 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
   const [dailyTz, setDailyTz] = useState(localTimeZone)
   const [dailyTouched, setDailyTouched] = useState(false)
 
+  const scanSupported = isScanSupported()
+
   useEffect(() => {
     const initial = consumePendingConnectCode()
-    if (initial) { setCode(initial); setStage('connect') }
-    return subscribePendingConnectCode((next) => { setCode(next); setStage('connect') })
+    if (initial) { setCode(initial); setError(''); setStage('connect'); setSheet(null) }
+    return subscribePendingConnectCode((next) => {
+      setCode(next)
+      setError('')
+      setStage('connect')
+      setSheet(null)
+    })
   }, [])
 
-  const pasteCode = async () => {
+  const resolveFallbackUrl = (): string | undefined => {
+    const trimmed = url.trim()
+    if (trimmed && trimmed !== '/') return trimmed
+    const saved = getHub()?.url
+    if (saved && saved !== '/') return saved
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      return window.location.origin
+    }
+    return undefined
+  }
+
+  const parsedCode = useMemo(
+    () => (code.trim() ? parseConnectionCode(code, resolveFallbackUrl()) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [code, url],
+  )
+
+  const renderErrorText = (err: string): string => {
+    if (err === 'E_CONNECTION_CODE') return t('first.join.invalid')
+    if (/^E_[A-Z_]+$/.test(err)) return t('mobileSetup.error', { code: errText(t, err) })
+    return err
+  }
+
+  const pasteCode = async (openSheetIfFallback = false) => {
     try {
       const text = await navigator.clipboard?.readText?.()
       if (typeof text === 'string' && text.trim()) {
         setCode(text.trim())
         setError('')
+        toast(t('mobileSetup.pasted'), { tone: 'ok' })
         return
       }
       toast(t('scan.pasteEmpty'))
     } catch {
       toast(t('scan.pasteDenied'))
     }
-    codeRef.current?.focus()
+    if (openSheetIfFallback) {
+      setManualTab('code')
+      setSheet('manual')
+    } else {
+      codeRef.current?.focus()
+    }
   }
 
   const loadDailyFromHub = async (target: HubConfig): Promise<{ enabled: boolean; localTime: string; timezone: string } | null> => {
@@ -99,24 +165,12 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
   const finishOrAdvance = async (checked: { hub: HubConfig; devices: number; documents: number }) => {
     const remoteDaily = await loadDailyFromHub(checked.hub)
-    if (shouldSkipMobileDailySetup(checked)) {
-      const cur = getPrefs()
-      setPrefs({
-        packApplied: true,
-        onboardingDone: true,
-        guideDone: cur.onboardingDone ? cur.guideDone : false,
-        setup: {
-          ...cur.setup,
-          version: 4,
-          mode: 'remote',
-          ...(remoteDaily ? { dailyEnabled: remoteDaily.enabled, dailyTime: remoteDaily.localTime } : {}),
-        },
-      })
-      toast(t(remoteDaily ? 'mobileSetup.connectedSynced' : 'mobileSetup.connected'), { tone: 'ok' })
-      go('today')
-      return
-    }
-    toast(t('mobileSetup.connected'), { tone: 'ok' })
+    const skipDaily = shouldSkipMobileDailySetup(checked)
+    setNeedsDailySetup(!skipDaily)
+    setSyncedDaily(Boolean(skipDaily && remoteDaily))
+    setRemoteDailySnap(remoteDaily ? { enabled: remoteDaily.enabled, localTime: remoteDaily.localTime } : null)
+    toast(t(skipDaily && remoteDaily ? 'mobileSetup.connectedSynced' : 'mobileSetup.connected'), { tone: 'ok' })
+    setSheet(null)
     setStage('daily')
   }
 
@@ -127,7 +181,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
       const target = activeHub ?? hub
       if (!target) throw new Error('E_CONNECTION_REQUIRED')
       const checked = await checkServer(target)
-      if (dailyTouched) {
+      if (needsDailySetup && dailyTouched) {
         const tz = localTimeZone()
         await new HubClient({ hub: () => checked.hub, retries: 0 })
           .request('PATCH', '/api/v1/daily-digest', { body: { enabled: dailyEnabled, localTime: dailyTime, timezone: tz } })
@@ -138,13 +192,18 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
         docSync.acceptCommitted(r.documents)
       }
       const cur = getPrefs()
+      const syncedSetup = !needsDailySetup && remoteDailySnap
+        ? { dailyEnabled: remoteDailySnap.enabled, dailyTime: remoteDailySnap.localTime }
+        : needsDailySetup
+          ? { dailyEnabled, dailyTime }
+          : {}
       setPrefs({
         packApplied: true,
         onboardingDone: true,
         guideDone: cur.onboardingDone ? cur.guideDone : false,
-        setup: { ...cur.setup, version: 4, mode: 'remote', dailyEnabled, dailyTime },
+        setup: { ...cur.setup, version: 4, mode: 'remote', ...syncedSetup },
       })
-      go('today')
+      go(cur.mobileLayoutStyle === 'direct' ? 'chat' : 'today')
     } catch (e) {
       setError(isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'))
     } finally {
@@ -152,22 +211,20 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
     }
   }
 
-  const connect = async () => {
+  const connect = async (opts?: { codeOverride?: string; mode?: ManualTab }) => {
     if (busy) return
     setError(''); setBusy(true)
     try {
+      const activeCode = (opts?.codeOverride ?? code).trim()
+      const useManualUrl = opts?.mode === 'url' || (opts?.mode === undefined && activeCode === '')
       let hubConfig: HubConfig
-      if (code.trim() !== '') {
-        const fallbackUrl = (url.trim() && url.trim() !== '/' ? url.trim() : '')
-          || (getHub()?.url && getHub()?.url !== '/' ? getHub()!.url : '')
-          || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
-          || undefined
-        const parsed = parseConnectionCode(code, fallbackUrl)
+      if (!useManualUrl && activeCode !== '') {
+        const parsed = parseConnectionCode(activeCode, resolveFallbackUrl())
         if (parsed === null) throw new Error('E_CONNECTION_CODE')
         const joined = await exchangeConnectionCode(parsed, { deviceName: name.trim() || undefined, appVersion: '1.1' })
         hubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
       } else {
-        const candidate = { url, token: token.trim() }
+        const candidate = { url: url.trim(), token: token.trim() }
         if (!candidate.url || !candidate.token) throw new Error('E_VALIDATION')
         hubConfig = candidate
       }
@@ -175,10 +232,25 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
       docSync.reset()
       setHub(checked.hub)
       setActiveHub(checked.hub)
+      setSheet(null)
       await finishOrAdvance(checked)
     } catch (e) {
       setError(isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_NETWORK'))
-    } finally { setBusy(false) }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleScannedCode = (scanned: string) => {
+    const trimmed = scanned.trim()
+    setCode(trimmed)
+    setError('')
+    const parsed = parseConnectionCode(trimmed, resolveFallbackUrl())
+    if (parsed !== null) {
+      void connect({ codeOverride: trimmed, mode: 'code' })
+    } else {
+      setError('E_CONNECTION_CODE')
+    }
   }
 
   const continueExisting = async () => {
@@ -195,161 +267,510 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
     }
   }
 
+  const manualCanSubmit = manualTab === 'code'
+    ? code.trim() !== ''
+    : (url.trim() !== '' && token.trim() !== '')
+
   return (
     <div className="mobile-setup">
-      <div className="mobile-setup-card">
-        <div className="row between gap-2" style={{ alignItems: 'center' }}>
-          <span className="mobile-setup-badge"><AiMark size={13} aria-hidden />AnywhereAI</span>
-          <div className="row gap-2" style={{ alignItems: 'center' }}>
-            <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
-              <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
-              <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>
-            </div>
-            {onClose && (
-              <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}>
-                <X size={16} aria-hidden />
-              </button>
-            )}
-          </div>
-        </div>
-
+      <div className="mobile-setup-shell">
         {stage === 'connect' ? (
           <>
-            {/* Inline compact theme + color picker — shown once on the connect screen, never repeated after connecting */}
-            <div className="mobile-look-bar">
-              <ThemeModePicker compact label={t('settings.look.theme')} value={theme} onChange={setTheme} />
-              <AccentSwatchPicker compact label={t('settings.look.accent')} value={accent} onChange={setAccent} />
-            </div>
-
-            <div className="stack gap-1">
-              <h1>{t('mobileSetup.title')}</h1>
-              <p className="settings-hint">{t('mobileSetup.lead')}</p>
-            </div>
-
-            <ol className="mobile-setup-steps">
-              <li><span>1</span><span>{t('mobileSetup.step1')}</span></li>
-              <li><span>2</span><span>{isScanSupported() ? t('mobileSetup.step2') : t('mobileSetup.step2Paste')}</span></li>
-            </ol>
-
-            {hub && (
-              <div className="mobile-setup-current">
-                <span className="settings-hint">{t('mobileSetup.current', { url: hub.url })}</span>
-                <Button variant="secondary" disabled={busy} onClick={() => void continueExisting()}>{t('mobileSetup.continue')}</Button>
+            {/* Top utility bar: quiet appearance & guide triggers (zero clutter on main canvas) */}
+            <header className="mobile-top">
+              <div className="mobile-top-actions">
+                <button
+                  type="button"
+                  className="mobile-util-pill"
+                  onClick={() => setSheet('look')}
+                  aria-label={t('mobileSetup.lookTitle')}
+                >
+                  <Palette size={15} strokeWidth={1.85} aria-hidden />
+                  <span>{t('mobileSetup.look')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-util-icon"
+                  onClick={() => setSheet('guide')}
+                  aria-label={t('mobileSetup.guideTitle')}
+                >
+                  <HelpCircle size={17} strokeWidth={1.85} aria-hidden />
+                </button>
+                {onClose && (
+                  <button
+                    type="button"
+                    className="mobile-util-icon"
+                    aria-label={t('common.close')}
+                    onClick={onClose}
+                  >
+                    <X size={17} aria-hidden />
+                  </button>
+                )}
               </div>
-            )}
+            </header>
 
-            <label className="agent-setup-field">
-              <span className="field-label">{t('mobileSetup.code')}</span>
-              <AutoGrowTextarea
-                ref={codeRef}
-                className="textarea"
-                minRows={2}
-                value={code}
-                disabled={busy}
-                placeholder={t('first.join.placeholder')}
-                onChange={(e) => setCode(e.target.value)}
-                aria-label={t('mobileSetup.code')}
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-              />
-              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                <ScanCodeButton disabled={busy} onResult={(value) => setCode(value)} />
-                <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={busy} onClick={() => void pasteCode()}>
+            {/* Centered airy brand hero */}
+            <main className="mobile-hero">
+              <div className="mobile-hero-mark-wrap" aria-hidden>
+                <span className="mobile-hero-halo" />
+                <span className="mobile-hero-emblem">
+                  <AiMark size={40} />
+                </span>
+              </div>
+              <span className="mobile-hero-brand">AnywhereAI</span>
+              <h1 className="mobile-hero-title">{t('mobileSetup.title')}</h1>
+              <p className="mobile-hero-sub">{t('mobileSetup.heroSub')}</p>
+
+              {/* Detected / pasted connection code confirmation card */}
+              {code.trim() !== '' && (
+                <div className="mobile-detected-card">
+                  <div className="mobile-detected-head">
+                    <span className={cx('mobile-detected-badge', parsedCode ? 'is-ok' : 'is-raw')}>
+                      {parsedCode && <Check size={13} strokeWidth={2.4} aria-hidden />}
+                      <span>{parsedCode ? t('mobileSetup.parsedHost') : t('mobileSetup.code')}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="mobile-detected-clear"
+                      aria-label={t('common.close')}
+                      disabled={busy}
+                      onClick={() => { setCode(''); setError('') }}
+                    >
+                      <X size={14} aria-hidden />
+                    </button>
+                  </div>
+                  <div className="mobile-detected-host">
+                    {parsedCode ? hostLabel(parsedCode.url) : code.trim()}
+                  </div>
+                </div>
+              )}
+
+              {/* Existing hub resume card (only shown when no new code is staged) */}
+              {hub && code.trim() === '' && (
+                <div className="mobile-existing-card">
+                  <div className="mobile-existing-copy">
+                    <span className="mobile-existing-dot" aria-hidden />
+                    <span className="mobile-existing-url">{t('mobileSetup.current', { url: hostLabel(hub.url) })}</span>
+                  </div>
+                  <Button variant="secondary" size="sm" disabled={busy} onClick={() => void continueExisting()}>
+                    {t('mobileSetup.continue')}
+                  </Button>
+                </div>
+              )}
+
+              {/* Inline error banner (shown on main screen when manual sheet is closed) */}
+              {error !== '' && sheet !== 'manual' && (
+                <p className="mobile-err-banner" role="alert">
+                  {renderErrorText(error)}
+                </p>
+              )}
+            </main>
+
+            {/* Bottom thumb-zone action dock */}
+            <footer className="mobile-dock">
+              {code.trim() !== '' ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="lg"
+                  block
+                  className="mobile-primary-cta"
+                  disabled={busy}
+                  onClick={() => void connect({ mode: 'code' })}
+                >
+                  {busy ? (
+                    <>
+                      <Loader2 size={18} className="spin" aria-hidden />
+                      <span>{t('mobileSetup.connecting')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{t('mobileSetup.connect')}</span>
+                      <ArrowRight size={17} strokeWidth={2} aria-hidden />
+                    </>
+                  )}
+                </Button>
+              ) : scanSupported ? (
+                <ScanCodeButton
+                  variant="primary"
+                  size="lg"
+                  block
+                  className="mobile-primary-cta"
+                  disabled={busy}
+                  label={t('mobileSetup.scanConnect')}
+                  scanningLabel={t('scan.opening')}
+                  onResult={handleScannedCode}
+                  onError={(msg) => setError(msg)}
+                />
+              ) : (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="lg"
+                  block
+                  className="mobile-primary-cta"
+                  disabled={busy}
+                  icon={ClipboardPaste}
+                  onClick={() => void pasteCode(true)}
+                >
                   {t('scan.paste')}
                 </Button>
-                <span className="settings-hint grow">{isScanSupported() ? t('mobileSetup.codeHint') : t('scan.iosHint')}</span>
+              )}
+
+              <div className={cx('mobile-dock-sub', !scanSupported && code.trim() === '' && 'is-single')}>
+                {(scanSupported || code.trim() !== '') && (
+                  <button
+                    type="button"
+                    className="mobile-soft-cta"
+                    disabled={busy}
+                    onClick={() => void pasteCode(true)}
+                  >
+                    <ClipboardPaste size={15} strokeWidth={1.9} aria-hidden />
+                    <span>{t('scan.paste')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mobile-soft-cta"
+                  disabled={busy}
+                  onClick={() => { setError(''); setManualTab('code'); setSheet('manual') }}
+                >
+                  <SlidersHorizontal size={15} strokeWidth={1.9} aria-hidden />
+                  <span>{t('mobileSetup.manual')}</span>
+                </button>
               </div>
-            </label>
-            <label className="agent-setup-field">
-              <span className="field-label">{t('mobileSetup.name')}</span>
-              <input className="input" value={name} disabled={busy} placeholder={t('mobileSetup.namePh')} onChange={(e) => setName(e.target.value)} aria-label={t('mobileSetup.name')} />
-            </label>
-            <details className="agent-setup-help" open={advanced} onToggle={(e) => setAdvanced((e.target as HTMLDetailsElement).open)}>
-              <summary className="settings-hint">{t('mobileSetup.advanced')}</summary>
-              <div className="stack gap-2" style={{ marginTop: 8 }}>
-                <label className="agent-setup-field"><span className="field-label">{t('first.server.url')}</span><input className="input" value={url} disabled={busy} placeholder="https://hub.example.com" onChange={(e) => setUrl(e.target.value)} /></label>
-                <label className="agent-setup-field"><span className="field-label">{t('first.server.token')}</span><input className="input" type="password" autoComplete="off" value={token} disabled={busy} placeholder={t('first.server.token')} onChange={(e) => setToken(e.target.value)} /></label>
-              </div>
-            </details>
-            {error !== '' && (
-              <p className="settings-err" role="alert">
-                {error === 'E_CONNECTION_CODE' ? t('first.join.invalid') : t('mobileSetup.error', { code: errText(t, error) })}
-              </p>
-            )}
-            <Button variant="primary" size="lg" block disabled={busy || (code.trim() === '' && (!url.trim() || !token.trim()))} onClick={() => void connect()}>
-              {busy ? t('mobileSetup.connecting') : t('mobileSetup.connect')}
-            </Button>
-            <ServerSetupGuide
+
+              <button
+                type="button"
+                className="mobile-guide-link"
+                onClick={() => setSheet('guide')}
+              >
+                {t('mobileSetup.howToGet')}
+              </button>
+            </footer>
+
+            {/* Sheet 1: Appearance & Language (on-demand only — never clutters landing or repeats in stage 2) */}
+            <Overlay
+              open={sheet === 'look'}
+              onClose={() => setSheet(null)}
+              title={t('mobileSetup.lookTitle')}
               compact
-              defaultTab="installed"
-              tabs={['installed', 'credentials', 'prereqs']}
-            />
-            <p className="settings-hint">{t('mobileSetup.note')}</p>
+            >
+              <div className="mobile-sheet-stack">
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-label">{t('settings.look.theme')}</span>
+                  <ThemeModePicker label={t('settings.look.theme')} value={theme} onChange={setTheme} />
+                </div>
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-label">{t('settings.look.accent')}</span>
+                  <AccentSwatchPicker label={t('settings.look.accent')} value={accent} onChange={setAccent} />
+                </div>
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-label">{t('onboarding.s1.lang')}</span>
+                  <div className="mobile-lang-seg" role="group" aria-label={t('onboarding.s1.lang')}>
+                    <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>简体中文</button>
+                    <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>English</button>
+                  </div>
+                </div>
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-label">{t('settings.look.mobileLayoutStyle')}</span>
+                  <MobileLayoutStylePicker
+                    label={t('settings.look.mobileLayoutStyle')}
+                    value={p.mobileLayoutStyle}
+                    onChange={(v) => setPrefs({ mobileLayoutStyle: v })}
+                  />
+                </div>
+
+                <Button type="button" variant="primary" size="lg" block onClick={() => setSheet(null)}>
+                  {t('common.done')}
+                </Button>
+              </div>
+            </Overlay>
+
+            {/* Sheet 2: Manual Setup (Connection code | URL & Token + Optional Device Name) */}
+            <Overlay
+              open={sheet === 'manual'}
+              onClose={() => setSheet(null)}
+              title={t('mobileSetup.manualTitle')}
+              compact
+            >
+              <div className="mobile-sheet-stack">
+                <div className="mobile-lang-seg" role="tablist" aria-label={t('first.connect.methodLabel')}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={manualTab === 'code'}
+                    className={cx(manualTab === 'code' && 'is-on')}
+                    onClick={() => { setManualTab('code'); setError('') }}
+                  >
+                    {t('mobileSetup.tabCode')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={manualTab === 'url'}
+                    className={cx(manualTab === 'url' && 'is-on')}
+                    onClick={() => { setManualTab('url'); setError('') }}
+                  >
+                    {t('mobileSetup.tabManual')}
+                  </button>
+                </div>
+
+                {manualTab === 'code' ? (
+                  <div className="mobile-sheet-sec">
+                    <div className="row between gap-2" style={{ alignItems: 'center' }}>
+                      <label className="mobile-sheet-label" htmlFor="mobile-join-code">{t('mobileSetup.code')}</label>
+                      <button
+                        type="button"
+                        className="mobile-inline-paste"
+                        disabled={busy}
+                        onClick={() => void pasteCode(false)}
+                      >
+                        <ClipboardPaste size={13} aria-hidden />
+                        <span>{t('mobileSetup.pasteShort')}</span>
+                      </button>
+                    </div>
+                    <AutoGrowTextarea
+                      ref={codeRef}
+                      id="mobile-join-code"
+                      className="textarea"
+                      minRows={2}
+                      value={code}
+                      disabled={busy}
+                      placeholder={t('first.join.placeholder')}
+                      onChange={(e) => { setCode(e.target.value); setError('') }}
+                      aria-label={t('mobileSetup.code')}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                    />
+                    {parsedCode && (
+                      <div className="mobile-parsed-chip">
+                        <Check size={12} strokeWidth={2.5} aria-hidden />
+                        <span>{t('mobileSetup.parsedHost')}: {hostLabel(parsedCode.url)}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="stack gap-3">
+                    <label className="agent-setup-field">
+                      <span className="mobile-sheet-label">{t('first.server.url')}</span>
+                      <input
+                        className="input"
+                        value={url}
+                        disabled={busy}
+                        placeholder="https://hub.example.com"
+                        onChange={(e) => { setUrl(e.target.value); setError('') }}
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label className="agent-setup-field">
+                      <span className="mobile-sheet-label">{t('first.server.token')}</span>
+                      <input
+                        className="input"
+                        type="password"
+                        autoComplete="off"
+                        value={token}
+                        disabled={busy}
+                        placeholder={t('first.server.token')}
+                        onChange={(e) => { setToken(e.target.value); setError('') }}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                <label className="agent-setup-field">
+                  <span className="mobile-sheet-label">{t('mobileSetup.name')}</span>
+                  <input
+                    className="input"
+                    value={name}
+                    disabled={busy}
+                    placeholder={t('mobileSetup.namePh')}
+                    onChange={(e) => setName(e.target.value)}
+                    aria-label={t('mobileSetup.name')}
+                  />
+                </label>
+
+                {error !== '' && (
+                  <p className="mobile-err-banner" role="alert">
+                    {renderErrorText(error)}
+                  </p>
+                )}
+
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="lg"
+                  block
+                  disabled={busy || !manualCanSubmit}
+                  onClick={() => void connect({ mode: manualTab })}
+                >
+                  {busy ? (
+                    <>
+                      <Loader2 size={16} className="spin" aria-hidden />
+                      <span>{t('mobileSetup.connecting')}</span>
+                    </>
+                  ) : (
+                    t('mobileSetup.connect')
+                  )}
+                </Button>
+              </div>
+            </Overlay>
+
+            {/* Sheet 3: Clean 2-step guide + collapsible ServerSetupGuide */}
+            <Overlay
+              open={sheet === 'guide'}
+              onClose={() => setSheet(null)}
+              title={t('mobileSetup.guideTitle')}
+              compact
+            >
+              <div className="mobile-sheet-stack">
+                <div className="mobile-guide-cards">
+                  <div className="mobile-guide-step">
+                    <span className="mobile-guide-icon" aria-hidden><Laptop size={17} /></span>
+                    <div className="stack gap-1">
+                      <strong>{t('mobileSetup.guideS1Title')}</strong>
+                      <p>{t('mobileSetup.step1')}</p>
+                    </div>
+                  </div>
+                  <div className="mobile-guide-step">
+                    <span className="mobile-guide-icon" aria-hidden><ScanLine size={17} /></span>
+                    <div className="stack gap-1">
+                      <strong>{t('mobileSetup.guideS2Title')}</strong>
+                      <p>{scanSupported ? t('mobileSetup.step2') : t('mobileSetup.step2Paste')}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <ServerSetupGuide
+                  compact
+                  defaultTab="installed"
+                  tabs={['installed', 'credentials', 'prereqs']}
+                />
+
+                <Button type="button" variant="primary" size="lg" block onClick={() => setSheet(null)}>
+                  {t('common.done')}
+                </Button>
+              </div>
+            </Overlay>
           </>
         ) : (
-          <>
-            <div className="onb-connected-bar" role="status">
-              <Check size={15} aria-hidden />
-              <span>{t('mobileSetup.connected')}</span>
-            </div>
-            <div className="stack gap-1">
-              <h1>{t('first.daily.title')}</h1>
-              <p className="settings-hint">{t('first.daily.lead')}</p>
-            </div>
-            <div className="onb-digest-card is-compact">
-              <div className="row between gap-2" style={{ alignItems: 'center' }}>
-                <div className="row gap-2" style={{ alignItems: 'center' }}>
-                  <CalendarClock size={16} aria-hidden />
-                  <strong>{t('settings.daily.enable')}</strong>
-                  <Pill tone="accent">{t('first.daily.badge')}</Pill>
-                </div>
-                <Switch
-                  checked={dailyEnabled}
-                  onChange={(v) => { setDailyEnabled(v); setDailyTouched(true) }}
-                  label={t('settings.daily.enable')}
+          /* Stage 2: Mobile chat layout choice (+ Daily Digest only for brand-new uninitialized server) */
+          <div className="mobile-daily-stage">
+            <header className="mobile-top">
+              <div className="mobile-top-actions">
+                {onClose && (
+                  <button type="button" className="mobile-util-icon" aria-label={t('common.close')} onClick={onClose}>
+                    <X size={17} aria-hidden />
+                  </button>
+                )}
+              </div>
+            </header>
+
+            <main className="mobile-daily-body">
+              <div className="onb-connected-bar" role="status">
+                <Check size={15} aria-hidden />
+                <span>{t(syncedDaily ? 'mobileSetup.connectedSynced' : 'mobileSetup.connected')}</span>
+              </div>
+
+              <div className="stack gap-1">
+                <h1 className="mobile-daily-title">
+                  {t(needsDailySetup ? 'mobileSetup.finishTitle' : 'mobileSetup.layoutStageTitle')}
+                </h1>
+                <p className="settings-hint">
+                  {t(needsDailySetup ? 'mobileSetup.finishLead' : 'mobileSetup.layoutStageLead')}
+                </p>
+              </div>
+
+              <div className="stack gap-2">
+                {needsDailySetup && (
+                  <div className="row between gap-2 wrap" style={{ alignItems: 'baseline' }}>
+                    <span className="mobile-sheet-label">{t('settings.look.mobileLayoutStyle')}</span>
+                    <span className="settings-hint">{t('mobileSetup.layoutSectionHint')}</span>
+                  </div>
+                )}
+                <MobileLayoutPreview value={p.mobileLayoutStyle} compact={needsDailySetup} />
+                <MobileLayoutStylePicker
+                  variant="segmented"
+                  label={t('settings.look.mobileLayoutStyle')}
+                  value={p.mobileLayoutStyle}
+                  onChange={(v) => setPrefs({ mobileLayoutStyle: v })}
                 />
               </div>
-              <div className={cx('stack gap-2 onb-digest-picker', !dailyEnabled && 'is-muted')}>
-                <div className="daily-preset-pills" role="radiogroup" aria-label={t('first.daily.pickTime')}>
-                  {DAILY_TIME_PRESETS.map((pr) => (
-                    <button
-                      key={pr.time}
-                      type="button"
-                      role="radio"
-                      aria-checked={dailyEnabled && dailyTime === pr.time}
-                      className={cx('daily-preset-pill', dailyEnabled && dailyTime === pr.time && 'is-on')}
-                      onClick={() => { setDailyEnabled(true); setDailyTime(pr.time); setDailyTouched(true) }}
-                    >
-                      {pr.time}
-                    </button>
-                  ))}
+
+              {needsDailySetup && (
+                <div className="onb-digest-card is-compact">
+                  <div className="row between gap-2" style={{ alignItems: 'center' }}>
+                    <div className="row gap-2" style={{ alignItems: 'center' }}>
+                      <CalendarClock size={16} aria-hidden />
+                      <strong>{t('settings.daily.enable')}</strong>
+                      <Pill tone="accent">{t('first.daily.badge')}</Pill>
+                    </div>
+                    <Switch
+                      checked={dailyEnabled}
+                      onChange={(v) => { setDailyEnabled(v); setDailyTouched(true) }}
+                      label={t('settings.daily.enable')}
+                    />
+                  </div>
+                  <div className={cx('stack gap-2 onb-digest-picker', !dailyEnabled && 'is-muted')}>
+                    <div className="daily-preset-pills" role="radiogroup" aria-label={t('first.daily.pickTime')}>
+                      {DAILY_TIME_PRESETS.map((pr) => (
+                        <button
+                          key={pr.time}
+                          type="button"
+                          role="radio"
+                          aria-checked={dailyEnabled && dailyTime === pr.time}
+                          className={cx('daily-preset-pill', dailyEnabled && dailyTime === pr.time && 'is-on')}
+                          onClick={() => { setDailyEnabled(true); setDailyTime(pr.time); setDailyTouched(true) }}
+                        >
+                          {pr.time}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="row gap-2" style={{ alignItems: 'center' }}>
+                      <TimeField
+                        value={dailyTime}
+                        ariaLabel={t('settings.daily.time')}
+                        sheetTitle={t('settings.daily.time')}
+                        onChange={(v) => { if (v) { setDailyEnabled(true); setDailyTime(v); setDailyTouched(true) } }}
+                      />
+                      <span className="settings-hint">{dailyTz}</span>
+                    </div>
+                  </div>
+                  <p className="onb-digest-foot">
+                    {dailyEnabled
+                      ? t('first.daily.scheduleOn', { time: dailyTime, tz: dailyTz })
+                      : t('first.daily.scheduleOff')}
+                  </p>
                 </div>
-                <div className="row gap-2" style={{ alignItems: 'center' }}>
-                  <TimeField
-                    value={dailyTime}
-                    ariaLabel={t('settings.daily.time')}
-                    sheetTitle={t('settings.daily.time')}
-                    onChange={(v) => { if (v) { setDailyEnabled(true); setDailyTime(v); setDailyTouched(true) } }}
-                  />
-                  <span className="settings-hint">{dailyTz}</span>
-                </div>
-              </div>
-              <p className="onb-digest-foot">
-                {dailyEnabled
-                  ? t('first.daily.scheduleOn', { time: dailyTime, tz: dailyTz })
-                  : t('first.daily.scheduleOff')}
-              </p>
-            </div>
-            {error !== '' && (
-              <p className="settings-err" role="alert">
-                {t('mobileSetup.error', { code: errText(t, error) })}
-              </p>
-            )}
-            <Button variant="primary" size="lg" block disabled={busy} onClick={() => void finishAndEnter()}>
-              {busy ? t('first.busy') : t('first.done.go')}
-            </Button>
-          </>
+              )}
+
+              {error !== '' && (
+                <p className="mobile-err-banner" role="alert">
+                  {renderErrorText(error)}
+                </p>
+              )}
+            </main>
+
+            <footer className="mobile-dock">
+              <Button
+                type="button"
+                variant="primary"
+                size="lg"
+                block
+                className="mobile-primary-cta"
+                disabled={busy}
+                onClick={() => void finishAndEnter()}
+              >
+                {busy ? t('first.busy') : t('first.done.go')}
+              </Button>
+            </footer>
+          </div>
         )}
       </div>
     </div>

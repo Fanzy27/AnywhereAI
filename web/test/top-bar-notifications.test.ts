@@ -5,6 +5,9 @@ import {
   buildLiveReminderFeed,
   categoryOfNotification,
   computeArrivalBatch,
+  isExtractionItemViewedByTargets,
+  isNotificationViewedByTargets,
+  isPendingItemViewedByTargets,
   isReportNotificationKind,
   matchingUnreadForViewedTarget,
   mergeReadMaps,
@@ -40,6 +43,9 @@ test('resolveNotificationTarget maps server notification kinds and refs to exact
   })
   assert.deepEqual(resolveNotificationTarget({ id: 9, kind: 'quiet_digest', ref: null }), { page: 'chat', param: 'se_chief' })
   assert.deepEqual(resolveNotificationTarget({ id: 13, kind: 'custom_notice', ref: null }), { page: 'today' })
+  assert.deepEqual(resolveNotificationTarget({ id: 14, kind: 'calendar_conflict', ref: null }), { page: 'inbox' })
+  assert.deepEqual(resolveNotificationTarget({ id: 15, kind: 'project_escalation', ref: null }), { page: 'chat', param: 'se_chief' })
+  assert.deepEqual(resolveNotificationTarget({ id: 16, kind: 'watcher_failed', ref: null }), { page: 'settings', param: 'notifications' })
   assert.equal(parseHashTarget('https://evil.example/x'), null)
   assert.equal(parseHashTarget('#/unknown/page'), null)
 })
@@ -69,6 +75,8 @@ test('buildLiveReminderFeed merges all sources, tracks unread state, and sorts u
     extraction: {
       candidates: [
         { id: 'c_doc', sourceId: 'src_1', kind: 'doc_patch', title: '更新架构文档', confidence: 0.9, evidence: [{ sourceId: 'src_1', externalId: 'e1', quote: '新增模块说明' }], payload: {}, status: 'pending', createdAt: 800 },
+        { id: 'c_todo', sourceId: 'src_1', kind: 'todo', title: '今天提交报销单', confidence: 0.9, evidence: [{ sourceId: 'src_1', externalId: 'e2', quote: '今天下班前' }], payload: { target: { path: 'todo.md', section: 'Today', base_revision: 1 }, line: { text: '提交报销单', prio: 'high' }, why: '紧急' }, status: 'pending', createdAt: 850 },
+        { id: 'c_todo_norm', sourceId: 'src_1', kind: 'todo', title: '下周整理笔记', confidence: 0.9, evidence: [], payload: { target: { path: 'todo.md', section: 'Backlog', base_revision: 1 }, line: { text: '整理笔记', prio: 'low', due: '2099-12-31' }, why: '常规' }, status: 'pending', createdAt: 820 },
         { id: 'c_task', sourceId: 'src_1', kind: 'task', title: '隐藏任务候选', confidence: 0.9, evidence: [], payload: {}, status: 'pending', createdAt: 2000 },
       ],
       proposals: [
@@ -108,8 +116,13 @@ test('buildLiveReminderFeed merges all sources, tracks unread state, and sorts u
     t,
   })
 
-  // Task candidates wait on Anywhere (not the user) and must be excluded.
+  // Task candidates (L4) and doc_patch candidates (L3 Inbox-only) must be excluded from Bell notifications.
   assert.equal(feed.some((x) => x.id === 'ext:cand:c_task'), false)
+  assert.equal(feed.some((x) => x.id === 'ext:cand:c_doc'), false)
+
+  // Todo candidates DO enter notifications: high-priority is marked urgent (L1), normal is non-urgent (L2).
+  assert.equal(feed.find((x) => x.id === 'ext:cand:c_todo')?.urgent, true)
+  assert.equal(feed.find((x) => x.id === 'ext:cand:c_todo_norm')?.urgent, false)
 
   // Unread items come before read items, sorted newest first.
   const unreadIds = feed.filter((x) => !x.read).map((x) => x.id)
@@ -120,7 +133,8 @@ test('buildLiveReminderFeed merges all sources, tracks unread state, and sorts u
     'calsync:cf_1',
     'ext:prop:p_1',
     'notif:10',
-    'ext:cand:c_doc',
+    'ext:cand:c_todo',
+    'ext:cand:c_todo_norm',
   ])
   assert.deepEqual(readIds, ['inbox:ses_1:rq_1', 'notif:11'])
 
@@ -415,14 +429,23 @@ test('matchingUnreadForViewedTarget marks notifications read on viewing Chat, In
     matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'candidate', id: 'cand_1' }] }).map((x) => x.id),
     ['ext:cand:cand_1'],
   )
-  assert.deepEqual(
-    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'confirmation', id: 'conf_1' }] }).map((x) => x.id).sort(),
-    ['ext:conf:conf_1', 'notif:6'],
-  )
-  assert.deepEqual(
-    matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'calsync', id: 'cf_1', docPath: 'calendar/2026-12' }] }).map((x) => x.id).sort(),
-    ['calsync:cf_1', 'notif:7'],
-  )
+  // Duplicate user_notifications for confirmations and calendar conflicts are merged onto one Bell row
+  // while preserving `notificationId` so reading clears both server records and OS tags.
+  assert.equal(feed.some((x) => x.id === 'notif:6'), false)
+  assert.equal(feed.some((x) => x.id === 'notif:7'), false)
+  const confItem = feed.find((x) => x.id === 'ext:conf:conf_1')
+  const calItem = feed.find((x) => x.id === 'calsync:cf_1')
+  assert.equal(confItem?.notificationId, 6)
+  assert.equal(calItem?.notificationId, 7)
+
+  const confMatched = matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'confirmation', id: 'conf_1' }] })
+  assert.deepEqual(confMatched.map((x) => x.id), ['ext:conf:conf_1'])
+  assert.ok(notificationDismissSpec(confMatched).keys.includes('notif:6'))
+
+  const calMatched = matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'calsync', id: 'cf_1', docPath: 'calendar/2026-12' }] })
+  assert.deepEqual(calMatched.map((x) => x.id), ['calsync:cf_1'])
+  assert.ok(notificationDismissSpec(calMatched).keys.includes('notif:7'))
+
   assert.deepEqual(
     matchingUnreadForViewedTarget(feed, { kind: 'inbox', entries: [{ type: 'review', notificationId: 8 }] }).map((x) => x.id),
     ['notif:8'],
@@ -440,6 +463,61 @@ test('matchingUnreadForViewedTarget marks notifications read on viewing Chat, In
   assert.ok(spec.keys.includes('notif:1'))
   assert.ok(spec.hashes.includes('#/chat/ses_exec_1'))
   assert.ok(spec.hashes.includes('#/inbox/acc_exec'))
+})
+
+test('Today/Calendar viewed targets auto-read relevant notices and foreground viewing suppresses OS pushes', () => {
+  const feed = buildLiveReminderFeed({
+    notifications: [
+      { id: 41, kind: 'todo_due', title: '待办到期', body: '提交预算', ref: null, priority: 70, createdAt: 1000, readAt: null },
+      { id: 42, kind: 'reminder_due', title: '一般提醒', body: '喝水', ref: null, priority: 80, createdAt: 1100, readAt: null },
+      { id: 43, kind: 'reminder_due', title: '文档提醒', body: '检查方案', ref: 'doc:projects/p1', priority: 80, createdAt: 1150, readAt: null },
+      { id: 44, kind: 'calendar_soon', title: '15 分钟后开会', body: '产品评审', ref: null, priority: 85, createdAt: 1200, readAt: null },
+    ],
+    triggeredReminders: [
+      { id: 'rem_today', title: '未关联会话的提醒', body: '站起来走走', dueAt: 1300, status: 'fired', triggeredAt: 1300 },
+    ],
+    liveInbox: [],
+    extraction: { candidates: [], proposals: [], acceptances: [], confirmations: [] },
+    calendarConflicts: [],
+    localNotices: [],
+    readMap: {},
+    t,
+  })
+
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'today' }).map((x) => x.id).sort(),
+    ['notif:41', 'notif:42', 'rem:rem_today'],
+  )
+  assert.deepEqual(
+    matchingUnreadForViewedTarget(feed, { kind: 'calendar' }).map((x) => x.id),
+    ['notif:44'],
+  )
+
+  // Foreground viewing suppression checks before OS notifications fire.
+  assert.equal(
+    isNotificationViewedByTargets({ id: 44, kind: 'calendar_soon', ref: null }, [{ kind: 'calendar' }]),
+    true,
+  )
+  assert.equal(
+    isNotificationViewedByTargets({ id: 44, kind: 'calendar_soon', ref: null }, [{ kind: 'today' }]),
+    false,
+  )
+  assert.equal(
+    isNotificationViewedByTargets({ id: 43, kind: 'reminder_due', ref: 'doc:projects/p1' }, [{ kind: 'doc', docPath: 'projects/p1.md' }]),
+    true,
+  )
+  assert.equal(
+    isPendingItemViewedByTargets({ sessionId: 'ses_1', requestId: 'rq_1' }, [{ kind: 'session', sessionId: 'ses_1' }]),
+    true,
+  )
+  assert.equal(
+    isExtractionItemViewedByTargets({ key: 'ext:acc:a1', kind: 'acceptance', entityId: 'a1' }, [{ kind: 'inbox', entries: [{ type: 'acceptance', id: 'a1' }] }]),
+    true,
+  )
+  assert.equal(
+    isExtractionItemViewedByTargets({ key: 'ext:acc:a1', kind: 'acceptance', entityId: 'a1' }, [{ kind: 'today' }]),
+    false,
+  )
 })
 
 test('mergeReadMaps unions local and server read receipts keeping the newest timestamp per key', () => {

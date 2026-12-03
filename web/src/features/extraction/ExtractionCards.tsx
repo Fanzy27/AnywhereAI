@@ -910,7 +910,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
 const SUMMARY_CLAMP = 1400
 const CONTEXT_CLAMP = 1400
 
-function linkDisplayLabel(url: string, explicitTitle?: string): string {
+export function linkDisplayLabel(url: string, explicitTitle?: string): string {
   if (explicitTitle?.trim()) return explicitTitle.trim()
   try {
     const u = new URL(url)
@@ -921,7 +921,7 @@ function linkDisplayLabel(url: string, explicitTitle?: string): string {
   }
 }
 
-function AcceptanceImageThumb({
+export function AcceptanceImageThumb({
   image,
   deviceOnline,
   deviceName,

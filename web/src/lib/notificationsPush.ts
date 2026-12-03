@@ -24,15 +24,16 @@ import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { hubClient, useLiveMode } from './api'
 import { clientStream } from './api/clientStream'
 import { notifyNow } from './native'
-import { notificationTargetHash } from '../features/notifications/reminderCenterModel'
+import { isNotificationViewedByTargets, normalizeDocPathKey, notificationTargetHash } from '../features/notifications/reminderCenterModel'
+import { claimOsNotificationSlot, getViewedTargets } from '../features/notifications/reminderReadStore'
 import { formatReminderPlainText } from '../features/notifications/reminderSummary'
 
 /** localStorage key for announced notification ids. */
 export const NOTIFIED_KEY = 'aa.notifications.notified'
 /** Poll cadence: matches the Shell's old unread poll and the Core scheduler tick. */
 export const PUSH_POLL_MS = 30_000
-/** How many unread rows one poll reads; also the burst ceiling per tick. */
-export const PUSH_LIMIT = 20
+/** Fetch both unread and recent read rows so the Bell's "All" tab survives page reloads. */
+export const PUSH_LIMIT = 40
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_SEEN = 500
 const FALLBACK_TITLE = 'AnywhereAI'
@@ -309,11 +310,11 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
       inFlight = true
       try {
         const r = await hubClient.get<{ notifications?: UserNotification[]; unread?: number }>('/api/v1/notifications', {
-          query: { status: 'unread', limit },
+          query: { status: 'all', limit },
         })
         if (stopped) return
         const list = Array.isArray(r?.notifications) ? r.notifications : []
-        const count = Number.isFinite(r?.unread) ? Number(r.unread) : list.length
+        const count = Number.isFinite(r?.unread) ? Number(r.unread) : list.filter((x) => x.readAt == null).length
         setNotificationState(list, count, true)
         const plan = planPushTick(seen.current ?? {}, list, {
           now: Date.now(),
@@ -322,13 +323,24 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
         })
         seen.current = plan.seen
         if (plan.handled.length > 0) saveNotified(plan.seen)
+        const viewedTargets = getViewedTargets()
         for (const n of plan.notify) {
+          // Foreground viewing guard: never flash an OS popup if the user is already focused on that exact page/doc/session.
+          if (isNotificationViewedByTargets(n, viewedTargets)) continue
+          const ref = typeof n.ref === 'string' ? n.ref.trim() : ''
+          // Cross-hook OS dedupe slots shared with `usePendingNotifications` & `useReminderAlerts`.
+          if (n.kind === 'approval_waiting' && ref.startsWith('sac_') && !claimOsNotificationSlot(`conf:${ref}`)) continue
+          if (n.kind === 'calendar_conflict' && ref.startsWith('doc:')) {
+            const normDoc = normalizeDocPathKey(ref.slice(4))
+            if (normDoc && !claimOsNotificationSlot(`calconf:${normDoc}`)) continue
+          }
+          if (n.kind === 'reminder_due' && !claimOsNotificationSlot(`rem_title:${n.title.trim().slice(0, 80)}`, 120_000)) continue
           const { title, body } = notificationText(n)
           const hash = notificationTargetHash(n)
           const key = `notif:${n.id}`
           const tags = [key]
-          if (n.kind === 'acceptance_stale' && typeof n.ref === 'string' && n.ref.startsWith('#/inbox/')) {
-            tags.push(`acc:${n.ref.slice('#/inbox/'.length)}`)
+          if (n.kind === 'acceptance_stale' && ref.startsWith('#/inbox/')) {
+            tags.push(`acc:${ref.slice('#/inbox/'.length)}`)
           }
           void notifyNow(title, body, { hash, key, tags })
         }

@@ -765,3 +765,527 @@
 .ph-agent-project.is-running svg {
   color: var(--ok);
 }
+
+/* ==========================================================================
+ * Keeper-first mobile layouts:
+ *  - Scheme A ("direct", default): top horizontal keeper switcher + continuous chat + 4-tab bar
+ *  - Scheme C ("roster"): clean pinned Chief + Project Keepers list + collapsed backstage drawer
+ * ========================================================================== */
+
+/* ---------- Scheme A: Direct chat shell ---------- */
+.app-phone .ph-direct-shell {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+}
+.app-phone .ph-direct-shell > .chat-conv,
+.app-phone .ph-direct-shell > .chat-draft,
+.app-phone .ph-direct-shell > .ph-direct-empty {
+  flex: 1;
+  min-height: 0;
+}
+.app-phone .ph-direct-shell .chat-conv {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+.app-phone .ph-direct-shell .chat-scroll {
+  padding: 12px 14px 16px !important;
+}
+.app-phone .ph-direct-shell .chat-bottom-dock {
+  background: transparent !important;
+  background-image: none !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+.app-phone .ph-direct-shell .chat-bottom-dock::before,
+.app-phone .ph-direct-shell .chat-bottom-dock::after {
+  display: none !important;
+}
+/* Leave clean room above the floating capsule 4-tab bar; collapse flush when keyboard opens */
+.app-phone .ph-direct-shell .ph-composer.chat-composer {
+  flex: none;
+  padding: 4px 10px calc(var(--ph-tab) + var(--safe-bottom) + 18px) !important;
+  background: transparent !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-top: 0 !important;
+  box-shadow: none !important;
+  max-width: none !important;
+  margin: 0 !important;
+}
+.app-phone.kb-open .ph-direct-shell .ph-composer.chat-composer {
+  padding-bottom: 8px !important;
+}
+.app-phone .ph-direct-shell .cx-todos {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 8px 14px;
+  background: var(--ph-canvas);
+  border-bottom: .5px solid var(--ph-sep);
+}
+.app-phone .ph-direct-shell .pc {
+  border-radius: 18px;
+  border: 0;
+  background: var(--ph-cell);
+  box-shadow: var(--shadow-card);
+}
+
+/* Top horizontal keeper switcher bar */
+.ph-direct-head {
+  position: relative;
+  z-index: 6;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: calc(var(--safe-top) + 6px) 8px 8px 12px;
+  background: var(--ph-frost);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+  border-bottom: .5px solid var(--ph-hair);
+}
+.ph-direct-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+}
+.ph-direct-rail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 2px 2px 0;
+}
+.ph-direct-rail::-webkit-scrollbar {
+  display: none;
+}
+.ph-direct-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  height: 36px;
+  padding: 0 11px 0 5px;
+  border-radius: 999px;
+  background: var(--ph-cell);
+  border: .5px solid var(--ph-hair);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -.01em;
+  white-space: nowrap;
+  transition: background .16s var(--ph-ease), color .16s, border-color .16s, transform .12s;
+}
+.ph-direct-pill:active {
+  transform: scale(.96);
+}
+.ph-direct-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-card);
+}
+.ph-direct-pill-av {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ph-direct-pill.is-active .ph-direct-pill-av {
+  background: color-mix(in srgb, var(--on-accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--on-accent) 22%, transparent);
+  color: var(--on-accent);
+}
+.ph-direct-pill-name {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ph-direct-pill-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.ph-direct-pill-dot.is-waiting { background: var(--terra); }
+.ph-direct-pill-dot.is-running { background: var(--ok); }
+.ph-direct-pill-dot.is-unread { background: var(--unread); }
+.ph-direct-end {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+.ph-direct-more {
+  width: 40px;
+  height: 40px;
+  color: var(--text-2);
+}
+
+/* Quiet live worker pulse bar (only visible when a background worker is running/waiting) */
+.ph-worker-pulse {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: 11px;
+  background: var(--ph-cell);
+  border: .5px solid var(--ph-hair);
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+  transition: background .14s;
+}
+.ph-worker-pulse:active {
+  background: var(--surface-2);
+}
+.ph-worker-pulse.is-waiting {
+  border-color: color-mix(in srgb, var(--terra) 36%, var(--ph-hair));
+  background: color-mix(in srgb, var(--terra-soft) 55%, var(--ph-cell));
+}
+.ph-worker-pulse-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ph-worker-pulse-ic {
+  flex: none;
+  color: var(--ok);
+}
+.ph-worker-pulse-copy {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ph-worker-pulse-copy b {
+  font-weight: 600;
+  color: var(--text);
+}
+.ph-worker-pulse-cta {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--terra-ink);
+}
+
+/* Direct chat loading / empty fallback */
+.ph-direct-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 24px calc(var(--ph-tab) + var(--safe-bottom) + 40px);
+  text-align: center;
+  color: var(--text-2);
+}
+.ph-direct-empty strong {
+  font-size: 16px;
+  color: var(--text);
+}
+
+/* ---------- Scheme C: Clean Keeper Roster ---------- */
+.ph-roster-head {
+  align-items: flex-end;
+  padding-bottom: 4px;
+}
+.ph-roster-head-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 8px;
+}
+.ph-roster-eyebrow {
+  padding: 0 18px;
+  font-size: 12px;
+  color: var(--ph-gray);
+  letter-spacing: .01em;
+}
+.ph-roster-head .phone-large-title {
+  padding-top: 2px;
+}
+
+.ph-roster-chief {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  width: calc(100% - 32px);
+  margin: 8px 16px 4px;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--ph-cell);
+  border: .5px solid var(--ph-sep);
+  box-shadow: var(--shadow-card);
+  text-align: left;
+  transition: background .12s, transform .12s;
+}
+.ph-roster-chief:active {
+  background: var(--surface-3);
+  transform: scale(.99);
+}
+.ph-roster-av {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ph-roster-av.is-chief {
+  width: 46px;
+  height: 46px;
+}
+.ph-roster-av .ph-presence {
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+}
+.ph-roster-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ph-roster-l1 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ph-roster-l1 b {
+  flex: 1;
+  min-width: 0;
+  font-size: 15.5px;
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -.012em;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ph-roster-l1 b.is-unread {
+  font-weight: 600;
+}
+.ph-roster-l1 time {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--ph-gray);
+  font-variant-numeric: tabular-nums;
+}
+.ph-roster-l2 {
+  font-size: 13px;
+  line-height: 1.36;
+  color: var(--ph-gray);
+}
+.ph-roster-l2.is-active {
+  color: var(--text-2);
+}
+
+.ph-roster-sec {
+  margin-top: 10px;
+}
+.ph-roster-list > li + li::before {
+  left: 66px;
+}
+.ph-roster-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 62px;
+  padding: 11px 14px;
+  text-align: left;
+  background: none;
+}
+.ph-roster-row:active {
+  background: var(--surface-3);
+}
+
+/* Collapsed backstage drawer (background runs & device terminals) */
+.ph-roster-backstage {
+  margin: 14px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ph-roster-backstage-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 13px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+.ph-roster-backstage-toggle:active {
+  background: var(--surface-3);
+}
+.ph-roster-backstage-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ph-roster-backstage-count {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-weight: 400;
+}
+.ph-roster-backstage-chev {
+  flex: none;
+  color: var(--text-3);
+  transition: transform .18s var(--ph-ease);
+}
+.ph-roster-backstage-chev.is-open {
+  transform: rotate(180deg);
+}
+.ph-roster-backstage-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ph-roster-backstage-body .ph-sessions {
+  margin: 0;
+}
+.ph-roster-backstage-body .ph-section-h {
+  padding: 6px 4px 2px;
+}
+.ph-roster-dev-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ph-roster-dev-chips.is-in-sheet {
+  padding: 0 2px;
+}
+.ph-roster-dev-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--ph-cell);
+  border: .5px solid var(--ph-sep);
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.ph-roster-dev-chip:active {
+  background: var(--surface-3);
+}
+.ph-roster-backstage-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+/* Tappable keeper title in Scheme C PhoneConvBar */
+.ph-conv-title-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  max-width: 58vw;
+  padding: 4px 6px;
+  border-radius: 10px;
+  text-align: center;
+  line-height: 1.2;
+}
+.ph-conv-title-btn:active {
+  background: var(--surface-2);
+}
+.ph-conv-title-btn b {
+  max-width: 100%;
+  font-size: 15.5px;
+  font-weight: var(--fw-strong);
+  letter-spacing: -.01em;
+  color: var(--text);
+}
+.ph-conv-title-btn > span {
+  max-width: 100%;
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--ph-gray);
+}
+
+/* Shared Profile & Worker Peek bottom sheets */
+.ph-profile-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ph-profile-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 4px;
+}
+.ph-profile-hero-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ph-profile-hero-copy strong {
+  font-size: 16.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ph-profile-hero-copy span {
+  font-size: 13px;
+  color: var(--ph-gray);
+}
+.ph-worker-peek-hint {
+  margin: 0 2px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ph-gray);
+}
+.ph-worker-peek-empty {
+  margin: 6px 0;
+  padding: 18px 12px;
+  border-radius: 14px;
+  background: var(--ph-cell);
+  border: .5px solid var(--ph-sep);
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ph-gray);
+}

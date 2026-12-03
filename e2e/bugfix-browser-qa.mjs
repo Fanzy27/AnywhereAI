@@ -1013,7 +1013,8 @@ try {
     assert.equal(await mp.getByText('Configure a model API', { exact: true }).count(), 0, 'no model API step')
     assert.equal(await mp.getByText('Choose data locations', { exact: true }).count(), 0, 'no storage step')
     assert.equal(await mp.getByText('Review your setup', { exact: true }).count(), 0, 'no docs/review steps')
-    assert.ok((await mp.locator('textarea').count()) >= 1, 'the connection-code field is present')
+    await mp.getByRole('button', { name: /Manual setup|手动配置/ }).click()
+    assert.ok((await mp.locator('textarea').count()) >= 1, 'the connection-code field is present inside the manual setup sheet')
     await ctx.close()
   })
 

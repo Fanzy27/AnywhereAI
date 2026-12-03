@@ -431,7 +431,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           </label>
           {joinError !== '' && <p className="settings-err" role="alert">{joinError}</p>}
           <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
-            <ScanCodeButton disabled={joinBusy} onResult={(v) => { setJoinCode(v); setJoinError('') }} />
+            <ScanCodeButton disabled={joinBusy} onResult={(v) => { setJoinCode(v); setJoinError('') }} onError={(msg) => setJoinError(msg)} />
             <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={joinBusy} onClick={() => void pasteJoinCode()}>
               {t('scan.paste')}
             </Button>

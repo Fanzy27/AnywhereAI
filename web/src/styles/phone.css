@@ -65,6 +65,7 @@ html { touch-action: manipulation; }
 .app-phone > .main { position: absolute; inset: 0; background: var(--ph-canvas); }
 .app-phone .page-slot { padding-top: var(--ph-top); padding-bottom: var(--ph-bottom); scroll-padding-top: var(--ph-top); }
 .app-phone.is-immersive .page-slot { padding: 0; }
+.app-phone.is-direct-chat .page-slot[data-page="chat"] { padding-top: 0; padding-bottom: 0; }
 .app-phone .page { padding: 6px 16px 28px; gap: 22px; max-width: none; }
 .app-phone .page-full { padding: 0; gap: 0; }
 
@@ -93,9 +94,10 @@ html { touch-action: manipulation; }
 /* large title — crisp mobile header */
 .phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: var(--fw-strong); letter-spacing: -.022em; color: var(--text); }
 
-/* floating frosted-glass Alabaster capsule 5-tab dock (sleek 50px height, 18px icons) */
+/* floating frosted-glass Alabaster capsule 4-tab dock (sleek 54px height, 18px icons) */
 .app-phone > .tabbar {
   position: absolute; left: 14px; right: 14px; bottom: calc(10px + var(--safe-bottom)); z-index: 30;
+  grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
   height: var(--ph-tab); padding: 4px 5px; align-items: stretch;
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface-card) 90%, transparent);
