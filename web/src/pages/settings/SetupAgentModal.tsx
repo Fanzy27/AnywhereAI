@@ -5,7 +5,8 @@
  *   requests explicit confirmation before modifying the server, streams live install progress,
  *   auto-connects this desktop, syncs Model API to remote 24/7 Chief, and shows a scannable mobile QR code.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import QRCode from 'qrcode'
 import { Loader2, Lock, Send, ShieldCheck, Smartphone } from 'lucide-react'
 import { AiMark, Check, Copy, X } from '../../ui/icons'
@@ -74,6 +75,27 @@ export interface SetupAgentModalProps {
   cliId?: 'claude' | 'codex'
   onClose: () => void
   onConnected?: (hub: HubConfig, mode: 'remote' | 'local') => void | Promise<void>
+}
+
+/** Safe lightweight inline formatter for assistant chat bubbles: `code` and **bold**. */
+function renderBubbleInline(text: string): ReactNode[] {
+  const out: ReactNode[] = []
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g
+  let last = 0
+  let match: RegExpExecArray | null
+  let key = 0
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > last) out.push(text.slice(last, match.index))
+    const tok = match[0]
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      out.push(<code key={key++} className="bs-inline-code">{tok.slice(1, -1)}</code>)
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      out.push(<strong key={key++}>{tok.slice(2, -2)}</strong>)
+    }
+    last = match.index + tok.length
+  }
+  if (last < text.length) out.push(text.slice(last))
+  return out
 }
 
 function SecretCardInline({
@@ -427,6 +449,18 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
     if (el) el.scrollTop = el.scrollHeight
   }, [feed, thinking, installProgress])
 
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !installProgress) {
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, installProgress, onClose])
+
   if (!open) return null
 
   const sendText = async () => {
@@ -467,14 +501,14 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
       ? 'setupAgent.titleLocal'
       : 'setupAgent.titleRemote'
 
-  return (
+  const modal = (
     <div className="setup-modal-backdrop" role="dialog" aria-modal="true" aria-label={t(titleKey)}>
       <div className="setup-modal-card is-chat">
         <header className="setup-modal-head">
-          <div className="row gap-2" style={{ alignItems: 'center' }}>
+          <div className="row gap-2 grow" style={{ alignItems: 'center', minWidth: 0 }}>
             <span className="agent-setup-hero-mark" aria-hidden><AiMark size={16} strokeWidth={2} /></span>
-            <div className="stack">
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+            <div className="stack" style={{ minWidth: 0 }}>
+              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                 <strong>{t(titleKey)}</strong>
                 <Pill tone="accent">{engine === 'cli' ? cliId.toUpperCase() : t('setupAgent.badgeInstant')}</Pill>
               </div>
@@ -492,7 +526,7 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
               return <div key={item.id} className="bs-bubble is-user">{item.text}</div>
             }
             if (item.kind === 'assistant') {
-              return <div key={item.id} className="bs-bubble is-ai">{item.text}</div>
+              return <div key={item.id} className="bs-bubble is-ai">{renderBubbleInline(item.text)}</div>
             }
             if (item.kind === 'tool') {
               return (
@@ -581,4 +615,6 @@ export function SetupAgentModal({ open, mode, engine, cliId = 'claude', onClose,
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body ? createPortal(modal, document.body) : modal
 }

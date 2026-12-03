@@ -5,6 +5,7 @@
  * - Offers a one-click bypass when an already-logged-in local Claude Code or Codex CLI is detected.
  */
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { KeyRound, Sparkles, Terminal } from 'lucide-react'
 import { AiMark, Check, X } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
@@ -65,6 +66,18 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
     return () => { live = false }
   }, [open, bridge])
 
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.stopImmediatePropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, busy, onClose])
+
   if (!open) return null
 
   const selectPreset = (p: ProviderPreset) => {
@@ -112,13 +125,19 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
   const activePreset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0]
   const canSubmit = Boolean(bridge && url.trim() && model.trim() && key.trim().length >= 8 && !busy)
 
-  return (
-    <div className="setup-modal-backdrop" role="dialog" aria-modal="true" aria-label={t('quickApi.title')}>
+  const modal = (
+    <div
+      className="setup-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('quickApi.title')}
+      onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose() }}
+    >
       <div className="setup-modal-card">
         <header className="setup-modal-head">
-          <div className="row gap-2" style={{ alignItems: 'center' }}>
+          <div className="row gap-2 grow" style={{ alignItems: 'center', minWidth: 0 }}>
             <span className="agent-setup-hero-mark" aria-hidden><AiMark size={16} strokeWidth={2} /></span>
-            <div className="stack">
+            <div className="stack" style={{ minWidth: 0 }}>
               <strong>{t('quickApi.title')}</strong>
               <span className="settings-hint">{t('quickApi.sub')}</span>
             </div>
@@ -254,4 +273,6 @@ export function QuickApiModal({ open, onClose, onReadyApi, onUseLocalCli }: Quic
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body ? createPortal(modal, document.body) : modal
 }

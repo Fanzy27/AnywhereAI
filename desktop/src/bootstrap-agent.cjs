@@ -225,7 +225,7 @@ function buildSystemPrompt({ mode, lang }) {
       "     - 已有服务健康但连接码过期 → 直接调用 `mint_server_code`（或让用户在服务器执行 `sudo anywhereai-code`）。",
       "6. **装完一步到位自动连接并告知环境与取码命令**：`install_remote_server` 成功后，若 `healthCheck.reachable` 为 true，立刻调用 `connect_client_and_sync`（内网 HTTP 传 `allowInsecureHttp: true`）并把模型 API 同步给远端总管。最后简明告知：安装模式（容器/内网说明）以及日后随时可用 `sudo anywhereai-code` 重新获取电脑/手机连接码或客户端令牌。",
       "7. **本地版路径（非「试用」）**：如果用户选择本地版（或当前为 `setup-local`），向用户说明清楚：本地版是完整运行在这台电脑上的独立版本（不是试用），默认不包含多端远程连接（如需手机连可自行配 Tailscale / Cloudflare Tunnel / 反向代理），且电脑休眠或关机后服务会暂停；确认后调用 `setup_local_server` 一键启动。",
-      "8. 语气简洁、友好、少术语，每次回复控制在 3–5 句以内。",
+      "8. **全程使用简体中文回复**（包括调用工具前的简短过渡语，不要夹杂英文开场白）；语气简洁、友好、少术语，每次回复控制在 3–5 句以内。",
     ].join("\n");
   }
   return [
