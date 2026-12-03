@@ -68,11 +68,15 @@ export class LocalSourceManager {
       if (!existsSync(filePath)) {
         return { reachable: false, subjects: [], errorCode: 'E_CONNECTOR_UNAVAILABLE', detail: 'File not found on this device' }
       }
-      const st = statSync(filePath)
-      return {
-        reachable: st.isFile(),
-        accountLabel: filePath,
-        subjects: [],
+      try {
+        const st = statSync(filePath)
+        return {
+          reachable: st.isFile(),
+          accountLabel: filePath,
+          subjects: [],
+        }
+      } catch {
+        return { reachable: false, subjects: [], errorCode: 'E_CONNECTOR_UNAVAILABLE', detail: 'File not readable on this device' }
       }
     }
     throw new ProtocolError('E_CONNECTOR_CONFIG', `Unsupported local source provider: ${String(params.provider)}`)
@@ -149,15 +153,17 @@ export class LocalSourceManager {
         this.fetchFn,
         task.controller.signal,
       )
-      task.cursors = { ...task.cursors, ...res.cursors }
+      const nextCursors = { ...task.cursors, ...res.cursors }
       if (this.o.isOnline() && !task.controller.signal.aborted) {
         await this.o.push({
           sourceId: task.spec.sourceId,
           ...(res.subjects.length > 0 ? { subjects: res.subjects } : {}),
           ...(res.events.length > 0 ? { events: res.events } : {}),
-          cursors: task.cursors,
+          cursors: nextCursors,
           heartbeat: { status: 'ok' },
         })
+        // Advance local cursors ONLY after Core acknowledges push delivery.
+        task.cursors = nextCursors
       }
     } catch (err) {
       if (task.controller.signal.aborted) return
@@ -191,9 +197,15 @@ export class LocalSourceManager {
     // Parallel SSE listener (if WeFlow Active Push is enabled) + safety periodic catch-up loop.
     const sseLoop = (async () => {
       if (task.spec.config?.disableSse === true) return
-      let retryMs = 3_000
+      let retryMs = 500
+      let reconnecting = false
       while (!signal.aborted) {
+        const startedAt = Date.now()
         try {
+          if (reconnecting) {
+            // Catch up any messages missed while SSE was disconnected.
+            void this.triggerSync(task)
+          }
           const connected = await watchWeFlowSse(
             task.spec.config ?? {},
             task.spec.secret,
@@ -204,14 +216,20 @@ export class LocalSourceManager {
             },
             this.fetchFn,
           )
+          if (signal.aborted) return
           if (!connected) {
             // SSE not enabled in WeFlow settings -> rely quietly on poll loop, check again later.
             await sleepAbortable(60_000, signal)
             continue
           }
-          retryMs = 3_000
+          // Clean EOF disconnect from SSE server: back off before reconnecting and catch up on next cycle.
+          reconnecting = true
+          if (Date.now() - startedAt > 5_000) retryMs = 500
+          await sleepAbortable(retryMs, signal)
+          retryMs = Math.min(retryMs * 2, 30_000)
         } catch {
           if (signal.aborted) return
+          reconnecting = true
           await sleepAbortable(retryMs, signal)
           retryMs = Math.min(retryMs * 2, 30_000)
         }

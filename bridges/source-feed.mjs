@@ -75,7 +75,7 @@ process.once('SIGTERM', () => {
 })
 async function exchange(method, path, body) {
   const res = await fetch(
-    new URL(base.pathname.replace(/\/$/, '') + path, base.origin),
+    new URL(base.pathname.replace(/\/+$/, '') + path, base.origin),
     {
       method,
       headers: {

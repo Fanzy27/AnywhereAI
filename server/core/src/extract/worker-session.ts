@@ -122,6 +122,10 @@ export async function archiveWindowSession(deps: WorkerSessionDeps, windowId: st
     return { archived: true, sessionId }
   } catch (e) {
     const code = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
+    if (code === 'E_SESSION_ARCHIVED') {
+      await deps.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1`, [windowId])
+      return { archived: true, sessionId }
+    }
     deps.log.debug({ windowId, code, session: sessionRef(sessionId) }, 'window session archive deferred to the next sweep')
     return { archived: false, sessionId, error: code }
   }

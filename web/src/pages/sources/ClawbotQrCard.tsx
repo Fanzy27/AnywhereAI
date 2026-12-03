@@ -31,6 +31,7 @@ export function ClawbotQrCard({
   const [errMsg, setErrMsg] = useState('')
   const timerRef = useRef<number | null>(null)
   const aliveRef = useRef(true)
+  const genRef = useRef(0)
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -43,16 +44,17 @@ export function ClawbotQrCard({
     aliveRef.current = true
     return () => {
       aliveRef.current = false
+      genRef.current += 1
       clearTimer()
     }
   }, [clearTimer])
 
   const pollOnce = useCallback(
-    async (loginId: string) => {
-      if (!aliveRef.current) return
+    async (loginId: string, gen: number) => {
+      if (!aliveRef.current || gen !== genRef.current) return
       try {
         const res: ClawbotQrPoll = await sourcesApi.pollClawbotQr(loginId, sourceId)
-        if (!aliveRef.current) return
+        if (!aliveRef.current || gen !== genRef.current) return
         if (res.status === 'confirmed') {
           clearTimer()
           const label = res.accountLabel || 'WeChat ClawBot'
@@ -72,9 +74,11 @@ export function ClawbotQrCard({
           return
         }
         setPhase(res.status === 'scaned' ? 'scaned' : 'wait')
-        timerRef.current = window.setTimeout(() => void pollOnce(loginId), 1500)
+        clearTimer()
+        timerRef.current = window.setTimeout(() => void pollOnce(loginId, gen), 1500)
       } catch (e) {
-        if (!aliveRef.current) return
+        if (!aliveRef.current || gen !== genRef.current) return
+        clearTimer()
         setErrMsg(isApiError(e) ? e.code : 'E_NETWORK')
         setPhase('error')
       }
@@ -83,23 +87,26 @@ export function ClawbotQrCard({
   )
 
   const generate = useCallback(async () => {
+    const gen = ++genRef.current
     clearTimer()
     setPhase('loading')
     setErrMsg('')
     setQrDataUrl('')
     try {
       const started = await sourcesApi.startClawbotQr(baseUrl)
-      if (!aliveRef.current) return
+      if (!aliveRef.current || gen !== genRef.current) return
       const dataUrl = await QRCode.toDataURL(started.qrcodeImgContent, {
         width: 220,
         margin: 2,
       })
-      if (!aliveRef.current) return
+      if (!aliveRef.current || gen !== genRef.current) return
       setQrDataUrl(dataUrl)
       setPhase('wait')
-      timerRef.current = window.setTimeout(() => void pollOnce(started.loginId), 1000)
+      clearTimer()
+      timerRef.current = window.setTimeout(() => void pollOnce(started.loginId, gen), 1000)
     } catch (e) {
-      if (!aliveRef.current) return
+      if (!aliveRef.current || gen !== genRef.current) return
+      clearTimer()
       setErrMsg(isApiError(e) ? e.code : 'E_CONNECTOR_UNAVAILABLE')
       setPhase('error')
     }

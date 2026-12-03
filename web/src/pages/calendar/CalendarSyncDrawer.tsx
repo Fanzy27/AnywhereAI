@@ -15,12 +15,12 @@ import { errText } from '../../features/live/errors'
 import { sourcesApi, type InfoSource } from '../../lib/api/sources'
 import {
   calendarSyncApi,
-  normalizeCalendarInputUrl,
   type CalSyncDirection,
   type CalSyncStatus,
   type CalendarConnection,
   type CalendarSyncConflict,
 } from '../../lib/api/calendarSync'
+import { buildCalendarSyncCreatePayload, safeIsoFromMs } from './cal-utils'
 import { CalendarConflictCard } from './CalendarConflictCard'
 
 type ProviderTab = 'ics' | 'caldav' | 'feishu'
@@ -39,18 +39,6 @@ function dotStateOf(status: CalSyncStatus): 'ok' | 'working' | 'warn' | 'danger'
       return 'danger'
     case 'paused':
       return 'offline'
-  }
-}
-
-function isValidCalUrl(raw: string): boolean {
-  const norm = normalizeCalendarInputUrl(raw)
-  try {
-    const u = new URL(norm)
-    if (u.protocol === 'https:') return true
-    if (u.protocol === 'http:') return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1' || u.hostname === '[::1]'
-    return false
-  } catch {
-    return false
   }
 }
 
@@ -122,77 +110,32 @@ export function CalendarSyncDrawer({
   const handleCreate = async (ev: React.FormEvent): Promise<void> => {
     ev.preventDefault()
     setFormErr(null)
-    const cleanName = name.trim()
-    if (!cleanName) { setFormErr(t('calendar.sync.errName')); return }
-
-    if (tab === 'ics') {
-      if (!isValidCalUrl(url)) { setFormErr(t('calendar.sync.errUrl')); return }
-      setSaving(true)
-      try {
-        await calendarSyncApi.createConnection({
-          provider: 'ics',
-          name: cleanName,
-          url: normalizeCalendarInputUrl(url),
-          direction: 'pull',
-          pollIntervalSec,
-          ...(bearerToken.trim() ? { credentials: { bearerToken: bearerToken.trim() } } : {}),
-        })
-        setName(''); setUrl(''); setBearerToken('')
-        await docSync.hydrate().catch(() => undefined)
-        await onRefresh()
-      } catch (e) {
-        setFormErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
-      } finally {
-        setSaving(false)
-      }
-      return
-    }
-
-    if (tab === 'caldav') {
-      if (!isValidCalUrl(url)) { setFormErr(t('calendar.sync.errUrl')); return }
-      if (!username.trim() || !password) { setFormErr(t('calendar.sync.errCaldavCreds')); return }
-      setSaving(true)
-      try {
-        await calendarSyncApi.createConnection({
-          provider: 'caldav',
-          name: cleanName,
-          url: normalizeCalendarInputUrl(url),
-          direction,
-          pollIntervalSec,
-          credentials: { username: username.trim(), password },
-        })
-        setName(''); setUrl(''); setUsername(''); setPassword('')
-        await docSync.hydrate().catch(() => undefined)
-        await onRefresh()
-      } catch (e) {
-        setFormErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
-      } finally {
-        setSaving(false)
-      }
-      return
-    }
-
-    const hasReuse = reuseSourceId.trim() !== ''
-    const hasAppCreds = appId.trim() !== '' && appSecret.trim() !== ''
-    if (!hasReuse && !hasAppCreds) {
-      setFormErr(t('calendar.sync.errFeishuAuth'))
+    const built = buildCalendarSyncCreatePayload({
+      tab,
+      name,
+      url,
+      direction,
+      pollIntervalSec,
+      bearerToken,
+      username,
+      password,
+      region,
+      calendarId,
+      appId,
+      appSecret,
+      reuseSourceId,
+    })
+    if (!built.ok) {
+      setFormErr(t(built.errorKey))
       return
     }
     setSaving(true)
     try {
-      await calendarSyncApi.createConnection({
-        provider: 'feishu',
-        name: cleanName,
-        calendarId: calendarId.trim() || 'primary',
-        ...(hasReuse ? { sourceId: reuseSourceId.trim() } : {}),
-        direction,
-        pollIntervalSec,
-        credentials: {
-          ...(hasAppCreds ? { appId: appId.trim(), appSecret: appSecret.trim() } : {}),
-          ...(region === 'lark' ? { apiBase: 'https://open.larksuite.com' } : {}),
-        },
-      })
-      setName(''); setAppId(''); setAppSecret(''); setReuseSourceId('')
+      await calendarSyncApi.createConnection(built.payload)
+      setName('')
+      if (tab === 'ics') { setUrl(''); setBearerToken('') }
+      else if (tab === 'caldav') { setUrl(''); setUsername(''); setPassword('') }
+      else { setAppId(''); setAppSecret(''); setReuseSourceId('') }
       await docSync.hydrate().catch(() => undefined)
       await onRefresh()
     } catch (e) {
@@ -300,9 +243,12 @@ export function CalendarSyncDrawer({
               </div>
 
               <div className="faint" style={{ fontSize: 'var(--fs-xs)' }}>
-                {acc.lastSyncAt
-                  ? t('calendar.sync.lastAt', { when: relTime(new Date(acc.lastSyncAt).toISOString(), lang) })
-                  : t('calendar.sync.never')}
+                {(() => {
+                  const lastIso = safeIsoFromMs(acc.lastSyncAt)
+                  return lastIso
+                    ? t('calendar.sync.lastAt', { when: relTime(lastIso, lang) })
+                    : t('calendar.sync.never')
+                })()}
               </div>
 
               {errMsg && (

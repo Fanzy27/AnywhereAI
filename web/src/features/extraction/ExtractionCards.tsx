@@ -22,6 +22,7 @@ import {
   type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
+import { docBackend } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
 import { wireAgentId } from '../../lib/api/mappers'
@@ -42,6 +43,37 @@ import { openWorkerDrawer } from '../../lib/api/reports'
 import { isHtmlDocPath } from '../../pages/docs/docMedia'
 import { orderAcceptanceRepliesForMobile, orderAttachmentsNewestFirst } from '../../pages/inbox/mobileInboxModel'
 import './extraction.css'
+
+const MAX_EPOCH_MS = 8.64e15
+
+/** Safe relative timestamp formatter: never throws `RangeError` on NaN, Infinity, or out-of-range epoch values. */
+export function safeRelTime(value: number | string | null | undefined, lang: 'zh' | 'en'): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0 || Math.abs(value) > MAX_EPOCH_MS) return ''
+    const d = new Date(value)
+    return Number.isNaN(d.getTime()) ? '' : relTime(d.toISOString(), lang)
+  }
+  const s = value.trim()
+  if (!s) return ''
+  const d = new Date(s)
+  return Number.isNaN(d.getTime()) ? '' : relTime(d.toISOString(), lang)
+}
+
+/** Strict http(s) URL sanitizer so malformed `javascript:` / `data:` links can never render as clickable hrefs. */
+export function safeExternalHref(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const u = new URL(trimmed)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return null
+    if (u.username || u.password) return null
+    return u.href
+  } catch {
+    return null
+  }
+}
 
 export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject, onOpenDoc, onPreviewDoc, onOpenFile, onOpenLink, onPreviewImage, activeFileKey, selectedIds, onToggleSelect, isEligible }: {
   data: ExtractionInboxData
@@ -241,21 +273,29 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
   const [error, setError] = useState<string | null>(null)
   const [ignoring, setIgnoring] = useState(false)
   const [reason, setReason] = useState('')
+  const detailReqRef = useRef(0)
 
   const loadDetail = async (): Promise<void> => {
+    const req = ++detailReqRef.current
     setDetailLoading(true); setDetailError(null)
-    try { setDetail(await getCandidate(candidate.id)) }
-    catch (e) { setDetailError(errorCodeOf(e)) }
-    finally { setDetailLoading(false) }
+    try {
+      const d = await getCandidate(candidate.id)
+      if (req === detailReqRef.current) setDetail(d)
+    } catch (e) {
+      if (req === detailReqRef.current) setDetailError(errorCodeOf(e))
+    } finally {
+      if (req === detailReqRef.current) setDetailLoading(false)
+    }
   }
   useEffect(() => {
-    let alive = true
+    const req = ++detailReqRef.current
     setDetailLoading(true); setDetailError(null); setDetail(null)
+    setIgnoring(false); setReason(''); setError(null)
     void getCandidate(candidate.id)
-      .then((d) => { if (alive) setDetail(d) })
-      .catch((e: unknown) => { if (alive) setDetailError(errorCodeOf(e)) })
-      .finally(() => { if (alive) setDetailLoading(false) })
-    return () => { alive = false }
+      .then((d) => { if (req === detailReqRef.current) setDetail(d) })
+      .catch((e: unknown) => { if (req === detailReqRef.current) setDetailError(errorCodeOf(e)) })
+      .finally(() => { if (req === detailReqRef.current) setDetailLoading(false) })
+    return () => { detailReqRef.current++ }
   }, [candidate.id])
 
   const doc = docPatchPayloadOf(candidate.payload)
@@ -263,10 +303,13 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
   const payloadKnown = doc !== undefined || todo !== undefined
   const target = doc?.target ?? todo?.target
   const why = doc?.why ?? todo?.why ?? ''
-  const tier = confidenceTier(candidate.confidence)
+  const tier = confidenceTier(Number.isFinite(candidate.confidence) ? candidate.confidence : 0)
   const hits = visibleDedupeHits(candidate.dedupe)
-  const quote = candidate.evidence[0]?.quote
-  const occurredAt = candidate.evidence[0]?.occurredAt
+  const evidence = Array.isArray(candidate.evidence) ? candidate.evidence : []
+  const quote = evidence[0]?.quote
+  const occurredAt = evidence[0]?.occurredAt
+  const createdRel = safeRelTime(candidate.createdAt, lang)
+  const occurredRel = safeRelTime(occurredAt, lang)
   const candidateProject = useMemo(() => {
     const normTarget = target?.path ? normalizeProjectDocPath(target.path) : ''
     const tag = todo?.line.project?.trim()
@@ -285,8 +328,29 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
     if (busy || !payloadKnown) return
     setBusy('approve'); setError(null)
     try {
-      await decideCandidate(candidate.id, { action: 'approve' })
-      toast(t('inbox.extract.candidate.approved'), { tone: 'ok', groupKey: 'inbox:candidate:approve' })
+      const res = await decideCandidate(candidate.id, { action: 'approve' })
+      if (!res.ok) {
+        setError('E_CONFLICT')
+        return
+      }
+      void docSync.hydrate()
+      const cid = res.changesetId
+      toast(t('inbox.extract.candidate.approved'), {
+        tone: 'ok',
+        groupKey: 'inbox:candidate:approve',
+        ...(cid
+          ? {
+              undo: () => {
+                void docBackend().revert(cid).then(async (rv) => {
+                  await onChanged()
+                  void docSync.hydrate()
+                  if (rv.ok) toast(t('toast.undone'))
+                  else toast(t('inbox.batch.undoPartial', { ok: 0, fail: 1 }), { tone: 'danger' })
+                })
+              },
+            }
+          : {}),
+      })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
   }
@@ -295,7 +359,11 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
     setBusy('reject'); setError(null)
     try {
       const body = { action: 'reject' as const, ...(reason.trim() ? { reason: reason.trim() } : {}) }
-      await decideCandidate(candidate.id, body)
+      const res = await decideCandidate(candidate.id, body)
+      if (!res.ok) {
+        setError('E_CONFLICT')
+        return
+      }
       toast(t('inbox.extract.candidate.ignored'), { tone: 'ok', groupKey: 'inbox:candidate:ignore' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -304,7 +372,11 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
     if (busy) return
     setBusy('retry'); setError(null)
     try {
-      await retryCandidate(candidate.id)
+      const ok = await retryCandidate(candidate.id)
+      if (!ok) {
+        setError('E_CONFLICT')
+        return
+      }
       toast(t('inbox.extract.candidate.retried'), { tone: 'ok', groupKey: 'inbox:candidate:retry' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -326,7 +398,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
         <span>{t('inbox.extract.candidate.source', { source: shortId(candidate.sourceId) })}</span>
         <span>{t('inbox.extract.candidate.confidence', { level: t(`inbox.extract.confidence.${tier}`) })}</span>
         {tier === 'low' && <span className="ext-low">{t('inbox.extract.lowConfidence')}</span>}
-        <span className="ext-time">{relTime(new Date(candidate.createdAt).toISOString(), lang)}</span>
+        {createdRel && <span className="ext-time">{createdRel}</span>}
       </div>
       <h3 className="ext-title">{candidate.title}</h3>
       {candidateProject && (
@@ -359,7 +431,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
         <blockquote className="ext-quote">
           <Quote size={13} aria-hidden />
           <span>“{quote.length > 180 ? `${quote.slice(0, 180)}…` : quote}”
-            {occurredAt && <span className="faint"> — {relTime(occurredAt, lang)}</span>}
+            {occurredRel && <span className="faint"> — {occurredRel}</span>}
           </span>
         </blockquote>
       )}
@@ -432,14 +504,21 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
   const [ignoring, setIgnoring] = useState(false)
   const [reason, setReason] = useState('')
   const task = taskPayloadOf(candidate.payload)
-  const quote = candidate.evidence[0]?.quote
-  const occurredAt = candidate.evidence[0]?.occurredAt
+  const evidence = Array.isArray(candidate.evidence) ? candidate.evidence : []
+  const quote = evidence[0]?.quote
+  const occurredAt = evidence[0]?.occurredAt
+  const createdRel = safeRelTime(candidate.createdAt, lang)
+  const occurredRel = safeRelTime(occurredAt, lang)
 
   const retry = async (): Promise<void> => {
     if (busy) return
     setBusy('retry'); setError(null)
     try {
-      await retryCandidate(candidate.id)
+      const ok = await retryCandidate(candidate.id)
+      if (!ok) {
+        setError('E_CONFLICT')
+        return
+      }
       toast(t('inbox.extract.candidate.retried'), { tone: 'ok' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -448,7 +527,11 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
     if (busy) return
     setBusy('reject'); setError(null)
     try {
-      await decideCandidate(candidate.id, { action: 'reject', ...(reason.trim() ? { reason: reason.trim() } : {}) })
+      const res = await decideCandidate(candidate.id, { action: 'reject', ...(reason.trim() ? { reason: reason.trim() } : {}) })
+      if (!res.ok) {
+        setError('E_CONFLICT')
+        return
+      }
       toast(t('inbox.extract.candidate.ignored'), { tone: 'ok' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -459,7 +542,7 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
       <div className="ext-meta">
         <span className="ext-kind">{t('inbox.extract.kind.task')}</span>
         <span>{t('inbox.extract.candidate.source', { source: shortId(candidate.sourceId) })}</span>
-        <span className="ext-time">{relTime(new Date(candidate.createdAt).toISOString(), lang)}</span>
+        {createdRel && <span className="ext-time">{createdRel}</span>}
       </div>
       <h3 className="ext-title">{candidate.title}</h3>
       {task?.goal && <p className="ext-why">{t('inbox.extract.proposal.goal')}：{task.goal}</p>}
@@ -468,7 +551,7 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
         <blockquote className="ext-quote">
           <Quote size={13} aria-hidden />
           <span>“{quote.length > 180 ? `${quote.slice(0, 180)}…` : quote}”
-            {occurredAt && <span className="faint"> — {relTime(occurredAt, lang)}</span>}
+            {occurredRel && <span className="faint"> — {occurredRel}</span>}
           </span>
         </blockquote>
       )}
@@ -522,7 +605,11 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const liveAgents = useLiveAgents()
   const liveDevices = useLiveDevices()
-  const [message, setMessage] = useState(proposal.message)
+  const targetObj = proposal.target ?? { mode: 'new' as const }
+  const initialMessage = typeof proposal.message === 'string' ? proposal.message : ''
+  const doneWhenList = Array.isArray(proposal.doneWhen) ? proposal.doneWhen : []
+  const sideEffectsList = Array.isArray(proposal.sideEffects) ? proposal.sideEffects : []
+  const [message, setMessage] = useState(initialMessage)
   const [showMessage, setShowMessage] = useState(false)
   const [autoAccept, setAutoAccept] = useState(false)
   const [busy, setBusy] = useState<'approve' | 'reject' | 'defer' | null>(null)
@@ -530,8 +617,9 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   const [dispatchFail, setDispatchFail] = useState<string | null>(null)
   const [rejecting, setRejecting] = useState(false)
   const [note, setNote] = useState('')
-  const [pick, setPick] = useState<ModelEffortValue>({ ...(proposal.target.model ? { model: proposal.target.model } : {}), ...(proposal.target.effort ? { effort: proposal.target.effort } : {}) })
-  const view = proposalTargetView(proposal.target)
+  const [pick, setPick] = useState<ModelEffortValue>({ ...(targetObj.model ? { model: targetObj.model } : {}), ...(targetObj.effort ? { effort: targetObj.effort } : {}) })
+  const view = proposalTargetView(targetObj)
+  const createdRel = safeRelTime(proposal.createdAt, lang)
 
   const proposalProject = useMemo(() => {
     if (view.projectId) {
@@ -587,6 +675,16 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
     setOverrideAgentId('')
     setOverrideCwd('')
   }, [proposal.id, view.mode, canProjectBot])
+  useEffect(() => {
+    setMessage(initialMessage)
+    setShowMessage(false)
+    setAutoAccept(false)
+    setError(null)
+    setDispatchFail(null)
+    setRejecting(false)
+    setNote('')
+    setPick({ ...(targetObj.model ? { model: targetObj.model } : {}), ...(targetObj.effort ? { effort: targetObj.effort } : {}) })
+  }, [proposal.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const validatedOverrideAgentId = proposalProject && overrideAgentId
     ? (deviceClis.some((a) => a.id === overrideAgentId) ? overrideAgentId : '')
@@ -607,12 +705,12 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         : 'new'
 
   const missingBoundCli = Boolean(proposalProject && effectiveMode === 'new' && !effectiveCliAgentId)
-  const effectiveDeviceId = proposalProject?.deviceId ?? proposal.target.deviceId
-  const effectiveAgentForPicker = effectiveMode === 'new' ? (proposalProject ? (effectiveCliAgentId || undefined) : proposal.target.agentId) : undefined
+  const effectiveDeviceId = proposalProject?.deviceId ?? targetObj.deviceId
+  const effectiveAgentForPicker = effectiveMode === 'new' ? (proposalProject ? (effectiveCliAgentId || undefined) : targetObj.agentId) : undefined
   const canPick = effectiveMode === 'new' && Boolean(effectiveAgentForPicker) && Boolean(effectiveDeviceId)
-  const edited = message !== proposal.message
+  const edited = message !== initialMessage
   const messageEmpty = edited && message.trim() === ''
-  const autoAllowed = canAutoAccept(proposal.sideEffects)
+  const autoAllowed = canAutoAccept(sideEffectsList)
   const boundDeviceName = proposalProject?.deviceName
     ?? liveDevices.data.find((d) => d.id === (proposalProject?.deviceId ?? view.deviceId))?.name
     ?? proposalProject?.deviceId
@@ -673,13 +771,13 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
 
       const body: ProposalDecisionBody = {
         action: 'approve',
-        acceptance: autoAccept ? 'auto' : 'user',
+        acceptance: autoAllowed && autoAccept ? 'auto' : 'user',
         ...(edited ? { message } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
         ...(targetOverride ? { target: targetOverride } : {}),
         // only what the user changed away from the proposal; the hub re-checks it against the device catalogue
-        ...(canPick && pick.model !== proposal.target.model ? { model: pick.model } : {}),
-        ...(canPick && pick.effort !== proposal.target.effort ? { effort: pick.effort } : {}),
+        ...(canPick && pick.model !== targetObj.model ? { model: pick.model } : {}),
+        ...(canPick && pick.effort !== targetObj.effort ? { effort: pick.effort } : {}),
       }
       const r = await decideProposal(proposal.id, body)
       if (!r.ok) {
@@ -706,7 +804,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
       <div className="ext-meta">
         <span className="ext-kind">{t('inbox.extract.group.proposals')}</span>
         <span>{t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${proposal.risk}`) })}</span>
-        <span className="ext-time">{relTime(new Date(proposal.createdAt).toISOString(), lang)}</span>
+        {createdRel && <span className="ext-time">{createdRel}</span>}
       </div>
       <h3 className="ext-title">{proposal.title}</h3>
       {proposalProject && (
@@ -828,18 +926,18 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         )}
       </div>
 
-      {proposal.doneWhen.length > 0 && (
+      {doneWhenList.length > 0 && (
         <div className="ext-block">
           <div className="eyebrow">{t('inbox.extract.proposal.doneWhen')}</div>
-          <ul className="ext-list">{proposal.doneWhen.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          <ul className="ext-list">{doneWhenList.map((x, i) => <li key={i}>{x}</li>)}</ul>
         </div>
       )}
 
       <div className="ext-block">
         <div className="eyebrow">{t('inbox.extract.proposal.sideEffects')}</div>
-        {proposal.sideEffects.length > 0 ? (
+        {sideEffectsList.length > 0 ? (
           <div className="ext-chips">
-            {proposal.sideEffects.map((s, i) => {
+            {sideEffectsList.map((s, i) => {
               const tone = sideEffectTone(s.kind)
               return (
                 <span key={i} className={cx('ext-se-chip', tone === 'danger' && 'is-high')}>
@@ -1072,7 +1170,7 @@ class MarkdownErrorBoundary extends Component<
   }
 }
 
-function clampMarkdownPreview(text: string, limit: number): string {
+export function clampMarkdownPreview(text: string, limit: number): string {
   if (text.length <= limit) return text
   let cut = limit
   const lastOpen = text.lastIndexOf('[[', cut)
@@ -1083,6 +1181,10 @@ function clampMarkdownPreview(text: string, limit: number): string {
     } else if (lastOpen > 0 && (closeAfter < 0 || closeAfter >= cut)) {
       cut = lastOpen
     }
+  }
+  if (cut > 0 && cut < text.length) {
+    const code = text.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1
   }
   const slice = text.slice(0, cut).trimEnd()
   const fenceCount = (slice.match(/^```/gm) ?? []).length
@@ -1217,9 +1319,16 @@ export function AcceptanceCard({
   const shown = expanded || !long ? summary : clampMarkdownPreview(summary, SUMMARY_CLAMP)
   const linkedTodos = acceptance.todos ?? []
   const linkedFiles = acceptance.files ?? []
-  const linkedUrls = acceptance.links ?? []
+  const linkedUrls = useMemo(
+    () => (acceptance.links ?? []).flatMap((l) => {
+      const href = safeExternalHref(l.url)
+      return href ? [{ ...l, url: href }] : []
+    }),
+    [acceptance.links],
+  )
   const linkedImages = acceptance.images ?? []
   const replies = acceptance.replies ?? []
+  const accCreatedRel = safeRelTime(acceptance.createdAt, lang)
   const latestReply = replies.length > 0 ? replies[replies.length - 1] : undefined
   const turnState = acceptanceTurnStateOf(acceptance)
   const isWaitingAgent = turnState === 'waiting_agent'
@@ -1264,7 +1373,7 @@ export function AcceptanceCard({
     (acceptance.projectId && onOpenProject ? 1 : 0)
     + (acceptance.sessionId && onOpenSession ? 1 : 0)
     + (acceptance.ownerSessionId && acceptance.ownerSessionId !== acceptance.sessionId && onOpenSession ? 1 : 0)
-    + (onOpenDoc ? docLinks.length : 0)
+    + ((onOpenDoc || onPreviewDoc) ? docLinks.length : 0)
     + (!isBlocker ? linkedTodos.length : 0)
 
   const blockerNeedsValue = isBlocker && (
@@ -1628,7 +1737,7 @@ export function AcceptanceCard({
                 }}
               />
             </div>
-            <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+            <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
           </div>
         ) : (
           <div key={rep.id} className="ext-chat-turn is-agent" data-reply-id={rep.id}>
@@ -1637,7 +1746,7 @@ export function AcceptanceCard({
                 {t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
               </span>
               <span className="ext-acc-dot" aria-hidden>·</span>
-              <span className="ext-chat-time">{relTime(new Date(rep.createdAt).toISOString(), lang)}</span>
+              <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
             </div>
             <AcceptanceMarkdown
               text={rep.text}
@@ -1669,8 +1778,12 @@ export function AcceptanceCard({
           <div className="ext-acc-meta-main">
             {((isBlocker && !isWaitingAgent) || isStaleNoReply) && <span className="ext-se-dot" aria-hidden />}
             <span className="ext-acc-owner">{ownerLabel}</span>
-            <span className="ext-acc-dot" aria-hidden>·</span>
-            <span className="ext-acc-rel">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
+            {accCreatedRel && (
+              <>
+                <span className="ext-acc-dot" aria-hidden>·</span>
+                <span className="ext-acc-rel">{accCreatedRel}</span>
+              </>
+            )}
             {isBlocker && (
               <span className="ext-low">{t(`inbox.extract.blocker.kind.${acceptance.blockerKind ?? 'input'}`)}</span>
             )}
@@ -1979,7 +2092,9 @@ export function SessionConfirmCard({
   const actionLabel = t(confirmation.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive')
   const safeTitle = confirmation.privacy !== 'normal'
     ? t('inbox.extract.confirm.privateTitle')
-    : confirmation.sessionTitle.trim() || t('inbox.live.untitled')
+    : (confirmation.sessionTitle ?? '').trim() || t('inbox.live.untitled')
+  const safeReason = (confirmation.reason ?? '').trim()
+  const createdRel = safeRelTime(confirmation.createdAt, lang)
   const uiAgentKey = confirmation.deviceId ? `${confirmation.deviceId}:${confirmation.agentId}` : confirmation.agentId
   const agentName = agents.find((a) => a.id === uiAgentKey || a.id === confirmation.agentId)?.name ?? (confirmation.agentId || '—')
   const deviceName = confirmation.deviceName ?? confirmation.deviceId ?? t('inbox.extract.confirm.unknownDevice')
@@ -2024,7 +2139,7 @@ export function SessionConfirmCard({
       <div className="ext-meta">
         <span className="ext-kind">{actionLabel}</span>
         {confirmation.dropQueue && <span className="ext-low">{t('inbox.extract.confirm.dropQueue')}</span>}
-        <span className="ext-time">{relTime(new Date(confirmation.createdAt).toISOString(), lang)}</span>
+        {createdRel && <span className="ext-time">{createdRel}</span>}
       </div>
       <h3 className="ext-title">{safeTitle}</h3>
       {sessionProject && (
@@ -2034,8 +2149,8 @@ export function SessionConfirmCard({
         </p>
       )}
       <p className="ext-target-line">{t('inbox.extract.confirm.agentDevice', { agent: agentName, device: deviceName })}</p>
-      {confirmation.reason.trim() !== '' && (
-        <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{confirmation.reason}</p>
+      {safeReason !== '' && (
+        <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{safeReason}</p>
       )}
       {error && <p className="ext-error" role="alert">{t('inbox.extract.confirm.error', { error: errText(t, error) })}</p>}
       {rejecting ? (

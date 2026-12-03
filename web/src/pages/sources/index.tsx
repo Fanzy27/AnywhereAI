@@ -40,6 +40,8 @@ import {
   buildQuickPushPython,
   buildSourceConfigJson,
   buildWeflowCliCommand,
+  canResumeSourceScope,
+  canSaveMonitoringScope,
   customSourcesDocUrl,
   isBridgeSource,
   isInboxSubject,
@@ -572,7 +574,11 @@ function SourceDetails({
             ? { format, data }
             : {
                 format: 'normalized',
-                events: Array.isArray(data) ? data : data.events,
+                events: Array.isArray(data)
+                  ? data
+                  : data && typeof data === 'object'
+                    ? (data as { events?: unknown }).events
+                    : undefined,
               }
       }
       const scoped = scopeImport(payload, source.monitoring?.targets ?? [], mode)
@@ -813,7 +819,7 @@ function SourceDetails({
               )}
               <Button
                 variant="primary"
-                disabled={!dirty || ((canAllowAll ? monitorMode : 'selected') === 'selected' && !targets.length)}
+                disabled={!dirty || !canSaveMonitoringScope({ mode: monitorMode, canAllowAll, targets })}
                 onClick={() => void saveTargets()}
               >
                 {t('sources.saveTargets')}
@@ -1082,7 +1088,7 @@ function SourceDetails({
                 type="file"
                 hidden
                 ref={input}
-                accept=".json,.txt,.md"
+                accept=".json,.txt,.md,.markdown"
                 onChange={async (e) => {
                   const f = e.target.files?.[0]
                   e.target.value = ''
@@ -1136,7 +1142,7 @@ function SourceDetails({
                 busy ||
                 source.paused ||
                 !text.trim() ||
-                (format === 'text' && !manualSubject)
+                (format === 'text' && (source.monitoring?.mode ?? 'selected') !== 'all' && !manualSubject)
               }
               onClick={() => void importRecords()}
             >
@@ -1231,7 +1237,7 @@ function SourceDetails({
           <p>{t('sources.retentionHint')}</p>
           <div className="sources-actions">
             <Button
-              disabled={busy}
+              disabled={busy || (source.paused && !canResumeSourceScope(source.monitoring))}
               onClick={() =>
                 void run(async () => {
                   await sourcesApi.patch(source.id, { paused: !source.paused })
@@ -1307,8 +1313,8 @@ function CredentialDialog({
   const snippets: Record<'curl' | 'config' | 'python' | 'node', string> = {
     curl: buildQuickPushCurl({ hubUrl: baseUrl, token: value.token, lang, sampleSubjectId }),
     config,
-    python: buildQuickPushPython({ hubUrl: baseUrl, token: value.token, lang }),
-    node: buildQuickPushNode({ hubUrl: baseUrl, token: value.token, lang }),
+    python: buildQuickPushPython({ hubUrl: baseUrl, token: value.token, lang, sampleSubjectId }),
+    node: buildQuickPushNode({ hubUrl: baseUrl, token: value.token, lang, sampleSubjectId }),
   }
   const activeSnippet = snippets[snippetTab]
 

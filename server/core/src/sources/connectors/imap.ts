@@ -43,7 +43,9 @@ export function decodeImapUtf7(name: string): string {
 
 // ── MIME & RFC2047 decoding ─────────────────────────────────────────────────────────────────────────
 function decodeCharset(buf: Uint8Array, charsetRaw?: string): string {
-  const cs = (charsetRaw || 'utf-8').toLowerCase().trim().replace(/^["']|["']$/g, '')
+  // Strip optional RFC 2231 language tag (e.g. `UTF-8*zh-CN` -> `utf-8`)
+  const stripped = (charsetRaw || 'utf-8').split('*')[0] || 'utf-8'
+  const cs = stripped.toLowerCase().trim().replace(/^["']|["']$/g, '')
   const map: Record<string, string> = {
     gb2312: 'gb18030',
     gbk: 'gb18030',
@@ -64,33 +66,81 @@ function decodeCharset(buf: Uint8Array, charsetRaw?: string): string {
   }
 }
 
+function hasNonLatin1Chars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0xff) return true
+  }
+  return false
+}
+
 function decodeQuotedPrintable(input: string, isHeader = false): Buffer {
   const s = isHeader ? input.replace(/_/g, ' ') : input.replace(/=\r?\n/g, '')
-  const bytes: number[] = []
+  const chunks: Buffer[] = []
+  let literalStart = 0
   for (let i = 0; i < s.length; i++) {
     if (s[i] === '=' && i + 2 < s.length && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-      bytes.push(parseInt(s.slice(i + 1, i + 3), 16))
+      if (i > literalStart) {
+        const seg = s.slice(literalStart, i)
+        chunks.push(Buffer.from(seg, hasNonLatin1Chars(seg) ? 'utf8' : 'binary'))
+      }
+      chunks.push(Buffer.from([parseInt(s.slice(i + 1, i + 3), 16)]))
       i += 2
-    } else {
-      bytes.push(s.charCodeAt(i) & 0xff)
+      literalStart = i + 1
     }
   }
-  return Buffer.from(bytes)
+  if (literalStart < s.length) {
+    const seg = s.slice(literalStart)
+    chunks.push(Buffer.from(seg, hasNonLatin1Chars(seg) ? 'utf8' : 'binary'))
+  }
+  return Buffer.concat(chunks)
 }
 
 export function decodeRfc2047(raw: string): string {
   // Collapse whitespace between adjacent encoded-words per RFC 2047 §6.2
   const collapsed = raw.replace(/\?=\s+=\?/g, '?==?')
-  return collapsed.replace(/=\?([^?]+)\?([BQ])\?([^?]*)\?=/gi, (_m, cs: string, enc: string, data: string) => {
-    try {
-      const buf = enc.toUpperCase() === 'B'
-        ? Buffer.from(data, 'base64')
-        : decodeQuotedPrintable(data, true)
-      return decodeCharset(buf, cs)
-    } catch {
-      return data
+  const re = /=\?([^?]+)\?([BQ])\?([^?]*)\?=/gi
+  let out = ''
+  let lastIdx = 0
+  let pendingCs = ''
+  let pendingBufs: Buffer[] = []
+
+  const flush = () => {
+    if (pendingBufs.length > 0) {
+      out += decodeCharset(Buffer.concat(pendingBufs), pendingCs)
+      pendingBufs = []
+      pendingCs = ''
     }
-  })
+  }
+
+  for (const m of collapsed.matchAll(re)) {
+    const idx = m.index ?? 0
+    if (idx > lastIdx) {
+      flush()
+      out += collapsed.slice(lastIdx, idx)
+    }
+    const csRaw = m[1] || 'utf-8'
+    const csNorm = (csRaw.split('*')[0] || 'utf-8').toLowerCase().trim()
+    const enc = (m[2] || 'B').toUpperCase()
+    const data = m[3] || ''
+    try {
+      const buf = enc === 'B' ? Buffer.from(data, 'base64') : decodeQuotedPrintable(data, true)
+      // Concatenate adjacent same-charset encoded-words BEFORE charset decoding so split multi-byte UTF-8 decodes cleanly.
+      if (pendingBufs.length > 0 && pendingCs === csNorm) {
+        pendingBufs.push(buf)
+      } else {
+        flush()
+        pendingCs = csNorm
+        pendingBufs.push(buf)
+      }
+    } catch {
+      flush()
+      out += data
+    }
+    lastIdx = idx + m[0].length
+  }
+  flush()
+  if (lastIdx < collapsed.length) out += collapsed.slice(lastIdx)
+  return out
 }
 
 function stripHtml(html: string): string {
@@ -144,7 +194,7 @@ function extractBodyPart(rawPart: string, depth = 0): { plain?: string; html?: s
     for (let i = 1; i < parts.length; i++) {
       const part = parts[i]!
       if (part.startsWith('--')) break
-      const cleaned = part.replace(/^\r?\n/, '')
+      const cleaned = part.replace(/^[ \t]*\r?\n/, '')
       const sub = extractBodyPart(cleaned, depth + 1)
       if (sub.plain && !plain) plain = sub.plain
       if (sub.html && !html) html = sub.html
@@ -160,7 +210,7 @@ function extractBodyPart(rawPart: string, depth = 0): { plain?: string; html?: s
   } else if (cte === 'quoted-printable') {
     buf = decodeQuotedPrintable(bodyStr, false)
   } else {
-    buf = Buffer.from(bodyStr, 'binary')
+    buf = Buffer.from(bodyStr, hasNonLatin1Chars(bodyStr) ? 'utf8' : 'binary')
   }
   const decoded = decodeCharset(buf, charset).trim()
   if (/^text\/html/i.test(ct)) return { html: decoded }
@@ -176,9 +226,14 @@ export interface ParsedEmail {
   text: string
 }
 
-export function parseRfc822(rawEmail: string): ParsedEmail {
-  const sep = rawEmail.search(/\r?\n\r?\n/)
-  const headerStr = sep >= 0 ? rawEmail.slice(0, sep) : rawEmail
+export function parseRfc822(rawEmail: string | Buffer): ParsedEmail {
+  const isBuf = Buffer.isBuffer(rawEmail)
+  const rawStr = isBuf ? rawEmail.toString('binary') : rawEmail
+  const sep = rawStr.search(/\r?\n\r?\n/)
+  // Decode raw RFC 6532 UTF-8 headers cleanly when coming from IMAP wire bytes.
+  const headerStr = isBuf
+    ? (sep >= 0 ? rawEmail.subarray(0, sep) : rawEmail).toString('utf8')
+    : (sep >= 0 ? rawStr.slice(0, sep) : rawStr)
   const headers = parseHeaders(headerStr)
   const subject = decodeRfc2047(headers.get('subject') || '').trim()
   const from = decodeRfc2047(headers.get('from') || '').trim()
@@ -186,7 +241,7 @@ export function parseRfc822(rawEmail: string): ParsedEmail {
   const parsedDate = Date.parse(dateHeader)
   const date = Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : new Date().toISOString()
   const messageId = (headers.get('message-id') || '').replace(/[<>\s]/g, '')
-  const body = extractBodyPart(rawEmail)
+  const body = extractBodyPart(rawStr)
   const text = clampText(body.plain || (body.html ? stripHtml(body.html) : '') || subject || '[空邮件]')
   return { subject, from, date, messageId, text }
 }
@@ -211,44 +266,81 @@ class ImapClient {
   private currentLine = ''
   private currentLiterals: Buffer[] = []
   private expectedLiteral = -1
+  private readonly signal?: AbortSignal
+  private readonly onAbort?: () => void
 
-  private constructor(sock: net.Socket | tls.TLSSocket) {
+  private constructor(sock: net.Socket | tls.TLSSocket, signal?: AbortSignal) {
     this.sock = sock
+    this.signal = signal
     sock.on('data', (chunk: Buffer) => this.onData(chunk))
     sock.on('error', (err) => this.failAll(err))
     sock.on('close', () => {
       this.closed = true
+      if (this.signal && this.onAbort) this.signal.removeEventListener('abort', this.onAbort)
       this.failAll(new Error('IMAP connection closed'))
     })
+    if (signal) {
+      this.onAbort = () => {
+        this.failAll(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'IMAP connection aborted'))
+        this.close()
+      }
+      if (signal.aborted) {
+        this.onAbort()
+      } else {
+        signal.addEventListener('abort', this.onAbort, { once: true })
+      }
+    }
   }
 
-  static async connect(opts: { host: string; port: number; useTls: boolean; timeoutMs?: number; rejectUnauthorized?: boolean }): Promise<ImapClient> {
+  static async connect(opts: {
+    host: string
+    port: number
+    useTls: boolean
+    timeoutMs?: number
+    rejectUnauthorized?: boolean
+    signal?: AbortSignal
+  }): Promise<ImapClient> {
+    if (opts.signal?.aborted) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'IMAP connect aborted')
+    }
     const timeoutMs = opts.timeoutMs ?? 15_000
     const sock = await new Promise<net.Socket | tls.TLSSocket>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        opts.signal?.removeEventListener('abort', onAbort)
+      }
       const timer = setTimeout(() => {
+        cleanup()
         s.destroy()
         reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', `IMAP connect timeout (${opts.host}:${opts.port})`))
       }, timeoutMs)
+      timer.unref?.()
+      const onAbort = () => {
+        cleanup()
+        s.destroy()
+        reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'IMAP connect aborted'))
+      }
       const onConnect = () => {
-        clearTimeout(timer)
+        cleanup()
         s.off('error', onErr)
         resolve(s)
       }
       const onErr = (err: Error) => {
-        clearTimeout(timer)
+        cleanup()
         reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', `IMAP connect failed: ${err.message}`))
       }
       const s = opts.useTls
         ? tls.connect({
             host: opts.host,
             port: opts.port,
-            servername: opts.host,
+            ...(net.isIP(opts.host) ? {} : { servername: opts.host }),
             rejectUnauthorized: opts.rejectUnauthorized ?? true,
           }, onConnect)
         : net.connect({ host: opts.host, port: opts.port }, onConnect)
       s.once('error', onErr)
+      opts.signal?.addEventListener('abort', onAbort, { once: true })
     })
-    const client = new ImapClient(sock)
+    const client = new ImapClient(sock, opts.signal)
     // Consume server greeting (`* OK ...`)
     const greeting = await client.nextLine(timeoutMs)
     if (!greeting.line.startsWith('* OK') && !greeting.line.startsWith('* PREAUTH')) {
@@ -307,6 +399,7 @@ class ImapClient {
         if (i >= 0) this.waiters.splice(i, 1)
         reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'IMAP response timeout'))
       }, timeoutMs)
+      timer.unref?.()
       const entry = {
         resolve: (v: ImapLine) => { clearTimeout(timer); resolve(v) },
         reject: (e: Error) => { clearTimeout(timer); reject(e) },
@@ -326,6 +419,10 @@ class ImapClient {
         const m = rest.match(/^(OK|NO|BAD)\s*(.*)$/i)
         const status = ((m?.[1] || 'BAD').toUpperCase()) as 'OK' | 'NO' | 'BAD'
         return { status, text: m?.[2] || rest, untagged }
+      }
+      // Handle RFC 7628 / XOAUTH2 error continuation so AUTHENTICATE never hangs waiting for tagged NO.
+      if (item.line.startsWith('+ ') && /^AUTHENTICATE\b/i.test(cmd)) {
+        this.sock.write('\r\n')
       }
       untagged.push(item)
     }
@@ -352,13 +449,15 @@ class ImapClient {
     const out: Array<{ rawName: string; label: string }> = []
     const seen = new Set<string>()
     for (const item of r.untagged) {
-      // * LIST (\HasNoChildren) "/" "INBOX"
-      const m = item.line.match(/^\*\s+LIST\s+\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$/i)
+      // * LIST (\HasNoChildren) "/" "INBOX"  OR  * LIST (\HasNoChildren) "/" {11}\r\nWork "2026"
+      const m = item.line.match(/^\*\s+LIST\s+\(([^)]*)\)\s+(?:"(?:\\.|[^"])*"|NIL)\s+([\s\S]+)$/i)
       if (!m) continue
       const flags = m[1] || ''
       if (/\\(Noselect|Trash|Junk|Drafts)/i.test(flags)) continue
       let rawName = (m[2] || '').trim()
-      if (rawName.startsWith('"') && rawName.endsWith('"')) {
+      if (/^\{\d+\}$/.test(rawName) && item.literals[0]) {
+        rawName = item.literals[0].toString('utf8')
+      } else if (rawName.startsWith('"') && rawName.endsWith('"')) {
         rawName = rawName.slice(1, -1).replace(/\\(["\\])/g, '$1')
       }
       if (!rawName || seen.has(rawName)) continue
@@ -409,19 +508,19 @@ class ImapClient {
     return uids
   }
 
-  async uidFetchRaw(uids: number[]): Promise<Array<{ uid: number; raw: string }>> {
+  async uidFetchRaw(uids: number[]): Promise<Array<{ uid: number; raw: Buffer }>> {
     if (!uids.length) return []
     const seq = uids.join(',')
     const r = await this.command(`UID FETCH ${seq} (UID BODY.PEEK[])`, 45_000)
     if (r.status !== 'OK') return []
-    const out: Array<{ uid: number; raw: string }> = []
+    const out: Array<{ uid: number; raw: Buffer }> = []
     for (const u of r.untagged) {
       const m = u.line.match(/UID\s+(\d+)/i)
       if (!m) continue
       const uid = parseInt(m[1]!, 10)
       const lit = u.literals[0]
       if (!lit) continue
-      out.push({ uid, raw: lit.toString('binary') })
+      out.push({ uid, raw: lit })
     }
     return out
   }
@@ -434,6 +533,7 @@ class ImapClient {
 
   close(): void {
     this.closed = true
+    if (this.signal && this.onAbort) this.signal.removeEventListener('abort', this.onAbort)
     try { this.sock.destroy() } catch { /* ignore */ }
   }
 }
@@ -478,6 +578,7 @@ async function syncImapOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResu
     port: p.port,
     useTls: p.useTls,
     rejectUnauthorized: p.rejectUnauthorized,
+    signal: ctx.signal,
   })
   try {
     await client.login(p.username, p.password, p.authMode)
@@ -496,52 +597,76 @@ async function syncImapOnce(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResu
     const cursors: Record<string, string> = { ...(fresh.state.cursors ?? {}) }
     const maxBatch = Math.min(Math.max(num(ctx.config.maxPerSync, 30), 1), 100)
     const events: NormalizedEvent[] = []
+    const failures: unknown[] = []
 
     for (const target of enabled) {
       if (ctx.signal.aborted) break
       const rawFolder = rawFolderFromSubjectId(target.id)
-      const info = await client.examine(rawFolder)
-      if (info.exists === 0) continue
+      try {
+        const info = await client.examine(rawFolder)
+        const prevCursor = cursors[target.id] || ''
+        const [prevVal, prevUidStr] = prevCursor.split(':')
+        const validityChanged = Boolean(prevCursor && prevVal !== info.uidValidity)
+        const prevUid = prevVal === info.uidValidity ? parseInt(prevUidStr || '0', 10) : 0
 
-      const prevCursor = cursors[target.id] || ''
-      const [prevVal, prevUidStr] = prevCursor.split(':')
-      const prevUid = prevVal === info.uidValidity ? parseInt(prevUidStr || '0', 10) : 0
-
-      let candidateUids: number[]
-      if (prevUid > 0) {
-        candidateUids = (await client.uidSearch(`UID ${prevUid + 1}:*`)).filter((u) => u > prevUid)
-      } else {
-        const allUids = await client.uidSearch('ALL')
-        candidateUids = allUids.slice(-maxBatch)
-      }
-
-      if (candidateUids.length === 0) {
-        if (!prevCursor && info.uidNext > 1) {
-          cursors[target.id] = `${info.uidValidity}:${info.uidNext - 1}`
+        if (info.exists === 0) {
+          if (validityChanged) {
+            cursors[target.id] = `${info.uidValidity}:0`
+          }
+          continue
         }
-        continue
-      }
 
-      const batch = candidateUids.slice(0, maxBatch)
-      const fetched = await client.uidFetchRaw(batch)
-      let maxUid = prevUid
-      for (const msg of fetched) {
-        if (msg.uid > maxUid) maxUid = msg.uid
-        const parsed = parseRfc822(msg.raw)
-        events.push({
-          externalId: `imap:${rawFolder}:${info.uidValidity}:${msg.uid}`,
-          occurredAt: parsed.date,
-          kind: 'email',
-          actor: parsed.from.slice(0, 300),
-          conversation: target.label,
-          title: parsed.subject.slice(0, 500),
-          text: parsed.text,
-          subject: target,
-        })
+        let candidateUids: number[]
+        if (prevUid > 0) {
+          candidateUids = (await client.uidSearch(`UID ${prevUid + 1}:*`))
+            .filter((u) => u > prevUid)
+            .sort((a, b) => a - b)
+        } else {
+          const allUids = (await client.uidSearch('ALL')).sort((a, b) => a - b)
+          candidateUids = allUids.slice(-maxBatch)
+        }
+
+        if (candidateUids.length === 0) {
+          if ((!prevCursor || validityChanged) && info.uidNext > 1) {
+            cursors[target.id] = `${info.uidValidity}:${info.uidNext - 1}`
+          } else if (validityChanged) {
+            cursors[target.id] = `${info.uidValidity}:0`
+          }
+          continue
+        }
+
+        const batch = candidateUids.slice(0, maxBatch)
+        const fetched = (await client.uidFetchRaw(batch)).sort((a, b) => a.uid - b.uid)
+        let maxUid = prevUid
+        for (const msg of fetched) {
+          if (msg.uid > maxUid) maxUid = msg.uid
+          const parsed = parseRfc822(msg.raw)
+          events.push({
+            externalId: `imap:${rawFolder}:${info.uidValidity}:${msg.uid}`,
+            occurredAt: parsed.date,
+            kind: 'email',
+            actor: parsed.from.slice(0, 300),
+            conversation: target.label,
+            title: parsed.subject.slice(0, 500),
+            text: parsed.text,
+            subject: target,
+          })
+        }
+        if (maxUid > prevUid) {
+          cursors[target.id] = `${info.uidValidity}:${maxUid}`
+        }
+      } catch (err) {
+        if (ctx.signal.aborted) throw err
+        if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') throw err
+        failures.push(err)
+        ctx.log.warn({ sourceId: ctx.sourceId, folder: rawFolder, err: safeErrMsg(err) }, 'imap folder sync skipped')
       }
-      if (maxUid > prevUid) {
-        cursors[target.id] = `${info.uidValidity}:${maxUid}`
-      }
+    }
+
+    if (enabled.length > 0 && failures.length === enabled.length) {
+      const first = failures[0]
+      if (first instanceof ProtocolError) throw first
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', safeErrMsg(first))
     }
 
     return {

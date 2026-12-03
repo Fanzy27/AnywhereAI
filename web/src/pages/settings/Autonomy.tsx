@@ -10,6 +10,7 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { hubKey, useHub } from '../../lib/api/hub'
 import { errorCodeOf, policyPresetOf, type PolicyPreset } from '../../lib/api/extraction'
 import {
   fetchAutonomySummary,
@@ -29,19 +30,35 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const t = useT()
   const { toast } = useStore()
   const live = useLiveMode()
+  const hub = useHub()
+  const activeHub = hub ? hubKey(hub) : ''
 
   const [summary, setSummary] = useState<AutonomySummary | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const busyKeysRef = useRef<Set<string>>(new Set())
   const [pendingHandsOff, setPendingHandsOff] = useState<AutonomySource | null>(null)
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
   const [forbiddenHint, setForbiddenHint] = useState(false)
   const [subTab, setSubTab] = useState<'sources' | 'matrix'>('sources')
   const alive = useRef(true)
+  const loadReqRef = useRef(0)
+
+  const acquireBusy = (key: string): boolean => {
+    if (busyKeysRef.current.has(key)) return false
+    busyKeysRef.current.add(key)
+    setBusyKeys(new Set(busyKeysRef.current))
+    return true
+  }
+  const releaseBusy = (key: string): void => {
+    busyKeysRef.current.delete(key)
+    if (alive.current) setBusyKeys(new Set(busyKeysRef.current))
+  }
 
   const load = useCallback(async () => {
-    if (!live) {
+    const req = ++loadReqRef.current
+    if (!live || !activeHub) {
       setSummary(null)
       setError(null)
       setLoading(false)
@@ -51,38 +68,39 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     setError(null)
     try {
       const data = await fetchAutonomySummary(7)
-      if (!alive.current) return
+      if (!alive.current || req !== loadReqRef.current) return
       setSummary(data)
       setCapDrafts(Object.fromEntries(data.sources.map((s) => [s.sourceId, String(s.policy.dailyCap)])))
     } catch (e) {
-      if (!alive.current) return
+      if (!alive.current || req !== loadReqRef.current) return
       setError(errorCodeOf(e))
     } finally {
-      if (alive.current) setLoading(false)
+      if (alive.current && req === loadReqRef.current) setLoading(false)
     }
-  }, [live])
+  }, [live, activeHub])
 
   useEffect(() => {
     alive.current = true
     void load()
-    return () => { alive.current = false }
+    return () => { alive.current = false; loadReqRef.current++ }
   }, [load])
 
   const saveSourcePreset = async (src: AutonomySource, preset: PolicyPreset) => {
-    if (busyKey) return
-    setBusyKey(`src:${src.sourceId}`)
+    const lock = `src:${src.sourceId}`
+    if (!acquireBusy(lock)) return
     try {
       const updated = await updateSourcePolicy(src.sourceId, { preset, dailyCap: src.policy.dailyCap })
+      if (!alive.current) return
       setSummary((prev) => prev
         ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
         : prev)
       setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(updated.dailyCap) }))
       toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+      if (alive.current) toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
     } finally {
-      setBusyKey(null)
-      setPendingHandsOff(null)
+      releaseBusy(lock)
+      if (alive.current) setPendingHandsOff(null)
     }
   }
 
@@ -92,6 +110,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
       setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
       return
     }
+    if (raw === String(src.policy.dailyCap)) return
     const parsed = Math.round(Number(raw))
     if (!Number.isFinite(parsed)) {
       setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
@@ -99,32 +118,36 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
     }
     const cap = Math.min(500, Math.max(0, parsed))
     setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(cap) }))
-    if (cap === src.policy.dailyCap || busyKey) return
-    setBusyKey(`cap:${src.sourceId}`)
+    if (cap === src.policy.dailyCap) return
+    const lock = `src:${src.sourceId}`
+    if (!acquireBusy(lock)) return
     try {
       const updated = await updateSourcePolicy(src.sourceId, {
         defaultLevel: src.policy.defaultLevel,
         rules: src.policy.rules.map((r) => ({ ...r, dailyCap: cap })),
         dailyCap: cap,
       })
+      if (!alive.current) return
       setSummary((prev) => prev
         ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
         : prev)
       toast(t('settings.auto.sources.capSaved'), { tone: 'ok' })
     } catch (e) {
+      if (!alive.current) return
       setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
       toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
     } finally {
-      setBusyKey(null)
+      releaseBusy(lock)
     }
   }
 
   const setDeviceTier = async (deviceId: string, tier: PermissionTier) => {
-    if (busyKey) return
-    setBusyKey(`dev:${deviceId}`)
+    const lock = `dev:${deviceId}`
+    if (!acquireBusy(lock)) return
     setForbiddenHint(false)
     try {
       const res = await updateDeviceChiefTier(deviceId, tier)
+      if (!alive.current) return
       setSummary((prev) => prev
         ? {
             ...prev,
@@ -141,6 +164,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         : prev)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
+      if (!alive.current) return
       const code = errorCodeOf(e)
       if (code === 'E_FORBIDDEN' || (isApiError(e) && e.status === 403)) {
         setForbiddenHint(true)
@@ -149,16 +173,17 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         toast(t('settings.auto.matrix.saveFailed', { error: errText(t, code) }), { tone: 'danger' })
       }
     } finally {
-      setBusyKey(null)
+      releaseBusy(lock)
     }
   }
 
   const setAgentTier = async (deviceId: string, agentId: string, pick: PermissionTier | 'inherit') => {
-    if (busyKey) return
-    setBusyKey(`ag:${deviceId}:${agentId}`)
+    const lock = `ag:${deviceId}:${agentId}`
+    if (!acquireBusy(lock)) return
     setForbiddenHint(false)
     try {
       const res = await updateAgentDeviceTier(deviceId, agentId, pick === 'inherit' ? null : pick)
+      if (!alive.current) return
       setSummary((prev) => prev
         ? {
             ...prev,
@@ -176,6 +201,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         : prev)
       toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
     } catch (e) {
+      if (!alive.current) return
       const code = errorCodeOf(e)
       if (code === 'E_FORBIDDEN' || (isApiError(e) && e.status === 403)) {
         setForbiddenHint(true)
@@ -184,7 +210,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         toast(t('settings.auto.matrix.saveFailed', { error: errText(t, code) }), { tone: 'danger' })
       }
     } finally {
-      setBusyKey(null)
+      releaseBusy(lock)
     }
   }
 
@@ -273,7 +299,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
           <ul className="settings-auto-list">
             {summary.sources.map((src) => {
               const preset = policyPresetOf(src.policy)
-              const busySrc = busyKey === `src:${src.sourceId}` || busyKey === `cap:${src.sourceId}`
+              const busySrc = busyKeys.has(`src:${src.sourceId}`)
               return (
                 <li key={src.sourceId} className="settings-auto-row settings-auto-source-row" data-source-id={src.sourceId}>
                   <div className="settings-auto-text">
@@ -354,7 +380,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
         ) : (
           <div className="stack gap-4">
             {summary.devices.map((dev) => {
-              const devBusy = busyKey === `dev:${dev.deviceId}`
+              const devBusy = busyKeys.has(`dev:${dev.deviceId}`)
               return (
                 <div key={dev.deviceId} className="settings-panel stack gap-3" data-device-id={dev.deviceId}>
                   <div className="settings-auto-dev-head">
@@ -386,7 +412,7 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                   ) : (
                     <ul className="settings-auto-list">
                       {dev.agents.map((ag) => {
-                        const agBusy = busyKey === `ag:${dev.deviceId}:${ag.agentId}`
+                        const agBusy = busyKeys.has(`ag:${dev.deviceId}:${ag.agentId}`)
                         const selectVal: PermissionTier | 'inherit' = ag.inherited ? 'inherit' : ag.tier
                         return (
                           <li key={ag.agentId} className="settings-auto-row" data-agent-id={ag.agentId}>

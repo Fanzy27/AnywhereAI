@@ -18,6 +18,8 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { setTimeout as pause } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 
 export function parseArgs(argv, env = process.env) {
   const out = {
@@ -95,12 +97,87 @@ export function loadBridgeConfig(argv = process.argv.slice(2), env = process.env
 }
 
 function assertLoopback(raw) {
-  const u = new URL(raw)
+  let u
+  try {
+    u = new URL(String(raw || ''))
+  } catch {
+    throw new Error('E_CONNECTOR_CONFIG')
+  }
+  if (!['http:', 'https:'].includes(u.protocol)) {
+    throw new Error('WeFlow URL must use http or https on a loopback address')
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error('WeFlow URL must not contain credentials, query, or fragment')
+  }
   const h = u.hostname.toLowerCase()
   if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
     throw new Error('WeFlow URL must be a loopback address (127.0.0.1 / localhost)')
   }
   return u.origin + u.pathname.replace(/\/+$/, '')
+}
+
+function decodeXmlEntities(raw) {
+  return String(raw || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/&amp;/g, '&')
+    .trim()
+}
+
+function extractXmlTag(xml, tag) {
+  const m = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(xml)
+  return m ? decodeXmlEntities(m[1]) : ''
+}
+
+function formatWeFlowText(m) {
+  let quoteSender = ''
+  let quoteBody = ''
+  let mainText = String(m.parsedContent || m.content || m.text || '').trim()
+
+  if (typeof m.replyToContent === 'string' && m.replyToContent.trim()) {
+    quoteBody = m.replyToContent.trim()
+    quoteSender = String(m.replyToSender || m.replyToName || '').trim()
+  } else if (m.quote && typeof m.quote === 'object' && typeof m.quote.content === 'string' && m.quote.content.trim()) {
+    quoteBody = m.quote.content.trim()
+    quoteSender = String(m.quote.accountName || m.quote.senderName || m.quote.sender || '').trim()
+  }
+
+  // Parse WeChat XML <refermsg> / <appmsg> when raw XML is returned in content/parsedContent.
+  if (mainText.includes('<refermsg>') || mainText.includes('<appmsg')) {
+    const referBlock = /<refermsg(?:\s[^>]*)?>([\s\S]*?)<\/refermsg>/i.exec(mainText)?.[1] ?? ''
+    if (referBlock) {
+      const refContent = extractXmlTag(referBlock, 'content')
+      const refSender = extractXmlTag(referBlock, 'displayname')
+      if (!quoteBody && refContent) {
+        quoteBody = refContent
+        if (!quoteSender && refSender) quoteSender = refSender
+      }
+      const withoutRefer = mainText.replace(/<refermsg(?:\s[^>]*)?>[\s\S]*?<\/refermsg>/gi, '')
+      const appTitle = extractXmlTag(withoutRefer, 'title')
+      if (appTitle) mainText = appTitle
+    }
+  }
+
+  const parts = []
+  if (quoteBody) {
+    const cleanQuote = quoteBody.replace(/\s*\r?\n\s*/g, ' ').trim()
+    const prefix = quoteSender ? `${quoteSender}: ` : ''
+    parts.push(`> ${(prefix + cleanQuote).slice(0, 160)}`)
+  }
+  if (mainText) parts.push(mainText)
+  else if (m.mediaType) parts.push(`[${m.mediaType}]`)
+  return parts.join('\n').trim().slice(0, 90_000)
+}
+
+function boundedWeFlowExternalId(talker, suffix) {
+  const full = `weflow:${talker}:${suffix}`
+  if (full.length <= 300) return full
+  const h = createHash('sha256').update(talker).digest('hex').slice(0, 16)
+  const avail = Math.max(0, 300 - 'weflow:'.length - suffix.length - h.length - 2)
+  return `weflow:${talker.slice(0, avail)}_${h}:${suffix}`.slice(0, 300)
 }
 
 function loadCursors(file) {
@@ -133,6 +210,7 @@ async function aaFetch(baseUrl, token, path, opts = {}, fetchFn = fetch) {
     },
     ...(opts.body ? { body: JSON.stringify(opts.body) } : {}),
     signal: AbortSignal.timeout(20_000),
+    redirect: 'error',
   })
   if (!res.ok) throw new Error(`AnywhereAI ${path} HTTP ${res.status}`)
   return res.json()
@@ -144,20 +222,25 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
   const cfg = await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/config', {}, fetchFn)
   if (cfg.paused) return { paused: true, discovered: 0, accepted: 0 }
 
-  const sessRes = await fetchFn(`${wfBase}/api/v1/sessions?limit=500`, { headers: wfHeaders, signal: AbortSignal.timeout(10_000) })
+  const sessRes = await fetchFn(`${wfBase}/api/v1/sessions?limit=500`, {
+    headers: wfHeaders,
+    signal: AbortSignal.timeout(10_000),
+    redirect: 'error',
+  })
+  if (sessRes.status === 401 || sessRes.status === 403) throw new Error('E_CONNECTOR_AUTH')
   if (!sessRes.ok) throw new Error(`WeFlow /api/v1/sessions HTTP ${sessRes.status}`)
   const rawSessions = extractArray(await sessRes.json(), ['sessions', 'items', 'list', 'data'])
   const subjects = []
   for (const s of rawSessions) {
     const talker = String(s.talker ?? s.username ?? s.wxid ?? s.id ?? '').trim()
     if (!talker) continue
-    const isGroup = Boolean(s.isGroup || s.isChatRoom) || s.type === 'group' || s.sessionType === 'group' || talker.endsWith('@chatroom')
+    const isGroup = Boolean(s.isGroup || s.isChatRoom) || s.type === 'group' || s.sessionType === 'group' || s.chatType === 'group' || talker.endsWith('@chatroom')
     const label = String(s.remark || s.displayName || s.nickName || s.name || talker).trim().slice(0, 200)
     subjects.push({ id: `${isGroup ? 'wechat:group' : 'wechat:private'}:${talker}`, kind: isGroup ? 'group' : 'person', label })
   }
 
   if (subjects.length > 0) {
-    await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/catalog', { method: 'POST', body: { subjects } }, fetchFn)
+    await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/catalog', { method: 'POST', body: { subjects: subjects.slice(0, 2000) } }, fetchFn)
   }
 
   const monitoring = cfg.monitoring || { mode: 'selected', targets: [] }
@@ -167,6 +250,7 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
 
   const defaultStartSec = Math.floor((Date.now() - 24 * 3600_000) / 1000)
   const events = []
+  const nextCursors = new Map()
   const nonZeroId = (v) => {
     if (v === undefined || v === null) return ''
     const s = String(v).trim()
@@ -183,8 +267,16 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
     let targetTruncated = false
     for (let page = 0; page < 5; page++) {
       const qs = new URLSearchParams({ talker, limit: String(pageLimit), offset: String(offset), start: String(startSec) })
-      const msgRes = await fetchFn(`${wfBase}/api/v1/messages?${qs}`, { headers: wfHeaders, signal: AbortSignal.timeout(15_000) })
-      if (!msgRes.ok) break
+      const msgRes = await fetchFn(`${wfBase}/api/v1/messages?${qs}`, {
+        headers: wfHeaders,
+        signal: AbortSignal.timeout(15_000),
+        redirect: 'error',
+      })
+      if (msgRes.status === 401 || msgRes.status === 403) throw new Error('E_CONNECTOR_AUTH')
+      if (!msgRes.ok) {
+        targetTruncated = true
+        break
+      }
       const msgBody = await msgRes.json()
       const list = extractArray(msgBody, ['messages', 'items', 'data'])
       if (list.length === 0) break
@@ -193,21 +285,27 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
         const tsMs = rawTs > 1e12 ? Math.floor(rawTs) : rawTs > 0 ? Math.floor(rawTs * 1000) : Date.now()
         const tsSec = Math.floor(tsMs / 1000)
         if (tsSec > maxSec) maxSec = tsSec
-        const quoteText = typeof m.replyToContent === 'string' && m.replyToContent.trim()
-          ? m.replyToContent.trim()
-          : (m.quote && typeof m.quote === 'object' && typeof m.quote.content === 'string' ? m.quote.content.trim() : '')
-        const mainText = String(m.parsedContent || m.content || m.text || '').trim()
-        const text = (quoteText && mainText ? `> ${quoteText.slice(0, 160)}\n${mainText}` : mainText).slice(0, 90_000)
+        const text = formatWeFlowText(m)
         if (!text) continue
+        const isSelf = m.isSend === true || m.isSend === 1 || m.isSend === '1' || m.isSend === 'true' || m.isSelf === true
+        const senderKey = String(
+          m.senderUsername ||
+          m.sender ||
+          m.senderDisplayName ||
+          m.senderName ||
+          m.accountName ||
+          (isSelf ? '__self__' : ''),
+        )
         const stableId = nonZeroId(m.serverId) || nonZeroId(m.platformMessageId) || nonZeroId(m.localId) || nonZeroId(m.id)
-        const extId = stableId
-          ? `weflow:${talker}:${stableId}`
-          : `weflow:${talker}:h_${createHash('sha256').update(`${talker}:${tsMs}:${m.senderUsername ?? ''}:${text}`).digest('hex').slice(0, 24)}`
+        const idSuffix = stableId
+          ? stableId
+          : `h_${createHash('sha256').update(`${talker}:${tsMs}:${senderKey}:${text}`).digest('hex').slice(0, 24)}`
+        const extId = boundedWeFlowExternalId(talker, idSuffix)
         if (seenIds.has(extId)) continue
         seenIds.add(extId)
-        const actor = (m.isSend === true || m.isSend === 1)
+        const actor = isSelf
           ? '我'
-          : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
+          : String(m.senderDisplayName || m.senderName || m.accountName || m.nickName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
         events.push({
           externalId: extId,
           occurredAt: new Date(tsMs).toISOString(),
@@ -223,7 +321,7 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
       offset += list.length
       if (page === 4) targetTruncated = true
     }
-    if (maxSec > 0 && !targetTruncated) cursors[target.id] = String(maxSec)
+    if (maxSec > 0 && !targetTruncated) nextCursors.set(target.id, String(maxSec))
   }
 
   let accepted = 0
@@ -234,11 +332,15 @@ export async function runWeFlowSyncCycle({ baseUrl, sourceToken, weflowUrl, wefl
     }, fetchFn)
     accepted += r.accepted || 0
   }
+  // Only commit cursor advancement AFTER AnywhereAI acknowledges all event batches.
+  for (const [k, v] of nextCursors) {
+    cursors[k] = v
+  }
   await aaFetch(baseUrl, sourceToken, '/api/v1/ingest/heartbeat', { method: 'POST', body: { status: 'ok' } }, fetchFn)
   return { paused: false, discovered: subjects.length, accepted }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   let cfg
   try {
     cfg = loadBridgeConfig(process.argv.slice(2), process.env)
@@ -253,8 +355,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
   const cursors = loadCursors(cfg.stateFile)
   let stopping = false
-  process.on('SIGINT', () => { stopping = true })
-  process.on('SIGTERM', () => { stopping = true })
+  const stopController = new AbortController()
+  const stop = () => {
+    stopping = true
+    stopController.abort()
+  }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
 
   const loop = async () => {
     while (!stopping) {
@@ -269,6 +376,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         saveCursors(cfg.stateFile, cursors)
         console.log(JSON.stringify({ ok: true, ...res, at: new Date().toISOString() }))
       } catch (err) {
+        if (stopping) break
         const code = err instanceof Error && /^E_[A-Z0-9_]+$/.test(err.message) ? err.message : 'E_CONNECTOR_UNAVAILABLE'
         console.error(JSON.stringify({ ok: false, code, at: new Date().toISOString() }))
         await aaFetch(cfg.baseUrl, cfg.sourceToken, '/api/v1/ingest/heartbeat', {
@@ -277,8 +385,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         }).catch(() => {})
       }
       if (cfg.once || stopping) break
-      await new Promise((r) => setTimeout(r, Math.max(cfg.intervalSec, 3) * 1000))
+      await pause(Math.max(cfg.intervalSec, 3) * 1000, undefined, { signal: stopController.signal }).catch(() => {})
     }
   }
-  await loop()
+  try {
+    await loop()
+  } finally {
+    stopController.abort()
+  }
 }

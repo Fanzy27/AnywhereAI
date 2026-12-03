@@ -42,12 +42,15 @@ function appendToDocument(md: string, text: string): PatchResult {
 
 /** Set (or add) a frontmatter field. */
 function setFrontmatterField(md: string, key: string, value: string): PatchResult {
+  if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key) || /[\r\n]/.test(value)) {
+    return fail('E_FIELD_INVALID', 'set_field 的字段名或值不合法（不允许换行）', '使用合法的单行 frontmatter 键值对，例如 "status: done"')
+  }
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)
   if (m === null) return fail('E_FIELD_INVALID', '文档没有 frontmatter，无法设置字段', '该候选应改为在正文里追加，或由用户手动添加 frontmatter')
   const block = m[1] ?? ''
   const line = `${key}: ${value}`
   const re = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:.*$`, 'm')
-  const next = re.test(block) ? block.replace(re, line) : block + '\n' + line
+  const next = re.test(block) ? block.replace(re, () => line) : block + '\n' + line
   return { ok: true, body: md.slice(0, m.index) + '---\n' + next + '\n---' + md.slice(m.index + m[0].length) }
 }
 

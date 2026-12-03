@@ -8,6 +8,23 @@ import type { Candidate, CandidateKind, PolicyLevel, TaskUrgency } from '@anywhe
 import type { Db } from '../db/pool.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import type { PushService } from '../push/service.ts'
+import { forbiddenTarget } from './policy.ts'
+
+/** Policy guard reasons that MUST keep candidates in Inbox and never wake Chief to bypass guardrails. */
+const NON_HANDOFF_BLOCK_REASONS = new Set([
+  'policy_off',
+  'policy_approve',
+  'daily_cap',
+  'daily_cap_reached',
+  'below_confidence',
+  'below_confidence_threshold',
+  'missing_evidence',
+  'forbidden_zone',
+  'forbidden_target',
+  'create_requires_approval',
+  'create_requires_review',
+  'similar_todo_conflict',
+])
 
 /** High-precision production emergency detector used as a fallback when Monitor omits `urgency="critical"`. */
 const EMERGENCY_RE = /\b(sev-?1|p0|production\s+down|outage|security\s+breach)\b|生产故障|核心故障|线上故障|安全入侵/i
@@ -202,11 +219,15 @@ export async function maybeEmitPendingPatchHandoff(
     const target = c.payload['target'] as { path?: unknown } | undefined
     const patch = c.payload['patch'] as { op?: unknown } | undefined
     const targetPath = typeof target?.path === 'string' ? target.path : undefined
+    if (targetPath !== undefined && forbiddenTarget(targetPath) !== undefined) continue
     const op = typeof patch?.op === 'string' ? patch.op : undefined
     const isInPlaceOp = op === 'replace_text' || op === 'set_field'
     const managed = matchManagedProject(targetPath)
     const ruleAuto = c.ruleLevel === 'auto_append' || c.ruleLevel === 'auto_all'
-    const autoApplyBlocked = ruleAuto && typeof c.blockedReason === 'string' && c.blockedReason !== '' && c.blockedReason !== 'policy_off' && c.blockedReason !== 'policy_approve'
+    const autoApplyBlocked = ruleAuto
+      && typeof c.blockedReason === 'string'
+      && c.blockedReason !== ''
+      && !NON_HANDOFF_BLOCK_REASONS.has(c.blockedReason)
     // In-place ops / failed auto-applies require the matched zone rule to allow auto; Managed Project targets also fire on
     // `daily`-style sources (which have auto rules elsewhere while keeping `project` zone out of silent auto-apply),
     // but NEVER under `conservative` (zero auto rules) or `off`.

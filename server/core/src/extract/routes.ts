@@ -5,7 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, CandidateDecision, CandidateBatchDecision, ProposalDecision, AcceptanceDecision, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, issuesOf, Id, CandidateDecision, CandidateBatchDecision, ProposalDecision, AcceptanceDecision, PolicyRule, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
 import { requireScope } from '../auth/service.ts'
@@ -47,7 +47,7 @@ const Limit = z.coerce.number().int().min(1).max(200).default(50)
 const CandidateQ = z.object({ status: z.string().max(40).optional(), kind: z.enum(['doc_patch', 'todo', 'task']).optional(), source: z.string().max(120).optional(), limit: Limit, before: z.coerce.number().int().min(0).optional() })
 const WindowQ = z.object({ source: z.string().max(120).optional(), state: z.enum(['closed', 'processing', 'done', 'skipped', 'failed']).optional(), limit: Limit })
 const ProposalQ = z.object({ status: z.string().max(40).optional(), limit: Limit })
-const PolicyBody = z.object({ preset: z.enum(['conservative', 'daily', 'hands_off']).optional(), defaultLevel: z.enum(['off', 'approve', 'auto_append', 'auto_all']).optional(), rules: z.array(z.unknown()).max(50).optional(), dailyCap: z.coerce.number().int().min(0).max(1000).optional() })
+const PolicyBody = z.object({ preset: z.enum(['conservative', 'daily', 'hands_off']).optional(), defaultLevel: z.enum(['off', 'approve', 'auto_append', 'auto_all']).optional(), rules: z.array(PolicyRule).max(50).optional(), dailyCap: z.coerce.number().int().min(0).max(1000).optional() })
 const DecideCandidateBody = CandidateDecision
 const DecideProposalBody = ProposalDecision
 const DecideAcceptanceBody = AcceptanceDecision
@@ -180,28 +180,36 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       hub.analytics?.recordCandidateDecision({ candidateId: id, kind: row.kind, action: 'reject', by: 'user', reason: body.reason ?? null, at: now })
       return { ok: true, candidate: viewOf((await getCandidate(hub.db, id)) as NonNullable<Awaited<ReturnType<typeof getCandidate>>>) }
     }
-    // the user may have edited the card: only accept a structurally valid payload of the same kind
+    if (body.expectedTitle !== undefined && body.expectedTitle !== row.title) {
+      throw new ProtocolError('E_CONFLICT', 'candidate title changed since preview')
+    }
+    // the user may have edited the card: only accept a structurally valid payload of the same kind,
+    // and apply BEFORE persisting edited payload so a rejected forbidden target never corrupts the row.
     const editedByUser = body.payload !== undefined
     let editSummary: Record<string, unknown> | undefined
+    let editedPayload: Record<string, unknown> | undefined
     if (body.payload !== undefined) {
       const parsed = CandidateDraft.safeParse(body.payload)
       if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'edited candidate payload is invalid', { issues: issuesOf(parsed.error) as unknown as JsonValue })
       if (parsed.data.kind !== row.kind) throw new ProtocolError('E_VALIDATION', 'an edited candidate cannot change its kind')
       editSummary = { oldTitle: row.title, newTitle: parsed.data.title }
-      await hub.db.query(`UPDATE candidates SET payload=$2::jsonb WHERE id=$1`, [id, JSON.stringify(parsed.data)])
+      editedPayload = parsed.data as unknown as Record<string, unknown>
     }
-    const fresh = (await getCandidate(hub.db, id)) as typeof row
-    if (fresh.kind === 'task') {
+    const candidateToApply = editedPayload !== undefined ? { ...row, payload: editedPayload } : row
+    if (candidateToApply.kind === 'task') {
       // task candidates are handed to Anywhere; approving them directly means "treat as feasible with no assignment yet"
       throw new ProtocolError('E_VALIDATION', 'task 候选由总管评估后以提案形式批准；请处理提案卡片')
     }
-    const applied = await applyCandidate({ db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) }, fresh)
+    const applied = await applyCandidate({ db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) }, candidateToApply)
     if (!applied.ok) throw new ProtocolError(applied.code as never, applied.message, { hint: applied.hint })
+    if (editedPayload !== undefined) {
+      await hub.db.query(`UPDATE candidates SET payload=$2::jsonb WHERE id=$1`, [id, JSON.stringify(editedPayload)])
+    }
     const decidedAt = Date.now()
     await markCandidate(hub.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, decidedAt)
     hub.analytics?.recordCandidateDecision({
       candidateId: id,
-      kind: fresh.kind,
+      kind: candidateToApply.kind,
       action: 'approve',
       by: 'user',
       reason: body.reason ?? null,
@@ -309,7 +317,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     if (!st.configured) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', st.requested === 'bot' ? '信息源Bot 还没有上线（先启动运行时并完成 provision）' : 'no model configured (AA_LLM_BASE_URL / AA_LLM_API_KEY) and no 信息源Bot')
     if (st.mode === 'bot' && !st.botAvailable) throw new ProtocolError('E_ANALYSIS_UNAVAILABLE', '信息源Bot 不在线')
     const closed = await closePendingTail(hub.db, id)
-    const result = await worker.runOnce({ maxWindows: 3 })
+    const result = await worker.runOnce({ maxWindows: 3, forceSource: id })
     log.info({ sourceId: id, closed: closed.created, result }, 'manual analysis run')
     return { ok: true, closedWindows: closed.created, ...result }
   })

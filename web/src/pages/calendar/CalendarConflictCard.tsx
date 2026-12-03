@@ -5,7 +5,8 @@
 import { useState } from 'react'
 import { CalendarClock, MapPin } from 'lucide-react'
 import { AlertTriangle, Globe } from '../../ui/icons'
-import { useLang, useT, type TFn } from '../../lib/i18n'
+import { localIso } from '../../data/mock'
+import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { dayLabel, relTime } from '../../lib/format'
@@ -16,23 +17,10 @@ import {
   calendarSyncApi,
   syncProviderName,
   type CalendarConflictResolution,
-  type CalendarConflictSide,
   type CalendarSyncConflict,
 } from '../../lib/api/calendarSync'
+import { computeConflictDiff, formatConflictSideWhen, safeIsoFromMs } from './cal-utils'
 import './calendar.css'
-
-function formatSideWhen(side: CalendarConflictSide, lang: 'zh' | 'en', t: TFn): string {
-  if (!side.start) return '—'
-  const d = new Date(side.start)
-  if (Number.isNaN(+d)) return side.start
-  const day = dayLabel(side.start, lang)
-  if (side.allDay) return `${day} · ${t('calendar.allDay')}`
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const startHm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
-  const e = side.end ? new Date(side.end) : null
-  const endHm = e && !Number.isNaN(+e) ? `${pad(e.getHours())}:${pad(e.getMinutes())}` : ''
-  return endHm ? `${day} · ${startHm}–${endHm}` : `${day} · ${startHm}`
-}
 
 export function CalendarConflictCard({
   conflict,
@@ -54,12 +42,9 @@ export function CalendarConflictCard({
   const local = conflict.local
   const remote = conflict.remote
 
-  const titleDiff = !local.deleted && !remote.deleted && local.title !== remote.title
-  const timeDiff = !local.deleted && !remote.deleted && (
-    local.start !== remote.start || local.end !== remote.end || !!local.allDay !== !!remote.allDay
-  )
-  const locDiff = !local.deleted && !remote.deleted && (local.location ?? '') !== (remote.location ?? '')
-  const showLoc = Boolean(local.location || remote.location)
+  const { titleDiff, timeDiff, locDiff, showLoc } = computeConflictDiff(local, remote)
+  const createdIso = safeIsoFromMs(conflict.createdAt)
+  const formatDay = (dt: Date) => dayLabel(localIso(dt), lang)
 
   const resolve = async (resolution: CalendarConflictResolution): Promise<void> => {
     if (busy) return
@@ -87,9 +72,9 @@ export function CalendarConflictCard({
             : <Globe size={14} aria-hidden />}
           <span>{t('inbox.sync.kind')}</span>
         </span>
-        {conflict.createdAt > 0 && (
+        {createdIso && (
           <span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>
-            {relTime(new Date(conflict.createdAt).toISOString(), lang)}
+            {relTime(createdIso, lang)}
           </span>
         )}
       </div>
@@ -107,7 +92,7 @@ export function CalendarConflictCard({
               <div className={cx('cal-conflict-title', titleDiff && 'is-diff')}>{local.title || '—'}</div>
               <div className={cx('cal-conflict-meta', timeDiff && 'is-diff')}>
                 <CalendarClock size={13} aria-hidden />
-                <span>{formatSideWhen(local, lang, t)}</span>
+                <span>{formatConflictSideWhen(local, lang, t, formatDay)}</span>
               </div>
               {showLoc && (
                 <div className={cx('cal-conflict-meta', locDiff && 'is-diff')}>
@@ -131,7 +116,7 @@ export function CalendarConflictCard({
               <div className={cx('cal-conflict-title', titleDiff && 'is-diff')}>{remote.title || '—'}</div>
               <div className={cx('cal-conflict-meta', timeDiff && 'is-diff')}>
                 <CalendarClock size={13} aria-hidden />
-                <span>{formatSideWhen(remote, lang, t)}</span>
+                <span>{formatConflictSideWhen(remote, lang, t, formatDay)}</span>
               </div>
               {showLoc && (
                 <div className={cx('cal-conflict-meta', locDiff && 'is-diff')}>

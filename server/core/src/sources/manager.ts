@@ -52,6 +52,17 @@ interface PendingClawbotClaim {
   expiresAt: number
 }
 
+interface ActiveSyncEntry {
+  controller: AbortController
+  promise: Promise<{
+    discovered: number
+    accepted: number
+    duplicates: number
+    filtered: number
+    subjects: SourceSubject[]
+  }>
+}
+
 const LOCAL_PROVIDERS = new Set<string>(['wechat_weflow', 'local_file'])
 
 export class SourceConnectorManager {
@@ -62,6 +73,8 @@ export class SourceConnectorManager {
   private readonly fetchFn: typeof fetch
   private readonly autostart: boolean
   private readonly runners = new Map<string, RunnerEntry>()
+  private readonly activeSyncs = new Map<string, ActiveSyncEntry>()
+  private readonly reconcileGen = new Map<string, number>()
   private readonly clawbotLogins = new ClawbotLoginStore()
   private readonly clawbotClaims = new Map<string, PendingClawbotClaim>()
   private readonly oauthSessions = new Map<string, PendingOAuthSession>()
@@ -124,11 +137,16 @@ export class SourceConnectorManager {
     this.stopped = true
     this.unsubscribeOnline?.()
     this.unsubscribeOnline = undefined
-    const tasks: Promise<void>[] = []
+    const tasks: Promise<unknown>[] = []
     for (const [id, entry] of this.runners) {
       entry.controller.abort()
       tasks.push(entry.promise.catch(() => {}))
       this.runners.delete(id)
+    }
+    for (const [id, sync] of this.activeSyncs) {
+      sync.controller.abort()
+      tasks.push(sync.promise.catch(() => {}))
+      this.activeSyncs.delete(id)
     }
     if (tasks.length > 0) {
       await Promise.race([
@@ -229,11 +247,20 @@ export class SourceConnectorManager {
     }
   }
 
-  private stopCloudRunner(sourceId: string): void {
+  private async stopCloudRunner(sourceId: string): Promise<void> {
+    const activeSync = this.activeSyncs.get(sourceId)
+    if (activeSync) {
+      activeSync.controller.abort()
+      this.activeSyncs.delete(sourceId)
+    }
     const prev = this.runners.get(sourceId)
     if (!prev) return
     prev.controller.abort()
     this.runners.delete(sourceId)
+    await Promise.race([
+      prev.promise.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref?.()),
+    ])
   }
 
   private startCloudRunner(row: SourceRow): void {
@@ -241,7 +268,11 @@ export class SourceConnectorManager {
     const provider = row.provider ?? ''
     const connector = getCloudConnector(provider)
     if (!connector) return
-    this.stopCloudRunner(row.id)
+    const prev = this.runners.get(row.id)
+    if (prev) {
+      prev.controller.abort()
+      this.runners.delete(row.id)
+    }
     const controller = new AbortController()
     const ctx = this.buildCtx(row, controller.signal)
     const entry: RunnerEntry = {
@@ -272,15 +303,20 @@ export class SourceConnectorManager {
 
   /** Reconcile runtime connector or local device watch after a create/patch/delete mutation. */
   async reconcile(sourceId: string, previousDeviceId?: string | null): Promise<void> {
-    this.stopCloudRunner(sourceId)
+    const gen = (this.reconcileGen.get(sourceId) ?? 0) + 1
+    this.reconcileGen.set(sourceId, gen)
+    await this.stopCloudRunner(sourceId)
+    if (this.reconcileGen.get(sourceId) !== gen) return
+
     let row: SourceRow | null = null
     try {
       row = await this.service.getRow(sourceId)
     } catch {
       row = null
     }
+    if (this.reconcileGen.get(sourceId) !== gen) return
 
-    if (row && !row.paused && row.placement === 'cloud' && this.autostart) {
+    if (row && !row.paused && row.placement === 'cloud' && this.autostart && !this.stopped) {
       this.startCloudRunner(row)
     }
 
@@ -711,6 +747,27 @@ export class SourceConnectorManager {
     filtered: number
     subjects: SourceSubject[]
   }> {
+    // Single-flight overlap guard: coalesce concurrent syncNow calls for the same source.
+    const existing = this.activeSyncs.get(sourceId)
+    if (existing) return existing.promise
+
+    const controller = new AbortController()
+    const run = this.executeSyncNow(sourceId, controller.signal).finally(() => {
+      if (this.activeSyncs.get(sourceId)?.controller === controller) {
+        this.activeSyncs.delete(sourceId)
+      }
+    })
+    this.activeSyncs.set(sourceId, { controller, promise: run })
+    return run
+  }
+
+  private async executeSyncNow(sourceId: string, signal: AbortSignal): Promise<{
+    discovered: number
+    accepted: number
+    duplicates: number
+    filtered: number
+    subjects: SourceSubject[]
+  }> {
     const row = await this.service.getRow(sourceId)
     if (row.paused) throw new ProtocolError('E_FORBIDDEN', 'source is paused')
 
@@ -762,13 +819,20 @@ export class SourceConnectorManager {
     if (!connector) {
       throw new ProtocolError('E_CONNECTOR_CONFIG', 'This source does not have an active cloud connector')
     }
-    const controller = new AbortController()
-    const ctx = this.buildCtx(row, controller.signal)
+    const ctx = this.buildCtx(row, signal)
     let res: Awaited<ReturnType<typeof connector.syncOnce>>
     try {
       res = await connector.syncOnce(ctx)
     } catch (err) {
+      if (signal.aborted || this.stopped) {
+        throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'sync cancelled')
+      }
       if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') {
+        const live = this.runners.get(row.id)
+        if (live) {
+          live.status = 'auth_required'
+          live.message = err.message
+        }
         await this.service.updateConnectorState(
           row.id,
           { status: 'auth_required', message: err.message },
@@ -776,6 +840,9 @@ export class SourceConnectorManager {
         )
       }
       throw err
+    }
+    if (signal.aborted || this.stopped) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'sync cancelled')
     }
     let discovered = 0
     if (res.subjects.length > 0) {
@@ -790,6 +857,14 @@ export class SourceConnectorManager {
       accepted = ing.accepted
       duplicates = ing.duplicates
       filtered = ing.filtered
+    }
+    if (signal.aborted || this.stopped) {
+      return { discovered, accepted, duplicates, filtered, subjects: res.subjects }
+    }
+    const live = this.runners.get(row.id)
+    if (live) {
+      live.status = 'connected'
+      live.message = null
     }
     await this.service.updateConnectorState(
       row.id,

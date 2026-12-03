@@ -2,10 +2,10 @@
 // (top = minutes/1440), overlapping events are split into side-by-side columns, and desktop mouse users can drag to reschedule.
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type PointerEvent as RPointerEvent } from 'react'
 import { AlertTriangle } from '../../ui/icons'
-import { NOW } from '../../data/mock'
+import { NOW } from '../../lib/clock'
 import { useLang, useT } from '../../lib/i18n'
 import { cx } from '../../ui'
-import { DAY_MS, at, hm, layoutDay, minutesOfDay, onDay, sameDay, snap15, startOfDay, type Item } from './cal-utils'
+import { at, hm, layoutDay, minutesOfDay, nextDayStart, onDay, sameDay, snap15, startOfDay, type Item } from './cal-utils'
 
 export interface GridProps {
   days: Date[]
@@ -73,7 +73,8 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
     if (!d.moved && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 5) return
     d.moved = true
     const h = bodyRef.current?.getBoundingClientRect().height ?? 1
-    const startMin = Math.max(0, Math.min(1440 - d.dur, snap15(d.origMin + ((e.clientY - d.sy) / h) * 1440)))
+    const maxStartMin = Math.max(0, 1440 - Math.min(1440, d.dur))
+    const startMin = Math.max(0, Math.min(maxStartMin, snap15(d.origMin + ((e.clientY - d.sy) / h) * 1440)))
     const dayIdx = days.length > 1 ? colIndexAt(e.clientX) : d.origDay
     setGhost((g) => (g && g.dayIdx === dayIdx && g.startMin === startMin ? g : { id: d.id, dayIdx, startMin, dur: d.dur }))
   }
@@ -103,7 +104,8 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
     const base = new Date(it.start); base.setDate(base.getDate() + dDay)
     const start = new Date(+base + dMin * 60000)
     const day0 = startOfDay(start)
-    if (+start < +day0 || +start + dur > +day0 + DAY_MS) return
+    const dayEnd = nextDayStart(start)
+    if (+start < +day0 || +start + dur > +dayEnd) return
     onMove(it.id, start, new Date(+start + dur), 'kbd')
   }
 
@@ -149,8 +151,9 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
           {nowCol >= 0 && <span className="calendar-nowtag" style={{ top: `${(nowMin / 1440) * 100}%` }}>{hm(NOW)}</span>}
         </div>
         {days.map((d, di) => {
+          const dayStart = startOfDay(d), dayEnd = nextDayStart(d)
           const timed = items.filter((i) => !i.allDay && onDay(i, d))
-          const laid = layoutDay(timed.map((i) => ({ ...i, start: +i.start < +startOfDay(d) ? startOfDay(d) : i.start, end: +i.end > +startOfDay(d) + DAY_MS ? new Date(+startOfDay(d) + DAY_MS) : i.end })))
+          const laid = layoutDay(timed.map((i) => ({ ...i, start: +i.start < +dayStart ? dayStart : i.start, end: +i.end > +dayEnd ? dayEnd : i.end })))
           return (
             <div key={+d} className={cx('calendar-col', sameDay(d, NOW) && 'is-today')} ref={(el) => { colRefs.current[di] = el }}
               onClick={(e) => {
@@ -160,7 +163,8 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
               }}>
               {laid.map(({ item, col, cols }) => {
                 const orig = items.find((x) => x.id === item.id)!
-                const sMin = minutesOfDay(item.start), dur = Math.max(15, (+item.end - +item.start) / 60000)
+                const sMin = minutesOfDay(item.start)
+                const dur = Math.min(Math.max(15, (+item.end - +item.start) / 60000), Math.max(15, 1440 - sMin))
                 const conflict = conflicts.has(item.id)
                 const dragging = ghost?.id === item.id
                 return (

@@ -17,11 +17,15 @@ import {
   type NormalizedEvent,
   clampText,
   fetchSignal,
+  isRetryableHttpStatus,
   num,
+  parseRetryAfterMs,
+  retryAfterOf,
   safeErrMsg,
   sleepAbortable,
   str,
   toIsoMs,
+  waitTransientRetry,
 } from './types.ts'
 
 export const DEFAULT_ILINK_BASE_URL = 'https://ilinkai.weixin.qq.com'
@@ -214,10 +218,12 @@ interface ILinkMessage {
   item_list?: ILinkMessageItem[]
 }
 
-function renderItem(item: ILinkMessageItem): string {
+function renderItem(item: ILinkMessageItem | null | undefined, depth = 0): string {
+  if (!item || typeof item !== 'object' || depth > 5) return ''
   const parts: string[] = []
-  if (item.ref_msg) {
-    const refText = item.ref_msg.message_item ? renderItem(item.ref_msg.message_item) : str(item.ref_msg.title)
+  if (item.ref_msg && typeof item.ref_msg === 'object') {
+    const inner = item.ref_msg.message_item ? renderItem(item.ref_msg.message_item, depth + 1) : ''
+    const refText = inner || str(item.ref_msg.title)
     if (refText) parts.push(`> ${refText}`)
   }
   switch (item.type) {
@@ -257,11 +263,13 @@ export function parseClawbotMessages(msgs: ILinkMessage[]): {
 } {
   const events: NormalizedEvent[] = []
   const subjectMap = new Map<string, SourceSubject>()
+  if (!Array.isArray(msgs)) return { events, subjects: [] }
   for (const m of msgs) {
+    if (!m || typeof m !== 'object') continue
     // message_type: 1 = USER, 2 = BOT; keep incoming user messages (or unspecified)
     if (m.message_type === 2) continue
     const items = Array.isArray(m.item_list) ? m.item_list : []
-    const text = clampText(items.map(renderItem).filter(Boolean).join('\n'))
+    const text = clampText(items.map((it) => renderItem(it, 0)).filter(Boolean).join('\n'))
     if (!text) continue
     const fromId = str(m.from_user_id) || str(m.session_id) || 'direct'
     const subjectId = `wechat:clawbot:${fromId}`
@@ -305,29 +313,48 @@ async function callGetUpdates(
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
 ): Promise<GetUpdatesResp> {
-  const res = await fetchFn(`${normalizeBaseUrl(baseUrl)}/ilink/bot/getupdates`, {
-    method: 'POST',
-    headers: ilinkHeaders(botToken),
-    body: JSON.stringify({
-      base_info: { channel_version: CHANNEL_VERSION },
-      get_updates_buf: buf,
-    }),
-    signal: fetchSignal(signal, timeoutMs),
-  })
-  if (res.status === 401 || res.status === 403) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'WeChat ClawBot token rejected; re-scan QR code')
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchFn(`${normalizeBaseUrl(baseUrl)}/ilink/bot/getupdates`, {
+      method: 'POST',
+      headers: ilinkHeaders(botToken),
+      body: JSON.stringify({
+        base_info: { channel_version: CHANNEL_VERSION },
+        get_updates_buf: buf,
+      }),
+      signal: fetchSignal(signal, timeoutMs),
+    })
+    if (res.status === 401 || res.status === 403) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'WeChat ClawBot token rejected; re-scan QR code')
+    }
+    if (isRetryableHttpStatus(res.status)) {
+      const retryAfterMs = parseRetryAfterMs(res.headers)
+      if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `iLink getupdates HTTP ${res.status}`,
+        retryAfterMs !== null ? { retryAfterMs } : undefined,
+      )
+    }
+    if (!res.ok) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `iLink getupdates HTTP ${res.status}`)
+    }
+    let data: GetUpdatesResp
+    try {
+      data = (await res.json()) as GetUpdatesResp
+    } catch {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'iLink getupdates returned malformed JSON')
+    }
+    if (!data || typeof data !== 'object') {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'iLink getupdates returned invalid payload')
+    }
+    if (data.ret === -14 || data.errcode === -14) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'WeChat ClawBot session expired (-14); re-scan QR code')
+    }
+    if ((data.ret && data.ret !== 0) || (data.errcode && data.errcode !== 0)) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.errmsg || `iLink error ${data.errcode ?? data.ret}`)
+    }
+    return data
   }
-  if (!res.ok) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `iLink getupdates HTTP ${res.status}`)
-  }
-  const data = (await res.json()) as GetUpdatesResp
-  if (data.ret === -14 || data.errcode === -14) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'WeChat ClawBot session expired (-14); re-scan QR code')
-  }
-  if ((data.ret && data.ret !== 0) || (data.errcode && data.errcode !== 0)) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.errmsg || `iLink error ${data.errcode ?? data.ret}`)
-  }
-  return data
 }
 
 export const wechatClawbotConnector: CloudConnector = {
@@ -412,9 +439,9 @@ export const wechatClawbotConnector: CloudConnector = {
       try {
         const resp = await callGetUpdates(baseUrl, botToken, buf, pollTimeoutMs + 5_000, ctx.signal, ctx.fetchFn)
         backoffMs = 1_500
-        if (typeof resp.get_updates_buf === 'string' && resp.get_updates_buf.length > 0) {
-          buf = resp.get_updates_buf
-        }
+        const nextBuf = typeof resp.get_updates_buf === 'string' && resp.get_updates_buf.length > 0
+          ? resp.get_updates_buf
+          : buf
         const parsed = parseClawbotMessages(resp.msgs ?? [])
         if (parsed.subjects.length > 0) {
           await ctx.publishCatalog(parsed.subjects)
@@ -422,6 +449,8 @@ export const wechatClawbotConnector: CloudConnector = {
         if (parsed.events.length > 0) {
           await ctx.ingest(parsed.events)
         }
+        // Advance get_updates_buf ONLY AFTER publishCatalog & ingest succeed so no batch is lost on transient errors!
+        buf = nextBuf
         await ctx.saveState({
           getUpdatesBuf: buf,
           baseUrl,
@@ -449,7 +478,7 @@ export const wechatClawbotConnector: CloudConnector = {
         ctx.log.warn({ sourceId: ctx.sourceId, err: msg }, 'wechat clawbot poll error')
         await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
         await ctx.setStatus('error', msg)
-        await sleepAbortable(backoffMs, ctx.signal)
+        await sleepAbortable(Math.max(backoffMs, retryAfterOf(err) ?? 0), ctx.signal)
         backoffMs = Math.min(backoffMs * 2, 30_000)
       }
     }

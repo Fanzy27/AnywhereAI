@@ -22,12 +22,15 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, relative, resolve, sep } from 'node:path'
+import { setTimeout as pause } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 
 const DEFAULT_EXTS = ['.md', '.markdown', '.txt', '.json']
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_SCAN_DEPTH = 5
 const MAX_FILES_PER_SCAN = 500
 const DEFAULT_CHUNK_CHARS = 6_000
+const MAX_PUSH_BATCH_BYTES = 1_500_000
 
 const VALID_KINDS = new Set(['meeting', 'note', 'message', 'email'])
 const VALID_SUBJECT_KINDS = new Set(['meeting', 'feed', 'group', 'person', 'channel', 'mailbox'])
@@ -153,7 +156,7 @@ export function loadBridgeConfig(argv = process.argv.slice(2), env = process.env
 
 /** Parse optional YAML frontmatter at top of a Markdown file without external deps. */
 export function parseFrontmatter(raw) {
-  const normalized = String(raw || '').replace(/\r\n?/g, '\n')
+  const normalized = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized)
   if (!match) return { meta: {}, body: normalized }
   const meta = {}
@@ -180,16 +183,28 @@ export function extractMarkdownTitle(raw, fallbackName) {
   return String(fallbackName || 'Document').replace(/\.[^.]+$/, '').slice(0, 200)
 }
 
+function sliceSafeUtf16End(str, start, maxLen) {
+  let end = Math.min(start + maxLen, str.length)
+  if (end < str.length) {
+    const code = str.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1
+    }
+  }
+  if (end <= start) end = Math.min(start + 2, str.length)
+  return end
+}
+
 /**
- * Split long Markdown/text documents into readable chunks <= `maxChars` along heading or paragraph boundaries.
+ * Split long Markdown/text documents into readable chunks <= `maxChars` along heading, paragraph, or line boundaries.
  * Short documents (<= `maxChars`) are returned as a single chunk untouched.
  */
 export function chunkDocumentText(rawBody, maxChars = DEFAULT_CHUNK_CHARS) {
-  const text = String(rawBody || '').replace(/\r\n?/g, '\n').trim()
+  const text = String(rawBody || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
   if (!text) return []
   if (text.length <= maxChars) return [text]
 
-  // First split by Markdown H2/H3 section headings while keeping each heading attached to its section.
+  // First split by Markdown H1/H2/H3 section headings while keeping each heading attached to its section.
   const sections = []
   let current = []
   for (const line of text.split('\n')) {
@@ -209,6 +224,32 @@ export function chunkDocumentText(rawBody, maxChars = DEFAULT_CHUNK_CHARS) {
     buf = ''
   }
 
+  const pushOversizedParagraph = (para) => {
+    flushBuf()
+    const lines = para.split('\n')
+    for (const rawLine of lines) {
+      const line = rawLine
+      if (line.length <= maxChars) {
+        if (!buf) buf = line
+        else if (buf.length + 1 + line.length <= maxChars) buf += '\n' + line
+        else {
+          flushBuf()
+          buf = line
+        }
+      } else {
+        flushBuf()
+        let i = 0
+        while (i < line.length) {
+          const end = sliceSafeUtf16End(line, i, maxChars)
+          const part = line.slice(i, end).trim()
+          if (part) chunks.push(part)
+          i = end
+        }
+      }
+    }
+    flushBuf()
+  }
+
   const pushPiece = (piece) => {
     if (piece.length <= maxChars) {
       if (!buf) {
@@ -221,7 +262,7 @@ export function chunkDocumentText(rawBody, maxChars = DEFAULT_CHUNK_CHARS) {
       }
       return
     }
-    // Oversized section: split by paragraphs, then lines, then hard slice as last resort.
+    // Oversized section: split by paragraphs, then lines, then surrogate-safe hard slice as last resort.
     flushBuf()
     const paragraphs = piece.split(/\n{2,}/)
     for (const para of paragraphs) {
@@ -232,10 +273,7 @@ export function chunkDocumentText(rawBody, maxChars = DEFAULT_CHUNK_CHARS) {
         else if (buf.length + 2 + p.length <= maxChars) buf += '\n\n' + p
         else { flushBuf(); buf = p }
       } else {
-        flushBuf()
-        for (let i = 0; i < p.length; i += maxChars) {
-          chunks.push(p.slice(i, i + maxChars).trim())
-        }
+        pushOversizedParagraph(p)
       }
     }
     flushBuf()
@@ -252,6 +290,8 @@ export function scanDirectoryFiles(targetPath, extensions = DEFAULT_EXTS) {
   const abs = resolve(targetPath)
   const st = statSync(abs)
   if (st.isFile()) {
+    if (st.size === 0) return []
+    if (st.size > MAX_FILE_BYTES) throw new Error('E_EXPORT_SIZE_LIMIT')
     return [{ absPath: abs, relPath: basename(abs), size: st.size, mtimeMs: st.mtimeMs }]
   }
   if (!st.isDirectory()) throw new Error('E_PATH_INVALID')
@@ -301,6 +341,27 @@ function normalizeSubjectId(prefix, raw) {
   return `${prefix}:${clean || 'default'}`
 }
 
+function boundedExternalId(prefix, middle, suffix) {
+  const full = `${prefix}${middle}${suffix}`
+  if (full.length <= 300) return full
+  const digest = createHash('sha256').update(middle).digest('hex').slice(0, 16)
+  const avail = Math.max(0, 300 - prefix.length - suffix.length - digest.length - 1)
+  return `${prefix}${middle.slice(0, avail)}_${digest}${suffix}`.slice(0, 300)
+}
+
+function parseTimestampMs(raw, fallbackMs) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? Math.floor(raw) : Math.floor(raw * 1000)
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) return n > 1e12 ? Math.floor(n) : Math.floor(n * 1000)
+    const d = Date.parse(raw)
+    if (Number.isFinite(d)) return d
+  }
+  return fallbackMs || Date.now()
+}
+
 function parseOccurredIso(metaDate, fallbackMs) {
   if (metaDate) {
     const t = Date.parse(metaDate)
@@ -339,13 +400,12 @@ export function buildEventsForFile(fileEntry, rawContent, opts) {
         if (!m || typeof m !== 'object') continue
         const text = String(m.content ?? '').trim()
         if (!text) continue
-        const tsSec = Number(m.timestamp || 0)
-        const tsMs = tsSec > 1e12 ? tsSec : tsSec > 0 ? tsSec * 1000 : fileEntry.mtimeMs
+        const tsMs = parseTimestampMs(m.timestamp, fileEntry.mtimeMs)
         const pid = m.platformMessageId != null && String(m.platformMessageId).trim()
           ? String(m.platformMessageId).trim()
           : `${shortHash}:${i}`
         events.push({
-          externalId: `chatlab:${subjId}:${pid}`.slice(0, 300),
+          externalId: boundedExternalId('chatlab:', subjId, `:${pid}`),
           occurredAt: new Date(tsMs).toISOString(),
           kind: 'message',
           actor: String(m.accountName || m.sender || '').slice(0, 300),
@@ -382,7 +442,7 @@ export function buildEventsForFile(fileEntry, rawContent, opts) {
             }
         subjectsMap.set(subj.id, subj)
         events.push({
-          externalId: String(item.externalId || item.id || `file:${relNoExt}:${shortHash}:${i}`).slice(0, 300),
+          externalId: String(item.externalId || item.id || boundedExternalId('file:', relNoExt, `:${shortHash}:${i}`)).slice(0, 300),
           occurredAt: item.occurredAt ?? new Date(fileEntry.mtimeMs).toISOString(),
           kind: VALID_KINDS.has(item.kind) ? item.kind : opts.kind,
           actor: String(item.actor ?? item.sender ?? opts.actor ?? '').slice(0, 300),
@@ -436,7 +496,7 @@ export function buildEventsForFile(fileEntry, rawContent, opts) {
   const occurredAt = parseOccurredIso(meta.date || meta.occurredat || meta.created, fileEntry.mtimeMs)
   const actor = String(meta.author || meta.speaker || meta.owner || opts.actor || '').slice(0, 300)
   const events = chunks.map((chunkText, idx) => ({
-    externalId: `file:${relNoExt}:${shortHash}:p${idx + 1}`.slice(0, 300),
+    externalId: boundedExternalId('file:', relNoExt, `:${shortHash}:p${idx + 1}`),
     occurredAt,
     kind: opts.kind,
     actor,
@@ -474,8 +534,33 @@ async function aaFetch(baseUrl, token, path, opts = {}, fetchFn = fetch) {
     signal: AbortSignal.timeout(20_000),
     redirect: 'error',
   })
-  if (!res.ok) throw new Error(`AnywhereAI ${path} HTTP ${res.status}`)
-  return res.json()
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    const code = typeof data?.error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(data.error.code)
+      ? data.error.code
+      : ''
+    const err = new Error(code || `AnywhereAI ${path} HTTP ${res.status}`)
+    throw err
+  }
+  return data
+}
+
+function splitPushBatches(events, maxCount = 500, maxBytes = MAX_PUSH_BATCH_BYTES) {
+  const batches = []
+  let batch = []
+  let bytes = 16 // '{"events":[]}'
+  for (const ev of events) {
+    const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8') + 1
+    if (batch.length > 0 && (batch.length >= maxCount || bytes + evBytes > maxBytes)) {
+      batches.push(batch)
+      batch = []
+      bytes = 16
+    }
+    batch.push(ev)
+    bytes += evBytes
+  }
+  if (batch.length > 0) batches.push(batch)
+  return batches
 }
 
 export async function runFolderSyncCycle({
@@ -551,12 +636,12 @@ export async function runFolderSyncCycle({
   let accepted = 0
   let duplicates = 0
   let filtered = 0
-  for (let i = 0; i < pendingEvents.length; i += 500) {
+  for (const batch of splitPushBatches(pendingEvents)) {
     const r = await aaFetch(
       baseUrl,
       sourceToken,
       '/api/v1/ingest/push',
-      { method: 'POST', body: { events: pendingEvents.slice(i, i + 500) } },
+      { method: 'POST', body: { events: batch } },
       fetchFn,
     )
     accepted += r.accepted || 0
@@ -580,7 +665,7 @@ export async function runFolderSyncCycle({
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   let cfg
   try {
     cfg = loadBridgeConfig(process.argv.slice(2), process.env)
@@ -596,8 +681,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   const state = loadState(cfg.stateFile)
   let stopping = false
-  process.on('SIGINT', () => { stopping = true })
-  process.on('SIGTERM', () => { stopping = true })
+  const stopController = new AbortController()
+  const stop = () => {
+    stopping = true
+    stopController.abort()
+  }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
 
   const loop = async () => {
     while (!stopping) {
@@ -606,6 +696,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         saveState(cfg.stateFile, state)
         console.log(JSON.stringify({ ok: true, ...res, at: new Date().toISOString() }))
       } catch (err) {
+        if (stopping) break
         const code = err instanceof Error && /^E_[A-Z0-9_]+$/.test(err.message) ? err.message : 'E_BRIDGE_FAILED'
         console.error(JSON.stringify({ ok: false, code, at: new Date().toISOString() }))
         await aaFetch(cfg.baseUrl, cfg.sourceToken, '/api/v1/ingest/heartbeat', {
@@ -614,8 +705,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         }).catch(() => {})
       }
       if (cfg.once || stopping) break
-      await new Promise((r) => setTimeout(r, Math.max(cfg.intervalSec, 5) * 1000))
+      await pause(Math.max(cfg.intervalSec, 5) * 1000, undefined, { signal: stopController.signal }).catch(() => {})
     }
   }
-  await loop()
+  try {
+    await loop()
+  } finally {
+    stopController.abort()
+  }
 }

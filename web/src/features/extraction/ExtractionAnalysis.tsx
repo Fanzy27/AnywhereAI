@@ -39,18 +39,20 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
   const [windowError, setWindowError] = useState<string | null>(null)
   const [inspectWindow, setInspectWindow] = useState<SourceWindow | null>(null)
   const alive = useRef(true)
+  const loadReqRef = useRef(0)
 
   const load = useCallback(async (): Promise<void> => {
+    const req = ++loadReqRef.current
     setLoading(true); setError(null)
     try {
       const [analysis, list] = await Promise.all([getAnalysis(sourceId), listWindows(sourceId)])
-      if (!alive.current) return
+      if (!alive.current || req !== loadReqRef.current) return
       setStatus(analysis); setWindows(list)
       setInspectWindow((cur) => (cur ? (list.find((item) => item.id === cur.id) ?? cur) : null))
     } catch (e) {
-      if (alive.current) setError(errorCodeOf(e))
+      if (alive.current && req === loadReqRef.current) setError(errorCodeOf(e))
     } finally {
-      if (alive.current) setLoading(false)
+      if (alive.current && req === loadReqRef.current) setLoading(false)
     }
   }, [sourceId])
 
@@ -58,21 +60,28 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
     alive.current = true
     setInspectWindow(null)
     void load()
-    return () => { alive.current = false }
+    return () => { alive.current = false; loadReqRef.current++ }
   }, [load])
 
-  const fmtTime = (ms: number | undefined): string =>
-    ms ? new Date(ms).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : t('sources.analysis.status.never')
+  const fmtTime = (ms: number | undefined): string => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0 || Math.abs(ms) > 8.64e15) {
+      return t('sources.analysis.status.never')
+    }
+    const d = new Date(ms)
+    return Number.isNaN(d.getTime()) ? t('sources.analysis.status.never') : d.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')
+  }
 
   const runNow = async (): Promise<void> => {
     if (running || status === null) return
     setRunning(true); setRunError(null)
     try {
       const r = await runAnalysis(sourceId)
+      if (!alive.current) return
       const empty = r.windows === 0 && r.candidates === 0 && r.proposals === 0
       toast(empty ? t('sources.analysis.runNone') : t('sources.analysis.runResult', { windows: r.windows, candidates: r.candidates, proposals: r.proposals }), { tone: 'ok' })
       await load()
     } catch (e) {
+      if (!alive.current) return
       const code = errorCodeOf(e)
       if (code === 'E_ANALYSIS_UNAVAILABLE') {
         const message = isApiError(e) ? e.message : undefined
@@ -81,7 +90,7 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
         setRunError(t('sources.analysis.runFailed', { error: errText(t, code) }))
       }
     } finally {
-      setRunning(false)
+      if (alive.current) setRunning(false)
     }
   }
 
@@ -93,12 +102,14 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
         preset,
         ...(status?.policy.dailyCap !== undefined ? { dailyCap: status.policy.dailyCap } : {}),
       })
+      if (!alive.current) return
       setStatus((s) => (s ? { ...s, policy } : s))
       toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
     } catch (e) {
+      if (!alive.current) return
       setPolicyError(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }))
     } finally {
-      setPolicyBusy(false); setPendingPreset(null)
+      if (alive.current) { setPolicyBusy(false); setPendingPreset(null) }
     }
   }
 
@@ -114,17 +125,19 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
     setRetrying(id); setWindowError(null)
     try {
       const ok = await retryWindow(id)
+      if (!alive.current) return
       if (!ok) setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, 'E_CONFLICT') }))
       else {
         toast(t('sources.analysis.windows.retried'), { tone: 'ok' })
         const list = await listWindows(sourceId)
+        if (!alive.current) return
         setWindows(list)
         setInspectWindow((cur) => (cur ? (list.find((item) => item.id === cur.id) ?? cur) : null))
       }
     } catch (e) {
-      setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, errorCodeOf(e)) }))
+      if (alive.current) setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, errorCodeOf(e)) }))
     } finally {
-      setRetrying(null)
+      if (alive.current) setRetrying(null)
     }
   }
 

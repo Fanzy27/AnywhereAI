@@ -119,7 +119,7 @@ function makeFeishuSafeFetch(baseFetchFn: typeof fetch, opts: CalendarUrlOpts): 
       signal: init?.signal ?? undefined,
       fetchFn: baseFetchFn,
     })
-    const responseBody = res.status === 204 || res.status === 304 ? null : res.text
+    const responseBody = res.status === 204 || res.status === 205 || res.status === 304 ? null : res.text
     return new Response(responseBody, { status: res.status, headers: res.headers })
   }
 }
@@ -204,6 +204,45 @@ export async function resolveAccountFeishuContext(opts: {
   }
 }
 
+function parseRetryAfterMs(headerVal: string | null, attempt: number): number {
+  const fallback = Math.min(200 * 2 ** attempt, 2_000)
+  if (!headerVal) return fallback
+  const trimmed = headerVal.trim()
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Math.min(Math.max(0, Math.round(Number(trimmed) * 1000)), 5_000)
+  }
+  const dateMs = Date.parse(trimmed)
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), 5_000)
+  }
+  return fallback
+}
+
+async function sleepAbortableMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'Feishu calendar request aborted')
+    return
+  }
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'Feishu calendar request aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'Feishu calendar request aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+const FEISHU_AUTH_CODES = new Set([99991663, 99991668, 99991677])
+const FEISHU_RATE_LIMIT_CODES = new Set([99991400, 99991401])
+
 async function feishuApi<T>(
   ctx: FeishuTokenContext,
   method: string,
@@ -231,35 +270,91 @@ async function feishuApi<T>(
     })
   }
 
-  let res = await run(ctx.token)
-  if (res.status === 401) {
-    ctx.token = await ctx.refreshToken()
-    res = await run(ctx.token)
-  }
-  if (res.status === 401 || res.status === 403) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', `Feishu calendar auth failed (HTTP ${String(res.status)})`)
-  }
-  if (res.status === 412) {
-    throw new FeishuPreconditionError()
-  }
-  let parsed: { code?: number; msg?: string; data?: T }
-  try {
-    parsed = JSON.parse(res.text) as { code?: number; msg?: string; data?: T }
-  } catch {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu calendar invalid JSON response (HTTP ${String(res.status)})`)
-  }
-  if (res.status < 200 || res.status >= 300) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', parsed.msg || `Feishu calendar HTTP ${String(res.status)}`)
-  }
-  if (parsed.code !== undefined && parsed.code !== 0) {
-    if (parsed.code === 99991663 || parsed.code === 99991668 || parsed.code === 99991677) {
-      throw new ProtocolError('E_CONNECTOR_AUTH', parsed.msg || `Feishu calendar auth error (${String(parsed.code)})`)
+  let refreshed = false
+  let rateAttempt = 0
+  const maxRateRetries = 3
+
+  for (;;) {
+    const res = await run(ctx.token)
+
+    if (res.status === 429) {
+      if (rateAttempt < maxRateRetries) {
+        const delayMs = parseRetryAfterMs(res.headers.get('retry-after'), rateAttempt)
+        rateAttempt++
+        await sleepAbortableMs(delayMs, opts.signal)
+        continue
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'Feishu calendar rate limited (HTTP 429)', { httpStatus: 429 })
     }
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', parsed.msg || `Feishu calendar error (${String(parsed.code)})`, {
-      feishuCode: parsed.code,
-    })
+
+    if (res.status === 401) {
+      if (!refreshed) {
+        refreshed = true
+        ctx.token = await ctx.refreshToken()
+        continue
+      }
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu calendar auth failed (HTTP 401)', { httpStatus: 401 })
+    }
+
+    if (res.status === 403) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu calendar auth failed (HTTP 403)', { httpStatus: 403 })
+    }
+
+    if (res.status === 412) {
+      throw new FeishuPreconditionError()
+    }
+
+    if ((res.status === 204 || !res.text.trim()) && res.status >= 200 && res.status < 300) {
+      return {} as T
+    }
+
+    let parsed: { code?: number; msg?: string; data?: T } | null = null
+    if (res.text.trim()) {
+      try {
+        parsed = JSON.parse(res.text) as { code?: number; msg?: string; data?: T }
+      } catch {
+        parsed = null
+      }
+    }
+
+    if (parsed && parsed.code !== undefined && parsed.code !== 0) {
+      if (FEISHU_AUTH_CODES.has(parsed.code)) {
+        if (!refreshed) {
+          refreshed = true
+          ctx.token = await ctx.refreshToken()
+          continue
+        }
+        throw new ProtocolError('E_CONNECTOR_AUTH', parsed.msg || `Feishu calendar auth error (${String(parsed.code)})`, {
+          feishuCode: parsed.code,
+          httpStatus: res.status,
+        })
+      }
+      if (FEISHU_RATE_LIMIT_CODES.has(parsed.code) && rateAttempt < maxRateRetries) {
+        const delayMs = parseRetryAfterMs(res.headers.get('retry-after'), rateAttempt)
+        rateAttempt++
+        await sleepAbortableMs(delayMs, opts.signal)
+        continue
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', parsed.msg || `Feishu calendar error (${String(parsed.code)})`, {
+        feishuCode: parsed.code,
+        httpStatus: res.status,
+      })
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', parsed?.msg || `Feishu calendar HTTP ${String(res.status)}`, {
+        httpStatus: res.status,
+      })
+    }
+
+    if (!parsed) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu calendar invalid JSON response (HTTP ${String(res.status)})`, {
+        httpStatus: res.status,
+      })
+    }
+
+    return (parsed.data ?? {}) as T
   }
-  return (parsed.data ?? {}) as T
 }
 
 export async function resolveFeishuCalendarId(
@@ -317,6 +412,7 @@ function mapFeishuEvent(ev: RawFeishuEvent, timezone: string): FeishuCalendarEve
     ev.status === 'cancelled' ? 'cancelled' : ev.status === 'tentative' ? 'pending' : 'confirmed'
 
   const etag = ev.revision !== undefined ? String(ev.revision) : ev.update_time ?? null
+  const loc = ev.location?.name?.trim() || ev.location?.address?.trim()
   return {
     externalUid: ev.event_id,
     remoteHref: ev.event_id,
@@ -326,8 +422,42 @@ function mapFeishuEvent(ev: RawFeishuEvent, timezone: string): FeishuCalendarEve
     end,
     allDay,
     status,
-    ...(ev.location?.name ? { location: ev.location.name.trim() } : {}),
+    ...(loc ? { location: loc } : {}),
     ...(ev.description ? { description: ev.description.trim() } : {}),
+  }
+}
+
+function isFeishuNotFoundError(err: unknown): boolean {
+  const details = (err as { details?: { feishuCode?: number; httpStatus?: number } } | undefined)?.details
+  return details?.httpStatus === 404 || details?.httpStatus === 410 || details?.feishuCode === 191003
+}
+
+export async function getFeishuEvent(
+  ctx: FeishuTokenContext,
+  opts: {
+    calendarId: string
+    eventId: string
+    timezone: string
+    signal?: AbortSignal
+    fetchFn?: typeof fetch
+  } & CalendarUrlOpts,
+): Promise<{ deleted: true } | { deleted: false; event: FeishuCalendarEvent } | null> {
+  try {
+    const data = await feishuApi<{ event?: RawFeishuEvent }>(
+      ctx,
+      'GET',
+      `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events/${encodeURIComponent(opts.eventId)}`,
+      opts,
+    )
+    if (!data.event) return { deleted: true }
+    const mapped = mapFeishuEvent(data.event, opts.timezone)
+    if (!mapped) {
+      return data.event.status === 'cancelled' ? { deleted: true } : null
+    }
+    return { deleted: false, event: mapped }
+  } catch (err) {
+    if (isFeishuNotFoundError(err)) return { deleted: true }
+    return null
   }
 }
 
@@ -341,9 +471,10 @@ export async function pullFeishuEvents(
     signal?: AbortSignal
     fetchFn?: typeof fetch
   } & CalendarUrlOpts,
-): Promise<{ events: FeishuCalendarEvent[]; syncToken: string | null }> {
+): Promise<{ events: FeishuCalendarEvent[]; deletedEventIds: string[]; syncToken: string | null }> {
   const now = opts.now ?? Date.now()
   const events: FeishuCalendarEvent[] = []
+  const deletedEventIds: string[] = []
   let pageToken = ''
   let nextSyncToken: string | null = opts.syncToken ?? null
   let useSyncToken = Boolean(opts.syncToken)
@@ -367,11 +498,15 @@ export async function pullFeishuEvents(
     try {
       data = await feishuApi(ctx, 'GET', `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events?${q}`, opts)
     } catch (err) {
-      const fcode = (err as { details?: { feishuCode?: number } }).details?.feishuCode
-      if (useSyncToken && (fcode === 190005 || fcode === 191002)) {
+      const details = (err as { details?: { feishuCode?: number; httpStatus?: number } }).details
+      const fcode = details?.feishuCode
+      if (useSyncToken && (fcode === 190005 || fcode === 191002 || details?.httpStatus === 410)) {
         useSyncToken = false
         nextSyncToken = null
         pageToken = ''
+        events.length = 0
+        deletedEventIds.length = 0
+        page = -1
         continue
       }
       throw err
@@ -379,14 +514,18 @@ export async function pullFeishuEvents(
 
     for (const item of data.items ?? []) {
       const mapped = mapFeishuEvent(item, opts.timezone)
-      if (mapped) events.push(mapped)
+      if (mapped) {
+        events.push(mapped)
+      } else if (item.event_id && item.status === 'cancelled') {
+        deletedEventIds.push(item.event_id)
+      }
     }
     if (data.sync_token) nextSyncToken = data.sync_token
     if (!data.has_more || !data.page_token) break
     pageToken = data.page_token
   }
 
-  return { events, syncToken: nextSyncToken }
+  return { events, deletedEventIds, syncToken: nextSyncToken }
 }
 
 function toFeishuEventBody(ev: CalEvent, timezone: string): Record<string, unknown> {
@@ -441,12 +580,20 @@ export async function updateFeishuEvent(
     fetchFn?: typeof fetch
   } & CalendarUrlOpts,
 ): Promise<{ etag: string | null }> {
-  const data = await feishuApi<{ event?: RawFeishuEvent }>(
-    ctx,
-    'PATCH',
-    `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events/${encodeURIComponent(opts.eventId)}`,
-    { ...opts, body: toFeishuEventBody(opts.event, opts.timezone) },
-  )
+  let data: { event?: RawFeishuEvent }
+  try {
+    data = await feishuApi<{ event?: RawFeishuEvent }>(
+      ctx,
+      'PATCH',
+      `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events/${encodeURIComponent(opts.eventId)}`,
+      { ...opts, body: toFeishuEventBody(opts.event, opts.timezone) },
+    )
+  } catch (err) {
+    if (isFeishuNotFoundError(err)) {
+      throw new FeishuPreconditionError('Feishu event deleted remotely')
+    }
+    throw err
+  }
   return {
     etag: data.event?.revision !== undefined ? String(data.event.revision) : data.event?.update_time ?? null,
   }
@@ -461,10 +608,15 @@ export async function deleteFeishuEvent(
     fetchFn?: typeof fetch
   } & CalendarUrlOpts,
 ): Promise<void> {
-  await feishuApi(
-    ctx,
-    'DELETE',
-    `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events/${encodeURIComponent(opts.eventId)}`,
-    opts,
-  )
+  try {
+    await feishuApi(
+      ctx,
+      'DELETE',
+      `/open-apis/calendar/v4/calendars/${encodeURIComponent(opts.calendarId)}/events/${encodeURIComponent(opts.eventId)}`,
+      opts,
+    )
+  } catch (err) {
+    if (isFeishuNotFoundError(err)) return
+    throw err
+  }
 }

@@ -111,8 +111,8 @@ function CalendarPageInner({ param, go }: PageProps) {
     saveItem({ ...prev, ...p })
     toast(msg, { tone, undo: () => restorePatch(id, prev) })
   }
-  const moveTo = (id: string, start: Date, end: Date, via: 'drag' | 'kbd' | 'form') => {
-    const next = items.map((i) => (i.id === id ? { ...i, start, end } : i)).filter((i) => i.status !== 'cancelled')
+  const moveTo = (id: string, start: Date, end: Date, via: 'drag' | 'kbd' | 'form', allDay?: boolean) => {
+    const next = items.map((i) => (i.id === id ? { ...i, start, end, ...(allDay !== undefined ? { allDay } : {}) } : i)).filter((i) => i.status !== 'cancelled')
     const hits = conflictMap(next).get(id) ?? []
     const msg = hits.length ? t('calendar.toast.movedConflict', { when: shortWhen(start), other: hits[0].title }) : t('calendar.toast.moved', { when: shortWhen(start) })
     if (via === 'kbd') {
@@ -121,10 +121,10 @@ function CalendarPageInner({ param, go }: PageProps) {
       window.clearTimeout(s.timer); s.msg = msg
       s.timer = window.setTimeout(() => { toast(s.msg, { undo: () => restorePatch(id, s.prev) }); kbdSeries.current = null }, 900)
       kbdSeries.current = s
-      const item = items.find((item) => item.id === id); if (item) saveItem({ ...item, start, end })
+      const item = items.find((item) => item.id === id); if (item) saveItem({ ...item, start, end, ...(allDay !== undefined ? { allDay } : {}) })
       return
     }
-    patch(id, { start, end }, msg)
+    patch(id, { start, end, ...(allDay !== undefined ? { allDay } : {}) }, msg)
   }
   const confirmItem = (it: Item) => patch(it.id, { status: 'confirmed' }, t('calendar.toast.confirmed', { title: it.title }), 'ok')
   const cancelItem = (it: Item) => { patch(it.id, { status: 'cancelled' }, t('calendar.toast.cancelled', { title: it.title })); setSide(null) }
@@ -137,12 +137,14 @@ function CalendarPageInner({ param, go }: PageProps) {
   }
 
   /* ---------- selection ---------- */
+  const appliedParamRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!param) return
-    if (param === 'sync') { setSide({ kind: 'sync' }); return }
+    if (!param) { appliedParamRef.current = null; return }
+    if (appliedParamRef.current === param) return
+    if (param === 'sync') { appliedParamRef.current = param; setSide({ kind: 'sync' }); return }
     const it = items.find((i) => i.id === param)
-    if (it) { setAnchor(startOfDay(it.start)); setSide({ kind: 'event', id: it.id }) }
-  }, [param]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (it) { appliedParamRef.current = param; setAnchor(startOfDay(it.start)); setSide({ kind: 'event', id: it.id }) }
+  }, [param, items])
   const selected = side?.kind === 'event' ? items.find((i) => i.id === side.id && i.status !== 'cancelled') : undefined
   const select = (id: string) => setSide({ kind: 'event', id })
   const newSlot = () => {
@@ -189,7 +191,7 @@ function CalendarPageInner({ param, go }: PageProps) {
     if (side.edit) {
       sideTitle = t('calendar.form.rescheduleTitle', { title: selected.title }); sideKey = `r${selected.id}`
       sideBody = <EventForm key={sideKey} mode="reschedule" initial={{ start: selected.start, end: selected.end, allDay: selected.allDay }}
-        onSubmit={(v) => { moveTo(selected.id, v.start, v.end, 'form'); setSide({ kind: 'event', id: selected.id }) }} onBack={() => setSide({ kind: 'event', id: selected.id })} />
+        onSubmit={(v) => { moveTo(selected.id, v.start, v.end, 'form', v.allDay); setSide({ kind: 'event', id: selected.id }) }} onBack={() => setSide({ kind: 'event', id: selected.id })} />
     } else {
       sideTitle = selected.title; sideKey = `e${selected.id}`
       sideBody = <EventDetail key={sideKey} item={selected} conflicts={cs} suggestFor={target} suggestion={cs.length ? suggestSlot(target, live) : null} prov={provFor(selected)}
@@ -207,7 +209,7 @@ function CalendarPageInner({ param, go }: PageProps) {
   if (view === 'month') {
     body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={openDaily} />
   } else if (view === 'agenda') {
-    body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onSelect={select} />
+    body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} />
   } else {
     body = <TimeGrid {...gridProps} phone={phone} canDrag={!phone && bp === 'desktop'} onSelect={select}
       onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })} onMove={moveTo}
@@ -270,7 +272,7 @@ function CalendarPageInner({ param, go }: PageProps) {
         )}
       </div>
 
-      {phone && hasEvents && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
+      {phone && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
 
       {!desktop && side && sideBody && <Overlay key={sideKey} open title={sideTitle} onClose={() => setSide(null)}>{sideBody}</Overlay>}
       <ConfirmDialog open={!!cancelTarget} danger title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}
@@ -281,10 +283,10 @@ function CalendarPageInner({ param, go }: PageProps) {
 }
 
 /* ---------- phone: agenda list, grouped by day (Miller: never a flat long list) ---------- */
-function Agenda({ days, items, conflicts, selectedId, onSelect }: { days: Date[]; items: Item[]; conflicts: Map<string, Item[]>; selectedId: string | null; onSelect: (id: string) => void }) {
+function Agenda({ days, items, conflicts, selectedId, onlyPending, onSelect }: { days: Date[]; items: Item[]; conflicts: Map<string, Item[]>; selectedId: string | null; onlyPending: boolean; onSelect: (id: string) => void }) {
   const t = useT(); const lang = useLang()
   const groups = days.map((d) => ({ d, list: items.filter((i) => onDay(i, d)).sort((a, b) => Number(b.allDay) - Number(a.allDay) || +a.start - +b.start) })).filter((g) => g.list.length)
-  if (!groups.length) return <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={t('calendar.empty.pendingNone')} />
+  if (!groups.length) return <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={onlyPending ? t('calendar.empty.pendingNone') : t('calendar.empty.body')} />
   return (
     <div className="calendar-agenda">
       {groups.map(({ d, list }) => (

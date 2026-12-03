@@ -8,7 +8,7 @@ const KINDS = new Set([
   'feed',
 ])
 const text = (v, max) =>
-  typeof v === 'string' && v.length > 0 && v.length <= max
+  typeof v === 'string' && v.trim().length > 0 && v.length <= max
 const problem = (code) => {
   throw new Error(code)
 }
@@ -20,7 +20,7 @@ export function validSubject(value) {
     !text(value.label, 200)
   )
     problem('E_SUBJECT_REQUIRED')
-  return { id: value.id, kind: value.kind, label: value.label }
+  return { id: value.id, kind: value.kind, label: value.label.trim() }
 }
 export function validateMonitoring(value) {
   if (
@@ -55,10 +55,14 @@ export function chatlabSubject(data) {
     !['private', 'group'].includes(meta.type)
   )
     problem('E_EXPORT_JSON')
+  const convId =
+    typeof meta.groupId === 'string' && meta.groupId.trim().length > 0
+      ? meta.groupId.trim()
+      : meta.name.trim()
   return validSubject({
-    id: `${meta.platform}:${meta.type}:${meta.groupId ?? meta.name}`,
+    id: `${meta.platform.trim()}:${meta.type}:${convId}`,
     kind: meta.type === 'group' ? 'group' : 'person',
-    label: meta.name,
+    label: meta.name.trim(),
   })
 }
 /** Return metadata for discovery plus only explicitly selected records for upload. */

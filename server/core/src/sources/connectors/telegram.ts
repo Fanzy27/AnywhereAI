@@ -11,11 +11,15 @@ import {
   type NormalizedEvent,
   clampText,
   fetchSignal,
+  isRetryableHttpStatus,
   num,
+  parseRetryAfterMs,
+  retryAfterOf,
   safeErrMsg,
   sleepAbortable,
   str,
   toIsoMs,
+  waitTransientRetry,
 } from './types.ts'
 
 const DEFAULT_TG_API = 'https://api.telegram.org'
@@ -113,12 +117,14 @@ function parseTgUpdates(updates: TgUpdate[]): {
   const subjectMap = new Map<string, SourceSubject>()
   let maxUpdateId: number | null = null
 
+  if (!Array.isArray(updates)) return { events, subjects: [], maxUpdateId }
   for (const u of updates) {
-    if (typeof u.update_id === 'number') {
+    if (!u || typeof u !== 'object') continue
+    if (typeof u.update_id === 'number' && Number.isFinite(u.update_id)) {
       maxUpdateId = maxUpdateId === null ? u.update_id : Math.max(maxUpdateId, u.update_id)
     }
     const msg = u.message ?? u.channel_post ?? u.edited_message ?? u.edited_channel_post
-    if (!msg || !msg.chat) continue
+    if (!msg || typeof msg !== 'object' || !msg.chat || msg.chat.id == null) continue
     const subject = chatToSubject(msg.chat)
     subjectMap.set(subject.id, subject)
 
@@ -175,39 +181,69 @@ async function tgCall<T>(
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
 ): Promise<T> {
-  const res = await fetchFn(apiUrl(config, token, method), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params ?? {}),
-    signal: fetchSignal(signal, timeoutMs),
-  })
-  if (res.status === 401 || res.status === 404) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'Invalid Telegram Bot Token')
-  }
-  if (res.status === 409) {
-    // getUpdates conflicts with an active webhook (e.g. the bot is also used by another tool).
-    throw new ProtocolError(
-      'E_CONNECTOR_CONFIG',
-      'This bot still has a webhook set, so long-polling cannot start. Remove it with the Bot API deleteWebhook, or use another bot.',
-    )
-  }
-  if (!res.ok) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Telegram API HTTP ${res.status}`)
-  }
-  const data = (await res.json()) as { ok?: boolean; result?: T; description?: string; error_code?: number }
-  if (!data.ok) {
-    if (data.error_code === 401 || data.error_code === 404) {
-      throw new ProtocolError('E_CONNECTOR_AUTH', data.description || 'Invalid Telegram Bot Token')
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchFn(apiUrl(config, token, method), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params ?? {}),
+      signal: fetchSignal(signal, timeoutMs),
+    })
+    if (res.status === 401 || res.status === 404) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Invalid Telegram Bot Token')
     }
-    if (data.error_code === 409 && /webhook/i.test(data.description ?? '')) {
+    if (res.status === 409) {
+      // getUpdates conflicts with an active webhook (e.g. the bot is also used by another tool).
       throw new ProtocolError(
         'E_CONNECTOR_CONFIG',
         'This bot still has a webhook set, so long-polling cannot start. Remove it with the Bot API deleteWebhook, or use another bot.',
       )
     }
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.description || 'Telegram API error')
+    if (isRetryableHttpStatus(res.status)) {
+      let bodyRetryAfterSec: number | undefined
+      if (res.status === 429) {
+        const errBody = (await res.json().catch(() => ({}))) as { parameters?: { retry_after?: number } }
+        if (typeof errBody.parameters?.retry_after === 'number') bodyRetryAfterSec = errBody.parameters.retry_after
+      }
+      const retryAfterMs = parseRetryAfterMs(res.headers, bodyRetryAfterSec)
+      if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+      throw new ProtocolError(
+        'E_CONNECTOR_UNAVAILABLE',
+        `Telegram API HTTP ${res.status}`,
+        retryAfterMs !== null ? { retryAfterMs } : undefined,
+      )
+    }
+    if (!res.ok) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Telegram API HTTP ${res.status}`)
+    }
+    let data: { ok?: boolean; result?: T; description?: string; error_code?: number; parameters?: { retry_after?: number } }
+    try {
+      data = (await res.json()) as typeof data
+    } catch {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', 'Telegram API returned malformed JSON')
+    }
+    if (!data || typeof data !== 'object' || !data.ok) {
+      if (data?.error_code === 401 || data?.error_code === 404) {
+        throw new ProtocolError('E_CONNECTOR_AUTH', data.description || 'Invalid Telegram Bot Token')
+      }
+      if (data?.error_code === 409 && /webhook/i.test(data.description ?? '')) {
+        throw new ProtocolError(
+          'E_CONNECTOR_CONFIG',
+          'This bot still has a webhook set, so long-polling cannot start. Remove it with the Bot API deleteWebhook, or use another bot.',
+        )
+      }
+      if (data?.error_code === 429) {
+        const retryAfterMs = parseRetryAfterMs(res.headers, data.parameters?.retry_after)
+        if (attempt < 2 && (await waitTransientRetry(attempt, retryAfterMs, signal))) continue
+        throw new ProtocolError(
+          'E_CONNECTOR_UNAVAILABLE',
+          data.description || 'Telegram API rate limited',
+          retryAfterMs !== null ? { retryAfterMs } : undefined,
+        )
+      }
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data?.description || 'Telegram API error')
+    }
+    return data.result as T
   }
-  return data.result as T
 }
 
 export const telegramConnector: CloudConnector = {
@@ -239,27 +275,43 @@ export const telegramConnector: CloudConnector = {
   async syncOnce(ctx): Promise<ConnectorSyncResult> {
     const token = str(ctx.secret.botToken)
     if (!token) throw new ProtocolError('E_CONNECTOR_AUTH', 'Missing Telegram Bot Token')
-    const offset = ctx.state.cursor ? Number(ctx.state.cursor) : undefined
-    const updates = await tgCall<TgUpdate[]>(
-      ctx.config,
-      token,
-      'getUpdates',
-      {
-        ...(Number.isFinite(offset) ? { offset } : {}),
-        timeout: 0,
-        limit: 100,
-        allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post'],
-      },
-      12_000,
-      ctx.signal,
-      ctx.fetchFn,
-    )
-    const parsed = parseTgUpdates(updates ?? [])
+    let offset = ctx.state.cursor ? Number(ctx.state.cursor) : undefined
+    const allEvents: NormalizedEvent[] = []
+    const subjectMap = new Map<string, SourceSubject>()
+    let maxUpdateId: number | null = null
+
+    for (let page = 0; page < 5; page++) {
+      if (ctx.signal.aborted) break
+      const updates = await tgCall<TgUpdate[]>(
+        ctx.config,
+        token,
+        'getUpdates',
+        {
+          ...(Number.isFinite(offset) ? { offset } : {}),
+          timeout: 0,
+          limit: 100,
+          allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post'],
+        },
+        12_000,
+        ctx.signal,
+        ctx.fetchFn,
+      )
+      const parsed = parseTgUpdates(updates ?? [])
+      for (const s of parsed.subjects) subjectMap.set(s.id, s)
+      allEvents.push(...parsed.events)
+      if (parsed.maxUpdateId !== null) {
+        const nextOffset = parsed.maxUpdateId + 1
+        maxUpdateId = maxUpdateId === null ? parsed.maxUpdateId : Math.max(maxUpdateId, parsed.maxUpdateId)
+        if (offset !== undefined && nextOffset <= offset) break
+        offset = nextOffset
+      }
+      if (!Array.isArray(updates) || updates.length < 100) break
+    }
     return {
-      subjects: parsed.subjects,
-      events: parsed.events,
+      subjects: [...subjectMap.values()],
+      events: allEvents,
       statePatch: {
-        ...(parsed.maxUpdateId !== null ? { cursor: String(parsed.maxUpdateId + 1) } : {}),
+        ...(maxUpdateId !== null ? { cursor: String(maxUpdateId + 1) } : {}),
         lastSyncAt: Date.now(),
       },
     }
@@ -295,9 +347,11 @@ export const telegramConnector: CloudConnector = {
         )
         backoffMs = 1_500
         const parsed = parseTgUpdates(updates ?? [])
-        if (parsed.maxUpdateId !== null) offset = parsed.maxUpdateId + 1
+        const nextOffset = parsed.maxUpdateId !== null ? parsed.maxUpdateId + 1 : offset
         if (parsed.subjects.length > 0) await ctx.publishCatalog(parsed.subjects)
         if (parsed.events.length > 0) await ctx.ingest(parsed.events)
+        // Advance offset ONLY AFTER publishCatalog & ingest succeed so Telegram never deletes un-ingested updates!
+        offset = nextOffset
         await ctx.saveState({
           ...(offset !== undefined ? { cursor: String(offset) } : {}),
           lastSyncAt: Date.now(),
@@ -317,7 +371,7 @@ export const telegramConnector: CloudConnector = {
         ctx.log.warn({ sourceId: ctx.sourceId, err: msg }, 'telegram poll error')
         await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
         await ctx.setStatus('error', msg)
-        await sleepAbortable(backoffMs, ctx.signal)
+        await sleepAbortable(Math.max(backoffMs, retryAfterOf(err) ?? 0), ctx.signal)
         backoffMs = Math.min(backoffMs * 2, 30_000)
       }
     }

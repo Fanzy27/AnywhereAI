@@ -3,7 +3,7 @@
  * Runs inside core (the design's "Core worker 直调模型" stage); the `监控员` bot will call the same services through MCP.
  * Failures never advance the window: it is retried with backoff and after 3 attempts marked failed (user can retry).
  */
-import { BUILTIN_MONITOR_BOT_NAME, isBuiltinMonitorBotName } from '@anywhereai/protocol'
+import { BUILTIN_MONITOR_BOT_NAME, ProtocolError, isBuiltinMonitorBotName } from '@anywhereai/protocol'
 import type { Config } from '../config.ts'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -121,6 +121,7 @@ export function llmFromConfig(cfg: Config, fetchImpl?: typeof fetch): LlmClient 
 export class ExtractionWorker {
   private readonly d: WorkerDeps
   private timer: ReturnType<typeof setInterval> | undefined
+  private startupTimer: ReturnType<typeof setTimeout> | undefined
   private running = false
   private readonly now: () => number
 
@@ -158,11 +159,15 @@ export class ExtractionWorker {
     const tick = (): void => { void this.runOnce().catch((e: unknown) => this.d.log.warn({ err: (e as Error).message }, 'monitor tick failed')) }
     this.timer = setInterval(tick, this.d.cfg.AA_EXTRACT_INTERVAL_MS)
     this.timer.unref()
-    setTimeout(tick, 2_000).unref()
+    this.startupTimer = setTimeout(() => { this.startupTimer = undefined; tick() }, 2_000)
+    this.startupTimer.unref()
     void this.status().then((st) => this.d.log.info({ mode: st.mode, requested: st.requested, botAvailable: st.botAvailable, llm: this.d.llm?.configured === true }, 'monitor started')).catch(() => undefined)
   }
 
-  stop(): void { if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined } }
+  stop(): void {
+    if (this.startupTimer !== undefined) { clearTimeout(this.startupTimer); this.startupTimer = undefined }
+    if (this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined }
+  }
 
   /** One pass: build windows, process up to `maxWindows`, assess task candidates, sweep deliveries. Exposed for tests/API. */
   async runOnce(o: { maxWindows?: number; forceSource?: string | undefined } = {}): Promise<{ windows: number; candidates: number; proposals: number; autoApplied: number; errors: number }> {
@@ -198,12 +203,12 @@ export class ExtractionWorker {
           } catch (e) {
             this.d.log.warn({ err: (e as Error).message }, 'monitor: idle window nudge failed')
           }
-          const r = await this.handWindowsInWorkerSessions(o.maxWindows)
+          const r = await this.handWindowsInWorkerSessions(o.maxWindows, o.forceSource)
           out.windows += r.windows
           out.errors += r.errors
         } else {
           for (let i = 0; i < (o.maxWindows ?? 3); i++) {
-            const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000)
+            const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000, o.forceSource)
             if (win === undefined) break
             out.windows++
             if (!(await this.handToBot(win))) out.errors++
@@ -214,7 +219,7 @@ export class ExtractionWorker {
         return out
       }
       for (let i = 0; i < (o.maxWindows ?? 3); i++) {
-        const win = await claimWindow(this.d.db, this.now())
+        const win = await claimWindow(this.d.db, this.now(), 15 * 60_000, o.forceSource)
         if (win === undefined) break
         out.windows++
         try {
@@ -270,30 +275,32 @@ export class ExtractionWorker {
   }
 
   /**
-   * Hand up to `AA_MONITOR_WORKER_CONCURRENCY` windows to their own isolated monitor sessions, in parallel.
-   * `maxWindows` (the manual-run API passes 3) caps the total for a tick; the batch width never exceeds the concurrency.
+   * Hand windows to their own isolated monitor sessions in parallel, strictly enforcing `AA_MONITOR_WORKER_CONCURRENCY`
+   * across both active in-flight `processing` windows and `maxWindows`.
    */
-  private async handWindowsInWorkerSessions(maxWindows?: number): Promise<{ windows: number; errors: number }> {
+  private async handWindowsInWorkerSessions(maxWindows?: number, forceSource?: string): Promise<{ windows: number; errors: number }> {
     const bot = await this.botAvailable()
     if (bot === undefined) { this.d.log.debug('monitor bot is not online; windows stay queued'); return { windows: 0, errors: 0 } }
     const deps = this.sessionDeps()
     const concurrency = Math.max(1, this.d.cfg.AA_MONITOR_WORKER_CONCURRENCY)
-    let remaining = Math.max(1, maxWindows ?? concurrency)
-    const out = { windows: 0, errors: 0 }
-    while (remaining > 0) {
-      const batch: WindowRow[] = []
-      for (let i = 0; i < Math.min(concurrency, remaining); i++) {
-        const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000)
-        if (win === undefined) break
-        batch.push(win)
-      }
-      if (batch.length === 0) break
-      out.windows += batch.length
-      remaining -= batch.length
-      const results = await Promise.all(batch.map((win) => this.handToBotInWorkerSession(win, bot, deps)))
-      for (const ok of results) if (!ok) out.errors++
+    const activeRow = (await this.d.db.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM source_windows WHERE state = 'processing' AND session_id IS NOT NULL`,
+    )).rows[0]
+    const active = activeRow?.n ?? 0
+    const availableSlots = Math.max(0, concurrency - active)
+    if (availableSlots === 0) return { windows: 0, errors: 0 }
+    const limit = Math.min(availableSlots, Math.max(1, maxWindows ?? concurrency))
+    const batch: WindowRow[] = []
+    for (let i = 0; i < limit; i++) {
+      const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000, forceSource)
+      if (win === undefined) break
+      batch.push(win)
     }
-    return out
+    if (batch.length === 0) return { windows: 0, errors: 0 }
+    const results = await Promise.all(batch.map((win) => this.handToBotInWorkerSession(win, bot, deps)))
+    let errors = 0
+    for (const ok of results) if (!ok) errors++
+    return { windows: batch.length, errors }
   }
 
   /**
@@ -352,7 +359,13 @@ export class ExtractionWorker {
           })
           nudged++
         } catch (e) {
-          this.d.log.debug({ windowId: r.id, err: e instanceof Error ? e.message : String(e) }, 'monitor idle window nudge skipped')
+          if (e instanceof ProtocolError && e.code === 'E_SESSION_ARCHIVED') {
+            await this.d.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1`, [r.id])
+            await completeWindow(this.d.db, r.id, 'closed', { retryAt: now + 30_000, error: 'monitor worker session archived before closing window' }, now)
+            requeued++
+          } else {
+            this.d.log.debug({ windowId: r.id, err: e instanceof Error ? e.message : String(e) }, 'monitor idle window nudge skipped')
+          }
         }
       } else if (r.turn_count >= 2 && Number(r.last_at) <= now - 10_000) {
         await completeWindow(this.d.db, r.id, 'closed', { retryAt: now + 30_000, error: 'monitor bot ended turn without closing window' }, now)
@@ -504,7 +517,14 @@ export class ExtractionWorker {
     const started = now
     const screenMaxTokens = Math.max(300, Number(process.env['AA_EXTRACT_SCREEN_MAX_TOKENS'] ?? 1_200) || 1_200)
     if (this.d.cfg.AA_EXTRACT_SCREEN) {
-      const screen = await llm.json(buildScreenMessages(packet), { ...(this.d.cfg.AA_LLM_SCREEN_MODEL !== undefined ? { model: this.d.cfg.AA_LLM_SCREEN_MODEL } : {}), maxTokens: screenMaxTokens })
+      let screen
+      try {
+        screen = await llm.json(buildScreenMessages(packet), { ...(this.d.cfg.AA_LLM_SCREEN_MODEL !== undefined ? { model: this.d.cfg.AA_LLM_SCREEN_MODEL } : {}), maxTokens: screenMaxTokens })
+      } catch (e) {
+        const code = e instanceof LlmError ? e.code : 'E_INTERNAL'
+        await this.recordRun(win.id, 'screen', this.d.cfg.AA_LLM_SCREEN_MODEL ?? llm.model, 0, 0, 'failed', code, started)
+        throw e
+      }
       tokensIn += screen.tokensIn; tokensOut += screen.tokensOut
       const useful = typeof screen.json === 'object' && screen.json !== null && (screen.json as { useful?: unknown }).useful === true
       if (!useful) {
@@ -517,7 +537,14 @@ export class ExtractionWorker {
     }
     // ③ extract (+ 1-shot Zod/validation repair retry if all drafts are rejected)
     const extractMsgs = buildExtractMessages(packet)
-    let reply = await llm.json(extractMsgs)
+    let reply
+    try {
+      reply = await llm.json(extractMsgs)
+    } catch (e) {
+      const code = e instanceof LlmError ? e.code : 'E_INTERNAL'
+      await this.recordRun(win.id, 'extract', llm.model, 0, 0, 'failed', code, started)
+      throw e
+    }
     let extractTokensIn = reply.tokensIn
     let extractTokensOut = reply.tokensOut
     let drafts = candidatesOf(reply.json)
@@ -560,6 +587,7 @@ export class ExtractionWorker {
     const monitorSupervisor = resolvedMonitor?.agentId && this.d.hub.botOrg
       ? await this.d.hub.botOrg.resolveSupervisorWakeTarget(resolvedMonitor.agentId).catch(() => null)
       : null
+    const batchLatestRev = new Map<string, { base: number; next: number }>()
     for (const c of inserted.inserted) {
       if (c.status !== 'pending') continue
       const row = (await db.query<CandidateRow>(`SELECT * FROM candidates WHERE id=$1`, [c.id])).rows[0]
@@ -576,10 +604,16 @@ export class ExtractionWorker {
         kind: row.kind, zone: zoneOf(targetPath), ...(targetPath ? { path: targetPath } : {}), confidence: row.confidence,
         ...(payload.patch?.op !== undefined ? { op: payload.patch.op } : {}), ...(payload.target?.create !== undefined ? { create: payload.target.create } : {}),
         hasEvidence: row.evidence.length > 0,
+        ...(row.kind === 'todo' && row.dedupe?.action === 'update' ? { hasConflict: true } : {}),
       }
       const level = resolveLevel(policy, facts, autoToday + autoApplied)
+      let applyFailReason: string | undefined
       if (level.level === 'auto_append' || level.level === 'auto_all') {
-        const applied = await applyCandidate({ db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.emit ? { emit: this.d.emit } : {}), now: this.now }, row)
+        const applied = await applyCandidate(
+          { db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.emit ? { emit: this.d.emit } : {}), now: this.now },
+          row,
+          { batchLatestRev },
+        )
         if (applied.ok) {
           const appliedAt = this.now()
           await markCandidate(db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, appliedAt)
@@ -587,6 +621,7 @@ export class ExtractionWorker {
           autoApplied++
           continue
         }
+        applyFailReason = applied.message || 'apply_failed'
       }
       if (row.kind === 'todo') {
         dispatchTodoCandidatePush(this.d.hub.push, c, sourceRow.name, this.now())
@@ -602,7 +637,7 @@ export class ExtractionWorker {
           payload: row.payload,
           ruleLevel: level.ruleLevel ?? level.level,
           threshold: level.threshold,
-          blockedReason: level.blockedReason,
+          blockedReason: applyFailReason ?? level.blockedReason,
         })
       }
     }

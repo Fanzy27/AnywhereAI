@@ -27,6 +27,9 @@ export function validateLoopbackBaseUrl(raw?: unknown): string {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new ProtocolError('E_CONNECTOR_CONFIG', 'WeFlow URL must use http or https')
   }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new ProtocolError('E_CONNECTOR_CONFIG', 'WeFlow URL must not contain credentials, query, or fragment')
+  }
   const host = u.hostname.toLowerCase()
   if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
     throw new ProtocolError('E_CONNECTOR_CONFIG', 'WeFlow local connector only connects to loopback addresses (127.0.0.1 / localhost)')
@@ -55,6 +58,7 @@ interface RawWeFlowSession {
   title?: string
   type?: string | number
   sessionType?: string
+  chatType?: string
   isGroup?: boolean
   isChatRoom?: boolean
 }
@@ -66,6 +70,7 @@ function normalizeSession(s: RawWeFlowSession): SourceSubjectWire | null {
     Boolean(s.isGroup || s.isChatRoom) ||
     s.type === 'group' ||
     s.sessionType === 'group' ||
+    s.chatType === 'group' ||
     talker.endsWith('@chatroom')
   const label = String(s.remark || s.displayName || s.nickName || s.name || s.title || talker).trim().slice(0, 200)
   return {
@@ -101,6 +106,7 @@ async function fetchWeFlowSessions(
   const res = await fetchFn(`${baseUrl}/api/v1/sessions?limit=500`, {
     headers: authHeaders(token),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+    redirect: 'error',
   })
   if (res.status === 401 || res.status === 403) {
     throw new ProtocolError('E_CONNECTOR_AUTH', 'WeFlow API token rejected')
@@ -144,6 +150,7 @@ export async function probeWeFlow(
         const r = await fetchFn(`${baseUrl}${path}`, {
           headers: authHeaders(token),
           signal: AbortSignal.timeout(4_000),
+          redirect: 'error',
         })
         if (r.ok) {
           healthOk = true
@@ -198,9 +205,13 @@ interface RawWeFlowMessage {
   id?: string | number
   createTime?: number | string
   timestamp?: number | string
-  isSend?: boolean | number
+  isSend?: boolean | number | string
+  isSelf?: boolean
   senderUsername?: string
+  senderDisplayName?: string
   senderName?: string
+  accountName?: string
+  nickName?: string
   sender?: string
   content?: string
   parsedContent?: string
@@ -208,7 +219,9 @@ interface RawWeFlowMessage {
   mediaType?: string
   type?: string | number
   replyToContent?: string
-  quote?: { accountName?: string; sender?: string; content?: string }
+  replyToSender?: string
+  replyToName?: string
+  quote?: { accountName?: string; senderName?: string; sender?: string; content?: string }
 }
 
 function talkerOfSubjectId(subjectId: string): string {
@@ -230,18 +243,57 @@ function parseTimestampMs(raw: number | string | undefined): number {
   return Date.now()
 }
 
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/&amp;/g, '&')
+    .trim()
+}
+
+function extractXmlTag(xml: string, tag: string): string {
+  const m = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(xml)
+  return m && m[1] !== undefined ? decodeXmlEntities(m[1]) : ''
+}
+
 function messageText(m: RawWeFlowMessage): string {
-  const parts: string[] = []
-  const quoteText =
-    typeof m.replyToContent === 'string' && m.replyToContent.trim()
-      ? m.replyToContent.trim()
-      : (m.quote && typeof m.quote.content === 'string' && m.quote.content.trim()
-          ? `${m.quote.accountName ? `${m.quote.accountName}: ` : ''}${m.quote.content.trim()}`
-          : '')
-  if (quoteText) {
-    parts.push(`> ${quoteText.slice(0, 160)}`)
+  let quoteSender = ''
+  let quoteBody = ''
+  let body = (m.parsedContent || m.content || m.text || '').trim()
+
+  if (typeof m.replyToContent === 'string' && m.replyToContent.trim()) {
+    quoteBody = m.replyToContent.trim()
+    quoteSender = String(m.replyToSender || m.replyToName || '').trim()
+  } else if (m.quote && typeof m.quote.content === 'string' && m.quote.content.trim()) {
+    quoteBody = m.quote.content.trim()
+    quoteSender = String(m.quote.accountName || m.quote.senderName || m.quote.sender || '').trim()
   }
-  const body = (m.parsedContent || m.content || m.text || '').trim()
+
+  // Extract WeChat XML <refermsg> / <appmsg> reply text and quoted snippet when raw XML is returned.
+  if (body.includes('<refermsg>') || body.includes('<appmsg')) {
+    const referBlock = /<refermsg(?:\s[^>]*)?>([\s\S]*?)<\/refermsg>/i.exec(body)?.[1] ?? ''
+    if (referBlock) {
+      const refContent = extractXmlTag(referBlock, 'content')
+      const refSender = extractXmlTag(referBlock, 'displayname')
+      if (!quoteBody && refContent) {
+        quoteBody = refContent
+        if (!quoteSender && refSender) quoteSender = refSender
+      }
+      const withoutRefer = body.replace(/<refermsg(?:\s[^>]*)?>[\s\S]*?<\/refermsg>/gi, '')
+      const appTitle = extractXmlTag(withoutRefer, 'title')
+      if (appTitle) body = appTitle
+    }
+  }
+
+  const parts: string[] = []
+  if (quoteBody) {
+    const cleanQuote = quoteBody.replace(/\s*\r?\n\s*/g, ' ').trim()
+    const prefix = quoteSender ? `${quoteSender}: ` : ''
+    parts.push(`> ${(prefix + cleanQuote).slice(0, 160)}`)
+  }
   if (body) parts.push(body)
   else if (m.mediaType) parts.push(`[${m.mediaType}]`)
   return parts.join('\n').trim().slice(0, 90_000)
@@ -253,7 +305,15 @@ function nonZeroIdToken(v: string | number | undefined): string {
   return s !== '' && !/^0+$/.test(s) ? s : ''
 }
 
-function stableWeFlowId(talker: string, m: RawWeFlowMessage, tsMs: number, text: string): string {
+function boundedWeFlowId(talker: string, suffix: string): string {
+  const full = `weflow:${talker}:${suffix}`
+  if (full.length <= 300) return full
+  const h = createHash('sha256').update(talker).digest('hex').slice(0, 16)
+  const avail = Math.max(0, 300 - 'weflow:'.length - suffix.length - h.length - 2)
+  return `weflow:${talker.slice(0, avail)}_${h}:${suffix}`.slice(0, 300)
+}
+
+function stableWeFlowId(talker: string, m: RawWeFlowMessage, tsMs: number, text: string, isSelf: boolean): string {
   // Always stringify serverId to avoid 64-bit precision loss; ignore placeholder "0" emitted by WeFlow 5.x.
   const rawId =
     nonZeroIdToken(m.serverId) ||
@@ -261,10 +321,18 @@ function stableWeFlowId(talker: string, m: RawWeFlowMessage, tsMs: number, text:
     nonZeroIdToken(m.localId) ||
     nonZeroIdToken(m.id)
   if (rawId) {
-    return `weflow:${talker}:${rawId}`
+    return boundedWeFlowId(talker, rawId)
   }
-  const digest = createHash('sha256').update(`${talker}:${tsMs}:${m.senderUsername ?? ''}:${text}`).digest('hex').slice(0, 24)
-  return `weflow:${talker}:h_${digest}`
+  const senderKey = String(
+    m.senderUsername ||
+    m.sender ||
+    m.senderDisplayName ||
+    m.senderName ||
+    m.accountName ||
+    (isSelf ? '__self__' : ''),
+  )
+  const digest = createHash('sha256').update(`${talker}:${tsMs}:${senderKey}:${text}`).digest('hex').slice(0, 24)
+  return boundedWeFlowId(talker, `h_${digest}`)
 }
 
 export async function syncWeFlow(
@@ -301,7 +369,10 @@ export async function syncWeFlow(
     let targetTruncated = false
 
     for (let page = 0; page < 5; page++) {
-      if (signal?.aborted) break
+      if (signal?.aborted) {
+        targetTruncated = true
+        break
+      }
       const qs = new URLSearchParams({
         talker,
         limit: String(limit),
@@ -311,11 +382,15 @@ export async function syncWeFlow(
       const res = await fetchFn(`${baseUrl}/api/v1/messages?${qs}`, {
         headers: authHeaders(token),
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+        redirect: 'error',
       })
       if (res.status === 401 || res.status === 403) {
         throw new ProtocolError('E_CONNECTOR_AUTH', 'WeFlow API token rejected')
       }
-      if (!res.ok) break
+      if (!res.ok) {
+        targetTruncated = true
+        break
+      }
       const body = await res.json()
       const list = extractArray(body, ['messages', 'items', 'data'])
       if (list.length === 0) break
@@ -328,13 +403,26 @@ export async function syncWeFlow(
         if (tsSec > maxSec) maxSec = tsSec
         const text = messageText(m)
         if (!text) continue
-        const externalId = stableWeFlowId(talker, m, tsMs, text)
+        const isSelf =
+          m.isSend === true ||
+          m.isSend === 1 ||
+          m.isSend === '1' ||
+          m.isSend === 'true' ||
+          m.isSelf === true
+        const externalId = stableWeFlowId(talker, m, tsMs, text, isSelf)
         if (seenIds.has(externalId)) continue
         seenIds.add(externalId)
-        const isSelf = m.isSend === true || m.isSend === 1
         const actor = isSelf
           ? '我'
-          : String(m.senderName || m.sender || m.senderUsername || target.label).trim().slice(0, 300)
+          : String(
+              m.senderDisplayName ||
+              m.senderName ||
+              m.accountName ||
+              m.nickName ||
+              m.sender ||
+              m.senderUsername ||
+              target.label,
+            ).trim().slice(0, 300)
 
         events.push({
           externalId,
@@ -354,6 +442,11 @@ export async function syncWeFlow(
       }
       const hasMore = Boolean(body && typeof body === 'object' && (body as { hasMore?: unknown }).hasMore === true)
       if (targetTruncated || !hasMore || list.length < limit) break
+      if (page === 4) {
+        targetTruncated = true
+        truncated = true
+        break
+      }
       offset += list.length
     }
     if (maxSec > 0 && !targetTruncated) cursors[target.id] = String(maxSec)
@@ -382,8 +475,14 @@ export async function watchWeFlowSse(
       Accept: 'text/event-stream',
     },
     signal,
+    redirect: 'error',
   })
   if (!res.ok || !res.body) return false
+  const ct = res.headers.get('content-type')
+  if (ct && !ct.toLowerCase().includes('text/event-stream')) {
+    try { await res.body.cancel() } catch { /* ignore */ }
+    return false
+  }
 
   const reader = res.body.getReader()
   const decoder = new TextDecoder()

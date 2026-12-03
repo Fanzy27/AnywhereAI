@@ -47,14 +47,18 @@ export function viewOf(r: CandidateRow): Candidate {
 const normWs = (s: string): string => s.replace(/\s+/g, ' ').trim()
 const normQuote = (s: string): string => normWs(s).toLowerCase()
 
-/** Keep only evidence whose quote really appears in one of the window events (whitespace- and ASCII-case-insensitive). */
+/** Keep only evidence whose quote really appears in one of the window events' text or title (whitespace- and ASCII-case-insensitive). */
 export function verifyEvidence(events: EventRow[], evidence: EvidenceRef[]): EvidenceRef[] {
   const out: EvidenceRef[] = []
   for (const ev of evidence) {
     const source = events.find((e) => String(e.id) === ev.externalId || e.external_id === ev.externalId)
     if (source === undefined) continue
     const quote = ev.quote ?? ''
-    if (quote === '' || !normQuote(source.text).includes(normQuote(quote))) continue
+    const nq = normQuote(quote)
+    if (nq === '') continue
+    const inText = normQuote(source.text).includes(nq)
+    const inTitle = !inText && source.title !== '' && (normQuote(source.title).includes(nq) || normQuote(`${source.title} ${source.text}`).includes(nq))
+    if (!inText && !inTitle) continue
     out.push(ev)
   }
   return out
@@ -294,6 +298,10 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
         action = 'new'
       }
     } else if (d.kind === 'todo') {
+      if (d.line.detailDoc !== undefined) {
+        const badDetail = forbiddenTarget(d.line.detailDoc)
+        if (badDetail !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: badDetail }); continue }
+      }
       const chosen = pickTodoDoc(ctx.structure, { ...(d.line.project !== undefined ? { project: d.line.project } : {}), ...(d.target.path !== '' ? { path: d.target.path } : {}) })
       if (chosen === undefined) { needsReview++; reasons.push({ index, code: 'target', message: 'no todo doc found in Vault' }); continue }
       const forbidden = forbiddenTarget(chosen.path)
@@ -401,6 +409,12 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     const mergedNotes = noteParts.join('\n\n').trim() || undefined
     const hasDetail = Boolean(mergedNotes || d.data.line.acceptance?.length || d.data.line.links?.length)
     let detailDoc = d.data.line.detailDoc
+    if (detailDoc !== undefined) {
+      const badDetail = forbiddenTarget(detailDoc)
+      if (badDetail !== undefined) {
+        return { ok: false, code: 'E_CANDIDATE_TARGET', message: badDetail, hint: '这类文档不能由信息源Bot 写' }
+      }
+    }
     if (hasDetail && !detailDoc) {
       detailDoc = todoDetailPath(path, d.data.line.text, row.id)
     }
