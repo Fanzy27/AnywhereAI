@@ -36,6 +36,10 @@
   <sub>或者把本仓库链接发给你的 Claude Code / Codex / Cursor / Antigravity / CodeBuddy，让它按 <a href="docs/AGENT_INSTALL.md">安装指南</a> 帮你自动装好</sub>
 </p>
 
+<p align="center">
+  <img src="docs/assets/readme/flow-routing-acceptance.jpg" alt="分级路由与集中验收示意图：日常与外源任务经总管与项目管家路由至多设备与远端服务器上的执行会话，完成后附带交付材料回到收件箱集中验收" width="960" />
+</p>
+
 <!-- 带完整高光转场的 1080p 宣传视频见 docs/assets/readme/videos/hero-loop-zh.mp4（H.264，≤ 10 MB），
      可直接拖拽至 GitHub 附件生成原生视频播放器链接替换下方动图。 -->
 <p align="center">
@@ -64,13 +68,6 @@
 ## 1. 只跟管家说话，只在收件箱验收
 
 很多时候你只想把事情交代出去，做完后看一眼结果，不想自己管理十几个终端会话。AnywhereAI 把**派活**和**验收**做成了一条清晰的链路：
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/flow-routing-acceptance-zh-dark.svg">
-    <img src="docs/assets/readme/flow-routing-acceptance-zh-light.svg" alt="分级路由与集中验收示意图：日常与外源任务经总管与项目管家路由至执行会话，完成后附带交付材料回到收件箱集中验收" width="100%" />
-  </picture>
-</p>
 
 <p align="center">
   <picture>

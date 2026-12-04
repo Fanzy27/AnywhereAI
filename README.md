@@ -36,6 +36,10 @@
   <sub>Or paste this repo URL into Claude Code / Codex / Cursor / Antigravity / CodeBuddy and ask it to follow <a href="docs/AGENT_INSTALL.md">the install guide</a></sub>
 </p>
 
+<p align="center">
+  <img src="docs/assets/readme/flow-routing-acceptance.jpg" alt="Tiered session routing and centralized Inbox review: incoming sources and direct messages route through Chief and Project Bots to multi-device work agents across your computers and SSH servers, then return to Inbox with review deliverables" width="960" />
+</p>
+
 <!-- A 1080p H.264 promo cut is ready at docs/assets/readme/videos/hero-loop-en.mp4 (≤ 10 MB)
      and can be embedded directly as a native GitHub video via user-attachments. -->
 <p align="center">
@@ -64,13 +68,6 @@ Once you run several AI tools alongside your email, chats, and notes, most of yo
 ## 1. Talk to your chief. Review everything in one Inbox.
 
 Most of the time you want to hand off a goal and check the result when it is ready, without managing a dozen terminal tabs. AnywhereAI separates **dispatch** and **review** into one clean loop:
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/flow-routing-acceptance-en-dark.svg">
-    <img src="docs/assets/readme/flow-routing-acceptance-en-light.svg" alt="Tiered session routing and centralized Inbox review: incoming sources and direct messages route through Chief and Project Bots to local work agents, then return to Inbox with review deliverables" width="100%" />
-  </picture>
-</p>
 
 <p align="center">
   <picture>
