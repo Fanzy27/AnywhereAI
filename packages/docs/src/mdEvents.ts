@@ -19,6 +19,7 @@ export const EVENT_BYS = BYS, EVENT_TAGS = TAGS, EVENT_META_KEYS = ['status', 'b
 const D = '\\d{4}-\\d{2}-\\d{2}', T = '\\d{2}:\\d{2}'
 const LINE_RE = new RegExp(`^(\\s*[-*+]\\s+)(${D})(?:\\.\\.(${D}))?(\\s+)(all-day|全天|${T}(?:-(?:${D}\\s+)?${T})?)(\\s+)(\\S.*)$`)
 const LOOSE_RE = new RegExp(`^\\s*[-*+]\\s+${D}\\b`)
+const TIME_RANGE_RE = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`)
 
 export const eventDocPath = (e: Pick<CalEvent, 'start'>) => `calendar/${e.start.slice(0, 7)}`
 export const isCalendarPath = (p: string) => p === 'calendar' || p.startsWith('calendar/')
@@ -65,7 +66,7 @@ function parseLine(raw: string, docPath: string, line: number, seen: Map<string,
   if (time === 'all-day' || time === '全天') { allDay = true; start = `${d0}T00:00:00`; end = `${d1 || d0}T23:59:00` }
   else {
     if (d1) return null
-    const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
+    const tm = TIME_RANGE_RE.exec(time)!
     if (!validTime(tm[1]) || (tm[3] && !validTime(tm[3]))) return null
     if (tm[2] && !isRealDate(tm[2])) return null
     start = `${d0}T${tm[1]}:00`
@@ -178,7 +179,7 @@ export function validateEvents(md: string, isCalendar: boolean): MdIssue[] {
     for (const [w, d] of [['start', d0], ['end', d1]] as const) if (d && !isRealDate(d)) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: w, value: d }, expected: 'YYYY-MM-DD, a real calendar date', fix: 'Write the date as 2026-11-20' })
     if (time !== 'all-day' && time !== '全天') {
       if (d1) out.push({ code: 'E_EVENT_FORMAT', line: ln, params: { found: `${d0}..${d1} ${time}`.slice(0, 28) }, expected: 'multi-day range YYYY-MM-DD..YYYY-MM-DD is only for all-day events; overnight timed events use YYYY-MM-DD HH:MM-YYYY-MM-DD HH:MM', fix: 'Use "all-day" for multi-day ranges or "- 2026-11-20 23:00-2026-11-21 01:00 title" for overnight timed events' })
-      const tm = new RegExp(`^(${T})(?:-(?:(${D})\\s+)?(${T}))?$`).exec(time)!
+      const tm = TIME_RANGE_RE.exec(time)!
       const badEndDate = Boolean(tm[2] && !isRealDate(tm[2]))
       if (badEndDate) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: 'end', value: tm[2]! }, expected: 'YYYY-MM-DD, a real calendar date', fix: 'Write a real calendar end date such as 2026-11-21' })
       const bad = !validTime(tm[1]) || (tm[3] && !validTime(tm[3]))

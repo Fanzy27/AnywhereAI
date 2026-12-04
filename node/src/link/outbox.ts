@@ -131,7 +131,12 @@ export class Outbox {
       if (last.streamId !== undefined && s.streamId !== last.streamId) return true
       return s.seq > last.seq || (s.seq === last.seq && (s.index ?? 0) > (last.index ?? 0))
     })
-    if (keep.length !== before) { this.entries = keep; this.keys = new Set(keep.map((e) => keyOf(e.draft))); this.rewrite() }
+    if (keep.length !== before) {
+      this.entries = keep
+      this.keys = new Set(keep.map((e) => keyOf(e.draft)))
+      this.bytes = keep.reduce((n, e) => n + JSON.stringify(e.draft).length + 1, 0)
+      this.rewrite()
+    }
     return before - keep.length
   }
 

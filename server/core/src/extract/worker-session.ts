@@ -87,7 +87,7 @@ export async function openWindowSession(deps: WorkerSessionDeps, win: Pick<Windo
     `SELECT session_id, session_archived FROM source_windows WHERE id=$1`, [win.id])).rows[0]
   if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'window not found')
   if (row.session_id !== null && row.session_id !== undefined && row.session_archived !== true) {
-    const old = await archiveWindowSession(deps, win.id)
+    const old = await archiveWindowSession(deps, win.id, { allowProcessing: true, expectedSessionId: row.session_id })
     if (!old.archived) deps.log.debug({ windowId: win.id, code: old.error, session: old.sessionId === undefined ? null : sessionRef(old.sessionId) }, 'previous window session could not be archived before retry; sweep retries')
   }
   // `worker:true` is the hub contract for an extra, isolated bot conversation (contract §A). The intersection keeps
@@ -108,22 +108,32 @@ export async function openWindowSession(deps: WorkerSessionDeps, win: Pick<Windo
  * Device errors (offline, unknown session) are NOT thrown and leave `session_archived=false` for the next sweep —
  * the window state machine must never be blocked by archive trouble.
  */
-export async function archiveWindowSession(deps: WorkerSessionDeps, windowId: string): Promise<ArchiveWindowSessionResult> {
-  const row = (await deps.db.query<{ session_id: string | null; session_archived: boolean }>(
-    `SELECT session_id, session_archived FROM source_windows WHERE id=$1`, [windowId])).rows[0]
+export async function archiveWindowSession(
+  deps: WorkerSessionDeps,
+  windowId: string,
+  opts: { allowProcessing?: boolean; expectedSessionId?: string } = {},
+): Promise<ArchiveWindowSessionResult> {
+  const row = (await deps.db.query<{ state: string; session_id: string | null; session_archived: boolean }>(
+    `SELECT state, session_id, session_archived FROM source_windows WHERE id=$1`, [windowId])).rows[0]
   if (row === undefined) return { archived: false, error: 'E_NOT_FOUND' }
   const sessionId = row.session_id
   if (sessionId === null || sessionId === undefined) return { archived: false }
+  if (opts.expectedSessionId !== undefined && sessionId !== opts.expectedSessionId) {
+    return { archived: false, sessionId }
+  }
+  if (!opts.allowProcessing && row.state === 'processing') {
+    return { archived: false, sessionId, error: 'E_CONFLICT' }
+  }
   if (row.session_archived) return { archived: true, sessionId }
   try {
     const r = await deps.hub.archiveSession(sessionId)
     if (!r.archived) return { archived: false, sessionId, error: 'E_NOT_ARCHIVED' }
-    await deps.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1`, [windowId])
+    await deps.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1 AND session_id=$2`, [windowId, sessionId])
     return { archived: true, sessionId }
   } catch (e) {
     const code = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
-    if (code === 'E_SESSION_ARCHIVED') {
-      await deps.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1`, [windowId])
+    if (code === 'E_SESSION_NOT_FOUND' || code === 'E_NOT_FOUND' || code === 'E_SESSION_ARCHIVED') {
+      await deps.db.query(`UPDATE source_windows SET session_archived=true WHERE id=$1 AND session_id=$2`, [windowId, sessionId])
       return { archived: true, sessionId }
     }
     deps.log.debug({ windowId, code, session: sessionRef(sessionId) }, 'window session archive deferred to the next sweep')
@@ -138,13 +148,13 @@ export async function archiveWindowSession(deps: WorkerSessionDeps, windowId: st
  */
 export async function sweepWindowSessions(deps: WorkerSessionDeps, now = Date.now()): Promise<number> {
   const archiveBefore = now - Math.max(1, deps.cfg.AA_MONITOR_WORKER_ARCHIVE_MIN) * 60_000
-  const rows = (await deps.db.query<{ id: string }>(
-    `SELECT id FROM source_windows
+  const rows = (await deps.db.query<{ id: string; session_id: string }>(
+    `SELECT id, session_id FROM source_windows
       WHERE session_id IS NOT NULL AND session_archived=false
         AND (state IN ('done','skipped','failed') OR (state='closed' AND closed_at < $1))
       ORDER BY closed_at, id LIMIT ${String(ARCHIVE_BATCH)}`, [archiveBefore])).rows
   let archived = 0
-  for (const r of rows) if ((await archiveWindowSession(deps, r.id)).archived) archived++
+  for (const r of rows) if ((await archiveWindowSession(deps, r.id, { expectedSessionId: r.session_id })).archived) archived++
   return archived
 }
 

@@ -1370,6 +1370,44 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   })
 
   // ── live stream (SSE) ─────────────────────────────────────────────────────────────────────────────────
+  const isSocketGone = (req: FastifyRequest, raw: import('node:http').ServerResponse): boolean =>
+    raw.destroyed || raw.writableEnded || raw.closed || (req.socket?.destroyed ?? false)
+  const HARD_CLOSE_REASONS = new Set(['slow_consumer', 'client_gone', 'client_error', 'gone', 'sink_error'])
+  const finishSseResponse = (raw: import('node:http').ServerResponse, reason: string): void => {
+    if (HARD_CLOSE_REASONS.has(reason)) {
+      try { raw.destroy() } catch { /* gone */ }
+      return
+    }
+    try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ }
+    if (!raw.destroyed) {
+      const fallback = setTimeout(() => {
+        if (!raw.destroyed) { try { raw.destroy() } catch { /* gone */ } }
+      }, 250)
+      fallback.unref?.()
+      raw.once('close', () => clearTimeout(fallback))
+    }
+  }
+  const sessionStreams = new Set<(reason: string) => void>()
+  const clientStreams = new Set<(reason: string) => void>()
+  const sseStreamsByDevice = new Map<string, Set<(reason: string) => void>>()
+  const registerDeviceSseStream = (who: Principal, close: (reason: string) => void): (() => void) => {
+    if (who.kind !== 'token') return () => {}
+    let set = sseStreamsByDevice.get(who.deviceId)
+    if (!set) { set = new Set(); sseStreamsByDevice.set(who.deviceId, set) }
+    set.add(close)
+    return () => {
+      const cur = sseStreamsByDevice.get(who.deviceId)
+      if (!cur) return
+      cur.delete(close)
+      if (cur.size === 0) sseStreamsByDevice.delete(who.deviceId)
+    }
+  }
+  const offSseRevoked = hub.auth.onRevoked((deviceId) => {
+    const set = sseStreamsByDevice.get(deviceId)
+    if (!set) return
+    for (const close of [...set]) close('revoked')
+  })
+
   app.post('/api/v1/stream-ticket', async (req) => {
     const p = await clientAuth(req)
     const b = parse(TicketBody, req.body)
@@ -1382,46 +1420,89 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(StreamQuery, req.query)
     const lastEventId = req.headers['last-event-id']
     const afterCur = q.after ?? (typeof lastEventId === 'string' && /^[0-9]{1,16}$/.test(lastEventId) ? `seq:${lastEventId}` : undefined)
+    let who: Principal
     if (q.ticket !== undefined) {
       rest.hit(req.ip)
       const t = hub.tickets.consume(q.ticket, id)
       if (!t) { await hub.auth.failures.check('auth:' + req.ip); hub.auth.failures.fail('auth:' + req.ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired stream ticket') }
-    } else await clientAuth(req)
+      who = t.principal
+    } else {
+      who = await clientAuth(req)
+    }
     const s = await hub.store.require(id)
+    const raw = reply.raw
+    const sock = req.socket
+    if (isSocketGone(req, raw)) {
+      reply.hijack()
+      try { raw.destroy() } catch { /* gone */ }
+      return
+    }
 
     reply.hijack()
-    req.socket?.setNoDelay?.(true)
-    req.socket?.setTimeout?.(0)
-    const raw = reply.raw
+    sock?.setNoDelay?.(true)
+    sock?.setTimeout?.(0)
     raw.setTimeout?.(0)
     raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
-    const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
+    let offRevoke: (() => void) | undefined
+    const onGone = (): void => { ch.close('client_gone') }
+    const onErr = (): void => { ch.close('client_error') }
+    const closeSession = (reason: string): void => { ch.close(reason) }
+    const keepalive = setInterval(() => {
+      if (isSocketGone(req, raw)) { ch.close('gone'); return }
+      try { raw.write(': ka\n\n') } catch { ch.close('gone') }
+    }, 15_000)
     keepalive.unref()
     const sink = {
       write: (m: StreamMsg) => { raw.write(frameOf(m)) },
       backlog: () => raw.writableLength,
-      close: (reason: string) => { clearInterval(keepalive); try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ } },
+      close: (reason: string) => {
+        clearInterval(keepalive)
+        offRevoke?.()
+        offRevoke = undefined
+        sessionStreams.delete(closeSession)
+        raw.off('close', onGone)
+        raw.off('error', onErr)
+        sock?.off('close', onGone)
+        finishSseResponse(raw, reason)
+      },
     }
     // 1) attach first (buffering) so nothing committed from now on is missed; 2) replay the gap from the DB; 3) go live, dropping replayed duplicates.
     const ch = hub.fanout.attach(id, sink, { buffering: true })
-    raw.on('close', () => { clearInterval(keepalive); ch.close('client_gone') })
+    sessionStreams.add(closeSession)
+    offRevoke = registerDeviceSseStream(who, closeSession)
+    raw.on('close', onGone)
+    raw.on('error', onErr)
+    sock?.on('close', onGone)
+    if (isSocketGone(req, raw)) {
+      ch.close('client_gone')
+      return
+    }
     try {
       let cursor = afterCur !== undefined ? parseCursor(afterCur) : s.last_seq
       let asOf = cursor
       if (afterCur !== undefined) {
         for (;;) {
+          if (ch.closed) return
           const page = await hub.store.eventsAfter(id, cursor, LIMITS.maxPageEvents)
+          if (ch.closed) return
           asOf = page.asOfSeq
           if (page.snapshotRequired) { ch.direct({ type: 'snapshot_required', reason: page.snapshotRequiredReason ?? 'unstable_read', asOfSeq: page.asOfSeq }); ch.close('snapshot_required'); return }
-          for (const e of page.events) { ch.direct({ type: 'event', event: e }); if (raw.writableNeedDrain) await drain(raw, ch) }
+          for (const e of page.events) {
+            if (ch.closed) return
+            ch.direct({ type: 'event', event: e })
+            if (raw.writableNeedDrain) await drain(raw, ch)
+          }
           cursor = page.events.length > 0 ? (page.events[page.events.length - 1]?.seq ?? cursor) : cursor
           if (!page.hasMore) break
         }
       }
+      if (ch.closed) return
       const fresh = await hub.store.getRow(id)
+      if (ch.closed) return
       if (fresh) { ch.direct({ type: 'queue', queue: hub.store.queueOf(fresh) }) }
       const meta = await hub.store.getMeta(id)
+      if (ch.closed) return
       ch.direct({ type: 'subscribed', sessionId: id, asOfSeq: asOf })
       if (meta) ch.direct({ type: 'meta', session: meta })
       ch.goLive(cursor)
@@ -1437,7 +1518,6 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
    * or emits `event: reset` when the cursor was pruned or came from an incompatible DB.
    */
   // Candidates / proposals / acceptances / calendar conflicts are written outside any session timeline; this is how the shell hears about them at once.
-  const clientStreams = new Set<(reason: string) => void>()
   const clientStreamProbes = new Map<string, { ownerKey: string; probe: (nonce: string) => boolean }>()
   const streamOwnerKey = (who: Principal): string => (who.kind === 'admin' ? 'admin' : `tok:${who.tokenId}`)
   const ClientStreamProbeBody = z.object({ streamId: Id, nonce: z.string().min(1).max(64) })
@@ -1445,9 +1525,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   app.addHook('preClose', async () => {
     for (const close of [...clientStreams]) close('shutdown')
     clientStreams.clear()
+    for (const close of [...sessionStreams]) close('shutdown')
+    sessionStreams.clear()
+    sseStreamsByDevice.clear()
     clientStreamProbes.clear()
   })
-  app.addHook('onClose', async () => { offInbox() })
+  app.addHook('onClose', async () => { offInbox(); offSseRevoked() })
 
   const handleClientEvents = async (req: FastifyRequest, reply: FastifyReply) => {
     const who = await clientAuth(req)
@@ -1460,11 +1543,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         ? q.after
         : (typeof le === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(le) ? Number(le) : undefined)
 
-    reply.hijack()
-    req.socket?.setNoDelay?.(true)
-    req.socket?.setKeepAlive?.(true, 15_000)
-    req.socket?.setTimeout?.(0)
     const raw = reply.raw
+    const sock = req.socket
+    if (isSocketGone(req, raw)) {
+      reply.hijack()
+      try { raw.destroy() } catch { /* gone */ }
+      return
+    }
+
+    reply.hijack()
+    sock?.setNoDelay?.(true)
+    sock?.setKeepAlive?.(true, 15_000)
+    sock?.setTimeout?.(0)
     raw.setTimeout?.(0)
     const streamId = newId('sse')
     const initialCursor = hub.sseReplay ? hub.sseReplay.lastKnownSeq('client') : undefined
@@ -1484,9 +1574,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     let closed = false
     let buffering = true
     let detach: (() => void) | undefined
+    let offRevoke: (() => void) | undefined
+    let abortDrain: (() => void) | undefined
     const held: Array<{ wire: StreamMsg; replayId?: number }> = []
     const livePending: Array<{ wire: StreamMsg; replayId?: number }> = []
     let coalesceTimer: ReturnType<typeof setTimeout> | undefined
+    const onGone = (): void => cleanup('client_gone')
+    const onErr = (): void => cleanup('client_error')
     const cleanup = (reason: string): void => {
       if (closed) return
       closed = true
@@ -1494,17 +1588,26 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       held.length = 0
       livePending.length = 0
       if (coalesceTimer !== undefined) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
+      if (reason === 'slow_consumer') hub.fanout.stats.slowConsumers++
       clientStreams.delete(cleanup)
       clientStreamProbes.delete(streamId)
+      offRevoke?.()
+      offRevoke = undefined
       clearInterval(keepalive)
+      raw.off('close', onGone)
+      raw.off('error', onErr)
+      sock?.off('close', onGone)
       detach?.()
-      try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ }
+      abortDrain?.()
+      abortDrain = undefined
+      finishSseResponse(raw, reason)
     }
     clientStreams.add(cleanup)
+    offRevoke = registerDeviceSseStream(who, cleanup)
     clientStreamProbes.set(streamId, {
       ownerKey,
       probe: (nonce: string): boolean => {
-        if (closed) return false
+        if (closed || isSocketGone(req, raw)) { cleanup('gone'); return false }
         try {
           raw.write(`event: pong\ndata: ${JSON.stringify({ type: 'pong', nonce, serverTime: Date.now() })}\n\n`)
           return true
@@ -1514,13 +1617,34 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         }
       },
     })
-    const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 12_000)
+    const keepalive = setInterval(() => {
+      if (isSocketGone(req, raw)) { cleanup('gone'); return }
+      try { raw.write(': ka\n\n') } catch { cleanup('gone') }
+    }, 12_000)
     keepalive.unref()
     const drainClient = async (): Promise<void> => {
       if (closed || !raw.writableNeedDrain) return
       await new Promise<void>((resolve) => {
-        const done = () => { raw.off('drain', done); raw.off('close', done); raw.off('error', done); resolve() }
-        raw.once('drain', done); raw.once('close', done); raw.once('error', done)
+        let settled = false
+        const done = (): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(t)
+          if (abortDrain === done) abortDrain = undefined
+          raw.off('drain', done)
+          raw.off('close', done)
+          raw.off('error', done)
+          resolve()
+        }
+        const t = setTimeout(() => {
+          cleanup('slow_consumer')
+          done()
+        }, 10_000)
+        t.unref?.()
+        abortDrain = done
+        raw.once('drain', done)
+        raw.once('close', done)
+        raw.once('error', done)
       })
     }
     const writeClientFrame = (wire: StreamMsg, replayId?: number, opts: { checkBacklog?: boolean } = {}): void => {
@@ -1582,8 +1706,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       }
       enqueueLive(wire, replayId)
     })
-    raw.on('close', () => cleanup('client_gone'))
-    raw.on('error', () => cleanup('client_error'))
+    raw.on('close', onGone)
+    raw.on('error', onErr)
+    sock?.on('close', onGone)
+    if (isSocketGone(req, raw)) {
+      cleanup('client_gone')
+      return
+    }
 
     try {
       let cursor: number | undefined = after
@@ -1784,9 +1913,10 @@ function drain(raw: import('node:http').ServerResponse, ch: { closed: boolean; c
   return new Promise((resolve) => {
     if (ch.closed) return resolve()
     const t = setTimeout(() => { cleanup(); ch.close('slow_consumer'); resolve() }, 10_000)
+    t.unref?.()
     const done = (): void => { cleanup(); resolve() }
-    const cleanup = (): void => { clearTimeout(t); raw.off('drain', done); raw.off('close', done) }
-    raw.once('drain', done); raw.once('close', done)
+    const cleanup = (): void => { clearTimeout(t); raw.off('drain', done); raw.off('close', done); raw.off('error', done) }
+    raw.once('drain', done); raw.once('close', done); raw.once('error', done)
   })
 }
 

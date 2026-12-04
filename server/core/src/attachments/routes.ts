@@ -204,6 +204,10 @@ export async function registerAttachmentRoutes(
       }
 
       const spanLength = end >= start ? (end - start + 1) : 0
+      const stream = await store.openReadStreamSafe(row.sha256, partial ? { start, end } : undefined)
+      if (!stream) {
+        throw new ProtocolError('E_NOT_FOUND', 'attachment not found', { attachmentId: r.data.id, reason: 'attachment_not_found' })
+      }
       void reply
         .status(partial ? 206 : 200)
         .header('content-type', row.media_type)
@@ -219,7 +223,7 @@ export async function registerAttachmentRoutes(
         void reply.header('content-range', `bytes ${String(start)}-${String(end)}/${String(totalSize)}`)
       }
 
-      return reply.send(partial ? store.openReadStream(row.sha256, { start, end }) : store.openReadStream(row.sha256))
+      return reply.send(stream)
     })
   })
 }

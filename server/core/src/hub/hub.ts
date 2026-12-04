@@ -323,8 +323,11 @@ export class Hub {
 
   // ── registry ──────────────────────────────────────────────────────────────────────────────────────────────
   attach(link: DeviceLink, deviceId: string, opts: { emitOnline?: boolean } = {}): void {
+    if (!link.isOpen) return
     const old = this.links.get(deviceId)
     const grace = this.offlineGrace.get(deviceId)
+    this.links.set(deviceId, link)
+    this.metrics.connects++
     if (grace) {
       clearTimeout(grace.timer)
       this.offlineGrace.delete(deviceId)
@@ -332,8 +335,6 @@ export class Hub {
       for (const resolve of grace.waiters) { try { resolve(true) } catch { /* ignore */ } }
       grace.waiters.clear()
     }
-    this.links.set(deviceId, link)
-    this.metrics.connects++
     if (old && old !== link) { this.metrics.replacedLinks++; old.close(CLOSE.replaced, 'replaced by a newer connection') }
     this.presence.set(deviceId, { state: 'online' })
     this.offlineSince.delete(deviceId)
@@ -375,6 +376,11 @@ export class Hub {
       grace.waiters.clear()
     }
     if (this.isOnline(deviceId)) return
+    const reconTimer = this.connectReconcileTimers.get(deviceId)
+    if (reconTimer) {
+      clearTimeout(reconTimer)
+      this.connectReconcileTimers.delete(deviceId)
+    }
     this.presence.set(deviceId, { state: 'offline' })
     this.offlineSince.set(deviceId, since)
     this.savePresence(deviceId, 'offline', since)
@@ -481,6 +487,8 @@ export class Hub {
     }
     const l = this.links.get(deviceId)
     if (l) {
+      // Mark revoked before notifying so an immediate client-initiated close skips offlineGrace.
+      l.markRevoked()
       l.notify('node.auth.revoked', { reason })
       // give the notification a moment to flush, then close
       setTimeout(() => l.close(CLOSE.revoked, 'token revoked'), 50).unref()

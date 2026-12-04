@@ -272,6 +272,16 @@ export function spawnSupervisedProcess(opts: SupervisedLaunchOptions): Supervise
     if (!pgidSettled) { pgidSettled = true; resolvePgid(v) }
   }
 
+  let exited = false
+  let exitPromise: Promise<void> | undefined
+  let resolveExit: (() => void) | undefined
+  const markExited = (): void => {
+    if (exited) return
+    exited = true
+    settlePgid(null)
+    resolveExit?.()
+  }
+
   if (useSupervisor) {
     const spec = buildSupervisedPosixLaunch(opts)
     const reportPgid = opts.reportPgid !== false
@@ -290,8 +300,8 @@ export function spawnSupervisedProcess(opts: SupervisedLaunchOptions): Supervise
     } else {
       settlePgid(child.pid ?? null)
     }
-    child.once('exit', () => settlePgid(null))
-    child.once('error', () => settlePgid(null))
+    child.once('exit', markExited)
+    child.once('error', markExited)
   } else {
     const cleanEnv: NodeJS.ProcessEnv = { ...opts.env }
     delete cleanEnv['ELECTRON_RUN_AS_NODE']
@@ -302,29 +312,29 @@ export function spawnSupervisedProcess(opts: SupervisedLaunchOptions): Supervise
       windowsHide: true,
     })
     settlePgid(child.pid ?? null)
+    child.once('exit', markExited)
+    child.once('error', markExited)
   }
 
-  let exitPromise: Promise<void> | undefined
   const waitExit = (): Promise<void> => {
-    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+    if (exited || child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
     if (!exitPromise) {
       exitPromise = new Promise<void>((resolve) => {
-        child.once('exit', () => resolve())
-        child.once('error', () => resolve())
+        resolveExit = resolve
       })
     }
     return exitPromise
   }
 
   const reapNow = (): void => {
-    if (child.exitCode !== null || child.signalCode !== null) return
+    if (exited || child.exitCode !== null || child.signalCode !== null) return
     try {
       child.kill(useSupervisor ? PROVIDER_SUPERVISOR_REAP_NOW_SIGNAL : 'SIGKILL')
     } catch { /* already gone */ }
   }
 
   const stop = async (stopOpts: { immediate?: boolean } = {}): Promise<void> => {
-    if (child.exitCode !== null || child.signalCode !== null) return
+    if (exited || child.exitCode !== null || child.signalCode !== null) return
     const wait = waitExit()
     try { child.stdin?.end() } catch { /* ignore */ }
     if (stopOpts.immediate) {

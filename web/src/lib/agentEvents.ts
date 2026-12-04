@@ -353,6 +353,14 @@ class FlatFolder {
     return this.index.get(`${k}:${id}`)
   }
 
+  /** O(1) lookup for a tool node in this lane by its call id (used by TranscriptFolder to avoid O(N) parent scans). */
+  getTool(callId: string): ToolNode | undefined {
+    const idx = this.index.get(`tool:${callId}`)
+    if (idx === undefined) return undefined
+    const n = this.nodes[idx]
+    return n && n.k === 'tool' ? n : undefined
+  }
+
   private endThoughts(at: number): void {
     if (this.activeThoughts.size === 0) return
     for (const idx of this.activeThoughts) {
@@ -798,8 +806,78 @@ class FlatFolder {
 
 interface LaneEntry {
   path: string[]
-  folder: FlatFolder
+  key: string
+  folder: FlatFolder | null
   firstAt?: number
+}
+
+interface OrderedTask {
+  order: number
+  task: TaskInfo
+}
+
+interface CachedAgentGroup {
+  innerSnap: Transcript
+  parent: ToolNode | undefined
+  task: TaskInfo | undefined
+  rootRunning: boolean
+  dependsOnRootRunning: boolean
+  childGroups: readonly AgentGroupNode[]
+  node: AgentGroupNode
+}
+
+const EMPTY_AGENT_GROUPS: readonly AgentGroupNode[] = Object.freeze([])
+
+function sameAgentGroups(a: readonly AgentGroupNode[], b: readonly AgentGroupNode[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+function mergeAgentGroupsIntoNodes(baseNodes: readonly TNode[], groups: readonly AgentGroupNode[]): TNode[] {
+  if (groups.length === 0) return baseNodes.slice()
+  let byParent: Map<string, AgentGroupNode[]> | undefined
+  let unparented: AgentGroupNode[] | undefined
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i]!
+    if (g.parentCallId) {
+      byParent ??= new Map()
+      const arr = byParent.get(g.parentCallId)
+      if (arr) arr.push(g)
+      else byParent.set(g.parentCallId, [g])
+    } else {
+      unparented ??= []
+      unparented.push(g)
+    }
+  }
+  const out: TNode[] = []
+  if (byParent) {
+    for (let i = 0; i < baseNodes.length; i++) {
+      const n = baseNodes[i]!
+      out.push(n)
+      if (n.k === 'tool') {
+        const attached = byParent.get(n.id)
+        if (attached) {
+          for (let j = 0; j < attached.length; j++) out.push(attached[j]!)
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < baseNodes.length; i++) out.push(baseNodes[i]!)
+  }
+  if (unparented) {
+    for (let i = 0; i < unparented.length; i++) {
+      const g = unparented[i]!
+      let at = -1
+      for (let j = 0; j < out.length; j++) {
+        const node = out[j]!
+        if ('at' in node && node.at > g.at) { at = j; break }
+      }
+      out.splice(at < 0 ? out.length : at, 0, g)
+    }
+  }
+  return out
 }
 
 export class TranscriptFolder {
@@ -808,12 +886,25 @@ export class TranscriptFolder {
   private readonly tasks = new Map<string, TaskInfo>()
   private hasAgents = false
   private cached: Transcript | null = EMPTY_TRANSCRIPT
+  private tasksDirty = true
+  private topologyDirty = true
+  private cachedBgTasks: BackgroundTaskSummary[] = []
+  private cachedHasPersistentMonitor = false
+  private taskByToolCallId = new Map<string, OrderedTask>()
+  private taskByChildSession = new Map<string, OrderedTask>()
+  private taskById = new Map<string, OrderedTask>()
+  private cachedTopLevel: LaneEntry[] = []
+  private cachedChildren = new Map<string, LaneEntry[]>()
+  private readonly groupCache = new Map<string, CachedAgentGroup>()
 
   push(ev: AgentEvent): void {
     this.cached = null
     if (ev.t === 'session.state' && ev.state === 'archived') {
       for (const [id, t] of this.tasks) {
-        if (!t.ended) this.tasks.set(id, { ...t, ended: 'stopped' })
+        if (!t.ended) {
+          this.tasks.set(id, { ...t, ended: 'stopped' })
+          this.tasksDirty = true
+        }
       }
     }
     const path = ev.agentPath
@@ -825,8 +916,9 @@ export class TranscriptFolder {
         const parentPath = rawPath
           ? (ev.childSessionId && rawPath[rawPath.length - 1] === ev.childSessionId ? rawPath.slice(0, -1) : rawPath)
           : undefined
+        const prev = this.tasks.get(ev.taskId)
         this.tasks.set(ev.taskId, {
-          ...this.tasks.get(ev.taskId),
+          ...prev,
           taskId: ev.taskId,
           ...(ev.taskType ? { taskType: ev.taskType } : {}),
           ...(ev.nativeType ? { nativeType: ev.nativeType } : {}),
@@ -842,6 +934,8 @@ export class TranscriptFolder {
           ...(ev.toolCallId ? { toolCallId: ev.toolCallId } : {}),
           ...(ev.childSessionId ? { childSessionId: ev.childSessionId } : {}),
         })
+        this.tasksDirty = true
+        if (ev.childSessionId || prev?.childSessionId) this.topologyDirty = true
         return
       }
       if (ev.t === 'task.update') {
@@ -862,11 +956,13 @@ export class TranscriptFolder {
           ...(term ? { ended: term } : {}),
           ...(ev.description ? { description: ev.description } : {}),
         })
+        this.tasksDirty = true
         return
       }
       if (ev.t === 'task.end') {
         const c = this.tasks.get(ev.taskId) ?? { taskId: ev.taskId }
         this.tasks.set(ev.taskId, { ...c, ended: ev.status, ...(ev.summary ? { summary: ev.summary } : {}) })
+        this.tasksDirty = true
         return
       }
       if (ev.t === 'agent.link') return
@@ -878,10 +974,14 @@ export class TranscriptFolder {
         if (!LANE_TYPES.has(ev.t)) return
         const k = laneKey(path)
         let l = this.lanes.get(k)
-        if (!l) { l = { path: [...path], folder: new FlatFolder(), firstAt: ev.at }; this.lanes.set(k, l) }
+        if (!l) {
+          l = { path: [...path], key: k, folder: new FlatFolder(), firstAt: ev.at }
+          this.lanes.set(k, l)
+          this.topologyDirty = true
+        }
         const { agentPath: _a, ...rest } = ev
         void _a
-        l.folder.push(rest as AgentEvent)
+        l.folder!.push(rest as AgentEvent)
         return
       }
     }
@@ -892,6 +992,194 @@ export class TranscriptFolder {
     for (let i = 0; i < events.length; i++) this.push(events[i]!)
   }
 
+  private refreshTaskIndexes(): void {
+    if (!this.tasksDirty) return
+    this.tasksDirty = false
+    const bg: BackgroundTaskSummary[] = []
+    let hasPersistent = false
+    const byTool = new Map<string, OrderedTask>()
+    const byChild = new Map<string, OrderedTask>()
+    const byId = new Map<string, OrderedTask>()
+    let order = 0
+    for (const task of this.tasks.values()) {
+      if (isActiveBackgroundTask(task)) {
+        const summary = toBackgroundTaskSummary(task)
+        bg.push(summary)
+        if (summary.persistent === true) hasPersistent = true
+      }
+      if (task.taskType === undefined || task.taskType === 'agent') {
+        const rec: OrderedTask = { order: order++, task }
+        if (task.toolCallId && !byTool.has(task.toolCallId)) byTool.set(task.toolCallId, rec)
+        if (task.childSessionId && !byChild.has(task.childSessionId)) byChild.set(task.childSessionId, rec)
+        if (!byId.has(task.taskId)) byId.set(task.taskId, rec)
+      }
+    }
+    bg.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
+    this.cachedBgTasks = bg
+    this.cachedHasPersistentMonitor = hasPersistent
+    this.taskByToolCallId = byTool
+    this.taskByChildSession = byChild
+    this.taskById = byId
+  }
+
+  private refreshLaneTopology(): void {
+    if (!this.topologyDirty) return
+    this.topologyDirty = false
+    const lanesList: LaneEntry[] = [...this.lanes.values()]
+    const seenLeaf = new Set<string>()
+    for (let i = 0; i < lanesList.length; i++) {
+      const p = lanesList[i]!.path
+      seenLeaf.add(p[p.length - 1]!)
+    }
+    for (const task of this.tasks.values()) {
+      if ((task.taskType === undefined || task.taskType === 'agent') && task.childSessionId && !seenLeaf.has(task.childSessionId)) {
+        const path = [...(task.parentPath ?? []), task.childSessionId]
+        seenLeaf.add(task.childSessionId)
+        lanesList.push({ path, key: laneKey(path), folder: null, firstAt: task.at })
+      }
+    }
+    const byKey = new Map<string, LaneEntry>()
+    for (let i = 0; i < lanesList.length; i++) byKey.set(lanesList[i]!.key, lanesList[i]!)
+    const children = new Map<string, LaneEntry[]>()
+    const topLevel: LaneEntry[] = []
+    for (let i = 0; i < lanesList.length; i++) {
+      const l = lanesList[i]!
+      if (l.path.length > 1) {
+        const pk = laneKey(l.path.slice(0, -1))
+        if (byKey.has(pk)) {
+          const arr = children.get(pk)
+          if (arr) arr.push(l); else children.set(pk, [l])
+          continue
+        }
+      }
+      topLevel.push(l)
+    }
+    this.cachedTopLevel = topLevel
+    this.cachedChildren = children
+  }
+
+  private taskFor(path: readonly string[], parentCallId: string): TaskInfo | undefined {
+    const leaf = path[path.length - 1]
+    const a = this.taskByToolCallId.get(parentCallId)
+    const b = leaf !== undefined ? this.taskByChildSession.get(leaf) : undefined
+    const c = leaf !== undefined ? this.taskById.get(leaf) : undefined
+    let best = a
+    if (b && (!best || b.order < best.order)) best = b
+    if (c && (!best || c.order < best.order)) best = c
+    return best?.task
+  }
+
+  private buildAgentGroup(l: LaneEntry, parentFolder: FlatFolder | null, rootRunning: boolean): AgentGroupNode {
+    const inner = l.folder ? l.folder.snapshot() : EMPTY_TRANSCRIPT
+    const pcid = parentCallIdOf(l.path)
+    const task0 = this.taskFor(l.path, pcid)
+    let parent = parentFolder?.getTool(pcid)
+    let parentId = parent ? pcid : undefined
+    if (!parent && task0?.toolCallId) {
+      const alt = parentFolder?.getTool(task0.toolCallId)
+      if (alt) {
+        parent = alt
+        parentId = task0.toolCallId
+      }
+    }
+    const childLanes = this.cachedChildren.get(l.key)
+    let childGroups: readonly AgentGroupNode[] = EMPTY_AGENT_GROUPS
+    if (childLanes && childLanes.length > 0) {
+      const builtChildren: AgentGroupNode[] = new Array(childLanes.length)
+      for (let i = 0; i < childLanes.length; i++) {
+        builtChildren[i] = this.buildAgentGroup(childLanes[i]!, l.folder, rootRunning)
+      }
+      childGroups = builtChildren
+    }
+
+    const hit = this.groupCache.get(l.key)
+    if (
+      hit !== undefined
+      && hit.innerSnap === inner
+      && hit.parent === parent
+      && hit.task === task0
+      && (!hit.dependsOnRootRunning || hit.rootRunning === rootRunning)
+      && sameAgentGroups(hit.childGroups, childGroups)
+    ) {
+      return hit.node
+    }
+
+    let nodes = childGroups.length > 0
+      ? mergeAgentGroupsIntoNodes(inner.nodes, childGroups)
+      : inner.nodes.slice()
+
+    let toolCount = 0
+    let anyRunning = false
+    let lastTool: ToolNode | undefined
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i]!
+      if (n.k === 'tool') {
+        toolCount++
+        lastTool = n
+        if (n.status === 'running') anyRunning = true
+      }
+    }
+
+    let status: AgentGroupNode['status']
+    let dependsOnRootRunning = false
+    if (task0?.ended) status = task0.ended === 'completed' ? 'done' : task0.ended
+    else if (task0?.background) status = 'running'
+    else if (parent && parent.status !== 'running') status = parent.status === 'done' ? 'done' : parent.status
+    else {
+      dependsOnRootRunning = true
+      status = anyRunning || rootRunning ? 'running' : 'done'
+      if (status === 'running' && !rootRunning && !anyRunning && !parent && !task0?.background) status = 'done'
+    }
+
+    if (status !== 'running') {
+      let needsClose = false
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i]!
+        if ((n.k === 'assistant' && n.streaming) || (n.k === 'thought' && n.streaming) || (n.k === 'tool' && n.status === 'running')) {
+          needsClose = true; break
+        }
+      }
+      if (needsClose) {
+        nodes = nodes.map((n) => {
+          if (n.k === 'assistant' && n.streaming) return { ...n, streaming: false }
+          if (n.k === 'thought' && n.streaming) return { ...n, streaming: false, endAt: inner.lastAt }
+          if (n.k === 'tool' && n.status === 'running') return { ...n, status: status === 'done' ? 'done' : 'stopped', endAt: inner.lastAt }
+          return n
+        })
+      }
+    }
+
+    const at = l.firstAt ?? task0?.at ?? 0
+    const group: AgentGroupNode = {
+      k: 'agent',
+      id: `agent:${l.key}`,
+      path: l.path,
+      name: nameOfAgent(l.path, parent, task0),
+      status,
+      at,
+      ...(status !== 'running' ? { endAt: inner.lastAt } : {}),
+      ...(parentId ? { parentCallId: parentId } : {}),
+      nodes,
+      toolCount,
+      ...(lastTool ? { lastTool: lastTool.title ? `${lastTool.name} ${lastTool.title}`.slice(0, 120) : lastTool.name } : {}),
+      ...(task0?.summary ? { summary: task0.summary } : {}),
+      ...(task0?.model ? { model: task0.model } : {}),
+      ...(task0?.effort ? { effort: task0.effort } : {}),
+      ...(task0?.cwd ? { cwd: task0.cwd } : {}),
+    }
+
+    this.groupCache.set(l.key, {
+      innerSnap: inner,
+      parent,
+      task: task0,
+      rootRunning,
+      dependsOnRootRunning,
+      childGroups,
+      node: group,
+    })
+    return group
+  }
+
   snapshot(): Transcript {
     if (this.cached !== null) return this.cached
     const rootSnap = this.root.snapshot()
@@ -900,15 +1188,13 @@ export class TranscriptFolder {
       return rootSnap
     }
 
-    const backgroundTasks: BackgroundTaskSummary[] = []
-    for (const task of this.tasks.values()) {
-      if (isActiveBackgroundTask(task)) backgroundTasks.push(toBackgroundTaskSummary(task))
-    }
-    backgroundTasks.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))
-    const hasPersistentMonitor = backgroundTasks.some((b) => b.persistent === true)
+    this.refreshTaskIndexes()
+    this.refreshLaneTopology()
+
+    const backgroundTasks = this.cachedBgTasks
     const effectiveWorkingMode: WorkingMode | undefined =
       rootSnap.state === 'idle'
-        ? (hasPersistentMonitor ? 'monitoring' : undefined)
+        ? (this.cachedHasPersistentMonitor ? 'monitoring' : undefined)
         : (rootSnap.workingMode === 'monitoring' ? 'monitoring' : undefined)
 
     const attachBg = (snap: Transcript): Transcript => {
@@ -920,112 +1206,18 @@ export class TranscriptFolder {
       return next
     }
 
-    const rootRunning = rootSnap.state !== 'idle'
-    const isAgentTask = (t: TaskInfo): boolean => t.taskType === undefined || t.taskType === 'agent'
-    const taskFor = (path: string[], parentCallId: string): TaskInfo | undefined => {
-      const leaf = path[path.length - 1]
-      for (const t of this.tasks.values()) {
-        if (!isAgentTask(t)) continue
-        if ((t.toolCallId && t.toolCallId === parentCallId) || t.childSessionId === leaf || t.taskId === leaf) return t
-      }
-      return undefined
-    }
-
-    const lanesList: Array<{ path: string[]; folder: FlatFolder | null; firstAt?: number }> = [...this.lanes.values()]
-    for (const task of this.tasks.values()) {
-      if (isAgentTask(task) && task.childSessionId && !lanesList.some((l) => l.path[l.path.length - 1] === task.childSessionId)) {
-        lanesList.push({ path: [...(task.parentPath ?? []), task.childSessionId], folder: null, firstAt: task.at })
-      }
-    }
-    if (lanesList.length === 0) {
+    if (this.cachedTopLevel.length === 0) {
       this.cached = attachBg(rootSnap)
       return this.cached
     }
 
-    const byKey = new Map(lanesList.map((l) => [laneKey(l.path), l]))
-    const children = new Map<string, typeof lanesList>()
-    const topLevel: typeof lanesList = []
-    for (const l of lanesList) {
-      const pk = laneKey(l.path.slice(0, -1))
-      if (l.path.length > 1 && byKey.has(pk)) {
-        const arr = children.get(pk)
-        if (arr) arr.push(l); else children.set(pk, [l])
-      } else {
-        topLevel.push(l)
-      }
+    const rootRunning = rootSnap.state !== 'idle'
+    const builtTop: AgentGroupNode[] = new Array(this.cachedTopLevel.length)
+    for (let i = 0; i < this.cachedTopLevel.length; i++) {
+      builtTop[i] = this.buildAgentGroup(this.cachedTopLevel[i]!, this.root, rootRunning)
     }
 
-    const insert = (nodes: TNode[], g: AgentGroupNode): void => {
-      let idx = g.parentCallId ? nodes.findIndex((n) => n.k === 'tool' && n.id === g.parentCallId) : -1
-      if (idx >= 0) {
-        idx++
-        while (idx < nodes.length && nodes[idx]!.k === 'agent' && (nodes[idx] as AgentGroupNode).parentCallId === g.parentCallId) idx++
-        nodes.splice(idx, 0, g)
-        return
-      }
-      const at = nodes.findIndex((n) => 'at' in n && n.at > g.at)
-      nodes.splice(at < 0 ? nodes.length : at, 0, g)
-    }
-
-    const build = (l: { path: string[]; folder: FlatFolder | null; firstAt?: number }, container: TNode[]): AgentGroupNode => {
-      const inner = l.folder ? l.folder.snapshot() : EMPTY_TRANSCRIPT
-      const pcid = parentCallIdOf(l.path)
-      const task0 = taskFor(l.path, pcid)
-      const parentId = container.some((n) => n.k === 'tool' && n.id === pcid)
-        ? pcid
-        : task0?.toolCallId && container.some((n) => n.k === 'tool' && n.id === task0.toolCallId)
-          ? task0.toolCallId
-          : undefined
-      const parent = parentId ? (container.find((n) => n.k === 'tool' && n.id === parentId) as ToolNode | undefined) : undefined
-      let nodes = inner.nodes.slice()
-      for (const c of children.get(laneKey(l.path)) ?? []) insert(nodes, build(c, nodes))
-      const tools = nodes.filter((n): n is ToolNode => n.k === 'tool')
-      const anyRunning = tools.some((n) => n.status === 'running')
-      let status: AgentGroupNode['status']
-      if (task0?.ended) status = task0.ended === 'completed' ? 'done' : task0.ended
-      else if (task0?.background) status = 'running'
-      else if (parent && parent.status !== 'running') status = parent.status === 'done' ? 'done' : parent.status
-      else status = anyRunning || rootRunning ? 'running' : 'done'
-      if (status === 'running' && !rootRunning && !anyRunning && !parent && !task0?.background) status = 'done'
-      if (status !== 'running') {
-        let needsClose = false
-        for (const n of nodes) {
-          if ((n.k === 'assistant' && n.streaming) || (n.k === 'thought' && n.streaming) || (n.k === 'tool' && n.status === 'running')) {
-            needsClose = true; break
-          }
-        }
-        if (needsClose) {
-          nodes = nodes.map((n) => {
-            if (n.k === 'assistant' && n.streaming) return { ...n, streaming: false }
-            if (n.k === 'thought' && n.streaming) return { ...n, streaming: false, endAt: inner.lastAt }
-            if (n.k === 'tool' && n.status === 'running') return { ...n, status: status === 'done' ? 'done' : 'stopped', endAt: inner.lastAt }
-            return n
-          })
-        }
-      }
-      const last = tools[tools.length - 1]
-      const at = l.firstAt ?? task0?.at ?? 0
-      return {
-        k: 'agent',
-        id: `agent:${laneKey(l.path)}`,
-        path: l.path,
-        name: nameOfAgent(l.path, parent, task0),
-        status,
-        at,
-        ...(status !== 'running' ? { endAt: inner.lastAt } : {}),
-        ...(parentId ? { parentCallId: parentId } : {}),
-        nodes,
-        toolCount: tools.length,
-        ...(last ? { lastTool: last.title ? `${last.name} ${last.title}`.slice(0, 120) : last.name } : {}),
-        ...(task0?.summary ? { summary: task0.summary } : {}),
-        ...(task0?.model ? { model: task0.model } : {}),
-        ...(task0?.effort ? { effort: task0.effort } : {}),
-        ...(task0?.cwd ? { cwd: task0.cwd } : {}),
-      }
-    }
-
-    const mergedNodes = rootSnap.nodes.slice()
-    for (const l of topLevel) insert(mergedNodes, build(l, mergedNodes))
+    const mergedNodes = mergeAgentGroupsIntoNodes(rootSnap.nodes, builtTop)
     this.cached = attachBg({ ...rootSnap, nodes: mergedNodes })
     return this.cached
   }
@@ -1094,7 +1286,14 @@ export function toolArgsView(input: unknown, partial = false): ToolArgsView {
   return { partial }
 }
 
-export const toolArgsOf = (n: ToolNode): ToolArgsView => toolArgsView(n.input, n.inputPartial)
+const toolArgsCache = new WeakMap<ToolNode, { input: unknown; partial: boolean | undefined; view: ToolArgsView }>()
+export const toolArgsOf = (n: ToolNode): ToolArgsView => {
+  const hit = toolArgsCache.get(n)
+  if (hit && hit.input === n.input && hit.partial === n.inputPartial) return hit.view
+  const view = toolArgsView(n.input, n.inputPartial)
+  toolArgsCache.set(n, { input: n.input, partial: n.inputPartial, view })
+  return view
+}
 
 /**
  * Best-effort top-level string field extractor for incomplete or truncated JSON objects
@@ -1237,20 +1436,61 @@ export function estimateTokens(nodes: TNode[]): number {
   return Math.round(chars / 3.5)
 }
 
-/** What this tool call IS (category, target, intent label). Pure; derived from name + args, never from display text. */
+const toolSemanticCache = new WeakMap<
+  ToolNode,
+  { name: string; input: unknown; kind: ToolKind; server: string | undefined; locations: ToolNode['locations']; out: ToolSemantic }
+>()
+
+/** What this tool call IS (category, target, intent label). Pure; WeakMap-cached on COW ToolNode references. */
 export function toolSemantic(n: ToolNode): ToolSemantic {
-  return classifyTool(n.name, n.input, { hintKind: n.kind, server: n.server }, n.locations)
+  const hit = toolSemanticCache.get(n)
+  if (
+    hit
+    && hit.name === n.name
+    && hit.input === n.input
+    && hit.kind === n.kind
+    && hit.server === n.server
+    && hit.locations === n.locations
+  ) {
+    return hit.out
+  }
+  const out = classifyTool(n.name, n.input, { hintKind: n.kind, server: n.server }, n.locations)
+  toolSemanticCache.set(n, { name: n.name, input: n.input, kind: n.kind, server: n.server, locations: n.locations, out })
+  return out
 }
 
-/** Diff for the row: the runtime's own when it sent one, else derived from the call's arguments (Claude Edit/MultiEdit/Write/DSH/Codex patch). */
+const toolDiffsCache = new WeakMap<
+  ToolNode,
+  { name: string; input: unknown; inputPartial: boolean | undefined; diff: DiffFile[] | undefined; out: DiffFile[] }
+>()
+
+/** Diff for the row: the runtime's own when it sent one, else derived from the call's arguments (WeakMap-cached). */
 export function toolDiffs(n: ToolNode): DiffFile[] {
   if (n.diff?.length) return n.diff
   if (n.inputPartial) return []
-  return deriveDiffs(n.name, n.input)
+  const hit = toolDiffsCache.get(n)
+  if (hit && hit.name === n.name && hit.input === n.input && hit.inputPartial === n.inputPartial && hit.diff === n.diff) {
+    return hit.out
+  }
+  const out = deriveDiffs(n.name, n.input)
+  toolDiffsCache.set(n, { name: n.name, input: n.input, inputPartial: n.inputPartial, diff: n.diff, out })
+  return out
 }
 
+const toolTodosCache = new WeakMap<
+  ToolNode,
+  { name: string; input: unknown; inputPartial: boolean | undefined; out: DerivedTodo[] }
+>()
+
 export function toolTodos(n: ToolNode): DerivedTodo[] {
-  return n.inputPartial ? [] : deriveTodos(n.name, n.input)
+  if (n.inputPartial) return []
+  const hit = toolTodosCache.get(n)
+  if (hit && hit.name === n.name && hit.input === n.input && hit.inputPartial === n.inputPartial) {
+    return hit.out
+  }
+  const out = deriveTodos(n.name, n.input)
+  toolTodosCache.set(n, { name: n.name, input: n.input, inputPartial: n.inputPartial, out })
+  return out
 }
 
 export interface DockedTodoList {

@@ -22,7 +22,27 @@ import { DocPath,type CommitResult } from './types.ts'
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
 const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const MAX_OBSERVE_ATTEMPTS = 5
-interface Accepted {revision:number;hash:string;session:string}
+const FS_CONCURRENCY = 16
+const statStamp=(st:{ino:bigint;size:bigint;mtimeNs:bigint;ctimeNs:bigint}):string=>`${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+/** Guard against coarse-granularity filesystems (1ms/1s mtime) for racily clean rapid edits. */
+const isStampTrustworthy=(st:{mtimeNs:bigint},nowMs:number):boolean=>{
+  if(st.mtimeNs%1_000_000n!==0n)return true
+  return nowMs-Number(st.mtimeNs/1_000_000n)>=1_500
+}
+async function runPool<T>(items:readonly T[],concurrency:number,fn:(item:T)=>Promise<void>):Promise<void>{
+  if(items.length===0)return
+  if(items.length===1||concurrency<=1){for(const item of items)await fn(item);return}
+  let idx=0
+  const workers=Math.min(concurrency,items.length)
+  await Promise.all(Array.from({length:workers},async()=>{
+    while(true){
+      const cur=idx++
+      if(cur>=items.length)return
+      await fn(items[cur]!)
+    }
+  }))
+}
+interface Accepted {revision:number;hash:string;session:string;stamp?:string}
 interface Claim {sessionId:string;bodyHash:string}
 interface Issue {path:string;code:string;issues?:unknown;message?:string}
 export type ObserveCommitResult = CommitResult & { merged?: boolean; mergedBody?: string }
@@ -43,6 +63,9 @@ export class MarkdownVault {
   private accepted=new Map<string,Accepted>()
   private claims=new Map<string,Claim>()
   private issues=new Map<string,Issue>()
+  private stateDirty=false
+  private knownDbFolders=new Set<string>()
+  private foldersLoaded=false
   private timer:ReturnType<typeof setInterval>|undefined
   private job:Promise<void>=Promise.resolve()
   private scanQueued=false
@@ -62,33 +85,100 @@ export class MarkdownVault {
   /** Awaited after native/observer/disk-scan writes commit, before returning observation results. */
   onAfterObserve:((paths:string[])=>Promise<void>|void)|undefined
   constructor(db:Db,root:string,log:Log,store:SessionStore,tokenize?: (s:string)=>string,assetStore?:DocAssetStore) {this.root=resolve(root);this.db=db;this.log=log;this.store=store;this.tokenize=tokenize;this.assetStore=assetStore}
+  private setAccepted(path:string,next:Accepted):void{
+    const prev=this.accepted.get(path)
+    if(prev&&prev.revision===next.revision&&prev.hash===next.hash&&prev.session===next.session&&prev.stamp===next.stamp)return
+    this.accepted.set(path,next)
+    this.stateDirty=true
+  }
+  private deleteAccepted(path:string):void{
+    if(this.accepted.delete(path))this.stateDirty=true
+  }
+  private setIssue(path:string,next:Issue):void{
+    const prev=this.issues.get(path)
+    if(prev&&prev.code===next.code&&prev.message===next.message&&prev.issues===next.issues)return
+    this.issues.set(path,next)
+    this.stateDirty=true
+  }
+  private deleteIssue(path:string):void{
+    if(this.issues.delete(path))this.stateDirty=true
+  }
   async start():Promise<void>{
     if(this.root===dirname(this.root))throw new Error('AA_VAULT must not be a filesystem root')
     await mkdir(this.root,{recursive:true,mode:0o700})
     if((await lstat(this.root)).isSymbolicLink())throw new Error('AA_VAULT must not be a symlink')
     this.root=await realpath(this.root)
-    await this.loadState()
+    const stateExisted=await this.loadState()
     await this.syncFromDb()
     await this.syncAssetsFromDb()
-    await this.mirrorFolders(await listFolders(this.db))
+    const folders=await listFolders(this.db)
+    this.knownDbFolders=new Set(folders)
+    this.foldersLoaded=true
+    await this.mirrorFolders(folders)
     this.off=registerDocMirror(this.db,paths=>this.syncFromDb(paths))
-    this.offFolders=registerFolderMirror(this.db,(folders,removed)=>this.mirrorFolders(folders,removed))
+    this.offFolders=registerFolderMirror(this.db,(nextFolders,removed)=>this.mirrorFolders(nextFolders,removed))
     this.offAssets=registerAssetMirror(this.db,ev=>this.mirrorAsset(ev))
     await this.scan()
+    if(!stateExisted)await this.persist(true)
+    else await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2),new Set<string>([this.root]),true)
     this.timer=setInterval(()=>{if(this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
   }
   private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,vaultDiskPathOf(path))}
   private assetFile(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault asset path');return join(this.root,path)}
-  private async safeParents(file:string):Promise<void>{
+  private async safeParents(file:string,checkedDirs?:Set<string>,rootVerified=false):Promise<void>{
     const rel=relative(this.root,file);if(rel.startsWith('..'+sep)||rel==='..'||isAbsolute(rel))throw new ProtocolError('E_VALIDATION','vault path escapes root')
-    let p=this.root
-    for(const part of relative(this.root,dirname(file)).split(sep).filter(Boolean)){p=join(p,part);try{const s=await lstat(p);if(s.isSymbolicLink()||!s.isDirectory())throw new Error('E_VAULT_SYMLINK')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;await mkdir(p,{mode:0o770});await chmod(p,0o770)}}
-    if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
+    const parentDir=dirname(file)
+    if(!checkedDirs||!checkedDirs.has(parentDir)){
+      let p=this.root
+      for(const part of relative(this.root,parentDir).split(sep).filter(Boolean)){
+        p=join(p,part)
+        if(checkedDirs?.has(p))continue
+        try{
+          const s=await lstat(p)
+          if(s.isSymbolicLink()||!s.isDirectory())throw new Error('E_VAULT_SYMLINK')
+        }catch(e){
+          if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e
+          try{
+            await mkdir(p,{mode:0o770})
+            await chmod(p,0o770)
+          }catch(mkErr){
+            if((mkErr as NodeJS.ErrnoException).code!=='EEXIST')throw mkErr
+            const s2=await lstat(p)
+            if(s2.isSymbolicLink()||!s2.isDirectory())throw new Error('E_VAULT_SYMLINK')
+          }
+        }
+        checkedDirs?.add(p)
+      }
+      checkedDirs?.add(parentDir)
+    }
+    if(!rootVerified&&await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
     try{if((await lstat(file)).isSymbolicLink())throw new Error('E_VAULT_SYMLINK')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   }
-  private async read(file:string):Promise<string>{await this.safeParents(file);const f=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{const st=await f.stat();if(!st.isFile()||st.size>1000000)throw new Error('E_VAULT_FILE_SIZE');return UTF8_FATAL.decode(await f.readFile())}finally{await f.close()}}
+  private async readWithStamp(file:string,checkedDirs?:Set<string>,rootVerified=false):Promise<{text:string;stamp:string}>{
+    await this.safeParents(file,checkedDirs,rootVerified)
+    const f=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW)
+    try{
+      const st=await f.stat({bigint:true})
+      if(!st.isFile()||st.size>1_000_000n)throw new Error('E_VAULT_FILE_SIZE')
+      const text=UTF8_FATAL.decode(await f.readFile())
+      return {text,stamp:statStamp(st)}
+    }finally{await f.close()}
+  }
+  private async read(file:string,checkedDirs?:Set<string>,rootVerified=false):Promise<string>{
+    return (await this.readWithStamp(file,checkedDirs,rootVerified)).text
+  }
   private async readBytes(file:string):Promise<{data:Buffer;stamp:string}>{await this.safeParents(file);const f=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{const st=await f.stat();if(!st.isFile()||st.size<=0||st.size>DOC_ASSET_MAX_BYTES)throw new Error('E_VAULT_FILE_SIZE');const data=await f.readFile();return {data,stamp:`${st.mtimeMs}:${st.size}`}}finally{await f.close()}}
-  private async atomic(file:string,text:string):Promise<void>{await this.safeParents(file);const tmp=join(dirname(file),'.aa-'+randomUUID());try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660);await rename(tmp,file)}finally{await unlink(tmp).catch(()=>{})}}
+  private async atomic(file:string,text:string,checkedDirs?:Set<string>,rootVerified=false):Promise<string>{
+    await this.safeParents(file,checkedDirs,rootVerified)
+    const tmp=join(dirname(file),'.aa-'+randomUUID())
+    try{
+      await writeFile(tmp,text,{mode:0o660,flag:'wx'})
+      await chmod(tmp,0o660)
+      await rename(tmp,file)
+      const st=await lstat(file,{bigint:true})
+      return statStamp(st)
+    }finally{await unlink(tmp).catch(()=>{})}
+  }
   private async atomicBytes(file:string,data:Buffer):Promise<string>{await this.safeParents(file);const tmp=join(dirname(file),'.aa-'+randomUUID());try{await writeFile(tmp,data,{mode:0o660,flag:'wx'});await chmod(tmp,0o660);await rename(tmp,file);const st=await lstat(file);return `${st.mtimeMs}:${st.size}`}finally{await unlink(tmp).catch(()=>{})}}
   private async syncAssetsFromDb():Promise<void>{
     if(!this.assetStore||this.closing)return
@@ -150,8 +240,27 @@ export class MarkdownVault {
     }
     return null
   }
-  private async loadState():Promise<void>{try{const v=JSON.parse(await this.read(join(this.root,'.anywhereai-vault-state.json'))) as Record<string,Accepted>;for(const [p,a]of Object.entries(v))if(DocPath.safeParse(p).success&&Number.isInteger(a.revision)&&typeof a.hash==='string')this.accepted.set(p,a)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')this.log.warn({code:'E_VAULT_STATE'},'workspace state will be rebuilt')}}
-  private async persist():Promise<void>{await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2));await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2))}
+  private async loadState():Promise<boolean>{
+    try{
+      const v=JSON.parse(await this.read(join(this.root,'.anywhereai-vault-state.json'))) as Record<string,Accepted>
+      for(const [p,a]of Object.entries(v)){
+        if(DocPath.safeParse(p).success&&Number.isInteger(a.revision)&&typeof a.hash==='string'){
+          this.accepted.set(p,{revision:a.revision,hash:a.hash,session:a.session,...(typeof a.stamp==='string'?{stamp:a.stamp}:{})})
+        }
+      }
+      return true
+    }catch(e){
+      if((e as NodeJS.ErrnoException).code!=='ENOENT')this.log.warn({code:'E_VAULT_STATE'},'workspace state will be rebuilt')
+      return false
+    }
+  }
+  private async persist(force=false):Promise<void>{
+    if(!force&&!this.stateDirty)return
+    const checkedDirs=new Set<string>([this.root])
+    await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2),checkedDirs,true)
+    await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2),checkedDirs,true)
+    this.stateDirty=false
+  }
   syncFromDb(paths?:string[]):Promise<void>{
     if(this.closing)return Promise.resolve()
     // Only defer re-entrant syncs originating inside the currently running scanOnce()/observeOnce()
@@ -175,17 +284,25 @@ export class MarkdownVault {
     const row=(await this.db.query<{revision:number;body:string}>('SELECT revision, body FROM document_revisions WHERE path = $1 AND body_hash = $2 ORDER BY revision DESC LIMIT 1',[path,bodyHash.toLowerCase()])).rows[0]
     return row
   }
-  private async reconcileDiskAfterMergedCommit(file:string,originalWriteBody:string,committedBody:string):Promise<void>{
+  /** Reconciles disk file after a merged commit; returns the file stamp if disk now equals committedBody, else undefined. */
+  private async reconcileDiskAfterMergedCommit(file:string,originalWriteBody:string,committedBody:string):Promise<string|undefined>{
     let diskNow:string|undefined
-    try{diskNow=await this.read(file)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return}
-    if(diskNow===committedBody)return
+    let diskStamp:string|undefined
+    try{const r=await this.readWithStamp(file);diskNow=r.text;diskStamp=r.stamp}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return undefined}
+    if(diskNow===committedBody)return diskStamp
     let target=committedBody
     if(diskNow!==undefined&&diskNow!==originalWriteBody){
       const combined=merge3(originalWriteBody,diskNow,committedBody,{mergePureInsertions:true})
-      if(combined===null)return
+      if(combined===null)return undefined
       target=combined
     }
-    try{await this.atomic(file,target)}catch(e){this.log.warn({code:'E_VAULT_MERGE_DISK',error:e instanceof Error?e.message:String(e)},'merged vault commit could not rewrite disk file directly')}
+    try{
+      const newStamp=await this.atomic(file,target)
+      return target===committedBody?newStamp:undefined
+    }catch(e){
+      this.log.warn({code:'E_VAULT_MERGE_DISK',error:e instanceof Error?e.message:String(e)},'merged vault commit could not rewrite disk file directly')
+      return undefined
+    }
   }
   async readMirrored(path:string):Promise<{body:string|null;issue?:Issue}>{
     await this.job
@@ -202,13 +319,44 @@ export class MarkdownVault {
   }
   private async syncFromDbOnce(paths?:string[]):Promise<void>{
     if(this.closing)return
-    const docs=(await this.db.query<{path:string;revision:number;body:string;session:string}>(`SELECT path,revision,body,session FROM documents ${paths?'WHERE path=ANY($1::text[])':''}`,paths?[paths]:[])).rows
+    if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
+    const checkedDirs=new Set<string>([this.root])
+    const nowMs=Date.now()
+    const docs=(await this.db.query<{path:string;revision:number;body:string;body_hash:string;session:string}>(`SELECT path,revision,body,body_hash,session FROM documents ${paths?'WHERE path=ANY($1::text[])':''}`,paths?[paths]:[])).rows
     const found=new Set(docs.map(d=>d.path))
-    for(const d of docs){const file=this.file(d.path),old=this.accepted.get(d.path);let body:string|undefined;try{body=await this.read(file)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT'){this.issues.set(d.path,{path:d.path,code:'E_VAULT_PATH',message:'symlink or unsupported file'});continue}}
+    await runPool(docs,FS_CONCURRENCY,async(d)=>{
+      const file=this.file(d.path),old=this.accepted.get(d.path)
+      // Fast warm-start path: if DB matches accepted state and on-disk file has identical trustworthy stat stamp, skip reading the file.
+      if(old&&old.stamp&&old.revision===d.revision&&old.hash===d.body_hash&&!this.issues.has(d.path)){
+        try{
+          await this.safeParents(file,checkedDirs,true)
+          const st=await lstat(file,{bigint:true})
+          if(!st.isSymbolicLink()&&st.isFile()&&statStamp(st)===old.stamp&&isStampTrustworthy(st,nowMs)){
+            if(old.session!==d.session)this.setAccepted(d.path,{...old,session:d.session})
+            return
+          }
+        }catch{/* fall through to normal read/mirror */}
+      }
+      let body:string|undefined
+      let fileStamp:string|undefined
+      try{
+        const r=await this.readWithStamp(file,checkedDirs,true)
+        body=r.text
+        fileStamp=r.stamp
+      }catch(e){
+        if((e as NodeJS.ErrnoException).code!=='ENOENT'){
+          this.setIssue(d.path,{path:d.path,code:'E_VAULT_PATH',message:'symlink or unsupported file'})
+          return
+        }
+      }
       if(body!==undefined&&body!==d.body&&(!old||hash(body)!==old.hash)){
-        // If DB has not moved past the accepted baseline, the disk file merely holds a pending local edit waiting for scan()/observe() — not a remote conflict.
-        if(old&&old.revision===d.revision&&old.hash===hash(d.body))continue
-        // Local disk has unaccepted edits. Attempt a non-destructive 3-way merge against the last accepted DB
+        // If DB has NOT moved past `old`, this is simply a newer unaccepted local edit waiting for scan()/observe(),
+        // NOT a stale-base conflict. Preserve disk untouched without raising a false E_STALE_BASE.
+        if(old&&old.revision===d.revision&&old.hash===d.body_hash){
+          if(old.stamp!==undefined)this.setAccepted(d.path,{revision:old.revision,hash:old.hash,session:old.session})
+          return
+        }
+        // Local disk has unaccepted edits while DB advanced. Attempt a non-destructive 3-way merge against the last accepted DB
         // revision so DB-side writes (e.g. project_todo_add) are mirrored to disk while preserving local edits.
         // Never commit local edits to DB here — filesystem events never acquire human permissions.
         let mergedDisk:string|null=null
@@ -219,19 +367,32 @@ export class MarkdownVault {
           }
         }
         if(mergedDisk!==null){
-          if(mergedDisk!==body)await this.atomic(file,mergedDisk)
+          let mergedStamp=fileStamp
+          if(mergedDisk!==body)mergedStamp=await this.atomic(file,mergedDisk,checkedDirs,true)
           // Advance accepted to DB's revision/hash (not mergedDisk's hash) so any preserved local edit remains
           // pending for observe()/scan() validation and never silently acquires human permissions.
-          this.accepted.set(d.path,{revision:d.revision,hash:hash(d.body),session:d.session})
-          if(mergedDisk===d.body||this.issues.get(d.path)?.code==='E_STALE_BASE')this.issues.delete(d.path)
-          continue
+          const syncedStamp=mergedDisk===d.body?mergedStamp:undefined
+          this.setAccepted(d.path,{revision:d.revision,hash:d.body_hash,session:d.session,...(syncedStamp?{stamp:syncedStamp}:{})})
+          if(mergedDisk===d.body||this.issues.get(d.path)?.code==='E_STALE_BASE')this.deleteIssue(d.path)
+          return
         }
-        this.issues.set(d.path,{path:d.path,code:'E_STALE_BASE',message:'unaccepted local edit preserved; read current HTTP revision and resolve'});continue
+        this.setIssue(d.path,{path:d.path,code:'E_STALE_BASE',message:'unaccepted local edit preserved; read current HTTP revision and resolve'})
+        return
       }
-      if(body!==d.body)await this.atomic(file,d.body)
-      this.accepted.set(d.path,{revision:d.revision,hash:hash(d.body),session:d.session});this.issues.delete(d.path)
-    }
-    for(const path of paths??[...this.accepted.keys()])if(!found.has(path)&&this.accepted.has(path)){const old=this.accepted.get(path)!;let body:string|undefined;try{body=await this.read(this.file(path))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')continue}if(body!==undefined&&hash(body)!==old.hash){this.issues.set(path,{path,code:'E_STALE_BASE',message:'unaccepted edit preserved after remote deletion'});continue}await unlink(this.file(path)).catch(()=>{});this.accepted.delete(path);this.issues.delete(path)}
+      if(body!==d.body)fileStamp=await this.atomic(file,d.body,checkedDirs,true)
+      this.setAccepted(d.path,{revision:d.revision,hash:d.body_hash,session:d.session,...(fileStamp?{stamp:fileStamp}:{})})
+      this.deleteIssue(d.path)
+    })
+    const removedCandidates=(paths??[...this.accepted.keys()]).filter(path=>!found.has(path)&&this.accepted.has(path))
+    await runPool(removedCandidates,FS_CONCURRENCY,async(path)=>{
+      const old=this.accepted.get(path)!
+      let body:string|undefined
+      try{body=await this.read(this.file(path),checkedDirs,true)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return}
+      if(body!==undefined&&hash(body)!==old.hash){this.setIssue(path,{path,code:'E_STALE_BASE',message:'unaccepted edit preserved after remote deletion'});return}
+      await unlink(this.file(path)).catch(()=>{})
+      this.deleteAccepted(path)
+      this.deleteIssue(path)
+    })
     await this.persist()
   }
   observe(deviceId:string,input:unknown):Promise<{accepted:number;results:ObserveCommitResult[]}>{
@@ -256,8 +417,8 @@ export class MarkdownVault {
         }else if(this.issues.get(r.path)?.code==='E_STALE_BASE'){
           const d=await getDoc(this.db,r.path)
           if(d&&hash(r.body)===hash(d.body)){
-            this.accepted.set(r.path,{revision:d.revision,hash:hash(d.body),session:d.session})
-            this.issues.delete(r.path)
+            this.setAccepted(r.path,{revision:d.revision,hash:hash(d.body),session:d.session})
+            this.deleteIssue(r.path)
           }
         }
       }
@@ -266,7 +427,7 @@ export class MarkdownVault {
         // The native writer is a different OS user (e.g. anywhereai-chief) than core (anywhereai). chmod on a file owned by
         // the writer returns EPERM/EACCES even though core can read it (group 660). Do not reject a real native edit for that:
         // the observer has already granted group read and core validates the supplied body. Only unsafe paths are fatal.
-        if(code!=='ENOENT'&&code!=='EPERM'&&code!=='EACCES'){this.issues.set(w.path,{path:w.path,code:'E_VAULT_PATH'});this.log.warn({code:'E_VAULT_PATH_REJECT',path:w.path,errCode:code,message:(e as Error).message},'vault path rejected');throw new ProtocolError('E_FORBIDDEN','native document path is not a safe Vault file')}}
+        if(code!=='ENOENT'&&code!=='EPERM'&&code!=='EACCES'){this.setIssue(w.path,{path:w.path,code:'E_VAULT_PATH'});this.log.warn({code:'E_VAULT_PATH_REJECT',path:w.path,errCode:code,message:(e as Error).message},'vault path rejected');throw new ProtocolError('E_FORBIDDEN','native document path is not a safe Vault file')}}
         this.claims.set(w.path,{sessionId:s.id,bodyHash:hash(w.body)})
         const explicitBaseHash=(w.base_body_hash??(w.base_body!==undefined?hash(w.base_body):undefined))?.toLowerCase()
         let finalResult:ObserveCommitResult|undefined
@@ -355,15 +516,21 @@ export class MarkdownVault {
         results.push(result)
         if(result.ok){
           const rev=result.revisions.find(rr=>rr.path===w.path)?.revision??currentAtCommit?.revision??0
+          let diskStamp:string|undefined
           if(didMerge){
-            await this.reconcileDiskAfterMergedCommit(pendingFile,w.body,committedBody)
+            diskStamp=await this.reconcileDiskAfterMergedCommit(pendingFile,w.body,committedBody)
+          }else{
+            try{
+              const r=await this.readWithStamp(pendingFile)
+              if(r.text===committedBody)diskStamp=r.stamp
+            }catch{/* disk may have moved or be inaccessible */}
           }
-          this.accepted.set(w.path,{revision:rev,hash:hash(committedBody),session:'agent:'+deviceId})
-          this.issues.delete(w.path)
+          this.setAccepted(w.path,{revision:rev,hash:hash(committedBody),session:'agent:'+deviceId,...(diskStamp?{stamp:diskStamp}:{})})
+          this.deleteIssue(w.path)
           this.claims.delete(w.path)
         }else{
           this.log.warn({code:'E_VAULT_COMMIT_FAIL',path:w.path,commitCode:result.code,issues:result.issues},'vault observation commit failed')
-          this.issues.set(w.path,{path:w.path,code:result.code,issues:result.issues})
+          this.setIssue(w.path,{path:w.path,code:result.code,issues:result.issues})
         }
       }
       await this.persist()
@@ -386,77 +553,241 @@ export class MarkdownVault {
     })
   }
   scan():Promise<void>{const next=this.job.then(()=>this.scanOnce());this.job=next.catch(()=>{});return next}
-  private scanOnce():Promise<void>{if(this.closing)return Promise.resolve();return this.opContext.run(true,async()=>{this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>();const diskAssets=new Map<string,string>();const assetParents=new Set<string>();const seenSymlinks=new Set<string>();const readFailed=new Set<string>()
-    const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.')||ent.name.startsWith('~$'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){const relSym=relative(this.root,file).split(sep).join('/');seenSymlinks.add(relSym);this.issues.set(relSym,{path:relSym,code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory()){const relDir=relative(this.root,file).split(sep).join('/');if(isValidFolderPath(relDir))diskDirs.add(relDir);await walk(file)}else if(ent.isFile()&&(ent.name.endsWith('.md')||isHtmlDocPath(ent.name))){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'||ent.name==='_module.md'||isHtmlDocPath(ent.name)?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{readFailed.add(path);this.issues.set(path,{path,code:'E_VAULT_PATH'})}}else if(ent.isFile()&&this.assetStore&&isImageAssetPath(ent.name)){const rel=relative(this.root,file).split(sep).join('/');if(!DocPath.safeParse(rel).success||rel.startsWith('system/'))continue;diskAssets.set(rel,file);const parts=rel.split('/');for(let i=1;i<parts.length;i++)assetParents.add(parts.slice(0,i).join('/'))}}}
-    await walk(this.root)
-    if(this.assetStore&&diskAssets.size>0){
-      for(const [rel,file]of diskAssets){
-        try{
-          const st=await lstat(file)
-          if(st.isSymbolicLink()||!st.isFile()||st.size<=0||st.size>DOC_ASSET_MAX_BYTES)continue
-          const stamp=`${st.mtimeMs}:${st.size}`
-          if(this.assetStamps.get(rel)===stamp)continue
-          const {data,stamp:readStamp}=await this.readBytes(file)
-          await this.assetStore.save({path:rel,data,session:'vault-files',allowSealed:true,mirror:false})
-          this.assetStamps.set(rel,readStamp)
-        }catch(e){
-          this.log.warn({code:'E_VAULT_ASSET_SCAN',path:rel,error:e instanceof Error?e.message:String(e)},'failed to ingest vault image asset')
+  private scanOnce():Promise<void>{
+    if(this.closing)return Promise.resolve()
+    return this.opContext.run(true,async()=>{
+      this.inScan=true
+      try{
+        if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
+        const scanNow=Date.now()
+        const checkedDirs=new Set<string>([this.root])
+        const presentDocs=new Set<string>()
+        const changedFiles=new Map<string,{body:string;stamp:string}>()
+        const diskDirs=new Set<string>()
+        const diskAssets=new Map<string,string>()
+        const assetParents=new Set<string>()
+        const seenSymlinks=new Set<string>()
+        const readFailed=new Set<string>()
+
+        const walk=async(dir:string):Promise<void>=>{
+          const entries=await readdir(dir,{withFileTypes:true})
+          const subdirs:string[]=[]
+          const docTasks:{path:string;file:string}[]=[]
+          for(const ent of entries){
+            if(ent.name.startsWith('.')||ent.name.startsWith('~$'))continue
+            const file=join(dir,ent.name)
+            if(ent.isSymbolicLink()){
+              const relSym=relative(this.root,file).split(sep).join('/')
+              seenSymlinks.add(relSym)
+              this.setIssue(relSym,{path:relSym,code:'E_VAULT_SYMLINK'})
+              continue
+            }
+            if(ent.isDirectory()){
+              checkedDirs.add(file)
+              const relDir=relative(this.root,file).split(sep).join('/')
+              if(isValidFolderPath(relDir))diskDirs.add(relDir)
+              subdirs.push(file)
+            }else if(ent.isFile()&&(ent.name.endsWith('.md')||isHtmlDocPath(ent.name))){
+              const rel=relative(this.root,file).split(sep).join('/')
+              const path=ent.name==='AGENTS.md'||ent.name==='_module.md'||isHtmlDocPath(ent.name)?rel:rel.slice(0,-3)
+              if(!DocPath.safeParse(path).success)continue
+              presentDocs.add(path)
+              docTasks.push({path,file})
+            }else if(ent.isFile()&&this.assetStore&&isImageAssetPath(ent.name)){
+              const rel=relative(this.root,file).split(sep).join('/')
+              if(!DocPath.safeParse(rel).success||rel.startsWith('system/'))continue
+              diskAssets.set(rel,file)
+              const parts=rel.split('/')
+              for(let i=1;i<parts.length;i++)assetParents.add(parts.slice(0,i).join('/'))
+            }
+          }
+          await runPool(docTasks,FS_CONCURRENCY,async({path,file})=>{
+            const acc=this.accepted.get(path)
+            if(acc?.stamp&&!this.issues.has(path)){
+              try{
+                const st=await lstat(file,{bigint:true})
+                if(st.isSymbolicLink()||!st.isFile()){
+                  readFailed.add(path)
+                  this.setIssue(path,{path,code:'E_VAULT_PATH'})
+                  return
+                }
+                if(statStamp(st)===acc.stamp&&isStampTrustworthy(st,scanNow)){
+                  return
+                }
+              }catch{
+                readFailed.add(path)
+                this.setIssue(path,{path,code:'E_VAULT_PATH'})
+                return
+              }
+            }
+            try{
+              const {text,stamp}=await this.readWithStamp(file,checkedDirs,true)
+              if(acc&&acc.hash===hash(text)){
+                if(acc.stamp!==stamp)this.setAccepted(path,{...acc,stamp})
+                this.deleteIssue(path)
+                return
+              }
+              changedFiles.set(path,{body:text,stamp})
+            }catch{
+              readFailed.add(path)
+              this.setIssue(path,{path,code:'E_VAULT_PATH'})
+            }
+          })
+          await runPool(subdirs,FS_CONCURRENCY,async(sub)=>walk(sub))
+        }
+
+        await walk(this.root)
+
+        if(this.assetStore&&diskAssets.size>0){
+          for(const [rel,file]of diskAssets){
+            try{
+              const st=await lstat(file)
+              if(st.isSymbolicLink()||!st.isFile()||st.size<=0||st.size>DOC_ASSET_MAX_BYTES)continue
+              const stamp=`${st.mtimeMs}:${st.size}`
+              if(this.assetStamps.get(rel)===stamp)continue
+              const {data,stamp:readStamp}=await this.readBytes(file)
+              await this.assetStore.save({path:rel,data,session:'vault-files',allowSealed:true,mirror:false})
+              this.assetStamps.set(rel,readStamp)
+            }catch(e){
+              this.log.warn({code:'E_VAULT_ASSET_SCAN',path:rel,error:e instanceof Error?e.message:String(e)},'failed to ingest vault image asset')
+            }
+          }
+        }
+
+        if(diskDirs.size>0){
+          const fileParents=new Set<string>()
+          for(const p of presentDocs){
+            const parts=p.split('/')
+            for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))
+          }
+          const unknownEmptyDirs=[...diskDirs].filter(d=>!fileParents.has(d)&&!assetParents.has(d)&&(!this.foldersLoaded||!this.knownDbFolders.has(d)))
+          if(unknownEmptyDirs.length>0){
+            const known=new Set(await listFolders(this.db))
+            this.knownDbFolders=known
+            this.foldersLoaded=true
+            for(const d of unknownEmptyDirs){
+              if(!known.has(d)){
+                const created=await createFolder(this.db,d).catch(()=>null)
+                if(created?.ok)this.knownDbFolders=new Set(created.folders)
+              }
+            }
+          }
+        }
+
+        const scannedCommitted:string[]=[]
+        for(const [path,{body,stamp:readStamp}]of changedFiles){
+          const a=this.accepted.get(path)
+          const bodyHash=hash(body)
+          if(a?.hash===bodyHash){
+            if(a.stamp!==readStamp)this.setAccepted(path,{...a,stamp:readStamp})
+            this.deleteIssue(path)
+            continue
+          }
+          const claim=this.claims.get(path)
+          const sessionId=claim?.bodyHash===bodyHash?claim.sessionId:'vault-files'
+          let finalResult:CommitResult|undefined
+          let committedBody=body
+          let didMerge=false
+          let currentAtCommit:Awaited<ReturnType<typeof getDoc>>=null
+
+          for(let attempt=0;attempt<MAX_OBSERVE_ATTEMPTS;attempt++){
+            const current=await getDoc(this.db,path)
+            currentAtCommit=current
+            let bodyToCommit=body
+            let baseRev=a?.revision??0
+            let merged=false
+            let canRetryConflict=false
+
+            if(current&&body===current.body){
+              baseRev=current.revision
+            }else if(a&&current&&a.revision>0&&a.revision<current.revision){
+              const baseBody=await this.lookupRevisionBody(path,a.revision)
+              const m=baseBody!==undefined?merge3(baseBody,body,current.body,{mergePureInsertions:true}):null
+              if(m!==null){
+                bodyToCommit=m
+                baseRev=current.revision
+                merged=m!==body
+                canRetryConflict=true
+              }
+            }else if(a&&current&&a.revision===current.revision){
+              canRetryConflict=true
+            }
+
+            // A repeated rejected body stays visible and is retried after guide receipt
+            // or file modification; the accepted baseline never advances on failure.
+            const result=await commit({session:'vault-files',sessionId,source:'agent',lang:current?.lang??'zh',writes:[{path,body:bodyToCommit,base_revision:baseRev}]},{db:this.db,log:this.log,tokenize:this.tokenize})
+            if(result.ok){
+              committedBody=bodyToCommit
+              didMerge=merged
+              finalResult=result
+              break
+            }
+            if(result.code==='E_CONFLICT'&&canRetryConflict&&a&&a.revision>0&&attempt+1<MAX_OBSERVE_ATTEMPTS){
+              const latest=await getDoc(this.db,path)
+              if(latest&&latest.revision>baseRev)continue
+            }
+            finalResult=result
+            break
+          }
+
+          const result=finalResult!
+          if(result.ok){
+            const committedRev=result.revisions.find(rr=>rr.path===path)?.revision??currentAtCommit?.revision??0
+            let finalStamp:string|undefined=readStamp
+            if(didMerge){
+              finalStamp=await this.reconcileDiskAfterMergedCommit(this.file(path),body,committedBody)
+            }else{
+              // If disk changed again while commit() was in flight, omit stamp so the next scan picks up the newer local edit.
+              try{
+                const curSt=await lstat(this.file(path),{bigint:true})
+                if(statStamp(curSt)!==readStamp)finalStamp=undefined
+              }catch{finalStamp=undefined}
+            }
+            if(committedRev>0){
+              this.setAccepted(path,{revision:committedRev,hash:hash(committedBody),session:result.revisions.length>0?'vault-files':(currentAtCommit?.session??'vault-files'),...(finalStamp?{stamp:finalStamp}:{})})
+            }
+            this.deleteIssue(path)
+            if(result.revisions.length>0){
+              this.onCommitted?.(path,committedRev)
+              scannedCommitted.push(path)
+            }
+          }else{
+            this.setIssue(path,{path,code:result.code,issues:result.issues})
+          }
+        }
+
+        for(const path of this.accepted.keys()){
+          if(!presentDocs.has(path)&&!readFailed.has(path)){
+            this.setIssue(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})
+          }
+        }
+        for(const issuePath of [...this.issues.keys()]){
+          if(!presentDocs.has(issuePath)&&!this.accepted.has(issuePath)&&!seenSymlinks.has(issuePath)&&!readFailed.has(issuePath)){
+            this.deleteIssue(issuePath)
+          }
+        }
+        await this.persist()
+        if(scannedCommitted.length>0&&this.onAfterObserve){
+          try{await this.onAfterObserve(scannedCommitted)}catch(e){this.log.warn({err:e instanceof Error?e.message:String(e)},'vault scan onAfterObserve hook failed')}
+        }
+      }finally{
+        this.inScan=false
+        while((this.pendingSyncAll||this.pendingSyncPaths.size>0)&&!this.closing){
+          const all=this.pendingSyncAll
+          const batch=all?undefined:[...this.pendingSyncPaths]
+          this.pendingSyncAll=false
+          this.pendingSyncPaths.clear()
+          await this.syncFromDbOnce(batch)
         }
       }
-    }
-    if(diskDirs.size>0){const known=new Set(await listFolders(this.db));const fileParents=new Set<string>();for(const p of files.keys()){const parts=p.split('/');for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))}
-      for(const d of diskDirs){if(!known.has(d)&&!fileParents.has(d)&&!assetParents.has(d))await createFolder(this.db,d).catch(()=>{})}
-    }
-    const scannedCommitted:string[]=[]
-    for(const [path,body]of files){const a=this.accepted.get(path);if(a?.hash===hash(body)){this.issues.delete(path);continue}const claim=this.claims.get(path);const sessionId=claim?.bodyHash===hash(body)?claim.sessionId:'vault-files';const current=await getDoc(this.db,path)
-      let bodyToCommit=body
-      let baseRev=a?.revision??0
-      let merged=false
-      if(a&&current&&a.revision>0&&a.revision<current.revision){
-        const baseBody=await this.lookupRevisionBody(path,a.revision)
-        const m=baseBody!==undefined?merge3(baseBody,body,current.body,{mergePureInsertions:true}):null
-        if(m!==null){
-          bodyToCommit=m
-          baseRev=current.revision
-          merged=m!==body
-        }
-      }
-      // A repeated rejected body stays visible and is retried after guide receipt
-      // or file modification; the accepted baseline never advances on failure.
-      const result=await commit({session:'vault-files',sessionId,source:'agent',lang:current?.lang??'zh',writes:[{path,body:bodyToCommit,base_revision:baseRev}]},{db:this.db,log:this.log,tokenize:this.tokenize})
-      if(result.ok){
-        if(merged)await this.reconcileDiskAfterMergedCommit(this.file(path),body,bodyToCommit)
-        const committedRev=result.revisions[0]?.revision??current?.revision??0
-        if(committedRev>0)this.accepted.set(path,{revision:committedRev,hash:hash(bodyToCommit),session:'vault-files'})
-        this.issues.delete(path)
-        if(result.revisions.length>0){
-          this.onCommitted?.(path,committedRev)
-          scannedCommitted.push(path)
-        }
-      }else this.issues.set(path,{path,code:result.code,issues:result.issues})
-    }
-    for(const path of this.accepted.keys())if(!files.has(path)&&!readFailed.has(path)){this.issues.set(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})}
-    for(const issuePath of [...this.issues.keys()]){
-      if(!files.has(issuePath)&&!this.accepted.has(issuePath)&&!seenSymlinks.has(issuePath)&&!readFailed.has(issuePath)){
-        this.issues.delete(issuePath)
-      }
-    }
-    await this.persist()
-    if(scannedCommitted.length>0&&this.onAfterObserve){
-      try{await this.onAfterObserve(scannedCommitted)}catch(e){this.log.warn({err:e instanceof Error?e.message:String(e)},'vault scan onAfterObserve hook failed')}
-    }
-  }finally{
-    this.inScan=false
-    while((this.pendingSyncAll||this.pendingSyncPaths.size>0)&&!this.closing){
-      const all=this.pendingSyncAll
-      const batch=all?undefined:[...this.pendingSyncPaths]
-      this.pendingSyncAll=false
-      this.pendingSyncPaths.clear()
-      await this.syncFromDbOnce(batch)
-    }
-  }})}
+    })
+  }
   private async mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
-    for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'))}catch{/* ignore unsafe */}}
+    this.knownDbFolders=new Set(folders)
+    this.foldersLoaded=true
+    const checkedDirs=new Set<string>([this.root])
+    if(await realpath(this.root)!==this.root)throw new Error('E_VAULT_SYMLINK')
+    for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'),checkedDirs,true)}catch{/* ignore unsafe */}}
     if(removed){
       for(const f of [...removed].sort((a,b)=>b.length-a.length)){
         if(!DocPath.safeParse(f).success)continue

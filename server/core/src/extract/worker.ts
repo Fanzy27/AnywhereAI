@@ -159,7 +159,10 @@ export class ExtractionWorker {
     const tick = (): void => { void this.runOnce().catch((e: unknown) => this.d.log.warn({ err: (e as Error).message }, 'monitor tick failed')) }
     this.timer = setInterval(tick, this.d.cfg.AA_EXTRACT_INTERVAL_MS)
     this.timer.unref()
-    this.startupTimer = setTimeout(() => { this.startupTimer = undefined; tick() }, 2_000)
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = undefined
+      tick()
+    }, 2_000)
     this.startupTimer.unref()
     void this.status().then((st) => this.d.log.info({ mode: st.mode, requested: st.requested, botAvailable: st.botAvailable, llm: this.d.llm?.configured === true }, 'monitor started')).catch(() => undefined)
   }
@@ -283,16 +286,10 @@ export class ExtractionWorker {
     if (bot === undefined) { this.d.log.debug('monitor bot is not online; windows stay queued'); return { windows: 0, errors: 0 } }
     const deps = this.sessionDeps()
     const concurrency = Math.max(1, this.d.cfg.AA_MONITOR_WORKER_CONCURRENCY)
-    const activeRow = (await this.d.db.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM source_windows WHERE state = 'processing' AND session_id IS NOT NULL`,
-    )).rows[0]
-    const active = activeRow?.n ?? 0
-    const availableSlots = Math.max(0, concurrency - active)
-    if (availableSlots === 0) return { windows: 0, errors: 0 }
-    const limit = Math.min(availableSlots, Math.max(1, maxWindows ?? concurrency))
+    const batchLimit = Math.min(concurrency, Math.max(1, maxWindows ?? concurrency))
     const batch: WindowRow[] = []
-    for (let i = 0; i < limit; i++) {
-      const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000, forceSource)
+    for (let i = 0; i < batchLimit; i++) {
+      const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000, { sourceId: forceSource, maxProcessing: concurrency })
       if (win === undefined) break
       batch.push(win)
     }

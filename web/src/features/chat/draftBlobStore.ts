@@ -15,8 +15,24 @@ export interface DraftBlobRecord {
   updatedAt: number
 }
 
+const DRAFT_MEMORY_LRU = 16
 const memory = new Map<string, DraftBlobRecord>()
 let dbPromise: Promise<IDBDatabase | null> | null = null
+
+function setMemoryLru(id: string, rec: DraftBlobRecord): void {
+  memory.delete(id)
+  memory.set(id, rec)
+  while (memory.size > DRAFT_MEMORY_LRU) {
+    const oldest = memory.keys().next().value
+    if (oldest === undefined) break
+    memory.delete(oldest)
+  }
+}
+
+/** Diagnostic/test hook exposing in-memory draft blob count. */
+export function __draftBlobDebugStats(): { memoryEntries: number } {
+  return { memoryEntries: memory.size }
+}
 
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null)
@@ -37,11 +53,11 @@ function openDb(): Promise<IDBDatabase | null> {
   return dbPromise
 }
 
-function txDone(tx: IDBTransaction): Promise<void> {
+function txDone(tx: IDBTransaction): Promise<boolean> {
   return new Promise((resolve) => {
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => resolve()
-    tx.onabort = () => resolve()
+    tx.oncomplete = () => resolve(true)
+    tx.onerror = () => resolve(false)
+    tx.onabort = () => resolve(false)
   })
 }
 
@@ -57,21 +73,26 @@ export async function saveDraftBlob(
     ...(data.mediaType ? { mediaType: data.mediaType } : {}),
     updatedAt: Date.now(),
   }
-  memory.set(id, rec)
+  setMemoryLru(id, rec)
   const db = await openDb()
   if (!db) return
   try {
     const tx = db.transaction(STORE, 'readwrite')
     tx.objectStore(STORE).put(rec, id)
-    await txDone(tx)
+    const ok = await txDone(tx)
+    // Durable IndexedDB holds the raw Blob bytes only if the tx actually completed; keep RAM fallback on quota/abort failure.
+    if (ok && memory.get(id) === rec) memory.delete(id)
   } catch {
-    /* best-effort persistence */
+    /* best-effort persistence; rec remains in bounded memory LRU */
   }
 }
 
 export async function loadDraftBlob(id: string): Promise<DraftBlobRecord | undefined> {
   const mem = memory.get(id)
-  if (mem) return mem
+  if (mem) {
+    setMemoryLru(id, mem)
+    return mem
+  }
   const db = await openDb()
   if (!db) return undefined
   return new Promise((resolve) => {
@@ -80,7 +101,6 @@ export async function loadDraftBlob(id: string): Promise<DraftBlobRecord | undef
       const req = tx.objectStore(STORE).get(id)
       req.onsuccess = () => {
         const res = req.result as DraftBlobRecord | undefined
-        if (res) memory.set(id, res)
         resolve(res)
       }
       req.onerror = () => resolve(undefined)

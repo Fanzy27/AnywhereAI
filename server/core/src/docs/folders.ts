@@ -81,10 +81,10 @@ export async function createFolder(db: Db, path: string, now = Date.now): Promis
   const ts = now()
   const dirs = ancestorDirs(clean)
   const folders = await db.tx(async (c) => {
-    for (const d of dirs) {
+    if (dirs.length > 0) {
       await c.query(
-        'INSERT INTO document_folders (path, created_at, updated_at) VALUES ($1, $2, $2) ON CONFLICT (path) DO NOTHING',
-        [d, ts],
+        'INSERT INTO document_folders (path, created_at, updated_at) SELECT d, $2, $2 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
+        [dirs, ts],
       )
     }
     return listFolders(c)

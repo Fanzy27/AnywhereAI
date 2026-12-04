@@ -21,6 +21,12 @@ import { ancestorDirs, isValidFolderPath, listFolders, notifyFolders } from './f
 import { CORE_ROOTS } from './paths.ts'
 import { isSafeDocPath, type DocWrittenEvent } from './types.ts'
 
+const SQL_CHUNK = 250
+const ftsTokensOf = (path: string, body: string, tokenize?: (s: string) => string): string => {
+  const ftsText = isHtmlDocPath(path) ? stripHtmlToText(body) : body
+  return tokenize?.(ftsText) ?? (isHtmlDocPath(path) ? ftsText.slice(0, 65_536) : '')
+}
+
 export interface MoveInput {
   from: string
   to: string
@@ -570,27 +576,47 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
         [csId, input.session, input.description ?? `move ${from} -> ${to}`, now],
       )
 
-      // 1. Delete old doc rows (for paths not also written as a target)
+      // 1. Delete vacated source doc rows (paths not also written as a target in an overlapping move)
       const targetSet = new Set(targetDocPaths)
-      for (const m of docMoves) {
-        if (targetSet.has(m.from)) continue
-        const rev = Math.max(m.row.revision, lastRev.get(m.from) ?? 0) + 1
-        lastRev.set(m.from, rev)
-        await c.query('DELETE FROM documents WHERE path = $1', [m.from])
-        await c.query(
-          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           VALUES ($1,$2,$3,$4,'',$5,$6,'delete',$7,$8)`,
-          [m.from, input.session, m.row.lang, rev, sha256hex(''), m.row.revision, csId, now],
-        )
-        await c.query(
-          'INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,NULL)',
-          [csId, m.from, m.row.body],
-        )
-        emitted.push({ path: m.from, revision: rev, change: 'delete' })
+      const fromByPath = new Map(docMoves.map((m) => [m.from, m.row]))
+      const emptyHash = sha256hex('')
+      const vacatedMoves = docMoves.filter((m) => !targetSet.has(m.from))
+      if (vacatedMoves.length > 0) {
+        const delPrepared = vacatedMoves.map((m) => {
+          const rev = Math.max(m.row.revision, lastRev.get(m.from) ?? 0) + 1
+          lastRev.set(m.from, rev)
+          emitted.push({ path: m.from, revision: rev, change: 'delete' })
+          return { path: m.from, lang: m.row.lang, rev, prevRev: m.row.revision, prevBody: m.row.body }
+        })
+        for (let off = 0; off < delPrepared.length; off += SQL_CHUNK) {
+          const slice = delPrepared.slice(off, off + SQL_CHUNK)
+          await c.query('DELETE FROM documents WHERE path = ANY($1::text[])', [slice.map((r) => r.path)])
+          await c.query(
+            `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
+             SELECT t.path, $1, t.lang, t.rev, '', $2, t.prev_rev, 'delete', $3, $4
+               FROM unnest($5::text[], $6::text[], $7::bigint[], $8::bigint[]) AS t(path, lang, rev, prev_rev)`,
+            [
+              input.session,
+              emptyHash,
+              csId,
+              now,
+              slice.map((r) => r.path),
+              slice.map((r) => r.lang),
+              slice.map((r) => r.rev),
+              slice.map((r) => r.prevRev),
+            ],
+          )
+          await c.query(
+            `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
+             SELECT $1, t.path, t.prev_body, NULL
+               FROM unnest($2::text[], $3::text[]) AS t(path, prev_body)`,
+            [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody)],
+          )
+        }
       }
 
-      // 2. Insert new doc rows (with internal links rewritten for Markdown docs)
-      for (const m of docMoves) {
+      // 2. Insert/update target doc rows in chunks (preserving HTML body, internal link rewrites, FTS strip, and sealed agent_access)
+      const targetPrepared = docMoves.map((m) => {
         const nextBody = isHtmlDocPath(m.to)
           ? m.row.body
           : rewriteLinksInBody(m.row.body, rewriteMap, {
@@ -599,63 +625,142 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
               uniqueBasenames,
               skipVaultAtlas: m.to === MEMORY_PATH,
             })
-        const prevRev = lastRev.get(m.to) ?? 0
+        const overwritten = fromByPath.get(m.to)
+        const prevRev = Math.max(overwritten?.revision ?? 0, lastRev.get(m.to) ?? 0)
         const rev = prevRev + 1
         lastRev.set(m.to, rev)
         const hash = sha256hex(nextBody)
-        const ftsText = isHtmlDocPath(m.to) ? stripHtmlToText(nextBody) : nextBody
-        const tokenized = deps.tokenize?.(ftsText) ?? (isHtmlDocPath(m.to) ? ftsText.slice(0, 65_536) : '')
-        const nextAccess = isSealedPath(m.to) ? 'none' : (m.row.agent_access ?? 'open')
+        const tok = ftsTokensOf(m.to, nextBody, deps.tokenize)
+        const change: 'create' | 'update' = overwritten ? 'update' : 'create'
+        const agentAccess = isSealedPath(m.to) ? 'none' : (m.row.agent_access ?? 'open')
+        emitted.push({ path: m.to, revision: rev, change })
+        return {
+          path: m.to,
+          lang: m.row.lang,
+          rev,
+          prevRev: prevRev === 0 ? null : prevRev,
+          change,
+          body: nextBody,
+          prevBody: overwritten?.body ?? null,
+          hash,
+          tok,
+          agentAccess,
+        }
+      })
+      for (let off = 0; off < targetPrepared.length; off += SQL_CHUNK) {
+        const slice = targetPrepared.slice(off, off + SQL_CHUNK)
         await c.query(
           `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)
+           SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.tok, $2, $2, t.access
+             FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::text[]) AS t(path, lang, rev, body, hash, tok, access)
            ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at, agent_access = EXCLUDED.agent_access`,
-          [m.to, input.session, m.row.lang, rev, nextBody, hash, tokenized, now, nextAccess],
+          [
+            input.session,
+            now,
+            slice.map((r) => r.path),
+            slice.map((r) => r.lang),
+            slice.map((r) => r.rev),
+            slice.map((r) => r.body),
+            slice.map((r) => r.hash),
+            slice.map((r) => r.tok),
+            slice.map((r) => r.agentAccess),
+          ],
         )
         await c.query(
           `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [m.to, input.session, m.row.lang, rev, nextBody, hash, prevRev === 0 ? null : prevRev, fromSet.has(m.to) ? 'update' : 'create', csId, now],
+           SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, t.change_type, $2, $3
+             FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::text[]) AS t(path, lang, rev, body, hash, prev_rev, change_type)`,
+          [
+            input.session,
+            csId,
+            now,
+            slice.map((r) => r.path),
+            slice.map((r) => r.lang),
+            slice.map((r) => r.rev),
+            slice.map((r) => r.body),
+            slice.map((r) => r.hash),
+            slice.map((r) => r.prevRev),
+            slice.map((r) => r.change),
+          ],
         )
-        const prevBodyAtTarget = fromSet.has(m.to) ? docMoves.find((x) => x.from === m.to)?.row.body ?? null : null
         await c.query(
-          'INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)',
-          [csId, m.to, prevBodyAtTarget, nextBody],
-        )
-        emitted.push({ path: m.to, revision: rev, change: 'create' })
-
-        // Clear any stale redirect originating from m.to (now live again), update transitive redirects without creating self-loops, and record m.from -> m.to
-        await c.query('DELETE FROM document_redirects WHERE old_path = $1', [m.to])
-        await c.query(
-          'UPDATE document_redirects SET new_path = $2, changeset_id = $3, created_at = $4 WHERE new_path = $1 AND old_path <> $2',
-          [m.from, m.to, csId, now],
-        )
-        await c.query(
-          `INSERT INTO document_redirects (old_path, new_path, changeset_id, created_at) VALUES ($1,$2,$3,$4)
-           ON CONFLICT (old_path) DO UPDATE SET new_path = EXCLUDED.new_path, changeset_id = EXCLUDED.changeset_id, created_at = EXCLUDED.created_at`,
-          [m.from, m.to, csId, now],
+          `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
+           SELECT $1, t.path, t.prev_body, t.next_body
+             FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, prev_body, next_body)`,
+          [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody), slice.map((r) => r.body)],
         )
       }
 
-      // 3. Apply rewritten wikilinks to referencing documents
-      for (const u of linkUpdates) {
-        const prevRev = Math.max(u.revision, lastRev.get(u.path) ?? 0)
-        const rev = prevRev + 1
-        const hash = sha256hex(u.nextBody)
+      // 2b. Maintain document_redirects without stale live-target entries or self-loops (e.g. A -> B then B -> A)
+      await c.query('DELETE FROM document_redirects WHERE old_path = ANY($1::text[])', [targetDocPaths])
+      await c.query(
+        `UPDATE document_redirects AS r
+            SET new_path = u.to_path, changeset_id = $1, created_at = $2
+           FROM unnest($3::text[], $4::text[]) AS u(from_path, to_path)
+          WHERE r.new_path = u.from_path AND r.old_path <> u.to_path`,
+        [csId, now, docMoves.map((m) => m.from), docMoves.map((m) => m.to)],
+      )
+      if (vacatedMoves.length > 0) {
         await c.query(
-          `UPDATE documents SET session = $2, revision = $3, body = $4, body_hash = $5, fts_tokens = $6, updated_at = $7 WHERE path = $1`,
-          [u.path, input.session, rev, u.nextBody, hash, deps.tokenize?.(u.nextBody) ?? '', now],
+          `INSERT INTO document_redirects (old_path, new_path, changeset_id, created_at)
+           SELECT u.from_path, u.to_path, $1, $2
+             FROM unnest($3::text[], $4::text[]) AS u(from_path, to_path)
+           ON CONFLICT (old_path) DO UPDATE SET new_path = EXCLUDED.new_path, changeset_id = EXCLUDED.changeset_id, created_at = EXCLUDED.created_at`,
+          [csId, now, vacatedMoves.map((m) => m.from), vacatedMoves.map((m) => m.to)],
         )
-        await c.query(
-          `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'update',$8,$9)`,
-          [u.path, input.session, u.lang, rev, u.nextBody, hash, u.revision, csId, now],
-        )
-        await c.query(
-          'INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)',
-          [csId, u.path, u.prevBody, u.nextBody],
-        )
-        emitted.push({ path: u.path, revision: rev, change: 'update' })
+      }
+
+      // 3. Apply rewritten wikilinks to referencing documents in chunks
+      if (linkUpdates.length > 0) {
+        const linkPrepared = linkUpdates.map((u) => {
+          const prevRev = Math.max(u.revision, lastRev.get(u.path) ?? 0)
+          const rev = prevRev + 1
+          lastRev.set(u.path, rev)
+          const hash = sha256hex(u.nextBody)
+          const tok = ftsTokensOf(u.path, u.nextBody, deps.tokenize)
+          emitted.push({ path: u.path, revision: rev, change: 'update' })
+          return { path: u.path, lang: u.lang, rev, prevRev: u.revision, prevBody: u.prevBody, nextBody: u.nextBody, hash, tok }
+        })
+        for (let off = 0; off < linkPrepared.length; off += SQL_CHUNK) {
+          const slice = linkPrepared.slice(off, off + SQL_CHUNK)
+          await c.query(
+            `UPDATE documents AS d
+                SET session = $1, revision = t.rev, body = t.body, body_hash = t.hash, fts_tokens = t.tok, updated_at = $2
+               FROM unnest($3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[]) AS t(path, rev, body, hash, tok)
+              WHERE d.path = t.path`,
+            [
+              input.session,
+              now,
+              slice.map((r) => r.path),
+              slice.map((r) => r.rev),
+              slice.map((r) => r.nextBody),
+              slice.map((r) => r.hash),
+              slice.map((r) => r.tok),
+            ],
+          )
+          await c.query(
+            `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at)
+             SELECT t.path, $1, t.lang, t.rev, t.body, t.hash, t.prev_rev, 'update', $2, $3
+               FROM unnest($4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::bigint[]) AS t(path, lang, rev, body, hash, prev_rev)`,
+            [
+              input.session,
+              csId,
+              now,
+              slice.map((r) => r.path),
+              slice.map((r) => r.lang),
+              slice.map((r) => r.rev),
+              slice.map((r) => r.nextBody),
+              slice.map((r) => r.hash),
+              slice.map((r) => r.prevRev),
+            ],
+          )
+          await c.query(
+            `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
+             SELECT $1, t.path, t.prev_body, t.next_body
+               FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, prev_body, next_body)`,
+            [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody), slice.map((r) => r.nextBody)],
+          )
+        }
       }
     }
 
@@ -663,13 +768,12 @@ export async function movePath(input: MoveInput, deps: DocDeps): Promise<MoveRes
     if (folderMoves.length > 0) {
       removedFolders = folderMoves.map((f) => f.from)
       await c.query(`DELETE FROM document_folders WHERE path = $1 OR path LIKE $2 ESCAPE '\\'`, [from, prefix])
-      for (const fm of folderMoves) {
-        for (const anc of ancestorDirs(fm.to)) {
-          await c.query(
-            'INSERT INTO document_folders (path, created_at, updated_at) VALUES ($1, $2, $2) ON CONFLICT (path) DO NOTHING',
-            [anc, now],
-          )
-        }
+      const targetAncestors = [...new Set(folderMoves.flatMap((fm) => ancestorDirs(fm.to)))].sort()
+      if (targetAncestors.length > 0) {
+        await c.query(
+          'INSERT INTO document_folders (path, created_at, updated_at) SELECT d, $2, $2 FROM unnest($1::text[]) AS d ON CONFLICT (path) DO NOTHING',
+          [targetAncestors, now],
+        )
       }
     }
     resultFolders = await listFolders(c)

@@ -24,31 +24,47 @@ export function docOrder(tree: DocNode[], bodyPaths: string[]): DocInfo[] {
 /** A project document's todos inherit the project (its title) unless a line says `@project(…)`. */
 export const defaultProjectOf = (d: DocInfo | undefined) => (d?.type === 'project' ? d.title : undefined)
 
-// Per-document parse cache so saving a single document doesn't synchronously re-parse every unchanged doc in the Vault.
-const MAX_CACHE_ENTRIES = 2000
+// Per-document LRU parse cache so saving a single document doesn't synchronously re-parse every unchanged doc in the Vault,
+// and large Vaults (>2,000 docs) never thrash via whole-cache clears.
+const MAX_CACHE_ENTRIES = 8_192
 const docParseCache = new Map<string, { md: string; defaultProject: string | undefined; todos: readonly TodoItem[]; events: readonly CalEvent[] }>()
 const detailDocCache = new Map<string, { md: string; parsed: ReturnType<typeof parseTodoDetailDoc> }>()
 
+function lruSet<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  if (cache.has(key)) cache.delete(key)
+  else if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+}
+
 function parseDocCached(path: string, md: string, defaultProject: string | undefined) {
   const hit = docParseCache.get(path)
-  if (hit && hit.md === md && hit.defaultProject === defaultProject) return hit
+  if (hit && hit.md === md && hit.defaultProject === defaultProject) {
+    docParseCache.delete(path)
+    docParseCache.set(path, hit)
+    return hit
+  }
   const entry = {
     md,
     defaultProject,
     todos: parseTodos(path, md, { defaultProject }),
     events: parseEvents(path, md, { defaultProject }),
   }
-  if (docParseCache.size >= MAX_CACHE_ENTRIES) docParseCache.clear()
-  docParseCache.set(path, entry)
+  lruSet(docParseCache, path, entry)
   return entry
 }
 
 function parseDetailCached(path: string, md: string) {
   const hit = detailDocCache.get(path)
-  if (hit && hit.md === md) return hit.parsed
+  if (hit && hit.md === md) {
+    detailDocCache.delete(path)
+    detailDocCache.set(path, hit)
+    return hit.parsed
+  }
   const parsed = parseTodoDetailDoc(md)
-  if (detailDocCache.size >= MAX_CACHE_ENTRIES) detailDocCache.clear()
-  detailDocCache.set(path, { md, parsed })
+  lruSet(detailDocCache, path, { md, parsed })
   return parsed
 }
 

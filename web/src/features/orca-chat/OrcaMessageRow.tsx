@@ -141,6 +141,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   const [failed, setFailed] = useState(false)
   const [retried, setRetried] = useState(false)
   const localUrlRef = useRef<string | null>(null)
+  const unmountedRef = useRef(false)
 
   const setOwnedLocalUrl = useCallback((next: string | null) => {
     if (localUrlRef.current && localUrlRef.current !== next && typeof URL.revokeObjectURL === 'function') {
@@ -149,7 +150,13 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     localUrlRef.current = next
   }, [])
 
-  useEffect(() => () => { setOwnedLocalUrl(null) }, [setOwnedLocalUrl])
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      setOwnedLocalUrl(null)
+    }
+  }, [setOwnedLocalUrl])
 
   useEffect(() => {
     setOwnedLocalUrl(null)
@@ -198,8 +205,8 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
       setRetried(true)
       invalidateAttachmentBlobUrl(a.id)
       void fetchAttachmentBlobUrl(a.id, a.ref)
-        .then((u) => { setFailed(false); setBlobUrl(u) })
-        .catch(() => setFailed(true))
+        .then((u) => { if (!unmountedRef.current) { setFailed(false); setBlobUrl(u) } })
+        .catch(() => { if (!unmountedRef.current) setFailed(true) })
       return
     }
     setFailed(true)
@@ -214,6 +221,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     if (!canFetchLive) {
       if (isImg) {
         const rec = await loadDraftBlob(a.id)
+        if (unmountedRef.current) return
         if (rec && typeof URL.createObjectURL === 'function') {
           const url = URL.createObjectURL(rec.blob)
           setOwnedLocalUrl(url)
@@ -229,6 +237,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     if (!isImg) {
       const attId = a.ref?.startsWith('/api/v1/attachments/') ? a.ref.slice('/api/v1/attachments/'.length) : a.id
       const res = await downloadAttachmentFile(attId, a.name || 'attachment')
+      if (unmountedRef.current) return
       if (res.ok) {
         toast(res.savedPath ? t('wb.preview.downloadSaved', { name: res.name }) : t('wb.preview.downloadStarted', { name: res.name }), res.savedPath ? { tone: 'ok' } : undefined)
       } else {
@@ -239,11 +248,12 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     try {
       if (isImg && failed) invalidateAttachmentBlobUrl(a.id)
       const url = await fetchAttachmentBlobUrl(a.id, a.ref)
+      if (unmountedRef.current) return
       setFailed(false)
       setBlobUrl(url)
       onPreview(url, a.name)
     } catch {
-      toast(t('cx.att.imgLoadFailed'), { tone: 'danger' })
+      if (!unmountedRef.current) toast(t('cx.att.imgLoadFailed'), { tone: 'danger' })
     }
   }
 

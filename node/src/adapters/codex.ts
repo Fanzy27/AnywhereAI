@@ -291,6 +291,7 @@ class CodexSession implements AdapterSession {
   spawnEnded = false
   taskEnded = false
   readonly agentPath: readonly string[]
+  server: PooledCodexServer | undefined
   private readonly host: CodexHost
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleTimer: NodeJS.Timeout | undefined
@@ -353,7 +354,7 @@ class CodexSession implements AdapterSession {
     const collab = this.planMode || this.modeId !== undefined
       ? await this.host.buildCollaborationMode(this, this.planMode ? 'plan' : 'default')
       : undefined
-    const reply = (await this.host.peer().request('turn/start', {
+    const reply = (await this.host.peer(this).request('turn/start', {
       threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills),
       // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
       ...(this.effort !== undefined ? { effort: this.effort } : {}),
@@ -366,7 +367,7 @@ class CodexSession implements AdapterSession {
     if (this.turnId === undefined) return false
     try {
       const skills = text.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
-      await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments, skills) }, { timeout: 15_000 })
+      await this.host.peer(this).request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments, skills) }, { timeout: 15_000 })
       const wireAtts = stripLocalAttachments(attachments)
       this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       return true
@@ -562,7 +563,7 @@ class CodexSession implements AdapterSession {
   }
   async cancel(): Promise<void> {
     if (this.turnId === undefined) return
-    await this.host.peer().request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { timeout: 15_000 }).catch(() => undefined)
+    await this.host.peer(this).request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, { timeout: 15_000 }).catch(() => undefined)
   }
 
   async stopTask(taskId: string): Promise<boolean> {
@@ -575,7 +576,7 @@ class CodexSession implements AdapterSession {
   async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
     const threadId = this.threadId
     if (threadId === undefined) throw Object.assign(new Error('fork needs an engine session'), { code: 'NO_ENGINE_REF' })
-    const r = (await this.host.peer().request('thread/fork', {
+    const r = (await this.host.peer(this).request('thread/fork', {
       threadId,
       excludeTurns: false,
       ...(boundary === 'last_turn_end' && this.lastCompletedTurnId !== undefined ? { lastTurnId: this.lastCompletedTurnId } : {}),
@@ -916,13 +917,17 @@ class CodexHost {
     }
   }
 
-  peer(): JsonRpcPeer {
-    if (this.server === undefined || this.server.exited) throw new Error('codex app-server is not running')
-    return this.server.rpc
+  peer(s?: CodexSession): JsonRpcPeer {
+    const srv = s?.rootSession().server ?? this.server
+    if (srv === undefined || srv.exited) throw new Error('codex app-server is not running')
+    return srv.rpc
   }
 
-  ensure(): Promise<JsonRpcPeer> {
-    if (this.server !== undefined && !this.server.exited) return Promise.resolve(this.server.rpc)
+  ensure(opts?: { allowDraining?: boolean }): Promise<JsonRpcPeer> {
+    const allowDraining = opts?.allowDraining !== false
+    if (this.server !== undefined && !this.server.exited && (allowDraining || !this.server.draining)) {
+      return Promise.resolve(this.server.rpc)
+    }
     this.starting ??= this.start().finally(() => { this.starting = undefined })
     return this.starting
   }
@@ -932,13 +937,18 @@ class CodexHost {
       onNotification: (m, p) => this.onNotice(m, p),
       onRequest: (m, p) => this.onRequest(m, p) ?? Promise.resolve({}),
       onExit: (err) => {
-        if (this.server !== srv) return
-        this.server = undefined
-        for (const release of this.leases.values()) release()
-        this.leases.clear()
-        this.clearUnrouted()
-        this.retired.clear()
-        for (const t of [...this.threads, ...this.children.values()]) {
+        if (this.server === srv) this.server = undefined
+        const affected = [...this.threads].filter((t) => t.server === srv || t.server === undefined)
+        for (const t of affected) {
+          const rel = this.leases.get(t)
+          if (rel) { this.leases.delete(t); rel() }
+        }
+        if (this.server === undefined) {
+          this.clearUnrouted()
+          this.retired.clear()
+        }
+        const affectedChildren = [...this.children.values()].filter((c) => affected.includes(c.rootSession()))
+        for (const t of [...affected, ...affectedChildren]) {
           const wasRunning = t.turnId !== undefined
           t.dead = true
           t.turnId = undefined
@@ -952,7 +962,9 @@ class CodexHost {
           }
           t.emit({ kind: 'exited', code: null, reason: err.message })
         }
-        this.children.clear()
+        for (const c of affectedChildren) {
+          if (c.threadId) this.children.delete(c.threadId)
+        }
       },
     })
     this.server = srv
@@ -961,8 +973,10 @@ class CodexHost {
 
   trackThread(t: CodexSession): void {
     this.threads.add(t)
-    if (this.server && !this.server.exited && !this.leases.has(t)) {
-      this.leases.set(t, this.server.acquireLease(t.sessionId))
+    const srv = this.server
+    if (srv && !srv.exited && !this.leases.has(t)) {
+      t.server = srv
+      this.leases.set(t, srv.acquireLease(t.sessionId))
     }
   }
 
@@ -1517,6 +1531,7 @@ class CodexHost {
   /** One side question on an EPHEMERAL thread (fork of the target, or a fresh thread fed with a snapshot). Never touches a platform session. */
   async askSide(o: SideAskOptions): Promise<SideAskResult> {
     const rpc = await this.ensure()
+    const releaseSideLease = this.server?.acquireLease(`side:${randomUUID()}`)
     const common = { cwd: o.cwd, approvalPolicy: 'never', sandbox: 'read-only', developerInstructions: SIDE_RULES }
     let threadId: string | undefined
     try {
@@ -1549,6 +1564,7 @@ class CodexHost {
         this.retireThread(threadId)
         await rpc.request('thread/unsubscribe', { threadId }, { timeout: 5_000 }).catch(() => undefined)
       }
+      releaseSideLease?.()
     }
   }
 
@@ -1800,7 +1816,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
-      const rpc = await host.ensure()
+      const rpc = await host.ensure({ allowDraining: false })
       const s = new CodexSession(opts.sessionId, host, idleMs)
       host.trackThread(s)
       lastSessionCwd = opts.cwd

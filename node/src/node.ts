@@ -471,6 +471,12 @@ export class DeviceNode {
   private readonly openEventTrackers = new Map<string, { sawCommandsUpdated: boolean; sawCommandsUpdatedWithModes: boolean; sawModeChanged: boolean }>()
   /** Coalesces concurrent `ensureOpen` calls per session so eager resume never races another open. */
   private readonly openingSessions = new Map<string, Promise<AdapterSession>>()
+  /** Serializes concurrent `node.session.open` RPCs for the same session id to prevent duplicate Rec/AdapterSession leaks. */
+  private readonly sessionOpenQueues = new Map<string, Promise<unknown>>()
+  /** Session ids currently archiving or archived (prevents an in-flight `doEnsureOpen` from resurrecting a session). */
+  private readonly archivingSessions = new Set<string>()
+  private stopped = false
+  private staleLeasesExpired = false
   /** Last model/effort an adapter actually applied per agent (persisted in agent-prefs.json so catalog survives restarts). */
   private readonly applied = new Map<string, { model?: string; effort?: string }>()
   private readonly appliedPrefsFile: string
@@ -2013,6 +2019,7 @@ export class DeviceNode {
   }
 
   async start(): Promise<void> {
+    this.stopped = false
     // Reap any orphaned provider process groups left behind by a previous crashed boot (Orca ownership journal).
     await this.ownership.recoverOrphans().then(({ swept }) => {
       if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
@@ -2035,10 +2042,13 @@ export class DeviceNode {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true
     this.stopExternalWatchers()
+    this.clearAllQueueFlushTimers()
     clearInterval(this.authRecheckTimer)
     this.authRecheckTimer = undefined
     clearTimeout(this.leaseTimer)
+    this.leaseTimer = undefined
     clearTimeout(this.terminalCloseTimer)
     this.terminalCloseTimer = undefined
     this.localSources.stop()
@@ -2095,7 +2105,9 @@ export class DeviceNode {
     this.syncAuthRecheckTimer()
     if (s === 'online') {
       this.offlineSince = undefined
+      this.staleLeasesExpired = false
       clearTimeout(this.leaseTimer)
+      this.leaseTimer = undefined
       for (const r of this.recs.values()) this.pushQueue(r)
       if (this.o.discovery && this.o.discovery.autoSync === true) void this.syncDiscovered()
     } else if (this.offlineSince === undefined && s !== 'idle') {
@@ -2108,8 +2120,22 @@ export class DeviceNode {
 
   /** Disconnect-timeout: leases of sessions that are not running are released (a running or held monitored turn keeps its lease until it ends). */
   releaseStaleLeases(): number {
+    this.leaseTimer = undefined
+    this.staleLeasesExpired = true
     let n = 0
-    for (const r of this.recs.values()) if (r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) { n += this.leases.releaseBySession(r.meta.id); r.meta.writes = false }
+    for (const r of this.recs.values()) {
+      if (r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) {
+        n += this.leases.releaseBySession(r.meta.id)
+        r.meta.writes = false
+      }
+    }
+    // Also reclaim orphan leases whose session was never created (failed/timed-out open) or is already archived.
+    const orphanSessions = new Set<string>()
+    for (const lease of this.leases.all()) {
+      const rec = this.recs.get(lease.sessionId)
+      if (rec === undefined || rec.meta.state === 'archived') orphanSessions.add(lease.sessionId)
+    }
+    for (const sid of orphanSessions) n += this.leases.releaseBySession(sid)
     if (n > 0) this.o.log?.('warn', 'leases released after disconnect timeout', { n })
     this.persist()
     return n
@@ -2646,6 +2672,10 @@ export class DeviceNode {
       ...(r.meta.worker === true ? { worker: true } : {}),
       system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
     })
+    if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) {
+      await s.close().catch(() => undefined)
+      throw new ProtocolError('E_FORBIDDEN', 'session was archived or node stopped while opening')
+    }
     r.session = s
     // Opening a live session proves the CLI is authenticated: immediately clear any stale `needs_login` badge.
     this.markAgentReady(r.meta.agentId, r.meta.model)
@@ -2911,7 +2941,7 @@ export class DeviceNode {
             r.meta.queued = r.queue.size()
             this.pushQueue(r)
             if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
-          })
+          }).catch(() => undefined)
         }
         break
       }
@@ -2923,12 +2953,18 @@ export class DeviceNode {
         }
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle', r.gate.workingMode())
         this.syncNativeSession(r)
+        if (this.staleLeasesExpired && this.offlineSince !== undefined && r.meta.writes && r.session?.state() !== 'running' && !r.gate.isHeld()) {
+          if (this.leases.releaseBySession(r.meta.id) > 0) {
+            r.meta.writes = false
+            this.persist()
+          }
+        }
         if (r.session) {
           void r.queue.flush(r.session, (atts) => this.attachments.prepare(r.meta.id, atts), queueOpts).then(() => {
             r.meta.queued = r.queue.size()
             this.pushQueue(r)
             if (r.session?.state() === 'running') this.setState(r, 'running', undefined)
-          })
+          }).catch(() => undefined)
         }
         break
       }
@@ -2946,6 +2982,12 @@ export class DeviceNode {
           const code = typeof d.code === 'number' ? d.code : null
           const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim() : undefined
           r.lastCrashExit = code === 0 && reason === undefined ? undefined : { code, ...(reason ? { reason } : {}), at: Date.now() }
+          if (this.staleLeasesExpired && this.offlineSince !== undefined && r.meta.writes && !r.gate.isHeld()) {
+            if (this.leases.releaseBySession(r.meta.id) > 0) {
+              r.meta.writes = false
+              this.persist()
+            }
+          }
         }
         this.setState(r, 'idle', undefined)
         break
@@ -2992,9 +3034,31 @@ export class DeviceNode {
    * revision persisted on the hub. Without this, the hub keeps a stale queued item forever after a device restart. */
   private readonly queueEpoch = Date.now()
   private readonly queueFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private clearQueueFlushTimer(sessionId: string): void {
+    const t = this.queueFlushTimers.get(sessionId)
+    if (t !== undefined) {
+      clearTimeout(t)
+      this.queueFlushTimers.delete(sessionId)
+    }
+  }
+  private clearAllQueueFlushTimers(): void {
+    for (const t of this.queueFlushTimers.values()) clearTimeout(t)
+    this.queueFlushTimers.clear()
+  }
+  private withSessionOpenLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionOpenQueues.get(sessionId) ?? Promise.resolve()
+    const run = prev.catch(() => undefined).then(fn)
+    const settled = run.then(() => undefined, () => undefined)
+    this.sessionOpenQueues.set(sessionId, settled)
+    void settled.finally(() => {
+      if (this.sessionOpenQueues.get(sessionId) === settled) this.sessionOpenQueues.delete(sessionId)
+    })
+    return run
+  }
   /** A queued input can arrive after the turn_ended flush already ran (or while the engine is between turns). Keep a
    * single short retry until the session is idle, instead of leaving it queued forever after a restart/race. */
   private scheduleQueueFlush(r: Rec): void {
+    if (this.stopped || r.meta.state === 'archived' || this.archivingSessions.has(r.meta.id)) return
     if (r.queue.size() === 0 || this.queueFlushTimers.has(r.meta.id)) return
     const timer = setTimeout(() => {
       this.queueFlushTimers.delete(r.meta.id)
@@ -3566,13 +3630,14 @@ export class DeviceNode {
     L.handle('node.session.discover', (async (p: ParamsOf<'node.session.discover'>) => this.discoverExternalSessions(p)) as never)
     L.handle('node.session.import_history', (async (p: ParamsOf<'node.session.import_history'>) => this.importSessionHistory(p)) as never)
     L.handle('node.session.open', (async (p: ParamsOf<'node.session.open'>) => {
+      const id = p.sessionId ?? `s_${randomUUID()}`
+      return this.withSessionOpenLock(id, async () => {
       const agent = this.agent(p.agentId)
       // A worker conversation is an EXTRA conversation, so only a Bot (`server-bot`) may own one; the hub enforces the
       // same rule, but the device refuses a bypass instead of silently opening a second Chief/CLI session.
       if (p.worker === true && agent.kind !== 'server-bot') throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: p.agentId, kind: agent.kind } as never)
       if (p.mode !== 'new' && p.engineRef === undefined && p.sessionId === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engineRef or sessionId')
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
-      const id = p.sessionId ?? `s_${randomUUID()}`
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id && r.meta.id !== id && r.meta.state !== 'archived')) throw new ProtocolError('E_CONFLICT', 'Super Agent has one permanent conversation')
       const candidateCwd = p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path
       let cwd: string
@@ -3591,7 +3656,16 @@ export class DeviceNode {
         const owner = p.engineRef !== undefined ? this.lineage.sessionFor(p.engineRef) : undefined
         if (owner !== undefined && owner !== id && [...this.recs.values()].some((r) => r.meta.id === owner && r.session?.state() !== 'closed' && r.session !== undefined)) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'engine session already controlled by another session', { sessionId: owner } as never)
       }
-      if (p.writes) this.leases.acquire(cwd, id) // per-session access; other agents keep their grants
+      const prevCwd = existing?.meta.cwd
+      const prevWrites = existing?.meta.writes ?? false
+      if (p.writes) {
+        if (existing !== undefined && prevCwd !== undefined && prevCwd !== cwd) {
+          this.leases.releaseBySession(id)
+        }
+        this.leases.acquire(cwd, id) // per-session access; other agents keep their grants
+      } else if (existing !== undefined) {
+        this.leases.releaseBySession(id)
+      }
       const prevModel = existing?.meta.model
       const prevEffort = existing?.meta.effort
       const prevPlanMode = existing?.meta.planMode
@@ -3622,6 +3696,7 @@ export class DeviceNode {
       }
       if (reqModeId) meta.modeId = reqModeId
       if (p.worker === true) meta.worker = true
+      meta.cwd = cwd
       meta.writes = p.writes
       meta.permissionMode = permissionMode
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
@@ -3640,6 +3715,8 @@ export class DeviceNode {
         || (p.effort !== undefined && p.effort !== prevEffort)
         || (typeof p.planMode === 'boolean' && p.planMode !== prevPlanMode)
         || (cleanModeId(p.modeId) !== undefined && cleanModeId(p.modeId) !== prevModeId)
+        || (prevCwd !== undefined && cwd !== prevCwd)
+        || (p.writes !== prevWrites)
       )) {
         r.off?.(); await r.session.close(); r.session = undefined
       }
@@ -3650,7 +3727,20 @@ export class DeviceNode {
         // authoritative historical `batch.lastAt` once the final page (`hasMore: false`) completes.
         this.lineage.record(id, p.engineRef!)
       } else {
-        try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) { if (p.writes) this.leases.releaseBySession(id); if (existing === undefined) this.recs.delete(id); throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed') }
+        try { await this.ensureOpen(r, p.mode); this.adoptEngineTitle(r) } catch (e) {
+          if (r.meta.state === 'archived' || this.archivingSessions.has(id)) {
+            this.leases.releaseBySession(id)
+          } else if (existing === undefined) {
+            if (p.writes) this.leases.releaseBySession(id)
+            this.recs.delete(id)
+          } else {
+            if (prevCwd !== undefined) r.meta.cwd = prevCwd
+            r.meta.writes = prevWrites
+            this.leases.releaseBySession(id)
+            if (prevWrites && prevCwd !== undefined) this.leases.acquire(prevCwd, id)
+          }
+          throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'open failed')
+        }
         if (p.startedBy === 'device' && r.meta.engineRef) {
           this.lineage.record(id, r.meta.engineRef)
           this.discoveryBaseline.markImported(p.agentId, r.meta.engineRef, r.meta.lastAt)
@@ -3664,6 +3754,7 @@ export class DeviceNode {
       // permission preference. Explicit changes use node.session.configure.
       this.rememberWorkspace(cwd, this.workspace.permissionMode)
       return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
+      })
     }) as never)
     L.handle('node.session.send', (async (p: ParamsOf<'node.session.send'>) => {
       const r = this.rec(p.sessionId)
@@ -3875,22 +3966,29 @@ export class DeviceNode {
     L.handle('node.session.archive', (async (p: ParamsOf<'node.session.archive'>) => {
       const r = this.rec(p.sessionId)
       if (r.agent.kind === 'super') throw new ProtocolError('E_FORBIDDEN', 'Super Agent has one permanent conversation')
-      await this.terminals.closeSession(p.sessionId)
-      r.gate.dispose()
-      r.off?.(); await r.session?.close(); r.session = undefined
-      await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
-      this.leases.releaseBySession(r.meta.id)
-      r.meta.writes = false
-      if (r.meta.engineRef) {
-        this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
-        const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`
-        if (this.activeExternalSessions.delete(extKey)) {
-          this.reconcileActiveExternalWatchers()
+      this.archivingSessions.add(p.sessionId)
+      try {
+        this.clearQueueFlushTimer(p.sessionId)
+        for (const q of [...r.queue.all()]) r.queue.withdraw(q.inputId)
+        await this.terminals.closeSession(p.sessionId)
+        r.gate.dispose()
+        r.off?.(); await r.session?.close(); r.session = undefined
+        await this.attachments.cleanupSession(p.sessionId).catch(() => undefined)
+        this.leases.releaseBySession(r.meta.id)
+        r.meta.writes = false
+        if (r.meta.engineRef) {
+          this.discoveryBaseline.markArchived(r.meta.agentId, r.meta.engineRef, r.meta.lastAt)
+          const extKey = `${r.meta.agentId}\u0000${r.meta.engineRef}`
+          if (this.activeExternalSessions.delete(extKey)) {
+            this.reconcileActiveExternalWatchers()
+          }
         }
+        this.setState(r, 'archived')
+        this.persist()
+        return { archived: true }
+      } finally {
+        this.archivingSessions.delete(p.sessionId)
       }
-      this.setState(r, 'archived')
-      this.persist()
-      return { archived: true }
     }) as never)
     L.handle('node.session.ask', ((p: ParamsOf<'node.session.ask'>) => this.ask(p)) as never)
     L.handle('node.session.transcript', ((p: ParamsOf<'node.session.transcript'>) => this.transcript(p)) as never)
@@ -3976,7 +4074,18 @@ export class DeviceNode {
       } catch (e) { throw this.subagentFailure(e, 'subagent prompt failed') }
     }) as never)
     L.handle('node.lease.acquire', (async (p: ParamsOf<'node.lease.acquire'>) => ({ lease: this.leases.acquire(await this.validateCwd(p.cwd), p.sessionId, p.ttlMs) })) as never)
-    L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => ({ released: this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason }) })) as never)
+    L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => {
+      const targetSessionId = p.sessionId ?? (p.leaseId ? this.leases.getById(p.leaseId)?.sessionId : undefined)
+      const released = this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason })
+      if (targetSessionId !== undefined && this.leases.all().every((l) => l.sessionId !== targetSessionId)) {
+        const rec = this.recs.get(targetSessionId)
+        if (rec && rec.meta.writes) {
+          rec.meta.writes = false
+          this.persist()
+        }
+      }
+      return { released }
+    }) as never)
     L.handle('node.tool.call', (async (p: ParamsOf<'node.tool.call'>) => {
       const t = this.tools.get(p.tool)
       // A tool the node did not declare in node.hello is refused with its own registry-backed code (open wire code:

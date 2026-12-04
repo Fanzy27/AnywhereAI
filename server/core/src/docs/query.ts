@@ -133,9 +133,18 @@ async function lexicalSearch(
     const ftsFilter = filterClause(1, o)
     const ftsArgs = [ftsQuery, ...ftsFilter.args, limit]
     const fts = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }>(
-      `SELECT path, revision, lang, ts_rank(fts, query)::float8 AS rank,
-              ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, query, 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
-         FROM documents, plainto_tsquery('simple', $1) AS query WHERE fts @@ query ${ftsFilter.sql} ORDER BY rank DESC, path COLLATE "C" LIMIT $${String(ftsArgs.length)}`,
+      `WITH q AS (SELECT plainto_tsquery('simple', $1) AS query),
+            ranked AS (
+              SELECT path, revision, lang, body, fts_tokens, ts_rank(fts, q.query)::float8 AS rank
+                FROM documents, q
+               WHERE fts @@ q.query ${ftsFilter.sql}
+               ORDER BY rank DESC, path COLLATE "C"
+               LIMIT $${String(ftsArgs.length)}
+            )
+       SELECT path, revision, lang, rank,
+              ts_headline('simple', CASE WHEN path ~* '\\.html?$' AND fts_tokens <> '' THEN fts_tokens ELSE body END, (SELECT query FROM q), 'MaxWords=24, MinWords=8, ShortWord=0') AS snippet
+         FROM ranked
+        ORDER BY rank DESC, path COLLATE "C"`,
       ftsArgs,
     )
     if (fts.rows.length > 0) {
@@ -228,27 +237,25 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
   const candLimit = Math.min(limit * 3, 100)
   const vecFilter = filterClause(2, o)
   const vecArgs = [queryLit, queryVec.length, ...vecFilter.args, candLimit]
-  let vecRes: { rows: { path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }[] }
-  try {
-    vecRes = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }>(
+  const [vecAttempt, lex] = await Promise.all([
+    q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string; vscore: number }>(
       `SELECT path, revision, lang, body, (1 - (embedding <=> $1::vector))::float8 AS vscore
          FROM documents
         WHERE embedding IS NOT NULL AND vector_dims(embedding) = $2 ${vecFilter.sql}
         ORDER BY embedding <=> $1::vector ASC, path COLLATE "C"
         LIMIT $${String(vecArgs.length)}`,
       vecArgs,
-    )
-  } catch {
-    const base = await lexicalSearch(q, text, o, limit)
-    return { ...base, degradedReason: 'pgvector_unavailable' }
+    ).then((res) => ({ ok: true as const, res }), () => ({ ok: false as const })),
+    lexicalSearch(q, text, o, candLimit),
+  ])
+  if (!vecAttempt.ok) {
+    return { mode: lex.mode, hits: lex.hits.slice(0, limit), degradedReason: 'pgvector_unavailable' }
   }
+  const vecRes = vecAttempt.res
 
   if (vecRes.rows.length === 0) {
-    const base = await lexicalSearch(q, text, o, limit)
-    return { ...base, degradedReason: 'no_embeddings' }
+    return { mode: lex.mode, hits: lex.hits.slice(0, limit), degradedReason: 'no_embeddings' }
   }
-
-  const lex = await lexicalSearch(q, text, o, candLimit)
 
   const K = 60
   interface CombinedEntry {

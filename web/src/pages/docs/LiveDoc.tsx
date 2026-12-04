@@ -29,6 +29,51 @@ export interface LiveDocHandle {
   insertImages: (files: File[]) => Promise<void>
 }
 
+export interface ActiveEdges {
+  hasBefore: boolean
+  before: string
+  hasAfter: boolean
+  after: string
+}
+
+export function computeActiveEdges(ls: readonly string[], from: number, len: number): ActiveEdges {
+  return {
+    hasBefore: from > 0,
+    before: from > 0 ? ls.slice(0, from).join('\n') : '',
+    hasAfter: from + len < ls.length,
+    after: from + len < ls.length ? ls.slice(from + len).join('\n') : '',
+  }
+}
+
+/**
+ * Pure state transition for toggling a rendered todo checkbox while an inline block editor may be open.
+ * Translates frozen rendered line coordinates (`post` lines shifted by `active.len - active.origLen`),
+ * flips the exact task line, and recomputes `activeEdges` + `origLen` so subsequent typing never
+ * reverts the checkbox toggle and `post` never duplicates active textarea lines.
+ */
+export function applyLiveToggleTask(
+  draft: string,
+  renderedLine: number,
+  active: { from: number; len: number; origLen: number } | null,
+): { changed: false } | { changed: true; nextDraft: string; targetLine: number; nextEdges: ActiveEdges | null; nextOrigLen: number | null } {
+  const targetLine = adjustLineForActive(renderedLine, active)
+  const ls = draft.split('\n')
+  const cur = ls[targetLine]
+  if (cur === undefined) return { changed: false }
+  const hasCr = cur.endsWith('\r')
+  const clean = hasCr ? cur.slice(0, -1) : cur
+  const next = toggleTaskLine(clean)
+  if (next === clean) return { changed: false }
+  ls[targetLine] = hasCr ? next + '\r' : next
+  return {
+    changed: true,
+    nextDraft: ls.join('\n'),
+    targetLine,
+    nextEdges: active ? computeActiveEdges(ls, active.from, active.len) : null,
+    nextOrigLen: active ? active.len : null,
+  }
+}
+
 interface Active {
   from: number
   /** number of source lines the textarea currently covers */
@@ -154,12 +199,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
   const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
   const captureActiveEdges = useCallback((ls: readonly string[], from: number, len: number) => {
-    activeEdgesRef.current = {
-      hasBefore: from > 0,
-      before: from > 0 ? ls.slice(0, from).join('\n') : '',
-      hasAfter: from + len < ls.length,
-      after: from + len < ls.length ? ls.slice(from + len).join('\n') : '',
-    }
+    activeEdgesRef.current = computeActiveEdges(ls, from, len)
   }, [])
 
   /* ---------- saving ---------- */
@@ -554,20 +594,14 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
 
   const toggleTask = useCallback((line: number) => {
     const a = activeRef.current
-    const actualLine = adjustLineForActive(line, a)
-    const ls = draftRef.current.split('\n')
-    const raw = ls[actualLine] ?? ''
-    const hasCr = raw.endsWith('\r')
-    const clean = hasCr ? raw.slice(0, -1) : raw
-    const next = toggleTaskLine(clean)
-    if (next === clean) return
-    ls[actualLine] = hasCr ? next + '\r' : next
+    const res = applyLiveToggleTask(draftRef.current, line, a)
+    if (!res.changed) return
     if (a) {
-      captureActiveEdges(ls, a.from, a.len)
-      if (a.origLen !== a.len) setAct({ ...a, origLen: a.len })
+      activeEdgesRef.current = res.nextEdges
+      if (res.nextOrigLen !== null && a.origLen !== res.nextOrigLen) setAct({ ...a, origLen: res.nextOrigLen })
     }
-    change(ls.join('\n'), true)
-  }, [change, captureActiveEdges, setAct])
+    change(res.nextDraft, true)
+  }, [change, setAct])
 
   /* ---------- keyboard inside the block editor ---------- */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {

@@ -21,6 +21,8 @@ export interface EventRow { id: number; external_id: string; subject_id: string 
 
 export interface WindowOpts { idleMinutes?: number; maxEvents?: number; maxSources?: number; scanEvents?: number }
 const newId = (): string => 'win_' + randomBytes(9).toString('base64url')
+const WINDOW_BUILD_LOCK_NS = 727_011
+const WINDOW_CLAIM_LOCK_NS = 727_012
 
 interface Group { subjectId: string | null; subjectKind: string | null; events: EventRow[] }
 
@@ -90,7 +92,7 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
   let created = 0
   for (const s of sources) {
     created += await db.tx(async (tx) => {
-      await tx.query(`SELECT pg_advisory_xact_lock(hashtext('aa_source_windows:' || $1))`, [s.id])
+      await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [WINDOW_BUILD_LOCK_NS, s.id])
       // Track watermark per (source_id, subject_id) so closing a window on subject B never skips open events of subject A.
       const events = (await tx.query<EventRow>(
         `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
@@ -120,6 +122,7 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
           const last = win[win.length - 1] as EventRow
           const range = occurredRange(win)
           const reason = g.subjectKind === 'meeting' || win.every((e) => e.kind === 'meeting') ? 'meeting_end' : win.length >= maxEvents ? 'size' : 'idle'
+          // Guard NULL subject_id explicitly (standard SQL UNIQUE treats NULL != NULL).
           const r = await tx.query(
             `INSERT INTO source_windows(id, source_id, subject_id, subject_kind, from_event_id, to_event_id, event_count, first_occurred_at, last_occurred_at, closed_reason, state, closed_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'closed',$11
@@ -142,7 +145,7 @@ export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now
 export async function closePendingTail(db: Db, sourceId: string, now = Date.now(), maxEvents = 50): Promise<{ created: number }> {
   const chunkCap = Math.max(1, maxEvents)
   const created = await db.tx(async (tx) => {
-    await tx.query(`SELECT pg_advisory_xact_lock(hashtext('aa_source_windows:' || $1))`, [sourceId])
+    await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [WINDOW_BUILD_LOCK_NS, sourceId])
     const events = (await tx.query<EventRow>(
       `SELECT e.id, e.external_id, e.subject_id, e.subject_kind, e.kind, e.occurred_at, e.received_at, e.actor, e.conversation, e.title, e.text
          FROM source_events e
@@ -186,8 +189,31 @@ export async function closePendingTail(db: Db, sourceId: string, now = Date.now(
   return { created }
 }
 
-/** Atomically take the oldest due window for processing (optionally scoped to one `sourceId`). */
-export async function claimWindow(db: Db, now = Date.now(), deadlineMs = 15 * 60_000, sourceId?: string): Promise<WindowRow | undefined> {
+/** Atomically take the oldest due window for processing (optionally scoped to one `sourceId` and/or enforcing a global in-flight `maxProcessing` cap). */
+export async function claimWindow(
+  db: Db,
+  now = Date.now(),
+  deadlineMs = 15 * 60_000,
+  sourceOrOpts?: string | { sourceId?: string | undefined; maxProcessing?: number | undefined },
+): Promise<WindowRow | undefined> {
+  const sourceId = typeof sourceOrOpts === 'string' ? sourceOrOpts : sourceOrOpts?.sourceId
+  const cap = typeof sourceOrOpts === 'object' ? sourceOrOpts?.maxProcessing : undefined
+  if (cap !== undefined && cap > 0) {
+    return db.tx(async (tx) => {
+      await tx.query(`SELECT pg_advisory_xact_lock($1::int, 1)`, [WINDOW_CLAIM_LOCK_NS])
+      const active = Number((await tx.query<{ n: string }>(`SELECT count(*)::text AS n FROM source_windows WHERE state='processing'`)).rows[0]?.n ?? 0)
+      if (active >= cap) return undefined
+      const r = await tx.query<WindowRow>(
+        `UPDATE source_windows SET state='processing', attempts=attempts+1, next_attempt_at=$2
+          WHERE id = (SELECT id FROM source_windows
+                       WHERE state='closed'
+                         AND ($3::text IS NULL OR source_id = $3)
+                         AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+                       ORDER BY closed_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+          RETURNING *`, [now, now + deadlineMs, sourceId ?? null])
+      return r.rows[0]
+    })
+  }
   const r = await db.query<WindowRow>(
     `UPDATE source_windows SET state='processing', attempts=attempts+1, next_attempt_at=$2
       WHERE id = (SELECT id FROM source_windows

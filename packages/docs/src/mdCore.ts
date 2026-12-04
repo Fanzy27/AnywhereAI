@@ -138,9 +138,13 @@ function scanValue(s: string, i: number): number {
   return j
 }
 
+const TODO_COMMENT_RE = /<!--\s*todo:([^\s>]*)([\s\S]*?)-->/
+const EVENT_COMMENT_RE = /<!--\s*event:([^\s>]*)([\s\S]*?)-->/
+
 /** Find the first `<!-- kind:id key=value … -->` in a line. */
 export function findComment(line: string, kind: 'todo' | 'event'): MetaComment | null {
-  const m = new RegExp(`<!--\\s*${kind}:([^\\s>]*)([\\s\\S]*?)-->`).exec(line)
+  if (!line.includes('<!--')) return null
+  const m = (kind === 'todo' ? TODO_COMMENT_RE : EVENT_COMMENT_RE).exec(line)
   if (!m) return null
   const body = m[2]
   const fields: Record<string, unknown> = {}, order: string[] = [], errors: string[] = []
@@ -173,9 +177,20 @@ export function formatComment(kind: 'todo' | 'event', id: string, entries: [stri
 /* ---------------- @tags ---------------- */
 export const tagEnc = (v: string) => v.replace(/%/g, '%25').replace(/\)/g, '%29').replace(/\s*\n\s*/g, ' ')
 export const tagDec = (v: string) => v.replace(/%29/g, ')').replace(/%25/g, '%')
-const tagRe = (names: string[]) => new RegExp(`(\\s*)@(${names.join('|')})\\(([^)]*)\\)`, 'g')
+const TAG_RE_CACHE = new Map<string, RegExp>()
+const tagRe = (names: string[]): RegExp => {
+  const key = names.join('|')
+  let re = TAG_RE_CACHE.get(key)
+  if (!re) {
+    re = new RegExp(`(\\s*)@(${key})\\(([^)]*)\\)`, 'g')
+    if (TAG_RE_CACHE.size < 64) TAG_RE_CACHE.set(key, re)
+  }
+  re.lastIndex = 0
+  return re
+}
 export interface FoundTag { name: string; value: string; raw: string; index: number }
 export function findTags(content: string, names: string[]): FoundTag[] {
+  if (!content.includes('@')) return []
   return [...content.matchAll(tagRe(names))].map((m) => ({ name: m[2], value: tagDec(m[3]), raw: m[0], index: m.index ?? 0 }))
 }
 /**

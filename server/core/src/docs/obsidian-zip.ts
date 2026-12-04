@@ -216,7 +216,6 @@ export function readObsidianZip(zipBase64: string): ObsidianFileInput[] {
     } else {
       throw new ProtocolError('E_VALIDATION', `unsupported zip compression method (${String(method)}) for "${name}"`)
     }
-
     if (raw.length > MIN_RATIO_CHECK_ENTRY_BYTES && compSize > 0 && raw.length / compSize > MAX_ZIP_BOMB_RATIO) {
       throw new ProtocolError('E_VALIDATION', `entry "${name}" exceeds compression ratio limit (possible zip bomb)`)
     }

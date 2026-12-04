@@ -18,36 +18,36 @@ export interface MarkdownBlockSegment {
 }
 
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/
+const REF_DEF_RE = /^\s*\[[^\]]+\]:\s+/m
 
-/**
- * Split Markdown into independent top-level blocks separated by blank lines outside fenced code blocks
- * and display math (`$$`) blocks. Preserves reference-style link definitions by keeping documents that
- * contain reference definitions (`[id]: url`) or footnotes (`[^id]:`) intact when needed.
- */
-export function splitStableMarkdownBlocks(source: string, streaming: boolean): MarkdownBlockSegment[] {
-  if (!source) return []
-  // Footnotes or reference-link definitions can reference earlier blocks: render as a single block to stay accurate.
-  if (/^\s*\[[^\]]+\]:\s+/m.test(source)) {
-    return [{
-      key: 'b0',
-      content: streaming ? safeRemend(source) : source,
-      settled: !streaming,
-    }]
-  }
+interface ScannedRawBlock {
+  readonly raw: string
+  /** Character offset in `source` immediately after the blank line(s) closing this block (only valid when closed). */
+  readonly endAfterBlank: number
+  readonly closed: boolean
+}
 
-  const lines = source.split('\n')
-  const rawBlocks: string[] = []
-  let current: string[] = []
+function scanTopLevelBlocks(source: string, startOffset = 0): ScannedRawBlock[] {
+  const blocks: ScannedRawBlock[] = []
+  const len = source.length
+  let pos = startOffset
+  let blockStart = -1
+  let blockEnd = -1
   let inFence: { ch: string; len: number } | null = null
   let inMathBlock = false
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
+  while (pos <= len) {
+    const nl = source.indexOf('\n', pos)
+    const lineEnd = nl === -1 ? len : nl
+    const line = source.slice(pos, lineEnd)
     const trimmed = line.trim()
+    const nextPos = nl === -1 ? len + 1 : nl + 1
 
     if (!inFence && trimmed === '$$') {
       inMathBlock = !inMathBlock
-      current.push(line)
+      if (blockStart === -1) blockStart = pos
+      blockEnd = lineEnd
+      pos = nextPos
       continue
     }
 
@@ -61,37 +61,193 @@ export function splitStableMarkdownBlocks(source: string, streaming: boolean): M
         } else if (inFence.ch === ch && marker.length >= inFence.len && trimmed === ch.repeat(marker.length)) {
           inFence = null
         }
-        current.push(line)
+        if (blockStart === -1) blockStart = pos
+        blockEnd = lineEnd
+        pos = nextPos
         continue
       }
     }
 
     if (!inFence && !inMathBlock && trimmed === '') {
-      if (current.length > 0) {
-        rawBlocks.push(current.join('\n'))
-        current = []
+      if (blockStart !== -1) {
+        blocks.push({
+          raw: source.slice(blockStart, blockEnd),
+          endAfterBlank: nl === -1 ? len : nl + 1,
+          closed: true,
+        })
+        blockStart = -1
+        blockEnd = -1
       }
+      pos = nextPos
       continue
     }
 
-    current.push(line)
+    if (blockStart === -1) blockStart = pos
+    blockEnd = lineEnd
+    pos = nextPos
   }
 
-  if (current.length > 0) {
-    rawBlocks.push(current.join('\n'))
+  if (blockStart !== -1) {
+    blocks.push({
+      raw: source.slice(blockStart, blockEnd),
+      endAfterBlank: len,
+      closed: false,
+    })
+  }
+  return blocks
+}
+
+/**
+ * Split Markdown into independent top-level blocks separated by blank lines outside fenced code blocks
+ * and display math (`$$`) blocks. Preserves reference-style link definitions by keeping documents that
+ * contain reference definitions (`[id]: url`) or footnotes (`[^id]:`) intact when needed.
+ */
+export function splitStableMarkdownBlocks(source: string, streaming: boolean): MarkdownBlockSegment[] {
+  if (!source) return []
+  // Footnotes or reference-link definitions can reference earlier blocks: render as a single block to stay accurate.
+  if (REF_DEF_RE.test(source)) {
+    return [{
+      key: 'b0',
+      content: streaming ? safeRemend(source) : source,
+      settled: !streaming,
+    }]
   }
 
+  const rawBlocks = scanTopLevelBlocks(source, 0)
   if (rawBlocks.length === 0) return []
 
-  return rawBlocks.map((block, idx) => {
-    const isLast = idx === rawBlocks.length - 1
+  const lastIdx = rawBlocks.length - 1
+  const out: MarkdownBlockSegment[] = new Array(rawBlocks.length)
+  for (let idx = 0; idx < rawBlocks.length; idx++) {
+    const block = rawBlocks[idx]!.raw
+    const isLast = idx === lastIdx
     const settled = !streaming || !isLast
-    return {
+    out[idx] = {
       key: `b${idx}`,
       content: streaming && isLast ? safeRemend(block) : block,
       settled,
     }
-  })
+  }
+  return out
+}
+
+/**
+ * Incremental O(1)-amortized streaming Markdown block splitter & per-block normalizer.
+ * Completed prefix blocks (separated by blank lines outside code fences / math) are scanned and transformed
+ * EXACTLY ONCE and retain strict `===` `MarkdownBlockSegment` references across subsequent deltas.
+ * Only the active trailing block is scanned, normalized, and repaired via `remend()`.
+ */
+export class IncrementalMarkdownBlocks {
+  private prevSource = ''
+  private prevStreaming = false
+  private settledOffset = 0
+  private settledPrefix = ''
+  private settledSegments: MarkdownBlockSegment[] = []
+  private lastResult: MarkdownBlockSegment[] = []
+  private hasRefDef = false
+  private prevTransform: ((block: string) => string) | undefined
+
+  reset(): void {
+    this.prevSource = ''
+    this.prevStreaming = false
+    this.settledOffset = 0
+    this.settledPrefix = ''
+    this.settledSegments = []
+    this.lastResult = []
+    this.hasRefDef = false
+  }
+
+  update(
+    source: string,
+    streaming: boolean,
+    transform?: (block: string) => string,
+  ): MarkdownBlockSegment[] {
+    if (!source) {
+      this.reset()
+      return []
+    }
+    if (
+      source === this.prevSource
+      && streaming === this.prevStreaming
+      && transform === this.prevTransform
+    ) {
+      return this.lastResult
+    }
+    const prefixStillValid =
+      this.prevTransform === transform
+      && !this.hasRefDef
+      && this.settledOffset > 0
+      && source.length >= this.settledOffset
+      && source.startsWith(this.settledPrefix)
+
+    if (!prefixStillValid) {
+      this.reset()
+      this.prevTransform = transform
+    }
+
+    const tailSlice = this.settledOffset > 0 ? source.slice(this.settledOffset) : source
+    if (REF_DEF_RE.test(tailSlice)) {
+      this.hasRefDef = true
+      this.settledOffset = 0
+      this.settledPrefix = ''
+      this.settledSegments = []
+      this.prevSource = source
+      this.prevStreaming = streaming
+      const full = transform ? transform(source) : source
+      this.lastResult = [{
+        key: 'b0',
+        content: streaming ? safeRemend(full) : full,
+        settled: !streaming,
+      }]
+      return this.lastResult
+    }
+
+    const scanned = scanTopLevelBlocks(source, this.settledOffset)
+    if (scanned.length === 0) {
+      this.prevSource = source
+      this.prevStreaming = streaming
+      this.lastResult = this.settledSegments.slice()
+      return this.lastResult
+    }
+
+    // Only permanently settle blocks closed by a blank line (`b.closed === true`) and strictly before the trailing
+    // block while `streaming === true`. Unclosed trailing blocks (even when `streaming === false`) must NOT advance
+    // `settledOffset`, so a subsequent append ("hello" -> "hello world" or an unclosed code fence continuing) never
+    // splits a single block into two.
+    const maxSettle = streaming ? Math.max(0, scanned.length - 1) : scanned.length
+    let settledNew = 0
+    for (let i = 0; i < maxSettle; i++) {
+      const b = scanned[i]!
+      if (!b.closed) break
+      const content = transform ? transform(b.raw) : b.raw
+      this.settledSegments.push({
+        key: `b${this.settledSegments.length}`,
+        content,
+        settled: true,
+      })
+      this.settledOffset = b.endAfterBlank
+      settledNew++
+    }
+    if (settledNew > 0) {
+      this.settledPrefix = source.slice(0, this.settledOffset)
+    }
+    this.prevSource = source
+    this.prevStreaming = streaming
+
+    const out = this.settledSegments.slice()
+    for (let i = settledNew; i < scanned.length; i++) {
+      const b = scanned[i]!
+      const isLast = i === scanned.length - 1
+      const rawContent = transform ? transform(b.raw) : b.raw
+      out.push({
+        key: `b${out.length}`,
+        content: streaming && isLast ? safeRemend(rawContent) : rawContent,
+        settled: !streaming || !isLast,
+      })
+    }
+    this.lastResult = out
+    return out
+  }
 }
 
 function safeRemend(text: string): string {

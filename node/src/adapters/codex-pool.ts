@@ -83,6 +83,8 @@ interface PoolEntry {
 
 export class CodexSharedServerPool {
   private readonly entries = new Map<string, PoolEntry[]>()
+  /** Coalesces concurrent cold spawns per key so N simultaneous acquires launch 1 server (zero orphaned processes). */
+  private readonly spawning = new Map<string, Promise<PoolEntry>>()
   private readonly idleStopMs: number
   private readonly rssCeilingKb: number
   private readonly ownership: ProviderOwnershipJournal | undefined
@@ -99,18 +101,34 @@ export class CodexSharedServerPool {
     this.remote = opts.remote
   }
 
+  private getOrSpawnEntry(key: string, spec: LaunchSpec, withFeatureArgs = true): Promise<PoolEntry> {
+    const existing = (this.entries.get(key) ?? []).find((e) => !e.draining && !e.exited)
+    if (existing) {
+      if (!this.remote) this.checkRssAsync(existing)
+      return Promise.resolve(existing)
+    }
+    const inflight = this.spawning.get(key)
+    if (inflight) return inflight
+    const p = this.spawnEntry(key, spec, withFeatureArgs).then((entry) => {
+      if (!entry.exited) {
+        const current = this.entries.get(key) ?? []
+        if (!current.includes(entry)) {
+          current.push(entry)
+          this.entries.set(key, current)
+        }
+      }
+      return entry
+    }).finally(() => {
+      if (this.spawning.get(key) === p) this.spawning.delete(key)
+    })
+    this.spawning.set(key, p)
+    return p
+  }
+
   /** Obtain a ready shared `codex app-server` for `spec`, starting one if no healthy non-draining server exists. */
   async acquire(spec: LaunchSpec, handlers: CodexPoolHandlers): Promise<PooledCodexServer> {
     const key = `${this.remote ? `remote:${this.remote.id}:` : ''}${codexSpecKey(spec)}`
-    const group = this.entries.get(key) ?? []
-    let entry = group.find((e) => !e.draining && !e.exited)
-    if (entry) {
-      if (!this.remote) this.checkRssAsync(entry)
-    } else {
-      entry = await this.spawnEntry(key, spec)
-      group.push(entry)
-      this.entries.set(key, group)
-    }
+    let entry = await this.getOrSpawnEntry(key, spec, true)
     this.cancelIdle(entry)
     entry.handlers.add(handlers)
     try {
@@ -122,10 +140,8 @@ export class CodexSharedServerPool {
       // Fallback: older Codex CLIs (e.g. remote 0.165) may reject experimental featureArgs on launch.
       if (this.featureArgs.length > 0 && entry.exited) {
         const retryKey = `${key}:nofeatures`
-        const fallback = await this.spawnEntry(retryKey, spec, false)
-        const retryGroup = this.entries.get(retryKey) ?? []
-        retryGroup.push(fallback)
-        this.entries.set(retryKey, retryGroup)
+        const fallback = await this.getOrSpawnEntry(retryKey, spec, false)
+        this.cancelIdle(fallback)
         fallback.handlers.add(handlers)
         try {
           await fallback.ready
@@ -142,20 +158,31 @@ export class CodexSharedServerPool {
     }
 
     const activeEntry = entry
+    let handleLeases = 0
+    // If the caller never acquires a lease (e.g. one-shot catalog probe), still reap after idleStopMs.
+    this.maybeScheduleIdle(activeEntry)
     return {
-      key,
+      key: activeEntry.key,
       rpc: activeEntry.rpc,
       get pid() { return activeEntry.proc.child.pid },
       get draining() { return activeEntry.draining },
       get exited() { return activeEntry.exited },
       acquireLease: (id: string) => {
+        if (!this.remote) this.checkRssAsync(activeEntry)
         this.cancelIdle(activeEntry)
+        activeEntry.handlers.add(handlers)
         activeEntry.leases.add(id)
+        handleLeases += 1
         let released = false
         return () => {
           if (released) return
           released = true
           activeEntry.leases.delete(id)
+          handleLeases = Math.max(0, handleLeases - 1)
+          if (handleLeases === 0) {
+            // Detach this handle's callbacks when it holds no active leases so closed callers never leak listeners.
+            activeEntry.handlers.delete(handlers)
+          }
           if (activeEntry.leases.size === 0) {
             if (activeEntry.draining) void this.stopEntry(activeEntry)
             else this.maybeScheduleIdle(activeEntry)
@@ -325,8 +352,18 @@ export class CodexSharedServerPool {
     this.removeEntry(entry)
     if (!entry.exited) {
       entry.exited = true
-      entry.rpc.close(new Error('codex shared server stopped'))
+      const err = new Error('codex shared server stopped')
+      entry.rpc.close(err)
+      const listeners = [...entry.handlers]
+      entry.handlers.clear()
+      entry.leases.clear()
+      for (const h of listeners) {
+        try { h.onExit(err) } catch { /* ignore */ }
+      }
       await entry.proc.stop({ immediate }).catch(() => undefined)
+    } else {
+      entry.handlers.clear()
+      entry.leases.clear()
     }
     entry.ownership?.remove()
     entry.ownership = undefined

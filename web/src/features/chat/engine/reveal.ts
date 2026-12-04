@@ -51,13 +51,20 @@ export function pacedTextEnd(text: string, position: number, holdPartialWord: bo
 
 export function arriveText(prev: TextRevealState, source: string, at: number): TextRevealState {
   if (source === prev.source) return prev
-  if (!source.startsWith(prev.source)) {
+  const prevLen = prev.source.length
+  if (source.length < prevLen || !source.startsWith(prev.source)) {
     return { source, shown: source.length, arrivals: [] }
+  }
+  const last = prev.arrivals[prev.arrivals.length - 1]
+  if (last && last.at === at) {
+    const arrivals = prev.arrivals.slice()
+    arrivals[arrivals.length - 1] = { from: last.from, to: source.length, at }
+    return { ...prev, source, arrivals }
   }
   return {
     ...prev,
     source,
-    arrivals: [...prev.arrivals, { from: prev.source.length, to: source.length, at }],
+    arrivals: [...prev.arrivals, { from: prevLen, to: source.length, at }],
   }
 }
 
@@ -118,7 +125,9 @@ export function createRevealScheduler(
     row.waiting = undefined
     waiting.delete(row)
     if (!step) return
-    row.steppedAt = Math.max(at, now())
+    // Record the VSync-aligned frame timestamp (`at`) rather than `now()`, otherwise a 1-2ms main-thread offset
+    // pushes `steppedAt + 16ms` past the next 16.67ms 60Hz VSync and drops every second frame to 30fps.
+    row.steppedAt = at
     step()
   }
 
@@ -145,10 +154,12 @@ export function createRevealScheduler(
     }
   }
 
+  // Allow 0.5ms VSync jitter so 59.94Hz/60Hz displays (~16.0-16.7ms) never skip alternate frames while 120Hz (8.3ms) stays paced.
+  const minStepGap = Math.max(0, stepMs - 0.5)
   const onFrame = (frameStart: number) => {
     frame = undefined
     const row = nextRow()
-    if (row && frameStart >= row.steppedAt + stepMs && !inputPending()) {
+    if (row && frameStart >= row.steppedAt + minStepGap && !inputPending()) {
       fire(row, frameStart)
     }
     schedule(now())

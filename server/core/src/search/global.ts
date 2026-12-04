@@ -207,11 +207,12 @@ export async function runGlobalSearch(
   const includeSealed = rawQuery.includeSealed === 'true'
   const types = parseRequestedTypes(rawQuery.types)
 
-  let docsMode: GlobalSearchResponse['docsMode'] = 'fts'
-  let docsDegradedReason: DegradedReason | undefined
-  let docs: GlobalSearchDocHit[] = []
-
-  if (types.has('doc')) {
+  const searchDocsBucket = async (): Promise<{
+    docsMode: GlobalSearchResponse['docsMode']
+    docsDegradedReason: DegradedReason | undefined
+    docs: GlobalSearchDocHit[]
+  }> => {
+    if (!types.has('doc')) return { docsMode: 'fts', docsDegradedReason: undefined, docs: [] }
     const res = await searchDocs(deps.hub.db, q, {
       limit,
       tokenize: deps.tokenize,
@@ -219,8 +220,6 @@ export async function runGlobalSearch(
       embedder: deps.embedder,
       excludeSealed: !includeSealed,
     })
-    docsMode = res.mode
-    docsDegradedReason = res.degradedReason
     const hitPaths = res.hits.map((h) => h.path)
     const metaMap = new Map<string, { body: string; updated_at: string | number; agent_access: string }>()
     if (hitPaths.length > 0) {
@@ -232,7 +231,7 @@ export async function runGlobalSearch(
       ).rows
       for (const r of metaRows) metaMap.set(r.path, r)
     }
-    docs = res.hits.map((h) => {
+    const docs = res.hits.map((h) => {
       const meta = metaMap.get(h.path)
       const body = meta?.body ?? ''
       const zone = docZoneOf(h.path, body)
@@ -251,10 +250,11 @@ export async function runGlobalSearch(
         ...(isSealed ? { sealed: true } : {}),
       }
     })
+    return { docsMode: res.mode, docsDegradedReason: res.degradedReason, docs }
   }
 
-  let sessions: GlobalSearchSessionHit[] = []
-  if (types.has('session')) {
+  const searchSessionsBucket = async (): Promise<GlobalSearchSessionHit[]> => {
+    if (!types.has('session')) return []
     const [mon, rep] = await Promise.all([
       resolveMonitorBot(deps.hub.db, deps.hub, deps.cfg).catch(() => null),
       resolveReporterBot(deps.hub.db, deps.hub, deps.cfg).catch(() => null),
@@ -334,7 +334,7 @@ export async function runGlobalSearch(
       )
     ).rows
 
-    sessions = rows.map((r) => {
+    return rows.map((r) => {
       if (r.privacy !== 'normal') {
         const matchField: GlobalSearchSessionHit['matchField'] =
           !r.title.toLowerCase().includes(ql) && r.agent_id.toLowerCase().includes(ql) ? 'agent' : 'title'
@@ -383,8 +383,8 @@ export async function runGlobalSearch(
     })
   }
 
-  let tasks: GlobalSearchTaskHit[] = []
-  if (types.has('task')) {
+  const searchTasksBucket = async (): Promise<GlobalSearchTaskHit[]> => {
+    if (!types.has('task')) return []
     const taskRows = (
       await deps.hub.db.query<{
         id: string
@@ -407,7 +407,7 @@ export async function runGlobalSearch(
       )
     ).rows
 
-    tasks = taskRows.map((t) => {
+    return taskRows.map((t) => {
       const sourceText =
         t.result && t.result.toLowerCase().includes(ql)
           ? t.result
@@ -427,8 +427,9 @@ export async function runGlobalSearch(
     })
   }
 
-  let todos: GlobalSearchTodoHit[] = []
-  if (types.has('todo')) {
+  const searchTodosBucket = async (): Promise<GlobalSearchTodoHit[]> => {
+    if (!types.has('todo')) return []
+    const todos: GlobalSearchTodoHit[] = []
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
     const todoDocs = (
       await deps.hub.db.query<{ path: string; body: string }>(
@@ -468,10 +469,12 @@ export async function runGlobalSearch(
       }
       if (todos.length >= limit) break
     }
+    return todos
   }
 
-  let events: GlobalSearchEventHit[] = []
-  if (types.has('event')) {
+  const searchEventsBucket = async (): Promise<GlobalSearchEventHit[]> => {
+    if (!types.has('event')) return []
+    const events: GlobalSearchEventHit[] = []
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
     const eventDocs = (
       await deps.hub.db.query<{ path: string; body: string }>(
@@ -512,13 +515,14 @@ export async function runGlobalSearch(
       }
       if (events.length >= limit) break
     }
+    return events
   }
 
-  let sources: GlobalSearchSourceHit[] = []
-  if (types.has('source')) {
+  const searchSourcesBucket = async (): Promise<GlobalSearchSourceHit[]> => {
+    if (!types.has('source')) return []
     const srcSvc = deps.hub.sources?.service ?? new SourcesService(deps.hub.db)
     const allSources = await srcSvc.list()
-    sources = allSources
+    return allSources
       .filter((s) =>
         s.name.toLowerCase().includes(ql) ||
         s.kind.toLowerCase().includes(ql) ||
@@ -535,8 +539,8 @@ export async function runGlobalSearch(
       }))
   }
 
-  let projects: GlobalSearchProjectHit[] = []
-  if (types.has('project')) {
+  const searchProjectsBucket = async (): Promise<GlobalSearchProjectHit[]> => {
+    if (!types.has('project')) return []
     const archivedSql = includeArchived ? '' : `AND p.status <> 'archived'`
     const projRows = (
       await deps.hub.db.query<{
@@ -573,7 +577,7 @@ export async function runGlobalSearch(
         [pat, q, limit],
       )
     ).rows
-    projects = projRows.map((r) => ({
+    return projRows.map((r) => ({
       id: r.id,
       name: r.name,
       slug: r.slug,
@@ -589,6 +593,16 @@ export async function runGlobalSearch(
       updatedAt: Number(r.updated_at),
     }))
   }
+
+  const [{ docsMode, docsDegradedReason, docs }, sessions, tasks, todos, events, sources, projects] = await Promise.all([
+    searchDocsBucket(),
+    searchSessionsBucket(),
+    searchTasksBucket(),
+    searchTodosBucket(),
+    searchEventsBucket(),
+    searchSourcesBucket(),
+    searchProjectsBucket(),
+  ])
 
   return {
     query: q,

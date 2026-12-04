@@ -67,16 +67,19 @@ export class SessionStream {
   stop(): void {
     this.stopped = true; this.epoch++
     this.closeSource()
-    if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
+    this.clearTimer()
   }
   /** Reconnect now (e.g. the tab became visible again or the network is back). Resets backoff counter. */
   kick(): void {
     if (this.stopped || this.state === 'live') return
     this.attempt = 0
-    if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
+    this.clearTimer()
     void this.connect()
   }
 
+  private clearTimer(): void {
+    if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
+  }
   private set(s: ConnState, error?: ApiError): void {
     if (this.state === s && !error) return
     this.state = s
@@ -86,10 +89,13 @@ export class SessionStream {
 
   private schedule(delay: number): void {
     if (this.stopped) return
+    this.clearTimer()
     this.timer = (this.o.setTimer ?? ((fn, ms) => setTimeout(fn, ms)))(() => { this.timer = null; void this.connect() }, delay)
   }
   private fail(error?: ApiError, immediate = false): void {
     if (this.stopped) return
+    this.epoch++
+    this.clearTimer()
     this.closeSource()
     // Fatal auth: stop retrying; go to dedicated 'auth' state so the UI can show a re-pair prompt.
     if (error && AUTH_CODES.has(error.code)) { this.set('auth', error); return }
@@ -103,6 +109,7 @@ export class SessionStream {
   private async connect(): Promise<void> {
     if (this.stopped) return
     const epoch = ++this.epoch
+    this.clearTimer()
     this.closeSource()
     this.set(this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting')
     let ticket: string
@@ -133,30 +140,37 @@ export class SessionStream {
       case 'subscribed':
         this.attempt = 0; this.everLive = true; this.lastLiveAt = Date.now(); this.set('live'); this.o.onMessage(m); return
       case 'snapshot_required': {
+        if (epoch !== this.epoch) return
+        const recoveryEpoch = ++this.epoch
+        this.clearTimer()
         this.closeSource()
         try {
           const seq = await this.o.onSnapshotRequired(m.reason, m.asOfSeq)
-          if (this.stopped || epoch !== this.epoch) return
+          if (this.stopped || recoveryEpoch !== this.epoch) return
           this.cursor = seq
           this.attempt = Math.min(this.attempt, 1)
           void this.connect()
-        } catch (e) { if (epoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
+        } catch (e) { if (recoveryEpoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
         return
       }
       case 'closing':
+        if (epoch !== this.epoch) return
         this.o.onMessage(m)
         if (epoch === this.epoch) this.fail(undefined, m.reason === 'client_gone')
         return
       case 'reset': {
+        if (epoch !== this.epoch) return
+        const recoveryEpoch = ++this.epoch
+        this.clearTimer()
         this.closeSource()
         try {
           const seq = await this.o.onSnapshotRequired('reset', m.resetSeq)
-          if (this.stopped || epoch !== this.epoch) return
+          if (this.stopped || recoveryEpoch !== this.epoch) return
           this.cursor = seq
           this.attempt = Math.min(this.attempt, 1)
           this.o.onMessage(m)
           void this.connect()
-        } catch (e) { if (epoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
+        } catch (e) { if (recoveryEpoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
         return
       }
       default:
@@ -242,12 +256,25 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
   let connectTimer: ReturnType<typeof setTimeout> | undefined
   if (o.connectTimeoutMs && o.connectTimeoutMs > 0) {
     connectTimer = setTimeout(() => base.ctl.abort(), o.connectTimeoutMs)
+    ;(connectTimer as unknown as { unref?: () => void }).unref?.()
   }
   try {
     res = await f(url, { headers: { accept: 'text/event-stream', ...(headers ?? {}) }, signal: base.ctl.signal, cache: 'no-store' })
-  } catch { if (connectTimer) clearTimeout(connectTimer); base.source.onerror?.({}); return { ok: false, status: 0 } }   // transport failure: no status; source reports the error
+  } catch {
+    if (connectTimer) clearTimeout(connectTimer)
+    base.release()
+    base.source.onerror?.({})
+    return { ok: false, status: 0 }
+  }   // transport failure: no status; source reports the error
   if (connectTimer) clearTimeout(connectTimer)
-  if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
+  if (!res.ok || !res.body) {
+    if (res.body && typeof res.body.cancel === 'function') {
+      try { void res.body.cancel().catch(() => {}) } catch { /* ignore */ }
+    }
+    base.release()
+    base.source.onerror?.({})
+    return { ok: false, status: res.status }
+  }
   const cursorHeader = res.headers?.get?.('x-sse-cursor')?.trim() || undefined
   const streamIdHeader = res.headers?.get?.('x-sse-stream-id')?.trim() || undefined
   o.onOpen?.({ ...(cursorHeader ? { cursor: cursorHeader } : {}), ...(streamIdHeader ? { streamId: streamIdHeader } : {}) })

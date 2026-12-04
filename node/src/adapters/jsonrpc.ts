@@ -58,10 +58,33 @@ export class JsonRpcPeer {
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined
-      const done = (fn: (v: unknown) => void) => (v: unknown): void => { if (timer) clearTimeout(timer); fn(v) }
+      const onAbort = (): void => {
+        if (this.pending.delete(id)) {
+          cleanup()
+          reject(opts.signal?.reason ?? new Error('aborted'))
+        }
+      }
+      const cleanup = (): void => {
+        if (timer) { clearTimeout(timer); timer = undefined }
+        opts.signal?.removeEventListener('abort', onAbort)
+      }
+      const done = (fn: (v: unknown) => void) => (v: unknown): void => { cleanup(); fn(v) }
       this.pending.set(id, { resolve: done(resolve), reject: done(reject) })
-      if (timeout > 0) timer = setTimeout(() => { if (this.pending.delete(id)) reject(new Error(`${method} timed out`)) }, timeout)
-  try { this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }) } catch (e) { this.pending.delete(id); (done(reject))(e) }
+      if (opts.signal) opts.signal.addEventListener('abort', onAbort, { once: true })
+      if (timeout > 0) {
+        timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            cleanup()
+            reject(new Error(`${method} timed out`))
+          }
+        }, timeout)
+      }
+      try {
+        this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })
+      } catch (e) {
+        this.pending.delete(id)
+        done(reject)(e)
+      }
     })
   }
 

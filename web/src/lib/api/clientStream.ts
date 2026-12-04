@@ -678,6 +678,7 @@ export class ClientEventStream {
     if (this.stopped || this.paused) return
     const epoch = ++this.epoch
     this.connectStartedAt = Date.now()
+    this.clearTimer()
     this.closeSource()
     this.clearWatchdog()
     const nextConnState = this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting'
@@ -858,6 +859,8 @@ export class ClientEventStream {
 
   private fail(error?: ApiError, status = 0, immediate = false): void {
     if (this.stopped || this.paused) return
+    this.epoch++
+    this.clearTimer()
     this.clearWatchdog()
     this.closeSource()
     if (error && AUTH_CODES.has(error.code)) { this.stopped = true; this.setState('auth', error); return }
@@ -882,6 +885,7 @@ export class ClientEventStream {
 
 let singleton: ClientEventStream | null = null
 let visibilityBound = false
+let hubChangeBound = false
 
 function bindVisibility(): void {
   if (visibilityBound || typeof document === 'undefined') return
@@ -956,8 +960,11 @@ export function clientStream(): ClientEventStream {
   if (!singleton) {
     singleton = new ClientEventStream()
     bindVisibility()
-    // A credentials change invalidates the old connection generation; rebuild instead of re-authorizing it.
-    onHubChange(() => singleton?.restart())
+    if (!hubChangeBound) {
+      hubChangeBound = true
+      // A credentials change invalidates the old connection generation; rebuild instead of re-authorizing it.
+      onHubChange(() => singleton?.restart())
+    }
   }
   return singleton
 }
