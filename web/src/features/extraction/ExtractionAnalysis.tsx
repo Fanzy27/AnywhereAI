@@ -4,7 +4,7 @@
  * `GET /sources/:id/analysis` / `GET /windows`; an unconfigured model says so instead of pretending to work.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Play } from 'lucide-react'
+import { Check, Play } from 'lucide-react'
 import { Copy, MessageCircle, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useLang, useT } from '../../lib/i18n'
@@ -141,10 +141,6 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
     }
   }
 
-  /**
-   * Monitor worker sessions are intentionally excluded from the main chat sidebar; users inspect them in place
-   * through the temporary right-side `MonitorSessionDrawer`, or copy the session id to correlate with hub logs.
-   */
   const copyWindowSession = async (sessionId: string): Promise<void> => {
     const ok = await copyText(sessionId)
     toast(ok ? t('sources.analysis.windows.sessionCopied') : t('sources.analysis.windows.sessionCopyFailed'), { tone: ok ? 'ok' : 'danger' })
@@ -165,7 +161,7 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
     return (
       <div className="sources-analysis" role="status" aria-label={t('sources.analysis.loading')}>
         <Skeleton w="35%" h={18} />
-        <div className="sources-analysis-stats">{[0, 1, 2].map((i) => <Skeleton key={i} w="100%" h={42} />)}</div>
+        <div className="sources-analysis-stats">{[0, 1, 2, 3].map((i) => <Skeleton key={i} w="100%" h={56} />)}</div>
       </div>
     )
   }
@@ -217,8 +213,8 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
           <dd className="tabular">{status.processingWindows}</dd>
         </div>
         <div>
-          <dt>{t('sources.analysis.status.last')}</dt>
-          <dd>{fmtTime(status.lastProcessedAt)}</dd>
+          <dt>{t('sources.analysis.tokens24h')}</dt>
+          <dd className="tabular">{status.tokens24h.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')}</dd>
         </div>
         <div>
           <dt>{t('sources.analysis.status.model')}</dt>
@@ -226,18 +222,24 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
         </div>
         <div>
           <dt>{t('sources.analysis.candidates24h')}</dt>
-          <dd>{counts.length > 0
-            ? counts.map(([kind, n]) => `${t(`sources.analysis.kind.${kind}`)} ${n}`).join(' · ')
-            : t('sources.analysis.candidates24h.none')}</dd>
+          <dd className="sources-analysis-chips">
+            {counts.length > 0
+              ? counts.map(([kind, n]) => (
+                  <span key={kind} className="sources-analysis-chip">
+                    {t(`sources.analysis.kind.${kind}`)} {n}
+                  </span>
+                ))
+              : <span className="faint">{t('sources.analysis.candidates24h.none')}</span>}
+          </dd>
         </div>
         <div>
-          <dt>{t('sources.analysis.tokens24h')}</dt>
-          <dd className="tabular">{status.tokens24h.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')}</dd>
+          <dt>{t('sources.analysis.status.last')}</dt>
+          <dd>{fmtTime(status.lastProcessedAt)}</dd>
         </div>
       </dl>
 
       <div className="sources-analysis-run">
-        <Button variant="primary" icon={Play} disabled={running || blocked !== null} onClick={() => void runNow()}>
+        <Button variant="primary" className="sources-pill-cta" icon={Play} disabled={running || blocked !== null} onClick={() => void runNow()}>
           {running ? t('sources.analysis.running') : t('sources.analysis.run')}
         </Button>
         {blocked && <p className="sources-analysis-hint">{t(`sources.analysis.runBlocked.${blocked}`)}</p>}
@@ -255,7 +257,14 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
             return (
               <button key={preset} type="button" className={cx('sources-analysis-preset', selected && 'is-selected')}
                 aria-pressed={selected} disabled={policyBusy} onClick={() => choosePreset(preset)}>
-                <strong>{t(`sources.analysis.policy.${preset}`)}</strong>
+                <span className="sources-analysis-preset-top">
+                  <strong>{t(`sources.analysis.policy.${preset}`)}</strong>
+                  {selected && (
+                    <span className="sources-analysis-preset-check" aria-hidden>
+                      <Check size={11} strokeWidth={2.6} />
+                    </span>
+                  )}
+                </span>
                 <span>{t(hintKey)}</span>
               </button>
             )
@@ -275,37 +284,41 @@ export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PagePr
               const inspecting = inspectWindow?.id === w.id
               return (
                 <li key={w.id} className={cx(inspecting && 'is-inspecting')}>
-                  <div className="row gap-2 wrap">
-                    <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
-                    <span className="faint">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
-                    {sid && (
-                      <span className="sources-window-session">
-                        {t(w.sessionArchived === true ? 'sources.analysis.windows.sessionArchived' : 'sources.analysis.windows.session')}
-                      </span>
-                    )}
-                    <time className="faint">{fmtTime(w.closedAt)}</time>
-                    {w.state === 'failed' && (
-                      <Button size="sm" variant="ghost" disabled={retrying !== null} onClick={() => void retry(w.id)}>
-                        {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
-                      </Button>
-                    )}
-                    {sid && (
-                      <Button
-                        size="sm"
-                        variant={inspecting ? 'secondary' : 'ghost'}
-                        icon={MessageCircle}
-                        aria-pressed={inspecting}
-                        onClick={() => setInspectWindow((cur) => (cur?.id === w.id ? null : w))}
-                      >
-                        {t('sources.analysis.windows.openSession')}
-                      </Button>
-                    )}
-                    {sid && (
-                      <Button size="sm" variant="ghost" icon={Copy} aria-label={t('sources.analysis.windows.copySession')}
-                        onClick={() => void copyWindowSession(sid)}>
-                        {t('sources.analysis.windows.copySession')}
-                      </Button>
-                    )}
+                  <div className="sources-window-row">
+                    <div className="sources-window-meta">
+                      <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
+                      <span className="sources-window-tag">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
+                      {sid && (
+                        <span className="sources-window-session">
+                          {t(w.sessionArchived === true ? 'sources.analysis.windows.sessionArchived' : 'sources.analysis.windows.session')}
+                        </span>
+                      )}
+                      <time className="faint">{fmtTime(w.closedAt)}</time>
+                    </div>
+                    <div className="sources-window-actions">
+                      {w.state === 'failed' && (
+                        <Button size="sm" variant="secondary" disabled={retrying !== null} onClick={() => void retry(w.id)}>
+                          {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
+                        </Button>
+                      )}
+                      {sid && (
+                        <Button
+                          size="sm"
+                          variant={inspecting ? 'secondary' : 'ghost'}
+                          icon={MessageCircle}
+                          aria-pressed={inspecting}
+                          onClick={() => setInspectWindow((cur) => (cur?.id === w.id ? null : w))}
+                        >
+                          {t('sources.analysis.windows.openSession')}
+                        </Button>
+                      )}
+                      {sid && (
+                        <Button size="sm" variant="ghost" icon={Copy} aria-label={t('sources.analysis.windows.copySession')}
+                          onClick={() => void copyWindowSession(sid)}>
+                          {t('sources.analysis.windows.copySession')}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                   {w.lastError && <p className="ext-error">{w.lastError}</p>}
                 </li>

@@ -387,7 +387,8 @@ test('SessionList highlights draft agent and DraftSession renders interactive ne
             selectedAgentId="dev_mac:antigravity"
             loading={false}
             pinned={new Set()}
-            initialExpandedDevices={{ dev_mac: true }}
+            initialTab="bots"
+            initialWorkAgentsOpen={true}
             onPick={noop}
             onPickAgent={noop}
             onAddBot={noop}
@@ -418,13 +419,76 @@ test('SessionList highlights draft agent and DraftSession renders interactive ne
   const sidebarHtml = ui.renderSidebar()
   assert.ok(sidebarHtml.includes('Antigravity'), 'Antigravity row rendered in sidebar')
   assert.ok(
-    /chat-agent-row is-nested is-sel"[^>]*aria-current="true"[\s\S]*?Antigravity/.test(sidebarHtml),
+    /chat-agent-row is-nested[^"]*is-sel"[^>]*aria-current="true"[\s\S]*?Antigravity/.test(sidebarHtml),
     'Antigravity row is highlighted as active while its draft page is displayed',
   )
 
   const draftHtml = ui.renderDraft()
   assert.ok(draftHtml.includes('开始一个新会话'), 'DraftSession renders the start-new-session heading')
-  assert.ok(draftHtml.includes('在 Antigravity 上开始'), 'DraftSession names the selected agent')
+  assert.ok(draftHtml.includes('Antigravity') && draftHtml.includes('brand-antigravity'), 'DraftSession renders the selected agent name and brand mark in the top capsule')
+  assert.ok(!draftHtml.includes('发送第一条消息后才会真正创建会话'), 'DraftSession omits system creation chatter')
+  assert.ok(!draftHtml.includes('还没有创建会话'), 'DraftSession omits system list-addition note')
+  assert.ok(!draftHtml.includes('lucide-send'), 'DraftSession does not render the paper-plane icon')
   assert.ok(draftHtml.includes('<textarea'), 'DraftSession renders an interactive composer textarea')
   assert.ok(!draftHtml.includes('Antigravity 还没有会话'), 'Never shows dead-end empty text')
+})
+
+test('DraftSession Plan A renders interactive agent switcher and unlocked workspace control even when seeded from a project', async () => {
+  const ui = await loadInlineTsx<{
+    renderWithSwitcher: () => string
+    renderUnlockedWorkspace: () => string
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { DraftSession } from './src/features/chat/DraftSession.tsx'
+    import { WorkspaceControl } from './src/features/chat/WorkspaceControl.tsx'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    const agents = [
+      { id: 'dev_mac:antigravity', name: 'Antigravity', role: 'ACP', kind: 'cli', runtime: 'acp', deviceId: 'dev_mac', deviceName: 'MacBook', state: 'idle', model: 'gemini-4-neon', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { id: 'dev_mac:cursor', name: 'Cursor Agent', role: 'CLI', kind: 'cli', deviceId: 'dev_mac', deviceName: 'MacBook', state: 'idle', model: 'claude-4-sonnet', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    ]
+    const projects = [
+      { id: 'prj_a', name: 'AnywhereAI', slug: 'anywhereai', deviceId: 'dev_mac', rootPath: '/work/AnywhereAI', status: 'active', hasBot: true, docMode: 'none' },
+      { id: 'prj_b', name: 'demo_project', slug: 'skill', deviceId: 'dev_mac', rootPath: '/work/demo_project', status: 'active', hasBot: true, docMode: 'none' },
+    ]
+    const noop = () => {}
+
+    export const renderWithSwitcher = () => renderToStaticMarkup(
+      <StoreProvider>
+        <I18nProvider lang="zh">
+          <DraftSession
+            agent={agents[0] as never}
+            availableAgents={agents as never}
+            projects={projects as never}
+            lockedProject={projects[0] as never}
+            onSelectAgent={noop}
+            onStart={noop}
+          />
+        </I18nProvider>
+      </StoreProvider>
+    )
+
+    export const renderUnlockedWorkspace = () => renderToStaticMarkup(
+      <I18nProvider lang="zh">
+        <WorkspaceControl
+          deviceId="dev_mac"
+          cwd="/work/AnywhereAI"
+          disabled={false}
+          projects={projects as never}
+          onChange={noop}
+        />
+      </I18nProvider>
+    )
+  `)
+
+  const html = ui.renderWithSwitcher()
+  assert.ok(html.includes('data-testid="draft-agent-switcher"'), 'DraftSession renders interactive agent switcher when multiple agents are available')
+  assert.ok(html.includes('切换执行 Agent'), 'Agent switcher carries accessible switch label')
+  assert.ok(!html.includes('aa-icon-lock'), 'DraftSession does not lock workspace control when seeded from a project')
+
+  const wsHtml = ui.renderUnlockedWorkspace()
+  assert.ok(wsHtml.includes('aa-icon-folder') && !wsHtml.includes('aa-icon-lock'), 'Unlocked WorkspaceControl renders Folder icon without Lock icon')
+  assert.ok(wsHtml.includes('AnywhereAI'), 'Unlocked WorkspaceControl displays current workspace basename')
 })

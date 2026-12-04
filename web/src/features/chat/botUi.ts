@@ -136,10 +136,14 @@ export function findLatestAgentSession<T extends Pick<Session, 'id' | 'agentId' 
   sessions: readonly T[],
 ): T | undefined {
   const botWireId = isBot(agent) && agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : null
+  const isSuper = agent.kind === 'super'
   let best: T | undefined
   for (const s of sessions) {
     if (s.state === 'archived') continue
-    const matched = s.agentId === agent.id || (botWireId !== null && !s.agentId.includes(':') && s.agentId === botWireId)
+    const matched =
+      s.agentId === agent.id
+      || (botWireId !== null && !s.agentId.includes(':') && s.agentId === botWireId)
+      || (isSuper && (s.agentId === 'chief' || s.agentId === 'ag_chief' || s.agentId.endsWith(':chief')))
     if (!matched) continue
     if (!best || s.lastAt.localeCompare(best.lastAt) > 0) best = s
   }

@@ -1,10 +1,10 @@
 /**
- * The monitor's status card, shown in the Sources screen only (never in Chat).
- * It answers: is the monitor configured, is it running (built-in worker or the 监控员 bot), when did it last
- * digest something. Per-window records deliberately do NOT live here — each source's own Analysis tab already
- * lists its windows, and repeating them here leaked internal ids (e.g. a raw WeChat openid) into the overview.
+ * The monitor's compact status card, shown in the Sources sidebar only (never in Chat).
+ * Stays light and collapsible by default so the sidebar breathes, while keeping full metrics,
+ * warnings, and custom bot rules one click away.
  */
 import { useState, type ReactElement } from 'react'
+import { ChevronDown, ChevronUp } from 'lucide-react'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Card } from '../../ui'
@@ -15,29 +15,38 @@ export function MonitorCard(): ReactElement {
   const t = useT(), lang = useLang()
   const monitor = useMonitor()
   const [rulesOpen, setRulesOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const m = monitor.data
   const tone = monitorTone(m)
   const today = monitorTodayCandidates(m)
-  // Hub-owned, optional: absent until per-window worker sessions ship, then rendered honestly ("—" instead of a fake 0).
   const todayWindows = m?.today.windows
   const activeSessions = m?.workerSessions?.active ?? 0
+  const lastIso = safeIsoOf(m?.lastProcessedAt)
+  const runnerLabel =
+    m === null
+      ? t('common.loading')
+      : m.mode === 'bot'
+        ? (m.bot?.deviceName || '—')
+        : t('sources.monitor.mode.worker')
+
   return (
     <Card as="section" className={cxMonitor('sources-monitor', tone)} aria-label={t('sources.monitor.title')}>
       <div className="sources-monitor-head">
-        <span className="sources-monitor-name">{t('sources.monitor.title')}</span>
-        <span className={cxMonitor('sources-monitor-status', tone)}>
-          <span className="sources-monitor-dot" aria-hidden />
-          {t(`sources.monitor.tone.${tone}`)}
-        </span>
+        <button
+          type="button"
+          className="sources-monitor-title-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <span className={cxMonitor('sources-monitor-dot', tone)} aria-hidden />
+          <span className="sources-monitor-name">{t('sources.monitor.title')}</span>
+          <span className={cxMonitor('sources-monitor-status', tone)}>
+            {t(`sources.monitor.tone.${tone}`)}
+          </span>
+        </button>
+        <BuiltinBotRuleTriggerButton botKey="monitor" onClick={() => setRulesOpen(true)} />
       </div>
-      <p className="sources-monitor-sub">
-        {m === null
-          ? t('common.loading')
-          : m.mode === 'bot'
-            ? t('sources.monitor.mode.bot', { device: m.bot?.deviceName ?? '—' })
-            : t('sources.monitor.mode.worker')}
-        {m !== null && <>{' · '}{t('sources.monitor.model', { model: m.model || '—' })}</>}
-      </p>
+
       {m !== null && (!m.enabled || !m.configured) ? (
         <div className="sources-monitor-warn stack gap-2">
           <p style={{ margin: 0 }}>{t(m.enabled ? 'sources.monitor.notConfigured' : 'sources.monitor.disabled')}</p>
@@ -50,28 +59,64 @@ export function MonitorCard(): ReactElement {
           )}
         </div>
       ) : null}
-      <dl className="sources-monitor-stats">
-        <div><dt>{t('sources.monitor.queue')}</dt><dd>{m ? m.queue.pendingWindows : '—'}{m && m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}</dd></div>
-        <div><dt>{t('sources.monitor.today')}</dt><dd>{m ? today : '—'}</dd></div>
-        <div><dt>{t('sources.monitor.tokens')}</dt><dd>{m ? m.today.tokens : '—'}</dd></div>
-        <div><dt>{t('sources.monitor.windows')}</dt><dd>{m ? (todayWindows ?? '—') : '—'}</dd></div>
-      </dl>
+
+      <div className="sources-monitor-summary">
+        <span className="sources-monitor-metric">
+          <span>{t('sources.monitor.today')}</span>
+          <strong className="tabular">{m ? today : '—'}</strong>
+        </span>
+        <span className="sources-monitor-metric">
+          <span>{t('sources.monitor.queue')}</span>
+          <strong className="tabular">
+            {m ? m.queue.pendingWindows : '—'}
+            {m && m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}
+          </strong>
+        </span>
+        <button
+          type="button"
+          className="sources-monitor-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <span>{t(expanded ? 'sources.monitor.collapse' : 'sources.monitor.details')}</span>
+          {expanded ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+        </button>
+      </div>
+
       {activeSessions > 0 ? (
         <p className="sources-monitor-last">{t('sources.monitor.workerSessions', { n: activeSessions })}</p>
       ) : null}
       {m?.lastError !== undefined ? <p className="sources-monitor-warn">{t('sources.monitor.lastError', { code: m.lastError })}</p> : null}
-      {(() => {
-        const lastIso = safeIsoOf(m?.lastProcessedAt)
-        return lastIso ? (
-          <p className="sources-monitor-last">
-            {t('sources.monitor.lastRun', { time: relTime(lastIso, lang) })}
-          </p>
-        ) : null
-      })()}
-      <p className="sources-monitor-note">{t('sources.monitor.note')}</p>
-      <div className="sources-monitor-actions">
-        <BuiltinBotRuleTriggerButton botKey="monitor" onClick={() => setRulesOpen(true)} />
-      </div>
+
+      {expanded && (
+        <div className="sources-monitor-details">
+          <dl className="sources-monitor-kv">
+            <div>
+              <dt>{t('sources.monitor.executorLabel')}</dt>
+              <dd>{runnerLabel}</dd>
+            </div>
+            <div>
+              <dt>{t('sources.monitor.modelLabel')}</dt>
+              <dd>{m ? (m.model || '—') : '—'}</dd>
+            </div>
+            <div>
+              <dt>{t('sources.monitor.tokens')}</dt>
+              <dd className="tabular">{m ? m.today.tokens : '—'}</dd>
+            </div>
+            <div>
+              <dt>{t('sources.monitor.windows')}</dt>
+              <dd className="tabular">{m ? (todayWindows ?? '—') : '—'}</dd>
+            </div>
+          </dl>
+          {lastIso && (
+            <p className="sources-monitor-last">
+              {t('sources.monitor.lastRun', { time: relTime(lastIso, lang) })}
+            </p>
+          )}
+          <p className="sources-monitor-note">{t('sources.monitor.note')}</p>
+        </div>
+      )}
+
       <BuiltinBotRulesModal botKey={rulesOpen ? 'monitor' : null} onClose={() => setRulesOpen(false)} />
     </Card>
   )

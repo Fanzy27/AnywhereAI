@@ -23,7 +23,7 @@ import type { InspectorTab } from './useInspector'
 
 export const MAX_WORKSPACE_TABS = 24
 
-export type WorkspaceTabKind = 'launcher' | 'files' | 'terminal' | 'browser' | 'subagents'
+export type WorkspaceTabKind = 'launcher' | 'files' | 'terminal' | 'browser' | 'subagents' | 'acceptance' | 'info'
 
 export type FileHistoryEntry =
   | { view: 'hub' }
@@ -112,6 +112,14 @@ function makeTerminalTab(seq: number, sessionId: string): WorkspaceTab {
 
 function makeSubagentsTab(seq: number): WorkspaceTab {
   return { id: makeTabId(seq), kind: 'subagents' }
+}
+
+function makeAcceptanceTab(seq: number): WorkspaceTab {
+  return { id: makeTabId(seq), kind: 'acceptance' }
+}
+
+function makeInfoTab(seq: number): WorkspaceTab {
+  return { id: makeTabId(seq), kind: 'info' }
 }
 
 function makeBrowserTab(seq: number, sessionId: string, browserSeq: number, initialUrl = ''): WorkspaceTab {
@@ -204,6 +212,16 @@ export function createInitialWorkspaceTabs(opts: CreateInitialWorkspaceOptions):
     const s = makeSubagentsTab(seq)
     tabs.push(s)
     activeId = s.id
+  } else if (initialTab === 'acceptance' && isTabAllowed('acceptance', allowedTabs)) {
+    seq++
+    const a = makeAcceptanceTab(seq)
+    tabs.push(a)
+    activeId = a.id
+  } else if (initialTab === 'info' && isTabAllowed('info', allowedTabs)) {
+    seq++
+    const infoTab = makeInfoTab(seq)
+    tabs.push(infoTab)
+    activeId = infoTab.id
   } else if (initialTab === 'changes' && allowChanges && isTabAllowed('files', allowedTabs)) {
     seq++
     const f = makeFilesTab(seq, [{ view: 'hub' }, { view: 'changes' }], false)
@@ -244,7 +262,7 @@ export function sanitizeWorkspaceTabs(
   for (const raw of saved.tabs) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id || seenIds.has(raw.id)) continue
     const kind = raw.kind
-    if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents') continue
+    if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents' && kind !== 'acceptance' && kind !== 'info') continue
     if (!isTabAllowed(kind, opts.allowedTabs)) continue
 
     seenIds.add(raw.id)
@@ -358,6 +376,8 @@ export function convertTabTo(
     | { kind: 'files'; entry?: FileHistoryEntry; treeOpen?: boolean }
     | { kind: 'terminal' }
     | { kind: 'subagents' }
+    | { kind: 'acceptance' }
+    | { kind: 'info' }
     | { kind: 'browser'; url?: string },
 ): WorkspaceTabMutation {
   const index = state.tabs.findIndex((t) => t.id === tabId)
@@ -412,6 +432,10 @@ export function convertTabTo(
       kind: 'terminal',
       terminalKey: `${sessionId}:term_${state.seq + 1}`,
     }
+  } else if (target.kind === 'acceptance') {
+    replacement = { id: tabId, kind: 'acceptance' }
+  } else if (target.kind === 'info') {
+    replacement = { id: tabId, kind: 'info' }
   } else {
     replacement = { id: tabId, kind: 'subagents' }
   }
@@ -729,7 +753,7 @@ export function updateBrowserWorkspaceTab(
 export function openSingletonWorkspaceTab(
   state: WorkspaceTabsState,
   sessionId: string,
-  kind: 'terminal' | 'subagents',
+  kind: 'terminal' | 'subagents' | 'acceptance' | 'info',
 ): WorkspaceTabMutation {
   const existing = state.tabs.find((t) => t.kind === kind)
   if (existing) {
@@ -743,7 +767,14 @@ export function openSingletonWorkspaceTab(
     return { state, limitReached: true }
   }
   const nextSeq = state.seq + 1
-  const created = kind === 'terminal' ? makeTerminalTab(nextSeq, sessionId) : makeSubagentsTab(nextSeq)
+  const created =
+    kind === 'terminal'
+      ? makeTerminalTab(nextSeq, sessionId)
+      : kind === 'acceptance'
+        ? makeAcceptanceTab(nextSeq)
+        : kind === 'info'
+          ? makeInfoTab(nextSeq)
+          : makeSubagentsTab(nextSeq)
   return {
     state: {
       ...state,

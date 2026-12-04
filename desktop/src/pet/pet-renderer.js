@@ -339,50 +339,53 @@
   }
 
   /* =====================================================================
-   * Theme & 100% Closed-Eye Q-Cat Expressions (NEVER open eyeballs!)
+   * Theme (panel/cards only) & 100% Closed-Eye Q-Cat Expressions (NEVER open eyeballs!)
+   * The Q-Cat mascot keeps its fixed obsidian/cream/terracotta palette
+   * regardless of app light/dark theme or accent color.
    * ===================================================================== */
+  const PET_CAT_INK = '#1b1e26'
+  const PET_CAT_CUT = '#f3efe5'
+  const PET_CAT_ORB = '#d97757'
+  const PET_CAT_ORB_HI = '#f2a88c'
+
   let lastEyeKey = ''
 
   function applyThemeColors() {
     const dark = snap.theme === 'dark'
+    const uiAccent = snap.accent || PET_CAT_ORB
     document.body.dataset.theme = dark ? 'dark' : 'light'
     document.body.dataset.dock = winState.dock
     document.body.dataset.mode = winState.viewMode
-    document.documentElement.style.setProperty('--pet-accent', snap.accent || '#d97757')
-
-    const ink = dark ? '#ece7dd' : '#1b1e26'
-    const cut = dark ? '#14171e' : '#f3efe5'
-    const dot = snap.accent || '#d97757'
-    const dotHi = snap.accentHi || '#f2a88c'
+    document.documentElement.style.setProperty('--pet-accent', uiAccent)
 
     ;['cat-dome', 'ear-l-path', 'ear-r-path', 'cat-tail-shape', 'paw-l-shape', 'paw-r-shape'].forEach((id) => {
-      $(id)?.setAttribute('fill', ink)
+      $(id)?.setAttribute('fill', PET_CAT_INK)
     })
-    $('paw-l-shape')?.setAttribute('stroke', cut)
-    $('paw-r-shape')?.setAttribute('stroke', cut)
+    $('paw-l-shape')?.setAttribute('stroke', PET_CAT_CUT)
+    $('paw-r-shape')?.setAttribute('stroke', PET_CAT_CUT)
 
-    $('orb-core')?.setAttribute('fill', dot)
-    $('orb-hi')?.setAttribute('fill', dotHi)
-    $('orb-halo')?.setAttribute('fill', dot)
-    $('rip-1')?.setAttribute('stroke', dot)
-    $('rip-2')?.setAttribute('stroke', dot)
-    $('th-1')?.setAttribute('fill', ink)
-    $('th-2')?.setAttribute('fill', ink)
-    $('th-3')?.setAttribute('fill', dot)
-    $('sl-1')?.setAttribute('fill', ink)
-    $('sl-2')?.setAttribute('fill', dot)
-    $('sl-3')?.setAttribute('fill', ink)
-    $('sp-1')?.setAttribute('fill', dot)
-    $('sp-2')?.setAttribute('fill', dotHi)
-    $('sp-3')?.setAttribute('fill', dot)
-    $('cat-mouth')?.setAttribute('fill', dot)
-    $('cat-blush')?.querySelectorAll('ellipse').forEach((e) => e.setAttribute('fill', dot))
-    $('ledge-accent').style.background = dot
-    lastEyeKey = ''
+    $('orb-core')?.setAttribute('fill', PET_CAT_ORB)
+    $('orb-hi')?.setAttribute('fill', PET_CAT_ORB_HI)
+    $('orb-halo')?.setAttribute('fill', PET_CAT_ORB)
+    $('rip-1')?.setAttribute('stroke', PET_CAT_ORB)
+    $('rip-2')?.setAttribute('stroke', PET_CAT_ORB)
+    $('th-1')?.setAttribute('fill', PET_CAT_INK)
+    $('th-2')?.setAttribute('fill', PET_CAT_INK)
+    $('th-3')?.setAttribute('fill', PET_CAT_ORB)
+    $('sl-1')?.setAttribute('fill', PET_CAT_INK)
+    $('sl-2')?.setAttribute('fill', PET_CAT_ORB)
+    $('sl-3')?.setAttribute('fill', PET_CAT_INK)
+    $('sp-1')?.setAttribute('fill', PET_CAT_ORB)
+    $('sp-2')?.setAttribute('fill', PET_CAT_ORB_HI)
+    $('sp-3')?.setAttribute('fill', PET_CAT_ORB)
+    $('cat-mouth')?.setAttribute('fill', PET_CAT_ORB)
+    $('cat-blush')?.querySelectorAll('ellipse').forEach((e) => e.setAttribute('fill', PET_CAT_ORB))
+    const ledgeAccent = $('ledge-accent')
+    if (ledgeAccent) ledgeAccent.style.background = uiAccent
   }
 
   function setClosedEyes(mode, blinkAmt) {
-    const cut = snap.theme === 'dark' ? '#14171e' : '#f3efe5'
+    const cut = PET_CAT_CUT
     const el = $('cat-eyes')
     if (!el) return
     if (blinkAmt > 0.72 || mode === 'sleep') {
@@ -1251,7 +1254,7 @@
     setAttr('ear-r', 'transform', `translate(20, -26) rotate(${rig.earRRot.toFixed(2)})`)
     setAttr('cat-face', 'transform', `translate(${(rig.gazeX * 2.2).toFixed(2)}, ${(rig.gazeY * 1.3).toFixed(2)})`)
 
-    const eyeKey = `${eyeMode}:${blink > 0.72 ? 1 : 0}:${snap.theme}`
+    const eyeKey = `${eyeMode}:${blink > 0.72 ? 1 : 0}`
     if (eyeKey !== lastEyeKey) { lastEyeKey = eyeKey; setClosedEyes(eyeMode, blink) }
 
     setAttr('cat-mouth', 'rx', mouthRx.toFixed(2))

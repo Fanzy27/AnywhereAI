@@ -22,6 +22,7 @@ import { ExtractionWorker, llmFromConfig } from './extract/worker.ts'
 import { timelineSink } from './docs/timeline.ts'
 import { Reminders } from './reminders/service.ts'
 import { DailyDigest } from './digest/daily.ts'
+import { NightlyMemoryDistiller } from './digest/memory-distill.ts'
 import { ProactiveScheduler } from './chief/proactive.ts'
 import { WatchersService, type SafeFetchImpl } from './chief/watchers.ts'
 import { Notifications } from './notifications/service.ts'
@@ -42,7 +43,7 @@ import { BotOrgService } from './bots/org.ts'
 import { BuiltinBotRulesService } from './bots/builtin-rules.ts'
 import { HubSpeechService } from './speech/service.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; watchers: WatchersService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; botOrg: BotOrgService; builtinBotRules: BuiltinBotRulesService; speech: HubSpeechService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; memoryDistiller?: NightlyMemoryDistiller; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -106,6 +107,17 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await memoryAtlas.start()
   hub.reminders=new Reminders(db,log,opts.chiefNow)
   hub.dailyDigest=new DailyDigest(db,log,opts.chiefNow)
+  const memoryDistiller = new NightlyMemoryDistiller({
+    db,
+    cfg,
+    log,
+    emit: timelineSink(store),
+    ...(tokenize ? { tokenize } : {}),
+    vault: secretVault,
+    ...(opts.llmFetch ? { llmFetch: opts.llmFetch } : {}),
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+  })
+  hub.memoryDistiller = memoryDistiller
   hub.notifications=new Notifications(db,log,opts.chiefNow,push)
   const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.reports = reports
@@ -120,7 +132,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     ...(opts.allowLoopbackWatchers === true ? { allowLoopbackForTest: true } : {}),
   })
   hub.watchers = watchers
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), watchers, reports, memoryDistiller, push, ...(hub.notifications?{notifications:hub.notifications}:{}), enqueueManagedDailyDigest: () => chief.wakeDispatcher.enqueueDueDailyDigestIfManaged(), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -229,7 +241,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
     }
   }
   return {
-    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    db, auth, store, hub, chief, watchers, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, botOrg, builtinBotRules, speech, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, memoryDistiller, docEmbedder,
     async stop() {
       if (stopped) return
       stopped = true

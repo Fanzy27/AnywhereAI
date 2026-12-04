@@ -1,14 +1,14 @@
 import { useEffect, useState, useCallback } from 'react'
 
 export type PageId = 'today' | 'inbox' | 'chat' | 'calendar' | 'docs' | 'console' | 'sources' | 'settings'
-export const PAGES: PageId[] = ['today', 'inbox', 'chat', 'calendar', 'docs', 'sources', 'console', 'settings']
+export const PAGES: PageId[] = ['chat', 'inbox', 'today', 'docs', 'calendar', 'sources', 'console', 'settings']
 export interface Route { page: PageId; param?: string }
 export interface GoOptions { replace?: boolean }
 
 const parse = (hash: string): Route => {
   const pathOnly = hash.replace(/^#/, '').split('?')[0] ?? ''
   const [, page, ...rest] = pathOnly.split('/')
-  const p = (PAGES as string[]).includes(page) ? (page as PageId) : 'today'
+  const p = (PAGES as string[]).includes(page) ? (page as PageId) : 'chat'
   return { page: p, param: rest.length ? decodeURIComponent(rest.join('/')) : undefined }
 }
 const href = (page: PageId, param?: string) => `#/${page}${param ? '/' + encodeURIComponent(param).replace(/%2F/g, '/') : ''}`

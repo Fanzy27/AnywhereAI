@@ -314,6 +314,7 @@ test('SessionList SSR supports cards (default) & rail styles, open/closed folder
             unread={{}}
             loading={false}
             pinned={new Set()}
+            initialTab="projects"
             initialSidebarStyle={style}
             onPick={noop}
             onPickAgent={noop}
@@ -351,10 +352,10 @@ test('SessionList SSR supports cards (default) & rail styles, open/closed folder
   assert.ok(cardsHtml.includes('data-sidebar-style="cards"'), 'default SessionList applies cards style')
   assert.ok(cardsHtml.includes('aa-icon-folderOpen'), 'expanded projects render FolderOpen icon')
   assert.ok(cardsHtml.includes('aa-icon-folder'), 'collapsed project renders closed Folder icon')
-  assert.ok(cardsHtml.includes('展开其余 5 条'), 'project 1 folds 5 idle sessions behind show-more toggle')
-  assert.ok(cardsHtml.includes('7 活跃') && cardsHtml.includes('展开其余 3 条历史'), 'project 2 auto-expands to 7 active items and folds 3 history rows')
-  assert.ok(cardsHtml.includes('chat-proj-keeper-pin">置顶</span>'), 'idle inline keeper shows subtle 置顶 tag')
-  assert.ok(cardsHtml.includes('chat-proj-keeper-status is-working'), 'working inline keeper shows live working status')
+  assert.ok(cardsHtml.includes('展开其余 4 条'), 'project 1 shows 5 sessions and folds 4 idle sessions behind show-more toggle')
+  assert.ok(cardsHtml.includes('6 活跃') && cardsHtml.includes('展开其余 3 条历史'), 'project 2 auto-expands to 6 active child sessions and folds 3 history rows')
+  assert.ok(cardsHtml.includes('data-action="open-project-keeper"') && cardsHtml.includes('aria-label="找项目管家"') && !cardsHtml.includes('>找管家<'), 'managed project header provides icon-only keeper shortcut without 找管家 label')
+  assert.ok(!cardsHtml.includes('has-visible-actions'), 'project row actions reveal on hover/selection rather than permanently')
 
   const railHtml = ui.renderRail()
   assert.ok(railHtml.includes('data-sidebar-style="rail"'), 'SessionList supports rail (脉络导引) style')

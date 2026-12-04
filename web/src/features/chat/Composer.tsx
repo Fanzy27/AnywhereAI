@@ -57,6 +57,7 @@ import {
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
 import { ModeIcon, ModePicker } from './ModePicker'
+import { ComposerPlusMenu, type BotPlusMenuConfig } from './ComposerPlusMenu'
 import { modeToneOf, resolveComposerModeState, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
 import { usePrefs } from '../../pages/settings/prefs'
@@ -222,7 +223,7 @@ export function reconcileComposerDraft(input: {
   return { nextText: propText, nextPrevPropText: propText, nextPendingFlushed: [], externalSync: true }
 }
 
-export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0 }: {
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, monitoring = false, canCompact, disabled, disabledReason, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, permissionTier, permissionEngine, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand, hidePhoneOptions = false, openOptionsSeq = 0, botMinimal = false, botMinimalHint, botPlusMenu }: {
   name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; monitoring?: boolean; canSteer?: boolean; canCompact?: boolean; disabled: boolean; disabledReason?: string; notes: string[]
@@ -261,6 +262,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   hidePhoneOptions?: boolean
   /** Incrementing trigger from the Keeper Profile Sheet to open the low-frequency session options sheet on demand. */
   openOptionsSeq?: number
+  /** Desktop minimal Bot composer: hides low-level CLI controls (cwd, permission, plan, model/effort) while keeping attachments, voice, send, and a subtle status hint. */
+  botMinimal?: boolean
+  /** Optional subtle status hint displayed inside the desktop minimal Bot composer. */
+  botMinimalHint?: string
+  /** Optional Bot "+" menu (Attachments + MCP) replacing the direct attachment picker on the bottom-left "+" button. */
+  botPlusMenu?: BotPlusMenuConfig
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -1597,19 +1604,30 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           {input}
           {voiceBar}
           <div className="ph-toolbar">
-            <button
-              type="button"
-              className="ph-tool-btn ph-attach-btn"
-              aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
-              title={attachReason || t('cx.att.addHint')}
-              aria-disabled={attachUnavailable || undefined}
-              onClick={() => {
-                if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
-                file.current?.click()
-              }}
-            >
-              <Plus size={20} strokeWidth={1.9} aria-hidden />
-            </button>
+            {botPlusMenu ? (
+              <ComposerPlusMenu
+                config={botPlusMenu}
+                phone
+                attachUnavailable={attachUnavailable}
+                attachReason={attachReason}
+                onPickFiles={() => file.current?.click()}
+                onAttachUnavailable={() => toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' })}
+              />
+            ) : (
+              <button
+                type="button"
+                className="ph-tool-btn ph-attach-btn"
+                aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
+                title={attachReason || t('cx.att.addHint')}
+                aria-disabled={attachUnavailable || undefined}
+                onClick={() => {
+                  if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+                  file.current?.click()
+                }}
+              >
+                <Plus size={20} strokeWidth={1.9} aria-hidden />
+              </button>
+            )}
             {/* session settings (model · effort · mode · workspace): hidden in calm phone keeper chats, reachable via Keeper Profile sheet */}
             {!hidePhoneOptions && (
               <button
@@ -1742,18 +1760,22 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     )
   }
 
+  const minimalStatusText = botMinimalHint ?? (busy ? t('cx.bot.minimalBusy') : '')
+  const minimalStatusTitle = [desktopModelName, desktopEffortName].filter(Boolean).join(' ') || minimalStatusText
+
   return (
     <div
       ref={composerRef}
-      className="chat-composer cx-composer"
-      data-plan-mode={planActive ? 'true' : undefined}
-      data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}
+      className={cx('chat-composer cx-composer', botMinimal && 'is-bot-minimal')}
+      data-bot-minimal={botMinimal ? 'true' : undefined}
+      data-plan-mode={!botMinimal && planActive ? 'true' : undefined}
+      data-mode={!botMinimal ? (modeView.activeModeId ?? (planActive ? 'plan' : undefined)) : undefined}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {lists}
-      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice')}>
+      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', botMinimal && 'is-bot-minimal')}>
         {quoteAndFiles}
         {input}
         {voiceBar}
@@ -1771,21 +1793,39 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               if (picked.length) void addFiles(picked)
             }}
           />
-          <IconButton
-            icon={Plus}
-            className="cx-attach-btn"
-            label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.att.add')}
-            title={attachReason || t('cx.att.addHint')}
-            aria-disabled={attachUnavailable || undefined}
-            onClick={() => {
-              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
-              file.current?.click()
-            }}
-          />
-          {desktopPopover}
+          {botPlusMenu ? (
+            <ComposerPlusMenu
+              config={botPlusMenu}
+              attachUnavailable={attachUnavailable}
+              attachReason={attachReason}
+              onPickFiles={() => file.current?.click()}
+              onAttachUnavailable={() => toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' })}
+            />
+          ) : (
+            <IconButton
+              icon={Plus}
+              className="cx-attach-btn"
+              label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.att.add')}
+              title={attachReason || t('cx.att.addHint')}
+              aria-disabled={attachUnavailable || undefined}
+              onClick={() => {
+                if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+                file.current?.click()
+              }}
+            />
+          )}
+          {botMinimal ? (
+            minimalStatusText ? (
+              <span className="cx-bot-minimal-hint" title={minimalStatusTitle}>
+                {minimalStatusText}
+              </span>
+            ) : null
+          ) : (
+            desktopPopover
+          )}
           <span className="grow" />
-          {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
-          {runtime ? (
+          {!botMinimal && (workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
+          {!botMinimal && (runtime ? (
             <>
               {!modeView.hasModes && (permissionControl ?? (runtime.permission ? <span className="aa-permission-label" title={runtime.permission}>{runtime.permission}</span> : null))}
               {modePicker}
@@ -1796,7 +1836,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               {demoPermission}
               {demoPlan}
             </>
-          ) : null}
+          ) : null)}
           <IconButton
             icon={Mic}
             label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}

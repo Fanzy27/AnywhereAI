@@ -34,6 +34,7 @@ import {
   scopeImport,
   subjectForTextDocument,
 } from '../src/pages/sources/importScope.ts'
+import { cleanKindTitle, splitSourceDisplay } from '../src/pages/sources/sourceDisplay.ts'
 
 test('sourceGuidance detects email presets and defaults mail/bot sources to all-mode', () => {
   assert.equal(supportsAllMode('email', 'imap'), true)
@@ -225,4 +226,51 @@ test('custom source guidance builds copy-ready snippets, GitHub doc URLs, comple
   const scopedAll = scopeImport(payload, [], 'all')
   assert.equal(scopedAll.filtered, 0)
   assert.ok(scopedAll.input !== null)
+})
+
+test('sourceDisplay splits legacy middle-dot titles cleanly into title and subtitle without duplication', () => {
+  assert.deepEqual(
+    splitSourceDisplay(
+      {
+        kind: 'email',
+        name: 'Gmail / 邮箱 · alice@example.com',
+        accountLabel: 'alice@example.com',
+        provider: 'gmail_oauth',
+      },
+      'Gmail / 邮箱',
+      'zh',
+    ),
+    { title: 'Gmail', subtitle: 'alice@example.com' },
+  )
+
+  assert.deepEqual(
+    splitSourceDisplay(
+      {
+        kind: 'feishu',
+        name: '飞书 / Lark · Feishu User OAuth',
+        accountLabel: null,
+        provider: 'feishu_oauth',
+      },
+      '飞书 / Lark',
+      'zh',
+    ),
+    { title: '飞书', subtitle: 'Feishu User OAuth' },
+  )
+
+  assert.deepEqual(
+    splitSourceDisplay(
+      {
+        kind: 'wechat',
+        name: '微信',
+        accountLabel: null,
+        provider: 'wechat_clawbot',
+      },
+      '微信',
+      'zh',
+    ),
+    { title: '微信', subtitle: '' },
+  )
+
+  assert.equal(cleanKindTitle('feishu', '飞书 / Lark', 'zh'), '飞书')
+  assert.equal(cleanKindTitle('email', 'Gmail / 邮箱', 'zh'), '邮箱')
 })

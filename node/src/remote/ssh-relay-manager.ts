@@ -87,8 +87,23 @@ export interface SshRelayManagerOptions {
   sshBinary?: string
   /** Disable OpenSSH ControlMaster (e.g. in tests). */
   disableControlMaster?: boolean
+  /** Initial backoff (ms) before retrying a failed `connectAuto()` attempt. Defaults to 3000 ms (<= 0 disables auto-retry). */
+  autoConnectRetryBaseMs?: number
+  /** Maximum backoff cap (ms) between automatic retry attempts. Defaults to 60000 ms. */
+  autoConnectRetryMaxMs?: number
+  /** Optional cap on consecutive auto-retry attempts per failure episode (undefined = keep retrying at max backoff). */
+  autoConnectMaxRetries?: number
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void
 }
+
+const DEFAULT_AUTO_RETRY_BASE_MS = 3_000
+const DEFAULT_AUTO_RETRY_MAX_MS = 60_000
+const NON_RETRYABLE_AUTO_ERRORS = new Set([
+  'E_TOKEN_REVOKED',
+  'E_NOT_FOUND',
+  'E_PAIRING_REQUIRED',
+  'E_VALIDATION',
+])
 
 interface ActiveRelay {
   profileId: string
@@ -129,9 +144,14 @@ export class SshRelayManager {
   private readonly controlDir: string
   private profiles: SshRelayProfile[] = []
   private readonly active = new Map<string, ActiveRelay>()
-  private readonly connecting = new Map<string, Promise<SshRelayStatus>>()
+  private readonly connecting = new Map<string, { task: Promise<SshRelayStatus>; gen: number }>()
   private readonly connectGen = new Map<string, number>()
   private readonly revoking = new Map<string, Promise<void>>()
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly retryAttempts = new Map<string, number>()
+  private readonly lastErrors = new Map<string, string>()
+  private readonly manuallyDisconnected = new Set<string>()
+  private stopEpoch = 0
   private connectAutoInFlight: Promise<void> | undefined
 
   constructor(opts: SshRelayManagerOptions) {
@@ -146,6 +166,11 @@ export class SshRelayManager {
     const next = (this.connectGen.get(id) ?? 0) + 1
     this.connectGen.set(id, next)
     return next
+  }
+
+  private isConnectingCurrent(id: string): boolean {
+    const cur = this.connecting.get(id)
+    return Boolean(cur && this.connectGen.get(id) === cur.gen)
   }
 
   private loadProfiles(): void {
@@ -195,6 +220,7 @@ export class SshRelayManager {
     return this.profiles.map((p) => {
       const act = this.active.get(p.id)
       const linkState = act?.node.link.state()
+      const lastError = act?.error ?? this.lastErrors.get(p.id)
       const state: SshRelayStatus['state'] = act
         ? linkState === 'online'
           ? 'online'
@@ -203,15 +229,17 @@ export class SshRelayManager {
             : act.state === 'error'
               ? 'error'
               : 'connecting'
-        : this.connecting.has(p.id)
+        : this.isConnectingCurrent(p.id)
           ? 'connecting'
-          : 'disconnected'
+          : lastError
+            ? 'error'
+            : 'disconnected'
       const savedCreds = this.tokenStoreFor(p.id).load()
       return {
         ...p,
         ...(savedCreds?.deviceId ? { deviceId: savedCreds.deviceId } : {}),
         state,
-        ...(act?.error ? { error: act.error } : {}),
+        ...(lastError ? { error: lastError } : {}),
         ...(relayedBy ? { relayedBy } : {}),
       }
     })
@@ -293,7 +321,11 @@ export class SshRelayManager {
         : [...new Set([...existing.agents, ...requestedAgents])]
       const removedAgents = prevAgents.filter((aid) => !existing.agents.includes(aid))
       if (removedAgents.length > 0) this.resetRelayDiscoveryAgents(existing.id, removedAgents)
-      if (input.autoConnect !== undefined) existing.autoConnect = input.autoConnect
+      if (input.autoConnect !== undefined) {
+        existing.autoConnect = input.autoConnect
+        if (input.autoConnect) this.manuallyDisconnected.delete(existing.id)
+        else this.clearRetry(existing.id)
+      }
       if (input.lastProbe) existing.lastProbe = input.lastProbe
       this.saveProfiles()
       return this.list().find((x) => x.id === existing.id)!
@@ -349,8 +381,82 @@ export class SshRelayManager {
     const removedAgents = cur.agents.filter((aid) => !next.agents.includes(aid))
     this.profiles[idx] = next
     this.saveProfiles()
+    if (patch.autoConnect === false) this.clearRetry(id)
+    else if (patch.autoConnect === true) this.manuallyDisconnected.delete(id)
     if (removedAgents.length > 0) this.resetRelayDiscoveryAgents(id, removedAgents)
     return this.list().find((x) => x.id === id)!
+  }
+
+  private clearRetryTimer(id: string): void {
+    const t = this.retryTimers.get(id)
+    if (t) {
+      clearTimeout(t)
+      this.retryTimers.delete(id)
+    }
+  }
+
+  private clearRetry(id: string): void {
+    this.clearRetryTimer(id)
+    this.retryAttempts.delete(id)
+  }
+
+  private clearAllRetries(): void {
+    for (const t of this.retryTimers.values()) clearTimeout(t)
+    this.retryTimers.clear()
+    this.retryAttempts.clear()
+  }
+
+  private retryDelayMs(attempt: number): number {
+    const base = this.o.autoConnectRetryBaseMs ?? DEFAULT_AUTO_RETRY_BASE_MS
+    const max = Math.max(base, this.o.autoConnectRetryMaxMs ?? DEFAULT_AUTO_RETRY_MAX_MS)
+    const exp = Math.min(max, base * 2 ** Math.max(0, attempt - 1))
+    // Modest ±15% jitter in production; keep sub-500ms delays exact for fast deterministic tests.
+    if (base < 500) return exp
+    const factor = 0.85 + Math.random() * 0.3
+    return Math.min(max, Math.max(base, Math.round(exp * factor)))
+  }
+
+  private scheduleAutoRetry(id: string, expectedGen: number, expectedStopEpoch: number, err: unknown): void {
+    const base = this.o.autoConnectRetryBaseMs ?? DEFAULT_AUTO_RETRY_BASE_MS
+    if (base <= 0) return
+    if (this.stopEpoch !== expectedStopEpoch) return
+    if (this.connectGen.get(id) !== expectedGen) return
+    if (this.manuallyDisconnected.has(id) || this.active.has(id) || this.isConnectingCurrent(id)) return
+    const code = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code : undefined
+    if (code && NON_RETRYABLE_AUTO_ERRORS.has(code)) return
+    const profile = this.profiles.find((p) => p.id === id)
+    if (!profile || !profile.autoConnect) return
+    if (profile.deviceId && !this.tokenStoreFor(id).load()) return
+
+    const attempt = (this.retryAttempts.get(id) ?? 0) + 1
+    if (this.o.autoConnectMaxRetries !== undefined && attempt > this.o.autoConnectMaxRetries) {
+      this.retryAttempts.delete(id)
+      return
+    }
+    this.clearRetryTimer(id)
+    this.retryAttempts.set(id, attempt)
+
+    const delayMs = this.retryDelayMs(attempt)
+    this.o.log?.('info', 'scheduling SSH relay auto-connect retry', {
+      id,
+      host: profile.host,
+      attempt,
+      delayMs,
+      error: err instanceof Error ? err.message : String(err),
+    })
+
+    const timer = setTimeout(() => {
+      if (this.retryTimers.get(id) !== timer) return
+      this.retryTimers.delete(id)
+      if (this.stopEpoch !== expectedStopEpoch) return
+      if (this.connectGen.get(id) !== expectedGen) return
+      if (this.manuallyDisconnected.has(id) || this.active.has(id) || this.isConnectingCurrent(id)) return
+      const cur = this.profiles.find((p) => p.id === id)
+      if (!cur || !cur.autoConnect) return
+      void this.connectOneAuto(id, expectedStopEpoch, false)
+    }, delayMs)
+    timer.unref?.()
+    this.retryTimers.set(id, timer)
   }
 
   private async stopActive(id: string): Promise<void> {
@@ -369,6 +475,9 @@ export class SshRelayManager {
     if (expectedEntry && curAct && curAct !== expectedEntry) return
     const task = (async () => {
       this.bumpGen(profileId)
+      this.clearRetry(profileId)
+      this.lastErrors.delete(profileId)
+      this.manuallyDisconnected.delete(profileId)
       if (curAct) {
         this.active.delete(profileId)
         await curAct.node.stop().catch(() => undefined)
@@ -397,22 +506,71 @@ export class SshRelayManager {
     return task
   }
 
-  async connect(id: string): Promise<SshRelayStatus> {
+  private startConnect(id: string): { gen: number; promise: Promise<SshRelayStatus> } {
     const gen = this.bumpGen(id)
-    const prev = this.connecting.get(id)
+    this.lastErrors.delete(id)
+    const prev = this.connecting.get(id)?.task
     const task = (async (): Promise<SshRelayStatus> => {
       if (prev) {
         await prev.catch(() => undefined)
       }
       return this.connectInternal(id, gen)
     })()
-    this.connecting.set(id, task)
-    try {
-      return await task
-    } finally {
-      if (this.connecting.get(id) === task) {
+    const entry = { task, gen }
+    this.connecting.set(id, entry)
+    const promise = task.finally(() => {
+      if (this.connecting.get(id) === entry) {
         this.connecting.delete(id)
       }
+    })
+    return { gen, promise }
+  }
+
+  async connect(id: string): Promise<SshRelayStatus> {
+    this.manuallyDisconnected.delete(id)
+    this.clearRetry(id)
+    const { gen, promise } = this.startConnect(id)
+    try {
+      const res = await promise
+      if (this.connectGen.get(id) === gen) {
+        this.clearRetry(id)
+        this.lastErrors.delete(id)
+      }
+      return res
+    } catch (err) {
+      const code = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code : undefined
+      if (code !== 'E_TOKEN_REVOKED' && this.connectGen.get(id) === gen && this.profiles.some((p) => p.id === id)) {
+        this.lastErrors.set(id, err instanceof Error ? err.message : String(err))
+      }
+      throw err
+    }
+  }
+
+  private async connectOneAuto(id: string, expectedStopEpoch: number, resetBackoff: boolean): Promise<void> {
+    if (this.stopEpoch !== expectedStopEpoch) return
+    if (this.manuallyDisconnected.has(id) || this.active.has(id) || this.isConnectingCurrent(id)) return
+    const profile = this.profiles.find((p) => p.id === id)
+    if (!profile || !profile.autoConnect) return
+    if (profile.deviceId && !this.tokenStoreFor(id).load()) return
+
+    if (resetBackoff) this.clearRetry(id)
+    else this.clearRetryTimer(id)
+
+    const { gen, promise } = this.startConnect(id)
+    try {
+      await promise
+      if (this.connectGen.get(id) === gen) {
+        this.clearRetry(id)
+        this.lastErrors.delete(id)
+      }
+    } catch (err) {
+      const code = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code : undefined
+      const msg = err instanceof Error ? err.message : String(err)
+      if (code !== 'E_TOKEN_REVOKED' && this.connectGen.get(id) === gen && this.profiles.some((p) => p.id === id)) {
+        this.lastErrors.set(id, msg)
+      }
+      this.o.log?.('warn', 'auto-connect SSH relay failed', { id, host: profile.host, error: msg })
+      this.scheduleAutoRetry(id, gen, expectedStopEpoch, err)
     }
   }
 
@@ -606,7 +764,7 @@ export class SshRelayManager {
     if (!cleanAgentId) throw Object.assign(new Error('Invalid agentId'), { code: 'E_VALIDATION' })
     const profile = this.profiles.find((p) => p.id === id)
     if (!profile) throw Object.assign(new Error(`Unknown SSH relay: ${id}`), { code: 'E_NOT_FOUND' })
-    const wasActive = this.active.has(id) || this.connecting.has(id)
+    const wasActive = this.active.has(id) || this.isConnectingCurrent(id)
     const hasAgent = profile.agents.includes(cleanAgentId)
     if (!hasAgent && !wasActive) {
       throw Object.assign(new Error(`Agent "${cleanAgentId}" is not connected on SSH relay "${id}"`), { code: 'E_NOT_CONNECTED' })
@@ -623,12 +781,18 @@ export class SshRelayManager {
   }
 
   async disconnect(id: string): Promise<SshRelayStatus | undefined> {
+    this.manuallyDisconnected.add(id)
+    this.clearRetry(id)
+    this.lastErrors.delete(id)
     this.bumpGen(id)
     await this.stopActive(id)
     return this.list().find((x) => x.id === id)
   }
 
   async remove(id: string): Promise<{ removed: boolean }> {
+    this.manuallyDisconnected.delete(id)
+    this.clearRetry(id)
+    this.lastErrors.delete(id)
     this.bumpGen(id)
     await this.stopActive(id)
     const idx = this.profiles.findIndex((p) => p.id === id)
@@ -702,6 +866,7 @@ export class SshRelayManager {
 
     for (const { dup, primaryDeviceId } of toRemove) {
       await this.disconnect(dup.id)
+      this.manuallyDisconnected.delete(dup.id)
       const dupDeviceId = dup.deviceId ?? this.tokenStoreFor(dup.id).load()?.deviceId
       try { this.tokenStoreFor(dup.id).clear() } catch { /* ignore */ }
       try { rmSync(join(this.o.stateDir, 'hosts', dup.id), { recursive: true, force: true }) } catch { /* ignore */ }
@@ -716,14 +881,21 @@ export class SshRelayManager {
     return trackedId
   }
 
-  /** Connect all profiles marked `autoConnect: true` in the background (errors logged, never fatal). */
+  /**
+   * Connect all profiles marked `autoConnect: true` in the background (errors logged, never fatal).
+   * Transient SSH/network failures automatically schedule exponential backoff retries so a brief
+   * DNS/VPN hiccup on boot or update never leaves a configured remote host permanently offline.
+   */
   async connectAuto(): Promise<void> {
     if (this.connectAutoInFlight) return this.connectAutoInFlight
+    const expectedStopEpoch = this.stopEpoch
     const task = (async () => {
       await this.consolidateDuplicates().catch(() => undefined)
+      if (this.stopEpoch !== expectedStopEpoch) return
       const revokedIds = this.o.getRevokedDeviceIds
         ? await this.o.getRevokedDeviceIds().catch(() => new Set<string>())
         : new Set<string>()
+      if (this.stopEpoch !== expectedStopEpoch) return
       if (revokedIds.size > 0) {
         const toPurge = this.profiles.filter((p) => {
           const devId = p.deviceId ?? this.tokenStoreFor(p.id).load()?.deviceId
@@ -733,15 +905,17 @@ export class SshRelayManager {
           await this.purgeProfileLocal(p.id, 'revoked_on_hub_before_boot')
         }
       }
+      if (this.stopEpoch !== expectedStopEpoch) return
       const toStart: SshRelayProfile[] = []
       let disabledAny = false
       for (const p of [...this.profiles]) {
-        if (!p.autoConnect || this.active.has(p.id) || this.connecting.has(p.id)) continue
+        if (!p.autoConnect || this.manuallyDisconnected.has(p.id) || this.active.has(p.id) || this.isConnectingCurrent(p.id)) continue
         const creds = this.tokenStoreFor(p.id).load()
         // Never silently re-pair a previously paired relay whose token was wiped (e.g. revoked on an older version).
         if (p.deviceId && !creds) {
           p.autoConnect = false
           disabledAny = true
+          this.clearRetry(p.id)
           this.o.log?.('warn', 'skipping auto-connect for SSH relay with missing token (previously paired/revoked)', {
             id: p.id,
             host: p.host,
@@ -753,11 +927,7 @@ export class SshRelayManager {
       }
       if (disabledAny) this.saveProfiles()
       await Promise.allSettled(
-        toStart.map((p) =>
-          this.connect(p.id).catch((err) => {
-            this.o.log?.('warn', 'auto-connect SSH relay failed', { id: p.id, host: p.host, error: err instanceof Error ? err.message : String(err) })
-          }),
-        ),
+        toStart.map((p) => this.connectOneAuto(p.id, expectedStopEpoch, true)),
       )
     })().finally(() => {
       if (this.connectAutoInFlight === task) this.connectAutoInFlight = undefined
@@ -812,13 +982,29 @@ export class SshRelayManager {
     }
   }
 
-  /** Wake all active relayed device links after OS sleep/resume. */
+  /** Wake all active relayed device links after OS sleep/resume and immediately retry any pending auto-connect relays. */
   wakeAll(): void {
     for (const relay of this.active.values()) relay.node.wake()
+    const hasInactiveAuto = this.profiles.some(
+      (p) => p.autoConnect && !this.manuallyDisconnected.has(p.id) && !this.active.has(p.id) && !this.isConnectingCurrent(p.id),
+    )
+    if (hasInactiveAuto) {
+      this.clearAllRetries()
+      void this.connectAuto().catch(() => undefined)
+    }
   }
 
   async stopAll(): Promise<void> {
-    const ids = [...new Set([...this.active.keys(), ...this.connecting.keys()])]
-    await Promise.all(ids.map((id) => this.disconnect(id)))
+    this.stopEpoch++
+    this.clearAllRetries()
+    this.lastErrors.clear()
+    this.manuallyDisconnected.clear()
+    const ids = [...new Set([...this.active.keys(), ...this.connecting.keys(), ...this.profiles.map((p) => p.id)])]
+    await Promise.all(
+      ids.map(async (id) => {
+        this.bumpGen(id)
+        await this.stopActive(id)
+      }),
+    )
   }
 }

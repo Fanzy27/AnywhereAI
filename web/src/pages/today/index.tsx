@@ -1,19 +1,20 @@
 /**
- * HOME / 首页 — 「今天有哪些事需要我推进、注意或拍板？」
- * A calm, READ-ONLY personal workbench.
+ * HOME / 首页 — 「今天有哪些事需要我推进与安排？」
+ * A calm, READ-ONLY personal workbench focused strictly on Schedule, Todos, and Projects
+ * (Inbox approvals & acceptances live exclusively in the dedicated Inbox tab with its nav badge).
  * Route id stays 'today'; nav label is "首页 / Home".
  *
  * Layout contract:
- *   - Desktop (Scheme A): centered single-column focus stream (max 720px), header + 7-day week strip,
- *     conditional Needs-You banner (zero footprint when empty), Schedule, Todos (with built-in week filter),
- *     and a single bottom Tabbed Workspace for secondary cards.
+ *   - Desktop (Scheme B): unified zero-jump topbar (greeting + date + persistent Focus|Calendar switcher),
+ *     two-column Focus workbench (left primary action stream: Todos + secondary tabs;
+ *     right sticky time rail: compact 7-day week strip + schedule card + week pulse summary).
  *   - Phone (Scheme C): iOS segmented control (Today + secondary pack tabs) so Today fits ~1 screen with
  *     7-day strip + schedule + todos and zero forced bottom month calendar.
  *   - Retired widgets (`agents`, `weekly_digest`, `calendar`) are omitted from Home rendering, and strict
  *     display caps (`HOME_CAPS`) keep both desktop and phone calm and scannable.
  */
 import './today.css'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight as ChevronRightIc, House, Search } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
@@ -27,11 +28,15 @@ import { useDocActiveViewing, useReportViewedTarget } from '../../features/notif
 import { NOW, currentTime, ymd } from '../../lib/clock'
 import { takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, extractSection, parseWorkbench, serializeWorkbench, soleWidget } from '../../lib/workbenchDoc'
+import { getPrefs, setPrefs, usePrefs, type TodayDesktopView } from '../settings/prefs'
 import { WidgetSchedule, WidgetTodos } from '../../widgets'
 import { IconButton, cx } from '../../ui'
 import { HomeCardView, useDocLookup, useHomeCtx } from './Cards'
 import { StarterChecklist } from './StarterChecklist'
-import { HOME_CAPS, buildWeekStrip, classifyHomeCards, type WeekStripDay } from './todayModel'
+import { HOME_CAPS, buildWeekStrip, classifyHomeCards, resolveInitialDesktopTodayView, type WeekStripDay } from './todayModel'
+
+const EmbeddedCalendar = lazy(() => import('../calendar'))
+type DesktopTodayView = TodayDesktopView
 
 function WeekStrip({
   days, selectedIso, onSelect, label, compact,
@@ -66,57 +71,6 @@ function WeekStrip({
   )
 }
 
-function NeedsYouBanner({
-  go, maxItems, compact,
-}: {
-  go: PageProps['go']
-  maxItems: number
-  compact?: boolean
-}) {
-  const { inbox } = useStore()
-  const t = useT()
-  if (inbox.length === 0) return null
-
-  const sorted = [...inbox].sort((a, b) => (a.urgency === 'blocking' ? 0 : 1) - (b.urgency === 'blocking' ? 0 : 1))
-  const visible = sorted.slice(0, maxItems)
-  const extra = Math.max(0, sorted.length - visible.length)
-
-  return (
-    <section className={cx('wb-need-banner', compact && 'is-compact')} aria-label={t('home.widget.inbox')}>
-      <div className="wb-need-list">
-        {visible.map((item) => {
-          const isBlocking = item.urgency === 'blocking'
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className="wb-need-item"
-              onClick={() => go('inbox', item.id)}
-            >
-              <span className={cx('wb-need-dot', isBlocking && 'is-blocking')} aria-hidden />
-              <span className="wb-need-copy">
-                <span className="wb-need-title clamp-1">{item.title}</span>
-                <span className="wb-need-why clamp-1">
-                  {item.why}
-                  {compact && extra > 0 ? ` · ${t('home.inbox.moreCompact', { n: extra })}` : ''}
-                </span>
-              </span>
-              <span className="wb-need-cta">
-                {t('home.inbox.review')} <ChevronRightIc size={13} aria-hidden />
-              </span>
-            </button>
-          )
-        })}
-      </div>
-      {!compact && extra > 0 && (
-        <button type="button" className="wb-need-more" onClick={() => go('inbox')}>
-          {t('today.need.more', { n: extra })} <ChevronRightIc size={13} aria-hidden />
-        </button>
-      )}
-    </section>
-  )
-}
-
 // ---- main page --------------------------------------------------------------
 
 export default function Page(props: PageProps) {
@@ -128,19 +82,51 @@ export default function Page(props: PageProps) {
   return <TodayPageInner {...props} />
 }
 
-function TodayPageInner({ go }: PageProps) {
+function TodayPageInner({ param, go }: PageProps) {
   const onActive = useActivePage()
   const s = useStore()
   const t = useT()
   const lang = useLang()
   const bp = useBreakpoint()
   const live = useLiveMode()
-  const ctx = useHomeCtx(go)
-  const activelyViewingToday = useDocActiveViewing(onActive, bp === 'phone')
-  useReportViewedTarget('today', activelyViewingToday ? { kind: 'today' } : null)
+  const prefs = usePrefs()
+  const phoneHome = bp === 'phone'
+  const [desktopView, setDesktopViewState] = useState<DesktopTodayView>(() =>
+    resolveInitialDesktopTodayView(param, prefs.todayDesktopView),
+  )
+  const [calendarParam, setCalendarParam] = useState<string | undefined>(() =>
+    param?.startsWith('calendar/') ? param.slice('calendar/'.length) : undefined,
+  )
+  const [todoFilter, setTodoFilter] = useState<'all' | 'week'>('all')
+  const setDesktopView = useCallback((next: DesktopTodayView) => {
+    setDesktopViewState(next)
+    if (getPrefs().todayDesktopView !== next) {
+      setPrefs({ todayDesktopView: next })
+    }
+  }, [])
+  useEffect(() => {
+    if (param === 'calendar') {
+      setDesktopView('calendar')
+      setCalendarParam(undefined)
+    } else if (param?.startsWith('calendar/')) {
+      setDesktopView('calendar')
+      setCalendarParam(param.slice('calendar/'.length))
+    }
+  }, [param, setDesktopView])
+  const desktopGo = useCallback<PageProps['go']>((targetPage, targetParam, opts) => {
+    if (targetPage === 'calendar') {
+      setCalendarParam(targetParam)
+      setDesktopView('calendar')
+      return
+    }
+    go(targetPage, targetParam, opts)
+  }, [go, setDesktopView])
+  const effectiveGo = phoneHome ? go : desktopGo
+  const ctx = useHomeCtx(effectiveGo)
+  const activelyViewingToday = useDocActiveViewing(onActive, phoneHome)
+  useReportViewedTarget('today', activelyViewingToday && (phoneHome || desktopView === 'focus') ? { kind: 'today' } : null)
 
   const { documentBodies, putDocumentBody } = s
-  const phoneHome = bp === 'phone'
   const caps = phoneHome ? HOME_CAPS.phone : HOME_CAPS.desktop
 
   const source = phoneHome
@@ -202,10 +188,31 @@ function TodayPageInner({ go }: PageProps) {
     () => s.events.filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) === selectedDate).length,
     [s.events, selectedDate],
   )
+  const weekEventsCount = useMemo(() => {
+    const startIso = weekDays[0]?.iso
+    const endIso = weekDays[weekDays.length - 1]?.iso
+    if (!startIso || !endIso) return 0
+    return s.events.filter((e) => {
+      if (e.status === 'cancelled') return false
+      const d = e.start.slice(0, 10)
+      return d >= startIso && d <= endIso
+    }).length
+  }, [s.events, weekDays])
   const openTodosCount = useMemo(() => s.todos.filter((x) => !x.done).length, [s.todos])
-
-  // inbox status
-  const blocking = s.inbox.filter((i) => i.urgency === 'blocking')
+  const weekEndIso = ymd(7)
+  const weekDueTodosCount = useMemo(
+    () => s.todos.filter((x) => !x.done && Boolean(x.due && x.due <= weekEndIso)).length,
+    [s.todos, weekEndIso],
+  )
+  const doneTodosCount = useMemo(() => s.todos.filter((x) => x.done).length, [s.todos])
+  const selectedMonthText = useMemo(
+    () => selectedDateObj.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { year: 'numeric', month: 'long' }),
+    [selectedDateObj, lang],
+  )
+  const selectedDayShortText = useMemo(
+    () => selectedDateObj.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'short', day: 'numeric', weekday: 'short' }),
+    [selectedDateObj, lang],
+  )
 
   // silent source fallback (always active since weekly_digest is retired from Home)
   const weeklyDigest = useWeeklyDigest(7, live)
@@ -214,11 +221,11 @@ function TodayPageInner({ go }: PageProps) {
     [live, weeklyDigest.data, s.sources],
   )
 
-  // Desktop bottom tabs (Scheme A) & Phone top segmented control (Scheme C)
+  // Desktop bottom tabs & Phone top segmented control (Scheme C)
   const [desktopTabKey, setDesktopTabKey] = useState<string | null>(null)
   const activeDesktopTab = classified.secondaryTabs.find((tab) => tab.key === desktopTabKey) ?? classified.secondaryTabs[0] ?? null
 
-  const hasTodayCore = Boolean(classified.scheduleCard || classified.todosCard || s.inbox.length > 0)
+  const hasTodayCore = Boolean(classified.scheduleCard || classified.todosCard)
   const [phoneSegKey, setPhoneSegKey] = useState<string>('today')
   const effectivePhoneSeg = (phoneSegKey === 'today' && hasTodayCore)
     ? 'today'
@@ -253,12 +260,6 @@ function TodayPageInner({ go }: PageProps) {
               size={19}
               onClick={() => s.setCommandOpen(true)}
             />
-            {blocking.length > 0 && (
-              <button className="wb-pill-btn wb-pill-blocking" onClick={() => go('inbox')}>
-                <span className="terra-dot" aria-hidden />
-                <span>{t('today.pill.blocking', { n: blocking.length })}</span>
-              </button>
-            )}
           </div>
         </header>
 
@@ -328,8 +329,6 @@ function TodayPageInner({ go }: PageProps) {
         <main className="wb-phone-body" aria-label={t('today.home.title')}>
           {effectivePhoneSeg === 'today' ? (
             <>
-              <NeedsYouBanner go={go} maxItems={caps.inbox} compact />
-
               {classified.scheduleCard && (
                 <section className="wb-widget wb-phone-daycard" aria-label={t('home.widget.schedule')}>
                   <div className="wb-phone-daycard-head">
@@ -392,129 +391,248 @@ function TodayPageInner({ go }: PageProps) {
     )
   }
 
-  // ---- Desktop / Tablet layout (Scheme A: Centered Single-Column Focus Stream) ----
+  // ---- Desktop / Tablet layout (Scheme B: Unified Zero-Jump Topbar + Two-Column Focus Workbench / Inline Calendar) ----
+  const viewSwitcher = (
+    <div
+      className="wb-view-seg"
+      role="tablist"
+      aria-label={t('today.view.switcher')}
+      data-testid="today-view-switcher"
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={desktopView === 'focus'}
+        data-testid="today-view-focus"
+        className={cx('wb-view-seg-btn', desktopView === 'focus' && 'active')}
+        onClick={() => {
+          setDesktopView('focus')
+          setCalendarParam(undefined)
+          if (param === 'calendar' || param?.startsWith('calendar/')) {
+            go('today', undefined, { replace: true })
+          }
+        }}
+      >
+        {t('today.view.focus')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={desktopView === 'calendar'}
+        data-testid="today-view-calendar"
+        className={cx('wb-view-seg-btn', desktopView === 'calendar' && 'active')}
+        onClick={() => {
+          setDesktopView('calendar')
+          setCalendarParam(undefined)
+        }}
+      >
+        {t('today.view.calendar')}
+      </button>
+    </div>
+  )
+
   return (
-    <div className={cx('page', 'wb-page', 'wb-page-focus', `wb-density-${layout.density}`)}>
-      <div className="wb-focus-shell">
-        <header className="wb-focus-head">
-          <div className="wb-head-left">
-            <h1 className="wb-title">{layout.showGreeting ? t(`today.greet.${greetKey}`) : t('today.home.title')}</h1>
-            <p className="wb-date">
-              {dateText} · {t('home.focus.summary', { e: selectedDayEvents, t: openTodosCount })}
-            </p>
-          </div>
-          <WeekStrip
-            days={weekDays}
-            selectedIso={selectedDate}
-            onSelect={setSelectedDate}
-            label={t('home.focus.weekLabel')}
-          />
-        </header>
+    <div
+      className={cx(
+        'page-full',
+        'wb-desk-shell',
+        desktopView === 'calendar' ? 'wb-page-cal' : 'wb-page-focus',
+        `wb-density-${layout.density}`,
+      )}
+      data-today-view={desktopView}
+    >
+      <header className="wb-desk-topbar">
+        <div className="wb-desk-topbar-left">
+          <h1 className="wb-desk-title">{layout.showGreeting ? t(`today.greet.${greetKey}`) : t('today.home.title')}</h1>
+          <span className="wb-desk-meta">
+            {dateText} · {t('home.focus.summary', { e: selectedDayEvents, t: openTodosCount })}
+          </span>
+        </div>
+        {viewSwitcher}
+      </header>
 
-        <StarterChecklist go={go} />
+      {desktopView === 'calendar' ? (
+        <div className="wb-cal-embed">
+          <Suspense fallback={<div className="wb-cal-loading" aria-busy="true">{t('common.loading')}</div>}>
+            <EmbeddedCalendar param={calendarParam} go={go} />
+          </Suspense>
+        </div>
+      ) : (
+        <div className="wb-focus-scroll">
+          <div className="wb-focus-shell">
+            {docError && (
+              <div className="wb-banner" role="status">
+                <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
+                <button className="wb-banner-btn" onClick={() => go('docs', WORKBENCH_PATH)}>{t('home.doc.source')}</button>
+              </div>
+            )}
 
-        {docError && (
-          <div className="wb-banner" role="status">
-            <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
-            <button className="wb-banner-btn" onClick={() => go('docs', WORKBENCH_PATH)}>{t('home.doc.source')}</button>
-          </div>
-        )}
+            {silentFallback.length > 0 && (
+              <div className="wb-silent-alert" role="status">
+                <div className="wb-silent-alert-copy">
+                  <span className="terra-dot" aria-hidden />
+                  <span className="clamp-1">{t('home.digest.silentBanner', { n: silentFallback.length, names: silentFallback.slice(0, 2).map((x) => x.name).join(' · ') })}</span>
+                </div>
+                <button
+                  type="button"
+                  className="wb-banner-btn"
+                  onClick={() => {
+                    const first = silentFallback[0]
+                    if (first.entityKind === 'calendar_sync') desktopGo('calendar', 'sync')
+                    else go('sources', first.id)
+                  }}
+                >
+                  {t('home.digest.silentBannerAction')}
+                </button>
+              </div>
+            )}
 
-        {silentFallback.length > 0 && (
-          <div className="wb-silent-alert" role="status">
-            <div className="wb-silent-alert-copy">
-              <span className="terra-dot" aria-hidden />
-              <span className="clamp-1">{t('home.digest.silentBanner', { n: silentFallback.length, names: silentFallback.slice(0, 2).map((x) => x.name).join(' · ') })}</span>
-            </div>
-            <button
-              type="button"
-              className="wb-banner-btn"
-              onClick={() => {
-                const first = silentFallback[0]
-                if (first.entityKind === 'calendar_sync') go('calendar', 'sync')
-                else go('sources', first.id)
-              }}
-            >
-              {t('home.digest.silentBannerAction')}
-            </button>
-          </div>
-        )}
+            {classified.errorCards.map((card, k) => (
+              <HomeCardView key={`err-${card.line}-${k}`} card={card} go={desktopGo} ctx={ctx} />
+            ))}
 
-        {classified.errorCards.map((card, k) => (
-          <HomeCardView key={`err-${card.line}-${k}`} card={card} go={go} ctx={ctx} />
-        ))}
+            <div className="wb-b-grid">
+              <main className="wb-b-main" aria-label={t('today.home.title')}>
+                {classified.todosCard && (
+                  <div className="wb-slot">
+                    <WidgetTodos
+                      go={desktopGo}
+                      settings={todosSettings}
+                      maxItems={caps.todos}
+                      showWeekFilter
+                      weekFilter={todoFilter}
+                      onWeekFilterChange={setTodoFilter}
+                    />
+                  </div>
+                )}
 
-        <NeedsYouBanner go={go} maxItems={caps.inbox} />
+                {classified.secondaryTabs.length === 1 && activeDesktopTab && (
+                  <div className="wb-slot wb-sec-slot">
+                    <HomeCardView
+                      card={activeDesktopTab.card}
+                      go={desktopGo}
+                      ctx={ctx}
+                      maxItems={caps.secondary}
+                      maxEmbedLines={caps.embedLines}
+                    />
+                  </div>
+                )}
 
-        <main className="wb-focus-stream" aria-label={t('today.home.title')}>
-          {classified.scheduleCard && (
-            <div className="wb-slot">
-              <WidgetSchedule
-                go={go}
-                settings={scheduleSettings}
-                selectedDate={selectedDate}
-                maxItems={caps.schedule}
-                onResetToday={() => setSelectedDate(todayIso)}
-              />
-            </div>
-          )}
+                {classified.secondaryTabs.length > 1 && activeDesktopTab && (
+                  <section className="wb-slot wb-sec-slot wb-tabs-section" aria-label={t('home.focus.tabsLabel')}>
+                    <div className="wb-tabs-bar" role="tablist" aria-label={t('home.focus.tabsLabel')}>
+                      {classified.secondaryTabs.map((tab) => {
+                        const active = tab.key === activeDesktopTab.key
+                        return (
+                          <button
+                            key={tab.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            className={cx('wb-tab-btn', active && 'active')}
+                            onClick={() => setDesktopTabKey(tab.key)}
+                          >
+                            {tab.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <div className="wb-tabs-panel" role="tabpanel">
+                      <HomeCardView
+                        card={activeDesktopTab.card}
+                        go={desktopGo}
+                        ctx={ctx}
+                        maxItems={caps.secondary}
+                        maxEmbedLines={caps.embedLines}
+                        hideHeader
+                      />
+                    </div>
+                  </section>
+                )}
+              </main>
 
-          {classified.todosCard && (
-            <div className="wb-slot">
-              <WidgetTodos
-                go={go}
-                settings={todosSettings}
-                maxItems={caps.todos}
-                showWeekFilter
-              />
-            </div>
-          )}
+              <aside className="wb-b-rail" aria-label={t('home.widget.schedule')}>
+                <section className="wb-rail-card wb-rail-cal" aria-label={t('home.focus.weekLabel')}>
+                  <div className="wb-rail-head">
+                    <span className="wb-rail-title">{selectedMonthText}</span>
+                    <div className="wb-head-actions">
+                      {selectedDate !== todayIso && (
+                        <button type="button" className="wb-link" onClick={() => setSelectedDate(todayIso)}>
+                          {t('home.focus.backToday')}
+                        </button>
+                      )}
+                      <button type="button" className="wb-link" onClick={() => desktopGo('calendar')}>
+                        {t('home.schedule.openCal')} <ChevronRightIc size={13} aria-hidden />
+                      </button>
+                    </div>
+                  </div>
 
-          {classified.secondaryTabs.length === 1 && activeDesktopTab && (
-            <div className="wb-slot">
-              <HomeCardView
-                card={activeDesktopTab.card}
-                go={go}
-                ctx={ctx}
-                maxItems={caps.secondary}
-                maxEmbedLines={caps.embedLines}
-              />
-            </div>
-          )}
+                  <WeekStrip
+                    days={weekDays}
+                    selectedIso={selectedDate}
+                    onSelect={setSelectedDate}
+                    label={t('home.focus.weekLabel')}
+                    compact
+                  />
 
-          {classified.secondaryTabs.length > 1 && activeDesktopTab && (
-            <section className="wb-slot wb-tabs-section" aria-label={t('home.focus.tabsLabel')}>
-              <div className="wb-tabs-bar" role="tablist" aria-label={t('home.focus.tabsLabel')}>
-                {classified.secondaryTabs.map((tab) => {
-                  const active = tab.key === activeDesktopTab.key
-                  return (
+                  {classified.scheduleCard && (
+                    <div className="wb-rail-sched">
+                      <div className="wb-rail-subhead">
+                        <span className="wb-rail-subtitle">
+                          {selectedDate === todayIso ? t('home.widget.schedule') : selectedDayShortText}
+                        </span>
+                        <span className="wb-rail-count">{t('home.schedule.count', { n: selectedDayEvents })}</span>
+                      </div>
+                      <WidgetSchedule
+                        go={desktopGo}
+                        settings={scheduleSettings}
+                        selectedDate={selectedDate}
+                        maxItems={caps.schedule}
+                        hideHeader
+                        railVariant
+                      />
+                    </div>
+                  )}
+                </section>
+
+                <section className="wb-rail-card wb-rail-pulse" aria-label={t('home.pulse.title')}>
+                  <div className="wb-rail-head">
+                    <span className="wb-rail-title">{t('home.pulse.title')}</span>
+                  </div>
+                  <div className="wb-pulse-list">
                     <button
-                      key={tab.key}
                       type="button"
-                      role="tab"
-                      aria-selected={active}
-                      className={cx('wb-tab-btn', active && 'active')}
-                      onClick={() => setDesktopTabKey(tab.key)}
+                      className={cx('wb-pulse-row', todoFilter === 'week' && 'is-active')}
+                      onClick={() => setTodoFilter((prev) => (prev === 'week' ? 'all' : 'week'))}
                     >
-                      {tab.label}
+                      <span className="wb-pulse-label">{t('home.pulse.dueWeek')}</span>
+                      <span className={cx('wb-pulse-val', weekDueTodosCount > 0 && 'is-warn')}>
+                        {t('home.pulse.count', { n: weekDueTodosCount })}
+                      </span>
                     </button>
-                  )
-                })}
-              </div>
-              <div className="wb-tabs-panel" role="tabpanel">
-                <HomeCardView
-                  card={activeDesktopTab.card}
-                  go={go}
-                  ctx={ctx}
-                  maxItems={caps.secondary}
-                  maxEmbedLines={caps.embedLines}
-                  hideHeader
-                />
-              </div>
-            </section>
-          )}
-        </main>
-      </div>
+                    <button
+                      type="button"
+                      className="wb-pulse-row"
+                      onClick={() => desktopGo('calendar')}
+                    >
+                      <span className="wb-pulse-label">{t('home.pulse.weekEvents')}</span>
+                      <span className="wb-pulse-val">
+                        {t('home.pulse.count', { n: weekEventsCount })}
+                      </span>
+                    </button>
+                    <div className="wb-pulse-row is-static">
+                      <span className="wb-pulse-label">{t('home.pulse.done')}</span>
+                      <span className={cx('wb-pulse-val', doneTodosCount > 0 && 'is-ok')}>
+                        {t('home.pulse.count', { n: doneTodosCount })}
+                      </span>
+                    </div>
+                  </div>
+                </section>
+              </aside>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

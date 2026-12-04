@@ -746,6 +746,15 @@ export class GatewaySummaryClient {
     }
   }
 
+  async completeJson(systemPrompt: string, userPrompt: string, maxTokens = 1_200): Promise<{ json: Record<string, unknown>; model: string }> {
+    const { text, model } = await this.completeText(systemPrompt, userPrompt, maxTokens)
+    const parsed = extractJson(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('summary model did not return a JSON object')
+    }
+    return { json: parsed as Record<string, unknown>, model }
+  }
+
   async summarizeSession(input: SessionSummaryInput): Promise<SessionSummaryResult> {
     const lines: string[] = []
     if (input.title) lines.push(`Title: ${scrubText(input.title).text.slice(0, 200)}`)

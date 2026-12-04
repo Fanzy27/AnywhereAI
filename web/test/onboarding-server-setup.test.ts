@@ -285,18 +285,27 @@ test('Desktop, Web, and Mobile onboarding & server setup guidance render cleanly
       assert.ok(mod.en[k] && mod.en[k].trim().length > 0, `Missing en key: ${k}`)
     }
 
-    // Desktop Onboarding Scheme 1 landing renders airy hero + 3 clear entry actions (and never calls Local Edition a "trial")
-    mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 1, mode: 'remote', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
+    // Desktop Onboarding auto-local 1-step setup keeps Model API + local Work Agents + quiet remote links (never calls Local Edition a "trial")
+    mod.setPrefs({ onboardingDone: false, setup: { version: 4, step: 1, mode: 'local', serverUrl: '', selectedAgents: [], documentTypes: ['project', 'daily'], dailyEnabled: true, dailyTime: '22:30' } })
     const onbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
-    assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Onboarding (${lang})`)
-    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.)/.test(onbHtml), `Untranslated landing key in Onboarding (${lang})`)
-    assert.ok(onbHtml.includes(lang === 'zh' ? '部署 7×24 个人服务器' : 'Deploy 24/7 personal server'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '连接已有服务器' : 'Connect existing server'))
-    assert.ok(onbHtml.includes(lang === 'zh' ? '使用本地版' : 'Use Local Edition'))
+    assert.ok(!rawKeyPattern.test(onbHtml), `Untranslated key in Desktop Onboarding (${lang})`)
+    assert.ok(!/\b(first\.landing\.|first\.deploy\.|first\.localSheet\.|first\.cliSheet\.|first\.quickSetup\.)/.test(onbHtml), `Untranslated onboarding key in Desktop Onboarding (${lang})`)
+    assert.ok(onbHtml.includes('data-testid="desktop-quick-setup"'), 'Desktop Onboarding must open directly into 1-step auto-local setup')
+    assert.ok(onbHtml.includes('data-testid="onb-model-api-card"'), 'Desktop Onboarding must keep Model API configuration first-class')
+    assert.ok(onbHtml.includes('data-testid="onb-local-agents-card"'), 'Desktop Onboarding must show auto-detected local Work Agents')
+    assert.ok(onbHtml.includes(lang === 'zh' ? '完成配置，进入对话' : 'Finish &amp; open Chat'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '连接已有服务端' : 'Connect existing server'))
+    assert.ok(onbHtml.includes(lang === 'zh' ? '部署 7×24 远程服务器' : 'Deploy 24/7 remote server'))
     assert.ok(!onbHtml.includes(lang === 'zh' ? '在本机试试' : 'Try locally'))
 
-    // Mobile Onboarding view
+    // Web (non-desktop) Onboarding preserves landing connect screen
     ensureDomStubs(false)
+    const webOnbHtml = renderWithProviders(lang, mod.React.createElement(mod.Onboarding, { go: () => {} }))
+    assert.ok(!rawKeyPattern.test(webOnbHtml), `Untranslated key in Web Onboarding (${lang})`)
+    assert.ok(webOnbHtml.includes(lang === 'zh' ? '连接已有服务器' : 'Connect existing server'))
+    assert.ok(webOnbHtml.includes(lang === 'zh' ? '部署 7×24 个人服务器' : 'Deploy 24/7 personal server'))
+
+    // Mobile Onboarding view
     const mobileHtml = renderWithProviders(lang, mod.React.createElement(mod.MobileOnboarding, { go: () => {} }))
     assert.ok(!rawKeyPattern.test(mobileHtml), `Untranslated key in MobileOnboarding (${lang})`)
     assert.ok(mobileHtml.includes(lang === 'zh' ? '去哪找连接码' : 'Where to find the code'))

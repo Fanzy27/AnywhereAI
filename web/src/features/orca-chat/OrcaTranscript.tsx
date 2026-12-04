@@ -46,7 +46,7 @@ import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
-import { docPathFromHref, friendlyNoticeKey, workerSessionFromHref } from '../chat/wikilinks'
+import { docPathFromHref, extractAcceptanceIdFromText, friendlyNoticeKey, sessionIdFromHref, workerSessionFromHref } from '../chat/wikilinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
 import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
@@ -60,7 +60,7 @@ import {
 } from '../chat/engine/autoscroll'
 import '../chat/chat-ext.css'
 import './orca-chat.css'
-import { ProcessGroup, SubagentNames, UnknownRow, type ProcNode } from './OrcaToolRun'
+import { ProcessGroup, SubagentNames, UnknownRow, botStepHeadline, type ProcNode } from './OrcaToolRun'
 import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
 import { OrcaMessageRail, type RailTurnItem } from './OrcaMessageRail'
@@ -340,6 +340,7 @@ interface RenderBlockProps {
   foldable: boolean
   collapsed: boolean
   tailId: string | undefined
+  flatBotTimeline?: boolean
   chiefSession: boolean
   running: boolean
   canResult: boolean
@@ -355,13 +356,15 @@ interface RenderBlockProps {
   onOpenDiff?: (path?: string) => void
   onOpenTerminal?: () => void
   onOpenUrl?: (url: string) => void
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
   sessions?: Session[]
   go: PageProps['go']
 }
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
+  const { b, headerTurn, turnMeta, closure, foldable, collapsed, tailId, flatBotTimeline, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -376,11 +379,14 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           <ProcessGroup
             nodes={b.nodes}
             live={running && p.isLastBlock}
+            flatBotTimeline={flatBotTimeline}
             onOpenFile={onOpenFile}
             onOpenSubagent={onOpenSubagent}
             onOpenDiff={onOpenDiff}
             onOpenTerminal={onOpenTerminal}
             onOpenUrl={onOpenUrl}
+            onOpenWorkSession={onOpenWorkSession}
+            onOpenAcceptance={onOpenAcceptance}
           />
         )}
         {footer}
@@ -395,12 +401,12 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       return header ? (
         <div className="cx-process-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
-          <HubRow n={n} sessions={sessions} go={go} />
+          <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} />
         </div>
       ) : (
-        <HubRow n={n} sessions={sessions} go={go} anchorKey={b.key} groupIndex={p.groupIndex} />
+        <HubRow n={n} sessions={sessions} go={go} onOpenWorkSession={onOpenWorkSession} onOpenAcceptance={onOpenAcceptance} anchorKey={b.key} groupIndex={p.groupIndex} />
       )
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} />
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} onOpenWorkSession={onOpenWorkSession} />
     case 'assistant': {
       const isTail = tailId === n.id
       return (
@@ -417,6 +423,8 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
               onForkMessage={onForkMessage}
               onReply={onReplyMessage}
               onOpenFile={onOpenFile}
+              onOpenWorkSession={onOpenWorkSession}
+              onOpenAcceptance={onOpenAcceptance}
               cwd={cwd}
               knownPaths={knownPaths}
               fileMentions={fileMentions}
@@ -473,7 +481,30 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
         : n.tone === 'overflow' ? t('cx.notice.overflow')
           : friendly ? t(friendly)
             : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))
-      return <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{label}</div>
+      const noticeAccId = extractAcceptanceIdFromText(n.text ?? '')
+      const isAccNotice = Boolean(
+        noticeAccId
+        || n.code === 'acceptance_created'
+        || n.code === 'acceptance_updated'
+        || (n.text && /acceptance_(?:created|updated)/i.test(n.text)),
+      )
+      return (
+        <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
+          <AlertCircle size={14} aria-hidden />
+          <span>{label}</span>
+          {isAccNotice && onOpenAcceptance && (
+            <button
+              type="button"
+              className="orca-inline-pill is-acceptance"
+              data-testid="transcript-open-acceptance"
+              data-acceptance-id={noticeAccId}
+              onClick={() => onOpenAcceptance(noticeAccId)}
+            >
+              <span>{t('wb.tx.acceptInline')}</span>
+            </button>
+          )}
+        </div>
+      )
     }
     case 'unknown':
       return <UnknownRow name={n.name} anchorKey={b.key} groupIndex={p.groupIndex} />
@@ -508,6 +539,8 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.onOpenDiff === b.onOpenDiff
   && a.onOpenTerminal === b.onOpenTerminal
   && a.onOpenUrl === b.onOpenUrl
+  && a.onOpenWorkSession === b.onOpenWorkSession
+  && a.onOpenAcceptance === b.onOpenAcceptance
   && a.sessions === b.sessions
   && a.go === b.go)
 
@@ -538,6 +571,10 @@ export interface OrcaTranscriptProps {
   onOpenTerminal?: () => void
   /** Deep-link from a web tool URL into the right Orca workbench Browser tab. */
   onOpenUrl?: (url: string) => void
+  /** Jump to a dispatched Work Agent session (switching sidebar to Projects tab + navigating). */
+  onOpenWorkSession?: (sessionId: string) => void
+  /** Open the In-Chat Acceptance tab in the right Inspector (optionally focusing an acceptanceId). */
+  onOpenAcceptance?: (acceptanceId?: string) => void
   turns?: FoldedTranscript['turns']
   /** Session list used by hub-event rows to name the conversation an injected event belongs to. */
   sessions?: Session[]
@@ -574,6 +611,8 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   onOpenDiff,
   onOpenTerminal,
   onOpenUrl,
+  onOpenWorkSession,
+  onOpenAcceptance,
   projectEnv,
 }: OrcaTranscriptProps) {
   const t = useT()
@@ -624,6 +663,12 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   const openUrlRef = useRef(onOpenUrl); openUrlRef.current = onOpenUrl
   const hasOpenUrl = Boolean(onOpenUrl)
   const stableOpenUrl = useMemo(() => (hasOpenUrl ? (url: string) => openUrlRef.current?.(url) : undefined), [hasOpenUrl])
+  const openWorkSessionRef = useRef(onOpenWorkSession); openWorkSessionRef.current = onOpenWorkSession
+  const hasOpenWorkSession = Boolean(onOpenWorkSession)
+  const stableOpenWorkSession = useMemo(() => (hasOpenWorkSession ? (sid: string) => openWorkSessionRef.current?.(sid) : undefined), [hasOpenWorkSession])
+  const openAcceptanceRef = useRef(onOpenAcceptance); openAcceptanceRef.current = onOpenAcceptance
+  const hasOpenAcceptance = Boolean(onOpenAcceptance)
+  const stableOpenAcceptance = useMemo(() => (hasOpenAcceptance ? (id?: string) => openAcceptanceRef.current?.(id) : undefined), [hasOpenAcceptance])
   const goRef = useRef(go); goRef.current = go
   const stableGo = useCallback<PageProps['go']>((...args) => goRef.current(...args), [])
 
@@ -670,6 +715,28 @@ export const OrcaTranscript = memo(function OrcaTranscript({
   }, [nodes])
 
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
+  const liveTails = useMemo(() => {
+    if (!chiefSession) return new Map<number, string>()
+    const turnAt: number[] = []
+    let current = 0
+    for (const n of nodes) {
+      if ('turn' in n && typeof (n as { turn?: unknown }).turn === 'number') current = (n as { turn: number }).turn
+      turnAt.push(current)
+    }
+    const blocked = new Set<number>()
+    const out = new Map<number, string>()
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i]!, turn = turnAt[i]!
+      const meta = turns[turn]
+      if (!meta || meta.endedAt !== undefined || meta.monitoring === true) continue
+      if (isProcessNode(n)) { blocked.add(turn); continue }
+      if (n.k === 'assistant' && n.text.trim() && !isSilentNoReplyText(n.text)) {
+        if (!blocked.has(turn) && !out.has(turn)) out.set(turn, n.id)
+        blocked.add(turn)
+      }
+    }
+    return out
+  }, [chiefSession, nodes, turns])
   const silentTurns = useMemo(() => silentTurnNumbers(nodes, turns), [nodes, turns])
   const processTurns = useMemo(() => {
     const set = new Set<number>()
@@ -735,18 +802,16 @@ export const OrcaTranscript = memo(function OrcaTranscript({
 
   const turnsRef = useRef(turns); turnsRef.current = turns
   const chiefRef = useRef(chiefSession); chiefRef.current = chiefSession
-  const tailsRef = useRef(tails); tailsRef.current = tails
-  const silentTurnsRef = useRef(silentTurns); silentTurnsRef.current = silentTurns
   const turnKey = (turn: number): number => turns[turn]?.startedAt ?? -turn
-  const autoFoldBotTurn = (turn: number): boolean =>
-    chiefSession && turns[turn]?.endedAt !== undefined && (tails.has(turn) || silentTurns.has(turn))
+  // Bot sessions (`chiefSession`): work process drawers stay collapsed by default BOTH while running and after completion;
+  // clicking the drawer header expands/collapses on demand. Non-Bot Work Agents keep their own `collapsedTurns` behavior untouched.
   const isTurnCollapsed = (turn: number): boolean =>
-    autoFoldBotTurn(turn) ? !expandedTurns.has(turnKey(turn)) : collapsedTurns.has(turnKey(turn))
+    chiefSession ? !expandedTurns.has(turnKey(turn)) : collapsedTurns.has(turnKey(turn))
 
   const toggleTurn = useCallback((turn: number): void => {
     const curTurns = turnsRef.current
     const k = curTurns[turn]?.startedAt ?? -turn
-    if (chiefRef.current && curTurns[turn]?.endedAt !== undefined && (tailsRef.current.has(turn) || silentTurnsRef.current.has(turn))) {
+    if (chiefRef.current) {
       setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
     } else {
       setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
@@ -1474,45 +1539,190 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     })
   }, [Boolean(onOpenFile), cwd, knownPaths.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const renderSingleBlock = (
+    b: Block,
+    gi: number,
+    opts?: { suppressHeader?: boolean; flatBotTimeline?: boolean; forceExpanded?: boolean; suppressClosure?: boolean; answerTailId?: string },
+  ) => {
+    const rawHTurn = headers.get(b)
+    const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
+    const hTurn = opts?.suppressHeader || suppressPendingHeader ? undefined : rawHTurn
+    const bTurn = b.k === 'proc' ? ('turn' in b.nodes[0]! ? b.nodes[0].turn : -1) : b.n.k === 'assistant' ? b.n.turn : -1
+    const metaTurn = rawHTurn ?? (bTurn >= 0 ? bTurn : undefined)
+    return (
+      <RenderBlock
+        key={b.key}
+        b={b}
+        groupIndex={gi}
+        isLastBlock={b === lastBlock}
+        headerTurn={hTurn}
+        turnMeta={metaTurn !== undefined ? turns[metaTurn] : undefined}
+        closure={opts?.suppressClosure ? undefined : turnClosures.get(b)}
+        foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
+        collapsed={opts?.forceExpanded ? false : (bTurn >= 0 ? isTurnCollapsed(bTurn) : false)}
+        tailId={opts?.answerTailId ?? (b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined)}
+        flatBotTimeline={opts?.flatBotTimeline}
+        chiefSession={chiefSession}
+        running={running}
+        canResult={canResult}
+        onResult={stableResult}
+        onForkMessage={stableFork}
+        onReplyMessage={stableReply}
+        onToggleTurn={toggleTurn}
+        onOpenFile={stableOpenFile}
+        cwd={cwd}
+        knownPaths={knownPaths}
+        fileMentions={fileMentions}
+        onOpenSubagent={stableOpenSubagent}
+        onOpenDiff={stableOpenDiff}
+        onOpenTerminal={stableOpenTerminal}
+        onOpenUrl={stableOpenUrl}
+        onOpenWorkSession={stableOpenWorkSession}
+        onOpenAcceptance={stableOpenAcceptance}
+        sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
+        go={stableGo}
+      />
+    )
+  }
+
   const renderGroupContent = (group: Block[], gi: number) =>
-    group.map((b) => {
-      const rawHTurn = headers.get(b)
-      const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
-      const hTurn = suppressPendingHeader ? undefined : rawHTurn
-      const bTurn = b.k === 'proc' ? ('turn' in b.nodes[0]! ? b.nodes[0].turn : -1) : b.n.k === 'assistant' ? b.n.turn : -1
-      const metaTurn = rawHTurn ?? (bTurn >= 0 ? bTurn : undefined)
+    group.map((b) => renderSingleBlock(b, gi))
+
+  /** Plan B two-tier Bot bubble (Chief / Project Keepers / Custom Bots only): Tier 1 soft drawer (collapsed by default) + Tier 2 crisp reply area. */
+  const renderBotTurnCard = (group: Block[], gi: number, turn: number, extraProps?: { key?: string; dataGidx?: number; dataKey?: string }) => {
+    let rawHTurn: number | undefined
+    for (const b of group) {
+      const h = headers.get(b)
+      if (h !== undefined) { rawHTurn = h; break }
+    }
+    const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
+    const hTurn = suppressPendingHeader ? undefined : rawHTurn
+    const turnMeta = (rawHTurn !== undefined ? turns[rawHTurn] : undefined) ?? turns[turn]
+    const collapsed = isTurnCollapsed(turn)
+
+    const drawerBlocks: Block[] = []
+    const bodyBlocks: Block[] = []
+    const drawerClosures: TurnClosureInfo[] = []
+    const procNodes: ProcNode[] = []
+
+    for (const b of group) {
+      const bClosure = turnClosures.get(b)
+      if (b.k === 'proc') {
+        drawerBlocks.push(b)
+        for (const pn of b.nodes) procNodes.push(pn)
+        if (bClosure) drawerClosures.push(bClosure)
+        continue
+      }
+      if (b.n.k === 'assistant') {
+        const isAnswer = tails.get(b.n.turn) === b.n.id || liveTails.get(b.n.turn) === b.n.id || turns[b.n.turn] === undefined
+        if (isAnswer) {
+          bodyBlocks.push(b)
+        } else if (b.n.text.trim()) {
+          drawerBlocks.push(b)
+          if (bClosure) drawerClosures.push(bClosure)
+        } else if (bClosure) {
+          drawerClosures.push(bClosure)
+        }
+        continue
+      }
+      bodyBlocks.push(b)
+    }
+
+    const toolOrAgentCount = procNodes.filter((n) => n.k === 'tool' || n.k === 'agent').length
+    const stepCount = toolOrAgentCount > 0 ? toolOrAgentCount : procNodes.length
+    const foldable = drawerBlocks.length > 0
+    const isRunningTurn = turnMeta !== undefined && turnMeta.endedAt === undefined
+    let liveHeadline: string | undefined
+    if (isRunningTurn && procNodes.length > 0) {
+      let activeNode: ProcNode | undefined
+      for (let i = procNodes.length - 1; i >= 0; i--) {
+        const pn = procNodes[i]!
+        if ((pn.k === 'tool' || pn.k === 'agent') && pn.status === 'running') {
+          activeNode = pn
+          break
+        }
+      }
+      liveHeadline = botStepHeadline(activeNode ?? procNodes[procNodes.length - 1]!, t)
+    }
+    const streamingReply = isRunningTurn && liveTails.has(turn)
+
+    const hasHeader = hTurn !== undefined && turnMeta !== undefined
+    const showDrawerBody = !collapsed && drawerBlocks.length > 0
+    const hasDrawer = hasHeader || showDrawerBody
+    const hasBody = bodyBlocks.length > 0 || drawerClosures.length > 0
+
+    if (!hasDrawer && !hasBody) {
       return (
-        <RenderBlock
-          key={b.key}
-          b={b}
-          groupIndex={gi}
-          isLastBlock={b === lastBlock}
-          headerTurn={hTurn}
-          turnMeta={metaTurn !== undefined ? turns[metaTurn] : undefined}
-          closure={turnClosures.get(b)}
-          foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
-          collapsed={bTurn >= 0 ? isTurnCollapsed(bTurn) : false}
-          tailId={b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined}
-          chiefSession={chiefSession}
-          running={running}
-          canResult={canResult}
-          onResult={stableResult}
-          onForkMessage={stableFork}
-          onReplyMessage={stableReply}
-          onToggleTurn={toggleTurn}
-          onOpenFile={stableOpenFile}
-          cwd={cwd}
-          knownPaths={knownPaths}
-          fileMentions={fileMentions}
-          onOpenSubagent={stableOpenSubagent}
-          onOpenDiff={stableOpenDiff}
-          onOpenTerminal={stableOpenTerminal}
-          onOpenUrl={stableOpenUrl}
-          sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
-          go={stableGo}
+        <div
+          key={extraProps?.key}
+          data-orca-gidx={extraProps?.dataGidx}
+          data-orca-key={extraProps?.dataKey}
+          className="cx-bot-turn is-empty"
+          aria-hidden
         />
       )
-    })
+    }
+
+    return (
+      <div
+        key={extraProps?.key}
+        data-orca-gidx={extraProps?.dataGidx}
+        data-orca-key={extraProps?.dataKey}
+        data-bot-turn={turn}
+        className={cx(
+          'cx-bot-turn',
+          hasDrawer && !hasBody && 'is-drawer-only',
+          !hasDrawer && hasBody && 'is-body-only',
+          showDrawerBody && 'is-expanded',
+          isRunningTurn && 'is-running',
+        )}
+      >
+        {hasDrawer && (
+          <div className={cx('cx-bot-drawer', showDrawerBody && 'is-open', hasBody && 'has-body')}>
+            {hasHeader && turnMeta && (
+              <TurnHeader
+                turn={hTurn}
+                meta={turnMeta}
+                foldable={foldable}
+                open={!collapsed}
+                onToggle={() => toggleTurn(hTurn!)}
+                botBubble
+                stepCount={stepCount}
+                liveHeadline={liveHeadline}
+                streamingReply={streamingReply}
+              />
+            )}
+            {showDrawerBody && (
+              <div className="cx-bot-drawer-body" data-bot-drawer-body="">
+                {drawerBlocks.map((b) =>
+                  renderSingleBlock(b, gi, {
+                    suppressHeader: true,
+                    flatBotTimeline: true,
+                    forceExpanded: true,
+                    suppressClosure: true,
+                  }),
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {hasBody && (
+          <div className="cx-bot-body">
+            {bodyBlocks.map((b) =>
+              renderSingleBlock(b, gi, {
+                suppressHeader: true,
+                forceExpanded: true,
+                answerTailId: b.k === 'node' && b.n.k === 'assistant'
+                  ? (tails.get(b.n.turn) ?? liveTails.get(b.n.turn) ?? (turns[b.n.turn] === undefined ? b.n.id : undefined))
+                  : undefined,
+              }),
+            )}
+            {drawerClosures.map((c, idx) => <TurnClosureFooter key={`cl:${turn}:${idx}`} closure={c} />)}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   // Render ONE unified `.chat-msgs` child list so `<PendingWorkHeader>` keeps the exact same parent, key, and DOM
   // node across draft loading → user echo → turn start → first live output (zero unmount, zero spinner/timer reset).
@@ -1542,7 +1752,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           items.push(
             <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
               {card
-                ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
+                ? renderBotTurnCard(group, vi.index, turn)
                 : renderGroupContent(group, vi.index)}
             </div>,
           )
@@ -1552,7 +1762,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
             {stamp !== undefined && <ChatTimeDivider at={stamp} />}
             {card
-              ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
+              ? renderBotTurnCard(group, vi.index, turn)
               : renderGroupContent(group, vi.index)}
           </div>,
         )
@@ -1570,7 +1780,7 @@ export const OrcaTranscript = memo(function OrcaTranscript({
           placedPendingHeader = true
         }
         if (turn !== undefined && chiefSession) {
-          items.push(<div key={`bot:${gKey}`} data-orca-gidx={gi} data-orca-key={gKey} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>)
+          items.push(renderBotTurnCard(group, gi, turn, { key: `bot:${gKey}`, dataGidx: gi, dataKey: gKey }))
         } else {
           items.push(<Fragment key={gKey}>{renderGroupContent(group, gi)}</Fragment>)
         }
@@ -1597,6 +1807,13 @@ export const OrcaTranscript = memo(function OrcaTranscript({
     if (workerId !== undefined) {
       e.preventDefault()
       openWorkerDrawer(workerId, { title: target?.textContent?.trim() || undefined })
+      return
+    }
+    const targetSessionId = sessionIdFromHref(href)
+    if (targetSessionId !== undefined) {
+      e.preventDefault()
+      if (openWorkSessionRef.current) openWorkSessionRef.current(targetSessionId)
+      else go('chat', targetSessionId)
       return
     }
     const docPath = docPathFromHref(href)

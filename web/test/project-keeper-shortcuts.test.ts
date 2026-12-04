@@ -210,7 +210,7 @@ test('collectProjectKeepers and sliceProjectKeepers filter, order, derive state,
   assert.equal(s6Expanded.canFold, true)
 })
 
-test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows project ownership, and folds long lists', async () => {
+test('Desktop SessionList SSR separates Chief, Project Keepers, and Custom Bots in Bot tab, shows project ownership, and folds long lists', async () => {
   const devices = [
     { id: 'dev_mac', name: 'my-mac', platform: 'macos', state: 'online', active: true, lastSeen: '2026-12-01T10:00:00Z', tools: [] },
   ]
@@ -220,18 +220,24 @@ test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows p
     { id: 'dev_mac:claude', name: 'my-mac · Claude Code', role: 'CLI', kind: 'cli', deviceId: 'dev_mac', deviceName: 'my-mac', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
   ]
   const projects = [
-    makeProject(1, { name: 'AnywhereAI', updatedAt: 600 }),
-    makeProject(2, { name: '论文实验', updatedAt: 500 }),
-    makeProject(3, { name: '个人知识库', updatedAt: 400 }),
-    makeProject(4, { name: '语音合成平台', updatedAt: 300 }),
-    makeProject(5, { name: '超长项目名称用于验证侧边栏不会出现横向溢出', updatedAt: 200 }),
+    makeProject(1, { name: 'AnywhereAI', updatedAt: 800 }),
+    makeProject(2, { name: '论文实验', updatedAt: 700 }),
+    makeProject(3, { name: '个人知识库', updatedAt: 600 }),
+    makeProject(4, { name: '语音合成平台', updatedAt: 500 }),
+    makeProject(5, { name: '模型评测集', updatedAt: 400 }),
+    makeProject(6, { name: '桌面客户端', updatedAt: 300 }),
+    makeProject(7, { name: '移动客户端', updatedAt: 200 }),
+    makeProject(8, { name: '超长项目名称用于验证侧边栏不会出现横向溢出', updatedAt: 100 }),
   ]
   const keeperAgents = [
     { id: 'dev_srv:bot_1', name: 'AnywhereAI 管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_1', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
     { id: 'dev_srv:bot_2', name: '小安', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_2', state: 'working', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
     { id: 'dev_srv:bot_3', name: '文档管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_3', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
     { id: 'dev_srv:bot_4', name: '语音管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_4', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
-    { id: 'dev_srv:bot_5', name: '超长项目管家名字测试截断效果', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_5', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    { id: 'dev_srv:bot_5', name: '评测管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_5', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    { id: 'dev_srv:bot_6', name: '桌面管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_6', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    { id: 'dev_srv:bot_7', name: '移动管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_7', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    { id: 'dev_srv:bot_8', name: '超长项目管家名字测试截断效果', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_8', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
   ]
   const sessions = [
     { id: 'ses_chief', agentId: 'chief', title: 'Anywhere', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T10:00:00Z' },
@@ -239,14 +245,16 @@ test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows p
     { id: 'ses_bot_2', agentId: 'dev_srv:bot_2', title: '小安', state: 'running', startedBy: 'you', writes: false, lastAt: '2026-12-01T10:03:00Z', projectId: 'prj_2' },
     { id: 'ses_bot_3', agentId: 'dev_srv:bot_3', title: '文档管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:50:00Z', projectId: 'prj_3' },
     { id: 'ses_bot_4', agentId: 'dev_srv:bot_4', title: '语音管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:40:00Z', projectId: 'prj_4' },
-    { id: 'ses_bot_5', agentId: 'dev_srv:bot_5', title: '超长项目管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:30:00Z', projectId: 'prj_5' },
+    { id: 'ses_bot_5', agentId: 'dev_srv:bot_5', title: '评测管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:30:00Z', projectId: 'prj_5' },
+    { id: 'ses_bot_6', agentId: 'dev_srv:bot_6', title: '桌面管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:20:00Z', projectId: 'prj_6' },
+    { id: 'ses_bot_7', agentId: 'dev_srv:bot_7', title: '移动管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:10:00Z', projectId: 'prj_7' },
+    { id: 'ses_bot_8', agentId: 'dev_srv:bot_8', title: '超长项目管家', state: 'idle', startedBy: 'you', writes: false, lastAt: '2026-12-01T09:00:00Z', projectId: 'prj_8' },
   ]
 
   const ui = await loadInlineTsx<{
     renderEmpty: () => string
     renderFolded: () => string
     renderExpanded: () => string
-    renderCollapsedGroup: () => string
   }>(`
     import React from 'react'
     import { renderToStaticMarkup } from 'react-dom/server'
@@ -261,7 +269,7 @@ test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows p
     const sessions = ${JSON.stringify(sessions)}
     const noop = () => {}
 
-    function renderCase(opts: { projects: unknown[]; selectedId?: string; keepersOpen?: boolean; showAll?: boolean }) {
+    function renderCase(opts: { projects: unknown[]; selectedId?: string; showAll?: boolean }) {
       return renderToStaticMarkup(
         <StoreProvider>
           <I18nProvider lang="zh">
@@ -276,7 +284,7 @@ test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows p
               selectedId={opts.selectedId}
               loading={false}
               pinned={new Set()}
-              initialKeepersOpen={opts.keepersOpen}
+              initialTab="bots"
               initialKeepersShowAll={opts.showAll}
               onPick={noop}
               onPickAgent={noop}
@@ -298,34 +306,30 @@ test('Desktop SessionList SSR separates Chief/Bots from Project Keepers, shows p
     }
 
     export const renderEmpty = () => renderCase({ projects: [] })
-    export const renderFolded = () => renderCase({ projects, selectedId: 'ses_bot_5', keepersOpen: true, showAll: false })
-    export const renderExpanded = () => renderCase({ projects, selectedId: 'ses_bot_2', keepersOpen: true, showAll: true })
-    export const renderCollapsedGroup = () => renderCase({ projects, selectedId: 'ses_bot_2', keepersOpen: false, showAll: false })
+    export const renderFolded = () => renderCase({ projects, selectedId: 'ses_bot_8', showAll: false })
+    export const renderExpanded = () => renderCase({ projects, selectedId: 'ses_bot_2', showAll: true })
   `)
 
   const emptyHtml = ui.renderEmpty()
-  assert.equal(emptyHtml.includes('data-keeper-group'), false, 'no keeper group rendered when there are 0 managed projects')
+  assert.equal(emptyHtml.includes('data-project-keeper='), false, 'no keeper rows rendered when there are 0 managed projects')
+  assert.ok(emptyHtml.includes('data-testid="bots-create-btn"'), 'renders unified + create button when no keepers exist')
 
   const foldedHtml = ui.renderFolded()
-  assert.ok(foldedHtml.includes('aria-label="Anywhere · 空闲"'), 'Chief Bot remains intact at top')
-  assert.ok(foldedHtml.includes('aria-label="周报助手 · 空闲"'), 'normal server Bot remains intact at top')
-  assert.ok(foldedHtml.includes('data-keeper-group="true"'), 'renders dedicated Project Keepers group')
-  assert.ok(foldedHtml.includes('data-project-keeper="prj_1"') && foldedHtml.includes('chat-keeper-proj-name">AnywhereAI</span>'), 'first keeper displays project ownership')
+  assert.ok(foldedHtml.includes('aria-label="Anywhere · 空闲"'), 'Chief Bot remains pinned at top')
+  assert.ok(foldedHtml.includes('aria-label="周报助手 · 空闲"'), 'normal server Bot remains in Custom Bots section')
+  assert.ok(foldedHtml.includes('data-section="project-keepers"'), 'renders dedicated Project Keepers section in Bot tab')
+  assert.ok(foldedHtml.includes('data-project-keeper="prj_1"') && foldedHtml.includes('chat-keeper-proj-name">/work/project-1</span>'), 'first keeper displays project directory config when no reply preview exists')
   assert.ok(foldedHtml.includes('data-project-keeper="prj_2"') && foldedHtml.includes('小安') && foldedHtml.includes('chat-keeper-proj-name">论文实验</span>'), 'custom-named keeper displays its owning project name')
-  assert.ok(foldedHtml.includes('data-project-keeper="prj_3"'), 'third keeper visible in folded preview')
-  assert.equal(foldedHtml.includes('data-project-keeper="prj_4"'), false, 'fourth keeper folded behind show-more toggle')
-  assert.ok(foldedHtml.includes('展开其余 2 个项目管家'), 'shows remaining count toggle for 5 keepers')
+  assert.ok(foldedHtml.includes('data-project-keeper="prj_6"'), 'sixth keeper visible in folded preview')
+  assert.equal(foldedHtml.includes('data-project-keeper="prj_7"'), false, 'seventh keeper folded behind show-more toggle')
+  assert.ok(foldedHtml.includes('展开其余 2 个项目管家'), 'shows remaining count toggle for 8 keepers')
   assert.ok(foldedHtml.includes('chat-keeper-more has-sel'), 'highlights show-more toggle when selected keeper is folded')
 
   const expandedHtml = ui.renderExpanded()
-  assert.ok(expandedHtml.includes('data-project-keeper="prj_4"') && expandedHtml.includes('data-project-keeper="prj_5"'), 'expanded mode shows all keepers')
+  assert.ok(expandedHtml.includes('data-project-keeper="prj_7"') && expandedHtml.includes('data-project-keeper="prj_8"'), 'expanded mode shows all keepers')
   assert.ok(expandedHtml.includes('收起部分项目管家'), 'expanded mode offers collapse control')
   assert.ok(expandedHtml.includes('class="chat-agent-row chat-keeper-row is-sel" data-project-keeper="prj_2"'), 'active keeper row carries is-sel')
-
-  const collapsedHtml = ui.renderCollapsedGroup()
-  assert.equal(collapsedHtml.includes('chat-keeper-list'), false, 'collapsed group hides keeper rows')
-  assert.ok(collapsedHtml.includes('chat-keeper-head has-sel'), 'collapsed group header keeps has-sel indicator')
-  assert.ok(collapsedHtml.includes('chat-pending') && collapsedHtml.includes('>2<'), 'collapsed group header surfaces pending approval count')
+  assert.ok(expandedHtml.includes('chat-pending') && expandedHtml.includes('>2<'), 'keeper row surfaces pending approval count')
 })
 
 test('Mobile PhoneChatList SSR separates Project Keepers with project pills and folds 5+ keepers cleanly', async () => {

@@ -1,6 +1,6 @@
 /**
  * Pure layout & cap model for Home (Today):
- *   - Desktop = Scheme A (centered single-column focus stream + 7-day strip + bottom tabbed workspace)
+ *   - Desktop = Scheme B (unified zero-jump topbar + two-column focus workbench: action stream left, week & schedule rail right)
  *   - Phone   = Scheme C (iOS segmented control: Today + secondary pack tabs, ~1 screen per view)
  *   - Retired widgets (`agents`, `weekly_digest`, `calendar`) are always omitted on Home so existing
  *     user `system/home` docs stay clean without surfacing validation errors.
@@ -16,8 +16,8 @@ export const HOME_RETIRED_WIDGETS: ReadonlySet<WidgetId> = new Set(['agents', 'w
 /** Hard display caps so neither desktop nor phone ever grows into an overwhelming wall of items. */
 export const HOME_CAPS = {
   desktop: {
-    schedule: 4,
-    todos: 5,
+    schedule: 5,
+    todos: 7,
     inbox: 2,
     secondary: 3,
     embedLines: 8,
@@ -242,4 +242,117 @@ export function truncateLines(text: string, maxLines: number): { text: string; t
   const lines = text.split('\n')
   if (lines.length <= maxLines) return { text, truncated: false }
   return { text: lines.slice(0, maxLines).join('\n'), truncated: true }
+}
+
+/** Resolve initial desktop Today view: explicit `#/today/calendar...` deep link wins; otherwise restore persisted preference. */
+export function resolveInitialDesktopTodayView(
+  param: string | undefined,
+  saved: 'focus' | 'calendar' | undefined,
+): 'focus' | 'calendar' {
+  if (param === 'calendar' || param?.startsWith('calendar/')) return 'calendar'
+  return saved === 'calendar' ? 'calendar' : 'focus'
+}
+
+/**
+ * Split verbose todo text (common in AI-extracted tasks) into a scannable title + quiet 1-line subtitle
+ * without losing any detail (clicking the row still opens the full TodoDetailSheet).
+ */
+export function splitTodoDisplay(raw: string): { title: string; subtitle?: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { title: '' }
+
+  const nl = trimmed.indexOf('\n')
+  if (nl > 0) {
+    const first = trimmed.slice(0, nl).trim()
+    const rest = trimmed.slice(nl + 1).replace(/\s*\n\s*/g, ' · ').trim()
+    if (first && rest) return { title: first, subtitle: rest }
+  }
+
+  if (trimmed.length <= 34) return { title: trimmed }
+
+  const delimiters = ['：', ': ', ' — ', ' - ', '；'] as const
+  let bestIdx = -1
+  let bestDelim = ''
+  for (const delim of delimiters) {
+    let from = 6
+    while (from <= 40) {
+      const idx = trimmed.indexOf(delim, from)
+      if (idx === -1 || idx > 40) break
+      // Never split inside URL schemes like `https://` or `http://`
+      if (delim === ': ' && /https?$/i.test(trimmed.slice(Math.max(0, idx - 5), idx))) {
+        from = idx + delim.length
+        continue
+      }
+      const restLen = trimmed.length - (idx + delim.length)
+      if (restLen >= 8 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx
+        bestDelim = delim
+      }
+      break
+    }
+  }
+
+  if (bestIdx !== -1) {
+    const title = trimmed.slice(0, bestIdx).trim()
+    const subtitle = trimmed.slice(bestIdx + bestDelim.length).trim()
+    if (title && subtitle) return { title, subtitle }
+  }
+
+  return { title: trimmed }
+}
+
+export interface CompactDueDisplay {
+  label: string
+  tone: 'overdue' | 'today' | 'soon' | 'normal'
+  daysLate: number
+}
+
+const EN_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
+
+function parseYmdParts(ymdStr: string): [number, number, number] | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymdStr.trim())
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3])]
+}
+
+/**
+ * Format a compact, scannable due badge for desktop Today todo rows:
+ *   - overdue -> `逾期 N 天` / `Nd late`
+ *   - today   -> `今天` / `Today`
+ *   - <=7d    -> tabular `MM/DD` (or `Dec 10`) with `'soon'` tone
+ *   - later   -> tabular `MM/DD` (or `YYYY/MM/DD` across year) with `'normal'` tone
+ */
+export function formatCompactTodoDue(
+  due: string,
+  today: string,
+  lang: Lang,
+  labels: { todayText: string; overdueText: (days: number) => string },
+): CompactDueDisplay {
+  const dp = parseYmdParts(due)
+  const tp = parseYmdParts(today)
+  if (!dp || !tp) return { label: due, tone: 'normal', daysLate: 0 }
+
+  const [y, m, d] = dp
+  const [ty, tm, td] = tp
+  const diffDays = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(ty, tm - 1, td)) / 86_400_000)
+
+  if (diffDays < 0) {
+    const daysLate = -diffDays
+    return { label: labels.overdueText(daysLate), tone: 'overdue', daysLate }
+  }
+  if (diffDays === 0) {
+    return { label: labels.todayText, tone: 'today', daysLate: 0 }
+  }
+
+  const sameYear = y === ty
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+  const shortDate = lang === 'zh'
+    ? (sameYear ? `${pad2(m)}/${pad2(d)}` : `${y}/${pad2(m)}/${pad2(d)}`)
+    : (sameYear ? `${EN_MONTHS_SHORT[m - 1] ?? m} ${d}` : `${EN_MONTHS_SHORT[m - 1] ?? m} ${d}, ${y}`)
+
+  return {
+    label: shortDate,
+    tone: diffDays <= 7 ? 'soon' : 'normal',
+    daysLate: 0,
+  }
 }

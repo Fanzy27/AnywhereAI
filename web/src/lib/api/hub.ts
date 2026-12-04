@@ -6,6 +6,7 @@
  * (SSE uses the one-time stream ticket instead, lib/api/stream.ts).
  */
 import { useSyncExternalStore } from 'react'
+import { clearPersistedPrefix } from '../cache'
 
 export interface HubConfig { url: string; token: string }
 const KEY = 'aa.hub'
@@ -65,10 +66,16 @@ export function getHub(): HubConfig | null {
   return value
 }
 export function setHub(cfg: HubConfig): void {
-  tokenStore.set(KEY, JSON.stringify({ url: cfg.url, token: cfg.token }))
+  const prev = getHub()
+  const next = { url: cfg.url, token: cfg.token }
+  if (prev && (prev.token !== next.token || stableHubKey(prev) !== stableHubKey(next))) {
+    clearPersistedPrefix('live:')
+  }
+  tokenStore.set(KEY, JSON.stringify(next))
   window.dispatchEvent(new Event(EVT))
 }
 export function clearHub(): void {
+  clearPersistedPrefix('live:')
   try { tokenStore.remove(KEY) } catch { /* ignore */ }
   window.dispatchEvent(new Event(EVT))
 }

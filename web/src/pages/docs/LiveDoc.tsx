@@ -6,7 +6,8 @@
 // store's putDocumentBody — in live mode that is docSync's write-through to the hub. A body that changes underneath us (another
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { Loader2 } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { Bold, Code2, Italic, Link2, Loader2 } from 'lucide-react'
 import { AlertTriangle, Check, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -16,6 +17,7 @@ import { extractFilesFromDataTransfer, inferAttachmentMediaType, isImageFile } f
 import { uploadDocAsset } from '../../lib/api/docAssets'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
 import { adjustLineForActive, caretFromRendered, isEmptyActiveBlock, isH1Line, isImeEnterGuard, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, stripEmptyCreated, toggleTaskLine } from './liveEdit'
+import { BLOCK_INSERT_PRESETS, wrapMarkdownSelection, type BlockInsertPreset, type InlineFormatKind } from './liveFormat'
 import { validate, type Issue } from './validate'
 
 import { isConcreteTargetPath } from '../../lib/api/docBackend'
@@ -144,6 +146,8 @@ export interface LiveDocProps {
   onTitleCommit?: (title: string) => void
   /** 1-click shard move handler invoked when W_SHARD_PATH provides a concrete target path. */
   onMoveExpected?: (targetPath: string) => Promise<void> | void
+  /** Optional element rendered immediately below the leading H1 title (e.g. collapsible Properties drawer). */
+  afterH1?: ReactNode
   /** Unobtrusive in-place template bar shown below H1 while the body below H1 is empty. */
   templateBar?: ReactNode
   /** Keep-alive page visibility: flushes pending debounced edits when leaving the Docs tab. */
@@ -156,7 +160,7 @@ function imageAltFromFile(file: File): string {
 }
 
 export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc({
-  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar, pageActive = true,
+  path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, afterH1, templateBar, pageActive = true,
 }, ref) {
   const t = useT()
   const { toast } = useStore()
@@ -168,6 +172,8 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   const [uploadingCount, setUploadingCount] = useState(0)
   const [imgDragOver, setImgDragOver] = useState(false)
   const [kb, setKb] = useState(0)
+  const [hasSelection, setHasSelection] = useState(false)
+  const [blockMenu, setBlockMenu] = useState<{ toLine: number; x: number; y: number } | null>(null)
   const draftRef = useRef(body)
   /** the last body known to be in the store — what our pending edit is relative to */
   const baseRef = useRef(body)
@@ -333,6 +339,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
 
   /** Stop editing. An editor this component inserted and that was left empty takes its lines back. Returns the line shift it caused. */
   const close = useCallback((): { at: number; shift: number } => {
+    setHasSelection(false)
     const a = activeRef.current
     if (!a) return { at: 0, shift: 0 }
     activeEdgesRef.current = null
@@ -367,7 +374,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
   }, [source, close, flush])
 
   /** Replace the active editor's visible text (O(active block); leaves `pre`/`post` frozen until close). */
-  const edit = useCallback((value: string, caret?: number) => {
+  const edit = useCallback((value: string, caret?: number | { start: number; end: number }) => {
     const a = activeRef.current
     if (!a) return
     const next = value.replace(/\r\n?/g, '\n').split('\n')
@@ -398,19 +405,20 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     schedule()
   }, [setAct, schedule])
 
-  /** Open a new paragraph after line `after`, separated by blank lines so it stays its own block. */
-  const openNewAfter = useCallback((after: number, text = '') => {
+  /** Open a new block after line `after`, separated by blank lines so it stays its own block. */
+  const openNewAfter = useCallback((after: number, text = '', caret?: number, kind = 'p') => {
     const ls = draftRef.current.split('\n')
     const at = after + 1
     const add: string[] = []
     if (at > 0 && ls[at - 1]?.trim()) add.push('')
     const line = at + add.length
-    add.push(text)
+    const textLines = text.split('\n')
+    add.push(...textLines)
     if (ls[at]?.trim()) add.push('')
     ls.splice(at, 0, ...add)
     setDraft(ls.join('\n'))
     if (text) schedule()
-    open(line, line, 'p', 0, { at, n: add.length })
+    open(line, line + textLines.length - 1, kind, caret ?? 0, { at, n: add.length })
   }, [setDraft, schedule, open])
 
   /* ---------- focus, caret, size, keyboard ---------- */
@@ -612,13 +620,36 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     change(res.nextDraft, true)
   }, [change, captureActiveEdges, setAct])
 
+  const syncSelectionState = useCallback(() => {
+    const ta = taRef.current
+    if (!ta || composingRef.current) { setHasSelection(false); return }
+    setHasSelection(ta.selectionStart !== ta.selectionEnd)
+  }, [])
+
+  const applyInlineFormat = useCallback((kind: InlineFormatKind) => {
+    const ta = taRef.current
+    const a = activeRef.current
+    if (!ta || !a) return
+    const res = wrapMarkdownSelection(ta.value, ta.selectionStart, ta.selectionEnd, kind)
+    edit(res.nextValue, { start: res.nextStart, end: res.nextEnd })
+    setHasSelection(res.nextStart !== res.nextEnd)
+  }, [edit])
+
   /* ---------- keyboard inside the block editor ---------- */
   const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     const a = activeRef.current
     const ta = e.currentTarget
     if (!a) return
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(true); return }
-    if (e.key === 'Escape') { e.preventDefault(); close(); ta.blur(); return }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && a.kind !== 'code' && a.kind !== 'query') {
+      const k = e.key.toLowerCase()
+      if (k === 'b' || k === 'i' || k === 'e') {
+        e.preventDefault()
+        applyInlineFormat(k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'code')
+        return
+      }
+    }
+    if (e.key === 'Escape') { e.preventDefault(); setHasSelection(false); close(); ta.blur(); return }
     if (composingRef.current || isImeEnterGuard({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode }, lastCompEndRef.current)) return
     const v = ta.value, s = ta.selectionStart, en = ta.selectionEnd
     const collapsed = s === en
@@ -690,9 +721,48 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     }
   }
 
+  const openBlockMenuAt = useCallback((toLine: number, anchorEl: HTMLElement) => {
+    const rect = anchorEl.getBoundingClientRect()
+    const menuW = 212
+    const menuH = 290
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1200
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const x = Math.max(8, Math.min(rect.left, vw - menuW - 8))
+    const y = rect.bottom + menuH > vh ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4
+    setBlockMenu({ toLine, x, y })
+  }, [])
+
+  const insertPresetBlock = useCallback((preset: BlockInsertPreset) => {
+    const target = blockMenu
+    setBlockMenu(null)
+    if (!target) return
+    const { at, shift } = close()
+    const adj = target.toLine >= at ? target.toLine + shift : target.toLine
+    openNewAfter(adj, preset.text, preset.caret, preset.kind)
+  }, [blockMenu, close, openNewAfter])
+
+  useEffect(() => {
+    if (!blockMenu) return
+    const dismiss = () => setBlockMenu(null)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setBlockMenu(null) }
+    window.addEventListener('pointerdown', dismiss)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', dismiss, true)
+    return () => {
+      window.removeEventListener('pointerdown', dismiss)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', dismiss, true)
+    }
+  }, [blockMenu])
+
   const onBlur = () => {
     // window switches keep focus on the textarea; only a real move elsewhere closes the editor
-    setTimeout(() => { if (taRef.current && document.activeElement !== taRef.current) close() }, 0)
+    setTimeout(() => {
+      if (taRef.current && document.activeElement !== taRef.current) {
+        setHasSelection(false)
+        close()
+      }
+    }, 0)
   }
 
   const onCompositionStart = () => { composingRef.current = true }
@@ -772,7 +842,7 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
     )
   })()
 
-  const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask }), [readOnly, toggleTask])
+  const hooks = useMemo(() => (readOnly ? undefined : { onToggleTask: toggleTask, onOpenBlockMenu: openBlockMenuAt }), [readOnly, toggleTask, openBlockMenuAt])
 
   if (source && !readOnly) {
     return (
@@ -802,6 +872,15 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
 
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
   const showTemplateBar = !readOnly && templateBar && bodyEmptyBelowH1 && !(active && active.kind !== 'h1' && active.lines.some((l) => l.trim()))
+  const leadPreIsH1 = pre.length > 0 && pre[0]!.k === 'h' && pre[0]!.level === 1
+  const activeIsLeadH1 = !leadPreIsH1 && pre.length === 0 && active?.kind === 'h1'
+  const canFormat = Boolean(active && hasSelection && active.kind !== 'code' && active.kind !== 'query')
+  const afterH1El = afterH1 ? (
+    <div className="docs-after-h1" onMouseDown={(e) => e.stopPropagation()}>
+      {afterH1}
+    </div>
+  ) : null
+
   return (
     <div
       className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly', imgDragOver && 'is-img-drop')}
@@ -815,16 +894,55 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
       {warningBanner}
       {issueList}
       <div className="docs-md" onMouseDown={onMouseDown}>
-        <MdBlocks blocks={pre} ctx={ctx} live={hooks} />
+        {leadPreIsH1 ? (
+          <>
+            <MdBlocks blocks={pre.slice(0, 1)} ctx={ctx} live={hooks} />
+            {afterH1El}
+            {pre.length > 1 && <MdBlocks blocks={pre.slice(1)} ctx={ctx} live={hooks} />}
+          </>
+        ) : (
+          <>
+            {!activeIsLeadH1 && afterH1El}
+            <MdBlocks blocks={pre} ctx={ctx} live={hooks} />
+          </>
+        )}
         {active && (
           <div className={cx('docs-live-ed', `k-${active.kind}`)}>
+            {canFormat && (
+              <div
+                className="docs-format-bar"
+                role="toolbar"
+                aria-label={t('docs.fmt.bar')}
+                data-testid="docs-format-bar"
+                onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
+              >
+                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.bold')} aria-label={t('docs.fmt.bold')} onClick={() => applyInlineFormat('bold')}>
+                  <Bold size={13} aria-hidden />
+                </button>
+                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.italic')} aria-label={t('docs.fmt.italic')} onClick={() => applyInlineFormat('italic')}>
+                  <Italic size={13} aria-hidden />
+                </button>
+                <button type="button" className="docs-fmt-btn" title={t('docs.fmt.code')} aria-label={t('docs.fmt.code')} onClick={() => applyInlineFormat('code')}>
+                  <Code2 size={13} aria-hidden />
+                </button>
+                <span className="docs-fmt-sep" aria-hidden />
+                <button type="button" className="docs-fmt-btn is-link" title={t('docs.fmt.wikilink')} aria-label={t('docs.fmt.wikilink')} onClick={() => applyInlineFormat('wikilink')}>
+                  <Link2 size={13} aria-hidden />
+                  <span>[[…]]</span>
+                </button>
+              </div>
+            )}
             <textarea ref={taRef} className={cx('docs-live-ta', `k-${active.kind}`)} value={active.lines.join('\n')} rows={1} spellCheck={false}
               aria-label={t('docs.live.blockLabel')} autoCapitalize="sentences"
               onChange={(e) => edit(e.target.value)} onKeyDown={onKeyDown} onBlur={onBlur}
               onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
-              onSelect={ensureVisible} onFocus={() => requestAnimationFrame(ensureVisible)} />
+              onSelect={() => { ensureVisible(); syncSelectionState() }}
+              onMouseUp={syncSelectionState}
+              onKeyUp={syncSelectionState}
+              onFocus={() => requestAnimationFrame(ensureVisible)} />
           </div>
         )}
+        {activeIsLeadH1 && afterH1El}
         <MdBlocks blocks={post} ctx={ctx} live={hooks} />
         {showTemplateBar && (
           <div className="docs-tplbar-wrap" onMouseDown={(e) => { e.stopPropagation(); flush(true) }}>
@@ -833,6 +951,32 @@ export const LiveDoc = forwardRef<LiveDocHandle, LiveDocProps>(function LiveDoc(
         )}
         {!readOnly && <div className="docs-live-end" data-end>{empty && <span className="faint">{t('docs.live.empty')}</span>}</div>}
       </div>
+      {blockMenu && typeof document !== 'undefined' && createPortal(
+        <div
+          className="docs-block-menu"
+          role="menu"
+          aria-label={t('docs.block.menu')}
+          data-testid="docs-block-menu"
+          style={{ left: blockMenu.x, top: blockMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <div className="docs-block-menu-h">{t('docs.block.menu')}</div>
+          {BLOCK_INSERT_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              role="menuitem"
+              className="docs-block-menu-item"
+              onClick={() => insertPresetBlock(preset)}
+            >
+              <span>{t(preset.labelKey)}</span>
+              <kbd>{preset.shortcut}</kbd>
+            </button>
+          ))}
+        </div>,
+        document.body,
+      )}
       {kb > 0 && <div style={{ height: kb }} aria-hidden />}
     </div>
   )

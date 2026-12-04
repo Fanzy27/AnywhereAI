@@ -5,6 +5,7 @@ import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from './wakes.ts'
 import type { Reminders } from '../reminders/service.ts'
 import type { DailyDigest } from '../digest/daily.ts'
+import type { NightlyMemoryDistiller } from '../digest/memory-distill.ts'
 import type { ProactivitySettings } from './proactivity.ts'
 import type { Rules } from './rules.ts'
 import type { WatchersService } from './watchers.ts'
@@ -181,12 +182,13 @@ export class ProactiveScheduler {
   private readonly rules: Rules | undefined
   private readonly watchers: WatchersService | undefined
   private readonly reports: PeriodicReportRunner | undefined
+  private readonly memoryDistiller: NightlyMemoryDistiller | undefined
   private readonly push: PushService | undefined
   private readonly notifications: Notifications | undefined
   private readonly enqueueManagedDailyDigest: (() => Promise<boolean>) | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; watchers?: WatchersService; reports?: PeriodicReportRunner; memoryDistiller?: NightlyMemoryDistiller; push?: PushService; notifications?: Notifications; enqueueManagedDailyDigest?: () => Promise<boolean>; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.watchers = o.watchers; this.reports = o.reports; this.memoryDistiller = o.memoryDistiller; this.push = o.push; this.notifications = o.notifications; this.enqueueManagedDailyDigest = o.enqueueManagedDailyDigest; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -347,7 +349,7 @@ export class ProactiveScheduler {
     }
   }
 
-  /** P1-5: morning/evening/daily/weekly/monthly periodic reports (worker sessions when enabled, else Chief wake fallback). */
+  /** P1-5: morning/daily/weekly/monthly periodic reports (worker sessions when enabled, else Chief wake fallback). */
   private async rhythmsTick(today: string, tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
     const now = this.now()
@@ -375,19 +377,8 @@ export class ProactiveScheduler {
       }
     }
 
-    const evening = briefs.evening
-    if (evening?.enabled === true && due(evening?.time ?? '21:30')) {
-      if (useWorkers && this.reports) {
-        await this.reports.dispatchReport({ reportKind: 'evening_brief', date: today, timezone: tz, dedupeKey: `evening_brief:${today}` })
-      } else {
-        const dayStartMs = localDayStart(today, tz)
-        await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
-          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，按项目/主线分组整理今天的新进展与卡点（每条交代前因背景、当前结果状态与下一步，首次出现的代号用人话解释），原地合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后，用温润贴心、清爽克制的个人助理口吻给用户发晚间消息（约 300–450 字）：以“晚上好。”（按当前时间匹配）自然开场并真诚看见今天的辛苦，句句有清楚的“你”和“我”，精炼分成「今天做成的事」与「留给明天的事，今晚先不用挂心」两小块（细节留在日记里用 [[路径|标题]] 链接，去掉工单方括号，禁用 AI 黑话、破折号、分号和鸡汤套话），最后温和道晚安。不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
-          payload: { date: today, timezone: tz } })
-      }
-    }
-
     // Daily digest: routed into the daily report worker session when enabled & available, else into Chief's unified wake queue.
+    // (The legacy overlapping `evening_brief` schedule is retired; `daily_digest` is the sole evening summary.)
     if (this.daily) {
       const ds = await this.daily.get()
       if (ds.enabled) {
@@ -406,6 +397,26 @@ export class ProactiveScheduler {
           } else if (this.enqueueManagedDailyDigest) {
             await this.enqueueManagedDailyDigest()
           }
+        }
+      }
+    }
+
+    // Nightly low-cost memory distillation & expiry cleanup (runs once per local day, 15 min after daily digest time).
+    if (this.memoryDistiller) {
+      const ds = this.daily ? await this.daily.get().catch(() => null) : null
+      const mTz = ds?.timezone || tz
+      const baseTime = ds?.localTime || '23:00'
+      const m = /^(\d{2}):(\d{2})$/.exec(baseTime)
+      const baseMins = m ? Number(m[1]) * 60 + Number(m[2]) : 23 * 60
+      const targetMins = Math.min(23 * 60 + 55, baseMins + 15)
+      const targetTime = `${String(Math.floor(targetMins / 60)).padStart(2, '0')}:${String(targetMins % 60).padStart(2, '0')}`
+      const mLocal = localParts(now, mTz)
+      if (mLocal.time >= targetTime) {
+        const claimed = await this.memoryDistiller.claimDueDate(mLocal.date).catch(() => false)
+        if (claimed) {
+          await this.memoryDistiller.runForDate({ date: mLocal.date, timezone: mTz }).catch((err: unknown) => {
+            this.log.warn({ err: err instanceof Error ? err.message : String(err), date: mLocal.date }, 'nightly memory distill failed')
+          })
         }
       }
     }

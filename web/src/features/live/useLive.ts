@@ -8,7 +8,7 @@ import type { Agent, AgentPreferences, Device, ProjectBoard, ProjectStatus, Proj
 import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
 import { put, snapshot, useCached } from '../../lib/cache'
-import { getHub, hubClient, hubKey, useHub } from '../../lib/api'
+import { getHub, hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { invalidateAgentCatalog } from '../../lib/api/catalog'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
@@ -49,7 +49,8 @@ function useLiveList<R, T>(
 ): LiveList<T> {
   const { persist = false, skipRefreshOnCursorReplay = true, staggerMs = 0 } = opts
   const hub = useHub(); const on = hub !== null
-  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist, enabled: on })
+  const persistKey = persist && on ? `live:${stableHubKey(hub)}:${name}` : undefined
+  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist: persist && on, persistKey, enabled: on })
   useInterval(() => {
     const live = clientStream().state === 'live'
     void c.refresh({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
@@ -105,7 +106,7 @@ function useLiveList<R, T>(
 
 /** Devices incl. revoked ones are filtered out (the hub keeps them for audit). Refreshes immediately on SSE `device_presence`. */
 export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
-  const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices, { staggerMs: 100 })
+  const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices, { persist: true, staggerMs: 100 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -115,7 +116,7 @@ export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
   return { ...l, data, raw: l.data }
 }
 export function useLiveAgents(): LiveList<Agent> {
-  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents, { staggerMs: 250 })
+  const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents, { persist: true, staggerMs: 250 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -252,14 +253,14 @@ export async function patchAgentPreferences(
  * foreground lists on any tab (Home / Inbox / Chat) never wait for a follow-up REST poll. Authoritative `meta`
  * frames arriving immediately afterwards overwrite with full server truth.
  */
-export function patchCachedSessionLifecycle(hk: string, event: SessionEvent): boolean {
+export function patchCachedSessionLifecycle(hk: string, event: SessionEvent, persistKey?: string): boolean {
   let nextState: SessionMeta['state'] | null = null
   if (event.kind === 'turn_started') nextState = 'running'
   else if (event.kind === 'app_request') nextState = 'waiting_user'
   else if (event.kind === 'turn_ended' || event.kind === 'exited') nextState = 'idle'
   else return false
   const key = `live:${hk}:sessions`
-  const cur = snapshot<SessionMeta[]>(key)
+  const cur = snapshot<SessionMeta[]>(key, persistKey)
   if (!cur) return false
   const idx = cur.value.findIndex((s) => s.id === event.sessionId)
   if (idx < 0) return false
@@ -271,7 +272,7 @@ export function patchCachedSessionLifecycle(hk: string, event: SessionEvent): bo
   const updated: SessionMeta = { ...prev, state: nextState, lastAt: nextLastAt }
   if (event.kind === 'exited') delete updated.workingMode
   next[idx] = updated
-  put(key, next, true)
+  put(key, next, persistKey ?? true)
   return true
 }
 
@@ -286,6 +287,7 @@ export function useLiveSessions(): LiveList<Session> {
   useEffect(() => {
     if (!hub) return
     const stream = clientStream()
+    const persistKey = `live:${stableHubKey(hub)}:sessions`
     let due: number | null = null
     const schedule = () => {
       if (due !== null) return
@@ -294,12 +296,12 @@ export function useLiveSessions(): LiveList<Session> {
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
       if (m.type === 'meta') {
-        const patched = patchCachedSessionMeta(hubKey(hub), m.session)
+        const patched = patchCachedSessionMeta(hubKey(hub), m.session, persistKey)
         if (!patched) schedule()
         return
       }
       if (m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'exited' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved')) {
-        const patched = patchCachedSessionLifecycle(hubKey(hub), m.event)
+        const patched = patchCachedSessionLifecycle(hubKey(hub), m.event, persistKey)
         if (!patched) schedule()
       }
     })
@@ -352,7 +354,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
   if (includeStats) qs.set('include_stats', 'true')
   const query = qs.toString()
   const path = query ? `/api/v1/projects?${query}` : '/api/v1/projects'
-  const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r), { staggerMs: 400 })
+  const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r), { persist: true, staggerMs: 400 })
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
@@ -804,6 +806,7 @@ export async function openLiveSession(o: { deviceId: string; agentId: string; /*
   if (hub) {
     const hk = hubKey(hub)
     storeSetMeta(hk, r.session.id, r.session)
+    patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
     if (!o.projectId && (o.permissionMode !== undefined || o.modeId !== undefined || o.model !== undefined || o.effort !== undefined)) {
       patchCachedAgentPreferences(hk, o.deviceId, agentId, {
         ...(o.permissionMode !== undefined ? { permissionMode: r.session.permissionMode ?? o.permissionMode } : {}),
@@ -842,7 +845,7 @@ export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<
     if (hub) {
       const hk = hubKey(hub)
       storeSetMeta(hk, id, r.session)
-      patchCachedSessionMeta(hk, r.session)
+      patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
       if (r.session.deviceId && (patch.permissionMode !== undefined || patch.modeId !== undefined || patch.planMode !== undefined || patch.model !== undefined || patch.effort !== undefined)) {
         patchCachedAgentPreferences(hk, r.session.deviceId, r.session.agentId, {
           ...(patch.permissionMode !== undefined || patch.modeId !== undefined ? { permissionMode: r.session.permissionMode } : {}),
@@ -860,6 +863,18 @@ export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<
   }, [hub])
 }
 
+/** Fetch a single session's metadata on demand (e.g. a deep-linked Bot/Keeper/session older than the top-100 list). */
+export async function fetchLiveSessionMeta(id: string): Promise<Session | null> {
+  const hub = getHub()
+  if (!hub || !id) return null
+  const r = await hubClient.get<{ session?: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(id)}`)
+  if (!r?.session) return null
+  const hk = hubKey(hub)
+  storeSetMeta(hk, r.session.id, r.session)
+  patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
+  return mapSession(r.session)
+}
+
 /**
  * Mark a session read on the hub (`POST /api/v1/sessions/:id/read`) so desktop & mobile unread dots stay in sync.
  * Best-effort: older hubs without `/read` or transient network failures silently degrade to local read tracking.
@@ -873,7 +888,7 @@ export async function markLiveSessionRead(id: string, readAt?: number): Promise<
     if (r?.session) {
       const hk = hubKey(hub)
       storeSetMeta(hk, id, r.session)
-      patchCachedSessionMeta(hk, r.session)
+      patchCachedSessionMeta(hk, r.session, `live:${stableHubKey(hub)}:sessions`)
       return r.session
     }
     return null

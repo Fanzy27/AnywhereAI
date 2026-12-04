@@ -14,10 +14,12 @@ export const PlainTextWithLinks = memo(function PlainTextWithLinks({
   text,
   onOpenUrl,
   onOpenDoc,
+  onOpenSession,
 }: {
   text: string
   onOpenUrl?: (url: string) => void
   onOpenDoc?: (docPath: string, label?: string) => void
+  onOpenSession?: (sessionId: string, label?: string) => void
 }) {
   const tokens = useMemo(() => splitPlainTextTokens(text), [text])
   if (tokens.length === 1 && tokens[0]!.kind === 'text') return <>{text}</>
@@ -54,6 +56,23 @@ export const PlainTextWithLinks = memo(function PlainTextWithLinks({
                 e.preventDefault()
                 openWorkerDrawer(tok.sessionId, { title: tok.label })
               }}
+            >
+              {tok.label}
+            </a>
+          )
+        }
+        if (tok.kind === 'session') {
+          return (
+            <a
+              key={i}
+              className="cx-worker-pill cx-session-pill"
+              href={tok.href}
+              data-session-id={tok.sessionId}
+              onClick={onOpenSession ? (e) => {
+                if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+                e.preventDefault()
+                onOpenSession(tok.sessionId, tok.label)
+              } : undefined}
             >
               {tok.label}
             </a>

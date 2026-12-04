@@ -55,9 +55,28 @@ export const PendingWorkHeader = memo(function PendingWorkHeader({
   const t = useT()
   const secs = useElapsedSeconds(at, true)
   const duration = secs >= 60 ? t('cx.turn.duration.minutes', { m: Math.floor(secs / 60), s: secs % 60 }) : t('cx.turn.duration.seconds', { s: secs })
+  if (bot) {
+    return (
+      <div
+        className="cx-turn-header is-running is-bot-pending is-bot-drawer-head"
+        role="status"
+        aria-busy="true"
+        data-pending-working=""
+        data-pending-turn={turn}
+      >
+        <span className="cx-turn-label">
+          <StateDot state="ongoing" />
+          <span className="cx-bot-turn-headline">{t('chat.thinking')}</span>
+        </span>
+        <span className="cx-bot-turn-meta">
+          <span className="cx-bot-turn-dur">{t('cx.bot.turn.worked', { duration })}</span>
+        </span>
+      </div>
+    )
+  }
   return (
     <div
-      className={bot ? 'cx-turn-header is-running is-bot-pending' : 'cx-turn-header is-running'}
+      className="cx-turn-header is-running"
       role="status"
       aria-busy="true"
       data-pending-working=""

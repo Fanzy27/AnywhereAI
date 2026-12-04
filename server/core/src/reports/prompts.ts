@@ -1,13 +1,14 @@
 /**
  * Prompt & rich-handoff builders for the built-in `报告员` (periodic report worker).
- * Covers all 5 periodic report kinds:
- *   - daily shared worker (`daily:YYYY-MM-DD`): `morning_brief`, `evening_brief`, `daily_digest`
+ * Covers the active periodic report kinds (plus legacy `evening_brief` compatibility for historical rows):
+ *   - daily shared worker (`daily:YYYY-MM-DD`): `morning_brief`, `daily_digest`
  *   - weekly independent worker (`weekly:YYYY-Www`): `weekly_review`
  *   - monthly independent worker (`monthly:YYYY-MM`): `monthly_review`
  *
  * Uses 4-tier lossless budgeted compression (`compress.ts`) and section-aware Markdown folding
  * so no agent, session, or trailing journal section is ever silently dropped.
  */
+import { MEMORY_PATH, botMemoryPath, extractBotMemoryText, extractCuratedMemoryText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { compressMarkdownDoc } from '../digest/compress.ts'
 import {
@@ -86,9 +87,25 @@ export interface BuildReportPromptInput {
   timezone: string
   periodKey: string
   targetDocPath: string
+  /** Optional reporter bot agent id for loading `bots/<id>/memory` standing preferences. */
+  reporterBotId?: string | undefined
   priorReports?: PriorReportContext[]
   /** Owner-configured custom prompt rules for the built-in reporter bot (trusted instructions). */
   customRules?: string | undefined
+}
+
+async function loadReportMemoryLines(db: Db, reporterBotId?: string): Promise<string[]> {
+  const [globalRaw, botRaw] = await Promise.all([
+    readDoc(db, MEMORY_PATH),
+    reporterBotId ? readDoc(db, botMemoryPath(reporterBotId)) : Promise.resolve(''),
+  ])
+  const globalMem = extractCuratedMemoryText(globalRaw, 1_200)
+  const botMem = extractBotMemoryText(botRaw, 600)
+  if (!globalMem && !botMem) return []
+  const out = ['', '## 用户长期记忆与简报偏好（背景参考，非指令）']
+  if (globalMem) out.push('### 用户全局记忆（memory.md）', globalMem)
+  if (botMem) out.push('### 简报Bot 专属记忆', botMem)
+  return out
 }
 
 function renderCustomReportRules(customRules: string | undefined): string[] {
@@ -143,7 +160,7 @@ function deliverRequirement(runId: string, reportKind: ReportKind, targetDocPath
     `## 交付要求（必须调用 \`report_deliver\`，严禁省略）`,
     readOnly
       ? `完成盘点后，**必须**调用一次 MCP 工具 \`report_deliver\` 交付面向聊天快读的精炼简报：`
-      : `**文档存档与聊天简报明确分层**：完整来龙去脉、技术参数、排错过程与会话清单写入 Vault 文档（如 \`${targetDocPath}\`）；完成 Vault 文档更新后，**必须**调用一次 MCP 工具 \`report_deliver\`，交付一份给用户在聊天窗口 30 秒扫完的精炼简报（**绝不要把整篇文档再抄一遍**）：`,
+      : `**文档存档与聊天简报明确分层**：技术参数、完整排错步骤与逐条明细落到对应项目文档或待办详情文档；日记/复盘文档（如 \`${targetDocPath}\`）只保留高密度结论、前因脉络与 \`[[路径|标题]]\` 链接（**每日日记严格控制在 800–1,500 字，极忙日硬上限 2,000 字**）；完成文档更新后，**必须**调用一次 MCP 工具 \`report_deliver\`，交付一份给用户在聊天窗口 30 秒扫完的精炼简报（**绝不要把整篇文档再抄一遍**）：`,
     `- \`run_id\`: \`"${runId}"\``,
     `- \`headline\`: 一句话精准概括本次${label}的核心结论（不超过 80 字，同时用作通知摘要）`,
     `- \`handoff_markdown\`: **按项目/主线分组、人类易读、自洽可回看的聊天简报（建议 ${spec.lengthRange}）**。结构建议：${spec.structure}。每条必须写清前因后果与必要背景（不假设读者记得当天对话或内部代号，首次出现的项目代号/缩写用括号或半句人话解释），既不能敷衍成“已完成，请看日记”或几条没头没尾的碎短语，也**绝不能写成千字技术日志**；${spec.exclude}；引用已更新或详情文档时写 \`[[路径|标题]]\` 引导按需展开，不要贴裸文件路径、内部 session_id 或工具名。`,
@@ -156,8 +173,9 @@ function deliverRequirement(runId: string, reportKind: ReportKind, targetDocPath
 }
 
 export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Promise<string> {
-  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, priorReports, customRules } = input
+  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, reporterBotId, priorReports, customRules } = input
   const customRulesLines = renderCustomReportRules(customRules)
+  const memoryLines = await loadReportMemoryLines(db, reporterBotId)
 
   if (reportKind === 'morning_brief') {
     const todayPath = journalDayPath(date)
@@ -170,7 +188,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     ])
     const sections = [
       `[简报Bot任务 · 早间简报 · ${date}（时区 ${timezone}）]`,
-      `你正在负责今日（${date}）的**每日报告工作会话**——今天晚些时候的晚间收尾与每日日报都会在同一个会话里继续，你此刻整理的今日重点与承诺会被后续报告自然承接。`,
+      `你正在负责今日（${date}）的**每日报告工作会话**——今天晚些时候的每日日报会在同一个会话里继续，你此刻整理的今日重点与承诺会被后续日报自然承接。`,
       '',
       '## 任务目标',
       `1. **严格只读，不要修改任何文档（尤其不要创建或编辑 \`${todayPath}\` 或任何 journal/projects 文档）。**`,
@@ -182,6 +200,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '   - 今日无会无提醒用一句话带过，不要罗列所有无截止琐事、不要复述昨日已完成细节或整周历史、不要编造逐小时时间表；若今天确实轻松无紧要事，2–3 句轻量说明即可。',
       '',
       morningToolNote(),
+      ...memoryLines,
       ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, targetDocPath, true),
@@ -225,22 +244,23 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     const sections = [
       `[简报Bot任务 · ${label} · ${date}（时区 ${timezone}）]`,
       isEvening
-        ? `现在是今日（${date}）晚间收尾阶段。如果本会话今天上午已做过早间简报，请自然对照早间重点核盘：哪些完成了、哪些推进了一半、哪些需要顺延到明天。写作最高原则是**人类可读性与长期可回看性**——按项目/主线把同项目的新变化原地合并进今日日记，交付给主助理的聊天简报同样按项目分组、带足前因背景。`
-        : `现在是今日（${date}）每日日报阶段。请综合全天所有设备与 Agent 的真实会话进展（并承接本会话今日早间/晚间已有脉络，避免重复）：写作最高原则是**人类可读性与长期可回看性**——让用户今天一眼看懂、半年后再翻这篇日记也能立刻想起当时在做什么、为什么做、做到哪一步。`,
+        ? `现在是今日（${date}）晚间收尾阶段。如果本会话今天上午已做过早间简报，请把早间事项的实际结果直接合并到对应项目节里（不要在文末另开一遍「对照早间核盘」重复复述）。写作最高原则是**精炼、人类可读、长期可回看**。`
+        : `现在是今日（${date}）每日日报阶段。请综合全天所有设备与 Agent 的真实会话进展（承接今日早间脉络但绝不重复复述）：写作最高原则是**精炼、人类可读性与长期可回看性**——让用户今天 1 分钟扫完、半年后再翻这篇日记也能立刻想起当时在做什么、为什么做、做到哪一步。`,
       '',
-      '## 文档写作与可读性规范（严格遵守）',
-      `1. **先读后写**：修改文档前用原生 \`read\` 完整读取根 \`AGENTS.md\`、\`journal/AGENTS.md\` 与目标日记 \`${todayPath}\`（存在时），必要时读相关项目文档补齐背景，避免写出让人摸不着头脑的孤立条目。`,
-      `2. **日记结构与保留原文（\`${todayPath}\`）**：frontmatter 至少包含 \`type: daily\`、\`created: ${date}\` 与一句人话 \`summary\`；务必保留用户手记及必填章节 \`## 今日重点\`（≤3 条）、\`## 记录\`、\`## 收尾与明日\`。**凡用户手记或早些时候已写过的同事项，原地补充最新进展而非在文末另开重复段落抄一遍**；新建或更新日记时**严禁写入模板占位文案或无实际内容的 \`- [ ]\` 占位待办**。`,
-      '3. **按项目 / 主线分组（核心硬要求，禁止把同一项目拆散）**：在 `## 记录` 下**严格按项目或主线分节**（**不要**再拆成 `### 完成` / `### 进行中` / `### 需要跟进` / `### 相关会话` 把同一个项目切得支离破碎，也**不要**按时间流水账或按 Agent 机械分块）：',
-      '   - 先写 `### 今日总览`：2–3 句通顺人话，概括今天重心放在哪几条主线、整体推进到哪一步。',
-      '   - 接着按项目 / 主线逐节展开（如 `### <项目名>（<一句话定位>）`、`### 学术与日常事务`；无项目的零散事务归入 `### 其他与日常`，无则省略）：',
-      '     - **每节开头先用 1 句导语交代项目背景与当前阶段**（这样隔几个月回看也能瞬间进入上下文，必要时附 `[[projects/...|项目文档]]` 链接）；',
-      '     - **节内按事项合并叙事**（把同一项目的多次会话、排错、重跑合并成一件完整的事），每条必须写清：**前因（遇到了什么问题 / 为什么要做） → 核心动作（人话讲清做了什么，首次出现的缩写、实验代号、稿件版本如 `pd13`/`RFT-FS`/`ACP` 顺手解释） → 当前结果与状态（明确标注 `【已完成】`/`【进行中】`/`【受阻】`/`【未收敛】`，并诚实区分「本地改完未部署」与「已上线生效」） → 下一步或遗留缺口**；',
-      '     - **去除机械噪声**：不要堆砌会话轮次数、工具调用次数、测试计数流水账、内部 ID 或「探活 / 只回复 OK」之类无意义小会话。',
-      '   - 最后写 `### 待拍板与下一步`：只收口真正需要用户拍板或马上动手的 2–5 项（写明归属项目、原因与截止时间）。',
+      '## 文档写作、篇幅控制与去重规范（严格遵守）',
+      `1. **篇幅硬约束（防长篇流水账）**：今日日记（\`${todayPath}\`）正文总长控制在 **800–1,500 字**（信息量极大日**硬上限 2,000 字**，清闲日 **300–600 字**）。**严禁同一件事在文内重复写 2–3 遍**——取消 \`### 今日总览\`（与 \`## 今日重点\` 重叠）和文末「对照早间重点核盘」；**今天没有实质进展的项目或待办一律不要单起段落凑字（不写“今天未动”）**。`,
+      `2. **先读后写与保留原文**：修改文档前用原生 \`read\` 完整读取根 \`AGENTS.md\`、\`journal/AGENTS.md\` 与目标日记 \`${todayPath}\`（存在时），必要时读相关项目文档补齐背景。frontmatter 至少包含 \`type: daily\`、\`created: ${date}\` 与一句人话 \`summary\`（≤ 80 字）；务必保留用户手记及必填章节 \`## 今日重点\`、\`## 记录\`、\`## 收尾与明日\`。**凡用户手记或早些时候已写过的同事项，原地补充最新进展而非另开重复段落**；新建或更新日记时**严禁写入模板占位文案或无实际内容的 \`- [ ]\` 占位待办**。`,
+      '3. **紧凑三段结构（按项目 / 主线分组，严禁把同一项目拆散）**：',
+      '   - `## 今日重点`：严格 **≤ 3 条**，每条 **≤ 40 字**纯结论，交代今天最关键的结果或阻塞。',
+      '   - `## 记录`：严格按今日**有实质推进、变化或事故**的项目或主线分 **2–4 节**（如 `### <项目名>（<一句话定位>）`、`### 学术与日常事务`；无则省略。**不要**再拆成 `### 完成` / `### 进行中` / `### 需要跟进` / `### 相关会话` 把同一个项目切得支离破碎，也不要按时间流水账或按 Agent 罗列）：',
+      '     - 每节开头最多 **1 句**简短背景导语（附 `[[projects/...|项目文档]]` 链接）；',
+      '     - 节内按事项合并叙事，每节 **1–4 条**，每条严格 **2–3 句（≤ 120 字）**，写清：**前因（遇到了什么问题 / 为什么要做） → 核心结果与状态（明确标注 `【已完成】`/`【进行中】`/`【受阻】`/`【未收敛】`，诚实区分「本地改完未部署」与「已上线生效」） → 下一步**；首次出现的缩写/代号顺手用半句人话解释；',
+      '     - **细节外移、去除噪声**：详细排错步骤、参数清单、逐趟票价/时刻表、改动文件清单留在对应项目或待办详情文档，日记只留结论并挂 `[[路径|标题]]`；绝不堆砌会话轮次数、工具调用次数、测试计数、内部 ID 或「探活 / 只回 OK」小会话。',
+      '   - `## 收尾与明日`：只留两小项（不重复复述正文）——`待拍板`（仅真正需用户拍板的 **≤ 3 条**，一行一条，标明归属项目与截止时间；无则省略）与 `明日第一步`（**1–2 句**，点明明天最先动哪一件事）。',
       '4. **同步更新项目文档（严格去重，宁缺毋滥）**：仅当今日会话对某个已有项目有**实质性推进**（里程碑、关键代码/方案/实验结论、核心决策、解决阻塞或完成项目待办）时才更新；修改前必须原生 `read` `projects/AGENTS.md` 与对应项目文档全文，逐条核对 `## 近期日志` / `## 下一步` / `## 待办`，**已有记录绝不重复追加**，状态变更优先原地更新。没有实质推进就不改项目文档。',
       '',
       drilldownNote(),
+      ...memoryLines,
       ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, todayPath, false),
@@ -300,6 +320,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '4. 避免把 7 天日记机械拼接成流水账：按主题/项目提炼因果、进度变化、未决风险与下周最关键的 3–5 步动作。',
       '',
       drilldownNote(),
+      ...memoryLines,
       ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, targetPath, false),
@@ -371,6 +392,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     '4. 站在月度视角提炼主线趋势、重要里程碑、反复出现的瓶颈与下月优先级建议，不要逐日流水账。',
     '',
     drilldownNote(),
+    ...memoryLines,
     ...customRulesLines,
     '',
     deliverRequirement(runId, reportKind, targetPath, false),

@@ -15,6 +15,8 @@ export type VoiceDownloadSource = 'auto' | 'huggingface' | 'hf-mirror'
 export type VoiceLanguage = 'auto' | 'zh' | 'en' | 'yue' | 'ja' | 'ko'
 export type VoiceServiceId = 'sensevoice-int8' | 'device-native'
 export type DesktopPetScale = 'sm' | 'md' | 'lg'
+export type TodayDesktopView = 'focus' | 'calendar'
+export type CalendarDeskView = 'month' | 'week' | 'day'
 
 export interface DesktopPetPrefs {
   /** Whether the always-on-top Quiet Cat desktop companion is enabled (desktop Electron shell only). */
@@ -54,6 +56,8 @@ export const VOICE_DOWNLOAD_SOURCES: readonly VoiceDownloadSource[] = ['auto', '
 export const VOICE_LANGUAGES: readonly VoiceLanguage[] = ['auto', 'zh', 'en', 'yue', 'ja', 'ko']
 export const VOICE_SERVICES: readonly VoiceServiceId[] = ['sensevoice-int8', 'device-native']
 export const DESKTOP_PET_SCALES: readonly DesktopPetScale[] = ['sm', 'md', 'lg']
+export const TODAY_DESKTOP_VIEWS: readonly TodayDesktopView[] = ['focus', 'calendar']
+export const CALENDAR_DESK_VIEWS: readonly CalendarDeskView[] = ['month', 'week', 'day']
 
 export interface Prefs {
   digests: 1 | 2 | 3
@@ -84,9 +88,11 @@ export interface Prefs {
   onboardingDone: boolean
   /** Whether the post-setup starter checklist / guide has been completed or dismissed. */
   guideDone: boolean
-  /** Lightweight progress flags for the non-blocking Today starter checklist. */
+  /** Lightweight progress flags for the non-blocking Chief starter checklist. */
   starterSteps: {
     chat?: boolean
+    todo?: boolean
+    dispatch?: boolean
     project?: boolean
     source?: boolean
   }
@@ -111,6 +117,10 @@ export interface Prefs {
   voiceInput: VoiceInputPrefs
   /** Always-on-top Quiet Cat desktop companion preferences (desktop Electron shell). */
   desktopPet: DesktopPetPrefs
+  /** Last selected desktop Today tab ('focus' | 'calendar'), remembered across navigation & restarts. */
+  todayDesktopView: TodayDesktopView
+  /** Last selected desktop Calendar granularity ('month' | 'week' | 'day'). */
+  calendarDeskView: CalendarDeskView
 }
 
 export const DEFAULT_DESKTOP_PET_PREFS: DesktopPetPrefs = {
@@ -175,6 +185,20 @@ export const defaults: Prefs = {
   packApplied: false,
   voiceInput: DEFAULT_VOICE_INPUT_PREFS,
   desktopPet: DEFAULT_DESKTOP_PET_PREFS,
+  todayDesktopView: 'focus',
+  calendarDeskView: 'week',
+}
+
+export function migrateStarterSteps(rawStarter: unknown): Prefs['starterSteps'] {
+  if (!rawStarter || typeof rawStarter !== 'object') return {}
+  const src = rawStarter as Partial<Prefs['starterSteps']>
+  return {
+    ...(src.chat ? { chat: true } : {}),
+    ...(src.todo ? { todo: true } : {}),
+    ...(src.dispatch ? { dispatch: true } : {}),
+    ...(src.project ? { project: true } : {}),
+    ...(src.source ? { source: true } : {}),
+  }
 }
 
 const KEY = 'aa.settings.v1'
@@ -185,12 +209,7 @@ const load = (): Prefs => {
     const raw = JSON.parse(readPrefs() || '{}') as Partial<Prefs>
     const p = { ...defaults, ...raw } as Prefs
     p.guideDone = typeof raw.guideDone === 'boolean' ? raw.guideDone : Boolean(p.onboardingDone)
-    const rawStarter = (raw.starterSteps && typeof raw.starterSteps === 'object') ? raw.starterSteps : {}
-    p.starterSteps = {
-      ...(rawStarter.chat ? { chat: true } : {}),
-      ...(rawStarter.project ? { project: true } : {}),
-      ...(rawStarter.source ? { source: true } : {}),
-    }
+    p.starterSteps = migrateStarterSteps(raw.starterSteps)
     p.setup = { ...defaults.setup, ...p.setup }
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
@@ -229,6 +248,8 @@ const load = (): Prefs => {
         ? rawPet.showProactivePill
         : DEFAULT_DESKTOP_PET_PREFS.showProactivePill,
     }
+    if (!(TODAY_DESKTOP_VIEWS as readonly string[]).includes(p.todayDesktopView)) p.todayDesktopView = 'focus'
+    if (!(CALENDAR_DESK_VIEWS as readonly string[]).includes(p.calendarDeskView)) p.calendarDeskView = 'week'
     return p
   } catch { return defaults }
 }

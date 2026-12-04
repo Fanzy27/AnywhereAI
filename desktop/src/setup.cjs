@@ -495,11 +495,44 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       srv.requestTimeout = 0;
       srv.keepAliveTimeout = 65_000;
       srv.headersTimeout = 70_000;
+      // Prefer a deterministic loopback port on normal launches so Chromium keeps a stable origin
+      // (preserving localStorage/IndexedDB list caches for instant 0ms relaunches in both dev and packaged builds),
+      // falling back cleanly to an ephemeral port if occupied or running isolated multi-instance/test harnesses.
+      const preferredPorts =
+        process.env.AA_SHELL_DATA ||
+        process.env.AA_ALLOW_MULTI_INSTANCE === "1" ||
+        process.env.NODE_ENV === "test"
+          ? [0]
+          : [47921, 47922, 47923, 47924, 47925, 0];
       try {
-        await new Promise((r, j) => {
-          srv.once("error", j);
-          srv.listen(0, "127.0.0.1", r);
-        });
+        let bound = false;
+        let lastErr;
+        for (const candidatePort of preferredPorts) {
+          try {
+            await new Promise((resolve, reject) => {
+              const onError = (err) => {
+                srv.removeListener("listening", onListening);
+                reject(err);
+              };
+              const onListening = () => {
+                srv.removeListener("error", onError);
+                resolve();
+              };
+              srv.once("error", onError);
+              srv.once("listening", onListening);
+              srv.listen(candidatePort, "127.0.0.1");
+            });
+            bound = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (candidatePort !== 0 && (err?.code === "EADDRINUSE" || err?.code === "EACCES")) {
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (!bound) throw lastErr || new Error("E_GATEWAY_LISTEN_FAILED");
       } catch (err) {
         try { srv.close(); } catch { /* ignore */ }
         throw err;
@@ -2621,7 +2654,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager
       if (typeof hasManager !== "function" || hasManager()) {
         void getManager().then((m) => m?.wake?.()).catch(() => undefined);
       }
-      try { relayManager?.wakeAll?.(); } catch { /* ignore */ }
+      if (relayManager) {
+        try { relayManager.wakeAll?.(); } catch { /* ignore */ }
+      } else if (data.device && fs.existsSync(path.join(dir, "ssh-relays", "ssh-relays.json"))) {
+        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      }
     },
     secretStore,
     credentials,

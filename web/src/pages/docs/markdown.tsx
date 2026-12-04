@@ -5,7 +5,7 @@
 // which are hidden and shown as a purple bar + "written by … · undo".
 import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Image as ImageIcon, ImageOff, RefreshCw, Undo2 } from 'lucide-react'
-import { Check, FileText, Info, AiMark, Pencil, TriangleAlert } from '../../ui/icons'
+import { Check, FileText, Info, AiMark, Pencil, Plus, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
 import { useStore } from '../../lib/store'
@@ -683,6 +683,7 @@ export function QueryBlock({ text, ctx, maxItems }: { text: string; ctx?: MdCtx;
 /** Hooks the live editor (LiveDoc.tsx) passes in: every block gets a wrapper carrying its line range, task boxes become real checkboxes. */
 export interface LiveHooks {
   onToggleTask: (line: number) => void
+  onOpenBlockMenu?: (toLine: number, anchorEl: HTMLElement) => void
 }
 
 export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
@@ -696,8 +697,25 @@ export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: 
     <>
       {blocks.map((b) => {
         const el = renderBlock(b)
+        const isH1 = b.k === 'h' && b.level === 1
         return live
-          ? <div key={b.from} className={cx('docs-live-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>{el}</div>
+          ? (
+            <div key={b.from} className={cx('docs-live-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>
+              {!isH1 && live.onOpenBlockMenu && (
+                <button
+                  type="button"
+                  className="docs-block-plus"
+                  aria-label={t('docs.block.insert')}
+                  title={t('docs.block.insert')}
+                  onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
+                  onClick={(e) => { e.stopPropagation(); live.onOpenBlockMenu!(b.to, e.currentTarget) }}
+                >
+                  <Plus size={13} aria-hidden />
+                </button>
+              )}
+              {el}
+            </div>
+          )
           : <Fragment key={b.from}>{el}</Fragment>
       })}
     </>

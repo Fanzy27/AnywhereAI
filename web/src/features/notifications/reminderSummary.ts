@@ -9,14 +9,16 @@
 import {
   docPathFromHref,
   normalizeDocTarget,
+  normalizeSessionTarget,
   normalizeWorkerTarget,
+  sessionIdFromHref,
   splitPlainTextTokens,
   stripWikilinksForPreview,
   workerSessionFromHref,
 } from '../chat/wikilinks.ts'
 
 const WIKILINK_ANY_RE = /\[\[([^\]|\uFF5C\n]+?)(?:\\?[|\uFF5C]([^\]\n]+?))?\]\]/g
-const INTERNAL_MD_LINK_RE = /\[([^\]\n]+)\]\((#\/docs\/[^)\s]+|aa-doc:[^)\s]+|(?:#\/worker-session\/|aa-worker:|worker:)[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g
+const INTERNAL_MD_LINK_RE = /\[([^\]\n]+)\]\((#\/docs\/[^)\s]+|aa-doc:[^)\s]+|(?:#\/worker-session\/|aa-worker:|worker:)[^)\s]+|(?:#\/session\/|aa-session:|session:)[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g
 const PLACEHOLDER_RE = /\uE000WL(\d+)\uE001/g
 
 function defaultDocTitle(docPath: string): string {
@@ -84,6 +86,11 @@ function cleanMarkdownKeepingWikilinks(raw: string): string {
         const label = cleanWikilinkLabel(rawLabel, '查看工作过程')
         return `[[worker:${workerId}|${label}]]`
       }
+      const sessionId = sessionIdFromHref(dest) ?? normalizeSessionTarget(dest)
+      if (sessionId !== undefined) {
+        const label = cleanWikilinkLabel(rawLabel, '查看执行会话')
+        return `[[session:${sessionId}|${label}]]`
+      }
       const docPath = docPathFromHref(dest)
       if (docPath !== undefined) {
         const label = cleanWikilinkLabel(rawLabel, defaultDocTitle(docPath))
@@ -101,6 +108,12 @@ function cleanMarkdownKeepingWikilinks(raw: string): string {
       if (workerId !== undefined) {
         const label = cleanWikilinkLabel(rawLabel, '查看工作过程')
         const idx = saved.push(`[[worker:${workerId}|${label}]]`) - 1
+        return `\uE000WL${idx}\uE001`
+      }
+      const sessionId = normalizeSessionTarget(rawTarget)
+      if (sessionId !== undefined) {
+        const label = cleanWikilinkLabel(rawLabel, '查看执行会话')
+        const idx = saved.push(`[[session:${sessionId}|${label}]]`) - 1
         return `\uE000WL${idx}\uE001`
       }
       const docPath = normalizeDocTarget(rawTarget)
@@ -155,6 +168,16 @@ function truncateRichByVisibleLength(richText: string, maxVisible: number): stri
       } else {
         const cut = tok.label.slice(0, remaining).trimEnd()
         if (cut) out += `[[${tok.path}|${cut}]]`
+        used = maxVisible
+        break
+      }
+    } else if (tok.kind === 'session') {
+      if (tok.label.length <= remaining) {
+        out += `[[session:${tok.sessionId}|${tok.label}]]`
+        used += tok.label.length
+      } else {
+        const cut = tok.label.slice(0, remaining).trimEnd()
+        if (cut) out += `[[session:${tok.sessionId}|${cut}]]`
         used = maxVisible
         break
       }

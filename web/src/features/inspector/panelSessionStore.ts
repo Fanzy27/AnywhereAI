@@ -34,7 +34,7 @@ interface StoredInspectorMap {
   sessions: Record<string, PersistedSessionEntry>
 }
 
-const VALID_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser']
+const VALID_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser', 'acceptance', 'info']
 
 export function normalizeInspectorTab(value: unknown, allowed?: readonly InspectorTab[]): InspectorTab {
   const valid: InspectorTab =

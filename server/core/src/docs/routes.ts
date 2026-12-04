@@ -152,6 +152,18 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     return await syncMemoryAtlas(deps, { createIfMissing: true })
   })
 
+  app.post('/api/v1/docs/memory/distill', async (req) => {
+    await auth(req, { write: true, scope: 'write' })
+    const raw = (req.body ?? {}) as { date?: unknown; timezone?: unknown }
+    const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date.trim()) ? raw.date.trim() : undefined
+    const timezone = typeof raw.timezone === 'string' && raw.timezone.trim() !== '' ? raw.timezone.trim() : undefined
+    if (!d.hub.memoryDistiller) {
+      return { ok: false, reason: 'memory_distiller_unavailable' }
+    }
+    const res = await d.hub.memoryDistiller.runForDate({ ...(date ? { date } : {}), ...(timezone ? { timezone } : {}) })
+    return { ok: true, ...res }
+  })
+
   app.get('/api/v1/docs/folders', async (req) => {
     await auth(req)
     return { folders: await listFolders(d.hub.db) }

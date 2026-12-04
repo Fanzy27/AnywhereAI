@@ -1,6 +1,7 @@
 // anywhere-bridge core. Talks to dsh only through the `BridgeHost` interface, so it runs under a fake host
 // in tests and under the real dsh adapter (dsh-adapter.ts) in production.
 import { BoardInjector, BOARD_SOURCE_KIND, ProjectBoardInjector } from './board.ts'
+import { BotMemoryInjector, MEMORY_SOURCE_KIND } from './memory.ts'
 import { VaultOverviewInjector, VAULT_SOURCE_KIND } from './vault.ts'
 import type { BridgeConfig } from './config.ts'
 
@@ -66,6 +67,7 @@ export class AnywhereBridge {
   private readonly board: BoardInjector
   private readonly projectBoard: ProjectBoardInjector
   private readonly vault: VaultOverviewInjector
+  private readonly memory: BotMemoryInjector
   private readonly timeZone: TimeZoneSource
   private readonly wake: WakeQueue
   private readonly sleep: SubscribeOptions['sleep']
@@ -85,7 +87,7 @@ export class AnywhereBridge {
   private readonly pendingMessages = new Map<string, Array<{ text: string; kind: string; count: number; stat: 'wake' | 'daily' }>>()
   streamState: 'idle' | 'connecting' | 'open' | 'closed' | 'error' = 'idle'
   /** Counters for tests and diagnostics (no content). */
-  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, wakesDeferredBusy: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
+  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, memoryInjected: 0, memorySkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, wakesDeferredBusy: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
 
   constructor(options: BridgeOptions) {
     this.config = options.config
@@ -97,6 +99,7 @@ export class AnywhereBridge {
     this.board = new BoardInjector(this.hub, options.config.boardMaxChars)
     this.projectBoard = new ProjectBoardInjector(this.hub, options.config.boardMaxChars)
     this.vault = new VaultOverviewInjector(this.hub, options.config.vaultOverviewMaxChars)
+    this.memory = new BotMemoryInjector(this.hub, options.config.botMemoryMaxChars)
     this.timeZone = new TimeZoneSource((signal) => this.hub.userTimezone(signal), options.config.userTimezone)
     this.wake = new WakeQueue(options.config.wakeBatchMs, (text, events) => this.deliverWake(text, events))
   }
@@ -178,18 +181,31 @@ export class AnywhereBridge {
       const proj = await this.resolveProjectForSession(agent.id, input.signal)
       if (proj === undefined) {
         // Custom subordinate `server-bot` sessions (not Chief, not Project Bot, not built-in Monitor/Reporter)
-        // still receive `[当前时间]` so relative dates work accurately, while never receiving Chief's board/vault.
+        // receive `[当前时间]` + their scoped global/personal long-term memory snapshot (never Chief's board/vault).
         const owningBot = this.locator.agentIdForSession?.(agent.id)
-        if (owningBot !== undefined && this.locator.isBuiltInWorkerSession?.(agent.id) !== true && this.config.injectTime) {
-          const zone = await this.timeZone.zone(input.signal)
-          return zone !== undefined ? [this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND)] : []
+        if (owningBot !== undefined && this.locator.isBuiltInWorkerSession?.(agent.id) !== true) {
+          const out: unknown[] = []
+          const [zone, memDecision] = await Promise.all([
+            this.config.injectTime ? this.timeZone.zone(input.signal) : Promise.resolve(undefined),
+            this.config.injectMemory ? this.memory.next(agent.id, owningBot, input.signal) : Promise.resolve(undefined),
+          ])
+          if (this.config.injectTime && zone !== undefined) out.push(this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND))
+          if (memDecision !== undefined) {
+            if (memDecision.kind === 'skip') { this.stats.memorySkipped += 1 }
+            else {
+              this.stats.memoryInjected += 1
+              out.push(this.host.makeMessage(memDecision.text, MEMORY_SOURCE_KIND))
+            }
+          }
+          return out
         }
         return []
       }
       const out: unknown[] = []
-      const [zone, projBoardDecision] = await Promise.all([
+      const [zone, projBoardDecision, memDecision] = await Promise.all([
         this.config.injectTime ? this.timeZone.zone(input.signal) : Promise.resolve(undefined),
         this.config.injectBoard ? this.projectBoard.next(agent.id, proj.projectId, input.signal) : Promise.resolve(undefined),
+        this.config.injectMemory ? this.memory.next(agent.id, proj.botAgentId, input.signal) : Promise.resolve(undefined),
       ])
       if (this.config.injectTime && zone !== undefined) out.push(this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND))
       if (projBoardDecision !== undefined) {
@@ -200,18 +216,26 @@ export class AnywhereBridge {
           out.push(this.host.makeMessage(projBoardDecision.text, BOARD_SOURCE_KIND))
         }
       }
+      if (memDecision !== undefined) {
+        if (memDecision.kind === 'skip') { this.stats.memorySkipped += 1 }
+        else {
+          this.stats.memoryInjected += 1
+          out.push(this.host.makeMessage(memDecision.text, MEMORY_SOURCE_KIND))
+        }
+      }
       return out
     }
     // The first Chief session of a fresh team is recorded after its agent exists: mount lazily here.
     if (this.config.mountMcp) await this.ensureMcp(agent)
     if (input.step !== 1) return []
     // The user's local time comes first on every turn, so relative dates ("today", "Friday") never need a question.
-    // Board and Vault overview are fetched in parallel (both bounded + hash/ETag gated) so neither adds extra latency.
+    // Board, Vault overview, and Memory snapshot are fetched in parallel (bounded + hash/ETag gated) with zero extra latency.
     const out: unknown[] = []
-    const [zone, boardDecision, vaultDecision] = await Promise.all([
+    const [zone, boardDecision, vaultDecision, memDecision] = await Promise.all([
       this.config.injectTime ? this.timeZone.zone(input.signal) : Promise.resolve(undefined),
       this.config.injectBoard ? this.board.next(agent.id, input.signal) : Promise.resolve(undefined),
       this.config.injectVault ? this.vault.next(agent.id, input.signal) : Promise.resolve(undefined),
+      this.config.injectMemory ? this.memory.next(agent.id, 'chief', input.signal) : Promise.resolve(undefined),
     ])
     if (this.config.injectTime && zone !== undefined) out.push(this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND))
     if (boardDecision !== undefined) {
@@ -227,6 +251,13 @@ export class AnywhereBridge {
       else {
         this.stats.vaultInjected += 1
         out.push(this.host.makeMessage(vaultDecision.text, VAULT_SOURCE_KIND))
+      }
+    }
+    if (memDecision !== undefined) {
+      if (memDecision.kind === 'skip') { this.stats.memorySkipped += 1 }
+      else {
+        this.stats.memoryInjected += 1
+        out.push(this.host.makeMessage(memDecision.text, MEMORY_SOURCE_KIND))
       }
     }
     return out
@@ -282,8 +313,14 @@ export class AnywhereBridge {
     }, abort.signal)
   }
 
-  /** Track active turns so incoming system messages always queue instead of splicing into a live turn. */
+  /** Track active turns so incoming system messages always queue instead of splicing into a live turn.
+   *  Also invalidates cached memory/vault hashes on compaction so fresh context re-injects on the next turn. */
   onSessionEvent(sessionId: string, event: { type?: string }): void {
+    if (event.type === 'compaction/end' || event.type === 'compaction/summary') {
+      this.memory.forget(sessionId)
+      this.vault.forget(sessionId)
+      return
+    }
     if (event.type === 'turn/start') {
       this.activeSessions.add(sessionId)
       return

@@ -907,30 +907,6 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <span className="settings-row-label">{t('settings.notif.pro.evening')}</span>
-              <span className="settings-hint">{t('settings.notif.pro.eveningHint')}</span>
-            </div>
-            <div className="settings-row-ctl">
-              <div className="settings-brief-ctl">
-                <Switch
-                  checked={pro.briefs?.evening?.enabled === true}
-                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: v, time: pro.briefs?.evening?.time ?? '21:30' } } })}
-                  label={t('settings.notif.pro.evening')}
-                />
-                <TimeField
-                  id="pro-evening"
-                  disabled={pro.briefs?.evening?.enabled !== true}
-                  value={pro.briefs?.evening?.time ?? '21:30'}
-                  ariaLabel={t('settings.notif.pro.evening')}
-                  sheetTitle={t('settings.notif.pro.evening')}
-                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: true, time: v } } })}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
               <span className="settings-row-label">{t('settings.notif.pro.weekly')}</span>
               <span className="settings-hint">{t('settings.notif.pro.weeklyHint')}</span>
             </div>

@@ -20,7 +20,7 @@ tools: schedule, watcher, reminder
 5. 自然语言向用户汇报触发频率/条件，并告知可在「设置 → 通知 → 自定义规则」随时查看、修改或暂停。
 
 ## 检查清单
-- 不创建与平台内置早报/晚报/日报重复的周期任务。
+- 不创建与平台内置早报/日报/复盘重复的周期任务。
 - 监控脚本严格只读（仅公开 HTTPS GET/HEAD），不对外发消息、不花钱、不删数据、不访问内网或携带认证头、不外传用户/平台数据。
 - 配置合理的间隔（`every_minutes`）、冷却期（`cooldown_minutes`）与去重键（`dedupeKey`），条件不满足时返回 `{ wake: false }` 保持静默。
 - 已干跑验证或检查执行记录，向用户回复时去技术化。
@@ -38,7 +38,7 @@ Use the platform-native `schedule` (recurring tasks) and `watcher` (sandboxed se
 5. Report the schedule or watch condition in plain language and note that it can be viewed, edited, or paused under Settings → Notifications → Custom Rules.
 
 ## Checklist
-- Do not duplicate built-in morning/evening/daily report schedules.
+- Do not duplicate built-in morning/daily/review report schedules.
 - Watchers stay strictly read-only (public HTTPS GET/HEAD only): no outbound messaging, no spending money, no data deletion, no private-network SSRF, no auth headers, and no third-party data exfiltration.
 - Set sensible `every_minutes`, `cooldown_minutes`, and `dedupeKey`; return `{ wake: false }` silently when the condition is not met.
 - Dry-run verified and reported cleanly without internal IDs.

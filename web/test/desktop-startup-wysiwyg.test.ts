@@ -1,0 +1,455 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webDir = resolve(here, '..')
+const cacheRoot = join(webDir, 'node_modules', '.cache', 'desktop-startup-wysiwyg-test')
+
+const loadTs = async <T = Record<string, unknown>>(rel: string): Promise<T> => {
+  const entry = resolve(here, rel)
+  const out = await build({
+    entryPoints: [entry],
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+    logLevel: 'silent',
+    define: { 'import.meta.env': '{}' },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0]!.text).toString('base64')) as Promise<T>
+}
+
+const loadInlineTsx = async <T = Record<string, unknown>>(code: string): Promise<T> => {
+  const g = globalThis as Record<string, unknown>
+  const map = new Map<string, string>()
+  const fakeStorage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => { map.set(k, String(v)) },
+    removeItem: (k: string) => { map.delete(k) },
+    clear: () => { map.clear() },
+    get length() { return map.size },
+    key: (i: number) => [...map.keys()][i] ?? null,
+  }
+  const matchMedia = (q: string) => ({
+    matches: q.includes('min-width: 1100px') || q.includes('min-width: 720px'),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+  })
+  g.localStorage = fakeStorage
+  g.matchMedia = matchMedia
+  const nav = { language: 'zh-CN', languages: ['zh-CN'], platform: 'MacIntel' }
+  if (!g.navigator) g.navigator = nav
+  g.window = {
+    localStorage: fakeStorage,
+    matchMedia,
+    navigator: nav,
+    location: { hash: '#/chat', search: '', pathname: '/' },
+    history: { back: () => {}, forward: () => {}, state: null },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  }
+  g.document = {
+    body: null,
+    documentElement: { dataset: {}, style: { setProperty: () => {} } },
+    activeElement: null,
+    visibilityState: 'visible',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    querySelector: () => null,
+  }
+
+  mkdirSync(cacheRoot, { recursive: true })
+  const tmpDir = mkdtempSync(join(cacheRoot, 'inline-'))
+  const outFile = join(tmpDir, 'bundle.mjs')
+  try {
+    await build({
+      stdin: { contents: code, resolveDir: webDir, loader: 'tsx' },
+      outfile: outFile,
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      external: ['react', 'react-dom', 'react-dom/*', 'lucide-react', 'zustand', 'zod', 'qrcode', '@tanstack/react-virtual', 'shiki', 'shiki/*', '@shikijs/langs', '@shikijs/langs/*'],
+      logLevel: 'silent',
+      jsx: 'automatic',
+      define: { 'import.meta.env': '{}' },
+      plugins: [
+        {
+          name: 'stub-web-assets',
+          setup(b) {
+            b.onResolve({ filter: /^@xterm\// }, (args) => ({ path: args.path, namespace: 'stub-xterm' }))
+            b.onLoad({ filter: /.*/, namespace: 'stub-xterm' }, () => ({
+              contents: 'export class Terminal {}; export class FitAddon {}; export default {}',
+              loader: 'js',
+            }))
+            b.onResolve({ filter: /\.css$/ }, (args) => ({ path: args.path, namespace: 'empty-css' }))
+            b.onLoad({ filter: /.*/, namespace: 'empty-css' }, () => ({ contents: '', loader: 'js' }))
+            b.onResolve({ filter: /\.svg\?raw$/ }, (args) => ({ path: args.path, namespace: 'stub-svg' }))
+            b.onLoad({ filter: /.*/, namespace: 'stub-svg' }, () => ({
+              contents: 'export default "<svg viewBox=\\"0 0 16 16\\"></svg>"',
+              loader: 'js',
+            }))
+            b.onResolve({ filter: /\.md\?raw$/ }, (args) => ({ path: args.path, namespace: 'stub-md' }))
+            b.onLoad({ filter: /.*/, namespace: 'stub-md' }, () => ({
+              contents: 'export default ""',
+              loader: 'js',
+            }))
+            b.onLoad({ filter: /[\\/]src[\\/]lib[\\/]pagePreload\.ts$/ }, () => ({
+              contents: 'export const prefetchPage = () => {}; export const preloadAllPages = () => {}; export const loadPage = () => () => null;',
+              loader: 'js',
+            }))
+            b.onLoad({ filter: /[\\/]src[\\/]ui[\\/]Toast\.tsx$/ }, () => ({
+              contents: 'export const Toasts = () => null; export const toast = () => {};',
+              loader: 'js',
+            }))
+            b.onLoad({ filter: /web[\\/]src[\\/]lib[\\/]i18n\.tsx$/ }, (args) => {
+              let src = readFileSync(args.path, 'utf8')
+              const namespaces = ['chat', 'common', 'firstRun', 'live', 'onboarding', 'projects', 'settings', 'todoLaunch', 'workbench']
+              const block = (lang: 'zh' | 'en', varName: string) =>
+                namespaces.map((ns) => `import ${lang}_${ns} from '../i18n/${lang}/${ns}.ts'`).join('\n')
+                + `\nconst ${varName}: Record<string, Record<string, string>> = {\n`
+                + namespaces.map((ns) => `  '../i18n/${lang}/${ns}.ts': ${lang}_${ns},`).join('\n')
+                + '\n}'
+              src = block('zh', 'zhFiles') + '\n' + block('en', 'enFiles') + '\n' + src
+              src = src.replace(/const zhFiles = import\.meta\.glob[^\n]+/, '// inlined')
+              src = src.replace(/const enFiles = import\.meta\.glob[^\n]+/, '// inlined')
+              return { contents: src, loader: 'tsx' }
+            })
+            b.onLoad({ filter: /[\\/]src[\\/]lib[\\/]api[\\/]hub\.ts$/ }, (args) => ({
+              contents: readFileSync(args.path, 'utf8').replace(
+                'useSyncExternalStore(subscribe, getHub, () => null)',
+                'useSyncExternalStore(subscribe, getHub, getHub)',
+              ),
+              loader: 'ts',
+            }))
+            b.onLoad({ filter: /web[\\/]src[\\/].*\.(ts|tsx)$/ }, (args) => {
+              const src = readFileSync(args.path, 'utf8')
+              if (!src.includes('useSyncExternalStore')) return undefined
+              const patched = src.replace(
+                /import\s*\{([^}]*)\buseSyncExternalStore\b([^}]*)\}\s*from\s*['"]react['"]/,
+                "import {$1useSyncExternalStore as __dswOrigUseSync$2} from 'react'\nconst useSyncExternalStore = (<T,>(sub: () => () => void, snap: () => T, srv?: () => T) => __dswOrigUseSync(sub, snap, srv ?? snap))",
+              )
+              return patched === src ? undefined : { contents: patched, loader: args.path.endsWith('.tsx') ? 'tsx' : 'ts' }
+            })
+          },
+        },
+      ],
+    })
+    return await import(pathToFileURL(outFile).href) as T
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+test('cache persistKey survives distinct in-memory hub keys and clears on clearPersistedPrefix', async () => {
+  const store = new Map<string, string>()
+  const g = globalThis as Record<string, unknown>
+  const prevLS = g.localStorage
+  const lsProxy = new Proxy(
+    {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, String(v)) },
+      removeItem: (k: string) => { store.delete(k) },
+      clear: () => { store.clear() },
+      get length() { return store.size },
+      key: (i: number) => [...store.keys()][i] ?? null,
+    },
+    {
+      ownKeys: () => [...store.keys()],
+      getOwnPropertyDescriptor: (_t, prop) => (
+        typeof prop === 'string' && store.has(prop)
+          ? { enumerable: true, configurable: true, value: store.get(prop) }
+          : undefined
+      ),
+    },
+  )
+  g.localStorage = lsProxy
+  try {
+    const cache = await loadTs<{
+      put: <T>(key: string, value: T, persist?: boolean | string) => void
+      snapshot: <T>(key: string, persistKey?: string) => { value: T; at: number } | null
+      clearPersistedPrefix: (prefix: string) => void
+      __setSnapshotBudget: (bytes: number) => void
+    }>('../src/lib/cache.ts')
+
+    const stableKey = 'live:https://hub.example.com:agents'
+    cache.put('live:uuid-boot-1:agents', [{ id: 'chief', name: 'Anywhere' }], stableKey)
+    cache.__setSnapshotBudget(1_536_000)
+
+    const rehydrated = cache.snapshot<{ id: string; name: string }[]>('live:uuid-boot-2:agents', stableKey)
+    assert.ok(rehydrated, 'new boot UUID should rehydrate instantly from stable persistKey')
+    assert.equal(rehydrated.value[0]?.id, 'chief')
+
+    cache.clearPersistedPrefix('live:')
+    const afterClear = cache.snapshot<{ id: string; name: string }[]>('live:uuid-boot-3:agents', stableKey)
+    assert.equal(afterClear, null, 'clearPersistedPrefix should drop persisted live snapshots on hub switch')
+  } finally {
+    g.localStorage = prevLS
+  }
+})
+
+test('patchCachedSessionMeta never evicts target Chief/Keeper session when 100 newer CLI sessions exist', async () => {
+  const mod = await loadInlineTsx<{
+    runCheck: () => { count: number; hasTarget: boolean }
+  }>(`
+    import { put, snapshot, invalidate } from './src/lib/cache.ts'
+    import { patchCachedSessionMeta } from './src/features/live/liveSessionHelpers.ts'
+
+    export function runCheck() {
+      const hk = 'hk_evict_test'
+      const key = 'live:' + hk + ':sessions'
+      const newer100 = Array.from({ length: 100 }, (_, i) => ({
+        id: 'ses_cli_' + (i + 1),
+        agentId: 'claude',
+        deviceId: 'dev_mac',
+        state: 'idle',
+        lastAt: 200_000 - i * 10,
+      }))
+      const olderChief = {
+        id: 'ses_chief_old',
+        agentId: 'chief',
+        deviceId: 'dev_srv',
+        state: 'idle',
+        lastAt: 10_000,
+      }
+      try {
+        put(key, newer100, false)
+        patchCachedSessionMeta(hk, olderChief as never, 'live:stable:sessions')
+        const after = snapshot<Array<{ id: string }>>(key)
+        return {
+          count: after?.value.length ?? -1,
+          hasTarget: Boolean(after?.value.some((s) => s.id === 'ses_chief_old')),
+        }
+      } finally {
+        invalidate(key, 'live:stable:sessions')
+      }
+    }
+  `)
+
+  const res = mod.runCheck()
+  assert.equal(res.count, 100, 'bounded list remains capped at 100 entries')
+  assert.equal(res.hasTarget, true, 'target older Chief session is retained and never evicted')
+})
+
+test('findLatestAgentSession resolves Chief across migrated device prefixes and canonical aliases', async () => {
+  const botUi = await loadTs<{
+    findLatestAgentSession: (
+      agent: { id: string; kind: string; deviceId?: string | null },
+      sessions: Array<{ id: string; agentId: string; updatedAt: string; archivedAt?: string | null }>,
+    ) => { id: string } | undefined
+  }>('../src/features/chat/botUi.ts')
+
+  const chief = { id: 'dev_new:chief', kind: 'super', deviceId: 'dev_new' }
+  const sessions = [
+    { id: 'ses_cli_1', agentId: 'dev_new:claude', updatedAt: '2026-12-04T12:00:00Z' },
+    { id: 'ses_chief_migrated', agentId: 'dev_old:chief', updatedAt: '2026-12-03T10:00:00Z' },
+  ]
+  const found = botUi.findLatestAgentSession(chief, sessions)
+  assert.equal(found?.id, 'ses_chief_migrated', 'Chief should match legacy dev_old:chief session')
+})
+
+test('Shell desktop TopStrip SSR renders sidebar toggle, back/forward arrows, and search icon without title text or center search pill', async () => {
+  const mod = await loadInlineTsx<{ renderTopStrip: () => string }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { Shell } from './src/shell/Shell.tsx'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    export function renderTopStrip() {
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <Shell page="chat" go={() => {}}>
+              <div>chat body</div>
+            </Shell>
+          </I18nProvider>
+        </StoreProvider>
+      )
+    }
+  `)
+
+  const html = mod.renderTopStrip()
+  assert.ok(html.includes('data-testid="strip-sidebar-toggle"'), 'TopStrip renders sidebar toggle button')
+  assert.ok(html.includes('data-testid="strip-nav-back"'), 'TopStrip renders back navigation arrow')
+  assert.ok(html.includes('data-testid="strip-nav-forward"'), 'TopStrip renders forward navigation arrow')
+  assert.ok(html.includes('data-testid="strip-search-btn"'), 'TopStrip renders compact search icon button')
+  assert.ok(html.includes('data-testid="strip-title-slot"'), 'TopStrip provides centered title slot for topbar Bot pill')
+  assert.equal(html.includes('data-testid="strip-context-title"'), false, 'TopStrip omits desktop context title text')
+  assert.equal(html.includes('data-testid="strip-search-pill"'), false, 'TopStrip omits centered search pill')
+  assert.equal(html.includes('data-testid="strip-devices-pill"'), false, 'TopStrip omits noisy devices/agents pill')
+  assert.ok(html.includes('aa-icon-calendar'), 'Left rail Today tab uses calendar icon matching demo')
+
+  const chatSrc = readFileSync(resolve(webDir, 'src/pages/chat/index.tsx'), 'utf8')
+  assert.match(chatSrc, /<WindowBarContent slot="title">[\s\S]*data-testid="chat-bot-float-pill"/, 'Chat portals Bot pill into topbar title slot instead of floating over transcript')
+})
+
+test('Bot sidebar and ServerModeDock SSR match WYSIWYG demo structure cleanly', async () => {
+  const mod = await loadInlineTsx<{ renderAll: () => { botsHtml: string; localDockHtml: string; remoteDockHtml: string } }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { SessionList } from './src/pages/chat/index.tsx'
+    import { ServerModeDock } from './src/features/devices/ServerModeDock.tsx'
+    import { setHub, clearHub } from './src/lib/api/hub.ts'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    const agents = [
+      { id: 'chief', name: '总管 Anywhere', role: 'Super Agent', kind: 'super', deviceId: null, state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { id: 'dev_srv:bot_1', name: 'AnywhereAI 管家', role: '项目管家', kind: 'server-bot', deviceId: 'dev_srv', projectId: 'prj_1', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { id: 'dev_srv:bot_2', name: '周报与文案助手', role: '按你偏好的简洁风格整理更新', kind: 'server-bot', deviceId: 'dev_srv', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    ]
+    const projects = [
+      {
+        id: 'prj_1', name: 'AnywhereAI', slug: 'anywhereai', description: '', status: 'active',
+        deviceId: 'dev_mac', deviceName: 'MacBook Pro', deviceOnline: true, rootPath: '~/data/AnywhereAI/platform',
+        docPath: 'projects/anywhereai.md', botAgentId: 'dev_srv:bot_1', botDeviceId: 'dev_srv', botSessionId: 'ses_bot_1',
+        defaultAgentId: null, defaultPermission: 'write', defaultModel: null, defaultEffort: null,
+        routingHint: '', autonomyMode: 'auto_low_risk', statusSummary: '', statusMeta: {},
+        createdAt: 1, updatedAt: 100, archivedAt: null, hasBot: true,
+      },
+    ]
+    const sessions = [
+      { id: 'se_chief', agentId: 'chief', title: '总管 Anywhere', state: 'idle', lastAt: '2026-12-04T12:00:00Z', lastPreview: '已取消全部监控：巡检定时任务已删掉', unread: false },
+      { id: 'ses_bot_1', agentId: 'dev_srv:bot_1', projectId: 'prj_1', title: 'AnywhereAI 管家', state: 'waiting_user', pendingCount: 2, lastAt: '2026-12-04T12:00:00Z', unread: false },
+    ]
+    const noop = () => {}
+
+    export function renderAll() {
+      const botsHtml = renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <SessionList
+              sessions={sessions as never}
+              projects={projects as never}
+              selectedId="se_chief"
+              selectedAgentId="chief"
+              agents={agents as never}
+              allAgents={agents as never}
+              devices={[]}
+              loading={false}
+              unread={{}}
+              onPick={noop}
+              onPickAgent={noop}
+              onCreateProject={noop}
+              onEditProject={noop}
+              onArchiveProject={noop}
+              onRenameProject={noop}
+              onNewProjectSession={noop}
+              onOpenProjectDoc={noop}
+              onAddBot={noop}
+              onNew={noop}
+              onRename={noop}
+              onArchive={noop}
+              onFork={noop}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+      clearHub()
+      const localDockHtml = renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <ServerModeDock go={noop} />
+          </I18nProvider>
+        </StoreProvider>
+      )
+      setHub({ url: 'https://<your-server>', token: 'tok_test_1234' })
+      let remoteDockHtml = ''
+      try {
+        remoteDockHtml = renderToStaticMarkup(
+          <StoreProvider>
+            <I18nProvider lang="zh">
+              <ServerModeDock go={noop} />
+            </I18nProvider>
+          </StoreProvider>
+        )
+      } finally {
+        clearHub()
+      }
+      return { botsHtml, localDockHtml, remoteDockHtml }
+    }
+  `)
+
+  const { botsHtml, localDockHtml, remoteDockHtml } = mod.renderAll()
+  assert.equal(botsHtml.includes('chat-core-badge'), false, 'No noisy 核心 badge in clean Plan A sidebar')
+  assert.equal(botsHtml.includes('日常日程 · 跨项目协调'), false, 'No meaningless static filler subtitle on Chief')
+  assert.ok(botsHtml.includes('data-testid="bots-create-btn"') && botsHtml.includes('chat-bots-divider'), 'Plan A renders unified + button and hairline divider')
+  assert.ok(botsHtml.includes('已取消全部监控：巡检定时任务已删掉'), 'Bot row renders real latest agent reply preview')
+  assert.ok(botsHtml.includes('~/data/AnywhereAI/platform'), 'Keeper row falls back to compact project root config when no reply preview exists')
+  assert.ok(botsHtml.includes('data-bot-card="true"') && botsHtml.includes('chat-bot-tile is-chief'), 'Bot rows render enlarged icon-tile cards')
+  assert.ok(botsHtml.includes('chat-bot-dot') && botsHtml.includes('chat-bot-progress-pill') && botsHtml.includes('项进展待看'), 'Bot cards show status dot and progress pill')
+  assert.ok(localDockHtml.includes('本机模式') && localDockHtml.includes('推荐升级') && localDockHtml.includes('部署服务器版') && localDockHtml.includes('获取你的 7×24 小时全设备助手'), 'Local ServerModeDock matches demo copy')
+  assert.ok(remoteDockHtml.includes('7×24 服务器版') && remoteDockHtml.includes('<your-server>') && remoteDockHtml.includes('管理'), 'Remote ServerModeDock renders clean non-truncating title + host + manage tag')
+})
+
+test('BotInfoTab SSR renders concise Project/Bot metadata & Memory switcher cleanly, and sidebar CSS keeps blue strictly on active Send button', async () => {
+  const mod = await loadInlineTsx<{ renderInfo: () => string }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { BotInfoTab } from './src/features/inspector/BotInfoTab.tsx'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    const agent = {
+      id: 'dev_srv:bot_1', name: 'AnywhereAI 项目总管', role: '项目管家', kind: 'server-bot',
+      deviceId: 'dev_srv', projectId: 'prj_1', state: 'idle', model: 'claude-sonnet-4',
+      tokensToday: 0, docScope: { read: '*', write: '*' },
+    }
+    const project = {
+      id: 'prj_1', name: 'AnywhereAI', slug: 'anywhereai', description: '', status: 'active',
+      deviceId: 'dev_mac', deviceName: 'MacBook Pro', deviceOnline: true, rootPath: '/Users/alice/data/AnywhereAI/platform',
+      docPath: 'projects/anywhereai.md', botAgentId: 'bot_1', botDeviceId: 'dev_srv', botSessionId: 'ses_bot_1',
+      defaultAgentId: 'claude', defaultPermission: 'write', defaultModel: null, defaultEffort: null,
+      routingHint: '', autonomyMode: 'auto_low_risk', statusSummary: '', statusMeta: {},
+      createdAt: 1, updatedAt: 100, archivedAt: null, hasBot: true,
+    }
+
+    export function renderInfo() {
+      return renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <BotInfoTab
+              ctx={{
+                agent: agent as never,
+                isChief: false,
+                project: project as never,
+                projectSessionsCount: 3,
+                pendingAcceptancesCount: 1,
+                onOpenAcceptance: () => {},
+                onOpenProjectSessions: () => {},
+                onNewProjectSession: () => {},
+                onOpenProjectSettings: () => {},
+              }}
+              go={() => {}}
+            />
+          </I18nProvider>
+        </StoreProvider>
+      )
+    }
+  `)
+
+  const html = mod.renderInfo()
+  assert.ok(html.includes('data-testid="inspector-botinfo-pane"'), 'BotInfoTab mounts cleanly')
+  assert.ok(html.includes('AnywhereAI 项目总管') && html.includes('MacBook Pro') && html.includes('~/data/AnywhereAI/platform') && html.includes('projects/anywhereai.md') && html.includes('claude-sonnet-4'), 'renders concise project & bot metadata')
+  assert.ok(html.includes('专属记忆') && html.includes('全局记忆') && html.includes('名片'), 'renders Bot memory & profile tabs')
+  assert.ok(html.includes('待验收 (1)') && html.includes('执行会话 (3)'), 'renders concise quick actions')
+
+  const chatCss = readFileSync(resolve(webDir, 'src/pages/chat/chat.css'), 'utf8')
+  const extCss = readFileSync(resolve(webDir, 'src/features/chat/chat-ext.css'), 'utf8')
+  const chiefTileBlock = chatCss.slice(chatCss.indexOf('.chat-bot-tile.is-chief'), chatCss.indexOf('.chat-bot-card-body'))
+  assert.equal(chiefTileBlock.includes('var(--accent)'), false, 'Chief Bot icon tile must not use blue var(--accent)')
+  const waAddBlock = chatCss.slice(chatCss.indexOf('.chat-wa-add-btn'), chatCss.indexOf('.chat-wa-body'))
+  assert.equal(waAddBlock.includes('var(--accent)') || waAddBlock.includes('var(--info)'), false, 'Work Agents + 添加 button must not be blue')
+  assert.ok(extCss.includes('.chat-submit.is-ready{background:linear-gradient(180deg,#3b82f6'), 'Active Send button uses tactile sapphire-blue gradient')
+})

@@ -1,15 +1,13 @@
 /**
- * First-run onboarding wizard (Desktop & Web — Scheme 1 Airy Quiet-Cat Landing + Focused Overlays + Calm Post-Connect Setup):
- * - Stage 1 (`connect`): Calm, zero-clutter landing matching MobileOnboarding's visual language:
- *   - Top-right utility pills (Appearance, Help, Pause/Close)
- *   - Centered Quiet Cat emblem + title + 1-line subtitle
- *   - Bottom action dock: 1 primary CTA ("Deploy 24/7 personal server" on desktop; "Connect existing server" on web),
- *     2 quiet secondary pills ("Connect existing server" | "Use Local Edition"), and 1 subtle CLI/External Agent link.
- *   - Each choice opens a single-focus Overlay (Deploy options, Guided SSH, CLI/External Agent, Connect existing, Local Edition disclosure).
- * - Stage 2 (`setup`): Clean, minimal post-connect setup:
- *   - Desktop: 1. AI & Local Tools (skippable) -> 2. Daily Digest & Starter Workspace -> Enter Today (Appearance stays one click away in the top bar; Desktop Pet and advanced options live in Settings).
- *   - Web / narrow viewports: 1. Appearance & Layout -> 2. Daily Digest & Starter Workspace -> Enter Today.
- * - Preserves existing server Daily Digest schedule unless explicitly edited, and preserves existing documents untouched.
+ * First-run onboarding wizard:
+ * - Desktop (`Boolean(window.aaSetup)`): Auto-Local 1-Step First-Run:
+ *   - Automatically boots Local Edition (`bridge.startLocal()` -> `checkServer` -> `setHub` -> scan & auto-select local Work Agents)
+ *     when no remote hub is connected yet, moving smoothly straight into a clean 1-step setup screen.
+ *   - Keeps Model API configuration (`ModelApiForm`) first-class (Chief & Project Keepers cannot reuse Claude Code / Codex CLI logins)
+ *     alongside auto-detected local Work Agent checkboxes.
+ *   - Includes a quiet secondary footer strip ("连接已有服务端 / 部署 7×24 远程服务器") opening the existing connect/deploy sheets.
+ *   - Finishing initializes starter docs (if empty), sets `onboardingDone: true, guideDone: false`, and enters `'chat'` directly.
+ * - Web (non-desktop): Preserves the Airy Quiet-Cat Landing (`connect`) -> Appearance (`look`) -> Daily & Starter Workspace (`workspace`).
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -109,18 +107,21 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const showMobileLayoutInSetup = !desktop || bp === 'phone'
 
   const setupSteps: SetupStepId[] = useMemo(
-    () => (showMobileLayoutInSetup
-      ? (desktop ? ['ai', 'look', 'workspace'] : ['look', 'workspace'])
-      : (desktop ? ['ai', 'workspace'] : ['workspace'])),
-    [desktop, showMobileLayoutInSetup],
+    () => (desktop ? ['ai'] : ['look', 'workspace']),
+    [desktop],
   )
-  const [stage, setStage] = useState<'connect' | 'setup'>('connect')
+  const [stage, setStage] = useState<'connect' | 'setup'>(() => (desktop ? 'setup' : 'connect'))
   const [setupIdx, setSetupIdx] = useState(0)
   const safeSetupIdx = Math.min(setupIdx, setupSteps.length - 1)
   const setupStepId: SetupStepId = setupSteps[safeSetupIdx] ?? setupSteps[0]
   const [sheet, setSheet] = useState<ActiveSheet>(null)
 
-  const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'remote') : 'remote')
+  const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'local') : 'remote')
+  const [localBootState, setLocalBootState] = useState<'idle' | 'starting' | 'ready' | 'error'>(
+    () => (desktop && !getHub() ? 'starting' : 'idle'),
+  )
+  const [localBootError, setLocalBootError] = useState('')
+  const autoLocalPromiseRef = useRef<Promise<{ hub: HubConfig; devices: number; documents: number; latencyMs?: number }> | null>(null)
   const [connectMethod, setConnectMethod] = useState<ConnectMethod>('code')
   const [allowInsecureHttp, setAllowInsecureHttp] = useState(false)
   const initialRemoteUrl = (() => {
@@ -233,7 +234,35 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
 
   useEffect(() => { head.current?.focus() }, [stage, setupIdx, paused])
 
-  // Load existing connection & model status on mount
+  // Load existing connection & model status on mount; on desktop cold start, automatically boot Local Edition
+  const startAutoLocal = async (): Promise<{ hub: HubConfig; devices: number; documents: number; latencyMs?: number }> => {
+    if (!bridge) throw new Error('E_DESKTOP_REQUIRED')
+    if (autoLocalPromiseRef.current) return autoLocalPromiseRef.current
+    setLocalBootState('starting')
+    setLocalBootError('')
+    const run = (async () => {
+      const started = await setupValue(bridge.startLocal())
+      const checked = await checkServer(started.hub)
+      docSync.reset()
+      setHub(checked.hub)
+      setMode('local')
+      setConnection(checked)
+      setLocalBootState('ready')
+      patch({ version: 4, step: 3, mode: 'local', serverUrl: '' })
+      return checked
+    })()
+    autoLocalPromiseRef.current = run
+    try {
+      return await run
+    } catch (e) {
+      setLocalBootState('error')
+      setLocalBootError(errorCode(e))
+      throw e
+    } finally {
+      if (autoLocalPromiseRef.current === run) autoLocalPromiseRef.current = null
+    }
+  }
+
   useEffect(() => {
     let live = true
     const setupExt = bridge as (NonNullable<typeof bridge> & {
@@ -253,26 +282,37 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         if (!live) return
         if (Array.isArray(status.agents) && status.agents.length > 0) {
           setAgents((prev) => (prev.length > 0 ? prev : status.agents!))
-        }
-        if (status.mode && !deepLinkConnectRef.current) {
-          setMode(status.mode)
-          patch({ mode: status.mode })
-        }
-        if (status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
-          setRemoteServerUrl(status.serverUrl)
-          setServerUrl(status.serverUrl)
-        }
-        if (status.hub) {
-          const checked = await checkServer(status.hub)
-          if (live) {
-            setHub(checked.hub)
-            setConnection(checked)
+          if (!getPrefs().setup.selectedAgents.length) {
+            patch({ selectedAgents: status.agents.filter((a) => a.installed).map((a) => a.id) })
           }
         }
         if (status.model?.configured) {
           const list = status.model.models?.length ? status.model.models : [status.model.model]
           setModelSummary(list.length > 1 ? `${status.model.model} (+${list.length - 1})` : status.model.model)
           setModelSaved(true)
+        }
+        if (status.serverUrl && !isLoopbackUrl(status.serverUrl)) {
+          setRemoteServerUrl(status.serverUrl)
+          setServerUrl(status.serverUrl)
+        }
+        if (deepLinkConnectRef.current) {
+          setLocalBootState('idle')
+          return
+        }
+        if (status.hub) {
+          const checked = await checkServer(status.hub)
+          if (live) {
+            const resolvedMode = status.mode ?? (isLoopbackUrl(checked.hub.url) ? 'local' : 'remote')
+            setMode(resolvedMode)
+            patch({ mode: resolvedMode })
+            setHub(checked.hub)
+            setConnection(checked)
+            setLocalBootState('ready')
+          }
+        } else {
+          // Desktop cold first-run without an existing remote hub: auto-start Local Edition immediately
+          await startAutoLocal()
+          if (live) void scan()
         }
       } else if (getHub()) {
         const checked = await checkServer(getHub()!)
@@ -443,9 +483,25 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     } catch { /* Older hubs or offline digest service should never block onboarding completion. */ }
   }
 
-  const finishAndEnter = () => act(async () => {
-    if (!connection) throw new Error('E_CONNECTION_REQUIRED')
-    const checked = await checkServer(connection.hub)
+  const finishAndEnter = (opts?: { deferModel?: boolean }) => act(async () => {
+    let activeConn = connection
+    if (!activeConn && desktop && bridge && mode === 'local') {
+      activeConn = await startAutoLocal()
+    }
+    if (!activeConn) throw new Error('E_CONNECTION_REQUIRED')
+    if (desktop && bridge) {
+      if (selectedInstalledIds.length > 0 && !agentsEnabled) {
+        await setupValue(bridge.enableAgents({ ids: selectedInstalledIds }))
+        setAgentsEnabled(true)
+        patch({ agentsDeferred: false })
+      } else if (!selectedInstalledIds.length) {
+        patch({ agentsDeferred: true })
+      }
+      if (opts?.deferModel || (!modelSaved && modelResult === null)) {
+        patch({ modelDeferred: true })
+      }
+    }
+    const checked = await checkServer(activeConn.hub)
     patch({ dailyEnabled, dailyTime })
     if (checked.documents === 0 || dailyTouchedRef.current) await saveDailySchedule(checked.hub)
     if (checked.documents === 0) {
@@ -460,7 +516,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       setup: { ...cur.setup, version: 4, step: 1, mode, dailyEnabled, dailyTime },
     })
     toast(t('first.done'), { tone: 'ok' })
-    go(bp === 'phone' && cur.mobileLayoutStyle === 'direct' ? 'chat' : 'today')
+    go(bp === 'phone' && cur.mobileLayoutStyle === 'roster' ? 'today' : 'chat')
   })
 
   const proceedFromAi = () => act(async () => {
@@ -533,8 +589,8 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const setupStepMeta: Record<SetupStepId, { label: string; title: string; sub: string }> = {
     ai: {
       label: 'first.step.ai',
-      title: 'first.ai.title',
-      sub: mode === 'remote' ? 'first.ai.subRemote' : 'first.ai.sub',
+      title: 'first.quickSetup.title',
+      sub: mode === 'remote' ? 'first.quickSetup.subRemote' : 'first.quickSetup.sub',
     },
     look: {
       label: 'first.step.look',
@@ -726,39 +782,49 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               <div className="row gap-2" style={{ alignItems: 'center' }}>
                 <span className="onb-brand-mark" aria-hidden><AiMark size={15} strokeWidth={2} /></span>
                 <strong className="onb-brand">AnywhereAI</strong>
-                {connection && (
-                  <Pill tone="ok">{connectionBadgeLabel}</Pill>
-                )}
+                {connection ? (
+                  <Pill tone="ok">{mode === 'local' ? t('first.quickSetup.localReady') : connectionBadgeLabel}</Pill>
+                ) : desktop && localBootState === 'starting' ? (
+                  <Pill>{t('first.quickSetup.localStarting')}</Pill>
+                ) : desktop && localBootState === 'error' ? (
+                  <Pill tone="danger">{t('first.quickSetup.localError')}</Pill>
+                ) : null}
               </div>
 
-              <nav className="onb-stepper" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
-                {setupSteps.map((s, idx) => {
-                  const clickable = !busy && idx !== safeSetupIdx
-                  const isDone = idx < safeSetupIdx
-                  return (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={!clickable}
-                      className={cx('onb-step-pill', idx === safeSetupIdx && 'is-active', isDone && 'is-done', clickable && 'is-clickable')}
-                      onClick={() => { if (clickable) { setSetupIdx(idx); setError('') } }}
-                    >
-                      <span className="onb-step-num">{isDone ? <Check size={11} strokeWidth={2.6} aria-hidden /> : idx + 1}</span>
-                      <span>{t(setupStepMeta[s].label)}</span>
-                    </button>
-                  )
-                })}
-              </nav>
+              {setupSteps.length > 1 && (
+                <nav className="onb-stepper" aria-label={t('onboarding.step', { n: safeSetupIdx + 1, m: setupSteps.length })}>
+                  {setupSteps.map((s, idx) => {
+                    const clickable = !busy && idx !== safeSetupIdx
+                    const isDone = idx < safeSetupIdx
+                    return (
+                      <button
+                        key={s}
+                        type="button"
+                        disabled={!clickable}
+                        className={cx('onb-step-pill', idx === safeSetupIdx && 'is-active', isDone && 'is-done', clickable && 'is-clickable')}
+                        onClick={() => { if (clickable) { setSetupIdx(idx); setError('') } }}
+                      >
+                        <span className="onb-step-num">{isDone ? <Check size={11} strokeWidth={2.6} aria-hidden /> : idx + 1}</span>
+                        <span>{t(setupStepMeta[s].label)}</span>
+                      </button>
+                    )
+                  })}
+                </nav>
+              )}
 
               <div className="row gap-2" style={{ alignItems: 'center' }}>
-                {!showMobileLayoutInSetup && (
+                {(!showMobileLayoutInSetup || desktop) && (
                   <Button variant="ghost" size="sm" icon={Palette} disabled={busy} onClick={() => setSheet('look')}>
                     {t('mobileSetup.look')}
                   </Button>
                 )}
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
-                  {t('first.setup.switchServer')}
-                </Button>
+                {desktop ? (
+                  <Button variant="ghost" size="sm" icon={HelpCircle} disabled={busy} aria-label={t('first.landing.helpAria')} onClick={() => setSheet('guide')} />
+                ) : (
+                  <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
+                    {t('first.setup.switchServer')}
+                  </Button>
+                )}
                 <Button variant="ghost" size="sm" icon={p.onboardingDone ? X : undefined} disabled={busy} onClick={handleCloseOrPause}>
                   {t(p.onboardingDone ? 'first.close' : 'first.pause')}
                 </Button>
@@ -777,11 +843,25 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                     </div>
                   </div>
 
-                  {/* ---------- Setup Step 1 (Desktop): Model API + Local CLI Tools ---------- */}
+                  {/* ---------- Desktop 1-Step Auto-Local Setup: Model API + Local Work Agents ---------- */}
                   {setupStepId === 'ai' && desktop && (
-                    <div className="stack gap-4">
-                      {/* Model API card */}
-                      <div className="onb-server-card stack gap-3">
+                    <div className="stack gap-4" data-testid="desktop-quick-setup">
+                      {localBootState === 'error' && !connection && (
+                        <div className="onb-info-callout" role="alert">
+                          <Info size={15} aria-hidden />
+                          <div className="row between gap-2 wrap grow" style={{ alignItems: 'center' }}>
+                            <span className="settings-hint">
+                              {humanError(localBootError || 'E_SETUP_FAILED')}
+                            </span>
+                            <Button size="sm" variant="secondary" disabled={busy} onClick={() => void startAutoLocal().catch(() => undefined)}>
+                              {t('first.quickSetup.retryLocal')}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Model API card (first-class — cannot reuse Claude Code / Codex CLI logins) */}
+                      <div className="onb-server-card stack gap-3" data-testid="onb-model-api-card">
                         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
                           <div className="stack gap-1 grow">
                             <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
@@ -789,7 +869,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                               {modelSaved && <Pill tone="ok">{modelSummary || t('settings.prov.status.ok')}</Pill>}
                             </div>
                             <span className="settings-hint">
-                              {t(mode === 'remote' ? 'first.ai.modelSubRemote' : 'first.ai.modelSub')}
+                              {t(mode === 'remote' ? 'first.ai.modelSubRemote' : 'first.quickSetup.apiRequiredNote')}
                             </span>
                           </div>
                           {modelSaved ? (
@@ -819,7 +899,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                       </div>
 
                       {/* Scanned local CLI tools */}
-                      <div className="onb-server-card stack gap-3">
+                      <div className="onb-server-card stack gap-3" data-testid="onb-local-agents-card">
                         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
                           <div className="stack gap-1">
                             <strong>{t('first.agents.title')}</strong>
@@ -1058,43 +1138,97 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
               </div>
 
               <footer className="onb-foot">
-                <Button
-                  key={setupStepId}
-                  variant="primary"
-                  size="lg"
-                  className="onb-main-btn"
-                  disabled={busy || (setupStepId === 'workspace' && !connection)}
-                  onClick={() => {
-                    if (setupStepId === 'ai') { void proceedFromAi(); return }
-                    if (setupStepId === 'workspace') { void finishAndEnter(); return }
-                    setSetupIdx(Math.min(safeSetupIdx + 1, setupSteps.length - 1))
-                    setError('')
-                  }}
-                >
-                  {t(
-                    busy
-                      ? 'first.busy'
-                      : setupStepId === 'workspace'
-                        ? 'first.personalize.saveEnter'
-                        : 'onboarding.next',
-                  )}
-                </Button>
-                <div className="onb-sec">
-                  {safeSetupIdx > 0 ? (
-                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx(Math.max(0, safeSetupIdx - 1)); setError('') }}>
-                      {t('onboarding.back')}
+                {desktop && setupStepId === 'ai' ? (
+                  <>
+                    <Button
+                      key="desktop-enter"
+                      variant="primary"
+                      size="lg"
+                      className="onb-main-btn"
+                      data-testid="onb-enter-chat"
+                      disabled={busy}
+                      onClick={() => void finishAndEnter()}
+                    >
+                      {t(busy ? 'first.busy' : 'first.quickSetup.enterBtn')}
                     </Button>
-                  ) : (
-                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
-                      {t('first.setup.backConnect')}
+                    {!modelSaved && modelResult === null && (
+                      <div className="onb-sec" style={{ justifyContent: 'center' }}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void finishAndEnter({ deferModel: true })}
+                        >
+                          {t('first.quickSetup.skipEnter')}
+                        </Button>
+                      </div>
+                    )}
+                    <div className="onb-remote-footer" data-testid="onb-remote-footer">
+                      <span className="settings-hint">{t('first.quickSetup.remoteFooterLabel')}</span>
+                      <div className="onb-remote-links">
+                        <button
+                          type="button"
+                          className="onb-remote-link"
+                          disabled={busy}
+                          onClick={() => { setError(''); setSheet('connect') }}
+                        >
+                          <Link2 size={13} aria-hidden />
+                          <span>{t('first.quickSetup.connectLink')}</span>
+                        </button>
+                        <span className="onb-remote-sep" aria-hidden>·</span>
+                        <button
+                          type="button"
+                          className="onb-remote-link"
+                          disabled={busy}
+                          onClick={() => { setError(''); setSheet('deploy') }}
+                        >
+                          <ServerCog size={13} aria-hidden />
+                          <span>{t('first.quickSetup.deployLink')}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      key={setupStepId}
+                      variant="primary"
+                      size="lg"
+                      className="onb-main-btn"
+                      disabled={busy || (setupStepId === 'workspace' && !connection)}
+                      onClick={() => {
+                        if (setupStepId === 'ai') { void proceedFromAi(); return }
+                        if (setupStepId === 'workspace') { void finishAndEnter(); return }
+                        setSetupIdx(Math.min(safeSetupIdx + 1, setupSteps.length - 1))
+                        setError('')
+                      }}
+                    >
+                      {t(
+                        busy
+                          ? 'first.busy'
+                          : setupStepId === 'workspace'
+                            ? 'first.personalize.saveEnter'
+                            : 'onboarding.next',
+                      )}
                     </Button>
-                  )}
-                  {setupStepId === 'ai' && (
-                    <Button variant="ghost" disabled={busy} onClick={skipAi}>
-                      {t('onboarding.later')}
-                    </Button>
-                  )}
-                </div>
+                    <div className="onb-sec">
+                      {safeSetupIdx > 0 ? (
+                        <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setSetupIdx(Math.max(0, safeSetupIdx - 1)); setError('') }}>
+                          {t('onboarding.back')}
+                        </Button>
+                      ) : (
+                        <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { setStage('connect'); setError('') }}>
+                          {t('first.setup.backConnect')}
+                        </Button>
+                      )}
+                      {setupStepId === 'ai' && (
+                        <Button variant="ghost" disabled={busy} onClick={skipAi}>
+                          {t('onboarding.later')}
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
               </footer>
             </div>
           </main>

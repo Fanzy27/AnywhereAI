@@ -395,14 +395,18 @@ export function CompletedInboxDetail({
                   </div>
                 ) : (
                   <div key={rep.id} className="ext-chat-turn is-agent">
-                    <div className="ext-chat-head">
-                      <span className="ext-chat-who">
-                        {t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
-                      </span>
-                      <span className="ext-acc-dot" aria-hidden>·</span>
-                      <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
+                    <div className="ext-chat-agent-bubble">
+                      <div className="ext-chat-head">
+                        <span className="ext-chat-head-left">
+                          <span className="ext-chat-status-dot" aria-hidden />
+                          <span className="ext-chat-who">
+                            {t(rep.action === 'reply' ? 'inbox.extract.acceptance.replyByAgentReply' : 'inbox.extract.acceptance.replyByAgent', { owner: ownerLabel })}
+                          </span>
+                        </span>
+                        <span className="ext-chat-time">{safeRelTime(rep.createdAt, lang)}</span>
+                      </div>
+                      <AcceptanceMarkdown text={rep.text} className="ext-chat-agent-body" onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
                     </div>
-                    <AcceptanceMarkdown text={rep.text} className="ext-chat-agent-body" onOpenDoc={onOpenDoc} onPreviewDoc={onPreviewDoc} onOpenLink={onOpenLink} />
                   </div>
                 )
               ))}

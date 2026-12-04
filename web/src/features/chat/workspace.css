@@ -17,8 +17,9 @@
 .aa-project-list::-webkit-scrollbar-track{background:transparent;}
 .aa-project-list::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--text-3) 26%,transparent);border-radius:999px;}
 .aa-project-row,.aa-project-actions>button{display:flex;align-items:center;gap:9px;width:100%;min-height:34px;border:0;background:transparent;border-radius:9px;padding:6px 10px;text-align:left;font:inherit;font-size:13px;color:var(--text);cursor:pointer;transition:background-color 100ms ease;}
-.aa-project-row-copy{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px;}
+.aa-project-row-copy{flex:1;min-width:0;display:flex;align-items:baseline;gap:7px;}
 .aa-project-row-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.aa-project-row-tag{flex:none;padding:1px 6px;border-radius:5px;background:var(--surface-2);color:var(--text-2);font-size:11px;line-height:1.35;}
 .aa-project-row-path{flex:0 1 auto;min-width:0;color:var(--text-3);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .aa-project-row svg,.aa-project-actions svg{flex:none;stroke-width:1.6}
 .aa-project-row-check{margin-left:auto;flex:none;color:var(--text);}

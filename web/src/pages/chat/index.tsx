@@ -9,11 +9,11 @@
  * Visual rules (DESIGN.md §5.1 de-noise): no bubbles for agent text, no icon plates, no boxes for informational
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { copyText } from '../../lib/clipboard'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
-import { AlertCircle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, LayoutGrid, List, ListFilter, Loader2, Menu, PanelLeftOpen, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2, X } from 'lucide-react'
+import { AlertCircle, Archive, Bot, CalendarDays, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, FolderOpen, GitFork, Inbox, Laptop, Lock, MessageCircle, MoreHorizontal, Pin, Plus, Radio, Server, Settings, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Device, DeviceState, ProjectView, Session } from '../../data/types'
@@ -22,10 +22,12 @@ import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
-import { previousRoute, useBreakpoint } from '../../lib/router'
+import { previousRoute, useBreakpoint, type PageId } from '../../lib/router'
 import { registerBackHandler } from '../../lib/native'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
+import { setSidebarCollapsed, useShellInboxBadge, useSidebarCollapsed } from '../../shell/sidebarState'
+import { CHAT_DOCK_W, CHAT_EXPANDED_MAX_W, CHAT_EXPANDED_MIN_W, CHAT_MORPH_START_W, computeDockMorphVars, mergedTotalXFor, morphProgressForWidth, paneWidthForMergedTotalX, settleTargetWidth, stepSpring } from './chatDockMorph'
 import { BotAvatar, BrandIcon, Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
 import { PaneErrorBoundary } from '../../ui/PaneErrorBoundary'
 import { useTodoLaunch } from '../../lib/todoSessions'
@@ -36,7 +38,7 @@ import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { OrcaBackgroundTasksStrip, OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
-import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
+import { DraftSession, type DraftAgentSwitchCarry, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf, resolveImplicitDraftAgent } from '../../features/chat/workspaces'
@@ -46,10 +48,16 @@ import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../..
 import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
+import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
+import { ChiefStarterPrompts, findReadyLocalWorkAgent } from '../../features/chat/ChiefStarterPrompts'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
 import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
-import { collectProjectKeepers, computeFloatingMenuPosition, computeProjectSidebarModel, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, resolveBotDisplayState, resolveDeviceAgentRowIssue, resolveDeviceGroupPresence, sliceProjectKeepers, sliceProjectSessions, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
+import { collectProjectKeepers, computeFloatingMenuPosition, computeFoldedWorkAgentsModel, computeProjectSidebarModel, computeProjectsTabBadge, DESKTOP_KEEPER_PREVIEW_LIMIT, DESKTOP_PROJECT_VISIBLE_LIMIT, findProjectBotAgent, parseSidebarViewPref, readDesktopChatTab, resolveBotDisplayState, resolveDesktopTabForTarget, resolveDeviceGroupPresence, sliceProjectKeepers, sliceProjectSessions, writeDesktopChatTab, type DesktopChatTab, type ProjectKeeperEntry, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
+import { DevicesAgentsModal } from '../../features/devices/DevicesAgentsModal'
+import { ServerModeDock, type ServerDockModeInfo } from '../../features/devices/ServerModeDock'
+import { selectSessionAcceptances } from '../../features/inspector/AcceptanceTab'
+import { useExtractionInbox } from '../../lib/api/extraction'
 import { usePrefs, type SidebarStyle } from '../settings/prefs'
 import { chatListSessions, collectProjectBotIds, findLatestAgentSession, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent, selectWarmSessionIds } from '../../features/chat/botUi'
 import { modelOf, useAgentCatalog } from '../../lib/api/catalog'
@@ -58,7 +66,6 @@ import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../
 import { projectsApi } from '../../lib/api/projects'
 import { mcpWireAgentId, uiAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
-import { ChatMcpAppsTrigger } from '../../components/mcp/ChatMcpAppsTrigger'
 import { isQueuedItemCancellable, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
 import { orderPending } from '../../features/chat/decisionRules'
@@ -71,13 +78,14 @@ import { ServerRequiredState } from '../../features/live/ServerRequiredState'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch, patchAgentPreferences, markLiveSessionRead, type LiveSendOptions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, fetchLiveSessionMeta, useSessionPatch, patchAgentPreferences, markLiveSessionRead, type LiveSendOptions } from '../../features/live/useLive'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
 import { prefetchSession, prefetchSessions, prehydrateCachedSessions, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
+import { BotInfoTab } from '../../features/inspector/BotInfoTab'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
 import { patchSessionInspectorUi, readSessionInspectorUi } from '../../features/inspector/fileSessionStore'
 import { baseName, type FileOpenRequest } from '../../features/inspector/model'
@@ -99,6 +107,9 @@ function readSavedChatState(): Partial<SavedChatState> {
 }
 
 const NO_CHAT: ChatMsg[] = []
+const NO_AGENTS: Agent[] = []
+const NO_SESSIONS: Session[] = []
+const EMPTY_STRINGS: ReadonlySet<string> = new Set()
 
 export default function Page(props: PageProps) {
   const live = useLiveMode()
@@ -116,30 +127,114 @@ function ChatPageInner({ param, go }: PageProps) {
   const liveOn = useLiveMode()
   const hub = useHub()
   const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'active', includeStats: true })
-  const projects = liveOn ? liveProjects.data : []
+  const activeDevices = useMemo(
+    () => (liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
+    [liveOn, liveDevices.data, devices],
+  )
+  const demoProjects = useMemo<ProjectView[]>(() => {
+    if (liveOn) return []
+    const zh = lang === 'zh'
+    const macDev = devices.find((d) => d.id === 'dv_mac')
+    const macName = macDev?.name ?? (zh ? '我的 MacBook Pro' : 'My MacBook Pro')
+    return [
+      {
+        id: 'prj_demo_paper',
+        name: zh ? '论文项目A' : 'Paper-A',
+        slug: 'paper-a',
+        description: zh ? '审稿回复与交叉实验' : 'Rebuttal & cross experiments',
+        status: 'active',
+        deviceId: 'dv_mac',
+        deviceName: macName,
+        deviceOnline: macDev?.state !== 'offline',
+        rootPath: '~/code/experiments',
+        docPath: 'projects/paper-a',
+        botAgentId: 'ag_research',
+        botDeviceId: null,
+        botSessionId: 'se_rs1',
+        defaultAgentId: 'ag_cc',
+        defaultPermission: 'write',
+        defaultModel: null,
+        defaultEffort: null,
+        routingHint: '',
+        autonomyMode: 'auto_low_risk',
+        statusSummary: zh ? '汇总审稿意见并跟进小规模交叉实验' : 'Tracking rebuttal summary and small cross experiment',
+        statusMeta: {},
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_002_000,
+        archivedAt: null,
+        hasBot: true,
+      },
+      {
+        id: 'prj_demo_eval',
+        name: zh ? '评测基础设施' : 'Eval infra',
+        slug: 'eval-infra',
+        description: zh ? '评测脚本与环境' : 'Eval scripts & environment',
+        status: 'active',
+        deviceId: 'dv_mac',
+        deviceName: macName,
+        deviceOnline: macDev?.state !== 'offline',
+        rootPath: '~/code/eval-infra',
+        docPath: 'projects/eval-infra',
+        botAgentId: null,
+        botDeviceId: null,
+        botSessionId: null,
+        defaultAgentId: 'ag_cc',
+        defaultPermission: 'write',
+        defaultModel: null,
+        defaultEffort: null,
+        routingHint: '',
+        autonomyMode: 'auto_low_risk',
+        statusSummary: '',
+        statusMeta: {},
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_001_000,
+        archivedAt: null,
+        hasBot: false,
+      },
+    ]
+  }, [liveOn, lang, devices])
+  const projects = liveOn ? liveProjects.data : demoProjects
   const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
   // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
-  const hiddenWorkerIds = useMemo(
-    () => new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)),
-    [liveAgents.data, monitorAgentId],
+  const hiddenWorkerIds = useMemo<ReadonlySet<string>>(
+    () => (liveOn ? new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)) : EMPTY_STRINGS),
+    [liveOn, liveAgents.data, monitorAgentId],
   )
   // A server Bot only exists once its single conversation exists (or an active project declares it as its Keeper);
   // a runtime Bot without either is a half-created artifact and must not clutter the agent list.
-  const agents = liveOn
-    ? liveAgents.data.filter(
-        (a) =>
-          !hiddenWorkerIds.has(a.id)
-          && (a.kind !== 'server-bot'
-            || projectBotIds.has(a.id)
-            || projectBotIds.has(mcpWireAgentId(a))
-            || liveSessions.data.some((s) => s.agentId === a.id)),
-      )
-    : demoAgents
-  const baseSessions = useMemo(
-    () => (liveOn ? liveSessions.data.filter((s) => !hiddenWorkerIds.has(s.agentId) && s.agentId !== monitorAgentId && s.agentId !== 'ag_reporter') : demoSessions),
-    [liveOn, liveSessions.data, hiddenWorkerIds, monitorAgentId, demoSessions],
+  const liveVisibleAgents = useMemo(
+    () => (liveOn
+      ? liveAgents.data.filter(
+          (a) =>
+            !hiddenWorkerIds.has(a.id)
+            && (a.kind !== 'server-bot'
+              || projectBotIds.has(a.id)
+              || projectBotIds.has(mcpWireAgentId(a))
+              || liveSessions.data.some((s) => s.agentId === a.id)),
+        )
+      : NO_AGENTS),
+    [liveOn, liveAgents.data, hiddenWorkerIds, projectBotIds, liveSessions.data],
   )
+  const agents = liveOn ? liveVisibleAgents : demoAgents
+  // Split demo vs live memos so unstable empty `liveSessions.data` arrays in demo mode never re-create session objects.
+  const demoBaseSessions = useMemo(
+    () => (liveOn
+      ? NO_SESSIONS
+      : demoSessions.map((s) => {
+          if (s.id === 'se_cc1' || s.id === 'se_cc3' || s.id === 'se_rs1') return { ...s, projectId: 'prj_demo_paper' }
+          if (s.id === 'se_cc2') return { ...s, projectId: 'prj_demo_eval' }
+          return s
+        })),
+    [liveOn, demoSessions],
+  )
+  const liveBaseSessions = useMemo(
+    () => (liveOn
+      ? liveSessions.data.filter((s) => !hiddenWorkerIds.has(s.agentId) && s.agentId !== monitorAgentId && s.agentId !== 'ag_reporter')
+      : NO_SESSIONS),
+    [liveOn, liveSessions.data, hiddenWorkerIds, monitorAgentId],
+  )
+  const baseSessions = liveOn ? liveBaseSessions : demoBaseSessions
   const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
   const patchSession = useSessionPatch()
@@ -165,6 +260,13 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [liveOn]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const bp = useBreakpoint()
+  const desktop = bp === 'desktop'
+  const chatSideCollapsed = useSidebarCollapsed('chat')
+  const shellInboxBadge = useShellInboxBadge()
+  const [serverDockMode, setServerDockMode] = useState<ServerDockModeInfo>({ kind: 'local', hostLabel: '' })
+  const handleServerDockModeChange = useCallback((info: ServerDockModeInfo) => {
+    setServerDockMode((prev) => (prev.kind === info.kind && prev.hostLabel === info.hostLabel ? prev : info))
+  }, [])
   const phone = bp === 'phone'
   const { mobileLayoutStyle } = usePrefs()
   const phoneDirect = phone && mobileLayoutStyle === 'direct'
@@ -174,6 +276,9 @@ function ChatPageInner({ param, go }: PageProps) {
   const [created, setCreated] = useState<Session[]>(() => saved.created ?? [])
   /** A session the draft page just created but the list has not refreshed yet (prevents a blank/no-selection flash). */
   const [createdPending, setCreatedPending] = useState<Session | null>(null)
+  /** Sessions opened via POST /sessions or hydrated via GET /sessions/:id (prevents >100-session truncation from stranding Bots/Keepers/deep-links). */
+  const [hydratedSessions, setHydratedSessions] = useState<Record<string, Session>>({})
+  const [hydratingParam, setHydratingParam] = useState<string | null>(null)
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
   const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[]; at: number; inputId?: string } | null>(null)
   /** The first message of a draft whose session could not be opened: restored into the draft composer. */
@@ -213,7 +318,10 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [])
   const [activity, setActivity] = useState<Record<string, string>>(() => saved.activity ?? {})
   const [showNavigation, setShowNavigation] = useState(false)
-  const panes = usePaneWidths()
+  const handleSetChatCollapsed = useCallback((next: boolean) => {
+    setSidebarCollapsed('chat', next)
+  }, [])
+  const panes = usePaneWidths({ desktop, collapsed: chatSideCollapsed, onSetCollapsed: handleSetChatCollapsed })
   const [creating, setCreating] = useState(false)
   const [openError, setOpenError] = useState<string | null>(null)
   const [unattachedAgent, setUnattachedAgent] = useState<Agent | null>(null)
@@ -225,8 +333,29 @@ function ChatPageInner({ param, go }: PageProps) {
     setImportLaunch(opts)
     setImportOpen(true)
   }
-  const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
+  const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView; initialEnableBot?: boolean }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
+  const [leftTab, setLeftTabState] = useState<DesktopChatTab>(() => readDesktopChatTab())
+  const setLeftTab = useCallback((next: DesktopChatTab) => {
+    setLeftTabState(next)
+    writeDesktopChatTab(next)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('anywhereai:chat-tab', { detail: next }))
+    }
+  }, [])
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('anywhereai:chat-tab', { detail: leftTab }))
+    }
+  }, [leftTab])
+  const [revealProject, setRevealProject] = useState<{ id: string; seq: number } | null>(null)
+  const [draftSwitchCarry, setDraftSwitchCarry] = useState<(DraftAgentSwitchCarry & { targetAgentId: string; targetProjectId?: string }) | null>(null)
+  const [draftTargetProject, setDraftTargetProject] = useState<{ key: string; projectId: string | null } | null>(null)
+  const [devicesModal, setDevicesModal] = useState<{ open: boolean; tab: 'list' | 'add' }>({ open: false, tab: 'list' })
+  const openDevicesModal = useCallback((tab: 'list' | 'add' = 'list') => {
+    setDevicesModal({ open: true, tab })
+  }, [])
+  const [loginTargetAgent, setLoginTargetAgent] = useState<Agent | null>(null)
   const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle'; workingMode?: WorkingMode } | null>(null)
   const [phoneFiles, setPhoneFiles] = useState<{ sid: string; count: number } | null>(null)
   const [phoneFilesOpenReq, setPhoneFilesOpenReq] = useState<{ sid: string; seq: number }>({ sid: '', seq: 0 })
@@ -248,6 +377,13 @@ function ChatPageInner({ param, go }: PageProps) {
       setDraftRetry(null)
     }
   }, [param, draftRetry])
+  useEffect(() => {
+    if (!draftSwitchCarry) return
+    const carryParam = draftParamOf(draftSwitchCarry.targetAgentId, draftSwitchCarry.targetProjectId)
+    if (param !== carryParam) {
+      setDraftSwitchCarry(null)
+    }
+  }, [param, draftSwitchCarry])
 
   const syncExternalSession = useCallback(async (sid: string) => {
     if (!liveOn) return
@@ -272,12 +408,27 @@ function ChatPageInner({ param, go }: PageProps) {
 
   const allSessions = useMemo(() => {
     if (!liveOn) return [...baseSessions, ...created]
-    return createdPending && !baseSessions.some((s) => s.id === createdPending.id) ? [...baseSessions, createdPending] : baseSessions
-  }, [baseSessions, created, createdPending, liveOn])
+    const seen = new Set(baseSessions.map((s) => s.id))
+    const extras: Session[] = []
+    if (createdPending && !seen.has(createdPending.id)) {
+      seen.add(createdPending.id)
+      extras.push(createdPending)
+    }
+    for (const hs of Object.values(hydratedSessions)) {
+      if (!seen.has(hs.id)) {
+        seen.add(hs.id)
+        extras.push(hs)
+      }
+    }
+    return extras.length > 0 ? [...baseSessions, ...extras] : baseSessions
+  }, [baseSessions, created, createdPending, hydratedSessions, liveOn])
   // The hub list has caught up: drop the optimistic copy so the row is not duplicated.
   useEffect(() => {
     if (createdPending && baseSessions.some((s) => s.id === createdPending.id)) setCreatedPending(null)
   }, [baseSessions, createdPending])
+  // Clear hydrated sessions when switching hubs
+  const hubKeyId = liveOn && hub ? hubKey(hub) : 'demo'
+  useEffect(() => { setHydratedSessions({}) }, [hubKeyId])
   useEffect(() => {
     if (!draftPendingSend) return
     const id = window.setTimeout(() => setDraftPendingSend((cur) => (cur === draftPendingSend ? null : cur)), 5_000)
@@ -428,7 +579,8 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [phone, deepLinkProject, sessions, projectBotIds])
   const bySession = sessions.find((s) => s.id === param)
   const byAgent = !bySession && !byProjectLink && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
-  const byChiefAlias = liveOn && param === CHIEF_SESSION ? chiefSession : undefined
+  const isChiefParam = param === CHIEF_SESSION || param === 'chief' || (superAgent ? param === superAgent.id : false)
+  const byChiefAlias = liveOn && isChiefParam ? chiefSession : undefined
   // Remember the last active desktop session (and phone direct keeper session) so returning to `#/chat` restores it seamlessly.
   const lastDesktopSessionRef = useRef<{ scope: string; id: string } | null>(null)
   const lastPhoneKeeperSessionRef = useRef<{ scope: string; id: string } | null>(null)
@@ -449,6 +601,10 @@ function ChatPageInner({ param, go }: PageProps) {
             })
             .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0])
     : undefined
+  // On bare desktop `#/chat` in live mode, always ensure Chief Anywhere opens first (even if >100 CLI sessions pushed Chief out of the top-100 list).
+  const shouldAutoOpenChief = Boolean(
+    liveOn && !phone && !param && !rememberedDesktop && !chiefSession && !openError && !liveSessions.error && superAgent?.deviceId,
+  )
   const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined)
     ?? byProjectLink
     ?? byAgent
@@ -456,11 +612,11 @@ function ChatPageInner({ param, go }: PageProps) {
     ?? rememberedDesktop
     ?? rememberedPhoneKeeper
     ?? firstPhoneKeeperSession
-    ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+    ?? (!param && !phone && !shouldAutoOpenChief ? (chiefSession ?? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0]) : undefined)
   if (!phone && selected) lastDesktopSessionRef.current = { scope: chatScope, id: selected.id }
   const resolvedSelAgent = useMemo(
-    () => resolveSessionAgent(selected, agents, liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices),
-    [selected, agents, liveOn, liveDevices.data, devices],
+    () => resolveSessionAgent(selected, agents, activeDevices),
+    [selected, agents, activeDevices],
   )
   const selAgent = resolvedSelAgent.agent
   const selAgentRegistered = resolvedSelAgent.registered
@@ -472,19 +628,20 @@ function ChatPageInner({ param, go }: PageProps) {
     const id = draftAgentOf(param)
     return id ? agents.find((a) => a.id === id) ?? ordered.find((a) => a.id === id) : undefined
   }, [param, agents, ordered])
+  const awaitingHydration = Boolean(liveOn && param && param.startsWith('ses_') && !bySession && hydratingParam === param)
   const implicitDraftAgent = useMemo(
     () =>
       resolveImplicitDraftAgent({
         param,
         hasSelected: Boolean(selected),
         hasExplicitDraft: Boolean(explicitDraftAgent),
-        loading: loading || (liveOn && liveAgents.loading),
+        loading: loading || (liveOn && liveAgents.loading) || shouldAutoOpenChief || awaitingHydration,
         phone,
         liveOn,
         agents: ordered,
         sidebarAgents,
       }),
-    [param, selected, explicitDraftAgent, loading, liveOn, liveAgents.loading, phone, ordered, sidebarAgents],
+    [param, selected, explicitDraftAgent, loading, liveOn, liveAgents.loading, shouldAutoOpenChief, awaitingHydration, phone, ordered, sidebarAgents],
   )
   const draftAgent = explicitDraftAgent ?? implicitDraftAgent
   const draftLockedProject = useMemo(() => {
@@ -493,18 +650,25 @@ function ChatPageInner({ param, go }: PageProps) {
   }, [param, projects])
   const isDraft = draftAgent !== undefined
   const selectedAgentId = selected?.agentId ?? draftAgent?.id ?? (agents.some((a) => a.id === param) ? param : undefined)
+  const selectedSeenRef = useRef(selected)
+  selectedSeenRef.current = selected
+  const selectedSeenId = selected?.id
+  const selectedSeenLastAt = selected?.lastAt
+  const selectedSeenLastReadAt = selected?.lastReadAt
+  const selectedSeenState = selected?.state
   useEffect(() => {
-    if (!selected || !activelyViewing) return
-    const lastAtMs = new Date(selected.lastAt).getTime()
-    markSeen(selected.id, Number.isFinite(lastAtMs) ? lastAtMs : undefined)
-    if (!liveOn || selected.id === createdPending?.id) return
-    const wm = pendingServerReadWatermark(selected, syncedReadRef.current)
+    const current = selectedSeenRef.current
+    if (!current || !activelyViewing || !liveOn) return
+    const lastAtMs = new Date(current.lastAt).getTime()
+    markSeen(current.id, Number.isFinite(lastAtMs) ? lastAtMs : undefined)
+    if (current.id === createdPending?.id) return
+    const wm = pendingServerReadWatermark(current, syncedReadRef.current)
     if (wm === null) return
-    syncedReadRef.current[selected.id] = wm
-    void markLiveSessionRead(selected.id, wm).then((meta) => {
-      if (!meta && syncedReadRef.current[selected.id] === wm) delete syncedReadRef.current[selected.id]
+    syncedReadRef.current[current.id] = wm
+    void markLiveSessionRead(current.id, wm).then((meta) => {
+      if (!meta && syncedReadRef.current[current.id] === wm) delete syncedReadRef.current[current.id]
     })
-  }, [selected, activelyViewing, liveOn, createdPending?.id, markSeen])
+  }, [selectedSeenId, selectedSeenLastAt, selectedSeenLastReadAt, selectedSeenState, activelyViewing, liveOn, createdPending?.id, markSeen])
   useReportViewedTarget(
     'chat',
     activelyViewing && selected && selected.id !== createdPending?.id
@@ -611,6 +775,7 @@ function ChatPageInner({ param, go }: PageProps) {
     const permissionMode = o.permissionMode
     openLiveSession({ deviceId, agentId: agent.id, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
       .then((s) => {
+        setHydratedSessions((cur) => ({ ...cur, [s.id]: s }))
         void liveSessions.refresh(); setShowNavigation(false); goChatSession(s.id)
         if (!phone) window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
       })
@@ -623,35 +788,102 @@ function ChatPageInner({ param, go }: PageProps) {
       })
       .finally(() => setCreating(false))
   }
-  // If navigated directly to a freshly opened `ses_*` (e.g. from WidgetWeeklyDigest before list poll catches up), refresh sessions once.
+  // If navigated directly to a `ses_*` missing from the top-100 list (e.g. a Project Keeper, older Chief, or deep link),
+  // hydrate it directly via `GET /api/v1/sessions/:id` so it opens cleanly instead of landing on an empty screen.
   const refreshedParamRef = useRef<string | null>(null)
   useEffect(() => {
     if (!liveOn || !activePage || !param || !param.startsWith('ses_') || bySession || liveSessions.loading) {
-      if (!param || bySession) refreshedParamRef.current = null
+      if (!param || bySession) {
+        refreshedParamRef.current = null
+        setHydratingParam((cur) => (cur === param || !param ? null : cur))
+      }
       return
     }
     if (refreshedParamRef.current === param) return
     refreshedParamRef.current = param
-    void liveSessions.refresh()
-  }, [liveOn, activePage, param, bySession, liveSessions])
-  // If navigated to `se_chief`, Chief's agentId, or bare `#/chat` in phone Scheme A ("direct") before Chief has a session, ensure-open Chief's single thread once.
+    const targetId = param
+    setHydratingParam(targetId)
+    let cancelled = false
+    void fetchLiveSessionMeta(targetId)
+      .then((fetched) => {
+        if (cancelled) return
+        if (fetched && fetched.state !== 'archived') {
+          setHydratedSessions((cur) => ({ ...cur, [fetched.id]: fetched }))
+          return
+        }
+        // Archived or deleted session on desktop: fall back cleanly to Chief instead of stranding on dead-end empty screen.
+        if (!phone && paramRef.current === targetId) go('chat', undefined, { replace: true })
+      })
+      .catch((e) => {
+        if (cancelled) return
+        if (!phone && isApiError(e) && (e.code === 'E_SESSION_NOT_FOUND' || e.code === 'E_NOT_FOUND' || e.status === 404)) {
+          if (paramRef.current === targetId) go('chat', undefined, { replace: true })
+          return
+        }
+        void liveSessions.refresh()
+      })
+      .finally(() => {
+        if (!cancelled) setHydratingParam((cur) => (cur === targetId ? null : cur))
+      })
+    return () => { cancelled = true }
+  }, [liveOn, activePage, param, bySession, liveSessions, phone, go])
+  // If navigated to `se_chief`, `chief`, Chief's agentId, bare desktop `#/chat` with no Chief session in list, or bare `#/chat` in phone Scheme A ("direct") before Chief has a session, ensure-open Chief's single thread once.
   const autoOpenedChiefRef = useRef<string | null>(null)
   useEffect(() => {
     if (!liveOn || !activePage || !superAgent?.deviceId || chiefSession || liveSessions.loading || liveAgents.loading || creating) {
       if (chiefSession) autoOpenedChiefRef.current = null
       return
     }
-    const wantChief = param === CHIEF_SESSION || param === superAgent.id || (phoneDirect && !param)
+    const wantChief = isChiefParam || (phoneDirect && !param) || (!phone && !param && !selected)
     if (!wantChief) {
       autoOpenedChiefRef.current = null
       return
     }
-    const openKey = param ?? '__direct_chief__'
+    const openKey = param ?? (phoneDirect ? '__direct_chief__' : '__desktop_chief__')
     if (autoOpenedChiefRef.current === openKey) return
     autoOpenedChiefRef.current = openKey
     createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveOn, activePage, phoneDirect, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param])
+  }, [liveOn, activePage, phone, phoneDirect, selected?.id, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param, isChiefParam])
+  // Keep Desktop left tab (`bots` | `projects`) automatically aligned whenever the active conversation target changes.
+  // When the user explicitly starts a direct Work Agent chat from the Bot tab's bottom drawer, keep them on `bots`.
+  const targetSyncKey = `${selected?.id ?? ''}|${draftAgent?.id ?? ''}|${draftLockedProject?.id ?? ''}|${deepLinkProjId ?? ''}`
+  const lastTargetSyncKeyRef = useRef<string | null>(null)
+  const stayOnBotsTabRef = useRef(false)
+  const stayOnProjectsTabRef = useRef(false)
+  useEffect(() => {
+    if (phone) return
+    if (lastTargetSyncKeyRef.current === targetSyncKey) return
+    lastTargetSyncKeyRef.current = targetSyncKey
+    if (stayOnBotsTabRef.current) {
+      stayOnBotsTabRef.current = false
+      return
+    }
+    if (stayOnProjectsTabRef.current) {
+      stayOnProjectsTabRef.current = false
+      return
+    }
+    if (!selected && !draftAgent && !deepLinkProject) {
+      setLeftTab('bots')
+      return
+    }
+    const isSelProjectBot = Boolean(
+      (selected && projects.some((p) => p.status !== 'archived' && p.botSessionId === selected.id))
+      || (selAgent && isProjectBotAgent(selAgent, projectBotIds)),
+    )
+    // Stay on Projects tab when talking to a Project Keeper from the Projects view.
+    if (leftTab === 'projects' && isSelProjectBot) return
+    // Stay on Bot tab for non-project direct Work Agent chats when user is already browsing Bots.
+    const hasProjectBinding = Boolean(deepLinkProject || draftLockedProject || selected?.projectId)
+    if (leftTab === 'bots' && !hasProjectBinding) return
+    setLeftTab(resolveDesktopTabForTarget({
+      agent: draftAgent ?? selAgent,
+      session: selected,
+      isProjectBot: isSelProjectBot,
+      isDraft,
+      projectBotIds,
+    }))
+  }, [phone, targetSyncKey, selected, draftAgent, draftLockedProject, deepLinkProject, selAgent, projects, projectBotIds, isDraft, leftTab, setLeftTab])
   useEffect(() => {
     if (liveOn || !demoPendingSend) return
     if (!allSessions.some((s) => s.id === demoPendingSend.sid)) return
@@ -674,6 +906,7 @@ function ChatPageInner({ param, go }: PageProps) {
         agentId: a.id,
         title,
         cwd: start.cwd ?? prior?.cwd,
+        ...(start.projectId ? { projectId: start.projectId, projectPin: 'manual' as const } : {}),
         state: 'idle',
         startedBy: 'you',
         writes: start.permissionMode !== 'read',
@@ -685,6 +918,10 @@ function ChatPageInner({ param, go }: PageProps) {
         ...(start.modeId ? { modeId: start.modeId } : {}),
       }
       setCreated((c) => [...c, s])
+      setDraftSwitchCarry(null)
+      if (!phone && start.projectId) {
+        setRevealProject((cur) => ({ id: start.projectId!, seq: (cur?.seq ?? 0) + 1 }))
+      }
       setDemoPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}) })
       setShowNavigation(false)
       go('chat', sessionId, phone ? { replace: true } : undefined)
@@ -704,13 +941,17 @@ function ChatPageInner({ param, go }: PageProps) {
     const reuseRetry = draftRetry?.agentId === a.id && (draftRetry.projectId ?? undefined) === (start.projectId ?? undefined)
     const sessionId = reuseRetry ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
     const optimistic: Session = {
-      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'manual' } : {}), state: 'idle', startedBy: 'you',
+      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'auto' } : {}), state: 'idle', startedBy: 'you',
       writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
       ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
     }
     setDraftRetry(null)
+    setDraftSwitchCarry(null)
     setDraftAbort(null)
+    if (!phone && start.projectId) {
+      setRevealProject((cur) => ({ id: start.projectId!, seq: (cur?.seq ?? 0) + 1 }))
+    }
     setCreatedPending(optimistic)
     setDraftPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}), at: sentAt, inputId })
     setShowNavigation(false)
@@ -902,7 +1143,7 @@ function ChatPageInner({ param, go }: PageProps) {
             agents: ordered,
             projects,
             sessions,
-            devices: liveOn && liveDevices.data.length > 0 ? liveDevices.data : devices,
+            devices: activeDevices,
             unread: unreadMap,
             previews,
             projectBotIds,
@@ -911,7 +1152,7 @@ function ChatPageInner({ param, go }: PageProps) {
             query: phoneDirect ? '' : phoneRosterQuery,
           })
         : null,
-    [phone, phoneDirect, ordered, projects, sessions, liveOn, liveDevices.data, devices, unreadMap, previews, projectBotIds, t, phoneRosterQuery],
+    [phone, phoneDirect, ordered, projects, sessions, activeDevices, unreadMap, previews, projectBotIds, t, phoneRosterQuery],
   )
   const activePhoneKeeper = useMemo(
     () =>
@@ -1032,10 +1273,14 @@ function ChatPageInner({ param, go }: PageProps) {
     }
   }
 
-  const openProjectKeeper = (entry: ProjectKeeperEntry) => {
+  const openProjectKeeper = (entry: ProjectKeeperEntry, opts?: { keepTab?: boolean }) => {
     setShowNavigation(false)
     setUnattachedAgent(null)
     returnProjectIdRef.current = null
+    if (!phone) {
+      if (opts?.keepTab) stayOnProjectsTabRef.current = true
+      else setLeftTab('bots')
+    }
     const targetSessionId = entry.sessionId ?? entry.project.botSessionId
     if (targetSessionId) {
       go('chat', targetSessionId)
@@ -1059,8 +1304,7 @@ function ChatPageInner({ param, go }: PageProps) {
   }
 
   const openNewProjectSession = useCallback((project: ProjectView) => {
-    if (!liveOn) { toast(t('chat.soon')); return }
-    const dev = devices.find((d) => d.id === project.deviceId)
+    const dev = activeDevices.find((d) => d.id === project.deviceId)
     if (dev?.state === 'offline' || project.deviceOnline === false) {
       toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' })
       return
@@ -1076,8 +1320,128 @@ function ChatPageInner({ param, go }: PageProps) {
     }
     setShowNavigation(false)
     setUnattachedAgent(null)
+    if (!phone) {
+      setLeftTab('projects')
+      setRevealProject((cur) => ({ id: project.id, seq: (cur?.seq ?? 0) + 1 }))
+    }
     goChatSession(draftParamOf(target.id, project.id))
-  }, [liveOn, devices, ordered, projectBotIds, goChatSession, toast, t])
+  }, [activeDevices, ordered, projectBotIds, phone, setLeftTab, goChatSession, toast, t])
+
+  const openCreateProjectModal = useCallback((enableBot = true) => {
+    if (!liveOn) {
+      toast(t('chat.soon'))
+      return
+    }
+    setProjectModal({ open: true, mode: 'create', initialEnableBot: enableBot })
+  }, [liveOn, toast, t])
+
+  const handleOpenWorkSession = useCallback((sid: string) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    if (!phone) {
+      setLeftTab('projects')
+      const target = sessions.find((s) => s.id === sid)
+      if (target?.projectId) {
+        setRevealProject((cur) => ({ id: target.projectId!, seq: (cur?.seq ?? 0) + 1 }))
+      }
+    }
+    go('chat', sid)
+  }, [phone, setLeftTab, sessions, go])
+
+  const handleOpenProjectSessions = useCallback((project: ProjectView) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    if (!phone) {
+      setLeftTab('projects')
+      setRevealProject((cur) => ({ id: project.id, seq: (cur?.seq ?? 0) + 1 }))
+    }
+    const latestChild = sessions
+      .filter((s) => s.projectId === project.id && s.state !== 'archived' && s.id !== project.botSessionId && !projectBotIds.has(s.agentId))
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    if (latestChild) {
+      go('chat', latestChild.id)
+    } else if (phone) {
+      go('chat', projectParamOf(project.id))
+    }
+  }, [phone, setLeftTab, sessions, projectBotIds, go])
+
+  const handleBackToProjectBot = useCallback((project: ProjectView) => {
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    if (!phone) setLeftTab('bots')
+    if (project.botSessionId) {
+      go('chat', project.botSessionId)
+      return
+    }
+    const botAgent = findProjectBotAgent(project, ordered)
+    if (botAgent) {
+      const latest = findLatestAgentSession(botAgent, sessions)
+      if (latest) { go('chat', latest.id); return }
+      quickNew(botAgent)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, setLeftTab, ordered, sessions, go])
+
+  const handlePickWorkAgent = useCallback((agent: Agent) => {
+    if (agent.needsLogin || agent.state === 'blocked') {
+      setLoginTargetAgent(agent)
+      return
+    }
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    const latest = findLatestAgentSession(agent, sessions)
+    if (latest) {
+      if (latest.id !== selected?.id || draftAgent || deepLinkProject) {
+        if (!phone && leftTab === 'bots') stayOnBotsTabRef.current = true
+        go('chat', latest.id)
+      }
+      return
+    }
+    if (!phone && leftTab === 'bots' && !(isDraft && draftAgent?.id === agent.id && !draftLockedProject)) {
+      stayOnBotsTabRef.current = true
+    }
+    quickNew(agent)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, leftTab, sessions, selected?.id, draftAgent, draftLockedProject, deepLinkProject, isDraft, go])
+
+  const handleDirectWorkAgent = useCallback((agent: Agent) => {
+    if (agent.needsLogin || agent.state === 'blocked') {
+      setLoginTargetAgent(agent)
+      return
+    }
+    if (!phone && !(isDraft && draftAgent?.id === agent.id && !draftLockedProject)) {
+      stayOnBotsTabRef.current = true
+    }
+    quickNew(agent)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, isDraft, draftAgent?.id, draftLockedProject])
+
+  const handleQuickDirectSession = useCallback(() => {
+    const ready = findReadyLocalWorkAgent(ordered, activeDevices, projectBotIds)
+    if (ready) {
+      if (!phone && leftTab === 'bots') stayOnBotsTabRef.current = true
+      quickNew(ready)
+      return
+    }
+    const hasAnyWork = ordered.some((a) => !isBot(a) && !isProjectBotAgent(a, projectBotIds))
+    openDevicesModal(hasAnyWork ? 'list' : 'add')
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ordered, activeDevices, projectBotIds, phone, leftTab, openDevicesModal])
+
+  const handleLaunchModalAgent = useCallback((deviceId: string, agentId: string) => {
+    const target = ordered.find(
+      (a) => a.id === agentId || a.id === uiAgentId(deviceId, agentId) || (a.deviceId === deviceId && a.id.endsWith(':' + agentId)),
+    )
+    setDevicesModal((cur) => ({ ...cur, open: false }))
+    if (target) {
+      if (!phone && (isBot(target) || leftTab === 'bots')) stayOnBotsTabRef.current = true
+      quickNew(target)
+      return
+    }
+    if (!phone && leftTab === 'bots') stayOnBotsTabRef.current = true
+    goChatSession(draftParamOf(agentId.includes(':') || !deviceId ? agentId : uiAgentId(deviceId, agentId)))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ordered, phone, leftTab, goChatSession])
 
   useEffect(() => {
     if (phone || !liveOn || !activePage || !deepLinkProject || byProjectLink || liveProjects.loading || liveSessions.loading) {
@@ -1137,20 +1501,47 @@ function ChatPageInner({ param, go }: PageProps) {
     }
   }, [archiveProjTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, selected?.projectId, param, deepLinkProjId, go, toast, t])
 
+  const draftKey = draftAgent ? draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '') : ''
+  const activeDraftProjectId = isDraft
+    ? (draftTargetProject?.key === draftKey ? draftTargetProject.projectId : (draftLockedProject?.id ?? null))
+    : null
+  const draftSwitchableAgents = useMemo(
+    () => ordered.filter((a) => !isBot(a) && !isBuiltinWorkerBot(a) && !isProjectBotAgent(a, projectBotIds) && (!liveOn || Boolean(a.deviceId))),
+    [ordered, projectBotIds, liveOn],
+  )
+  const handleSwitchDraftAgent = useCallback((nextAgent: Agent, carry: DraftAgentSwitchCarry) => {
+    setDraftSwitchCarry({
+      ...carry,
+      targetAgentId: nextAgent.id,
+      ...(carry.matchedProjectId ? { targetProjectId: carry.matchedProjectId } : {}),
+    })
+    go('chat', draftParamOf(nextAgent.id, carry.matchedProjectId), { replace: true })
+  }, [go])
+  const carryForDraft = draftAgent
+    && draftSwitchCarry?.targetAgentId === draftAgent.id
+    && (draftSwitchCarry.targetProjectId ?? undefined) === (draftLockedProject?.id ?? undefined)
+    ? draftSwitchCarry
+    : undefined
   const retryForDraft = draftAgent && draftRetry?.agentId === draftAgent.id && (draftRetry.projectId ?? undefined) === (draftLockedProject?.id ?? undefined) ? draftRetry : undefined
   const draftEl = draftAgent ? (
         <DraftSession
-          key={draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '')}
+          key={draftKey}
           agent={draftAgent}
+          availableAgents={draftSwitchableAgents}
+          projects={projects}
           lockedProject={draftLockedProject}
-          initialText={retryForDraft?.text}
-          initialAttachments={retryForDraft?.attachments}
-          initialCwd={retryForDraft?.cwd}
+          initialText={retryForDraft?.text ?? carryForDraft?.text}
+          initialAttachments={retryForDraft?.attachments ?? carryForDraft?.attachments}
+          initialCwd={retryForDraft?.cwd ?? carryForDraft?.cwd}
           initialPermissionMode={retryForDraft?.permissionMode}
           initialModel={retryForDraft?.model}
           initialEffort={retryForDraft?.effort}
           initialPlanMode={retryForDraft?.planMode}
           initialModeId={retryForDraft?.modeId}
+          onSelectAgent={handleSwitchDraftAgent}
+          onTargetProjectChange={(pid) => {
+            setDraftTargetProject((cur) => (cur?.key === draftKey && cur.projectId === pid ? cur : { key: draftKey, projectId: pid }))
+          }}
           onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)}
           onAgentsChanged={() => { void liveAgents.refresh() }} />
   ) : null
@@ -1161,13 +1552,18 @@ function ChatPageInner({ param, go }: PageProps) {
           body={t('chat.renderError.body')}
           retryLabel={t('common.retry')}
         >
-        <Conversation key={selected.id} session={selected} agent={selAgent} allAgents={ordered} sessions={sessions} projects={projects} base={baseMsgs} runs={runs} loading={loading} phone={phone}
+        <Conversation key={selected.id} session={selected} agent={selAgent} allAgents={ordered} allDevices={activeDevices} sessions={sessions} projects={projects} projectBotIds={projectBotIds} base={baseMsgs} runs={runs} loading={loading} phone={phone}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at, ...(draftPendingSend.inputId ? { inputId: draftPendingSend.inputId } : {}) } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgentRegistered ? selAgent : newSessionAgent)}
           onNewProjectSession={openNewProjectSession}
           onOpenProjectSettings={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
+          onOpenWorkSession={handleOpenWorkSession}
+          onOpenProjectSessions={handleOpenProjectSessions}
+          onBackToProjectBot={handleBackToProjectBot}
+          onOpenDevicesModal={openDevicesModal}
+          onCreateProject={() => openCreateProjectModal(true)}
           onCwd={(cwd) => {
             void patchSession(selected.id, { cwd, noProject: false })
               .then(() => { void liveSessions.refresh() })
@@ -1202,6 +1598,7 @@ function ChatPageInner({ param, go }: PageProps) {
       open={projectModal.open}
       mode={projectModal.mode}
       project={projectModal.project}
+      initialEnableBot={projectModal.initialEnableBot}
       onClose={() => setProjectModal((cur) => ({ ...cur, open: false }))}
       onOpenDoc={(path) => {
         setProjectModal((cur) => ({ ...cur, open: false }))
@@ -1209,8 +1606,12 @@ function ChatPageInner({ param, go }: PageProps) {
       }}
       onCreated={async (p) => {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
-        if (p.hasBot && p.botSessionId) go('chat', p.botSessionId)
-        else if (phone) go('chat', projectParamOf(p.id))
+        if (p.hasBot && p.botSessionId) {
+          if (!phone) setLeftTab('bots')
+          go('chat', p.botSessionId)
+        } else if (phone) {
+          go('chat', projectParamOf(p.id))
+        }
       }}
       onUpdated={async () => {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
@@ -1221,6 +1622,31 @@ function ChatPageInner({ param, go }: PageProps) {
       }}
     />
   ) : null
+  const devicesModalEl = (
+    <DevicesAgentsModal
+      open={devicesModal.open}
+      initialTab={devicesModal.tab}
+      onClose={() => setDevicesModal((cur) => ({ ...cur, open: false }))}
+      onLaunchAgent={handleLaunchModalAgent}
+      onAgentsChanged={() => {
+        if (liveOn) void Promise.all([liveAgents.refresh(), liveDevices.refresh(), liveSessions.refresh()])
+      }}
+    />
+  )
+  const loginModalDeviceOnline = loginTargetAgent?.deviceId
+    ? activeDevices.find((d) => d.id === loginTargetAgent.deviceId)?.state !== 'offline'
+    : true
+  const loginModalEl = (
+    <AgentLoginModal
+      open={loginTargetAgent !== null}
+      agent={loginTargetAgent}
+      deviceOnline={online && loginModalDeviceOnline}
+      onClose={() => setLoginTargetAgent(null)}
+      onAuthenticated={async () => {
+        if (liveOn) await Promise.all([liveAgents.refresh(), liveDevices.refresh()])
+      }}
+    />
+  )
   const archiveProjDialog = archiveProjTarget ? (
     <ConfirmDialog
       open={true}
@@ -1284,7 +1710,7 @@ function ChatPageInner({ param, go }: PageProps) {
       ?? (liveOn && liveProjects.error && deepLinkProjId ? errText(t, liveProjects.error.code) : null)
       ?? (streamDown ? t('live.conn.offline.hint') : null)
     const activeSessionProject =
-      draftLockedProject
+      (activeDraftProjectId ? projects.find((p) => p.id === activeDraftProjectId && p.status !== 'archived') : undefined)
       ?? (selected?.projectId ? projects.find((p) => p.id === selected.projectId && p.status !== 'archived') : undefined)
       ?? (selected ? projects.find((p) => p.status !== 'archived' && p.botSessionId === selected.id) : undefined)
 
@@ -1557,23 +1983,38 @@ function ChatPageInner({ param, go }: PageProps) {
         <IconButton className="strip-action" size={18} icon={Plus} label={t('chat.new.button')}
           disabled={creating} onClick={() => quickNew(windowAgent)} />
       </WindowBarContent>}
-      {(!phone || !inView || showNavigation) && (
+      {(desktop ? true : !phone ? !chatSideCollapsed : (!inView || showNavigation)) && (
         <>
         <SessionList
           agents={sidebarAgents}
           allAgents={ordered}
+          devices={activeDevices}
           projects={projects}
           projectBotIds={projectBotIds}
           sessions={sessions}
           unread={unreadMap}
           selectedId={selected?.id}
           selectedAgentId={selectedAgentId}
-          loading={loading}
+          selectedProjectId={activeDraftProjectId ?? undefined}
+          loading={loading && ordered.length === 0 && projects.length === 0}
+          activeTab={leftTab}
+          revealProject={revealProject}
+          dockEnabled={desktop}
+          dockMode={desktop && panes.isDocked}
+          dockMorphing={desktop && panes.isMorphing}
+          onExpandDock={desktop ? panes.expandDock : undefined}
+          onNavigatePage={desktop ? go : undefined}
+          inboxBadgeCount={shellInboxBadge.n ?? 0}
+          serverDockMode={serverDockMode}
+          serverDock={!phone ? <ServerModeDock go={go} onOpenDevicesAdd={() => openDevicesModal('add')} onModeChange={handleServerDockModeChange} /> : undefined}
+          onTabChange={setLeftTab}
           onAddBot={() => setBotOpen(true)}
-          onCreateProject={() => {
-            if (!liveOn) { toast(t('chat.soon')); return }
-            setProjectModal({ open: true, mode: 'create' })
-          }}
+          onCreateProject={() => openCreateProjectModal(true)}
+          onOpenDevices={openDevicesModal}
+          onPickWorkAgent={handlePickWorkAgent}
+          onDirectWorkAgent={handleDirectWorkAgent}
+          onLoginAgent={(a) => setLoginTargetAgent(a)}
+          onQuickDirectSession={handleQuickDirectSession}
           onNewProjectSession={openNewProjectSession}
           onEditProject={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
           onOpenProjectDoc={(docPath) => go('docs', docPath)}
@@ -1597,17 +2038,45 @@ function ChatPageInner({ param, go }: PageProps) {
             if (latest) { go('chat', latest.id); return }
             quickNew(agent)
           }} />
-        {!phone && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.list')} onPointerDown={panes.startListDrag} />}
+        {!phone && (
+          <div
+            className="chat-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('chat.resize.list')}
+            title={desktop ? t('chat.dock.resizeHint') : undefined}
+            onPointerDown={panes.startListDrag}
+            onDoubleClick={desktop ? panes.toggleDock : undefined}
+          />
+        )}
         </>
       )}
       {!phone && !inView && (() => {
         const chosen = selectedAgentId ? ordered.find((agent) => agent.id === selectedAgentId) : undefined
         const needsDevice = Boolean(liveOn && chosen && !chosen.deviceId)
-        if ((loading || (liveOn && liveAgents.loading) || creating) && !openError) {
+        const pendingAutoChief = Boolean(liveOn && !openError && !liveSessions.error && (shouldAutoOpenChief || (isChiefParam && superAgent?.deviceId && !chiefSession)))
+        if ((loading || (liveOn && liveAgents.loading) || creating || awaitingHydration || pendingAutoChief) && !openError) {
           return (
             <section className="chat-no-selection" role="status" aria-label={t('common.loading')}>
               <Skeleton w="36%" h={18} />
               <Skeleton w="54%" h={14} />
+            </section>
+          )
+        }
+        if (liveOn && liveSessions.error && sessions.length === 0) {
+          return (
+            <section className="chat-no-selection" role="alert">
+              <h2>{t('chat.empty.choose.title')}</h2>
+              <p>{errText(t, liveSessions.error.code)}</p>
+              <div className="row gap-2 wrap" style={{ marginTop: 'var(--s2)' }}>
+                <Button variant="primary" size="sm" onClick={() => {
+                  setOpenError(null)
+                  autoOpenedChiefRef.current = null
+                  void Promise.all([liveSessions.refresh(), liveAgents.refresh(), liveDevices.refresh(), liveProjects.refresh()])
+                }}>
+                  {t('common.retry')}
+                </Button>
+              </div>
             </section>
           )
         }
@@ -1664,11 +2133,13 @@ function ChatPageInner({ param, go }: PageProps) {
       {importModal}
       {projectModalEl}
       {archiveProjDialog}
+      {devicesModalEl}
+      {loginModalEl}
     </div>
   )
 }
 
-/* ---------------- Compact Agent picker + Projects / Sessions list ---------------- */
+/* ---------------- Desktop 2-Tab (Bot | 项目) Sidebar ---------------- */
 export const SessionList = memo(function SessionList({
   agents,
   allAgents,
@@ -1679,14 +2150,32 @@ export const SessionList = memo(function SessionList({
   unread,
   selectedId,
   selectedAgentId,
+  selectedProjectId,
   loading,
   pinned,
-  initialExpandedDevices,
-  initialKeepersOpen,
+  activeTab: controlledTab,
+  initialTab,
+  initialWorkAgentsOpen,
+  initialTempSessionsOpen,
   initialKeepersShowAll,
   initialSidebarStyle,
+  revealProject,
+  dockEnabled = false,
+  dockMode = false,
+  dockMorphing = false,
+  onExpandDock,
+  onNavigatePage,
+  inboxBadgeCount = 0,
+  serverDockMode,
+  serverDock,
+  onTabChange,
   onPick,
   onPickAgent,
+  onPickWorkAgent,
+  onDirectWorkAgent,
+  onLoginAgent,
+  onOpenDevices,
+  onQuickDirectSession,
   onPickProjectKeeper,
   onAddBot,
   onCreateProject,
@@ -1713,15 +2202,33 @@ export const SessionList = memo(function SessionList({
   unread: Record<string, boolean>
   selectedId?: string
   selectedAgentId?: string
+  selectedProjectId?: string
   loading: boolean
   pinned: Set<string>
-  initialExpandedDevices?: Record<string, boolean>
-  initialKeepersOpen?: boolean
+  activeTab?: DesktopChatTab
+  initialTab?: DesktopChatTab
+  initialWorkAgentsOpen?: boolean
+  initialTempSessionsOpen?: boolean
   initialKeepersShowAll?: boolean
   initialSidebarStyle?: SidebarStyle
+  revealProject?: { id: string; seq: number } | null
+  dockEnabled?: boolean
+  dockMode?: boolean
+  dockMorphing?: boolean
+  onExpandDock?: () => void
+  onNavigatePage?: (page: PageId) => void
+  inboxBadgeCount?: number
+  serverDockMode?: ServerDockModeInfo
+  serverDock?: ReactNode
+  onTabChange?: (tab: DesktopChatTab) => void
   onPick: (id: string) => void
   onPickAgent: (agent: Agent) => void
-  onPickProjectKeeper?: (entry: ProjectKeeperEntry) => void
+  onPickWorkAgent?: (agent: Agent) => void
+  onDirectWorkAgent?: (agent: Agent) => void
+  onLoginAgent?: (agent: Agent) => void
+  onOpenDevices?: (tab: 'list' | 'add') => void
+  onQuickDirectSession?: () => void
+  onPickProjectKeeper?: (entry: ProjectKeeperEntry, opts?: { keepTab?: boolean }) => void
   onAddBot: () => void
   onCreateProject: () => void
   onNewProjectSession: (project: ProjectView) => void
@@ -1742,14 +2249,25 @@ export const SessionList = memo(function SessionList({
   const { sidebarStyle: prefSidebarStyle } = usePrefs()
   const sidebarStyle: SidebarStyle = initialSidebarStyle ?? prefSidebarStyle
   const devices = devicesProp ?? storeDevices
+  const [internalTab, setInternalTab] = useState<DesktopChatTab>(() => initialTab ?? 'bots')
+  const activeTab: DesktopChatTab = controlledTab ?? internalTab
+  const selectTab = (next: DesktopChatTab) => {
+    setInternalTab(next)
+    onTabChange?.(next)
+  }
+  // Bottom `Work Agents` drawer in `Bot` tab defaults to collapsed (`false`).
+  const [workAgentsFoldOpen, setWorkAgentsFoldOpen] = useState<boolean>(() => initialWorkAgentsOpen ?? false)
+  // Bottom `临时 / 设备直连会话` in `项目` tab defaults to collapsed (`false`).
+  const [tempSessionsOpen, setTempSessionsOpen] = useState<boolean>(() => {
+    if (initialTempSessionsOpen !== undefined) return initialTempSessionsOpen
+    try { return localStorage.getItem('aa.chat-temp-open.v1') === '1' } catch { return false }
+  })
   const [editingId, setEditingId] = useState<string | null>(null)
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
   const [projMenuFor, setProjMenuFor] = useState<string | null>(null)
   const [renamingProjId, setRenamingProjId] = useState<string | null>(null)
   const [projEditText, setProjEditText] = useState('')
-  // The sidebar scrollbar is deliberately quiet: shown via pure CSS `:hover` (zero React re-renders)
-  // and flashed via direct classList toggle on scroll, fading out shortly after scrolling stops.
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const scrollbarTimer = useRef<number | undefined>(undefined)
   const flashScrollbar = () => {
@@ -1768,35 +2286,105 @@ export const SessionList = memo(function SessionList({
     if (marqueeRafRef.current !== undefined) cancelAnimationFrame(marqueeRafRef.current)
     window.clearTimeout(hoverPrefetchTimerRef.current)
   }, [])
-  // View options (persisted): grouping (project / all / by agent) and which state of sessions to list.
   const [groupMode, setGroupMode] = useState<SidebarGroupMode>(() => viewPref().group)
   const [filterMode, setFilterMode] = useState<SidebarFilterMode>(() => viewPref().filter)
   const [viewMenu, setViewMenu] = useState(false)
+  const [createMenuOpen, setCreateMenuOpen] = useState(false)
+  const createMenuRef = useRef<HTMLDivElement | null>(null)
+  const navRef = useRef<HTMLElement | null>(null)
+  const expandedFooterRef = useRef<HTMLDivElement | null>(null)
+  const dockPopoverRef = useRef<HTMLDivElement | null>(null)
+  const [dockPopover, setDockPopover] = useState<{ kind: 'create' | 'hub'; left: number; bottom: number } | null>(null)
+  const [dockTip, setDockTip] = useState<{ title: string; sub?: string; left: number; top: number } | null>(null)
+
+  useEffect(() => {
+    if (!dockMode || !activePage) {
+      setDockPopover(null)
+      setDockTip(null)
+    }
+  }, [dockMode, activePage])
+
+  useEffect(() => {
+    if (!dockPopover) return
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null
+      if (dockPopoverRef.current && target && dockPopoverRef.current.contains(target)) return
+      if (target instanceof Element && target.closest('.chat-dock-utils')) return
+      setDockPopover(null)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDockPopover(null)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [dockPopover])
+
+  const openDockPopover = useCallback((kind: 'create' | 'hub', btnEl: HTMLElement) => {
+    setDockTip(null)
+    setDockPopover((prev) => {
+      if (prev?.kind === kind) return null
+      const rect = btnEl.getBoundingClientRect()
+      const navRight = navRef.current?.getBoundingClientRect().right ?? rect.right
+      const left = Math.round(navRight + 10)
+      const bottom = Math.max(12, Math.round(window.innerHeight - rect.bottom))
+      return { kind, left, bottom }
+    })
+  }, [])
+
+  const showDockTipFor = useCallback((target: EventTarget | null) => {
+    if (!dockMode || dockPopover) { setDockTip(null); return }
+    if (!(target instanceof Element)) return
+    const el = target.closest<HTMLElement>('[data-dock-tip-title]')
+    if (!el || (navRef.current && !navRef.current.contains(el))) return
+    const title = el.dataset.dockTipTitle
+    if (!title) return
+    const sub = el.dataset.dockTipSub || undefined
+    const rect = el.getBoundingClientRect()
+    const navRight = navRef.current?.getBoundingClientRect().right ?? rect.right
+    setDockTip({ title, sub, left: Math.round(navRight + 10), top: Math.round(rect.top + rect.height / 2) })
+  }, [dockMode, dockPopover])
+
+  const triggerExpandedServerDock = useCallback(() => {
+    setDockPopover(null)
+    setDockTip(null)
+    expandedFooterRef.current?.querySelector<HTMLButtonElement>('[data-testid="server-mode-dock"]')?.click()
+  }, [])
+  useEffect(() => {
+    if (!createMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (createMenuRef.current && !createMenuRef.current.contains(e.target as Node)) setCreateMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCreateMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [createMenuOpen])
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-projects-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const [projectShowAll, setProjectShowAll] = useState<Record<string, boolean>>({})
-  // Top-level sections collapse independently and remember their state.
-  const [sectionsOpen, setSectionsOpen] = useState<{ agents: boolean; pinned: boolean; all: boolean; other: boolean }>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-sections-open.v1') || '{}'); return { agents: v?.agents !== false, pinned: v?.pinned !== false, all: v?.all !== false, other: v?.other !== false } } catch { return { agents: true, pinned: true, all: true, other: true } } })
-  // Non-bot agents are grouped by device and collapsed by default; store only expanded device keys.
-  const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>(() => {
-    if (initialExpandedDevices) return initialExpandedDevices
-    try { const v = JSON.parse(localStorage.getItem('aa.chat-agent-devices-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} }
-  })
-  // Project Keepers subgroup in the top-left Bot area: collapsed by default to keep projects visible above the fold, expandable anytime.
-  const [keepersOpen, setKeepersOpen] = useState<boolean>(() => {
-    if (initialKeepersOpen !== undefined) return initialKeepersOpen
-    try { const v = localStorage.getItem('aa.chat-keepers-open.v1'); return v === '1' } catch { return false }
-  })
+  const [pinnedOpen, setPinnedOpen] = useState<boolean>(true)
   const [keepersShowAll, setKeepersShowAll] = useState<boolean>(() => initialKeepersShowAll ?? false)
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
   const viewMenuPopoverRef = useRef<HTMLDivElement | null>(null)
   const [viewMenuPos, setViewMenuPos] = useState<{ top: number; left: number } | null>(null)
+
+  useEffect(() => {
+    if (!revealProject) return
+    setExpandedProjects((cur) => (cur[revealProject.id] === true ? cur : { ...cur, [revealProject.id]: true }))
+  }, [revealProject])
   useEffect(() => { try { localStorage.setItem('aa.chat-list-view.v1', JSON.stringify({ group: groupMode, filter: filterMode })) } catch { /* storage blocked */ } }, [groupMode, filterMode])
   useEffect(() => { try { localStorage.setItem('aa.chat-list-collapsed.v1', JSON.stringify(collapsedGroups)) } catch { /* storage blocked */ } }, [collapsedGroups])
   useEffect(() => { try { localStorage.setItem('aa.chat-projects-expanded.v1', JSON.stringify(expandedProjects)) } catch { /* storage blocked */ } }, [expandedProjects])
-  useEffect(() => { try { localStorage.setItem('aa.chat-sections-open.v1', JSON.stringify(sectionsOpen)) } catch { /* storage blocked */ } }, [sectionsOpen])
-  useEffect(() => { try { localStorage.setItem('aa.chat-agent-devices-expanded.v1', JSON.stringify(expandedDevices)) } catch { /* storage blocked */ } }, [expandedDevices])
-  useEffect(() => { try { localStorage.setItem('aa.chat-keepers-open.v1', keepersOpen ? '1' : '0') } catch { /* storage blocked */ } }, [keepersOpen])
+  useEffect(() => { try { localStorage.setItem('aa.chat-temp-open.v1', tempSessionsOpen ? '1' : '0') } catch { /* storage blocked */ } }, [tempSessionsOpen])
   useEffect(() => { if (!activePage) setViewMenu(false) }, [activePage])
   const updateViewMenuPos = useCallback(() => {
     const anchorEl = viewMenuRef.current
@@ -1885,7 +2473,7 @@ export const SessionList = memo(function SessionList({
     projectBotIds,
   })
   const { pinnedSessions, restSessions, projectGroups, unassignedSessions } = sidebarModel
-  // An agent lives on exactly one device; the session headings show that device on the right so agents of the same machine stay together.
+  const projectsTabBadge = computeProjectsTabBadge(sidebarModel)
   const deviceOfAgent = (agent: Agent) => (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
   const deviceKeyOf = (agent: Agent) => deviceOfAgent(agent)?.id ?? agent.deviceId ?? '__other__'
   const deviceNameOf = (agent: Agent): string | undefined => deviceOfAgent(agent)?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : undefined)
@@ -1900,7 +2488,6 @@ export const SessionList = memo(function SessionList({
       seen.add(agent.id)
       entries.push({ agent, items: byRecent(items) })
     }
-    // Same-device agents are adjacent (device order from the store, then the agent order); the icon + name lead each heading.
     const deviceRank = (agent: Agent) => { const index = devices.findIndex((d) => d.id === deviceKeyOf(agent)); return index < 0 ? devices.length : index }
     entries.sort((a, b) => deviceRank(a.agent) - deviceRank(b.agent))
     groups = entries.map(({ agent, items }) => {
@@ -1921,10 +2508,7 @@ export const SessionList = memo(function SessionList({
   } else if (groupMode === 'all') {
     groups = [{ key: 'all', label: '', items: byRecent(restSessions) }]
   }
-  // Agent rows still show the latest conversation of each agent; archived ones do not count.
   const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-  // DSH-style title marquee: delayed hover-intent + rAF measurement so fast pointer sweeps across
-  // sidebar rows cause zero layout thrashing and zero redundant DOM style mutations.
   const startMarquee = (row: HTMLElement) => {
     window.clearTimeout(marqueeTimerRef.current)
     if (marqueeRafRef.current !== undefined) {
@@ -1969,7 +2553,6 @@ export const SessionList = memo(function SessionList({
   const copyId = (id: string) => {
     void copyText(id).then((ok) => toast(ok ? t('chat.copyId.done') : id))
   }
-  // One row renderer feeds both the pinned section and the grouped list (the pinned mark lives on the section, not the title).
   const renderSessionRow = (session: Session, grouped: boolean) => {
     const agent = allAgents.find((item) => item.id === session.agentId)
     const isPinned = pinned.has(session.id)
@@ -1995,9 +2578,8 @@ export const SessionList = memo(function SessionList({
         </form>
       ) : (
         <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => scheduleHoverPrefetch(session.id)} onPointerLeave={cancelHoverPrefetch} onFocus={() => onHoverSession?.(session.id)}
-          title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
+          title={[agent?.name, session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
           data-permission={permView?.tier} data-native-mode={permView?.nativeMode}>
-          {/* Left: the state mark (grey dot idle · spinner running · calm dot monitoring · light-blue dot unread · red exclamation on failure). Right: the time (covered by hover actions). */}
           <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'monitoring' ? t('chat.s.monitoring') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
             {statusKind === 'running'
               ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
@@ -2044,14 +2626,15 @@ export const SessionList = memo(function SessionList({
       )}
     </li>
   }
+
   const allCount = groups.reduce((n, group) => n + group.items.length, 0)
-  // Top-level Bots stay immediately visible; Project Keepers sit in their own clearly labelled collapsible subgroup below them;
-  // non-bot device agents are grouped under their device and collapsed by default.
-  const botAgents = agents.filter((agent) => isBot(agent))
+  const superAgent = agents.find((agent) => agent.kind === 'super')
+  const customBots = agents.filter((agent) => isBot(agent) && agent.kind !== 'super')
   const projectKeepers = collectProjectKeepers({ projects, agents: allAgents, sessions })
+  const keeperByProjectId = new Map(projectKeepers.map((entry) => [entry.project.id, entry]))
   const keeperSlice = sliceProjectKeepers(projectKeepers, {
-    limit: DESKTOP_KEEPER_PREVIEW_LIMIT,
-    expanded: keepersShowAll,
+    limit: Math.max(DESKTOP_KEEPER_PREVIEW_LIMIT, 6),
+    expanded: keepersShowAll || dockMode || dockMorphing,
     selectedSessionId: selectedId,
     selectedAgentId,
   })
@@ -2060,96 +2643,99 @@ export const SessionList = memo(function SessionList({
       (selectedId && (entry.sessionId === selectedId || entry.project.botSessionId === selectedId))
       || (entry.botAgent && selectedAgentId === entry.botAgent.id),
     )
-  const hasSelectedKeeper = projectKeepers.some(isKeeperSelected)
-  const keeperPendingTotal = projectKeepers.reduce((sum, entry) => sum + entry.pendingCount, 0)
-  const keeperRunningCount = projectKeepers.reduce((sum, entry) => sum + (entry.displayState === 'working' ? 1 : 0), 0)
-  const deviceAgents = agents.filter((agent) => !isBot(agent))
-  const deviceGroupMap = new Map<string, { key: string; name: string; device: (typeof devices)[number] | undefined; agents: Agent[] }>()
-  for (const agent of deviceAgents) {
-    const device = deviceOfAgent(agent)
-    const key = deviceKeyOf(agent)
-    const name = deviceNameOf(agent) ?? t('chat.agents.otherDevice')
-    const existing = deviceGroupMap.get(key)
-    if (existing) existing.agents.push(agent)
-    else deviceGroupMap.set(key, { key, name, device, agents: [agent] })
-  }
-  const deviceGroups = [...deviceGroupMap.values()]
-  const nestedAgentLabel = (agent: Agent) => {
-    if (!agent.name.includes('·')) return agent.name
-    const tail = agent.name.split('·').slice(1).join('·').trim()
-    return tail || agent.name
-  }
-  const renderAgentRow = (agent: Agent, nested: boolean, parentDeviceState?: DeviceState) => {
-    const bot = isBot(agent)
-    const label = nested ? nestedAgentLabel(agent) : agent.name
+  const workAgentsModel = computeFoldedWorkAgentsModel(devices, agents, { projectBotIds })
 
-    if (!bot) {
-      // Device agents natively support multiple concurrent sessions and have no idle/busy state.
-      // Device online/offline status lives on the parent device group heading; only surface genuine
-      // agent-specific issues (`blocked` / `needs_login`, or an unavailable agent on an online device).
-      const effectiveDeviceState = parentDeviceState ?? resolveDeviceGroupPresence(deviceOfAgent(agent), [agent])
-      const deviceOffline = effectiveDeviceState === 'offline'
-      const offline = deviceOffline || agent.state === 'offline'
-      const issueState = resolveDeviceAgentRowIssue(agent, effectiveDeviceState)
-      const issueLabel = issueState
-        ? (issueState === 'blocked' && agent.needsLogin ? t('status.agent.needsLogin') : t(`status.agent.${issueState}`))
-        : ''
-      const deviceStateLabel = t(`status.device.${effectiveDeviceState}`)
-      const ariaLabel = [agent.name, issueLabel || (deviceOffline ? deviceStateLabel : '')].filter(Boolean).join(' · ')
-      const titleText = [agent.role, issueLabel || deviceStateLabel, agent.needsLogin ? agent.loginHint : undefined].filter(Boolean).join(' · ')
-      return (
-        <button
-          key={agent.id}
-          className={cx('chat-agent-row', nested && 'is-nested', selectedAgentId === agent.id && 'is-sel', offline && 'is-offline')}
-          aria-label={ariaLabel}
-          aria-current={selectedAgentId === agent.id ? 'true' : undefined}
-          onClick={() => onPickAgent(agent)}
-          title={titleText}
-        >
-          <AgentIcon agent={agent} />
-          <span className="chat-agent-copy">
-            <span>{label}</span>
-            {issueState && (
-              <span className="chat-agent-status">
-                <Dot state={issueState} />
-                <span>{issueLabel}</span>
-              </span>
-            )}
-          </span>
-        </button>
-      )
-    }
-
+  const projectGroupById = new Map(projectGroups.map((g) => [g.project.id, g]))
+  const cleanBotPreview = (raw?: string | null): string => {
+    if (!raw) return ''
+    return raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#>*`_]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+  const shortProjectRoot = (rootPath?: string | null): string => {
+    const raw = (rootPath ?? '').trim()
+    if (!raw) return ''
+    const homeShort = raw.replace(/^\/(?:Users|home)\/[^/]+/, '~').replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~')
+    if (homeShort.length <= 34) return homeShort
+    const parts = homeShort.split(/[\\/]/).filter(Boolean)
+    return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : homeShort
+  }
+  const renderProgressPill = (count: number) => {
+    if (count <= 0) return null
+    const parts = t('chat.bots.progressPending', { n: '@@N@@' }).split('@@N@@')
+    return (
+      <span className="chat-bot-progress-pill" role="status" aria-label={t('chat.pending', { n: count })}>
+        {parts[0]}
+        <span className="chat-bot-progress-num chat-pending">{count}</span>
+        {parts.slice(1).join('')}
+      </span>
+    )
+  }
+  const renderBotRow = (agent: Agent, isChief = false) => {
     const latest = findLatestAgentSession(agent, visibleSessions)
     const displayState = resolveBotDisplayState(agent, latest)
     const stateLabel = t(`status.agent.${displayState}`)
     const offline = displayState === 'offline'
-    const activeSessionDot = !offline && latest && (latest.state === 'waiting_user' || latest.state === 'running' || latest.state === 'queued')
-      ? latest
-      : undefined
+    const isSelected = Boolean(
+      selectedAgentId === agent.id
+      || (selectedId && latest?.id === selectedId),
+    )
+    const pendingCount = latest?.pendingCount ?? 0
+    const dotTone = offline
+      ? 'is-offline'
+      : (displayState === 'waiting_user' || pendingCount > 0)
+        ? 'is-warn'
+        : displayState === 'working'
+          ? 'is-working'
+          : 'is-ok'
+    const replyPreview = cleanBotPreview(latest?.lastPreview)
+    const customRole = !isChief && agent.role
+      ? (() => {
+          const r = agent.role.trim()
+          const low = r.toLowerCase()
+          if (!r || low === 'bot' || low === 'server-bot' || low === 'custom' || low === 'assistant' || r === '自定义 Bot') return ''
+          return r
+        })()
+      : ''
+    const subtitle = replyPreview || customRole
     return (
       <button
         key={agent.id}
-        className={cx('chat-agent-row', nested && 'is-nested', selectedAgentId === agent.id && 'is-sel', offline && 'is-offline')}
+        type="button"
+        className={cx('chat-agent-row', isChief && 'is-chief', isSelected && 'is-sel', offline && 'is-offline', pendingCount > 0 && 'has-progress')}
+        data-bot-card="true"
+        data-bot-row={isChief ? 'chief' : agent.id}
+        data-dock-tip-title={agent.name}
+        data-dock-tip-sub={stateLabel}
         aria-label={`${agent.name} · ${stateLabel}`}
-        aria-current={selectedAgentId === agent.id ? 'true' : undefined}
+        aria-current={isSelected ? 'true' : undefined}
         onPointerEnter={() => { if (latest) onHoverSession?.(latest.id) }}
         onFocus={() => { if (latest) onHoverSession?.(latest.id) }}
         onClick={() => onPickAgent(agent)}
-        title={[agent.role, stateLabel].filter(Boolean).join(' · ')}
+        title={dockMode ? undefined : [agent.name, subtitle, stateLabel].filter(Boolean).join(' · ')}
       >
-        <AgentIcon agent={agent} />
-        <span className="chat-agent-copy">
-          <span>{label}</span>
-          <span className="chat-agent-status">
-            {activeSessionDot ? <StateDot s={activeSessionDot} /> : <Dot state={displayState} />}
-            <span>{stateLabel}</span>
-            <BotBadge />
+        <span className={cx('chat-bot-tile', isChief ? 'is-chief' : 'is-bot')} aria-hidden>
+          {isChief ? <BrandIcon brand="anywhere" variant="mono" size={20} /> : <BotAvatar agent={agent} size={21} />}
+          {pendingCount > 0 ? (
+            <span className="chat-bot-tile-badge">{pendingCount > 9 ? '9+' : pendingCount}</span>
+          ) : (
+            <span className={cx('chat-bot-tile-dot', dotTone)} />
+          )}
+        </span>
+        <span className="chat-bot-card-body">
+          <span className="chat-bot-card-l1">
+            <span className="chat-bot-card-name">{agent.name}</span>
+            <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
           </span>
+          {subtitle && <span className="chat-bot-card-sub">{subtitle}</span>}
+          {renderProgressPill(pendingCount)}
         </span>
       </button>
     )
   }
+
   const renderProjectKeeperRow = (entry: ProjectKeeperEntry) => {
     const { project, botAgent, botSession, displayState, pendingCount, sessionId } = entry
     const keeperLabel = entry.keeperName || `${project.name} ${t('projects.modal.keeperSuffix')}`
@@ -2157,21 +2743,36 @@ export const SessionList = memo(function SessionList({
     const offline = displayState === 'offline'
     const isUnread = Boolean(botSession && !isSelected && unread[botSession.id])
     const stateLabel = t(`status.agent.${displayState}`)
-    const activeSessionDot = !offline && botSession && (botSession.state === 'waiting_user' || botSession.state === 'running' || botSession.state === 'queued')
-      ? botSession
-      : undefined
+    const groupInfo = projectGroupById.get(project.id)
+    const progressCount = Math.max(pendingCount, (groupInfo?.pendingApprovals ?? 0) + (groupInfo?.runningCount ?? 0))
+    const dotTone = offline
+      ? 'is-offline'
+      : (progressCount > 0 || displayState === 'waiting_user')
+        ? 'is-warn'
+        : displayState === 'working'
+          ? 'is-working'
+          : 'is-ok'
     const ownerText = t('projects.sidebar.projectOwner', { name: project.name })
     const avatarAgent = botAgent ?? { id: project.botAgentId ?? project.id, kind: 'server-bot' as const, name: keeperLabel }
+    const replyPreview = cleanBotPreview(botSession?.lastPreview)
+    const statusPreview = cleanBotPreview(project.statusSummary)
+    const rootHint = shortProjectRoot(project.rootPath)
+    const nameIncludesProject = keeperLabel.toLowerCase().includes(project.name.toLowerCase())
+    const configSubtitle = statusPreview || (nameIncludesProject ? (rootHint || project.name) : project.name)
+    const showReply = Boolean(replyPreview)
     return (
       <button
         key={project.id}
         type="button"
         role="listitem"
-        className={cx('chat-agent-row chat-keeper-row', isSelected && 'is-sel', offline && 'is-offline')}
+        className={cx('chat-agent-row chat-keeper-row', isSelected && 'is-sel', offline && 'is-offline', progressCount > 0 && 'has-progress')}
         data-project-keeper={project.id}
+        data-bot-card="true"
+        data-dock-tip-title={keeperLabel}
+        data-dock-tip-sub={stateLabel}
         aria-label={`${keeperLabel} · ${ownerText} · ${stateLabel}`}
         aria-current={isSelected ? 'true' : undefined}
-        title={[keeperLabel, ownerText, project.deviceName, stateLabel].filter(Boolean).join(' · ')}
+        title={dockMode ? undefined : [keeperLabel, ownerText, project.rootPath, project.deviceName, stateLabel].filter(Boolean).join(' · ')}
         onPointerEnter={() => { if (sessionId) onHoverSession?.(sessionId) }}
         onFocus={() => { if (sessionId) onHoverSession?.(sessionId) }}
         onClick={() => {
@@ -2180,534 +2781,973 @@ export const SessionList = memo(function SessionList({
           else if (botAgent) onPickAgent(botAgent)
         }}
       >
-        <span className="chat-agent-icon is-brand chat-keeper-avatar" aria-hidden>
-          <BotAvatar agent={avatarAgent} size={17} />
+        <span className="chat-bot-tile is-keeper chat-keeper-avatar" aria-hidden>
+          <BotAvatar agent={avatarAgent} size={21} />
+          {progressCount > 0 ? (
+            <span className="chat-bot-tile-badge">{progressCount > 9 ? '9+' : progressCount}</span>
+          ) : (
+            <span className={cx('chat-bot-tile-dot', isUnread && displayState === 'idle' ? 'is-unread' : dotTone)} />
+          )}
         </span>
-        <span className="chat-keeper-copy">
-          <span className="chat-keeper-l1">
-            <span className={cx('chat-keeper-name', isUnread && 'is-unread')}>{keeperLabel}</span>
-            <span className="chat-agent-status">
-              {pendingCount > 0 ? (
-                <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: pendingCount })}>{pendingCount}</span>
-              ) : isUnread && displayState === 'idle' ? (
-                <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
-              ) : (
-                <>
-                  {activeSessionDot ? <StateDot s={activeSessionDot} /> : <Dot state={displayState} />}
-                  <span>{stateLabel}</span>
-                </>
-              )}
+        <span className="chat-bot-card-body chat-keeper-copy">
+          <span className="chat-bot-card-l1 chat-keeper-l1">
+            <span className={cx('chat-bot-card-name chat-keeper-name', isUnread && 'is-unread')}>{keeperLabel}</span>
+            {isUnread && displayState === 'idle' && progressCount === 0 ? (
+              <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+            ) : (
+              <span className={cx('chat-bot-dot', dotTone)} title={stateLabel} aria-hidden />
+            )}
+          </span>
+          {showReply ? (
+            <span className="chat-bot-card-sub chat-keeper-l2">{replyPreview}</span>
+          ) : configSubtitle ? (
+            <span className="chat-bot-card-sub chat-keeper-l2">
+              <span className="chat-keeper-proj-name">{configSubtitle}</span>
             </span>
-          </span>
-          <span className="chat-keeper-l2">
-            <Folder size={10.5} strokeWidth={1.75} className="chat-keeper-proj-ic" aria-hidden />
-            <span className="chat-keeper-proj-name">{project.name}</span>
-          </span>
+          ) : null}
+          {renderProgressPill(progressCount)}
         </span>
       </button>
     )
   }
+
   const sectionHeading = groupMode === 'project'
-    ? t('projects.sidebar.title')
+    ? t('projects.sidebar.tabTitle')
     : groupMode === 'agent'
       ? t('projects.group.agent')
       : t('chat.sessions.all')
 
+  let otherPending = 0
+  let otherRunning = 0
+  let otherMonitoring = 0
+  for (const s of unassignedSessions) {
+    if (s.workingMode === 'monitoring') otherMonitoring++
+    else if (s.state === 'running') otherRunning++
+    const p = s.pendingCount ?? 0
+    if (s.state === 'waiting_user' || p > 0) otherPending += p > 0 ? p : 1
+  }
+  const otherSelectedInside = unassignedSessions.some((s) => s.id === selectedId)
+
+  const dockNavItems: { id: PageId; icon: typeof MessageCircle; label: string; badge?: number }[] = [
+    { id: 'chat', icon: MessageCircle, label: t('nav.chat') },
+    { id: 'inbox', icon: Inbox, label: t('nav.inbox'), badge: inboxBadgeCount > 0 ? inboxBadgeCount : undefined },
+    { id: 'today', icon: CalendarDays, label: t('nav.today') },
+    { id: 'docs', icon: FileText, label: t('nav.docs') },
+    { id: 'sources', icon: Radio, label: t('nav.sources') },
+    { id: 'settings', icon: Settings, label: t('nav.settings') },
+  ]
+  const dockServerIsRemote = serverDockMode?.kind === 'remote'
+  const dockServerTipTitle = dockServerIsRemote ? t('chat.dock.serverRemote') : t('chat.dock.serverLocal')
+  const dockServerTipSub = dockServerIsRemote
+    ? (serverDockMode?.hostLabel || t('serverDock.remoteSub'))
+    : t('serverDock.upgradeTitle')
+  const hubHasAlert = inboxBadgeCount > 0 || workAgentsModel.hasNeedsLogin
+
   return (
-    <nav className="chat-list" data-sidebar-style={sidebarStyle} aria-label={t('chat.list.label')}>
+    <nav
+      ref={navRef}
+      className="chat-list"
+      data-sidebar-style={sidebarStyle}
+      data-active-tab={activeTab}
+      data-dock-enabled={dockEnabled ? 'on' : undefined}
+      data-dock-mode={dockMode ? 'on' : undefined}
+      data-dock-morph={dockMorphing ? 'on' : undefined}
+      aria-label={t('chat.list.label')}
+      onMouseOver={(e) => showDockTipFor(e.target)}
+      onMouseOut={(e) => {
+        if (!dockMode) return
+        const fromEl = e.target instanceof Element ? e.target.closest('[data-dock-tip-title]') : null
+        if (!fromEl) return
+        if (e.relatedTarget instanceof Node && fromEl.contains(e.relatedTarget)) return
+        setDockTip(null)
+      }}
+      onFocusCapture={(e) => showDockTipFor(e.target)}
+      onBlurCapture={() => setDockTip(null)}
+    >
+      <div className="chat-tab-bar" data-testid="chat-desktop-tabs">
+        <div className="chat-tab-seg" role="tablist" aria-label={t('chat.tabs.label')}>
+          <button
+            type="button"
+            role="tab"
+            className={cx('chat-tab-btn', activeTab === 'bots' && 'is-active')}
+            aria-selected={activeTab === 'bots'}
+            data-chat-tab="bots"
+            onClick={() => selectTab('bots')}
+          >
+            <Bot size={14} strokeWidth={1.85} aria-hidden />
+            <span>{t('chat.tabs.bots')}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={cx('chat-tab-btn', activeTab === 'projects' && 'is-active')}
+            aria-selected={activeTab === 'projects'}
+            data-chat-tab="projects"
+            onClick={() => selectTab('projects')}
+          >
+            <Folder size={13.5} strokeWidth={1.85} aria-hidden />
+            <span>{t('chat.tabs.projects')}</span>
+            {projectsTabBadge.activeCount > 0 && (
+              <span
+                className={cx('chat-tab-badge', projectsTabBadge.waitingCount > 0 && 'is-waiting')}
+                data-testid="projects-tab-badge"
+              >
+                {projectsTabBadge.activeCount}
+              </span>
+            )}
+          </button>
+        </div>
+        {activeTab === 'bots' && (
+          <div className="chat-create-wrap" ref={createMenuRef}>
+            <button
+              type="button"
+              className={cx('chat-create-btn', createMenuOpen && 'is-open')}
+              data-testid="bots-create-btn"
+              aria-label={t('chat.bots.createMenu')}
+              title={t('chat.bots.createMenu')}
+              aria-haspopup="menu"
+              aria-expanded={createMenuOpen}
+              onClick={() => setCreateMenuOpen((v) => !v)}
+            >
+              <Plus size={15} strokeWidth={2.1} aria-hidden />
+            </button>
+            {createMenuOpen && (
+              <div className="chat-create-menu" role="menu" data-testid="bots-create-menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chat-create-item"
+                  data-testid="bots-new-project-btn"
+                  onClick={() => { setCreateMenuOpen(false); onCreateProject() }}
+                >
+                  <span className="chat-create-ic" aria-hidden><FolderPlus size={14} strokeWidth={1.85} /></span>
+                  <span className="chat-create-copy">
+                    <span className="chat-create-title">{t('chat.bots.createProjectTitle')}</span>
+                    <span className="chat-create-sub">{t('chat.bots.createProjectSub')}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chat-create-item"
+                  data-testid="bots-new-bot-btn"
+                  onClick={() => { setCreateMenuOpen(false); onAddBot() }}
+                >
+                  <span className="chat-create-ic" aria-hidden><Bot size={14} strokeWidth={1.85} /></span>
+                  <span className="chat-create-copy">
+                    <span className="chat-create-title">{t('chat.bots.createBotTitle')}</span>
+                    <span className="chat-create-sub">{t('chat.bots.createBotSub')}</span>
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       <div
         ref={scrollContainerRef}
         className="chat-sessions-scroll"
         onScroll={flashScrollbar}
       >
-        <section className="chat-agent-section" aria-label={t('chat.agents')}>
-          <div className="chat-list-heading chat-proj-header">
-            <button
-              type="button"
-              className="chat-section-toggle"
-              aria-expanded={sectionsOpen.agents}
-              data-collapsed={!sectionsOpen.agents || undefined}
-              onClick={() => setSectionsOpen((current) => ({ ...current, agents: !current.agents }))}
-            >
-              <span className="chat-proj-heading-title">{t('chat.agents')}</span>
-              {!sectionsOpen.agents && <span className="chat-section-count">{agents.length + projectKeepers.length}</span>}
-            </button>
-            <div className="chat-proj-header-btns">
-              <IconButton icon={Plus} size={15} label={t('chat.bot.add')} onClick={onAddBot} />
-            </div>
-          </div>
-          {sectionsOpen.agents && (
-            <div className="chat-agent-list">
-              {botAgents.map((agent) => renderAgentRow(agent, false))}
-              {projectKeepers.length > 0 && (
-                <div className={cx('chat-keeper-group', keepersOpen && 'is-open', botAgents.length > 0 && 'has-bots')} data-keeper-group="true">
-                  <button
-                    type="button"
-                    className={cx('chat-device-head chat-keeper-head', !keepersOpen && hasSelectedKeeper && 'has-sel')}
-                    aria-expanded={keepersOpen}
-                    aria-label={`${t('projects.sidebar.keepersGroup')} · ${projectKeepers.length}`}
-                    onClick={() => setKeepersOpen((prev) => !prev)}
-                    title={t('projects.sidebar.keepersGroupHint')}
-                  >
-                    <span className="chat-device-ic" aria-hidden>
-                      {keepersOpen
-                        ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
-                        : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
-                    </span>
-                    <span className="chat-device-name">{t('projects.sidebar.keepersGroup')}</span>
-                    <span className="chat-keeper-head-meta">
-                      {!keepersOpen && keeperPendingTotal > 0 ? (
-                        <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: keeperPendingTotal })}>
-                          {keeperPendingTotal}
-                        </span>
-                      ) : !keepersOpen && keeperRunningCount > 0 ? (
-                        <Loader2 size={12} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
-                      ) : null}
-                      <span className="chat-device-count">{projectKeepers.length}</span>
-                      <ChevronRight size={11} className={cx('chat-device-chev', keepersOpen && 'is-open')} aria-hidden />
-                    </span>
-                  </button>
-                  {keepersOpen && (
-                    <div className="chat-keeper-list" role="list" aria-label={t('projects.sidebar.keepersGroup')}>
-                      {keeperSlice.visible.map((entry) => renderProjectKeeperRow(entry))}
-                      {keeperSlice.hiddenCount > 0 && (
-                        <button
-                          type="button"
-                          className={cx('chat-keeper-more', keeperSlice.selectedInHidden && 'has-sel')}
-                          aria-expanded={false}
-                          onClick={() => setKeepersShowAll(true)}
-                        >
-                          <span>{t('projects.sidebar.keepersShowMore', { n: keeperSlice.hiddenCount })}</span>
-                        </button>
-                      )}
-                      {keepersShowAll && keeperSlice.canFold && (
-                        <button
-                          type="button"
-                          className="chat-keeper-more"
-                          aria-expanded={true}
-                          onClick={() => setKeepersShowAll(false)}
-                        >
-                          <span>{t('projects.sidebar.keepersShowLess')}</span>
-                        </button>
-                      )}
-                    </div>
+        {activeTab === 'bots' ? (
+          <div className="chat-bots-pane" data-testid="chat-bots-pane">
+            {superAgent && (
+              <section className="chat-bots-section" data-section="super-agent" aria-label={t('chat.bots.section.chief')}>
+                <div className="chat-agent-list">
+                  {renderBotRow(superAgent, true)}
+                </div>
+              </section>
+            )}
+
+            {superAgent && (projectKeepers.length > 0 || customBots.length > 0) && (
+              <div className="chat-bots-divider" role="separator" aria-hidden />
+            )}
+
+            <section className="chat-bots-section" data-section="project-keepers" aria-label={t('projects.sidebar.keepersGroup')}>
+              {projectKeepers.length > 0 ? (
+                <div className="chat-keeper-list" role="list" aria-label={t('projects.sidebar.keepersGroup')}>
+                  {keeperSlice.visible.map((entry) => renderProjectKeeperRow(entry))}
+                  {keeperSlice.hiddenCount > 0 && (
+                    <button
+                      type="button"
+                      className={cx('chat-keeper-more', keeperSlice.selectedInHidden && 'has-sel')}
+                      aria-expanded={false}
+                      onClick={() => setKeepersShowAll(true)}
+                    >
+                      <span>{t('projects.sidebar.keepersShowMore', { n: keeperSlice.hiddenCount })}</span>
+                    </button>
+                  )}
+                  {keepersShowAll && keeperSlice.canFold && !dockMode && !dockMorphing && (
+                    <button
+                      type="button"
+                      className="chat-keeper-more"
+                      aria-expanded={true}
+                      onClick={() => setKeepersShowAll(false)}
+                    >
+                      <span>{t('projects.sidebar.keepersShowLess')}</span>
+                    </button>
                   )}
                 </div>
+              ) : customBots.length === 0 ? (
+                <p className="chat-bots-empty-hint">{t('chat.bots.noKeepersHint')}</p>
+              ) : null}
+            </section>
+
+            {customBots.length > 0 && (
+              <section className="chat-bots-section" data-section="custom-bots" aria-label={t('chat.bots.section.custom')}>
+                <div className="chat-agent-list">
+                  {customBots.map((agent) => renderBotRow(agent, false))}
+                </div>
+              </section>
+            )}
+
+            <section
+              className="chat-wa-section"
+              data-section="work-agents"
+              data-work-agents-open={workAgentsFoldOpen ? 'true' : 'false'}
+              aria-label={t('chat.workAgents.title')}
+            >
+              <div className="chat-wa-header">
+                <button
+                  type="button"
+                  className="chat-wa-toggle"
+                  data-testid="work-agents-toggle"
+                  aria-expanded={workAgentsFoldOpen}
+                  onClick={() => setWorkAgentsFoldOpen((open) => !open)}
+                >
+                  <ChevronRight size={12} className={cx('chat-device-chev', workAgentsFoldOpen && 'is-open')} aria-hidden />
+                  <span className="chat-wa-title">{t('chat.workAgents.title')}</span>
+                  <span className="chat-wa-pill">{t('chat.workAgents.readyCount', { n: workAgentsModel.readyCount })}</span>
+                  {workAgentsModel.hasNeedsLogin && (
+                    <span
+                      className="chat-wa-warn-dot"
+                      role="status"
+                      title={t('chat.workAgents.needsLoginCount', { n: workAgentsModel.needsLoginCount })}
+                      aria-label={t('chat.workAgents.needsLoginCount', { n: workAgentsModel.needsLoginCount })}
+                    />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="chat-wa-add-btn"
+                  data-testid="work-agents-add-btn"
+                  onClick={() => (onOpenDevices ? onOpenDevices('add') : onAddBot())}
+                >
+                  {t('chat.workAgents.add')}
+                </button>
+              </div>
+
+              {workAgentsFoldOpen && (
+                <div className="chat-wa-body" data-testid="work-agents-body">
+                  {workAgentsModel.groups.length === 0 ? (
+                    <p className="chat-none">{t('chat.workAgents.empty')}</p>
+                  ) : (
+                    workAgentsModel.groups.map((group) => {
+                      const DevIcon = group.device ? platformIcon[group.device.platform] : Laptop
+                      const devName = group.name || t('chat.agents.otherDevice')
+                      const devStateLabel = t(`status.device.${group.deviceState}`)
+                      return (
+                        <div key={group.key} className="chat-wa-device" data-work-device={group.key}>
+                          <div
+                            className={cx('chat-wa-device-head', group.deviceState === 'offline' && 'is-offline')}
+                            title={`${devName} · ${devStateLabel}`}
+                          >
+                            <span className="chat-device-ic" aria-hidden><DevIcon size={13} strokeWidth={1.7} /></span>
+                            <span className="chat-wa-device-name">{devName}</span>
+                            <span className={cx('chat-device-status', `is-${group.deviceState}`)} data-device-state={group.deviceState}>
+                              <Dot state={group.deviceState} />
+                              <span className="chat-device-state-label">{devStateLabel}</span>
+                            </span>
+                          </div>
+                          {group.agents.map((item) => {
+                            const isSel = selectedAgentId === item.agent.id
+                            const handleOpen = () => {
+                              if (item.status === 'needs_login') {
+                                if (onLoginAgent) onLoginAgent(item.agent)
+                                else onPickAgent(item.agent)
+                              } else if (onPickWorkAgent) {
+                                onPickWorkAgent(item.agent)
+                              } else {
+                                onPickAgent(item.agent)
+                              }
+                            }
+                            const statusAria = item.status === 'needs_login'
+                              ? t('status.agent.needsLogin')
+                              : item.status === 'offline'
+                                ? t('status.device.offline')
+                                : ''
+                            const newSessionLabel = t('chat.workAgents.newSession', { name: item.displayName })
+                            return (
+                              <div
+                                key={item.agent.id}
+                                className={cx('chat-wa-row', isSel && 'is-sel', item.status === 'offline' && 'is-offline')}
+                                data-work-agent={item.agent.id}
+                                data-work-agent-status={item.status}
+                              >
+                                <button
+                                  type="button"
+                                  className={cx('chat-agent-row is-nested chat-wa-row-main', isSel && 'is-sel', item.status === 'offline' && 'is-offline')}
+                                  aria-current={isSel ? 'true' : undefined}
+                                  aria-label={[item.agent.name, statusAria].filter(Boolean).join(' · ')}
+                                  title={[item.agent.role, statusAria || devStateLabel].filter(Boolean).join(' · ')}
+                                  onClick={handleOpen}
+                                >
+                                  <span className={cx('chat-wa-dot', `is-${item.status}`)} aria-hidden />
+                                  <AgentIcon agent={item.agent} />
+                                  <span className="chat-agent-copy">
+                                    <span>{item.displayName}</span>
+                                  </span>
+                                </button>
+                                {item.status === 'needs_login' ? (
+                                  <button
+                                    type="button"
+                                    className="chat-wa-quick is-login"
+                                    data-work-agent-action="login"
+                                    onClick={() => (onLoginAgent ? onLoginAgent(item.agent) : onPickAgent(item.agent))}
+                                  >
+                                    {t('chat.workAgents.login')}
+                                  </button>
+                                ) : item.status === 'ready' ? (
+                                  <button
+                                    type="button"
+                                    className="chat-wa-quick is-new"
+                                    data-work-agent-action="new"
+                                    aria-label={newSessionLabel}
+                                    title={newSessionLabel}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      if (onDirectWorkAgent) onDirectWorkAgent(item.agent)
+                                      else onPickAgent(item.agent)
+                                    }}
+                                  >
+                                    <Plus size={13} strokeWidth={2} aria-hidden />
+                                  </button>
+                                ) : (
+                                  <span className="chat-wa-offline-tag">{t('status.device.offline')}</span>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )
+                    })
+                  )}
+                  <button
+                    type="button"
+                    className="chat-wa-manage-btn"
+                    data-testid="work-agents-manage-btn"
+                    onClick={() => (onOpenDevices ? onOpenDevices('list') : onAddBot())}
+                  >
+                    {t('chat.workAgents.manage')}
+                  </button>
+                </div>
               )}
-              {deviceGroups.length > 0 && (
-                <div className={cx('chat-device-groups', (botAgents.length > 0 || projectKeepers.length > 0) && 'has-bots')}>
-                  {deviceGroups.map((group) => {
-                    const open = Boolean(expandedDevices[group.key])
-                    const DevIcon = group.device ? platformIcon[group.device.platform] : Laptop
-                    const hasSelected = group.agents.some((a) => a.id === selectedAgentId)
-                    const deviceState = resolveDeviceGroupPresence(group.device, group.agents)
-                    const deviceOffline = deviceState === 'offline'
-                    const deviceStateLabel = t(`status.device.${deviceState}`)
-                    return (
-                      <div key={group.key} className={cx('chat-device-group', open && 'is-open', deviceOffline && 'is-offline')}>
-                        <button
-                          type="button"
-                          className={cx('chat-device-head', !open && hasSelected && 'has-sel')}
-                          aria-expanded={open}
-                          aria-label={`${group.name} · ${deviceStateLabel}`}
-                          onClick={() => setExpandedDevices((prev) => ({ ...prev, [group.key]: !open }))}
-                          title={`${group.name} · ${deviceStateLabel}`}
+            </section>
+          </div>
+        ) : (
+          <section className="chat-session-section" data-testid="chat-projects-pane" aria-label={sectionHeading}>
+            {pinnedSessions.length > 0 && (
+              <section className="chat-pinned-section" aria-label={t('chat.sessions.pinned')}>
+                <div className="chat-list-heading chat-proj-header">
+                  <button type="button" className="chat-section-toggle" aria-expanded={pinnedOpen}
+                    data-collapsed={!pinnedOpen || undefined}
+                    onClick={() => setPinnedOpen((v) => !v)}>
+                    <span className="chat-agent-icon" aria-hidden><Pin size={12.5} strokeWidth={1.65} /></span>
+                    <span className="chat-proj-heading-title">{t('chat.sessions.pinned')}</span>
+                    <span className="chat-section-count">{pinnedSessions.length}</span>
+                  </button>
+                </div>
+                {pinnedOpen && <ul className="chat-sessions-all is-pinned-list">{pinnedSessions.map((session) => renderSessionRow(session, false))}</ul>}
+              </section>
+            )}
+            <section className="chat-all-section" aria-label={sectionHeading}>
+              <div className="chat-list-heading chat-proj-header">
+                <h3 className="chat-proj-heading-title">{sectionHeading}</h3>
+                <div className="chat-proj-header-btns">
+                  <div className="chat-view-wrap" ref={viewMenuRef}>
+                    <IconButton
+                      icon={ListFilter}
+                      size={15}
+                      label={t('chat.list.options')}
+                      aria-expanded={viewMenu}
+                      onClick={() => setViewMenu((v) => !v)}
+                    />
+                    {viewMenu && activePage && (() => {
+                      const menuNode = (
+                        <div
+                          ref={viewMenuPopoverRef}
+                          className="chat-view-menu"
+                          role="dialog"
+                          aria-label={t('chat.list.options')}
+                          style={viewMenuPos ? { top: viewMenuPos.top, left: viewMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
                         >
-                          <span className="chat-device-ic" aria-hidden><DevIcon size={15} strokeWidth={1.7} /></span>
-                          <span className="chat-device-name">{group.name}</span>
-                          <span className={cx('chat-device-status', `is-${deviceState}`)} data-device-state={deviceState}>
-                            <Dot state={deviceState} />
-                            <span className="chat-device-state-label">{deviceStateLabel}</span>
-                          </span>
-                          <ChevronRight size={11} className={cx('chat-device-chev', open && 'is-open')} aria-hidden />
-                        </button>
+                          <div className="chat-view-section">
+                            <div className="chat-view-label">{t('chat.group.title')}</div>
+                            {(['project', 'all', 'agent'] as const).map((mode) => (
+                              <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
+                                className={cx('chat-view-option', groupMode === mode && 'is-on')}
+                                onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
+                                {mode === 'project' ? <Folder size={14} aria-hidden /> : mode === 'all' ? <List size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
+                                <span className="chat-view-option-label">{t('projects.group.' + mode)}</span>
+                                {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="chat-view-sep" />
+                          <div className="chat-view-section">
+                            <div className="chat-view-label">{t('chat.filter.title')}</div>
+                            {(['active', 'all', 'archived'] as const).map((mode) => (
+                              <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
+                                className={cx('chat-view-option', filterMode === mode && 'is-on')}
+                                onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
+                                {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
+                                <span className="chat-view-option-label">{t('projects.filter.' + mode)}</span>
+                                {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                              </button>
+                            ))}
+                          </div>
+                          {onImportExternal && (
+                            <>
+                              <div className="chat-view-sep" />
+                              <div className="chat-view-section">
+                                <button type="button" className="chat-view-option" onClick={() => { setViewMenu(false); onImportExternal() }}>
+                                  <Download size={14} aria-hidden />
+                                  <span className="chat-view-option-label">{t('projects.sidebar.importExternal')}</span>
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )
+                      return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
+                    })()}
+                  </div>
+                  <IconButton
+                    icon={FolderPlus}
+                    size={15}
+                    label={t('projects.sidebar.create')}
+                    onClick={onCreateProject}
+                  />
+                </div>
+              </div>
+
+              {groupMode === 'project' ? (
+                <div className="chat-proj-list">
+                  {projectGroups.map((g) => {
+                    const p = g.project
+                    const open = expandedProjects[p.id] ?? (p.hasBot || g.sessions.some((s) => s.id === selectedId))
+                    const selectedInside = g.sessions.some((s) => s.id === selectedId)
+                    const isDraftTarget = selectedProjectId === p.id
+                    const keeperEntry = keeperByProjectId.get(p.id)
+                    const isKeeperSelected = Boolean(
+                      (p.botSessionId && selectedId === p.botSessionId)
+                      || (keeperEntry?.sessionId && selectedId === keeperEntry.sessionId)
+                      || (keeperEntry?.botAgent && selectedAgentId === keeperEntry.botAgent.id && !selectedInside),
+                    )
+                    const isProjectSelected = selectedInside || isDraftTarget || isKeeperSelected
+                    const hasKeeperAction = Boolean(p.hasBot && (p.botSessionId || p.botAgentId))
+                    const projSlice = sliceProjectSessions(g.sessions, {
+                      hasKeeper: false,
+                      unread,
+                      limit: DESKTOP_PROJECT_VISIBLE_LIMIT,
+                      expanded: Boolean(projectShowAll[p.id]),
+                      selectedSessionId: selectedId,
+                    })
+                    const menuOpen = projMenuFor === p.id
+                    const openKeeper = () => {
+                      if (keeperEntry && onPickProjectKeeper) {
+                        onPickProjectKeeper(keeperEntry, { keepTab: true })
+                        return
+                      }
+                      if (p.botSessionId) {
+                        onPick(p.botSessionId)
+                        return
+                      }
+                      const botAgent = findProjectBotAgent(p, allAgents)
+                      if (botAgent) {
+                        onPickAgent(botAgent)
+                      }
+                    }
+
+                    return (
+                      <div
+                        key={p.id}
+                        className={cx('chat-proj-item', open && 'is-open', projSlice.overflowedByActive && 'is-active-overflow')}
+                        data-project={p.id}
+                      >
+                        {renamingProjId === p.id ? (
+                          <form className="chat-session-rename" onSubmit={(e) => {
+                            e.preventDefault()
+                            const next = projEditText.trim()
+                            if (!next) return
+                            onRenameProject(p, next)
+                            setRenamingProjId(null)
+                          }}>
+                            <input
+                              className="input"
+                              autoFocus
+                              value={projEditText}
+                              aria-label={t('projects.menu.rename')}
+                              onChange={(e) => setProjEditText(e.target.value)}
+                              onKeyDown={(e) => { if (e.key === 'Escape') setRenamingProjId(null) }}
+                              onBlur={() => setRenamingProjId(null)}
+                            />
+                          </form>
+                        ) : (
+                          <div className={cx('chat-proj-row-wrap', isProjectSelected && 'is-active', menuOpen && 'is-menu-open')}>
+                            <button
+                              type="button"
+                              className={cx('chat-proj-row', ((!open && selectedInside) || isDraftTarget || isKeeperSelected) && 'is-sel')}
+                              aria-expanded={open}
+                              title={`${p.name} · ${p.rootPath}`}
+                              onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
+                            >
+                              <span className="chat-proj-ic" aria-hidden>
+                                {open
+                                  ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
+                                  : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
+                              </span>
+                              <span className="chat-proj-name">{p.name}</span>
+                              {!open ? (
+                                <span className="chat-proj-status">
+                                  {g.pendingApprovals > 0 ? (
+                                    <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: g.pendingApprovals })}>
+                                      {g.pendingApprovals}
+                                    </span>
+                                  ) : g.runningCount > 0 ? (
+                                    <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
+                                  ) : g.monitoringCount > 0 ? (
+                                    <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
+                                  ) : (
+                                    <span className="chat-proj-count">{g.totalCount}</span>
+                                  )}
+                                </span>
+                              ) : projSlice.overflowedByActive ? (
+                                <span className="chat-proj-status">
+                                  <span className="chat-proj-active-tag">{t('projects.sidebar.activeCount', { n: projSlice.activeCount })}</span>
+                                </span>
+                              ) : null}
+                            </button>
+                            <div className="chat-proj-actions" role="group" aria-label={p.name}>
+                              {hasKeeperAction && (
+                                <button
+                                  type="button"
+                                  className={cx('chat-session-act chat-proj-keeper-btn', isKeeperSelected && 'is-active')}
+                                  data-action="open-project-keeper"
+                                  aria-label={t('projects.sidebar.askKeeper')}
+                                  aria-pressed={isKeeperSelected}
+                                  title={t('projects.sidebar.askKeeper')}
+                                  onClick={(e) => { e.stopPropagation(); openKeeper() }}
+                                >
+                                  <Bot size={14} aria-hidden />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="chat-session-act"
+                                aria-label={t('projects.menu.newSession')}
+                                title={t('projects.menu.newSession')}
+                                onClick={(e) => { e.stopPropagation(); onNewProjectSession(p) }}
+                              >
+                                <Plus size={14} aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                className="chat-session-act"
+                                aria-label={t('common.more')}
+                                title={t('common.more')}
+                                aria-expanded={menuOpen}
+                                onClick={(e) => { e.stopPropagation(); setProjMenuFor(menuOpen ? null : p.id) }}
+                              >
+                                <MoreHorizontal size={14} aria-hidden />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {menuOpen && (
+                          <div className="chat-proj-menu" role="menu">
+                            {hasKeeperAction && (
+                              <button role="menuitem" onClick={() => { setProjMenuFor(null); openKeeper() }}>
+                                <Bot size={13} aria-hidden />{t('projects.sidebar.askKeeper')}
+                              </button>
+                            )}
+                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onNewProjectSession(p) }}>
+                              <Plus size={13} aria-hidden />{t('projects.menu.newSession')}
+                            </button>
+                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onEditProject(p) }}>
+                              <Settings2 size={13} aria-hidden />{t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot')}
+                            </button>
+                            {p.docPath && (
+                              <button role="menuitem" onClick={() => { setProjMenuFor(null); onOpenProjectDoc(p.docPath!) }}>
+                                <FileText size={13} aria-hidden />{t('projects.menu.openDoc')}
+                              </button>
+                            )}
+                            <button role="menuitem" onClick={() => { setProjMenuFor(null); setRenamingProjId(p.id); setProjEditText(p.name) }}>
+                              {t('projects.menu.rename')}
+                            </button>
+                            <div className="chat-view-sep" />
+                            <button role="menuitem" className="is-danger" onClick={() => { setProjMenuFor(null); onArchiveProject(p) }}>
+                              <Trash2 size={13} aria-hidden />{t('projects.menu.archive')}
+                            </button>
+                          </div>
+                        )}
+
                         {open && (
-                          <div className="chat-device-agents">
-                            {group.agents.map((agent) => renderAgentRow(agent, true, deviceState))}
+                          <div className="chat-proj-children">
+                            <div className="chat-proj-card-divider" aria-hidden />
+                            {(projSlice.visible.length > 0 || projSlice.hiddenCount > 0 || (projectShowAll[p.id] && projSlice.canFold)) && (
+                              <div className={cx('chat-proj-sessions-wrap', projSlice.overflowedByActive && 'is-active-overflow')}>
+                                {projSlice.visible.length > 0 && (
+                                  <ul className="chat-sessions-all">
+                                    {projSlice.visible.map((session) => renderSessionRow(session, true))}
+                                  </ul>
+                                )}
+                                {projSlice.hiddenCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className={cx('chat-proj-more', projSlice.selectedInHidden && 'has-sel')}
+                                    aria-expanded={false}
+                                    onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: true }))}
+                                  >
+                                    <span className="chat-proj-more-ic" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                    <span className="chat-proj-more-label">
+                                      {t(projSlice.overflowedByActive ? 'projects.sidebar.showMoreHistory' : 'projects.sidebar.showMore', { n: projSlice.hiddenCount })}
+                                    </span>
+                                  </button>
+                                )}
+                                {projectShowAll[p.id] && projSlice.canFold && (
+                                  <button
+                                    type="button"
+                                    className="chat-proj-more is-expanded"
+                                    aria-expanded={true}
+                                    onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: false }))}
+                                  >
+                                    <span className="chat-proj-more-ic is-flipped" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
+                                    <span className="chat-proj-more-label">{t('projects.sidebar.showLess')}</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
                     )
                   })}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
 
-        <div className="chat-sidebar-divider" role="separator" />
+                  {projectGroups.length === 0 && pinnedSessions.length === 0 && (
+                    <p className="chat-none">{t('projects.sidebar.emptyProjects')}</p>
+                  )}
 
-        <section className="chat-session-section" aria-label={sectionHeading}>
-          {pinnedSessions.length > 0 && (
-            <section className="chat-pinned-section" aria-label={t('chat.sessions.pinned')}>
-              <div className="chat-list-heading chat-proj-header">
-                <button type="button" className="chat-section-toggle" aria-expanded={sectionsOpen.pinned}
-                  data-collapsed={!sectionsOpen.pinned || undefined}
-                  onClick={() => setSectionsOpen((current) => ({ ...current, pinned: !current.pinned }))}>
-                  <span className="chat-agent-icon" aria-hidden><Pin size={12.5} strokeWidth={1.65} /></span>
-                  <span className="chat-proj-heading-title">{t('chat.sessions.pinned')}</span>
-                  <span className="chat-section-count">{pinnedSessions.length}</span>
-                </button>
-              </div>
-              {sectionsOpen.pinned && <ul className="chat-sessions-all is-pinned-list">{pinnedSessions.map((session) => renderSessionRow(session, false))}</ul>}
-            </section>
-          )}
-          <section className="chat-all-section" aria-label={sectionHeading}>
-            <div className="chat-list-heading chat-proj-header">
-              <h3 className="chat-proj-heading-title">{sectionHeading}</h3>
-              <div className="chat-proj-header-btns">
-                <div className="chat-view-wrap" ref={viewMenuRef}>
-                  <IconButton
-                    icon={ListFilter}
-                    size={15}
-                    label={t('chat.list.options')}
-                    aria-expanded={viewMenu}
-                    onClick={() => setViewMenu((v) => !v)}
-                  />
-                  {viewMenu && activePage && (() => {
-                    const menuNode = (
-                      <div
-                        ref={viewMenuPopoverRef}
-                        className="chat-view-menu"
-                        role="dialog"
-                        aria-label={t('chat.list.options')}
-                        style={viewMenuPos ? { top: viewMenuPos.top, left: viewMenuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
-                      >
-                        <div className="chat-view-section">
-                          <div className="chat-view-label">{t('chat.group.title')}</div>
-                          {(['project', 'all', 'agent'] as const).map((mode) => (
-                            <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
-                              className={cx('chat-view-option', groupMode === mode && 'is-on')}
-                              onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
-                              {mode === 'project' ? <Folder size={14} aria-hidden /> : mode === 'all' ? <List size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
-                              <span className="chat-view-option-label">{t('projects.group.' + mode)}</span>
-                              {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                            </button>
-                          ))}
-                        </div>
-                        <div className="chat-view-sep" />
-                        <div className="chat-view-section">
-                          <div className="chat-view-label">{t('chat.filter.title')}</div>
-                          {(['active', 'all', 'archived'] as const).map((mode) => (
-                            <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
-                              className={cx('chat-view-option', filterMode === mode && 'is-on')}
-                              onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
-                              {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
-                              <span className="chat-view-option-label">{t('projects.filter.' + mode)}</span>
-                              {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                            </button>
-                          ))}
-                        </div>
-                        {onImportExternal && (
-                          <>
-                            <div className="chat-view-sep" />
-                            <div className="chat-view-section">
-                              <button type="button" className="chat-view-option" onClick={() => { setViewMenu(false); onImportExternal() }}>
-                                <Download size={14} aria-hidden />
-                                <span className="chat-view-option-label">{t('projects.sidebar.importExternal')}</span>
-                              </button>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )
-                    return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode
-                  })()}
-                </div>
-                <IconButton
-                  icon={FolderPlus}
-                  size={15}
-                  label={t('projects.sidebar.create')}
-                  onClick={onCreateProject}
-                />
-              </div>
-            </div>
-
-            {groupMode === 'project' ? (
-              <div className="chat-proj-list">
-                {projectGroups.map((g) => {
-                  const p = g.project
-                  const open = expandedProjects[p.id] ?? (p.hasBot || g.sessions.some((s) => s.id === selectedId) || p.botSessionId === selectedId)
-                  const selectedInside = (p.hasBot && p.botSessionId === selectedId) || g.sessions.some((s) => s.id === selectedId)
-                  const botAgent = findProjectBotAgent(p, allAgents)
-                  const hasKeeper = Boolean(p.hasBot && p.botSessionId)
-                  const botSession = hasKeeper ? sessions.find((s) => s.id === p.botSessionId) : undefined
-                  const keeperDisplayState = hasKeeper ? resolveBotDisplayState({ state: botAgent?.state ?? 'idle' }, botSession) : 'idle'
-                  const keeperPending = hasKeeper
-                    ? (botSession?.pendingCount ? botSession.pendingCount : (keeperDisplayState === 'waiting_user' ? 1 : 0))
-                    : 0
-                  const keeperUnread = Boolean(botSession && p.botSessionId !== selectedId && unread[botSession.id])
-                  const keeperActive = hasKeeper && (keeperDisplayState === 'working' || keeperDisplayState === 'waiting_user' || keeperPending > 0 || keeperUnread)
-                  const projSlice = sliceProjectSessions(g.sessions, {
-                    hasKeeper,
-                    keeperActive,
-                    unread,
-                    limit: DESKTOP_PROJECT_VISIBLE_LIMIT,
-                    expanded: Boolean(projectShowAll[p.id]),
-                    selectedSessionId: selectedId,
-                  })
-                  const menuOpen = projMenuFor === p.id
-
-                  return (
-                    <div
-                      key={p.id}
-                      className={cx('chat-proj-item', open && 'is-open', projSlice.overflowedByActive && 'is-active-overflow')}
-                      data-project={p.id}
-                    >
-                      {renamingProjId === p.id ? (
-                        <form className="chat-session-rename" onSubmit={(e) => {
-                          e.preventDefault()
-                          const next = projEditText.trim()
-                          if (!next) return
-                          onRenameProject(p, next)
-                          setRenamingProjId(null)
-                        }}>
-                          <input
-                            className="input"
-                            autoFocus
-                            value={projEditText}
-                            aria-label={t('projects.menu.rename')}
-                            onChange={(e) => setProjEditText(e.target.value)}
-                            onKeyDown={(e) => { if (e.key === 'Escape') setRenamingProjId(null) }}
-                            onBlur={() => setRenamingProjId(null)}
-                          />
-                        </form>
-                      ) : (
-                        <div className="chat-proj-row-wrap">
-                          <button
-                            type="button"
-                            className={cx('chat-proj-row', !open && selectedInside && 'is-sel')}
-                            aria-expanded={open}
-                            title={`${p.name} · ${p.rootPath}`}
-                            onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
-                          >
-                            <span className="chat-proj-ic" aria-hidden>
-                              {open
-                                ? <FolderOpen key="open" size={15} strokeWidth={1.7} className="chat-folder-ic" />
-                                : <Folder key="closed" size={15} strokeWidth={1.7} className="chat-folder-ic" />}
-                            </span>
-                            <span className="chat-proj-name">{p.name}</span>
-                            {!open ? (
-                              <span className="chat-proj-status">
-                                {g.pendingApprovals > 0 ? (
-                                  <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: g.pendingApprovals })}>
-                                    {g.pendingApprovals}
-                                  </span>
-                                ) : g.runningCount > 0 ? (
-                                  <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
-                                ) : g.monitoringCount > 0 ? (
-                                  <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
-                                ) : (
-                                  <span className="chat-proj-count">{g.totalCount}</span>
-                                )}
-                              </span>
-                            ) : (
-                              <span className="chat-proj-status">
-                                {projSlice.overflowedByActive ? (
-                                  <span className="chat-proj-active-tag">{t('projects.sidebar.activeCount', { n: projSlice.activeCount })}</span>
-                                ) : (
-                                  <span className="chat-proj-count">{projSlice.totalItems}</span>
-                                )}
-                              </span>
-                            )}
-                          </button>
-                          <div className="chat-proj-actions" role="group" aria-label={p.name}>
-                            <button
-                              type="button"
-                              className="chat-session-act"
-                              aria-label={t('projects.menu.newSession')}
-                              title={t('projects.menu.newSession')}
-                              onClick={(e) => { e.stopPropagation(); onNewProjectSession(p) }}
-                            >
-                              <Plus size={14} aria-hidden />
-                            </button>
-                            <button
-                              type="button"
-                              className="chat-session-act"
-                              aria-label={t('common.more')}
-                              title={t('common.more')}
-                              aria-expanded={menuOpen}
-                              onClick={(e) => { e.stopPropagation(); setProjMenuFor(menuOpen ? null : p.id) }}
-                            >
-                              <MoreHorizontal size={14} aria-hidden />
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {menuOpen && (
-                        <div className="chat-proj-menu" role="menu">
-                          <button role="menuitem" onClick={() => { setProjMenuFor(null); onNewProjectSession(p) }}>
-                            <Plus size={13} aria-hidden />{t('projects.menu.newSession')}
-                          </button>
-                          <button role="menuitem" onClick={() => { setProjMenuFor(null); onEditProject(p) }}>
-                            <Settings2 size={13} aria-hidden />{t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot')}
-                          </button>
-                          {p.docPath && (
-                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onOpenProjectDoc(p.docPath!) }}>
-                              <FileText size={13} aria-hidden />{t('projects.menu.openDoc')}
-                            </button>
-                          )}
-                          <button role="menuitem" onClick={() => { setProjMenuFor(null); setRenamingProjId(p.id); setProjEditText(p.name) }}>
-                            {t('projects.menu.rename')}
-                          </button>
-                          <div className="chat-view-sep" />
-                          <button role="menuitem" className="is-danger" onClick={() => { setProjMenuFor(null); onArchiveProject(p) }}>
-                            <Trash2 size={13} aria-hidden />{t('projects.menu.archive')}
-                          </button>
-                        </div>
-                      )}
-
-                      {open && (
-                        <div className="chat-proj-children">
-                          <div className="chat-proj-card-divider" aria-hidden />
-                          {hasKeeper && p.botSessionId && (
-                            <button
-                              type="button"
-                              className={cx('chat-session-row chat-proj-keeper-row', p.botSessionId === selectedId && 'is-sel')}
-                              aria-current={p.botSessionId === selectedId ? 'true' : undefined}
-                              onClick={() => onPick(p.botSessionId!)}
-                            >
-                              <span className="chat-proj-keeper-ic" aria-hidden>
-                                <BotAvatar agent={botAgent} size={16} />
-                              </span>
-                              <span className={cx('chat-proj-keeper-label', keeperUnread && 'is-unread')}>{t('projects.sidebar.keeper')}</span>
-                              {keeperPending > 0 ? (
-                                <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: keeperPending })}>{keeperPending}</span>
-                              ) : keeperDisplayState === 'working' ? (
-                                <span className="chat-proj-keeper-status is-working">
-                                  <Dot state="working" />
-                                  <span>{t('status.agent.working')}</span>
-                                </span>
-                              ) : keeperUnread ? (
-                                <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
-                              ) : (
-                                <span className="chat-proj-keeper-pin">{t('projects.sidebar.pinnedTag')}</span>
-                              )}
-                            </button>
-                          )}
-                          {(projSlice.visible.length > 0 || projSlice.hiddenCount > 0 || (projectShowAll[p.id] && projSlice.canFold)) && (
-                            <div className={cx('chat-proj-sessions-wrap', projSlice.overflowedByActive && 'is-active-overflow')}>
-                              {projSlice.visible.length > 0 && (
-                                <ul className="chat-sessions-all">
-                                  {projSlice.visible.map((session) => renderSessionRow(session, true))}
-                                </ul>
-                              )}
-                              {projSlice.hiddenCount > 0 && (
-                                <button
-                                  type="button"
-                                  className={cx('chat-proj-more', projSlice.selectedInHidden && 'has-sel')}
-                                  aria-expanded={false}
-                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: true }))}
-                                >
-                                  <span className="chat-proj-more-ic" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
-                                  <span className="chat-proj-more-label">
-                                    {t(projSlice.overflowedByActive ? 'projects.sidebar.showMoreHistory' : 'projects.sidebar.showMore', { n: projSlice.hiddenCount })}
-                                  </span>
-                                </button>
-                              )}
-                              {projectShowAll[p.id] && projSlice.canFold && (
-                                <button
-                                  type="button"
-                                  className="chat-proj-more is-expanded"
-                                  aria-expanded={true}
-                                  onClick={() => setProjectShowAll((cur) => ({ ...cur, [p.id]: false }))}
-                                >
-                                  <span className="chat-proj-more-ic is-flipped" aria-hidden><ChevronDown size={13} strokeWidth={1.8} /></span>
-                                  <span className="chat-proj-more-label">{t('projects.sidebar.showLess')}</span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-
-                {unassignedSessions.length > 0 && (() => {
-                  const otherOpen = sectionsOpen.other
-                  const otherSelectedInside = unassignedSessions.some((s) => s.id === selectedId)
-                  let otherPending = 0
-                  let otherRunning = 0
-                  let otherMonitoring = 0
-                  for (const s of unassignedSessions) {
-                    if (s.workingMode === 'monitoring') otherMonitoring++
-                    else if (s.state === 'running') otherRunning++
-                    const p = s.pendingCount ?? 0
-                    if (s.state === 'waiting_user' || p > 0) otherPending += p > 0 ? p : 1
-                  }
-                  return (
-                    <div className="chat-proj-other">
+                  <div className="chat-proj-other" data-section="temp-sessions" data-temp-open={tempSessionsOpen ? 'true' : 'false'}>
+                    <div className="chat-proj-other-bar">
                       <button
                         type="button"
-                        className={cx('chat-proj-other-head', !otherOpen && otherSelectedInside && 'is-sel')}
-                        aria-expanded={otherOpen}
-                        data-collapsed={!otherOpen || undefined}
-                        onClick={() => setSectionsOpen((current) => ({ ...current, other: !current.other }))}
+                        className={cx('chat-proj-other-head', !tempSessionsOpen && otherSelectedInside && 'is-sel')}
+                        data-testid="temp-sessions-toggle"
+                        aria-expanded={tempSessionsOpen}
+                        data-collapsed={!tempSessionsOpen || undefined}
+                        onClick={() => setTempSessionsOpen((open) => !open)}
                       >
-                        <span className="chat-proj-other-ic" aria-hidden><ChevronRight size={14} className={cx('chat-proj-other-chev', otherOpen && 'is-open')} /></span>
-                        <span className="chat-proj-other-title">{t('projects.sidebar.otherSessions')}</span>
+                        <span className="chat-proj-other-ic" aria-hidden><ChevronRight size={14} className={cx('chat-proj-other-chev', tempSessionsOpen && 'is-open')} /></span>
+                        <span className="chat-proj-other-title">{t('projects.sidebar.tempSessions')}</span>
                         <span className="chat-proj-status">
-                          {!otherOpen && otherPending > 0 ? (
+                          {!tempSessionsOpen && otherPending > 0 ? (
                             <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: otherPending })}>
                               {otherPending}
                             </span>
-                          ) : !otherOpen && otherRunning > 0 ? (
+                          ) : !tempSessionsOpen && otherRunning > 0 ? (
                             <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
-                          ) : !otherOpen && otherMonitoring > 0 ? (
+                          ) : !tempSessionsOpen && otherMonitoring > 0 ? (
                             <span className="orca-monitoring-dot" role="status" aria-label={t('chat.s.monitoring')} />
-                          ) : (
+                          ) : unassignedSessions.length > 0 ? (
                             <span className="chat-proj-count">{unassignedSessions.length}</span>
-                          )}
+                          ) : null}
                         </span>
                       </button>
-                      {otherOpen && (
+                      <button
+                        type="button"
+                        className="chat-proj-direct-btn"
+                        data-testid="projects-direct-btn"
+                        onClick={() => (onQuickDirectSession ? onQuickDirectSession() : onOpenDevices?.('list'))}
+                      >
+                        {t('projects.sidebar.directNew')}
+                      </button>
+                    </div>
+                    {tempSessionsOpen && (
+                      unassignedSessions.length > 0 ? (
                         <ul className="chat-sessions-all">
                           {unassignedSessions.map((session) => renderSessionRow(session, false))}
                         </ul>
-                      )}
-                    </div>
-                  )
-                })()}
-
-                {projectGroups.length === 0 && unassignedSessions.length === 0 && pinnedSessions.length === 0 && (
-                  <p className="chat-none">{t('chat.list.none')}</p>
-                )}
-              </div>
-            ) : (
-              <ul className="chat-sessions-all">
-                {groups.map((group, index) => (
-                  <Fragment key={group.key}>
-                    {group.label !== '' && <li className={cx('chat-group-title', index > 0 && group.deviceKey && group.deviceKey !== groups[index - 1]?.deviceKey && 'is-device-start')} role="presentation">
-                      <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
-                        data-collapsed={collapsedGroups[group.key] === true || undefined}
-                        onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
-                        {group.agent ? <AgentIcon agent={group.agent} /> : (
-                          <span className="chat-agent-icon" aria-hidden>
-                            {collapsedGroups[group.key] !== true
-                              ? <FolderOpen key="open" size={14} strokeWidth={1.65} className="chat-folder-ic" />
-                              : <Folder key="closed" size={14} strokeWidth={1.65} className="chat-folder-ic" />}
-                          </span>
-                        )}
-                        <span className="chat-group-label">{group.label}</span>
-                        {group.deviceName ? (
-                          <span className="chat-group-device" title={`${group.deviceName}${group.deviceState ? ` · ${t(`status.device.${group.deviceState}`)}` : ''}`}>
-                            {group.deviceState && <Dot state={group.deviceState} />}
-                            <span className="chat-group-device-name">{group.deviceName}</span>
-                          </span>
-                        ) : <span className="chat-group-count">{group.items.length}</span>}
-                      </button>
-                    </li>}
-                    {(collapsedGroups[group.key] !== true || group.label === '') && group.items.map((session) => renderSessionRow(session, group.label !== ''))}
-                  </Fragment>
-                ))}
-                {allCount === 0 && pinnedSessions.length === 0 && <li className="chat-none">{t('chat.list.none')}</li>}
-              </ul>
-            )}
+                      ) : (
+                        <p className="chat-none">{t('projects.sidebar.emptyTemp')}</p>
+                      )
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <ul className="chat-sessions-all">
+                  {groups.map((group, index) => (
+                    <Fragment key={group.key}>
+                      {group.label !== '' && <li className={cx('chat-group-title', index > 0 && group.deviceKey && group.deviceKey !== groups[index - 1]?.deviceKey && 'is-device-start')} role="presentation">
+                        <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
+                          data-collapsed={collapsedGroups[group.key] === true || undefined}
+                          onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
+                          {group.agent ? <AgentIcon agent={group.agent} /> : (
+                            <span className="chat-agent-icon" aria-hidden>
+                              {collapsedGroups[group.key] !== true
+                                ? <FolderOpen key="open" size={14} strokeWidth={1.65} className="chat-folder-ic" />
+                                : <Folder key="closed" size={14} strokeWidth={1.65} className="chat-folder-ic" />}
+                            </span>
+                          )}
+                          <span className="chat-group-label">{group.label}</span>
+                          {group.deviceName ? (
+                            <span className="chat-group-device" title={`${group.deviceName}${group.deviceState ? ` · ${t(`status.device.${group.deviceState}`)}` : ''}`}>
+                              {group.deviceState && <Dot state={group.deviceState} />}
+                              <span className="chat-group-device-name">{group.deviceName}</span>
+                            </span>
+                          ) : <span className="chat-group-count">{group.items.length}</span>}
+                        </button>
+                      </li>}
+                      {(collapsedGroups[group.key] !== true || group.label === '') && group.items.map((session) => renderSessionRow(session, group.label !== ''))}
+                    </Fragment>
+                  ))}
+                  {allCount === 0 && pinnedSessions.length === 0 && <li className="chat-none">{t('chat.list.none')}</li>}
+                </ul>
+              )}
+            </section>
           </section>
-        </section>
+        )}
+
+        {/* When collapsing from the Projects tab, smoothly cross-fade in the All-Bots icon column so every Bot icon stays accessible. */}
+        {activeTab === 'projects' && (dockMode || dockMorphing) && (
+          <div className="chat-bots-pane is-dock-overlay" data-testid="chat-dock-bots-overlay">
+            {superAgent && (
+              <section className="chat-bots-section" data-section="super-agent" aria-label={t('chat.bots.section.chief')}>
+                <div className="chat-agent-list">
+                  {renderBotRow(superAgent, true)}
+                </div>
+              </section>
+            )}
+            {superAgent && (projectKeepers.length > 0 || customBots.length > 0) && (
+              <div className="chat-bots-divider" role="separator" aria-hidden />
+            )}
+            {projectKeepers.length > 0 && (
+              <section className="chat-bots-section" data-section="project-keepers" aria-label={t('projects.sidebar.keepersGroup')}>
+                <div className="chat-keeper-list" role="list" aria-label={t('projects.sidebar.keepersGroup')}>
+                  {projectKeepers.map((entry) => renderProjectKeeperRow(entry))}
+                </div>
+              </section>
+            )}
+            {customBots.length > 0 && (
+              <section className="chat-bots-section" data-section="custom-bots" aria-label={t('chat.bots.section.custom')}>
+                <div className="chat-agent-list">
+                  {customBots.map((agent) => renderBotRow(agent, false))}
+                </div>
+              </section>
+            )}
+          </div>
+        )}
       </div>
+
+      {(serverDock || dockEnabled) && (
+        <div className="chat-sidebar-footer" data-testid="chat-sidebar-footer">
+          {serverDock && (
+            <div ref={expandedFooterRef} className="chat-sidebar-footer-expanded" aria-hidden={dockMode || undefined}>
+              {serverDock}
+            </div>
+          )}
+          {dockEnabled && (
+            <div className="chat-dock-utils" data-testid="chat-dock-utils" aria-hidden={!dockMode || undefined}>
+              <button
+                type="button"
+                className={cx('chat-dock-util-btn is-add', dockPopover?.kind === 'create' && 'is-open')}
+                data-testid="chat-dock-create-btn"
+                aria-label={t('chat.bots.createMenu')}
+                aria-haspopup="menu"
+                aria-expanded={dockPopover?.kind === 'create'}
+                tabIndex={dockMode ? 0 : -1}
+                data-dock-tip-title={t('chat.bots.createMenu')}
+                onClick={(e) => openDockPopover('create', e.currentTarget)}
+              >
+                <Plus size={18} strokeWidth={1.9} aria-hidden />
+              </button>
+
+              <button
+                type="button"
+                className={cx('chat-dock-util-btn is-hub', dockPopover?.kind === 'hub' && 'is-open')}
+                data-testid="chat-dock-hub-btn"
+                aria-label={t('chat.dock.hub')}
+                aria-haspopup="dialog"
+                aria-expanded={dockPopover?.kind === 'hub'}
+                tabIndex={dockMode ? 0 : -1}
+                data-dock-tip-title={t('chat.dock.hub')}
+                data-dock-tip-sub={inboxBadgeCount > 0 ? `${t('nav.inbox')} ${inboxBadgeCount}` : t('chat.workAgents.readyCount', { n: workAgentsModel.readyCount })}
+                onClick={(e) => openDockPopover('hub', e.currentTarget)}
+              >
+                <LayoutGrid size={17} strokeWidth={1.8} aria-hidden />
+                {hubHasAlert && <span className="chat-dock-alert-dot" aria-hidden />}
+              </button>
+
+              {serverDock && (
+                <button
+                  type="button"
+                  className={cx('chat-dock-server-btn', dockServerIsRemote ? 'is-remote' : 'is-local')}
+                  data-testid="chat-dock-server-btn"
+                  aria-label={dockServerTipTitle}
+                  tabIndex={dockMode ? 0 : -1}
+                  data-dock-tip-title={dockServerTipTitle}
+                  data-dock-tip-sub={dockServerTipSub}
+                  onClick={triggerExpandedServerDock}
+                >
+                  {dockServerIsRemote ? (
+                    <span className="chat-dock-server-text">7×24</span>
+                  ) : (
+                    <Laptop size={15} strokeWidth={1.85} aria-hidden />
+                  )}
+                  <span className={cx('chat-dock-server-dot', dockServerIsRemote ? 'is-remote' : 'is-local')} aria-hidden />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {dockPopover && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={dockPopoverRef}
+          className={cx('chat-dock-popover', `is-${dockPopover.kind}`)}
+          data-testid={`chat-dock-popover-${dockPopover.kind}`}
+          role={dockPopover.kind === 'create' ? 'menu' : 'dialog'}
+          aria-label={dockPopover.kind === 'create' ? t('chat.bots.createMenu') : t('chat.dock.hub')}
+          style={{ left: dockPopover.left, bottom: dockPopover.bottom }}
+        >
+          {dockPopover.kind === 'create' ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="chat-create-item"
+                onClick={() => { setDockPopover(null); onCreateProject() }}
+              >
+                <span className="chat-create-ic" aria-hidden><FolderPlus size={14} strokeWidth={1.85} /></span>
+                <span className="chat-create-copy">
+                  <span className="chat-create-title">{t('chat.bots.createProjectTitle')}</span>
+                  <span className="chat-create-sub">{t('chat.bots.createProjectSub')}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="chat-create-item"
+                onClick={() => { setDockPopover(null); onAddBot() }}
+              >
+                <span className="chat-create-ic" aria-hidden><Bot size={14} strokeWidth={1.85} /></span>
+                <span className="chat-create-copy">
+                  <span className="chat-create-title">{t('chat.bots.createBotTitle')}</span>
+                  <span className="chat-create-sub">{t('chat.bots.createBotSub')}</span>
+                </span>
+              </button>
+            </>
+          ) : (
+            <div className="chat-dock-hub-body">
+              <div className="chat-dock-hub-sec">
+                <div className="chat-dock-hub-head">
+                  <span>{t('chat.dock.pages')}</span>
+                  {onExpandDock && (
+                    <button
+                      type="button"
+                      className="chat-dock-hub-link"
+                      data-testid="chat-dock-expand-btn"
+                      onClick={() => { setDockPopover(null); onExpandDock() }}
+                    >
+                      <PanelLeftOpen size={13} strokeWidth={1.8} aria-hidden />
+                      <span>{t('chat.dock.expand')}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="chat-dock-nav-grid">
+                  {dockNavItems.map((item) => {
+                    const Icon = item.icon
+                    const isCurrent = item.id === 'chat'
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={cx('chat-dock-nav-btn', isCurrent && 'is-active')}
+                        data-dock-nav={item.id}
+                        onClick={() => {
+                          setDockPopover(null)
+                          if (!isCurrent) onNavigatePage?.(item.id)
+                        }}
+                      >
+                        <Icon size={14} strokeWidth={1.8} aria-hidden />
+                        <span className="chat-dock-nav-label">{item.label}</span>
+                        {item.badge && <span className="chat-dock-nav-badge">{item.badge > 99 ? '99+' : item.badge}</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="chat-dock-hub-sep" role="separator" aria-hidden />
+
+              <button
+                type="button"
+                className="chat-dock-hub-row"
+                data-testid="chat-dock-projects-btn"
+                onClick={() => {
+                  setDockPopover(null)
+                  selectTab('projects')
+                  onExpandDock?.()
+                }}
+              >
+                <span className="chat-dock-hub-row-lead">
+                  <Folder size={14} strokeWidth={1.8} aria-hidden />
+                  <span>{t('chat.dock.projectsView')}</span>
+                </span>
+                {projectsTabBadge.activeCount > 0 && (
+                  <span className={cx('chat-tab-badge', projectsTabBadge.waitingCount > 0 && 'is-waiting')}>
+                    {projectsTabBadge.activeCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="chat-dock-hub-row"
+                data-testid="chat-dock-work-agents-btn"
+                onClick={() => {
+                  setDockPopover(null)
+                  if (onOpenDevices) onOpenDevices('list')
+                  else onAddBot()
+                }}
+              >
+                <span className="chat-dock-hub-row-lead">
+                  <Terminal size={14} strokeWidth={1.8} aria-hidden />
+                  <span>{t('chat.workAgents.title')}</span>
+                  {workAgentsModel.hasNeedsLogin && <span className="chat-wa-warn-dot" aria-hidden />}
+                </span>
+                <span className="chat-wa-pill">{t('chat.workAgents.readyCount', { n: workAgentsModel.readyCount })}</span>
+              </button>
+            </div>
+          )}
+        </div>,
+        document.body,
+      )}
+
+      {dockTip && dockMode && !dockPopover && typeof document !== 'undefined' && createPortal(
+        <div
+          className="chat-dock-tooltip"
+          role="tooltip"
+          style={{ left: dockTip.left, top: dockTip.top }}
+        >
+          <span className="chat-dock-tooltip-title">{dockTip.title}</span>
+          {dockTip.sub && <span className="chat-dock-tooltip-sub">{dockTip.sub}</span>}
+        </div>,
+        document.body,
+      )}
     </nav>
   )
 })
@@ -2743,31 +3783,256 @@ const viewPref = () => parseSidebarViewPref(localStorage.getItem('aa.chat-list-v
 const clampWidth = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 const defaultInspectorWidth = (): number => (typeof window === 'undefined' ? 380 : Math.round(Math.min(400, Math.max(360, window.innerWidth * 0.3))))
 
-/** Session list + right inspector widths: drag with pointer capture, paint through CSS vars (one rAF), persist on release. */
-function usePaneWidths() {
+function applyDockMorphCss(paneW: number, enabled: boolean) {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  if (!enabled) {
+    root.style.setProperty('--chat-list-w', paneW + 'px')
+    root.style.removeProperty('--chat-rail-w')
+    root.style.removeProperty('--chat-rail-ratio')
+    root.style.removeProperty('--chat-dock-p')
+    root.style.removeProperty('--chat-dock-ease')
+    root.style.removeProperty('--chat-dock-text-o')
+    root.style.removeProperty('--chat-dock-head-h')
+    root.style.removeProperty('--chat-dock-head-o')
+    root.style.removeProperty('--chat-dock-dot-o')
+    root.style.removeProperty('--chat-dock-exp-foot-o')
+    root.style.removeProperty('--chat-dock-compact-foot-o')
+    root.style.removeProperty('--chat-dock-add-t')
+    root.style.removeProperty('--chat-dock-hub-t')
+    root.style.removeProperty('--chat-dock-server-t')
+    delete root.dataset.chatDock
+    return
+  }
+  const v = computeDockMorphVars(paneW)
+  root.style.setProperty('--chat-list-w', v.listW)
+  root.style.setProperty('--chat-rail-w', v.railW)
+  root.style.setProperty('--chat-rail-ratio', v.railRatio)
+  root.style.setProperty('--chat-dock-p', v.p)
+  root.style.setProperty('--chat-dock-ease', v.ease)
+  root.style.setProperty('--chat-dock-text-o', v.textOpacity)
+  root.style.setProperty('--chat-dock-head-h', v.headerHeight)
+  root.style.setProperty('--chat-dock-head-o', v.headerOpacity)
+  root.style.setProperty('--chat-dock-dot-o', v.dotOpacity)
+  root.style.setProperty('--chat-dock-exp-foot-o', v.expandedFooterOpacity)
+  root.style.setProperty('--chat-dock-compact-foot-o', v.compactFooterOpacity)
+  root.style.setProperty('--chat-dock-add-t', v.dockAddT)
+  root.style.setProperty('--chat-dock-hub-t', v.dockHubT)
+  root.style.setProperty('--chat-dock-server-t', v.dockServerT)
+  root.dataset.chatDock = Number(v.p) > 0.85 ? 'on' : 'off'
+}
+
+/** Session list + right inspector widths: 1:1 pointer-locked drag with continuous single-rail icon-dock morph & spring settle. */
+function usePaneWidths({ desktop, collapsed, onSetCollapsed }: { desktop: boolean; collapsed: boolean; onSetCollapsed: (next: boolean) => void }) {
   const [listW, setListW] = useState<number>(() => {
-    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 224 } catch { return 224 }
+    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 268 } catch { return 268 }
   })
   const [inspectorW, setInspectorW] = useState<number>(() => {
     try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.inspectorW === 'number' ? clampWidth(v.inspectorW, 300, 640) : defaultInspectorWidth() } catch { return defaultInspectorWidth() }
   })
+  const [isDocked, setIsDocked] = useState<boolean>(() => desktop && collapsed)
+  const [isMorphing, setIsMorphing] = useState<boolean>(() => desktop && collapsed)
+
   const widths = useRef({ list: listW, inspector: inspectorW })
+  const livePaneWRef = useRef<number>(desktop && collapsed ? CHAT_DOCK_W : listW)
+  const draggingRef = useRef(false)
+  const desktopRef = useRef(desktop)
+  const collapsedRef = useRef(collapsed)
+  const lastHandledCollapsedRef = useRef(collapsed)
+  const onSetCollapsedRef = useRef(onSetCollapsed)
+  desktopRef.current = desktop
+  collapsedRef.current = collapsed
+  onSetCollapsedRef.current = onSetCollapsed
+
+  const springRef = useRef<{ raf: number; target: number; vel: number; lastTs: number } | null>(null)
+
+  const stopSpring = useCallback(() => {
+    if (springRef.current) {
+      cancelAnimationFrame(springRef.current.raf)
+      springRef.current = null
+    }
+  }, [])
+
+  const paintLivePaneW = useCallback((w: number) => {
+    livePaneWRef.current = w
+    applyDockMorphCss(w, desktopRef.current)
+    const p = desktopRef.current ? morphProgressForWidth(w) : 0
+    const nextMorphing = p > 0.01
+    const nextDocked = p > 0.5
+    setIsMorphing((prev) => (prev === nextMorphing ? prev : nextMorphing))
+    setIsDocked((prev) => (prev === nextDocked ? prev : nextDocked))
+  }, [])
+
+  const animatePaneTo = useCallback((targetW: number, initialVel = 0) => {
+    stopSpring()
+    const clampedTarget = clampWidth(targetW, CHAT_DOCK_W, CHAT_EXPANDED_MAX_W)
+    const reduceMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduceMotion || !desktopRef.current) {
+      paintLivePaneW(clampedTarget)
+      return
+    }
+    const stateObj = { raf: 0, target: clampedTarget, vel: initialVel, lastTs: performance.now() }
+    const tick = (now: number) => {
+      const dt = (now - stateObj.lastTs) / 1000
+      stateObj.lastTs = now
+      const next = stepSpring(livePaneWRef.current, stateObj.vel, stateObj.target, dt)
+      stateObj.vel = next.vel
+      paintLivePaneW(next.pos)
+      if (next.settled) {
+        springRef.current = null
+      } else {
+        stateObj.raf = requestAnimationFrame(tick)
+      }
+    }
+    springRef.current = stateObj
+    stateObj.raf = requestAnimationFrame(tick)
+  }, [paintLivePaneW, stopSpring])
+
   useEffect(() => { widths.current = { list: listW, inspector: inspectorW } }, [listW, inspectorW])
+
   useEffect(() => {
-    document.documentElement.style.setProperty('--chat-list-w', listW + 'px')
     document.documentElement.style.setProperty('--cx-inspector-w', inspectorW + 'px')
-  }, [listW, inspectorW])
+  }, [inspectorW])
+
+  // Initial & breakpoint sync (reset dock CSS cleanly if leaving desktop breakpoint)
+  useEffect(() => {
+    stopSpring()
+    const nextW = desktop && collapsedRef.current ? CHAT_DOCK_W : widths.current.list
+    paintLivePaneW(nextW)
+    return () => {
+      stopSpring()
+    }
+  }, [desktop, paintLivePaneW, stopSpring])
+
+  // React to external sidebar toggle button (`strip-sidebar-toggle`) with the same silky spring
+  useEffect(() => {
+    if (!desktop) { lastHandledCollapsedRef.current = collapsed; return }
+    if (lastHandledCollapsedRef.current === collapsed) return
+    lastHandledCollapsedRef.current = collapsed
+    if (draggingRef.current) return
+    const target = collapsed ? CHAT_DOCK_W : Math.max(220, widths.current.list)
+    animatePaneTo(target, 0)
+  }, [desktop, collapsed, animatePaneTo])
+
   useEffect(() => {
     try { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ listW, inspectorW })) } catch { /* storage blocked: the width still applies this session */ }
   }, [listW, inspectorW])
-  const startDrag = useCallback((side: 'list' | 'inspector') => (e: React.PointerEvent<HTMLDivElement>) => {
+
+  const expandDock = useCallback(() => {
+    if (!desktopRef.current) return
+    lastHandledCollapsedRef.current = false
+    onSetCollapsedRef.current(false)
+    animatePaneTo(Math.max(220, widths.current.list), 0)
+  }, [animatePaneTo])
+
+  const collapseDock = useCallback(() => {
+    if (!desktopRef.current) return
+    if (livePaneWRef.current >= CHAT_EXPANDED_MIN_W) {
+      widths.current.list = Math.round(livePaneWRef.current)
+      setListW(widths.current.list)
+    }
+    lastHandledCollapsedRef.current = true
+    onSetCollapsedRef.current(true)
+    animatePaneTo(CHAT_DOCK_W, 0)
+  }, [animatePaneTo])
+
+  const toggleDock = useCallback(() => {
+    const targetIsCollapsed = springRef.current ? springRef.current.target <= CHAT_DOCK_W + 2 : morphProgressForWidth(livePaneWRef.current) > 0.5
+    if (targetIsCollapsed) expandDock()
+    else collapseDock()
+  }, [collapseDock, expandDock])
+
+  const startListDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    stopSpring()
+    const handle = e.currentTarget
+    const appLeft = handle.closest('.app')?.getBoundingClientRect().left ?? 0
+    const startTotalX = desktopRef.current ? mergedTotalXFor(livePaneWRef.current) : livePaneWRef.current
+    const grabOffset = e.clientX - (appLeft + startTotalX)
+    let nextW = livePaneWRef.current
+    let prevW = nextW
+    let prevTs = performance.now()
+    let velW = 0
+    let frame = 0
+
+    draggingRef.current = true
+    handle.setPointerCapture?.(e.pointerId)
+    handle.classList.add('is-dragging')
+    document.body.classList.add('is-pane-resizing')
+
+    const apply = () => {
+      frame = 0
+      paintLivePaneW(nextW)
+    }
+    const move = (ev: PointerEvent) => {
+      const now = performance.now()
+      const dt = Math.max(0.004, (now - prevTs) / 1000)
+      if (desktopRef.current) {
+        const rawTotal = ev.clientX - appLeft - grabOffset
+        nextW = paneWidthForMergedTotalX(rawTotal)
+      } else {
+        const rawW = ev.clientX - appLeft - grabOffset
+        nextW = clampWidth(rawW, CHAT_EXPANDED_MIN_W, CHAT_EXPANDED_MAX_W)
+      }
+      const instVel = (nextW - prevW) / dt
+      velW = velW * 0.65 + instVel * 0.35
+      prevW = nextW
+      prevTs = now
+      if (nextW >= CHAT_MORPH_START_W) {
+        widths.current.list = Math.round(clampWidth(nextW, CHAT_EXPANDED_MIN_W, CHAT_EXPANDED_MAX_W))
+      }
+      if (frame === 0) frame = requestAnimationFrame(apply)
+    }
+    const end = () => {
+      if (frame !== 0) { cancelAnimationFrame(frame); apply() }
+      draggingRef.current = false
+      handle.classList.remove('is-dragging')
+      document.body.classList.remove('is-pane-resizing')
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+
+      if (!desktopRef.current) {
+        const clamped = Math.round(clampWidth(nextW, CHAT_EXPANDED_MIN_W, CHAT_EXPANDED_MAX_W))
+        widths.current.list = clamped
+        setListW(clamped)
+        return
+      }
+
+      if (nextW > CHAT_DOCK_W && nextW < CHAT_MORPH_START_W) {
+        const { targetW, collapsed: nextCollapsed } = settleTargetWidth(nextW, velW, widths.current.list)
+        lastHandledCollapsedRef.current = nextCollapsed
+        onSetCollapsedRef.current(nextCollapsed)
+        if (!nextCollapsed) {
+          widths.current.list = Math.round(targetW)
+          setListW(widths.current.list)
+        }
+        animatePaneTo(targetW, clampWidth(velW, -900, 900))
+      } else if (nextW <= CHAT_DOCK_W + 0.5) {
+        paintLivePaneW(CHAT_DOCK_W)
+        lastHandledCollapsedRef.current = true
+        onSetCollapsedRef.current(true)
+      } else {
+        const clamped = Math.round(clampWidth(nextW, CHAT_EXPANDED_MIN_W, CHAT_EXPANDED_MAX_W))
+        widths.current.list = clamped
+        setListW(clamped)
+        paintLivePaneW(clamped)
+        lastHandledCollapsedRef.current = false
+        onSetCollapsedRef.current(false)
+      }
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+  }, [animatePaneTo, paintLivePaneW, stopSpring])
+
+  const startInspectorDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     e.preventDefault()
     const handle = e.currentTarget
     const startX = e.clientX
-    const base = side === 'list' ? widths.current.list : widths.current.inspector
-    const min = side === 'list' ? 200 : 300
-    const max = side === 'list' ? 420 : 640
+    const base = widths.current.inspector
     let next = base
     let frame = 0
     handle.setPointerCapture?.(e.pointerId)
@@ -2775,13 +4040,11 @@ function usePaneWidths() {
     document.body.classList.add('is-pane-resizing')
     const apply = () => {
       frame = 0
-      document.documentElement.style.setProperty(side === 'list' ? '--chat-list-w' : '--cx-inspector-w', next + 'px')
-      if (side === 'list') widths.current.list = next
-      else widths.current.inspector = next
+      document.documentElement.style.setProperty('--cx-inspector-w', next + 'px')
+      widths.current.inspector = next
     }
     const move = (ev: PointerEvent) => {
-      const delta = side === 'list' ? ev.clientX - startX : startX - ev.clientX
-      next = clampWidth(base + delta, min, max)
+      next = clampWidth(base + (startX - ev.clientX), 300, 640)
       if (frame === 0) frame = requestAnimationFrame(apply)
     }
     const end = () => {
@@ -2791,20 +4054,26 @@ function usePaneWidths() {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', end)
       window.removeEventListener('pointercancel', end)
-      setListW(widths.current.list)
       setInspectorW(widths.current.inspector)
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
   }, [])
-  return { listW, inspectorW, startListDrag: startDrag('list'), startInspectorDrag: startDrag('inspector') }
+
+  return { listW, inspectorW, isDocked, isMorphing, startListDrag, startInspectorDrag, expandDock, collapseDock, toggleDock }
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
-  session: Session; agent: Agent; allAgents: Agent[]; sessions: Session[]; projects: ProjectView[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
-  onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
+function Conversation({ session, agent, allAgents, allDevices, sessions, projects, projectBotIds, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onOpenWorkSession, onOpenProjectSessions, onBackToProjectBot, onOpenDevicesModal, onCreateProject, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, onPhoneFilesChange, phoneOpenFilesSeq = 0, phoneOpenOptionsSeq = 0, go }: {
+  session: Session; agent: Agent; allAgents: Agent[]; allDevices?: readonly Device[]; sessions: Session[]; projects: ProjectView[]; projectBotIds: ReadonlySet<string>; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
+  onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenProjectSessions?: (project: ProjectView) => void
+  onBackToProjectBot?: (project: ProjectView) => void
+  onOpenDevicesModal?: (tab: 'list' | 'add') => void
+  onCreateProject?: () => void
+  /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
   onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
   /** Drag handle for the right inspector width (kept on the desktop panes). */
@@ -2822,8 +4091,10 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
   /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
-  const { toast, online, devices } = useStore()
+  const { toast, online, devices: storeDevices, inbox: demoInbox, handledIds: demoHandledIds, tasks: demoTasks } = useStore()
+  const devices = allDevices ?? storeDevices
   const hub = useHub()
+  const demoOn = useDemoMode()
   const hk = hub ? hubKey(hub) : ''
   const agentDeviceOffline = agent.state === 'offline' || (!!agent.deviceId && devices.find((d) => d.id === agent.deviceId)?.state === 'offline')
   const deviceOnline = online && !agentDeviceOffline
@@ -2836,6 +4107,14 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     [botProject, projects, session.projectId],
   )
   const isAnywhereSession = agent.kind === 'super'
+  const activeProjectId = botProject?.id ?? ownerProject?.id
+  const botProjectSessionsCount = useMemo(
+    () => (botProject
+      ? sessions.filter((s) => s.projectId === botProject.id && s.state !== 'archived' && s.id !== botProject.botSessionId && !projectBotIds.has(s.agentId)).length
+      : 0),
+    [botProject, sessions, projectBotIds],
+  )
+  const extractionInbox = useExtractionInbox()
   const projectTranscriptEnv = useMemo(
     () => ({ projects, sessions, agents: allAgents, devices, botProject, ownerProject, isAnywhereSession, go }),
     [projects, sessions, allAgents, devices, botProject, ownerProject, isAnywhereSession, go],
@@ -3355,6 +4634,64 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     }
   }
 
+  const pendingAcceptances = useMemo(
+    () => (liveOn
+      ? selectSessionAcceptances(extractionInbox.data.acceptances, {
+          sessionId: sid,
+          projectId: activeProjectId,
+          isSuper: isAnywhereSession,
+        })
+      : []),
+    [liveOn, extractionInbox.data.acceptances, sid, activeProjectId, isAnywhereSession],
+  )
+  const demoPendingAcceptancesCount = useMemo(() => {
+    if (liveOn || !demoOn) return 0
+    const handled = new Set(demoHandledIds)
+    const open = demoInbox.filter((item) => !handled.has(item.id))
+    if (isAnywhereSession) return open.length
+    const linkedProposalId = session.taskId
+      ? demoTasks.find((tk) => tk.id === session.taskId)?.proposalId
+      : undefined
+    return open.filter((item) => item.agentId === session.agentId || (linkedProposalId && item.id === linkedProposalId)).length
+  }, [liveOn, demoOn, demoInbox, demoHandledIds, isAnywhereSession, session.taskId, session.agentId, demoTasks])
+  const pendingAcceptancesCount = liveOn ? pendingAcceptances.length : demoPendingAcceptancesCount
+  const isBotConversation = isBotAgent || isProjectBotAgent(agent, projectBotIds)
+  const isDesktopBotMinimal = !phone && isBotConversation
+  const botMcpWireId = botProject?.botAgentId || mcpWireAgentId(agent)
+  const botMcpEligible = isBotConversation && isMcpEligibleBot({ id: botMcpWireId, kind: agent.kind, name: agent.name })
+  const botPlusMenu = useMemo(
+    () => (isBotConversation
+      ? {
+          agentId: botMcpWireId,
+          agentName: agent.name,
+          mcpEnabled: liveOn && botMcpEligible,
+          onOpenMcpSettings: () => go('settings', 'mcp'),
+        }
+      : undefined),
+    [isBotConversation, botMcpWireId, agent.name, liveOn, botMcpEligible, go],
+  )
+  const handleChiefStarterPrompt = useCallback((promptText: string) => {
+    runs.setDraft(sid, { text: promptText, attachments: [] })
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('.chat-conv textarea.chat-input')
+      el?.focus()
+      if (el) {
+        try { el.setSelectionRange(el.value.length, el.value.length) } catch { /* ignore */ }
+      }
+    }, 40)
+  }, [runs, sid])
+  const starterPromptsEl = !phone && isAnywhereSession ? (
+    <ChiefStarterPrompts
+      agents={allAgents}
+      devices={devices}
+      projectBotIds={projectBotIds}
+      hasProjects={projects.length > 0}
+      onPrefillPrompt={handleChiefStarterPrompt}
+      onCreateProject={() => onCreateProject?.()}
+      onOpenDevicesModal={(tab) => onOpenDevicesModal?.(tab)}
+    />
+  ) : null
+
   const composer = (
       <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
         // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
@@ -3377,11 +4714,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         allowNew={!isBotAgent}
         hidePhoneOptions={phone && isBotAgent}
         openOptionsSeq={phoneOpenOptionsSeq}
+        botMinimal={isDesktopBotMinimal}
+        botPlusMenu={botPlusMenu}
         footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
           disabled={workspaceDisabled} disabledReason={workspaceReason}
           lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
           // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
-          onChange={(cwd) => onCwd(cwd)} /> : (liveOn && isBotAgent && isMcpEligibleBot({ id: mcpWireAgentId(agent), kind: agent.kind, name: agent.name }) ? <ChatMcpAppsTrigger agentId={mcpWireAgentId(agent)} agentName={agent.name} go={go} /> : undefined)}
+          onChange={(cwd) => onCwd(cwd)} /> : undefined}
         attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
@@ -3425,9 +4764,71 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const modalActiveFile = !hasFileSidebar && modalFileOpen && inspector.activePath
     ? inspector.files.find((f) => openFileKey(f) === inspector.activePath)
     : undefined
+  const acceptanceCtx = useMemo(
+    () => ({
+      sessionId: sid,
+      projectId: activeProjectId,
+      isSuper: isAnywhereSession,
+      onOpenWorkSession,
+    }),
+    [sid, activeProjectId, isAnywhereSession, onOpenWorkSession],
+  )
+  const botInfoCtx = useMemo(
+    () => ({
+      agent,
+      isChief: isAnywhereSession,
+      project: botProject,
+      projectSessionsCount: botProjectSessionsCount,
+      pendingAcceptancesCount,
+      onOpenAcceptance: () => inspector.openAcceptance(),
+      onOpenProjectSessions,
+      onNewProjectSession,
+      onOpenProjectSettings,
+    }),
+    [agent, isAnywhereSession, botProject, botProjectSessionsCount, pendingAcceptancesCount, inspector.openAcceptance, onOpenProjectSessions, onNewProjectSession, onOpenProjectSettings],
+  )
+  const showDesktopBotPill = !phone && (isBotAgent || Boolean(botProject))
+  const [narrowBotInfoOpen, setNarrowBotInfoOpen] = useState(false)
+  useEffect(() => {
+    setNarrowBotInfoOpen(false)
+  }, [sid])
+  const infoDrawerActive = inspector.wide
+    ? (inspector.visible && inspector.tab === 'info')
+    : narrowBotInfoOpen
+  const handleToggleBotInfo = () => {
+    if (inspector.wide) {
+      if (inspector.toggleInfo) inspector.toggleInfo()
+      else inspector.togglePanel()
+    } else {
+      setNarrowBotInfoOpen((open) => !open)
+    }
+  }
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
     <>
+    {showDesktopBotPill && (
+      <WindowBarContent slot="title">
+        <button
+          type="button"
+          className={cx('chat-float-pill', infoDrawerActive && 'is-open')}
+          data-testid="chat-bot-float-pill"
+          aria-expanded={infoDrawerActive}
+          aria-label={`${agent.name} · ${t('wb.tabs.info')}`}
+          title={`${agent.name} · ${t('wb.tabs.info')}`}
+          onClick={handleToggleBotInfo}
+        >
+          <span className={cx('chat-float-pill-avatar', isAnywhereSession && 'is-chief')} aria-hidden>
+            {isAnywhereSession
+              ? <BrandIcon brand="anywhere" variant="mono" size={13} />
+              : <BotAvatar agent={agent} size={15} />}
+          </span>
+          <span className="chat-float-pill-name">{agent.name}</span>
+          {pendingAcceptancesCount > 0 && (
+            <span className="chat-float-pill-dot" aria-label={t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount })} />
+          )}
+        </button>
+      </WindowBarContent>
+    )}
     <WindowBarContent slot="tools">
       {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
     </WindowBarContent>
@@ -3447,7 +4848,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
           <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />
         </div>
       )}
-      {!phone && (botProject || ownerProject) && (
+      {!phone && !botProject && ownerProject && (
         <ProjectContextBar
           botProject={botProject}
           ownerProject={ownerProject}
@@ -3457,6 +4858,11 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
           go={go}
           onNewProjectSession={onNewProjectSession}
           onOpenProjectSettings={onOpenProjectSettings}
+          pendingAcceptancesCount={pendingAcceptancesCount}
+          onOpenAcceptance={() => inspector.openAcceptance()}
+          projectSessionsCount={botProjectSessionsCount}
+          onOpenProjectSessions={onOpenProjectSessions}
+          onBackToProjectBot={onBackToProjectBot}
         />
       )}
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
@@ -3468,6 +4874,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         onOpenDiff={inspector.openDiff}
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
+        onOpenWorkSession={onOpenWorkSession}
+        onOpenAcceptance={inspector.openAcceptance}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
         loading={(liveOn ? ls.loading : loading) ? (
           <div className="chat-msgs cx-load-skel" role="status" aria-label={t('common.loading')} data-testid="chat-loading-skeleton">
@@ -3500,7 +4908,12 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
-          {folded ? composer : null}
+          {folded ? (
+            <>
+              {starterPromptsEl}
+              {composer}
+            </>
+          ) : null}
         </div>
       ) : (
         <div className="chat-bottom-dock">
@@ -3513,6 +4926,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
             onEdit={editQueuedItem}
             onRemove={removeQueuedItem}
             onSteer={steerQueuedItem} />
+          {starterPromptsEl}
           {composer}
         </div>
       )}
@@ -3525,6 +4939,13 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
             <Button variant="primary" type="submit" disabled={!renameText.trim()}>{t('chat.rename.save')}</Button>
           </div>
         </form>
+      </Overlay>
+      <Overlay
+        open={showDesktopBotPill && !inspector.wide && narrowBotInfoOpen}
+        onClose={() => setNarrowBotInfoOpen(false)}
+        title={agent.name}
+      >
+        <BotInfoTab ctx={botInfoCtx} go={go} />
       </Overlay>
       <Overlay
         open={modalActiveFile !== undefined}
@@ -3550,6 +4971,9 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         deviceId={botProject ? (botProject.deviceId || agent.deviceId || undefined) : (agent.deviceId ?? undefined)}
         cwd={effectiveCwd}
         events={events ?? []}
+        acceptanceCtx={acceptanceCtx}
+        botInfoCtx={showDesktopBotPill ? botInfoCtx : undefined}
+        pendingAcceptancesCount={pendingAcceptancesCount}
         go={go}
       />
     )}

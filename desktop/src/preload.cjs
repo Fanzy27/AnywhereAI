@@ -9,7 +9,7 @@ const sub = (channel, cb) => {
 }
 
 const MAC = process.platform === 'darwin'
-const STRIP_H = 34 // must match main.cjs / shell.css --strip-h
+const STRIP_H = 38 // must match main.cjs / shell.css --strip-h
 // Cache fullscreen state in renderer memory to avoid synchronous IPC on every React render.
 let cachedFullscreen = null
 let inFlightDeepLink = null

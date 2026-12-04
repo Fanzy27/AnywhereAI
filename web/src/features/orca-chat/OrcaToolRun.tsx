@@ -25,6 +25,7 @@ import { cx } from '../../ui'
 import { isQuestionTool, questionToolDetails } from '../chat/questionPresentation'
 import { buildTurnDiffRollup, cachedToolDiffStats, isToolCallFailed, summarizeWorkRunOutcome } from '../chat/engine/toolEngine'
 import { TurnDiffRollup } from '../chat/TurnDiffRollup'
+import { extractAcceptanceRef, extractDispatchedSessionRef } from '../chat/wikilinks'
 import { Rich } from './OrcaRichText'
 import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } from './projectReceipts'
 
@@ -37,6 +38,8 @@ export interface SidebarLinks {
   onOpenDiff?: (path?: string) => void
   onOpenTerminal?: () => void
   onOpenUrl?: (url: string) => void
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
 }
 
 export type ProcNode = Extract<TNode, { k: 'thought' | 'tool' | 'plan' | 'agent' }>
@@ -78,7 +81,9 @@ function sameLinks(a: SidebarLinks, b: SidebarLinks): boolean {
     a.onOpenSubagent === b.onOpenSubagent &&
     a.onOpenDiff === b.onOpenDiff &&
     a.onOpenTerminal === b.onOpenTerminal &&
-    a.onOpenUrl === b.onOpenUrl
+    a.onOpenUrl === b.onOpenUrl &&
+    a.onOpenWorkSession === b.onOpenWorkSession &&
+    a.onOpenAcceptance === b.onOpenAcceptance
   )
 }
 
@@ -346,10 +351,20 @@ export const ToolRow = memo(function ToolRow({
   onOpenDiff,
   onOpenTerminal,
   onOpenUrl,
+  onOpenWorkSession,
+  onOpenAcceptance,
 }: { n: ToolNode } & SidebarLinks) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const sem = useMemo(() => toolSemantic(n), [n.name, n.input, n.kind, n.locations, n.server])
+  const dispatchedRef = useMemo(
+    () => extractDispatchedSessionRef(n.rawTool || n.name, n.input, n.output),
+    [n.rawTool, n.name, n.input, n.output],
+  )
+  const acceptanceRef = useMemo(
+    () => extractAcceptanceRef(n.rawTool || n.name, n.input, n.output),
+    [n.rawTool, n.name, n.input, n.output],
+  )
   const Icon = isQuestionTool(n.name)
     ? CircleHelp
     : sem.category === 'todo' || sem.category === 'plan'
@@ -470,6 +485,30 @@ export const ToolRow = memo(function ToolRow({
               <span className="cx-del">−{totals.removed}</span>
             </span>
           ))}
+          {dispatchedRef && onOpenWorkSession && (
+            <button
+              type="button"
+              className="orca-inline-pill is-session"
+              data-testid="transcript-open-work-session"
+              data-session-id={dispatchedRef.sessionId}
+              title={dispatchedRef.title || dispatchedRef.agentName || dispatchedRef.sessionId}
+              onClick={(e) => { e.stopPropagation(); onOpenWorkSession(dispatchedRef.sessionId) }}
+            >
+              <span>{t('wb.tx.openWorkSession')}</span>
+            </button>
+          )}
+          {acceptanceRef && onOpenAcceptance && (
+            <button
+              type="button"
+              className="orca-inline-pill is-acceptance"
+              data-testid="transcript-open-acceptance"
+              data-acceptance-id={acceptanceRef.acceptanceId}
+              title={acceptanceRef.title || acceptanceRef.acceptanceId}
+              onClick={(e) => { e.stopPropagation(); onOpenAcceptance(acceptanceRef.acceptanceId) }}
+            >
+              <span>{t('wb.tx.acceptInline')}</span>
+            </button>
+          )}
           {sub !== undefined && firstSubId && onOpenSubagent && (
             <button
               type="button"
@@ -792,6 +831,24 @@ export const ToolGroup = memo(function ToolGroup({
     return { added: rollup.totalAdded, removed: rollup.totalRemoved, firstPath: rollup.files[0]?.path }
   }, [toolNodes])
 
+  const groupDispatchedRef = useMemo(() => {
+    for (let i = toolNodes.length - 1; i >= 0; i--) {
+      const tn = toolNodes[i]!
+      const ref = extractDispatchedSessionRef(tn.rawTool || tn.name, tn.input, tn.output)
+      if (ref) return ref
+    }
+    return null
+  }, [toolNodes])
+
+  const groupAcceptanceRef = useMemo(() => {
+    for (let i = toolNodes.length - 1; i >= 0; i--) {
+      const tn = toolNodes[i]!
+      const ref = extractAcceptanceRef(tn.rawTool || tn.name, tn.input, tn.output)
+      if (ref) return ref
+    }
+    return null
+  }, [toolNodes])
+
   // Elapsed wall time of this work run once completed.
   const elapsedSec = useMemo(() => {
     let start = Infinity
@@ -893,6 +950,28 @@ export const ToolGroup = memo(function ToolGroup({
               </span>
             )}
             {!active && elapsedSec > 0 && <span className="orca-dur-pill">{elapsedSec}s</span>}
+            {groupDispatchedRef && links.onOpenWorkSession && (
+              <button
+                type="button"
+                className="orca-inline-pill is-session"
+                data-testid="transcript-open-work-session"
+                data-session-id={groupDispatchedRef.sessionId}
+                onClick={(e) => { e.stopPropagation(); links.onOpenWorkSession!(groupDispatchedRef.sessionId) }}
+              >
+                <span>{t('wb.tx.openWorkSession')}</span>
+              </button>
+            )}
+            {groupAcceptanceRef && links.onOpenAcceptance && (
+              <button
+                type="button"
+                className="orca-inline-pill is-acceptance"
+                data-testid="transcript-open-acceptance"
+                data-acceptance-id={groupAcceptanceRef.acceptanceId}
+                onClick={(e) => { e.stopPropagation(); links.onOpenAcceptance!(groupAcceptanceRef.acceptanceId) }}
+              >
+                <span>{t('wb.tx.acceptInline')}</span>
+              </button>
+            )}
             {aggDiff && (links.onOpenDiff ? (
               <button
                 type="button"
@@ -926,19 +1005,39 @@ export const ToolGroup = memo(function ToolGroup({
   )
 }, (a, b) => a.live === b.live && sameNodeArray(a.nodes, b.nodes) && sameLinks(a, b))
 
+/** Concise single-line live headline for a Bot bubble's collapsed working drawer header. */
+export function botStepHeadline(node: ProcNode, t: ReturnType<typeof useT>): string {
+  if (node.k === 'thought') return t('chat.thinking')
+  if (node.k === 'plan') return t('cx.bot.turn.planning')
+  if (node.k === 'agent') return node.name || t('cx.tool.subagent.spawnRunning')
+  const verb = isQuestionTool(node.name) ? t('cx.question.title') : toolTitle(node, t)
+  const rawTarget = toolPreviewTarget(node)?.trim()
+  if (rawTarget && rawTarget !== verb) {
+    const clean = rawTarget.replace(/\s+/g, ' ')
+    const short = clean.length > 42 ? clean.slice(0, 41) + '…' : clean
+    return `${verb} · ${short}`
+  }
+  return verb
+}
+
 export const ProcessGroup = memo(function ProcessGroup({
   nodes,
   live,
+  flatBotTimeline = false,
   onOpenFile,
   onOpenSubagent,
   onOpenDiff,
   onOpenTerminal,
   onOpenUrl,
+  onOpenWorkSession,
+  onOpenAcceptance,
 }: {
   nodes: ProcNode[]
   live: boolean
+  /** Bot-only drawer mode: render steps directly as a clean vertical timeline (avoids double-folding inside the already-collapsed Bot drawer). */
+  flatBotTimeline?: boolean
 } & SidebarLinks) {
-  const links: SidebarLinks = { onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl }
+  const links: SidebarLinks = { onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, onOpenWorkSession, onOpenAcceptance }
   const projectEnv = useContext(ProjectTranscriptContext)
   const isBotProj = Boolean(projectEnv?.botProject)
   const isAnywhere = Boolean(projectEnv?.isAnywhereSession)
@@ -978,12 +1077,13 @@ export const ProcessGroup = memo(function ProcessGroup({
         }
       }
       // Collapse consecutive work steps (tools + intermediate thoughts/plans) into ONE work run when at least 1 tool is present.
+      // In Bot drawer timeline mode (`flatBotTimeline`), render each step directly so expanding the bubble drawer shows steps in 1 click.
       if (isWorkStep(n)) {
         let j = i
         const span: WorkStepNode[] = []
         while (j < nodes.length && isWorkStep(nodes[j]!)) span.push(nodes[j++]! as WorkStepNode)
         const hasTool = span.some((x) => x.k === 'tool')
-        if (span.length > 1 && hasTool) {
+        if (!flatBotTimeline && span.length > 1 && hasTool) {
           out.push(span)
         } else {
           for (const item of span) out.push([item])
@@ -995,12 +1095,12 @@ export const ProcessGroup = memo(function ProcessGroup({
       i++
     }
     return out
-  }, [nodes, receiptById])
+  }, [nodes, receiptById, flatBotTimeline])
 
   const onlyReceipts = nodes.length > 0 && nodes.every((n) => n.k === 'tool' && receiptById.has(n.id))
 
   return (
-    <div className={cx('cx-group', onlyReceipts && 'is-receipts-only')}>
+    <div className={cx('cx-group', onlyReceipts && 'is-receipts-only', flatBotTimeline && 'is-bot-timeline')}>
       {grouped.map((g, idx) =>
         !Array.isArray(g) ? (
           <Fragment key={g.workflow[0]!.id || `wf-${idx}`}>
@@ -1014,7 +1114,17 @@ export const ProcessGroup = memo(function ProcessGroup({
           const rowKey = n.id || `node-${idx}`
           if (n.k === 'tool') {
             const receipt = receiptById.get(n.id)
-            if (receipt) return <ProjectReceiptRow key={rowKey} n={n} parsed={receipt} />
+            if (receipt) {
+              return (
+                <ProjectReceiptRow
+                  key={rowKey}
+                  n={n}
+                  parsed={receipt}
+                  onOpenWorkSession={onOpenWorkSession}
+                  onOpenAcceptance={onOpenAcceptance}
+                />
+              )
+            }
             return <ToolRow key={rowKey} n={n} {...links} />
           }
           return n.k === 'thought' ? <ThoughtRow key={rowKey} n={n} />
@@ -1025,4 +1135,4 @@ export const ProcessGroup = memo(function ProcessGroup({
       <TurnDiffRollup nodes={nodes} onOpenFile={onOpenFile} onOpenDiff={onOpenDiff} />
     </div>
   )
-}, (a, b) => a.live === b.live && sameLinks(a, b) && sameNodeArray(a.nodes, b.nodes))
+}, (a, b) => a.live === b.live && a.flatBotTimeline === b.flatBotTimeline && sameLinks(a, b) && sameNodeArray(a.nodes, b.nodes))

@@ -16,6 +16,7 @@ export interface BridgeConfig {
   mcpServerName: string
   boardPath: string
   vaultOverviewPath: string
+  botMemoryPath: string
   eventsPath: string
   projectBotsPath: string
   /** Target filter passed to `/api/v1/chief/wakes/next` (`'*'` claims Chief + Project Bot wakes). */
@@ -24,6 +25,8 @@ export interface BridgeConfig {
   boardMaxChars: number
   /** Max characters of the per-turn Vault overview snapshot. */
   vaultOverviewMaxChars: number
+  /** Max characters of the per-turn long-term memory snapshot (global + per-bot). */
+  botMemoryMaxChars: number
   /** Hard timeout of one board fetch; the turn never waits longer. */
   boardTimeoutMs: number
   /** Wake-up events arriving within this window are merged into one message (SSE transport only). */
@@ -37,6 +40,8 @@ export interface BridgeConfig {
   injectBoard: boolean
   /** Inject the current Vault overview snapshot on step 1 when it changes (default on). */
   injectVault: boolean
+  /** Inject global + per-bot long-term memory on step 1 when changed or after compaction (default on). */
+  injectMemory: boolean
   /** Inject the user's local time at the first step of every Chief turn (default on). */
   injectTime: boolean
   /** Operator fallback for the user's time zone (`AA_USER_TIMEZONE`); the Core proactivity setting wins. */
@@ -58,11 +63,13 @@ export const DEFAULTS = {
   mcpServerName: 'anywhere',
   boardPath: '/api/v1/chief/board',
   vaultOverviewPath: '/api/v1/chief/vault-overview',
+  botMemoryPath: '/api/v1/chief/bot-memory',
   eventsPath: '/api/v1/chief/events',
   projectBotsPath: '/api/v1/chief/project-bots',
   wakeTargetAgentId: '*',
   boardMaxChars: 2500,
   vaultOverviewMaxChars: 2400,
+  botMemoryMaxChars: 2400,
   boardTimeoutMs: 1500,
   wakeBatchMs: 400,
   wakeTransport: 'queue' as const,
@@ -103,11 +110,13 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     mcpServerName: input.mcpServerName ?? DEFAULTS.mcpServerName,
     boardPath: input.boardPath ?? DEFAULTS.boardPath,
     vaultOverviewPath: input.vaultOverviewPath ?? DEFAULTS.vaultOverviewPath,
+    botMemoryPath: input.botMemoryPath ?? DEFAULTS.botMemoryPath,
     eventsPath: input.eventsPath ?? DEFAULTS.eventsPath,
     projectBotsPath: input.projectBotsPath ?? DEFAULTS.projectBotsPath,
     wakeTargetAgentId: input.wakeTargetAgentId !== undefined ? input.wakeTargetAgentId : DEFAULTS.wakeTargetAgentId,
     boardMaxChars: positive('boardMaxChars', input.boardMaxChars, DEFAULTS.boardMaxChars),
     vaultOverviewMaxChars: positive('vaultOverviewMaxChars', input.vaultOverviewMaxChars, DEFAULTS.vaultOverviewMaxChars),
+    botMemoryMaxChars: positive('botMemoryMaxChars', input.botMemoryMaxChars, DEFAULTS.botMemoryMaxChars),
     boardTimeoutMs: positive('boardTimeoutMs', input.boardTimeoutMs, DEFAULTS.boardTimeoutMs),
     wakeBatchMs: positive('wakeBatchMs', input.wakeBatchMs, DEFAULTS.wakeBatchMs),
     wakeTransport: input.wakeTransport ?? (env.ANYWHERE_WAKE_TRANSPORT === 'sse' ? 'sse' : DEFAULTS.wakeTransport),
@@ -115,6 +124,7 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     sseBackoffMaxMs: positive('sseBackoffMaxMs', input.sseBackoffMaxMs, DEFAULTS.sseBackoffMaxMs),
     injectBoard: input.injectBoard ?? true,
     injectVault: input.injectVault ?? true,
+    injectMemory: input.injectMemory ?? true,
     injectTime: input.injectTime ?? true,
     userTimezone: input.userTimezone ?? (env.AA_USER_TIMEZONE?.trim() || undefined),
     wakeOnEvents: input.wakeOnEvents ?? true,

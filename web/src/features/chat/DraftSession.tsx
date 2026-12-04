@@ -1,21 +1,21 @@
 /**
  * Unsaved "new session" composer page (`#/chat/new~<agent>`).
  *
- * Clicking `+` opens this page instead of creating a row: nothing exists on the hub yet, the device is not asked to open an
- * engine session, and the left list stays untouched. The page can still choose the workspace (device-local), permission,
- * model/effort. The session is created only when the first message is sent — then we create it with those choices, deliver
- * the message, and the page hands the new session back to the chat page. While this page is shown, `+` does nothing
- * (the shared window bar focuses this draft instead of creating another; switching agents opens that agent's own draft).
+ * Plan A (Editorial Minimal): centered top Agent + Device capsule (with interactive agent switcher
+ * when multiple execution agents are available), clean heading without system chatter, and an
+ * unlocked workspace picker whose chosen directory automatically attributes the created session to
+ * the real matching project (or temp/direct sessions when outside any project).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Copy, Folder, KeyRound, RefreshCw, Send, Terminal } from 'lucide-react'
-import type { Agent, ProjectView } from '../../data/types'
+import { Check, ChevronDown, Copy, KeyRound, RefreshCw, Terminal } from 'lucide-react'
+import type { Agent, Device, ProjectView } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { isPathWithinRoot, pickDeepestProject } from '../../lib/api/projects'
 import { errText } from '../live/errors'
 import { patchAgentPreferences, recheckAgentAuth, type AgentPreferencePatch } from '../live/useLive'
 import { useAgentCatalog, wireCatalogAgentId } from '../../lib/api/catalog'
@@ -30,7 +30,7 @@ import { deriveDraftPermissionTier, resolveInitialDraftConfig } from './agentCon
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import { buildLoginTerminalCommand } from './terminalHandoff'
 import { defaultPrefs, type Draft } from './useChatRuns'
-import { Button, Dot, cx, platformIcon } from '../../ui'
+import { BrandIcon, Button, Dot, brandOfAgent, cx, platformIcon } from '../../ui'
 import { isBot } from './botUi'
 import './chat-draft.css'
 import './chat-ext.css'
@@ -38,8 +38,24 @@ import './chat-ext.css'
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
 export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string }
 
+/** Unsent draft state handed across an in-place agent switch on the draft page. */
+export interface DraftAgentSwitchCarry {
+  text: string
+  attachments: UserAttachment[]
+  cwd?: string
+  matchedProjectId?: string
+}
+
+function presenceOf(agent: Agent, device: Device | undefined, online: boolean): 'online' | 'intermittent' | 'offline' {
+  if (!online || device?.state === 'offline' || agent.state === 'offline') return 'offline'
+  if (device?.state === 'intermittent') return 'intermittent'
+  return 'online'
+}
+
 export function DraftSession({
   agent,
+  availableAgents,
+  projects,
   lockedProject,
   initialText,
   initialAttachments,
@@ -50,12 +66,18 @@ export function DraftSession({
   initialPlanMode,
   initialModeId,
   onStart,
+  onSelectAgent,
+  onTargetProjectChange,
   onAgentsChanged,
 }: {
   agent: Agent
-  /** When launched from a Project (`+` or Project Context Bar), lock device & root path to this project. */
+  /** Selectable execution agents surfaced in the top Agent switcher capsule. */
+  availableAgents?: readonly Agent[]
+  /** Active projects used to populate unlocked workspace choices and auto-attribute the created session by `cwd`. */
+  projects?: readonly ProjectView[]
+  /** Initial seed project when opened from a project's `+` button (pre-fills `cwd` & defaults without locking workspace). */
   lockedProject?: ProjectView
-  /** A first message whose session failed to open: handed back so it is not lost. */
+  /** A first message whose session failed to open or carried across agent switch. */
   initialText?: string
   initialAttachments?: UserAttachment[]
   initialCwd?: string
@@ -66,6 +88,10 @@ export function DraftSession({
   initialModeId?: string
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
   onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => void
+  /** Switch to another execution agent while preserving unsent text, attachments, and same-device working directory. */
+  onSelectAgent?: (nextAgent: Agent, carry: DraftAgentSwitchCarry) => void
+  /** Notifies the chat page whenever the chosen working directory resolves to a different real project (or none). */
+  onTargetProjectChange?: (projectId: string | null) => void
   /** Optional callback invoked when an agent's login state recovers after recheck / terminal sign-in. */
   onAgentsChanged?: () => void
 }) {
@@ -76,8 +102,33 @@ export function DraftSession({
   const deviceOnline = online && device?.state !== 'offline' && agent.state !== 'offline'
   const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
   const engine = useMemo(() => permissionEngineOf(agent), [agent])
+
+  const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
+  const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
+
+  const deviceProjects = useMemo(
+    () => (projects ?? []).filter((p) => p.status !== 'archived' && (!agent.deviceId || p.deviceId === agent.deviceId)),
+    [projects, agent.deviceId],
+  )
+  // Resolve the real project matching the user's chosen working directory (never forced to the seed project if changed).
+  const matchedProject = useMemo(() => {
+    if (cwd && !cwd.startsWith('~')) {
+      const fromList = pickDeepestProject(deviceProjects, cwd)
+      if (fromList) return fromList
+      if (deviceProjects.length === 0 && lockedProject && isPathWithinRoot(cwd, lockedProject.rootPath)) {
+        return lockedProject
+      }
+      return undefined
+    }
+    return cwd === undefined ? lockedProject : undefined
+  }, [cwd, deviceProjects, lockedProject])
+
+  useEffect(() => {
+    onTargetProjectChange?.(matchedProject?.id ?? null)
+  }, [matchedProject?.id, onTargetProjectChange])
+
   const matchesProjectDefaultAgent = Boolean(
-    lockedProject && (!lockedProject.defaultAgentId || wireCatalogAgentId(agent.id) === lockedProject.defaultAgentId),
+    matchedProject && (!matchedProject.defaultAgentId || wireCatalogAgentId(agent.id) === matchedProject.defaultAgentId),
   )
   const initialResolved = useMemo(
     () =>
@@ -94,8 +145,6 @@ export function DraftSession({
       }),
     [agent, lockedProject, initialPermissionMode, initialModeId, initialPlanMode, initialModel, initialEffort],
   )
-  const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
-  const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
   const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialResolved.permissionMode)
   const [model, setModel] = useState<string | undefined>(initialResolved.model)
   const [effort, setEffort] = useState<string | undefined>(initialResolved.effort)
@@ -126,10 +175,10 @@ export function DraftSession({
   const persistPref = (patch: AgentPreferencePatch) => {
     if (!liveOn || !agent.deviceId) return
     const filtered: AgentPreferencePatch = {}
-    if (patch.permissionMode !== undefined && !lockedProject) filtered.permissionMode = patch.permissionMode
-    if (patch.modeId !== undefined && !lockedProject) filtered.modeId = patch.modeId
-    if (patch.model !== undefined && !(matchesProjectDefaultAgent && lockedProject?.defaultModel)) filtered.model = patch.model
-    if (patch.effort !== undefined && !(matchesProjectDefaultAgent && lockedProject?.defaultEffort)) filtered.effort = patch.effort
+    if (patch.permissionMode !== undefined && !matchedProject) filtered.permissionMode = patch.permissionMode
+    if (patch.modeId !== undefined && !matchedProject) filtered.modeId = patch.modeId
+    if (patch.model !== undefined && !(matchesProjectDefaultAgent && matchedProject?.defaultModel)) filtered.model = patch.model
+    if (patch.effort !== undefined && !(matchesProjectDefaultAgent && matchedProject?.defaultEffort)) filtered.effort = patch.effort
     if (Object.keys(filtered).length === 0) return
     void patchAgentPreferences(agent.id, agent.deviceId, filtered).catch(() => { /* best-effort: POST /sessions also persists on send */ })
   }
@@ -140,6 +189,7 @@ export function DraftSession({
   )
 
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
+  const agentBrand = brandOfAgent(agent)
   const DevIcon = device ? platformIcon[device.platform] : undefined
   const presence = device?.state === 'offline' || agent.state === 'offline'
     ? 'offline'
@@ -176,6 +226,77 @@ export function DraftSession({
   )
   const includeDocsSkills = agent.kind === 'super' || agent.kind === 'server-bot'
   const prefs = useMemo(() => ({ ...defaultPrefs(mode !== 'read'), permission: mode, plan: planMode, ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}) }), [mode, planMode, model, effort])
+
+  // Switchable execution agents grouped cleanly by device (current device first).
+  const switchableAgents = useMemo(() => {
+    if (!availableAgents || availableAgents.length === 0) return [agent]
+    const seen = new Set<string>()
+    const list: Agent[] = []
+    for (const candidate of availableAgents) {
+      if (seen.has(candidate.id)) continue
+      seen.add(candidate.id)
+      list.push(candidate)
+    }
+    if (!seen.has(agent.id)) list.unshift(agent)
+    return list
+  }, [availableAgents, agent])
+
+  const groupedAgents = useMemo(() => {
+    const groups: Array<{ deviceId: string; device?: Device; deviceName: string; agents: Agent[] }> = []
+    const byKey = new Map<string, { deviceId: string; device?: Device; deviceName: string; agents: Agent[] }>()
+    for (const candidate of switchableAgents) {
+      const key = candidate.deviceId ?? '__local__'
+      let group = byKey.get(key)
+      if (!group) {
+        const d = candidate.deviceId ? devices.find((x) => x.id === candidate.deviceId) : undefined
+        group = {
+          deviceId: key,
+          device: d,
+          deviceName: d?.name ?? candidate.deviceName ?? '',
+          agents: [],
+        }
+        byKey.set(key, group)
+        groups.push(group)
+      }
+      group.agents.push(candidate)
+    }
+    // Keep the currently selected agent's device group at the top.
+    if (agent.deviceId) {
+      groups.sort((a, b) => Number(b.deviceId === agent.deviceId) - Number(a.deviceId === agent.deviceId))
+    }
+    return groups
+  }, [switchableAgents, devices, agent.deviceId])
+
+  const canSwitchAgent = Boolean(onSelectAgent && switchableAgents.length > 1)
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false)
+  const agentMenuRootRef = useRef<HTMLDivElement>(null)
+  const agentTriggerRef = useRef<HTMLButtonElement>(null)
+
+  const closeAgentMenu = useCallback((focusTrigger = false) => {
+    setAgentMenuOpen(false)
+    if (focusTrigger) agentTriggerRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (!agentMenuOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (!agentMenuRootRef.current?.contains(e.target as Node)) closeAgentMenu()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [agentMenuOpen, closeAgentMenu])
+
+  const handleChooseAgent = (candidate: Agent) => {
+    closeAgentMenu(true)
+    if (candidate.id === agent.id || !onSelectAgent) return
+    const sameDevice = Boolean(candidate.deviceId && agent.deviceId && candidate.deviceId === agent.deviceId)
+    onSelectAgent(candidate, {
+      text: draft.text,
+      attachments: draft.attachments,
+      ...(sameDevice && cwd ? { cwd } : {}),
+      ...(sameDevice && matchedProject ? { matchedProjectId: matchedProject.id } : {}),
+    })
+  }
 
   const applyDraftMode = (nextModeId: string | undefined, nextPlan: boolean) => {
     dirtyRef.current.permission = true
@@ -221,7 +342,7 @@ export function DraftSession({
     onStart(
       {
         ...(cwd && !cwd.startsWith('~') ? { cwd } : {}),
-        ...(lockedProject ? { projectId: lockedProject.id } : {}),
+        ...(matchedProject ? { projectId: matchedProject.id } : {}),
         permissionMode: mode,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -285,22 +406,129 @@ export function DraftSession({
     ...(offlineReason ? [offlineReason] : []),
   ]
 
+  const pillContent = (
+    <>
+      <span className="chat-draft-pill-brand" aria-hidden>
+        {agentBrand ? <BrandIcon brand={agentBrand} variant="color" size={16} /> : <Terminal size={14} />}
+      </span>
+      <span className="chat-draft-pill-agent">{agent.name}</span>
+      {(device || agent.deviceName) && (
+        <>
+          <span className="chat-draft-pill-sep" aria-hidden />
+          <span className={cx('chat-draft-pill-device', presence === 'offline' && 'is-offline')} title={draftDeviceTitle}>
+            <Dot state={presence} />
+            {DevIcon && <DevIcon size={12} aria-hidden />}
+            <span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span>
+            <span className="chat-draft-device-state">· {presenceLabel}</span>
+          </span>
+        </>
+      )}
+      {canSwitchAgent && <ChevronDown size={12} strokeWidth={1.9} className={cx('chat-draft-pill-chev', agentMenuOpen && 'is-open')} aria-hidden />}
+    </>
+  )
+
   return (
     <section className="chat-draft" aria-label={t('chat.draft.label', { name: agent.name })}>
       <div className="chat-draft-body">
         <div className="chat-draft-hero">
-          <span className={cx('chat-draft-icon')} aria-hidden><Send size={18} /></span>
+          <div className={cx('chat-draft-agent-wrap', agentMenuOpen && 'is-open')} ref={agentMenuRootRef}>
+            {canSwitchAgent ? (
+              <button
+                ref={agentTriggerRef}
+                type="button"
+                className={cx('chat-draft-agent-pill is-interactive', agentMenuOpen && 'is-open', presence === 'offline' && 'is-offline')}
+                aria-expanded={agentMenuOpen}
+                aria-haspopup="menu"
+                aria-label={`${t('chat.draft.switchAgent')} · ${agent.name}`}
+                title={t('chat.draft.switchAgent')}
+                data-testid="draft-agent-switcher"
+                onClick={() => setAgentMenuOpen((o) => !o)}
+              >
+                {pillContent}
+              </button>
+            ) : (
+              <div className={cx('chat-draft-agent-pill', presence === 'offline' && 'is-offline')} data-testid="draft-agent-pill">
+                {pillContent}
+              </div>
+            )}
+            {canSwitchAgent && agentMenuOpen && (
+              <div
+                className="chat-draft-agent-menu"
+                role="menu"
+                aria-label={t('chat.draft.selectAgent')}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') { e.preventDefault(); closeAgentMenu(true); return }
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    const items = [...(agentMenuRootRef.current?.querySelectorAll<HTMLButtonElement>('[data-draft-agent-row]') ?? [])]
+                    if (!items.length) return
+                    const at = items.indexOf(document.activeElement as HTMLButtonElement)
+                    items[(at + (e.key === 'ArrowDown' ? 1 : items.length - 1) + items.length) % items.length]?.focus()
+                  }
+                }}
+              >
+                {groupedAgents.map((group, gi) => {
+                  const GroupDevIcon = group.device ? platformIcon[group.device.platform] : undefined
+                  const groupPresence = group.device?.state === 'offline'
+                    ? 'offline'
+                    : group.device?.state === 'intermittent'
+                      ? 'intermittent'
+                      : 'online'
+                  return (
+                    <div key={group.deviceId} className={cx('chat-draft-agent-group', gi > 0 && 'has-sep')}>
+                      <div className="chat-draft-agent-group-head">
+                        <span>{gi === 0 ? t('chat.draft.selectAgent') : ''}</span>
+                        {group.deviceName && (
+                          <span className="chat-draft-agent-group-dev">
+                            <Dot state={groupPresence} />
+                            {GroupDevIcon && <GroupDevIcon size={11} aria-hidden />}
+                            <span>{group.deviceName}</span>
+                          </span>
+                        )}
+                      </div>
+                      {group.agents.map((candidate) => {
+                        const active = candidate.id === agent.id
+                        const candBrand = brandOfAgent(candidate)
+                        const candPresence = presenceOf(candidate, group.device, online)
+                        const candNeedsLogin = candPresence !== 'offline' && (candidate.needsLogin === true || candidate.state === 'blocked')
+                        const candRawModel = candidate.model && !/^acp(?::|$)/i.test(candidate.model) ? candidate.model : undefined
+                        const subText = candPresence === 'offline'
+                          ? t('status.device.offline')
+                          : candNeedsLogin
+                            ? t('chat.draft.agentNeedsLogin')
+                            : candRawModel
+                        return (
+                          <button
+                            key={candidate.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            data-draft-agent-row
+                            data-agent-id={candidate.id}
+                            className={cx('chat-draft-agent-row', active && 'is-active', candPresence === 'offline' && 'is-offline')}
+                            onClick={() => handleChooseAgent(candidate)}
+                          >
+                            <span className="chat-draft-agent-row-ic" aria-hidden>
+                              {candBrand ? <BrandIcon brand={candBrand} variant="color" size={15} /> : <Terminal size={13} />}
+                            </span>
+                            <span className="chat-draft-agent-row-copy">
+                              <span className="chat-draft-agent-row-name">
+                                <span>{candidate.name}</span>
+                                <Dot state={candPresence} />
+                              </span>
+                              {subText && <span className={cx('chat-draft-agent-row-sub', candNeedsLogin && 'is-warn')}>{subText}</span>}
+                            </span>
+                            {active && <Check size={14} className="chat-draft-agent-row-check" aria-hidden />}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
           <h1>{t('chat.draft.title')}</h1>
-          <p>{t('chat.draft.body', { name: agent.name })}</p>
-          {lockedProject && (
-            <span className="chat-draft-device" title={lockedProject.rootPath}>
-              <Folder size={12} aria-hidden />
-              <span className="chat-draft-device-name">{lockedProject.name}</span>
-            </span>
-          )}
-          {(device || agent.deviceName) && <span className={cx('chat-draft-device', presence === 'offline' && 'is-offline')} title={draftDeviceTitle}>
-            <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span><span className="chat-draft-device-state">· {presenceLabel}</span>
-          </span>}
         </div>
         {loginNeeded && (
           <div className="agent-login-banner" role="status" data-testid="draft-login-banner">
@@ -402,11 +630,10 @@ export function DraftSession({
             permission: cli ? permissionLabel(permissionView({ engine, tier: mode, modeId, planMode }), t) : '',
             hint: t('cx.model.current'),
           }}
-          footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}
+          footerControls={liveOn && agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} projects={deviceProjects} onChange={setCwd} /> : undefined}
           attachDisabled={offlineReason}
           allowNew={false}
         />
-        <p className="chat-draft-note" role="note">{t('chat.draft.notCreated')}</p>
       </div>
       <AgentLoginModal
         open={loginModalOpen}

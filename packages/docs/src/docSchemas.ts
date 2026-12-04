@@ -239,11 +239,12 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
     optionalSections: [
       { zh: '当前主线', en: 'Current focus' },
       { zh: '偏好与约定', en: 'Preferences & glossary' },
+      { zh: '近期阶段背景', en: 'Recent context' },
     ],
-    purpose: { zh: 'Agent 长期记忆 + 系统自动维护的文档库全景地图', en: 'Persistent agent memory + auto-maintained vault atlas' },
+    purpose: { zh: 'Agent 长期记忆 + 系统自动维护的文档库精简地图', en: 'Persistent agent memory + auto-maintained compact vault atlas' },
     cognitiveRule: {
-      zh: '前半部分（关于我 / 当前主线 / 偏好与约定）由人与 Agent 共同维护，沉淀身份、当前重点、沟通偏好与专有术语（避免 Agent 猜错缩写）；后半部分「文档库全景」标记内由系统自动刷新，禁止手改',
-      en: 'Top half (About me / Current focus / Preferences & glossary) is co-maintained by human and agent for durable background and domain acronyms; bottom Vault atlas markers are auto-refreshed by the system—never hand-edit inside the markers',
+      zh: '前半部分（关于我 / 当前主线 / 偏好与约定 / 近期阶段背景）由人与 Agent 共同维护，沉淀身份、当前重点、沟通偏好、专有术语与带过期时间的阶段安排；后半部分「文档库全景」标记内由系统自动刷新，禁止手改',
+      en: 'Top half (About me / Current focus / Preferences & glossary / Recent context) is co-maintained by human and agent for durable background, domain acronyms, and time-bounded context; bottom Vault atlas markers are auto-refreshed by the system—never hand-edit inside the markers',
     },
   },
   {
@@ -345,6 +346,9 @@ export function renderMemorySeedDoc(lang: Lang, date: string, atlasInner?: strin
     '- 专有术语与缩写（如内部框架名、项目简称，写清全称与含义，避免 Agent 误判）：',
     '- 文档与协作偏好：',
     '',
+    '## 近期阶段背景',
+    '- （跨周有效的阶段安排可写在此处，带 [until: YYYY-MM-DD] 到期自动清理）',
+    '',
     '## 文档库全景',
     VAULT_ATLAS_START,
     inner,
@@ -371,6 +375,9 @@ export function renderMemorySeedDoc(lang: Lang, date: string, atlasInner?: strin
     '## Preferences & glossary',
     '- Domain terms & acronyms (define internal frameworks or shorthand here so agents never misguess): ',
     '- Documentation & workflow preferences: ',
+    '',
+    '## Recent context',
+    '- (Time-bounded context with [until: YYYY-MM-DD] auto-cleans after expiry)',
     '',
     '## Vault atlas',
     VAULT_ATLAS_START,
@@ -458,4 +465,83 @@ export function extractCuratedMemoryText(body: string, maxChars = 1200): string 
   if (!nonEmpty.length) return ''
   const rendered = nonEmpty.map((s) => `### ${s.heading}\n${s.lines.join('\n')}`).join('\n')
   return rendered.length > maxChars ? rendered.slice(0, maxChars).trimEnd() + '…' : rendered
+}
+
+/**
+ * Extract only genuinely populated standing rules & working lessons from a per-bot memory doc
+ * (`bots/<id>/memory.md`, including `bots/chief/memory.md`), stripping frontmatter, quotes, and empty
+ * starter-pack template placeholders.
+ */
+export function extractBotMemoryText(body: string | undefined, maxChars = 800): string {
+  if (!body) return ''
+  const text = body.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+  const sections: { heading: string; lines: string[] }[] = []
+  let current: { heading: string; lines: string[] } | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('# ') || line.startsWith('>')) continue
+    const hm = line.match(/^##\s+(.+?)\s*$/)
+    if (hm) {
+      current = { heading: hm[1]!, lines: [] }
+      sections.push(current)
+      continue
+    }
+    if (PLACEHOLDER_LINE.test(line)) continue
+    if (!current) {
+      current = { heading: '', lines: [] }
+      sections.push(current)
+    }
+    current.lines.push(line)
+  }
+  const nonEmpty = sections.filter((s) => s.lines.length > 0)
+  if (!nonEmpty.length) return ''
+  const rendered = nonEmpty
+    .map((s) => (s.heading ? `### ${s.heading}\n${s.lines.join('\n')}` : s.lines.join('\n')))
+    .join('\n')
+  return rendered.length > maxChars ? rendered.slice(0, maxChars).trimEnd() + '…' : rendered
+}
+
+const TODO_DETAIL_BANNER_RE = /^>\s*(?:所属待办清单|Parent list)[：:]/m
+const TODO_DETAIL_SLUG_RE = /(?:^todo[-_]|-(?:td|cand)[a-z0-9]{2,}$)/i
+
+/**
+ * Return true when a document is a companion todo-detail note (`inbox/tasks/<slug>` or a `projects/<...>/<slug>`
+ * detail note created for a todo item) rather than a durable knowledge/project/structure document.
+ * Used to keep `memory.md`'s Vault Atlas and L0 `vault-overview` compact and free of todo-detail noise.
+ */
+export function isTodoDetailDoc(input: {
+  path: string
+  type?: string | undefined
+  head?: string | undefined
+  headings?: readonly string[] | undefined
+}): boolean {
+  const norm = input.path.replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
+  if (norm.startsWith('inbox/tasks/')) return true
+  if (input.type && input.type !== 'note') return false
+  if (input.head && TODO_DETAIL_BANNER_RE.test(input.head)) return true
+  if (norm.startsWith('projects/')) {
+    const base = norm.split('/').pop() ?? ''
+    if (TODO_DETAIL_SLUG_RE.test(base)) return true
+    if (Array.isArray(input.headings) && input.headings.length > 0) {
+      const hs = new Set(input.headings.map((h) => h.trim().toLowerCase()))
+      const hasNotes = hs.has('背景与说明') || hs.has('background') || hs.has('notes')
+      const hasAccept = hs.has('验收条件') || hs.has('验收标准') || hs.has('acceptance') || hs.has('acceptance criteria')
+      if (hasNotes && hasAccept) return true
+    }
+  }
+  return false
+}
+
+const PIN_MARKER_RE = /<!--\s*pin(?:ned)?\s*-->/i
+const UNTIL_MARKER_RE = /\[until:\s*(\d{4}-\d{2}-\d{2})\]/i
+
+/** True when a memory bullet line is explicitly pinned by the user (`<!-- pin -->`) and must never be auto-edited/removed. */
+export function isMemoryLinePinned(line: string): boolean {
+  return PIN_MARKER_RE.test(line)
+}
+
+/** Extract an explicit `[until: YYYY-MM-DD]` expiry date from a memory bullet line, if present. */
+export function extractMemoryUntilDate(line: string): string | undefined {
+  const m = UNTIL_MARKER_RE.exec(line)
+  return m?.[1]
 }

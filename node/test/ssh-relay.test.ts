@@ -1045,3 +1045,125 @@ test('SshRelayManager.resolveTerminalTarget builds direct non-forwarding ssh -tt
     rmSync(env.base, { recursive: true, force: true })
   }
 })
+
+test('SshRelayManager.connectAuto retries transient SSH failures with backoff, respects manual disconnect/stopAll, and recovers immediately on wakeAll', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-RETRY-1')
+  hub.pairCodes.add('PAIR-RETRY-2')
+  let pairCount = 0
+
+  // Flaky SSH wrapper controlled by a fail-count file so we can simulate transient DNS/VPN outages deterministically.
+  const failBudgetFile = join(env.base, 'ssh-fail-budget.txt')
+  const callCountFile = join(env.base, 'ssh-call-count.txt')
+  const flakySsh = join(env.base, 'flaky-ssh.mjs')
+  writeFileSync(
+    flakySsh,
+    `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+const budgetPath = ${JSON.stringify(failBudgetFile)}
+const countPath = ${JSON.stringify(callCountFile)}
+const prevCount = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8').trim() || '0') : 0
+writeFileSync(countPath, String(prevCount + 1), 'utf8')
+const remaining = existsSync(budgetPath) ? Number(readFileSync(budgetPath, 'utf8').trim() || '0') : 0
+if (remaining > 0) {
+  writeFileSync(budgetPath, String(remaining - 1), 'utf8')
+  process.stderr.write('ssh: Could not resolve hostname my-server: nodename nor servname provided\\n')
+  process.exit(255)
+}
+const child = spawn(${JSON.stringify(env.fakeSsh)}, process.argv.slice(2), { stdio: 'inherit' })
+child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
+`,
+    'utf8',
+  )
+  chmodSync(flakySsh, 0o755)
+  const readCalls = () => (existsSync(callCountFile) ? Number(readFileSync(callCountFile, 'utf8').trim() || '0') : 0)
+
+  try {
+    // ── Case 1: Transient DNS failure on boot -> auto-retries with backoff and comes online ──
+    writeFileSync(failBudgetFile, '2', 'utf8')
+    const stateDir1 = join(env.base, 'relay-retry-1')
+    const mgr1 = new SshRelayManager({
+      stateDir: stateDir1,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => `PAIR-RETRY-${String(++pairCount)}`,
+      sshBinary: flakySsh,
+      disableControlMaster: true,
+      autoConnectRetryBaseMs: 40,
+      autoConnectRetryMaxMs: 120,
+    })
+    const r1 = mgr1.add({ displayName: 'flaky-remote-box', host: 'flaky-remote-box', user: 'alice', agents: ['claude'], autoConnect: true })
+    await mgr1.connectAuto()
+    // Initial attempt failed with transient DNS error -> surfaces honest error state while retry is armed
+    const afterFirstFail = mgr1.list().find((x) => x.id === r1.id)!
+    assert.equal(afterFirstFail.state, 'error')
+    assert.match(afterFirstFail.error ?? '', /Could not resolve hostname/)
+
+    // Should automatically retry twice more and become online without manual intervention
+    await waitFor(() => mgr1.list().find((x) => x.id === r1.id)?.state === 'online', 5_000, 'auto-retry should bring relay online')
+    const recovered = mgr1.list().find((x) => x.id === r1.id)!
+    assert.equal(recovered.error, undefined)
+    assert.equal(pairCount, 1)
+    assert.ok(readCalls() >= 3, `expected >= 3 SSH attempts across retries, got ${String(readCalls())}`)
+
+    // ── Case 2: Manual disconnect prevents connectAuto/wakeAll from resurrecting the relay ──
+    await mgr1.disconnect(r1.id)
+    assert.equal(mgr1.list().find((x) => x.id === r1.id)?.state, 'disconnected')
+    const callsAfterManualDisconnect = readCalls()
+    await mgr1.connectAuto()
+    mgr1.wakeAll()
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(readCalls(), callsAfterManualDisconnect, 'manually disconnected relay must stay disconnected on connectAuto/wakeAll')
+    assert.equal(mgr1.list().find((x) => x.id === r1.id)?.state, 'disconnected')
+    await mgr1.stopAll()
+
+    // ── Case 3: Long backoff timer is bypassed immediately by wakeAll(), and stopAll() cancels pending retries ──
+    writeFileSync(failBudgetFile, '1', 'utf8')
+    const stateDir2 = join(env.base, 'relay-retry-2')
+    const mgr2 = new SshRelayManager({
+      stateDir: stateDir2,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => `PAIR-RETRY-${String(++pairCount)}`,
+      sshBinary: flakySsh,
+      disableControlMaster: true,
+      autoConnectRetryBaseMs: 60_000,
+      autoConnectRetryMaxMs: 60_000,
+    })
+    const r2 = mgr2.add({ displayName: 'wake-remote-box', host: 'wake-remote-box', user: 'alice', agents: ['claude'], autoConnect: true })
+    await mgr2.connectAuto()
+    assert.equal(mgr2.list().find((x) => x.id === r2.id)?.state, 'error')
+
+    // OS wake / network resume triggers immediate recovery instead of waiting 60s
+    mgr2.wakeAll()
+    await waitFor(() => mgr2.list().find((x) => x.id === r2.id)?.state === 'online', 5_000, 'wakeAll should recover failed auto-connect relay immediately')
+    await mgr2.stopAll()
+
+    // Case 4: stopAll() cancels active retry schedule cleanly
+    writeFileSync(failBudgetFile, '5', 'utf8')
+    const mgr3 = new SshRelayManager({
+      stateDir: join(env.base, 'relay-retry-3'),
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-RETRY-UNUSED',
+      sshBinary: flakySsh,
+      disableControlMaster: true,
+      autoConnectRetryBaseMs: 30,
+      autoConnectRetryMaxMs: 60,
+    })
+    mgr3.add({ displayName: 'stop-remote-box', host: 'stop-remote-box', user: 'alice', agents: ['claude'], autoConnect: true })
+    await mgr3.connectAuto()
+    await mgr3.stopAll()
+    const callsAfterStop = readCalls()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(readCalls(), callsAfterStop, 'stopAll() must cancel pending auto-connect retry timers')
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

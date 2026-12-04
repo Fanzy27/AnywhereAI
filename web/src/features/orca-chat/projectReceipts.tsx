@@ -15,6 +15,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { cx } from '../../ui'
 import { sessionTitle } from '../chat/sessionTitle'
+import { extractAcceptanceRef } from '../chat/wikilinks'
 import {
   canonicalAnywhereToolName,
   parseProjectToolReceipt,
@@ -103,14 +104,22 @@ const BotRouteReceiptRow = memo(function BotRouteReceiptRow({
   n,
   parsed,
   env,
+  onOpenWorkSession,
+  onOpenAcceptance,
 }: {
   n: ToolNode
   parsed: Extract<ParsedProjectToolReceipt, { kind: 'bot_route' | 'anywhere_send' }>
   env: ProjectTranscriptEnv | null
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
 }) {
   const t = useT()
   const [detailsOpen, setDetailsOpen] = useState(false)
   const validSessionId = parsed.sessionId && parsed.sessionId !== 'new' ? parsed.sessionId : undefined
+  const acceptanceRef = useMemo(
+    () => extractAcceptanceRef(n.rawTool || n.name, n.input, n.output),
+    [n.rawTool, n.name, n.input, n.output],
+  )
   const targetSession = validSessionId ? env?.sessions.find((s) => s.id === validSessionId) : undefined
   const hintDeviceId = parsed.deviceId ?? (parsed.kind === 'bot_route' ? env?.botProject?.deviceId : undefined)
   const targetProject = useMemo(() => {
@@ -198,13 +207,30 @@ const BotRouteReceiptRow = memo(function BotRouteReceiptRow({
             <span className={cx((waiting || failed) && 'aa-receipt-terra', done && 'aa-receipt-ok')}>{statusLabel}</span>
           </span>
         </button>
-        {validSessionId && env?.go && (
+        {validSessionId && (onOpenWorkSession || env?.go) && (
           <button
             type="button"
             className={cx('aa-receipt-link', waiting && 'is-terra', done && 'is-ok')}
-            onClick={() => env.go?.('chat', validSessionId)}
+            data-testid="transcript-open-work-session"
+            data-session-id={validSessionId}
+            onClick={() => (onOpenWorkSession ? onOpenWorkSession(validSessionId) : env?.go?.('chat', validSessionId))}
           >
-            {waiting ? t('projects.receipt.goApprove') : t('projects.receipt.viewSession')}
+            {waiting
+              ? t('projects.receipt.goApprove')
+              : onOpenWorkSession
+                ? t('wb.tx.openWorkSession')
+                : t('projects.receipt.viewSession')}
+          </button>
+        )}
+        {acceptanceRef && onOpenAcceptance && (
+          <button
+            type="button"
+            className="orca-inline-pill is-acceptance"
+            data-testid="transcript-open-acceptance"
+            data-acceptance-id={acceptanceRef.acceptanceId}
+            onClick={() => onOpenAcceptance(acceptanceRef.acceptanceId)}
+          >
+            {t('wb.tx.acceptInline')}
           </button>
         )}
       </div>
@@ -221,10 +247,12 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
   n,
   parsed,
   env,
+  onOpenWorkSession,
 }: {
   n: ToolNode
   parsed: Extract<ParsedProjectToolReceipt, { kind: 'anywhere_dispatch' }>
   env: ProjectTranscriptEnv | null
+  onOpenWorkSession?: (sessionId: string) => void
 }) {
   const t = useT()
   const lang = useLang()
@@ -308,11 +336,13 @@ const AnywhereDispatchReceiptRow = memo(function AnywhereDispatchReceiptRow({
                           : t('projects.receipt.completed')}
                     </span>
                   </span>
-                  {env?.go && (
+                  {(onOpenWorkSession || env?.go) && (
                     <button
                       type="button"
                       className={cx('aa-receipt-link', waiting && 'is-terra')}
-                      onClick={() => env.go?.('chat', child.id)}
+                      data-testid="transcript-open-work-session"
+                      data-session-id={child.id}
+                      onClick={() => (onOpenWorkSession ? onOpenWorkSession(child.id) : env?.go?.('chat', child.id))}
                     >
                       {waiting ? t('projects.receipt.goApprove') : t('projects.receipt.drilldown')}
                     </button>
@@ -335,10 +365,12 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
   n,
   parsed,
   env,
+  onOpenWorkSession,
 }: {
   n: ToolNode
   parsed: Extract<ParsedProjectToolReceipt, { kind: 'agent_ask' }>
   env: ProjectTranscriptEnv | null
+  onOpenWorkSession?: (sessionId: string) => void
 }) {
   const t = useT()
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -415,11 +447,11 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
             </span>
           </span>
         </button>
-        {validSessionId && env?.go && (
+        {validSessionId && (onOpenWorkSession || env?.go) && (
           <button
             type="button"
             className={cx('aa-receipt-link', isWarn && 'is-terra', !running && !isWarn && 'is-ok')}
-            onClick={() => env.go?.('chat', validSessionId)}
+            onClick={() => (onOpenWorkSession ? onOpenWorkSession(validSessionId) : env?.go?.('chat', validSessionId))}
           >
             {t('projects.receipt.viewSession')}
           </button>
@@ -446,16 +478,28 @@ const AgentAskReceiptRow = memo(function AgentAskReceiptRow({
 export const ProjectReceiptRow = memo(function ProjectReceiptRow({
   n,
   parsed,
+  onOpenWorkSession,
+  onOpenAcceptance,
 }: {
   n: ToolNode
   parsed: ParsedProjectToolReceipt
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
 }) {
   const env = useContext(ProjectTranscriptContext)
   if (parsed.kind === 'agent_ask') {
-    return <AgentAskReceiptRow n={n} parsed={parsed} env={env} />
+    return <AgentAskReceiptRow n={n} parsed={parsed} env={env} onOpenWorkSession={onOpenWorkSession} />
   }
   if (parsed.kind === 'bot_route' || parsed.kind === 'anywhere_send') {
-    return <BotRouteReceiptRow n={n} parsed={parsed} env={env} />
+    return (
+      <BotRouteReceiptRow
+        n={n}
+        parsed={parsed}
+        env={env}
+        onOpenWorkSession={onOpenWorkSession}
+        onOpenAcceptance={onOpenAcceptance}
+      />
+    )
   }
-  return <AnywhereDispatchReceiptRow n={n} parsed={parsed} env={env} />
+  return <AnywhereDispatchReceiptRow n={n} parsed={parsed} env={env} onOpenWorkSession={onOpenWorkSession} />
 })

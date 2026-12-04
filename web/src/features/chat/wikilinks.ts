@@ -46,6 +46,14 @@ export function normalizeWorkerTarget(raw: string): string | undefined {
   return isSafeWorkerSessionId(id) ? id : undefined
 }
 
+export function normalizeSessionTarget(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\\+$/, '').trim()
+  const match = /^session[:：](.*)$/.exec(trimmed)
+  if (!match) return undefined
+  const id = match[1]!.trim()
+  return isSafeWorkerSessionId(id) ? id : undefined
+}
+
 function defaultDocLabel(path: string): string {
   const seg = path.split('/').filter(Boolean).pop() ?? path
   return seg.replace(/\.md$/i, '')
@@ -67,7 +75,15 @@ export function encodeWorkerHref(sessionId: string): string {
   return 'aa-worker:' + encodeURIComponent(sessionId)
 }
 
-/** Replace `[[path|title]]`, `[[path]]`, and `[[worker:<sessionId>|label]]` outside code fences/spans with Markdown links. */
+function encodeSessionHash(sessionId: string): string {
+  return '#/session/' + encodeURIComponent(sessionId)
+}
+
+export function encodeSessionHref(sessionId: string): string {
+  return 'aa-session:' + encodeURIComponent(sessionId)
+}
+
+/** Replace `[[path|title]]`, `[[path]]`, `[[worker:<sessionId>|label]]`, and `[[session:<sessionId>|label]]` outside code fences/spans with Markdown links. */
 export function linkifyDocRefs(text: string): string {
   if (!text.includes('[[')) return text
   // Split on fenced code blocks first (``` ... ```), preserving them verbatim.
@@ -86,6 +102,11 @@ export function linkifyDocRefs(text: string): string {
               const label = (rawLabel?.trim() || '查看工作过程').replace(/[[\]]/g, '')
               return `[${label}](${encodeWorkerHash(workerId)})`
             }
+            const sessionId = normalizeSessionTarget(rawTarget)
+            if (sessionId !== undefined) {
+              const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
+              return `[${label}](${encodeSessionHash(sessionId)})`
+            }
             const path = normalizeDocTarget(rawTarget)
             if (path === undefined) return full
             const label = (rawLabel?.trim() || defaultDocLabel(path)).replace(/[[\]]/g, '')
@@ -102,6 +123,7 @@ export type PlainTextToken =
   | { kind: 'url'; href: string; label: string }
   | { kind: 'doc'; path: string; href: string; label: string }
   | { kind: 'worker'; sessionId: string; href: string; label: string }
+  | { kind: 'session'; sessionId: string; href: string; label: string }
 
 function pushTextWithUrls(out: PlainTextToken[], text: string): void {
   if (!text) return
@@ -168,6 +190,14 @@ export function splitPlainTextTokens(text: string): PlainTextToken[] {
           last = start + full.length
           continue
         }
+        const sessionId = normalizeSessionTarget(rawTarget)
+        if (sessionId !== undefined) {
+          if (start > last) pushTextWithUrls(out, seg.slice(last, start))
+          const label = (rawLabel?.trim() || '查看执行会话').replace(/[[\]]/g, '')
+          out.push({ kind: 'session', sessionId, href: encodeSessionHref(sessionId), label })
+          last = start + full.length
+          continue
+        }
         const docPath = normalizeDocTarget(rawTarget)
         if (docPath !== undefined) {
           if (start > last) pushTextWithUrls(out, seg.slice(last, start))
@@ -182,12 +212,14 @@ export function splitPlainTextTokens(text: string): PlainTextToken[] {
   return out.length > 0 ? out : [{ kind: 'text', value: text }]
 }
 
-/** Replace `[[path|label]]`, `[[path]]`, and `[[worker:id|label]]` with clean human labels for single-line previews. */
+/** Replace `[[path|label]]`, `[[path]]`, `[[worker:id|label]]`, and `[[session:id|label]]` with clean human labels for single-line previews. */
 export function stripWikilinksForPreview(text: string): string {
   if (!text.includes('[[')) return text
   return text.replace(WIKILINK_RE, (full, rawTarget: string, rawLabel?: string) => {
     const workerId = normalizeWorkerTarget(rawTarget)
     if (workerId !== undefined) return rawLabel?.trim() || '查看工作过程'
+    const sessionId = normalizeSessionTarget(rawTarget)
+    if (sessionId !== undefined) return rawLabel?.trim() || '查看执行会话'
     const docPath = normalizeDocTarget(rawTarget)
     if (docPath !== undefined) return rawLabel?.trim() || defaultDocLabel(docPath)
     return full
@@ -195,12 +227,18 @@ export function stripWikilinksForPreview(text: string): string {
 }
 
 /**
- * Rewrite internal `#/docs/...` and `#/worker-session/...` Markdown link destinations outside code blocks
- * to explicit `aa-doc:` / `aa-worker:` URIs so `MarkdownText`'s `new URL()` sanitizer preserves them as
+ * Rewrite internal `#/docs/...`, `#/worker-session/...`, and `#/session/...` Markdown link destinations outside code blocks
+ * to explicit `aa-doc:` / `aa-worker:` / `aa-session:` URIs so `MarkdownText`'s `new URL()` sanitizer preserves them as
  * clickable same-window `<a>` elements instead of stripping hash-relative links to plain text.
  */
 export function encodeInternalMarkdownLinks(text: string): string {
-  if (!text.includes('#/docs/') && !text.includes('#/worker-session/') && !text.includes('](worker:')) return text
+  if (
+    !text.includes('#/docs/')
+    && !text.includes('#/worker-session/')
+    && !text.includes('#/session/')
+    && !text.includes('](worker:')
+    && !text.includes('](session:')
+  ) return text
   const fenceParts = text.split(/(```[\s\S]*?```)/g)
   return fenceParts
     .map((part, idx) => {
@@ -208,14 +246,26 @@ export function encodeInternalMarkdownLinks(text: string): string {
       const inlineParts = part.split(/(`[^`\n]+`)/g)
       return inlineParts
         .map((seg, i) => {
-          if (i % 2 === 1 || (!seg.includes('#/docs/') && !seg.includes('#/worker-session/') && !seg.includes('](worker:'))) return seg
+          if (
+            i % 2 === 1
+            || (
+              !seg.includes('#/docs/')
+              && !seg.includes('#/worker-session/')
+              && !seg.includes('#/session/')
+              && !seg.includes('](worker:')
+              && !seg.includes('](session:')
+            )
+          ) return seg
           return seg.replace(
-            /\]\((#\/(?:docs|worker-session)\/[^)\s]+|worker:[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
+            /\]\((#\/(?:docs|worker-session|session)\/[^)\s]+|(?:worker|session):[^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)/g,
             (full, dest: string, titlePart: string) => {
               if (dest.startsWith('#/docs/')) return `](aa-doc:${dest.slice('#/docs/'.length)}${titlePart})`
               if (dest.startsWith('#/worker-session/')) return `](aa-worker:${dest.slice('#/worker-session/'.length)}${titlePart})`
+              if (dest.startsWith('#/session/')) return `](aa-session:${dest.slice('#/session/'.length)}${titlePart})`
               const wid = normalizeWorkerTarget(dest)
-              return wid !== undefined ? `](aa-worker:${encodeURIComponent(wid)}${titlePart})` : full
+              if (wid !== undefined) return `](aa-worker:${encodeURIComponent(wid)}${titlePart})`
+              const sid = normalizeSessionTarget(dest)
+              return sid !== undefined ? `](aa-session:${encodeURIComponent(sid)}${titlePart})` : full
             },
           )
         })
@@ -233,6 +283,25 @@ export function workerSessionFromHref(href: string | null): string | undefined {
   } else {
     const idx = href.indexOf('#/worker-session/')
     if (idx >= 0) raw = href.slice(idx + '#/worker-session/'.length)
+  }
+  if (!raw) return undefined
+  try {
+    const decoded = decodeURIComponent(raw).trim()
+    return isSafeWorkerSessionId(decoded) ? decoded : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Extract a child execution session id from an internal `#/session/<id>` or `aa-session:<id>` href, or undefined for other links. */
+export function sessionIdFromHref(href: string | null): string | undefined {
+  if (!href) return undefined
+  let raw: string | undefined
+  if (href.startsWith('aa-session:')) {
+    raw = href.slice('aa-session:'.length).replace(/^\/+/, '')
+  } else {
+    const idx = href.indexOf('#/session/')
+    if (idx >= 0) raw = href.slice(idx + '#/session/'.length)
   }
   if (!raw) return undefined
   try {
@@ -300,4 +369,204 @@ export function friendlyNoticeKey(code?: string, text?: string): string | undefi
   if (code === 'E_DEVICE_OFFLINE') return 'cx.notice.deviceOffline'
   if (typeof text === 'string' && text.startsWith('Vault 同步失败')) return 'cx.notice.vaultSync'
   return undefined
+}
+
+const DISPATCH_TOOL_RE = /(?:^|__|\.|\/)(?:agent_send|session_open|dispatch|project_dispatch|task_dispatch|agent_dispatch|todo_launch)$/i
+const ACCEPTANCE_TOOL_RE = /(?:^|__|\.|\/)(?:acceptance_create|acceptance_created|acceptance_update|acceptance_updated|acceptance_submit|create_acceptance|update_acceptance|submit_acceptance|deliver_acceptance|inbox_acceptance|task_deliver|blocker_create|request_user_input)$/i
+const SAFE_ACCEPTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{2,120}$/
+
+function parseJsonRecord(raw: unknown): Record<string, unknown> | undefined {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const start = trimmed.indexOf('{')
+  const end = trimmed.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1))
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function nonEmptyStr(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined
+}
+
+function recOf(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+}
+
+function validDispatchedId(v: unknown): string | undefined {
+  const s = nonEmptyStr(v)
+  if (!s || s.toLowerCase() === 'new') return undefined
+  return isSafeWorkerSessionId(s) ? s : undefined
+}
+
+function validAcceptanceId(v: unknown): string | undefined {
+  const s = nonEmptyStr(v)
+  if (!s) return undefined
+  return SAFE_ACCEPTANCE_ID.test(s) && !s.includes('..') ? s : undefined
+}
+
+export interface DispatchedSessionRef {
+  sessionId: string
+  agentName?: string
+  title?: string
+}
+
+/**
+ * Inspect `agent_send` / `session_open` / `dispatch` tool calls & JSON outputs to find the
+ * child Work Agent `sessionId` (along with optional `agentName` & `title`) for 1-click navigation.
+ */
+export function extractDispatchedSessionRef(
+  toolName: string,
+  input: unknown,
+  output: unknown,
+): DispatchedSessionRef | null {
+  const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
+  if (!cleanName || !DISPATCH_TOOL_RE.test(cleanName)) return null
+
+  const outObj = parseJsonRecord(output)
+  const inObj = parseJsonRecord(input)
+  const outNested = [outObj, recOf(outObj?.session), recOf(outObj?.data), recOf(outObj?.result)].filter(
+    (r): r is Record<string, unknown> => Boolean(r),
+  )
+
+  let sessionId: string | undefined
+  for (const r of outNested) {
+    sessionId =
+      validDispatchedId(r.session_id)
+      ?? validDispatchedId(r.sessionId)
+      ?? validDispatchedId(r.child_session_id)
+      ?? validDispatchedId(r.childSessionId)
+      ?? validDispatchedId(r.work_session_id)
+      ?? validDispatchedId(r.workSessionId)
+      ?? validDispatchedId(r.target_session_id)
+      ?? validDispatchedId(r.targetSessionId)
+      ?? (r !== outObj ? validDispatchedId(r.id) : undefined)
+    if (sessionId) break
+  }
+  if (!sessionId && inObj) {
+    sessionId =
+      validDispatchedId(inObj.session_id)
+      ?? validDispatchedId(inObj.sessionId)
+      ?? validDispatchedId(inObj.session)
+      ?? validDispatchedId(inObj.target_session_id)
+      ?? validDispatchedId(inObj.targetSessionId)
+  }
+  if (!sessionId && typeof output === 'string') {
+    const m = /(?:session_id|sessionId|child_session_id|work_session_id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]{3,120})/.exec(output)
+    if (m) sessionId = validDispatchedId(m[1])
+  }
+  if (!sessionId) return null
+
+  const outAgentRec = recOf(outObj?.agent)
+  const agentName =
+    nonEmptyStr(outObj?.agent_name)
+    ?? nonEmptyStr(outObj?.agentName)
+    ?? nonEmptyStr(outAgentRec?.name)
+    ?? nonEmptyStr(outObj?.agent)
+    ?? nonEmptyStr(outObj?.agent_id)
+    ?? nonEmptyStr(outObj?.agentId)
+    ?? nonEmptyStr(inObj?.agent_name)
+    ?? nonEmptyStr(inObj?.agentName)
+    ?? nonEmptyStr(inObj?.agent)
+    ?? nonEmptyStr(inObj?.agent_id)
+    ?? nonEmptyStr(inObj?.agentId)
+
+  const outSessionRec = recOf(outObj?.session)
+  const title =
+    nonEmptyStr(outObj?.title)
+    ?? nonEmptyStr(outObj?.session_title)
+    ?? nonEmptyStr(outObj?.sessionTitle)
+    ?? nonEmptyStr(outSessionRec?.title)
+    ?? nonEmptyStr(inObj?.title)
+    ?? nonEmptyStr(inObj?.session_title)
+    ?? nonEmptyStr(inObj?.sessionTitle)
+
+  return {
+    sessionId,
+    ...(agentName ? { agentName } : {}),
+    ...(title ? { title } : {}),
+  }
+}
+
+export interface AcceptanceRef {
+  acceptanceId: string
+  title?: string
+}
+
+/**
+ * Inspect acceptance-related tool calls or outputs containing an `acceptanceId` / `acceptance_id`
+ * so Transcript rows can render a 1-click inline `原地验收 →` action pill.
+ */
+export function extractAcceptanceRef(
+  toolName: string,
+  input: unknown,
+  output: unknown,
+): AcceptanceRef | null {
+  const cleanName = typeof toolName === 'string' ? toolName.trim() : ''
+  const isAccTool = Boolean(cleanName && ACCEPTANCE_TOOL_RE.test(cleanName))
+  const outObj = parseJsonRecord(output)
+  const inObj = parseJsonRecord(input)
+  const outNested = [outObj, recOf(outObj?.acceptance), recOf(outObj?.data), recOf(outObj?.result)].filter(
+    (r): r is Record<string, unknown> => Boolean(r),
+  )
+
+  let acceptanceId: string | undefined
+  for (const r of outNested) {
+    acceptanceId =
+      validAcceptanceId(r.acceptanceId)
+      ?? validAcceptanceId(r.acceptance_id)
+      ?? (isAccTool || r === recOf(outObj?.acceptance) ? validAcceptanceId(r.id) : undefined)
+    if (acceptanceId) break
+  }
+  if (!acceptanceId && inObj) {
+    acceptanceId =
+      validAcceptanceId(inObj.acceptanceId)
+      ?? validAcceptanceId(inObj.acceptance_id)
+      ?? (isAccTool ? validAcceptanceId(inObj.id) : undefined)
+  }
+  if (!acceptanceId && typeof output === 'string') {
+    const m = /(?:acceptanceId|acceptance_id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.:-]{2,120})/.exec(output)
+    if (m) acceptanceId = validAcceptanceId(m[1])
+  }
+  if (!acceptanceId) return null
+
+  const accRec = recOf(outObj?.acceptance)
+  const title =
+    nonEmptyStr(outObj?.title)
+    ?? nonEmptyStr(accRec?.title)
+    ?? nonEmptyStr(inObj?.title)
+
+  return {
+    acceptanceId,
+    ...(title ? { title } : {}),
+  }
+}
+
+/** Extract an acceptance ID from a hub notice or automation text line (if present). */
+export function extractAcceptanceIdFromText(text: string): string | undefined {
+  if (!text) return undefined
+  const m = /(?:acceptanceId|acceptance_id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.:-]{2,120})/.exec(text)
+  return m ? validAcceptanceId(m[1]) : undefined
 }

@@ -224,4 +224,11 @@ export default {
   "projects.phone.emptySessions": "No execution sessions yet. Start one below inside the bound directory.",
   "projects.phone.viewProject": "View project",
   "projects.phone.deviceOffline": "Device offline",
+  "projects.sidebar.tabTitle": "Projects & Sessions",
+  "projects.sidebar.askKeeper": "Ask Keeper",
+  "projects.sidebar.askKeeperShort": "Keeper",
+  "projects.sidebar.tempSessions": "Direct & temp sessions",
+  "projects.sidebar.directNew": "+ Direct",
+  "projects.sidebar.emptyTemp": "No direct or temporary sessions yet",
+  "projects.sidebar.emptyProjects": "No projects yet — click + above to create one",
 } as Record<string, string>

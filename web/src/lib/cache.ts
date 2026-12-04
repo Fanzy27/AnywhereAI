@@ -21,10 +21,10 @@ const keyListeners = new Map<string, Set<() => void>>()
 const LS_PREFIX = 'aa.cache.'
 const LS_MAX_BYTES = 200_000   // one snapshot larger than this is not worth the main-thread JSON cost
 const LS_PERSIST_DEBOUNCE_MS = 500
-let lsBudget = 512_000         // total across all snapshots; trimmed oldest-first when exceeded
+let lsBudget = 1_536_000       // total across all snapshots; trimmed oldest-first when exceeded
 let lsIndexLoaded = false
 const lsIndex = new Map<string, { size: number; at: number }>()
-const pendingPersist = new Set<string>()
+const pendingPersist = new Map<string, string>() // memKey -> storageKey
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 let persistFlushBound = false
 
@@ -89,16 +89,16 @@ function flushPersist() {
     persistTimer = null
   }
   if (pendingPersist.size === 0) return
-  const keys = [...pendingPersist]
+  const pairs = [...pendingPersist.entries()]
   pendingPersist.clear()
   let wrote = false
-  for (const key of keys) {
-    const entry = mem.get(key)
+  for (const [memKey, storageKey] of pairs) {
+    const entry = mem.get(memKey)
     if (!entry) continue
     try {
       const raw = JSON.stringify(entry)
       if (raw.length > LS_MAX_BYTES) continue
-      const fullKey = LS_PREFIX + key
+      const fullKey = LS_PREFIX + storageKey
       localStorage.setItem(fullKey, raw)
       if (lsIndexLoaded) lsIndex.set(fullKey, { size: raw.length, at: entry.at })
       wrote = true
@@ -118,21 +118,22 @@ function bindPersistFlush() {
   }
 }
 
-/** Last value for `key`, from memory or the persisted snapshot. Cheap enough to call during render. */
-export function snapshot<T>(key: string): { value: T; at: number } | null {
-  const e = mem.get(key) ?? readLS(key)
+/** Last value for `key`, from memory or the persisted snapshot (`persistKey` overrides the localStorage key). Cheap enough to call during render. */
+export function snapshot<T>(key: string, persistKey?: string): { value: T; at: number } | null {
+  const e = mem.get(key) ?? readLS(persistKey ?? key)
   if (!e) return null
   mem.set(key, e)
   return { value: e.value as T, at: e.at }
 }
 
-/** Store `value` for `key`. `persist: true` coalesces localStorage writes (best effort, trimmed by size/age). */
-export function put<T>(key: string, value: T, persist = false) {
+/** Store `value` for `key`. Pass `true` (uses `key`) or a stable `persistKey` string to coalesce localStorage writes across reloads. */
+export function put<T>(key: string, value: T, persist: boolean | string = false) {
   const at = Date.now()
   mem.set(key, { value, at })
   notifyKey(key)
   if (!persist) return
-  pendingPersist.add(key)
+  const storageKey = typeof persist === 'string' ? persist : key
+  pendingPersist.set(key, storageKey)
   bindPersistFlush()
   if (persistTimer === null) {
     persistTimer = setTimeout(flushPersist, LS_PERSIST_DEBOUNCE_MS)
@@ -141,11 +142,27 @@ export function put<T>(key: string, value: T, persist = false) {
 }
 
 /** Drop a cached value (after a destructive change that makes the snapshot wrong). */
-export function invalidate(key: string) {
+export function invalidate(key: string, persistKey?: string) {
   mem.delete(key)
   pendingPersist.delete(key)
-  lsIndex.delete(LS_PREFIX + key)
-  try { localStorage.removeItem(LS_PREFIX + key) } catch { /* ignore */ }
+  const storageKey = persistKey ?? key
+  lsIndex.delete(LS_PREFIX + storageKey)
+  try { localStorage.removeItem(LS_PREFIX + storageKey) } catch { /* ignore */ }
+}
+
+/** Drop all persisted snapshots whose storage key starts with `prefix` (e.g. when clearing/switching hubs). */
+export function clearPersistedPrefix(prefix: string) {
+  const fullPrefix = LS_PREFIX + prefix
+  for (const [mk, sk] of pendingPersist.entries()) {
+    if (sk.startsWith(prefix)) pendingPersist.delete(mk)
+  }
+  try {
+    for (const k of Object.keys(localStorage)) {
+      if (!k.startsWith(fullPrefix)) continue
+      localStorage.removeItem(k)
+      lsIndex.delete(k)
+    }
+  } catch { /* storage blocked */ }
 }
 
 /** Test/QA hook: pretend the browser is short on space. */
@@ -171,6 +188,8 @@ export interface CachedOptions {
   ttl?: number
   /** Also persist to localStorage so a reload shows the last data instantly. Default false. */
   persist?: boolean
+  /** Stable localStorage key (decoupled from in-memory `key` when the latter uses a per-connection nonce). */
+  persistKey?: string
   /** Skip the fetch entirely (e.g. no id yet). */
   enabled?: boolean
 }
@@ -186,21 +205,22 @@ export interface CachedOptions {
  * very first frame — which is what removes the skeleton flash.
  */
 export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: CachedOptions = {}): Cached<T> {
-  const { ttl = 30_000, persist = false, enabled = true } = opts
+  const { ttl = 30_000, persist = false, persistKey, enabled = true } = opts
+  const storageKey = persist ? (persistKey ?? key) : undefined
   const [state, setState] = useState<{ key: string; data: T | undefined; at: number; error: unknown; refreshing: boolean }>(() => {
-    const hit = snapshot<T>(key)
+    const hit = snapshot<T>(key, storageKey)
     return { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
   })
   const fetchRef = useRef(fetcher); fetchRef.current = fetcher
   const seq = useRef(0)
   const activeKey = useRef(key)
   if (activeKey.current !== key) { activeKey.current = key; seq.current++ }
-  const hit = state.key === key ? null : snapshot<T>(key)
+  const hit = state.key === key ? null : snapshot<T>(key, storageKey)
   const current = state.key === key ? state : { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
 
   const run = useCallback(async (force = false, coalesceMs = 0) => {
     if (activeKey.current !== key) return
-    const hit = snapshot<T>(key)
+    const hit = snapshot<T>(key, storageKey)
     const now = Date.now()
     const fresh = hit && !force && now - hit.at < ttl
     const coalesced = hit && force && coalesceMs > 0 && now - hit.at < coalesceMs
@@ -213,7 +233,7 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
       let pending = inFlight.get(key) as Promise<T> | undefined
       if (!pending) {
         pending = Promise.resolve(fetchRef.current()).then((value) => {
-          put(key, value, persist)
+          put(key, value, storageKey ?? false)
           return value
         })
         inFlight.set(key, pending)
@@ -221,24 +241,24 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
       }
       const value = await pending
       if (mine !== seq.current) return
-      const updated = snapshot<T>(key)
+      const updated = snapshot<T>(key, storageKey)
       setState({ key, data: value, at: updated?.at ?? Date.now(), error: null, refreshing: false })
     } catch (error) {
       if (mine !== seq.current) return
       setState((s) => ({ ...s, error, refreshing: false }))
     }
-  }, [key, ttl, persist])
+  }, [key, ttl, storageKey])
 
   useEffect(() => {
     if (!enabled) return
     const off = subscribeKey(key, () => {
-      const hit = snapshot<T>(key)
+      const hit = snapshot<T>(key, storageKey)
       if (!hit) return
       setState((s) => (s.key !== key || hit.at >= s.at ? { key, data: hit.value, at: hit.at, error: null, refreshing: false } : s))
     })
     void run()
     return () => { off(); seq.current++ }
-  }, [enabled, key, run])
+  }, [enabled, key, storageKey, run])
 
   const refresh = useCallback((opts?: { coalesceMs?: number }) => run(true, opts?.coalesceMs ?? 0), [run])
   const age = Date.now() - current.at

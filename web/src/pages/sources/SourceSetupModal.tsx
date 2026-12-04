@@ -38,9 +38,10 @@ import {
   type SourceProvider,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { Button, Overlay, SelectField, cx } from '../../ui'
+import { Button, Overlay, SelectField, Switch, cx } from '../../ui'
 import { ClawbotQrCard, type ClawbotConfirmedPayload } from './ClawbotQrCard'
 import { TargetEditor, mergeTargets } from './TargetEditor'
+import { cleanKindTitle } from './sourceDisplay'
 import {
   buildTextImportPayload,
   chatMetadata,
@@ -540,10 +541,8 @@ export function SourceSetupModal({
           ? (lang === 'zh' ? '微信 (WeFlow)' : 'WeChat (WeFlow)')
           : provider === 'imap'
             ? mailBase
-            : t('sources.kind.' + kind)
+            : cleanKindTitle(kind, t('sources.kind.' + kind), lang)
     if (account.trim()) return account.trim()
-    if (testResult?.accountLabel) return `${base} · ${testResult.accountLabel}`
-    if (provider === 'imap' && imapUser.trim()) return `${base} · ${imapUser.trim()}`
     const count = sources.filter((s) => s.kind === kind).length
     return count ? `${base} ${count + 1}` : base
   }
@@ -1410,13 +1409,8 @@ export function SourceSetupModal({
               </div>
 
               {canAllowAll && (
-                <label className="sources-checkbox-row sources-analysis-opt">
-                  <input
-                    type="checkbox"
-                    checked={allowAll}
-                    onChange={(e) => setAllowAll(e.target.checked)}
-                  />
-                  <span>
+                <div className="sources-switch-card is-in-modal">
+                  <div className="sources-switch-copy">
                     <strong>
                       {t(
                         isMail
@@ -1426,10 +1420,21 @@ export function SourceSetupModal({
                             : 'sources.simple.allowAllDynamic',
                       )}
                     </strong>
-                    {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
-                    {isBridge && <small>{t('sources.custom.allowAllSub')}</small>}
-                  </span>
-                </label>
+                    {isMail && <p>{t('sources.simple.allowAllMailSub')}</p>}
+                    {isBridge && <p>{t('sources.custom.allowAllSub')}</p>}
+                  </div>
+                  <Switch
+                    checked={allowAll}
+                    onChange={setAllowAll}
+                    label={t(
+                      isMail
+                        ? 'sources.simple.allowAllMail'
+                        : isBridge
+                          ? 'sources.custom.allowAll'
+                          : 'sources.simple.allowAllDynamic',
+                    )}
+                  />
+                </div>
               )}
 
               {isMail && allowAll ? (
@@ -1470,16 +1475,16 @@ export function SourceSetupModal({
                 {isBridge ? t('sources.custom.lookbackNote') : t('sources.wizard.lookbackNote')}
               </p>
 
-              <label className="sources-checkbox-row sources-analysis-opt">
-                <input
-                  type="checkbox"
-                  checked={cloudAnalysis}
-                  onChange={(e) => setCloudAnalysis(e.target.checked)}
-                />
-                <span>
+              <div className="sources-switch-card is-in-modal">
+                <div className="sources-switch-copy">
                   <strong>{t('sources.simple.aiToggle')}</strong>
-                </span>
-              </label>
+                </div>
+                <Switch
+                  checked={cloudAnalysis}
+                  onChange={setCloudAnalysis}
+                  label={t('sources.simple.aiToggle')}
+                />
+              </div>
 
               <label className="sources-field">
                 {t('sources.simple.nameLabel')}

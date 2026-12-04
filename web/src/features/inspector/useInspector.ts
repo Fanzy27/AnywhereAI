@@ -40,7 +40,7 @@ import {
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import type { PdfRangeSource } from './viewers/PdfViewer'
 
-export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser'
+export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
 /** Why a file is open in preview: the owner opened it, or the agent presented it. */
 export type FileSource = 'user' | 'agent'
 
@@ -105,11 +105,14 @@ export interface InspectorStore {
   tab: InspectorTab
   selectedId: string | null
   activeDiffPath: string | null
+  activeAcceptanceId: string | null
   pendingUrl: { id: number; url: string } | null
   pendingDir: { id: number; path: string } | null
   fileReq: { id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null
   diffReq: { id: number; path: string | null } | null
   subagentReq: { id: number; subagentId: string | null } | null
+  acceptanceReq: { id: number; acceptanceId: string | null } | null
+  infoReq: number
   closedFileReq: { id: number; key: string } | null
   terminalReq: number
   files: OpenFile[]
@@ -131,6 +134,10 @@ export interface InspectorStore {
   setTab: (tab: InspectorTab) => void
   selectSubagent: (id: string | null) => void
   openSubagent: (id: string) => void
+  selectAcceptance?: (id: string | null) => void
+  openAcceptance: (acceptanceId?: string) => void
+  openInfo?: () => void
+  toggleInfo?: () => void
   openDiff: (path?: string) => void
   openTerminal: () => void
   openUrl: (url: string) => void
@@ -244,11 +251,14 @@ export function useInspector(options: {
   }
   const [selectedId, setSelectedIdState] = useState<string | null>(() => initialSnapRef.current!.selectedId)
   const [activeDiffPath, setActiveDiffPathState] = useState<string | null>(() => initialSnapRef.current!.activeDiffPath)
+  const [activeAcceptanceId, setActiveAcceptanceId] = useState<string | null>(null)
   const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
   const [pendingDir, setPendingDir] = useState<{ id: number; path: string } | null>(null)
   const [fileReq, setFileReq] = useState<{ id: number; key: string; path: string; title?: string; inCurrentTab?: boolean } | null>(null)
   const [diffReq, setDiffReq] = useState<{ id: number; path: string | null } | null>(null)
   const [subagentReq, setSubagentReq] = useState<{ id: number; subagentId: string | null } | null>(null)
+  const [acceptanceReq, setAcceptanceReq] = useState<{ id: number; acceptanceId: string | null } | null>(null)
+  const [infoReq, setInfoReq] = useState(0)
   const [closedFileReq, setClosedFileReq] = useState<{ id: number; key: string } | null>(null)
   const [terminalReq, setTerminalReq] = useState(0)
   const [files, setFilesState] = useState<OpenFile[]>(() => initialSnapRef.current!.files)
@@ -265,6 +275,7 @@ export function useInspector(options: {
   const fileReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
   const subagentReqSeq = useRef(0)
+  const acceptanceReqSeq = useRef(0)
   const closedFileReqSeq = useRef(0)
   const fileSeq = useRef(new Map<string, number>())
   const fileAbort = useRef(new Map<string, AbortController>())
@@ -421,11 +432,13 @@ export function useInspector(options: {
       setActivePathState(restored.activePath)
       setSelectedIdState(restoredUi.selectedSubagentId ?? null)
       setActiveDiffPathState(restoredUi.activeDiffPath ?? null)
+      setActiveAcceptanceId(null)
       setPendingUrl(null)
       setPendingDir(null)
       setFileReq(null)
       setDiffReq(null)
       setSubagentReq(null)
+      setAcceptanceReq(null)
       setClosedFileReq(null)
       fileSeq.current = new Map()
       fileGeneration.current++
@@ -1021,6 +1034,32 @@ export function useInspector(options: {
     void refresh()
   }, [refresh, commitPanelState, commitSelectedId])
 
+  const selectAcceptance = useCallback((id: string | null) => {
+    setActiveAcceptanceId(id)
+  }, [])
+
+  const openAcceptance = useCallback((acceptanceId?: string) => {
+    const nextId = acceptanceId?.trim() || null
+    if (nextId !== null) setActiveAcceptanceId(nextId)
+    setAcceptanceReq({ id: ++acceptanceReqSeq.current, acceptanceId: nextId })
+    commitPanelState((cur) => ({ ...cur, tab: 'acceptance', hidden: false, manual: false }))
+  }, [commitPanelState])
+
+  const openInfo = useCallback(() => {
+    setInfoReq((n) => n + 1)
+    commitPanelState((cur) => ({ ...cur, tab: 'info', hidden: false, manual: false }))
+  }, [commitPanelState])
+
+  const toggleInfo = useCallback(() => {
+    commitPanelState((cur) => {
+      if (!cur.hidden && cur.tab === 'info') {
+        return { ...cur, hidden: true, manual: true }
+      }
+      setInfoReq((n) => n + 1)
+      return { ...cur, tab: 'info', hidden: false, manual: false }
+    })
+  }, [commitPanelState])
+
   const openDiff = useCallback((path?: string) => {
     commitActiveDiffPath(path ?? null)
     setDiffReq({ id: ++diffReqSeq.current, path: path ?? null })
@@ -1174,11 +1213,14 @@ export function useInspector(options: {
     tab,
     selectedId,
     activeDiffPath,
+    activeAcceptanceId,
     pendingUrl,
     pendingDir,
     fileReq,
     diffReq,
     subagentReq,
+    acceptanceReq,
+    infoReq,
     closedFileReq,
     terminalReq,
     files,
@@ -1197,6 +1239,10 @@ export function useInspector(options: {
     setTab,
     selectSubagent,
     openSubagent,
+    selectAcceptance,
+    openAcceptance,
+    openInfo,
+    toggleInfo,
     openDiff,
     openTerminal,
     openUrl,

@@ -404,7 +404,7 @@ test('onboarding: MobileOnboarding and Onboarding expose MobileLayoutStylePicker
   assert.ok(webOnb.includes('<MobileLayoutPreview'), 'Onboarding look step renders detailed MobileLayoutPreview')
   assert.ok(!webOnb.includes('mobileSetup.lookBtn'), 'Onboarding no longer references stale mobileSetup.lookBtn key')
   assert.ok(!webOnb.includes('mobileSetup.lookSheetTitle'), 'Onboarding no longer references stale mobileSetup.lookSheetTitle key')
-  assert.ok(webOnb.includes("go(bp === 'phone' && cur.mobileLayoutStyle === 'direct' ? 'chat' : 'today')"), 'Onboarding lands on chosen layout tab on phone')
+  assert.ok(webOnb.includes("go(bp === 'phone' && cur.mobileLayoutStyle === 'roster' ? 'today' : 'chat')"), 'Onboarding lands on chat on desktop/direct and honors phone roster layout')
 })
 
 test('PhoneKeeperProfileSheet: scopes worker counts per project, restricts create-project to Chief, omits layout switch and (低频)', async () => {

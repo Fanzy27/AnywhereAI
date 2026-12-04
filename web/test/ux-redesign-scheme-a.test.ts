@@ -91,13 +91,14 @@ test('resolveProjectModelDisplay dynamically follows agent.preferences -> live c
   assert.equal(nativeFallback.summary, '')
 })
 
-test('Desktop Shell uses Scheme A navigation grouping (3 core top, calendar/docs + separator + sources/settings bottom) and removes top-bar compass', () => {
+test('Desktop Shell uses redesigned 4-core navigation (chat/inbox/today/docs top, separator + sources/settings bottom, no standalone calendar) and removes top-bar compass', () => {
   const shellSrc = readFileSync(resolve(webRoot, 'src/shell/Shell.tsx'), 'utf8')
-  assert.match(shellSrc, /id:\s*'today'[^}]*group:\s*'core'/)
-  assert.match(shellSrc, /id:\s*'inbox'[^}]*group:\s*'core'/)
-  assert.match(shellSrc, /id:\s*'chat'[^}]*group:\s*'core'/)
-  assert.match(shellSrc, /id:\s*'calendar'[^}]*group:\s*'library'/)
-  assert.match(shellSrc, /id:\s*'docs'[^}]*group:\s*'library'/)
+  const chatPos = shellSrc.search(/id:\s*'chat'[^}]*group:\s*'core'[^}]*shortcut:\s*'1'/)
+  const inboxPos = shellSrc.search(/id:\s*'inbox'[^}]*group:\s*'core'[^}]*shortcut:\s*'2'/)
+  const todayPos = shellSrc.search(/id:\s*'today'[^}]*group:\s*'core'[^}]*shortcut:\s*'3'/)
+  const docsPos = shellSrc.search(/id:\s*'docs'[^}]*group:\s*'core'[^}]*shortcut:\s*'4'/)
+  assert.ok(chatPos > 0 && inboxPos > chatPos && todayPos > inboxPos && docsPos > todayPos, 'core NAV order must be chat(1) -> inbox(2) -> today(3) -> docs(4)')
+  assert.doesNotMatch(shellSrc, /id:\s*'calendar'/, 'standalone calendar icon is removed from desktop NAV rail')
   assert.match(shellSrc, /id:\s*'sources'[^}]*group:\s*'system'/)
   assert.match(shellSrc, /id:\s*'settings'[^}]*group:\s*'system'/)
   assert.match(shellSrc, /className="side-sep"/)

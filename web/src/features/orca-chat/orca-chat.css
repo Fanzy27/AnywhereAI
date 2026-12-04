@@ -112,13 +112,58 @@
   background: transparent;
   box-shadow: none;
 }
-/* Inside Bot personal bubble: sleek translucent inset card */
-.page.chat .cx-bot-turn .cx-group {
+/* Inside Bot bubble drawer: clean flat Plan B vertical step timeline (no double card border) */
+.page.chat .cx-bot-turn .cx-group.is-bot-timeline {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 3px;
+}
+:root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group.is-bot-timeline {
+  background: transparent;
+  border: 0;
+}
+.page.chat .cx-bot-turn .cx-group.is-bot-timeline > .orca-row {
+  position: relative;
+}
+.page.chat .cx-bot-turn .cx-group.is-bot-timeline > .orca-row:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 15px;
+  top: 26px;
+  bottom: -5px;
+  width: 1px;
+  background: var(--line-strong);
+  opacity: 0.7;
+  pointer-events: none;
+}
+.page.chat .cx-bot-turn .cx-group.is-bot-timeline .orca-row-head {
+  min-height: 29px;
+  padding: 3px 4px;
+  gap: 9px;
+}
+.page.chat .cx-bot-turn .cx-group.is-bot-timeline .orca-icon-pill {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--surface-card);
+  border: 1px solid var(--line);
+  position: relative;
+  z-index: 1;
+}
+:root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group.is-bot-timeline .orca-icon-pill {
+  background: var(--surface-card);
+  border-color: var(--line-strong);
+}
+/* Fallback for any non-timeline .cx-group inside .cx-bot-turn */
+.page.chat .cx-bot-turn .cx-group:not(.is-bot-timeline) {
   background: color-mix(in srgb, var(--surface) 74%, transparent);
   border-color: color-mix(in srgb, var(--line-strong) 52%, transparent);
   box-shadow: none;
 }
-:root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group {
+:root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group:not(.is-bot-timeline) {
   background: #0f0e16;
   border-color: rgba(255, 255, 255, 0.085);
 }
@@ -566,18 +611,92 @@
 .page.chat .cx-assistant-body ul ul {
   list-style-type: circle;
 }
-.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]) {
+.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="aa-session:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]):not([href^="#/session/"]) {
   color: var(--text);
   text-decoration: underline;
   text-decoration-color: var(--line-strong);
   text-underline-offset: 3px;
   font-weight: 400;
 }
-.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]):hover {
+.page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="aa-session:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]):not([href^="#/session/"]):hover {
   text-decoration-color: var(--text);
 }
-:root[data-theme="dark"] .page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]) {
+:root[data-theme="dark"] .page.chat .cx-assistant-body a:not(.cx-doc-pill):not([href^="aa-doc:"]):not([href^="aa-worker:"]):not([href^="aa-session:"]):not([href^="#/docs/"]):not([href^="#/worker-session/"]):not([href^="#/session/"]) {
   color: var(--text);
+}
+.page.chat .cx-assistant-body a[href^="aa-session:"],
+.page.chat .cx-assistant-body a[href^="#/session/"],
+.page.chat .cx-user-bubble a[href^="aa-session:"],
+.page.chat .cx-hub-body a[href^="aa-session:"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 10px;
+  margin: 2px 2px 0 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+  text-decoration: none;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.page.chat .cx-assistant-body a[href^="aa-session:"]:hover,
+.page.chat .cx-assistant-body a[href^="#/session/"]:hover,
+.page.chat .cx-user-bubble a[href^="aa-session:"]:hover,
+.page.chat .cx-hub-body a[href^="aa-session:"]:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  text-decoration: none;
+}
+.page.chat .cx-assistant-body a[href^="aa-session:"] > svg {
+  display: none;
+}
+.orca-inline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  margin-left: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+}
+.orca-inline-pill.is-session {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface));
+  color: var(--accent);
+}
+.orca-inline-pill.is-session:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.orca-inline-pill.is-acceptance {
+  border-color: color-mix(in srgb, var(--terra) 34%, var(--line));
+  background: var(--terra-soft);
+  color: var(--terra-ink);
+}
+.orca-inline-pill.is-acceptance:hover {
+  border-color: var(--terra);
+  background: color-mix(in srgb, var(--terra) 18%, var(--surface));
+}
+.orca-proposal-inline-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
 }
 .page.chat .cx-assistant-body .md-code-block {
   margin: 10px 0;

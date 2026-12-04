@@ -106,7 +106,7 @@ export const DEFAULT_KINDS: Record<string, KindRule> = {
   agent_stuck: { enabled: true, cooldownSec: 1800 },
   task_stall: { enabled: true, cooldownSec: 14_400 },
   morning_brief: { enabled: true },
-  evening_brief: { enabled: true },
+  evening_brief: { enabled: false },
   weekly_review: { enabled: true },
   monthly_review: { enabled: true },
   report_handoff: { enabled: true },
@@ -135,7 +135,6 @@ const DEFAULTS: ProactivityData = {
   kinds: DEFAULT_KINDS,
   briefs: {
     morning: { enabled: true, time: '08:30' },
-    evening: { enabled: false, time: '21:30' },
     weekly: { enabled: true, weekday: 0, time: '20:00' },
     monthly: { enabled: true, dayOfMonth: 'last', time: '20:30' },
   },
@@ -343,6 +342,16 @@ function normalizeQuietPolicy(
   }
 }
 
+function sanitizeBriefs(raw: unknown, base: ProactivityBriefs = DEFAULTS.briefs): ProactivityBriefs {
+  const merged: ProactivityBriefs = {
+    ...base,
+    ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as ProactivityBriefs) : {}),
+  }
+  // Retired redundant evening_brief schedule: daily_digest is the sole evening summary.
+  delete merged.evening
+  return merged
+}
+
 export class ProactivitySettings {
   private readonly db: Db
   private readonly log: Log
@@ -394,7 +403,7 @@ export class ProactivitySettings {
         DEFAULTS.acceptanceReplyTimeoutHours,
       ),
       kinds: { ...DEFAULT_KINDS, ...rawKinds },
-      briefs: { ...DEFAULTS.briefs, ...((row['briefs'] ?? {}) as ProactivityBriefs) },
+      briefs: sanitizeBriefs(row['briefs'], DEFAULTS.briefs),
       updatedAt: Number(row['updated_at'] ?? 0),
     }
   }
@@ -450,7 +459,7 @@ export class ProactivitySettings {
         ? clampAcceptanceReplyTimeoutHours(patch.acceptanceReplyTimeoutHours, cur.acceptanceReplyTimeoutHours)
         : cur.acceptanceReplyTimeoutHours,
       kinds: { ...cur.kinds, ...(patch.kinds ?? {}) },
-      briefs: { ...cur.briefs, ...(patch.briefs ?? {}) },
+      briefs: sanitizeBriefs(patch.briefs, cur.briefs),
       updatedAt: this.now(),
     }
     await this.db.query(

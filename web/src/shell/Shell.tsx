@@ -1,7 +1,7 @@
-import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { type LucideIcon } from 'lucide-react'
-import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Search, Settings, Radio } from '../ui/icons'
-import { PAGES, useBreakpoint, type PageId } from '../lib/router'
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { ArrowLeft, ArrowRight, type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, MessageCircle, Search, Settings, Radio } from '../ui/icons'
+import { PAGES, useBreakpoint, useHistoryNav, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
 import { hubClient, useDemoMode, useLiveMode } from '../lib/api'
@@ -23,6 +23,7 @@ import { TopBarNotifications } from '../features/notifications/TopBarNotificatio
 import { useReminderCenter, type ReminderCenterController } from '../features/notifications/useReminderCenter'
 import { useDesktopTraySync } from '../features/notifications/useDesktopTraySync'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
+import { setShellInboxBadge, sidebarScopeForPage, toggleSidebarCollapsed, useSidebarCollapsed } from './sidebarState'
 import { usePrefs } from '../pages/settings/prefs'
 import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabLabelKey, phoneTabOf, phoneTabsFor, usePhoneDirectPushed } from './phone'
 
@@ -80,11 +81,10 @@ export function buildScheduledReminders(input: {
 }
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean; group: NavGroup; shortcut?: string }[] = [
-  { id: 'today', icon: House, primary: true, group: 'core', shortcut: '1' },
+  { id: 'chat', icon: MessageCircle, primary: true, group: 'core', shortcut: '1' },
   { id: 'inbox', icon: Inbox, primary: true, group: 'core', shortcut: '2' },
-  { id: 'chat', icon: MessageCircle, primary: true, group: 'core', shortcut: '3' },
-  { id: 'calendar', icon: CalendarDays, primary: false, group: 'library', shortcut: '4' },
-  { id: 'docs', icon: FileText, primary: false, group: 'library', shortcut: '5' },
+  { id: 'today', icon: CalendarDays, primary: true, group: 'core', shortcut: '3' },
+  { id: 'docs', icon: FileText, primary: true, group: 'core', shortcut: '4' },
   { id: 'sources', icon: Radio, primary: false, group: 'system' },
   { id: 'settings', icon: Settings, primary: false, group: 'system' },
 ]
@@ -249,7 +249,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
       } else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // A sheet owns the keyboard while it is open: don't switch pages underneath it.
         if (document.querySelector('[role="dialog"]')) return
-        const idx = Number(e.key); if (idx >= 1 && idx <= 5) navGo(PAGES[idx - 1])
+        const idx = Number(e.key); if (idx >= 1 && idx <= 4) navGo(PAGES[idx - 1])
         if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
       }
     }
@@ -263,13 +263,22 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
     if (!demo) return {}
     return blocking ? { n: blocking, tone: 'alert' } : pending ? { n: pending, tone: 'plain' } : {}
   }
+  const inboxBadge = badgeOf('inbox')
+  useEffect(() => {
+    setShellInboxBadge({ n: inboxBadge.n, tone: inboxBadge.tone })
+  }, [inboxBadge.n, inboxBadge.tone])
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
   const shortcutHint = isApplePlatform() ? '⌘K' : 'Ctrl+K'
+  const sidebarScope = sidebarScopeForPage(page, bp === 'desktop')
+  const sidebarCollapsed = useSidebarCollapsed(sidebarScope)
+  const railCollapsed = sidebarScope === 'rail' && sidebarCollapsed
   const strip = (
     <TopStrip
       page={page}
       phone={bp === 'phone'}
+      sidebarOpen={!sidebarCollapsed}
+      onToggleSidebar={() => toggleSidebarCollapsed(sidebarScope)}
       suppressArrival={suppressInAppArrival}
       refs={windowBar.refs}
       panelWidth={windowBar.panelWidth}
@@ -314,7 +323,7 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
         )}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
-          {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {primaryTabs.map((id) => { const n = NAV.find((x) => x.id === id); if (!n) return null; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={navGo} label={t(phoneTabLabelKey(id))} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
           {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => navGo('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
         <Overlays page={page} go={go} />
@@ -324,16 +333,19 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
   }
 
   return (
-    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')} data-page={page}>
+    <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', bp === 'desktop' && 'app-desktop', page === 'chat' && 'app-chat', railCollapsed && 'is-rail-collapsed')} data-page={page}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
         <nav className="side-nav" data-nav-group="core">
-          {NAV.filter((n) => n.group === 'core').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {NAV.filter((n) => n.group === 'core').map((n) => {
+            const b = badgeOf(n.id)
+            const active = page === n.id || (n.id === 'today' && page === 'calendar')
+            return <SideItem key={n.id} n={n} active={active} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} />
+          })}
         </nav>
         <div className="grow" />
         <nav className="side-nav" data-nav-group="bottom" aria-label={t('nav.more')}>
-          {NAV.filter((n) => n.group === 'library').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
           <div className="side-sep" role="separator" aria-hidden="true" />
           {NAV.filter((n) => n.group === 'system').map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={navGo} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
@@ -359,9 +371,44 @@ export function Shell({ page, param, go, onSelectPage, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, suppressArrival, refs, panelWidth, shortcutHint, onOpenCommand, go, reminderCenter, externalOverlayOpen }: {
+function SidebarToggleIcon({ open, size = 16 }: { open: boolean; size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      {open && <path d="M6 4h3.5v16H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z" fill="currentColor" stroke="none" opacity="0.88" />}
+      <line x1="9.5" y1="4" x2="9.5" y2="20" />
+    </svg>
+  )
+}
+
+function TopStrip({
+  page,
+  phone,
+  sidebarOpen,
+  onToggleSidebar,
+  suppressArrival,
+  refs,
+  panelWidth,
+  shortcutHint,
+  onOpenCommand,
+  go,
+  reminderCenter,
+  externalOverlayOpen,
+}: {
   page: PageId
   phone: boolean
+  sidebarOpen: boolean
+  onToggleSidebar: () => void
   suppressArrival: boolean
   refs: ReturnType<typeof useWindowBarHost>['refs']
   panelWidth: number
@@ -372,6 +419,7 @@ function TopStrip({ page, phone, suppressArrival, refs, panelWidth, shortcutHint
   externalOverlayOpen: boolean
 }) {
   const t = useT()
+  const historyNav = useHistoryNav()
   const onDblClick = (e: React.MouseEvent) => {
     // Only the empty strip background (not a button/input) maximises. macOS + Windows already do this natively for a
     // drag region; asking again would cancel itself out, so we only nudge Linux.
@@ -380,25 +428,65 @@ function TopStrip({ page, phone, suppressArrival, refs, panelWidth, shortcutHint
   }
   return (
     <header className={cx('topstrip', isFullscreen() && 'is-fullscreen')} onDoubleClick={onDblClick}
-      // Desktop navigation already identifies the page; only the phone needs a visible title here.
       data-platform={window.aaNative?.platform ?? 'web'} data-panel-open={panelWidth > 0 ? 'on' : 'off'}
       style={{ '--strip-panel-width': `${panelWidth}px` } as CSSProperties}>
-      <div className="strip-slot strip-navigation" ref={refs.navigation} />
-      {phone && <h2 className="strip-title clamp-1">{t('nav.' + page)}</h2>}
+      <div className="strip-left">
+        {!phone && (
+          <div className="strip-nav-cluster" role="group" aria-label={t('shell.nav')}>
+            <button
+              type="button"
+              className="strip-action strip-nav-btn"
+              data-testid="strip-sidebar-toggle"
+              aria-pressed={sidebarOpen}
+              onClick={onToggleSidebar}
+              aria-label={t('shell.toggleSidebar')}
+              title={t('shell.toggleSidebar')}
+            >
+              <SidebarToggleIcon open={sidebarOpen} size={16} />
+            </button>
+            <button
+              type="button"
+              className="strip-action strip-nav-btn"
+              data-testid="strip-nav-back"
+              disabled={!historyNav.canBack}
+              onClick={historyNav.back}
+              aria-label={t('shell.back')}
+              title={t('shell.back')}
+            >
+              <ArrowLeft size={15} strokeWidth={1.85} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="strip-action strip-nav-btn"
+              data-testid="strip-nav-forward"
+              disabled={!historyNav.canForward}
+              onClick={historyNav.forward}
+              aria-label={t('shell.forward')}
+              title={t('shell.forward')}
+            >
+              <ArrowRight size={15} strokeWidth={1.85} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="strip-action strip-nav-btn strip-search"
+              data-testid="strip-search-btn"
+              onClick={onOpenCommand}
+              aria-label={t('shell.search')}
+              title={`${t('shell.search')} (${shortcutHint})`}
+            >
+              <Search size={15} strokeWidth={1.85} aria-hidden />
+            </button>
+          </div>
+        )}
+        <div className="strip-slot strip-navigation" ref={refs.navigation} />
+        {phone && <h2 className="strip-title clamp-1">{t('nav.' + page)}</h2>}
+      </div>
+
+      {!phone && <div className="strip-center" data-testid="strip-title-slot" ref={refs.title} />}
+
       <div className="strip-actions" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
-        {!phone && (
-          <button
-            type="button"
-            className="strip-action strip-search"
-            onClick={onOpenCommand}
-            aria-label={t('shell.search')}
-            title={`${t('shell.search')} (${shortcutHint})`}
-          >
-            <Search size={14} strokeWidth={1.75} aria-hidden />
-          </button>
-        )}
         {!phone && (
           <TopBarNotifications
             center={reminderCenter}

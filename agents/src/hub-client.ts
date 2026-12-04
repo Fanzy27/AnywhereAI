@@ -14,6 +14,11 @@ export type VaultOverviewResult =
   | { kind: 'not-modified' }
   | { kind: 'unavailable'; reason: string }
 
+export type BotMemoryResult =
+  | { kind: 'ok'; text: string; etag?: string }
+  | { kind: 'not-modified' }
+  | { kind: 'unavailable'; reason: string }
+
 export interface WakeItem {
   id: number
   kind: string
@@ -77,6 +82,8 @@ export interface HubClient {
   fetchBoard(signal?: AbortSignal, etag?: string): Promise<BoardResult>
   /** Bounded overview of the local Vault (directories, purposes, docs, open todos); optional for minimal stubs. */
   fetchVaultOverview?(signal?: AbortSignal, etag?: string): Promise<VaultOverviewResult>
+  /** Compact global + per-bot long-term memory snapshot (`GET /api/v1/chief/bot-memory?bot_id=...`); optional for minimal stubs. */
+  fetchBotMemory?(botId: string, signal?: AbortSignal, etag?: string): Promise<BotMemoryResult>
   /** Scoped board for a single Managed Project (`GET /api/v1/projects/:id/board`). */
   fetchProjectBoard?(projectId: string, signal?: AbortSignal): Promise<BoardResult>
   /** List active/paused Managed Project Bot descriptors (`GET /api/v1/chief/project-bots`). */
@@ -263,6 +270,24 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
       const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
       try {
         const response = await fetchImpl(base + config.vaultOverviewPath, {
+          headers: { ...authHeaders(config.token), accept: 'application/json, text/plain', ...(etag === undefined ? {} : { 'if-none-match': etag }) },
+          signal: merged,
+        })
+        if (response.status === 304) return { kind: 'not-modified' }
+        if (!response.ok) return { kind: 'unavailable', reason: `HTTP ${response.status}` }
+        const text = await readBoardText(response)
+        const tag = response.headers.get('etag')
+        return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
+      } catch (error) {
+        return { kind: 'unavailable', reason: error instanceof Error ? error.name : 'error' }
+      }
+    },
+    async fetchBotMemory(botId, signal, etag) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      const cleanId = botId.trim() || 'chief'
+      try {
+        const response = await fetchImpl(`${base}${config.botMemoryPath}?bot_id=${encodeURIComponent(cleanId)}`, {
           headers: { ...authHeaders(config.token), accept: 'application/json, text/plain', ...(etag === undefined ? {} : { 'if-none-match': etag }) },
           signal: merged,
         })

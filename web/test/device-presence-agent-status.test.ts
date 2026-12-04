@@ -190,7 +190,7 @@ test('SessionList SSR: always shows device online status and never renders idle/
 
     const noop = () => {}
 
-    function renderWith(expanded: Record<string, boolean>) {
+    function renderWith(workAgentsOpen: boolean) {
       return renderToStaticMarkup(
         <StoreProvider>
           <I18nProvider lang="zh">
@@ -204,7 +204,8 @@ test('SessionList SSR: always shows device online status and never renders idle/
               unread={{}}
               loading={false}
               pinned={new Set()}
-              initialExpandedDevices={expanded}
+              initialTab="bots"
+              initialWorkAgentsOpen={workAgentsOpen}
               onPick={noop}
               onPickAgent={noop}
               onAddBot={noop}
@@ -224,43 +225,39 @@ test('SessionList SSR: always shows device online status and never renders idle/
       )
     }
 
-    export const renderCollapsed = () => renderWith({})
-    export const renderExpanded = () => renderWith({ dev_mac: true, dev_pc: true, dev_gpu: true })
+    export const renderCollapsed = () => renderWith(false)
+    export const renderExpanded = () => renderWith(true)
   `)
 
   const collapsedHtml = ui.renderCollapsed()
-  // Collapsed device headers must display online, intermittent, and offline statuses (dot + label)
-  assert.ok(collapsedHtml.includes('aria-label="my-mac · 在线"'), 'collapsed online device shows 在线')
-  assert.ok(collapsedHtml.includes('data-device-state="online"><span class="dot dot-online" aria-hidden="true"></span><span class="chat-device-state-label">在线</span>'), 'online device shows green dot + 在线')
-  assert.ok(collapsedHtml.includes('aria-label="field-pad · 间歇在线"'), 'intermittent device shows 间歇在线')
-  assert.ok(collapsedHtml.includes('data-device-state="intermittent"><span class="dot dot-intermittent" aria-hidden="true"></span><span class="chat-device-state-label">间歇在线</span>'), 'intermittent device shows hollow dot + 间歇在线')
-  assert.ok(collapsedHtml.includes('aria-label="office-pc · 离线"'), 'offline device shows 离线')
-  assert.ok(collapsedHtml.includes('data-device-state="offline"><span class="dot dot-offline" aria-hidden="true"></span><span class="chat-device-state-label">离线</span>'), 'offline device shows grey dot + 离线')
+  assert.ok(collapsedHtml.includes('data-work-agents-open="false"'), 'Work Agents defaults collapsed')
+  assert.ok(collapsedHtml.includes('3 就绪') && collapsedHtml.includes('chat-wa-warn-dot'), 'collapsed Work Agents surfaces ready count and needs_login dot')
 
   const expandedHtml = ui.renderExpanded()
-  // Expanded device headers STILL show online/offline status
-  assert.ok(expandedHtml.includes('aria-expanded="true" aria-label="my-mac · 在线"'), 'expanded online device keeps 在线 status')
-  assert.ok(expandedHtml.includes('aria-expanded="true" aria-label="office-pc · 离线"'), 'expanded offline device keeps 离线 status')
+  assert.ok(expandedHtml.includes('data-device-state="online"><span class="dot dot-online" aria-hidden="true"></span><span class="chat-device-state-label">在线</span>'), 'online device shows green dot + 在线')
+  assert.ok(expandedHtml.includes('data-device-state="intermittent"><span class="dot dot-intermittent" aria-hidden="true"></span><span class="chat-device-state-label">间歇在线</span>'), 'intermittent device shows hollow dot + 间歇在线')
+  assert.ok(expandedHtml.includes('data-device-state="offline"><span class="dot dot-offline" aria-hidden="true"></span><span class="chat-device-state-label">离线</span>'), 'offline device shows grey dot + 离线')
 
   // Bot row keeps its single-session 空闲 status
   assert.ok(expandedHtml.includes('aria-label="Anywhere · 空闲"'), 'single-session Bot keeps 空闲 status')
 
-  // Device agent rows under my-mac must NEVER show 空闲 or 工作中
-  const nestedRows = expandedHtml.match(/<button class="chat-agent-row is-nested[\s\S]*?<\/button>/g) ?? []
-  assert.equal(nestedRows.length, 4, 'expected 4 expanded device agent rows (2 mac + 1 pc + 1 gpu)')
-  const macClaudeRow = nestedRows.find((r) => r.includes('my-mac · Claude Code'))
-  const macCodexRow = nestedRows.find((r) => r.includes('my-mac · Codex'))
-  const pcCodexRow = nestedRows.find((r) => r.includes('office-pc · Codex'))
-  const gpuClaudeRow = nestedRows.find((r) => r.includes('lab-gpu · Claude Code'))
+  // Device Work Agent rows must NEVER show 空闲 or 工作中
+  const nestedRows = expandedHtml.match(/<div class="chat-wa-row[\s\S]*?<\/div>/g) ?? []
+  assert.equal(nestedRows.length, 5, 'expected 5 expanded Work Agent rows across 4 devices')
+  const macClaudeRow = nestedRows.find((r) => r.includes('dev_mac:claude'))
+  const macCodexRow = nestedRows.find((r) => r.includes('dev_mac:codex'))
+  const pcCodexRow = nestedRows.find((r) => r.includes('dev_pc:codex'))
+  const gpuClaudeRow = nestedRows.find((r) => r.includes('dev_gpu:claude'))
   assert.ok(macClaudeRow && macCodexRow && pcCodexRow && gpuClaudeRow)
 
   for (const row of [macClaudeRow, macCodexRow, pcCodexRow]) {
     assert.ok(!row.includes('空闲'), 'device agent row must not display 空闲: ' + row)
     assert.ok(!row.includes('工作中'), 'device agent row must not display 工作中: ' + row)
-    assert.ok(!row.includes('chat-agent-status'), 'healthy or device-offline nested agent row has no idle/busy status badge: ' + row)
   }
+  assert.ok(macClaudeRow.includes('data-work-agent-action="new"'), 'ready work agent offers hover/selected + new-session action')
+  assert.equal(macClaudeRow.includes('>直连<'), false, 'ready work agent no longer shows always-visible 直连 pill')
   assert.ok(pcCodexRow.includes('is-offline'), 'agent under offline device is visually dimmed')
-  assert.ok(gpuClaudeRow.includes('已阻塞') && gpuClaudeRow.includes('dot-blocked'), 'blocked device agent still surfaces 已阻塞')
+  assert.ok(gpuClaudeRow.includes('data-work-agent-status="needs_login"') && gpuClaudeRow.includes('data-work-agent-action="login">登录<'), 'blocked/needs-login work agent surfaces 登录 action')
 })
 
 test('DraftSession & PhoneChatList SSR: device presence shown cleanly without idle/busy on device agents', async () => {

@@ -4,7 +4,7 @@ import { Plus } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { displayLabel } from '../../lib/labels'
 import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
-import { AutoGrowTextarea, Button, SelectField, cx } from '../../ui'
+import { AutoGrowTextarea, Button, SelectField, Switch, cx } from '../../ui'
 import { isInboxSubject, targetIdGuidance } from './sourceGuidance'
 
 const SUBJECTS: SubjectKind[] = [
@@ -79,35 +79,43 @@ export function TargetEditor({
     <div className={cx('sources-target-editor', compact && 'is-compact')}>
       <div className="sources-target-list">
         {value.map((v, i) => {
-          const showNote = !compact || Boolean(openNotes[v.id]) || Boolean(v.note.trim())
+          const showNote = !compact
+            ? v.enabled || Boolean(v.note.trim())
+            : Boolean(openNotes[v.id]) || Boolean(v.note.trim())
+          const name = displayLabel(v.label)
           return (
             <article
               className={cx('sources-target', !v.enabled && 'disabled', compact && 'is-compact')}
               key={v.id}
             >
               <div className="sources-target-row">
-                <label className="sources-target-check">
-                  <input
-                    type="checkbox"
+                <div className="sources-target-main">
+                  <span className={cx('sources-target-dot', v.enabled && 'is-on')} aria-hidden />
+                  <div className="sources-target-copy">
+                    <div className="sources-target-title-row">
+                      <strong>{name}</strong>
+                      <span className="sources-target-kind">{t('sources.subject.' + v.kind)}</span>
+                    </div>
+                    {!compact && <code className="sources-target-id">{v.id}</code>}
+                  </div>
+                </div>
+                <div className="sources-target-controls">
+                  {compact && v.enabled && !showNote && (
+                    <button
+                      type="button"
+                      className="sources-link-btn sources-target-note-toggle"
+                      onClick={() => setOpenNotes((cur) => ({ ...cur, [v.id]: true }))}
+                    >
+                      + {t('sources.simple.addNote')}
+                    </button>
+                  )}
+                  <Switch
                     checked={v.enabled}
-                    onChange={(e) => change(i, { enabled: e.target.checked })}
+                    onChange={(next) => change(i, { enabled: next })}
+                    label={name}
                   />
-                  <span>
-                    <strong>{displayLabel(v.label)}</strong>
-                    <small>{t('sources.subject.' + v.kind)}</small>
-                  </span>
-                </label>
-                {compact && !showNote && (
-                  <button
-                    type="button"
-                    className="sources-link-btn sources-target-note-toggle"
-                    onClick={() => setOpenNotes((cur) => ({ ...cur, [v.id]: true }))}
-                  >
-                    + {t('sources.simple.addNote')}
-                  </button>
-                )}
+                </div>
               </div>
-              {!compact && <code className="sources-target-id">{v.id}</code>}
               {showNote && (
                 compact ? (
                   <input
@@ -119,10 +127,10 @@ export function TargetEditor({
                   />
                 ) : (
                   <label className="sources-target-note-label">
-                    {t('sources.targetNote')}
+                    <span>{t('sources.targetNote')}</span>
                     <AutoGrowTextarea
                       className="input sources-target-note"
-                      minRows={2}
+                      minRows={1}
                       value={v.note}
                       maxLength={2000}
                       onChange={(e) => change(i, { note: e.target.value })}
@@ -195,6 +203,7 @@ export function TargetEditor({
                 <small className="sources-field-hint">{t(guidance.hintKey)}</small>
               </label>
               <Button
+                variant="primary"
                 disabled={
                   !id.trim() ||
                   !label.trim() ||

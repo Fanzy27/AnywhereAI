@@ -1,22 +1,41 @@
 .app { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); grid-template-rows: auto 1fr; height: 100dvh; background: var(--bg); }
 .app-compact { grid-template-columns: var(--sidebar-w-compact) minmax(0, 1fr); }
+.app-compact.is-rail-collapsed { grid-template-columns: 0px minmax(0, 1fr); }
+.app-compact.is-rail-collapsed > .sidebar { display: none; }
+/* Desktop Chat single-rail merge: outer 50px rail glides smoothly 50px -> 0px in 1:1 sync with Chat sidebar morph */
+.app-compact.app-desktop.app-chat:not(.is-rail-collapsed) {
+  grid-template-columns: var(--chat-rail-w, var(--sidebar-w-compact)) minmax(0, 1fr);
+}
+.app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar {
+  min-width: 0;
+  border-right-color: color-mix(in srgb, var(--line) calc(var(--chat-rail-ratio, 1) * 100%), transparent);
+}
+.app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar > * {
+  opacity: clamp(0, calc(var(--chat-rail-ratio, 1) * 1.15 - 0.15), 1);
+  transform: translateX(calc(-14px * (1 - var(--chat-rail-ratio, 1)))) scale(calc(0.92 + 0.08 * var(--chat-rail-ratio, 1)));
+  transform-origin: left center;
+}
+:root[data-chat-dock="on"] .app-compact.app-desktop.app-chat:not(.is-rail-collapsed) > .sidebar {
+  pointer-events: none;
+  visibility: hidden;
+}
 .app-phone { display: flex; flex-direction: column; grid-template-columns: none; grid-template-rows: none; }
 
 /* sidebar (Orca-matched #f5f5f5 rail + crisp #0a0a0a active/hover ink) */
 .sidebar { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3) var(--s2); border-right: 1px solid var(--line); background: var(--bg); overflow-y: auto; overflow-x: hidden; }
 .app-compact .sidebar { align-items: center; padding: 12px 0 12px; gap: 4px; }
 .brand { display: flex; align-items: center; gap: var(--s2); padding: 2px 0 8px; font-weight: 500; font-size: var(--fs-lg); letter-spacing: -.015em; }
-.brand-mark { width: 26px; height: 26px; border-radius: 8px; color: var(--text); background: var(--surface-3); border: 1px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; box-shadow: none; }
+.brand-mark { width: 32px; height: 32px; border-radius: 9px; color: var(--text); background: var(--surface-card); border: 1px solid var(--line); display: inline-flex; align-items: center; justify-content: center; box-shadow: var(--shadow-card); }
 .capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); }
 .capture-cta:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.side-nav { display: flex; flex-direction: column; gap: 3px; width: 100%; align-items: center; }
+.side-nav { display: flex; flex-direction: column; gap: 4px; width: 100%; align-items: center; }
 .side-sep { height: 1px; width: 20px; background: var(--line-strong); opacity: .7; margin: 5px auto; flex: none; }
-.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro); width: 100%; }
+.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 9px; border: 1px solid transparent; color: var(--text-2); font-size: var(--fs-ui); font-weight: var(--fw-ui); transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro); width: 100%; }
 .side-item.is-system:not(.active):not(:hover) { color: var(--text-3); }
-.app-compact .side-item { justify-content: center; padding: 0; width: 34px; height: 34px; min-height: 34px; border-radius: 8px; }
+.app-compact .side-item { justify-content: center; padding: 0; width: 36px; height: 36px; min-height: 36px; border-radius: 9px; }
 .app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
 .side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
-.side-item.active { background: var(--surface-3); color: var(--text); font-weight: var(--fw-semi); }
+.side-item.active { background: var(--surface-card); border-color: var(--line-strong); color: var(--text); font-weight: var(--fw-semi); box-shadow: var(--shadow-card); }
 .side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
 .side-item:hover .side-hint { opacity: 1; }
 .cmdk { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); }
@@ -80,7 +99,7 @@
  * collapses cleanly to 0px so there is no dead grey bar slicing across Today / Inbox / Docs / Calendar.
  */
 .app > .topstrip { grid-column: 1 / -1; grid-row: 1; }
-.app > .topstrip[data-platform="web"] { height: 34px; min-height: 34px; }
+.app > .topstrip[data-platform="web"] { height: 38px; min-height: 38px; }
 .app > .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"])) {
   height: 0; min-height: 0; padding: 0; border-bottom: 0; overflow: hidden;
 }
@@ -88,19 +107,32 @@
 .topstrip {
   --tb-l: max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px));
   --tb-r: var(--strip-inset-right, 0px);
-  display: flex; align-items: center; gap: var(--s2);
-  height: var(--strip-h, 34px); min-height: var(--strip-h, 34px);
-  padding: 0 var(--s2) 0 calc(var(--tb-l) + var(--s2));
-  padding-right: calc(var(--tb-r) + var(--s2));
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: var(--s3);
+  height: max(var(--strip-h, 34px), 38px); min-height: max(var(--strip-h, 34px), 38px);
+  padding: 0 var(--s3) 0 calc(var(--tb-l) + var(--s2));
+  padding-right: calc(var(--tb-r) + var(--s3));
   background: var(--bg); border-bottom: 1px solid var(--line);
   -webkit-app-region: drag; app-region: drag;
   user-select: none; -webkit-user-select: none;
 }
+.app-phone > .topstrip { display: flex; }
+.topstrip[data-panel-open="on"] { display: flex; }
+.topstrip[data-panel-open="on"] .strip-left { flex: 0 0 auto; }
+.topstrip[data-panel-open="on"] .strip-center { flex: 1 1 auto; }
+.topstrip[data-panel-open="on"] .strip-actions { flex: 0 1 auto; margin-left: 0; }
 /* Anything clickable has to opt out of the drag region or it cannot be clicked at all. */
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
+.topstrip .strip-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.topstrip .strip-center { display: flex; align-items: center; justify-content: center; min-width: 0; }
+.topstrip .strip-nav-cluster { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.topstrip .strip-action.strip-nav-btn { width: 28px; height: 26px; min-width: 28px; min-height: 26px; color: var(--text-2); }
+.topstrip .strip-action.strip-nav-btn:hover { background: color-mix(in srgb, var(--text) 6%, transparent); color: var(--text); }
+.topstrip .strip-action.strip-nav-btn[aria-pressed="true"] { background: transparent; color: var(--text-2); }
+.topstrip .strip-action.strip-nav-btn[aria-pressed="true"]:hover { background: color-mix(in srgb, var(--text) 6%, transparent); color: var(--text); }
+.topstrip .strip-action.strip-nav-btn:disabled { opacity: 0.34; cursor: default; pointer-events: none; }
 .topstrip .strip-title { font-size: var(--fs-ui); font-weight: var(--fw-semi); letter-spacing: -.005em; color: var(--text); min-width: 0; }
 .topstrip .strip-actions {
-  display: flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; height: 100%;
+  display: flex; align-items: center; justify-content: flex-end; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; height: 100%;
 }
 .topstrip .strip-slot { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip[data-panel-open="on"] .strip-panel {
@@ -175,6 +207,9 @@
   margin: 0 7px 7px 0;
   border-radius: 12px;
   border: 1px solid var(--line);
+}
+.app:not(.app-phone).is-rail-collapsed .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
+  margin-left: 7px;
 }
 .app:not(.app-phone):has(> .topstrip[data-platform="web"]:not(:has(button, a, input, [role="tab"]))) .page-slot[data-active="on"]:not([data-page="chat"]):not([data-page="docs"]):not([data-page="inbox"]) {
   margin-top: 7px;

@@ -11,6 +11,7 @@
  */
 import {
   AlertCircle,
+  BookOpen,
   Files,
   FolderSearch,
   GitBranch,
@@ -35,6 +36,8 @@ import { baseName, entryStatus, type FileOpenRequest } from './model'
 import { FileTypeIcon } from './fileIcons'
 import { FilesTab } from './FilesTab'
 import { SubagentsTab } from './SubagentsTab'
+import { AcceptanceTab } from './AcceptanceTab'
+import { BotInfoTab, type BotInfoContext } from './BotInfoTab'
 import { BrowserTab, type BrowserTabStateUpdate } from './BrowserTab'
 import { browserTabLabel, sanitizeBrowserUrl } from './browserTabs'
 import {
@@ -72,7 +75,7 @@ import {
 } from './workspaceTabs'
 import './workbench.css'
 
-const ALL_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser']
+const ALL_TABS: readonly InspectorTab[] = ['files', 'changes', 'subagents', 'terminal', 'browser', 'acceptance', 'info']
 const URL_HINT_RE = /^(?:https?:\/\/|localhost(?::\d+)?(?:\/|$)|127\.0\.0\.1(?::\d+)?(?:\/|$)|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/|$))/i
 
 function looksLikePath(raw: string): boolean {
@@ -96,7 +99,7 @@ function hydrateSessionWorkspace(
     ? store.files.find((f) => openFileKey(f) === store.activePath)
     : undefined
   const legacyBrowser = readSessionBrowserTabs(store.cacheKey)?.tabs
-  return sanitizeWorkspaceTabs(saved, {
+  const base = sanitizeWorkspaceTabs(saved, {
     sessionId,
     initialTab: store.tab,
     allowedTabs,
@@ -105,6 +108,13 @@ function hydrateSessionWorkspace(
       : null,
     legacyBrowserTabs: legacyBrowser,
   })
+  if (store.tab === 'acceptance' && store.acceptanceReq && allowedTabs.includes('acceptance')) {
+    return openSingletonWorkspaceTab(base, sessionId, 'acceptance').state
+  }
+  if (store.tab === 'info' && store.infoReq > 0 && allowedTabs.includes('info')) {
+    return openSingletonWorkspaceTab(base, sessionId, 'info').state
+  }
+  return base
 }
 
 interface WorkspaceLauncherProps {
@@ -115,12 +125,15 @@ interface WorkspaceLauncherProps {
   allowTerminal: boolean
   allowBrowser: boolean
   allowSubagents: boolean
+  allowAcceptance: boolean
+  pendingAcceptancesCount: number
   runningSubagents: number
   focusTick: number
   onPickFiles: (opts?: { treeOpen?: boolean }) => void
   onPickTerminal: () => void
   onPickBrowser: (url?: string) => void
   onPickSubagents: () => void
+  onPickAcceptance: () => void
   onPickFile: (req: FileOpenRequest) => void
   onPickPresented: (keyOrPath: string) => void
   onJumpPath: (path: string) => void
@@ -134,12 +147,15 @@ function WorkspaceLauncher({
   allowTerminal,
   allowBrowser,
   allowSubagents,
+  allowAcceptance,
+  pendingAcceptancesCount,
   runningSubagents,
   focusTick,
   onPickFiles,
   onPickTerminal,
   onPickBrowser,
   onPickSubagents,
+  onPickAcceptance,
   onPickFile,
   onPickPresented,
   onJumpPath,
@@ -431,6 +447,28 @@ function WorkspaceLauncher({
               <div className="aa-launcher-card-desc">{subagentSubtitle}</div>
             </button>
           )}
+
+          {allowAcceptance && (
+            <button
+              type="button"
+              className="aa-launcher-card"
+              data-testid="launcher-open-acceptance"
+              onClick={onPickAcceptance}
+            >
+              <div className="aa-launcher-card-top">
+                <span className="aa-launcher-card-ic"><PackageCheck size={15} strokeWidth={1.75} aria-hidden /></span>
+                {pendingAcceptancesCount > 0 ? (
+                  <span className="orca-pane-count is-terra">{pendingAcceptancesCount}</span>
+                ) : null}
+              </div>
+              <div className="aa-launcher-card-title">{t('wb.tabs.acceptance')}</div>
+              <div className="aa-launcher-card-desc">
+                {pendingAcceptancesCount > 0
+                  ? t('wb.ws.card.acceptancePending', { n: pendingAcceptancesCount })
+                  : t('wb.ws.card.acceptanceDesc')}
+              </div>
+            </button>
+          )}
         </div>
 
         {/* Quick Jump section for deliverables / recent / changed files */}
@@ -469,7 +507,22 @@ function WorkspaceLauncher({
   )
 }
 
-export const Inspector = memo(function Inspector({ store, sessionId, terminalSessionId, sessionEngineRef, agentId, deviceId, cwd, events, tabs, fullscreenOverlay = false, go }: {
+export const Inspector = memo(function Inspector({
+  store,
+  sessionId,
+  terminalSessionId,
+  sessionEngineRef,
+  agentId,
+  deviceId,
+  cwd,
+  events,
+  tabs,
+  fullscreenOverlay = false,
+  acceptanceCtx,
+  botInfoCtx,
+  pendingAcceptancesCount = 0,
+  go,
+}: {
   store: InspectorStore
   sessionId: string
   /** Optional alternate session id for remote PTY HTTP transport (defaults to `sessionId`). */
@@ -481,10 +534,21 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
   deviceId?: string
   cwd?: string
   events: AgentEvent[]
-  /** Optional subset of sidebar capabilities to expose (defaults to all 5). */
+  /** Optional subset of sidebar capabilities to expose (defaults to all 7). */
   tabs?: readonly InspectorTab[]
   /** When true (Inbox right sidebar), expanding fills the entire viewport cleanly with an in-panel exit bar instead of merely widening inside the split pane. */
   fullscreenOverlay?: boolean
+  /** Context for the In-Chat Acceptance tab (session/project/super + jump to work session). */
+  acceptanceCtx?: {
+    sessionId?: string
+    projectId?: string
+    isSuper?: boolean
+    onOpenWorkSession?: (sessionId: string) => void
+  }
+  /** Context for the concise Bot & Project Info / Memory tab (opened from the floating Bot pill). */
+  botInfoCtx?: BotInfoContext
+  /** Pending acceptances badge count shown on the Acceptance workspace tab & launcher card. */
+  pendingAcceptancesCount?: number
   go: PageProps['go']
 }) {
   const t = useT()
@@ -505,6 +569,8 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
   const allowSubagents = hasTab('subagents')
   const allowTerminal = hasTab('terminal')
   const allowBrowser = hasTab('browser')
+  const allowAcceptance = hasTab('acceptance')
+  const allowInfo = Boolean(botInfoCtx) && hasTab('info')
 
   const [wsState, setWsState] = useState<WorkspaceTabsState>(() =>
     hydrateSessionWorkspace(store, sessionId, allowedTabs),
@@ -527,6 +593,8 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
   const lastUrlReqRef = useRef(store.pendingUrl?.id ?? 0)
   const lastTermReqRef = useRef(store.terminalReq)
   const lastSubReqRef = useRef(store.subagentReq?.id ?? 0)
+  const lastAccReqRef = useRef(store.acceptanceReq?.id ?? 0)
+  const lastInfoReqRef = useRef(store.infoReq ?? 0)
   const lastClosedFileReqRef = useRef(store.closedFileReq?.id ?? 0)
 
   // Re-hydrate isolated workspace tabs when switching sessions on a mounted Inspector (e.g. Inbox).
@@ -544,6 +612,8 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
     lastUrlReqRef.current = store.pendingUrl?.id ?? 0
     lastTermReqRef.current = store.terminalReq
     lastSubReqRef.current = store.subagentReq?.id ?? 0
+    lastAccReqRef.current = store.acceptanceReq?.id ?? 0
+    lastInfoReqRef.current = store.infoReq ?? 0
     lastClosedFileReqRef.current = store.closedFileReq?.id ?? 0
   }, [sessionId, store, allowedTabs])
 
@@ -654,6 +724,26 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
     setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'subagents').state)
   }, [store.subagentReq, allowSubagents, sessionId])
 
+  // Consume deep-link: openAcceptance from chat pills, header badges, or context bar.
+  useEffect(() => {
+    const req = store.acceptanceReq
+    if (!req || req.id <= lastAccReqRef.current) return
+    lastAccReqRef.current = req.id
+    if (!allowAcceptance) return
+    setLimitNotice(null)
+    setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'acceptance').state)
+  }, [store.acceptanceReq, allowAcceptance, sessionId])
+
+  // Consume deep-link: openInfo / toggleInfo from the floating Bot/Keeper capsule pill.
+  useEffect(() => {
+    const req = store.infoReq ?? 0
+    if (req <= lastInfoReqRef.current) return
+    lastInfoReqRef.current = req
+    if (!allowInfo) return
+    setLimitNotice(null)
+    setWsState((prev) => openSingletonWorkspaceTab(prev, sessionId, 'info').state)
+  }, [store.infoReq, allowInfo, sessionId])
+
   // Prune closed files from file-tab history so closed files never render dead entries.
   useEffect(() => {
     const req = store.closedFileReq
@@ -746,6 +836,8 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
       | { kind: 'files'; entry?: FileHistoryEntry; treeOpen?: boolean }
       | { kind: 'terminal' }
       | { kind: 'subagents' }
+      | { kind: 'acceptance' }
+      | { kind: 'info' }
       | { kind: 'browser'; url?: string },
   ) => {
     setWsState((prev) => {
@@ -794,6 +886,18 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
         ...(runningSubagents > 0 ? { live: true } : store.subagents.length > 0 ? { badge: store.subagents.length } : {}),
       }
     }
+    if (tab.kind === 'acceptance') {
+      const label = t('wb.tabs.acceptance')
+      return {
+        label,
+        title: label,
+        ...(pendingAcceptancesCount > 0 ? { badge: pendingAcceptancesCount } : {}),
+      }
+    }
+    if (tab.kind === 'info') {
+      const label = t('wb.tabs.info')
+      return { label, title: botInfoCtx?.agent.name ? `${botInfoCtx.agent.name} · ${label}` : label }
+    }
     const label = browserTabLabel(
       { title: tab.browserTitle ?? '', url: tab.url ?? '', initialUrl: tab.initialUrl ?? '' },
       t('wb.tabs.browser'),
@@ -812,6 +916,8 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
     }
     if (tab.kind === 'terminal') return <TerminalSquare size={13} strokeWidth={1.75} aria-hidden />
     if (tab.kind === 'subagents') return <Bot size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'acceptance') return <PackageCheck size={13} strokeWidth={1.75} aria-hidden />
+    if (tab.kind === 'info') return <BookOpen size={13} strokeWidth={1.75} aria-hidden />
     if (tab.browserLoading) return <Loader2 size={12} className="cx-spin" aria-hidden />
     if (tab.browserError) return <AlertCircle size={12} className="aa-ws-tab-err-ic" aria-hidden />
     return <Globe size={13} strokeWidth={1.75} aria-hidden />
@@ -982,12 +1088,15 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
               allowTerminal={allowTerminal}
               allowBrowser={allowBrowser}
               allowSubagents={allowSubagents}
+              allowAcceptance={allowAcceptance}
+              pendingAcceptancesCount={pendingAcceptancesCount}
               runningSubagents={runningSubagents}
               focusTick={launcherFocusTick}
               onPickFiles={(opts) => handleConvertActive({ kind: 'files', entry: { view: 'hub' }, treeOpen: opts?.treeOpen })}
               onPickTerminal={() => handleConvertActive({ kind: 'terminal' })}
               onPickBrowser={(url) => handleConvertActive({ kind: 'browser', ...(url ? { url } : {}) })}
               onPickSubagents={() => handleConvertActive({ kind: 'subagents' })}
+              onPickAcceptance={() => handleConvertActive({ kind: 'acceptance' })}
               onPickFile={(req) => store.openFile(req, { inCurrentTab: true })}
               onPickPresented={(key) => store.openPresented(key, { inCurrentTab: true })}
               onJumpPath={(path) => {
@@ -1033,6 +1142,31 @@ export const Inspector = memo(function Inspector({ store, sessionId, terminalSes
         {allowSubagents && activeWsTab.kind === 'subagents' && (
           <div className="orca-sidebar-pane" role="tabpanel">
             <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
+          </div>
+        )}
+
+        {/* In-Chat Acceptance pane */}
+        {allowAcceptance && activeWsTab.kind === 'acceptance' && (
+          <div className="orca-sidebar-pane" role="tabpanel">
+            <AcceptanceTab
+              sessionId={acceptanceCtx?.sessionId ?? sessionId}
+              projectId={acceptanceCtx?.projectId}
+              isSuper={acceptanceCtx?.isSuper}
+              selectedAcceptanceId={store.activeAcceptanceId}
+              onSelectAcceptance={(id) => store.selectAcceptance?.(id)}
+              go={go}
+              onOpenWorkSession={acceptanceCtx?.onOpenWorkSession}
+              onOpenFile={allowFiles ? (req) => store.openFile(req) : undefined}
+              onOpenUrl={allowBrowser ? (url) => store.openUrl(url) : undefined}
+              activeFileKey={store.activePath}
+            />
+          </div>
+        )}
+
+        {/* Concise Bot & Project Info / Memory pane */}
+        {allowInfo && botInfoCtx && activeWsTab.kind === 'info' && (
+          <div className="orca-sidebar-pane" role="tabpanel">
+            <BotInfoTab ctx={botInfoCtx} go={go} />
           </div>
         )}
 

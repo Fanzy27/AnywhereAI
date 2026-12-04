@@ -566,3 +566,159 @@ test('desktop pet suppresses proactive alert popups while main window is active/
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('pet-renderer keeps Q-Cat mascot colors fixed across light/dark theme and accent color switches', () => {
+  const vm = require('node:vm')
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'pet', 'pet-renderer.js'), 'utf8')
+
+  const makeEl = (id) => {
+    const attrs = new Map()
+    const classes = new Set()
+    const el = {
+      id,
+      attrs,
+      style: {},
+      dataset: {},
+      innerHTML: '',
+      textContent: '',
+      placeholder: '',
+      title: '',
+      value: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          const next = force === undefined ? !classes.has(c) : Boolean(force)
+          if (next) classes.add(c)
+          else classes.delete(c)
+          return next
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      addEventListener() {},
+      querySelectorAll: () => [],
+    }
+    return el
+  }
+
+  const elements = new Map()
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id))
+    return elements.get(id)
+  }
+  const blushEllipses = [makeEl('blush-l'), makeEl('blush-r')]
+  getEl('cat-blush').querySelectorAll = (sel) => (sel === 'ellipse' ? blushEllipses : [])
+
+  const cssVars = new Map()
+  let onSnapshotCb = null
+  let rafCallback = null
+  const timers = []
+
+  const sandbox = {
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => {
+      rafCallback = fn
+      return 1
+    },
+    setInterval: () => {
+      const id = timers.length + 1
+      timers.push(id)
+      return id
+    },
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: { platform: 'MacIntel' },
+    URLSearchParams,
+    document: {
+      hidden: false,
+      body: { dataset: {} },
+      documentElement: {
+        style: {
+          setProperty: (k, v) => cssVars.set(k, String(v)),
+        },
+      },
+      getElementById: (id) => getEl(id),
+      addEventListener() {},
+    },
+    window: {
+      innerWidth: 500,
+      innerHeight: 560,
+      location: { search: '' },
+      aaPetWindow: {
+        platform: 'darwin',
+        ready() {},
+        setViewMode() {},
+        setInteractive() {},
+        setKeepOpen() {},
+        dispatchAction() {},
+        onState() {},
+        onSnapshot: (cb) => { onSnapshotCb = cb },
+        onResult() {},
+        onClipboardFiles() {},
+        onCopySelection() {},
+      },
+      addEventListener() {},
+    },
+  }
+
+  vm.runInNewContext(src, sandbox)
+  assert.equal(typeof onSnapshotCb, 'function', 'pet-renderer registers onSnapshot listener')
+
+  const assertCanonicalCatPalette = (label) => {
+    for (const id of ['cat-dome', 'ear-l-path', 'ear-r-path', 'cat-tail-shape', 'paw-l-shape', 'paw-r-shape', 'th-1', 'th-2', 'sl-1', 'sl-3']) {
+      assert.equal(getEl(id).getAttribute('fill'), '#1b1e26', `${label}: ${id} fill must stay obsidian #1b1e26`)
+    }
+    assert.equal(getEl('paw-l-shape').getAttribute('stroke'), '#f3efe5', `${label}: paw-l stroke must stay #f3efe5`)
+    assert.equal(getEl('paw-r-shape').getAttribute('stroke'), '#f3efe5', `${label}: paw-r stroke must stay #f3efe5`)
+    for (const id of ['orb-core', 'orb-halo', 'th-3', 'sl-2', 'sp-1', 'sp-3', 'cat-mouth']) {
+      assert.equal(getEl(id).getAttribute('fill'), '#d97757', `${label}: ${id} fill must stay terracotta #d97757`)
+    }
+    for (const id of ['orb-hi', 'sp-2']) {
+      assert.equal(getEl(id).getAttribute('fill'), '#f2a88c', `${label}: ${id} highlight must stay #f2a88c`)
+    }
+    for (const id of ['rip-1', 'rip-2']) {
+      assert.equal(getEl(id).getAttribute('stroke'), '#d97757', `${label}: ${id} stroke must stay #d97757`)
+    }
+    for (const e of blushEllipses) {
+      assert.equal(e.getAttribute('fill'), '#d97757', `${label}: blush ellipse must stay #d97757`)
+    }
+    assert.ok(getEl('cat-eyes').innerHTML.includes('stroke="#f3efe5"'), `${label}: closed eyes must stay #f3efe5`)
+    assert.equal(getEl('cat-eyes').innerHTML.includes('#14171e'), false, `${label}: closed eyes must never invert to dark #14171e`)
+  }
+
+  // 1. Dark mode + sage green accent: panel/cards switch theme & accent, but the Q-Cat stays black/cream/terracotta
+  onSnapshotCb({
+    theme: 'dark',
+    accent: '#3d7a60',
+    accentHi: '#74bf9e',
+    todos: [],
+    waiting: [],
+    events: [],
+    reminders: [],
+    chiefMessages: [],
+  })
+  assert.equal(typeof rafCallback, 'function')
+  rafCallback(1016)
+  assert.equal(sandbox.document.body.dataset.theme, 'dark')
+  assert.equal(cssVars.get('--pet-accent'), '#3d7a60')
+  assertCanonicalCatPalette('dark+sage')
+
+  // 2. Light mode + cobalt blue accent: Q-Cat still stays identical
+  onSnapshotCb({
+    theme: 'light',
+    accent: '#43668e',
+    accentHi: '#7fa7d4',
+    todos: [],
+    waiting: [],
+    events: [],
+    reminders: [],
+    chiefMessages: [],
+  })
+  rafCallback(1100)
+  assert.equal(sandbox.document.body.dataset.theme, 'light')
+  assert.equal(cssVars.get('--pet-accent'), '#43668e')
+  assertCanonicalCatPalette('light+cobalt')
+})

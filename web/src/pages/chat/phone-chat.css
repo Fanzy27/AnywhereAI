@@ -287,15 +287,16 @@
 .app-phone .ph-push .chat-scroll::-webkit-scrollbar { display: none; }
 .app-phone .ph-push .cx-step [data-disclosure-header] { min-height: 36px; padding: 6px 4px; }
 .app-phone .ph-push .cx-turn-header { min-height: 36px; }
-.app-phone .ph-push .cx-bot-turn { max-width: 100%; overflow-wrap: anywhere; }
 .app-phone .ph-push .cx-turn-diffs { margin-top: 6px; padding: 6px 8px; border-radius: 12px; }
-/* Bot turns on phone: one bubble per turn in the same cell colour as every other agent's bubble (no grey block with a
-   white bubble nested inside it); cards inside the turn sit on the page colour so they still read as cards. */
-.app-phone .ph-push .cx-bot-turn { max-width: 100%; padding: 2px 0; border-radius: 0; background: transparent !important; border: 0; box-shadow: none; }
+/* Bot turns on phone: crisp Plan B two-tier bubble matching desktop, with clean cell contrast */
+.app-phone .ph-push .cx-bot-turn { max-width: 94%; overflow-wrap: anywhere; border-radius: 4px 16px 16px 16px; background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
+.app-phone .ph-push .cx-bot-turn .cx-bot-drawer { border-radius: 3.5px 15.5px 0 0; }
+.app-phone .ph-push .cx-bot-turn.is-drawer-only .cx-bot-drawer { border-radius: 3.5px 15.5px 15.5px 15.5px; }
+.app-phone .ph-push .cx-bot-turn .cx-bot-body { padding: 11px 13px 10px; background: var(--ph-cell); border-radius: 0 0 15.5px 15.5px; }
+.app-phone .ph-push .cx-bot-turn.is-body-only .cx-bot-body { border-radius: 3.5px 15.5px 15.5px 15.5px; }
 .app-phone .page.chat .cx-bot-turn .chat-msg-agent .chat-text, .app-phone .page.chat .cx-bot-turn .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
-.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-group, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
+.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); box-shadow: none; }
 :root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .pc,
-:root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .cx-group,
 :root[data-theme="dark"] .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--ph-cell); border: .5px solid var(--ph-sep); }
 .app-phone .ph-push .cx-bot-turn:has(.pc) { width: 100%; max-width: 100%; }
 .app-phone .ph-push .cx-bot-turn .chat-proposal, .app-phone .ph-push .cx-bot-turn .pc { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-left: 0; margin-right: 0; }

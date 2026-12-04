@@ -3,7 +3,18 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { PACKS } from '../../packages/docs/src/presets/index.ts'
 import { parseWorkbench, defaultWorkbenchText, defaultMobileWorkbenchText, extractSection } from '../../packages/docs/src/workbenchDoc.ts'
-import { HOME_CAPS, HOME_RETIRED_WIDGETS, buildWeekStrip, clampHomeLimit, classifyHomeCards, isGenericWeekDueQuery, truncateLines } from '../src/pages/today/todayModel.ts'
+import {
+  HOME_CAPS,
+  HOME_RETIRED_WIDGETS,
+  buildWeekStrip,
+  clampHomeLimit,
+  classifyHomeCards,
+  formatCompactTodoDue,
+  isGenericWeekDueQuery,
+  resolveInitialDesktopTodayView,
+  splitTodoDisplay,
+  truncateLines,
+} from '../src/pages/today/todayModel.ts'
 import zhToday from '../src/i18n/zh/today.ts'
 import enToday from '../src/i18n/en/today.ts'
 
@@ -171,13 +182,13 @@ test('isGenericWeekDueQuery only matches generic due=week queries, preserving pr
 })
 
 test('clampHomeLimit and truncateLines enforce strict desktop & phone item caps', () => {
-  assert.equal(clampHomeLimit(10, HOME_CAPS.desktop.todos), 5)
+  assert.equal(clampHomeLimit(10, HOME_CAPS.desktop.todos), 7)
   assert.equal(clampHomeLimit(10, HOME_CAPS.phone.todos), 4)
   assert.equal(clampHomeLimit(2, HOME_CAPS.desktop.todos), 2)
   assert.equal(clampHomeLimit(6, HOME_CAPS.desktop.secondary), 3)
   assert.equal(clampHomeLimit(6, HOME_CAPS.phone.secondary), 3)
   assert.equal(HOME_CAPS.phone.schedule, 3)
-  assert.equal(HOME_CAPS.desktop.schedule, 4)
+  assert.equal(HOME_CAPS.desktop.schedule, 5)
 
   const tenLines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join('\n')
   const desk = truncateLines(tenLines, HOME_CAPS.desktop.embedLines)
@@ -191,6 +202,61 @@ test('clampHomeLimit and truncateLines enforce strict desktop & phone item caps'
   const short = truncateLines('a\nb', HOME_CAPS.phone.embedLines)
   assert.equal(short.truncated, false)
   assert.equal(short.text, 'a\nb')
+})
+
+test('splitTodoDisplay splits verbose colon/newline todos cleanly without breaking short tasks or URLs', () => {
+  assert.deepEqual(splitTodoDisplay('预订下月出差往返机票与酒店'), {
+    title: '预订下月出差往返机票与酒店',
+  })
+
+  const verbose = '课程期末大作业（替代期末考试）：2000-5000字学术规范论文，PDF 命名【姓名-学号】发至 course@example.com'
+  const split = splitTodoDisplay(verbose)
+  assert.equal(split.title, '课程期末大作业（替代期末考试）')
+  assert.equal(split.subtitle, '2000-5000字学术规范论文，PDF 命名【姓名-学号】发至 course@example.com')
+
+  const multiline = splitTodoDisplay('提交开题报告\n附带参考文献和导师签字')
+  assert.equal(multiline.title, '提交开题报告')
+  assert.equal(multiline.subtitle, '附带参考文献和导师签字')
+
+  const timeTask = splitTodoDisplay('10:30 同步方案进度并核对实验数据列表结果确认')
+  assert.equal(timeTask.subtitle, undefined)
+})
+
+test('formatCompactTodoDue formats overdue, today, soon (<=7d), and later due badges cleanly', () => {
+  const zhLabels = { todayText: '今天', overdueText: (n: number) => `逾期 ${n} 天` }
+  assert.deepEqual(formatCompactTodoDue('2026-12-03', '2026-12-05', 'zh', zhLabels), {
+    label: '逾期 2 天',
+    tone: 'overdue',
+    daysLate: 2,
+  })
+  assert.deepEqual(formatCompactTodoDue('2026-12-05', '2026-12-05', 'zh', zhLabels), {
+    label: '今天',
+    tone: 'today',
+    daysLate: 0,
+  })
+  assert.deepEqual(formatCompactTodoDue('2026-12-10', '2026-12-05', 'zh', zhLabels), {
+    label: '12/10',
+    tone: 'soon',
+    daysLate: 0,
+  })
+  assert.deepEqual(formatCompactTodoDue('2026-12-22', '2026-12-05', 'zh', zhLabels), {
+    label: '12/22',
+    tone: 'normal',
+    daysLate: 0,
+  })
+  assert.deepEqual(formatCompactTodoDue('2027-01-05', '2026-12-05', 'zh', zhLabels), {
+    label: '2027/01/05',
+    tone: 'normal',
+    daysLate: 0,
+  })
+})
+
+test('resolveInitialDesktopTodayView honors deep links and remembers saved Focus|Calendar choice', () => {
+  assert.equal(resolveInitialDesktopTodayView(undefined, 'focus'), 'focus')
+  assert.equal(resolveInitialDesktopTodayView(undefined, 'calendar'), 'calendar')
+  assert.equal(resolveInitialDesktopTodayView('calendar', 'focus'), 'calendar')
+  assert.equal(resolveInitialDesktopTodayView('calendar/ev_1', 'focus'), 'calendar')
+  assert.equal(resolveInitialDesktopTodayView(undefined, undefined), 'focus')
 })
 
 test('buildWeekStrip builds a 7-day Mon-Sun week anchored on today with event indicators', () => {
@@ -209,17 +275,23 @@ test('buildWeekStrip builds a 7-day Mon-Sun week anchored on today with event in
   assert.equal(days[6].weekday, '日')
 })
 
-test('today page source uses desktop Scheme A focus stream and phone Scheme C segmented control with caps', () => {
+test('today page source uses desktop Scheme B two-column workbench with unified topbar, view memory, and phone Scheme C segmented control', () => {
   const src = readFileSync(new URL('../src/pages/today/index.tsx', import.meta.url), 'utf8')
-  assert.ok(src.includes('wb-focus-shell'), 'desktop single-column focus shell')
-  assert.ok(src.includes('wb-tabs-bar'), 'desktop bottom tabbed workspace')
+  assert.ok(src.includes('wb-desk-topbar'), 'unified zero-jump desktop topbar shared across focus and calendar views')
+  assert.ok(src.includes('wb-focus-shell'), 'desktop focus shell')
+  assert.ok(src.includes('wb-b-grid') && src.includes('wb-b-main') && src.includes('wb-b-rail'), 'desktop Scheme B two-column workbench')
+  assert.ok(src.includes('todayDesktopView') && src.includes('setPrefs'), 'persists Focus|Calendar selection across visits and restarts')
+  assert.ok(src.includes('wb-tabs-bar'), 'desktop secondary tabbed workspace')
   assert.ok(src.includes('wb-phone-seg'), 'phone segmented control')
   assert.ok(src.includes('HOME_CAPS.phone') && src.includes('HOME_CAPS.desktop'), 'enforces hard caps')
   assert.equal(src.includes("id: 'calendar' as const"), false, 'does not force-append calendar card')
+  assert.equal(src.includes('NeedsYouBanner'), false, 'Today omits duplicated Inbox Needs-You banner on desktop and phone')
+  assert.equal(src.includes('home.pulse.needsYou'), false, 'Week Pulse omits duplicated Inbox count row')
 
   const widgetSrc = readFileSync(new URL('../src/widgets/index.tsx', import.meta.url), 'utf8')
   assert.equal(widgetSrc.includes('wb-proj-next'), false, 'WidgetProjects keeps rows single-line without cluttered small-text summaries')
   assert.equal(widgetSrc.includes('wb-proj-dev'), false, 'WidgetProjects hides redundant device name small text')
+  assert.ok(widgetSrc.includes('splitTodoDisplay'), 'WidgetTodos splits verbose todo text into title + subtitle')
 })
 
 test('today zh/en i18n keys remain symmetric', () => {

@@ -84,10 +84,14 @@ test('proactive timing: todos batch into one digest after morning brief; calenda
     assert.equal(todoWakes[0]!.payload['dueTodayCount'], 1)
     assert.equal(todoWakes[0]!.payload['upcomingCount'], 1)
 
-    // 21:35 — evening_brief is disabled by default even if briefs.evening is unset
+    // 21:35 — evening_brief is retired: even if a legacy DB row or old client tries to enable briefs.evening, it must never fire
+    await policy.update({ briefs: { evening: { enabled: true, time: '21:30' } } })
+    assert.equal((await policy.get()).briefs.evening, undefined, 'ProactivitySettings strips retired briefs.evening')
+    await env.db.query(`UPDATE proactivity_settings SET briefs = briefs || '{"evening":{"enabled":true,"time":"21:30"}}'::jsonb WHERE id='default'`)
+    assert.equal((await policy.get()).briefs.evening, undefined, 'ProactivitySettings strips legacy DB briefs.evening on read')
     clock = at('2026-11-26T21:35:00+08:00')
     await sched.tick()
-    assert.equal((await wakes.recent(20)).filter((w) => w.kind === 'evening_brief').length, 0, 'evening_brief stays off unless explicitly enabled')
+    assert.equal((await wakes.recent(20)).filter((w) => w.kind === 'evening_brief').length, 0, 'retired evening_brief must never enqueue')
   } finally { await env.close(); await stopShared() }
 })
 

@@ -57,16 +57,17 @@ export function App() {
   const [setupPaused, setSetupPaused] = useState(false)
   const [route, go] = useRoute()
   const tick = useRef(0)
-  // Phone Scheme A ("direct"): bare root launch opens straight into keeper chat instead of Today.
+  // Bare root launch defaults to 'chat' everywhere (desktop, tablet, and phone Scheme A "direct").
+  // Phone Scheme C ("roster") redirects bare root launch to 'today' so its first bottom tab stays active.
   const bareLaunchRef = useRef(typeof window !== 'undefined' && (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/'))
-  const appliedDirectLandingRef = useRef(false)
+  const appliedPhoneLandingRef = useRef(false)
   useEffect(() => {
-    if (appliedDirectLandingRef.current) return
+    if (appliedPhoneLandingRef.current) return
     if (!prefs.onboardingDone) return
-    if (bp !== 'phone' || prefs.mobileLayoutStyle !== 'direct') return
-    if (!bareLaunchRef.current || route.page !== 'today' || route.param) return
-    appliedDirectLandingRef.current = true
-    go('chat', undefined, { replace: true })
+    if (bp !== 'phone' || prefs.mobileLayoutStyle !== 'roster') return
+    if (!bareLaunchRef.current || route.page !== 'chat' || route.param) return
+    appliedPhoneLandingRef.current = true
+    go('today', undefined, { replace: true })
   }, [bp, prefs.onboardingDone, prefs.mobileLayoutStyle, route.page, route.param, go])
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, key: 0, visited: ++tick.current }])
   const lastParamByPageRef = useRef<Partial<Record<PageId, string>>>({})
@@ -128,7 +129,7 @@ export function App() {
       if (isMobileRuntime) {
         stop = onIdle(() => {
           if (cancelled) return
-          for (const id of ['today', 'chat', 'inbox', 'docs'] as const) prefetchPage(id)
+          for (const id of ['chat', 'inbox', 'today', 'docs'] as const) prefetchPage(id)
           stopRest = onIdle(() => {
             if (!cancelled) preloadAllPages()
           }, 4000)

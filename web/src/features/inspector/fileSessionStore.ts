@@ -218,7 +218,7 @@ function loadPersistedMap(): Map<string, PersistedSessionRecord> {
           for (const rawTab of rec.workspaceTabs.tabs) {
             if (!rawTab || typeof rawTab !== 'object' || typeof rawTab.id !== 'string' || !rawTab.id) continue
             const kind = rawTab.kind
-            if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents') continue
+            if (kind !== 'launcher' && kind !== 'files' && kind !== 'terminal' && kind !== 'browser' && kind !== 'subagents' && kind !== 'acceptance') continue
             if (kind === 'files') {
               const rawHist = Array.isArray(rawTab.fileHistory) ? rawTab.fileHistory : []
               const cleanedHist: FileHistoryEntry[] = []

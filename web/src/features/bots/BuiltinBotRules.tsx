@@ -85,7 +85,7 @@ export function BuiltinBotRuleEditor({
       onSaved?.(saved)
     } catch (e) {
       toast(
-        t('settings.botRules.saveFailed') + (isApiError(e) ? ` · ${e.code}` : ''),
+        t('settings.botRules.saveFailed') + (isApiError(e) ? ` (${e.code})` : ''),
         { tone: 'danger' },
       )
     } finally {
@@ -206,10 +206,10 @@ export function BuiltinBotRuleEditor({
               </span>
               {updatedIso && (
                 <span className="br-updated">
-                  · {t('settings.botRules.updatedAt', { time: relTime(updatedIso, lang) })}
+                  {t('settings.botRules.updatedAt', { time: relTime(updatedIso, lang) })}
                 </span>
               )}
-              <span className="br-effect-hint">· {t('settings.botRules.effectHint')}</span>
+              <span className="br-effect-hint">{t('settings.botRules.effectHint')}</span>
             </div>
 
             <div className="br-actions">

@@ -4,8 +4,10 @@
  */
 import type { Agent, AgentState, Device, DeviceState, ProjectView, Session } from '../../data/types'
 import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
-import { chatListSessions, collectProjectBotIds } from './botUi'
+import { chatListSessions, collectProjectBotIds, isBot, isBuiltinWorkerBot, isProjectBotAgent } from './botUi'
 
+export type DesktopChatTab = 'bots' | 'projects'
+export const DESKTOP_CHAT_TAB_KEY = 'aa.chat-desktop-tab.v1'
 export type SidebarGroupMode = 'project' | 'all' | 'agent'
 export type SidebarFilterMode = 'active' | 'all' | 'archived'
 
@@ -437,5 +439,215 @@ export function sliceProjectSessions(
     overflowedByActive,
     selectedInHidden,
     canFold,
+  }
+}
+
+/* ---------------- Desktop 2-Tab (Bot | 项目) & Folded Work Agents helpers ---------------- */
+
+export function parseDesktopChatTab(raw: string | null | undefined): DesktopChatTab {
+  if (!raw) return 'bots'
+  const trimmed = raw.trim()
+  if (trimmed === 'projects' || trimmed === '"projects"') return 'projects'
+  return 'bots'
+}
+
+export function readDesktopChatTab(): DesktopChatTab {
+  try {
+    return typeof localStorage === 'undefined'
+      ? 'bots'
+      : parseDesktopChatTab(localStorage.getItem(DESKTOP_CHAT_TAB_KEY))
+  } catch {
+    return 'bots'
+  }
+}
+
+export function writeDesktopChatTab(tab: DesktopChatTab): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(DESKTOP_CHAT_TAB_KEY, tab)
+  } catch {
+    /* storage blocked */
+  }
+}
+
+/**
+ * Determine which desktop left-sidebar tab owns the active conversation target:
+ *  - Super Agent (Chief), Project Keepers, and Custom Bots -> `'bots'`
+ *  - Work Agent execution sessions & drafts -> `'projects'`
+ */
+export function resolveDesktopTabForTarget(opts: {
+  agent?: Pick<Agent, 'id' | 'kind' | 'role' | 'projectId' | 'deviceId'> | null
+  session?: Pick<Session, 'id' | 'agentId' | 'projectId'> | null
+  isProjectBot?: boolean
+  isDraft?: boolean
+  projectBotIds?: ReadonlySet<string>
+}): DesktopChatTab {
+  const { agent, session, isProjectBot, isDraft, projectBotIds } = opts
+  if (isProjectBot) return 'bots'
+  if (agent) {
+    if (isBot(agent) || isProjectBotAgent(agent, projectBotIds)) return 'bots'
+    return 'projects'
+  }
+  if (isDraft) return 'projects'
+  if (session) {
+    if (projectBotIds?.has(session.agentId)) return 'bots'
+    if (session.agentId === 'chief' || session.agentId === 'ag_chief' || session.id === 'se_chief') return 'bots'
+    return 'projects'
+  }
+  return 'bots'
+}
+
+export type FoldedWorkAgentStatus = 'ready' | 'needs_login' | 'offline'
+
+export interface FoldedWorkAgentItem {
+  agent: Agent
+  displayName: string
+  status: FoldedWorkAgentStatus
+  deviceState: DeviceState
+}
+
+export interface FoldedWorkAgentDeviceGroup {
+  key: string
+  name: string
+  device?: Device
+  deviceState: DeviceState
+  agents: FoldedWorkAgentItem[]
+  readyCount: number
+  needsLoginCount: number
+}
+
+export interface FoldedWorkAgentsModel {
+  groups: FoldedWorkAgentDeviceGroup[]
+  totalCount: number
+  readyCount: number
+  needsLoginCount: number
+  offlineCount: number
+  hasNeedsLogin: boolean
+}
+
+function stripDevicePrefix(name: string): string {
+  if (!name.includes('·')) return name
+  const tail = name.split('·').slice(1).join('·').trim()
+  return tail || name
+}
+
+/**
+ * Build the folded `Work Agents` model for the bottom of the Desktop `Bot` tab:
+ * excludes hidden built-in worker bots, super agents, server-bots, and project-bots;
+ * groups execution agents by device and counts ready vs needs_login vs offline.
+ */
+export function computeFoldedWorkAgentsModel(
+  devices: readonly Device[],
+  agents: readonly Agent[],
+  opts?: {
+    monitorAgentId?: string | null
+    projectBotIds?: ReadonlySet<string>
+  },
+): FoldedWorkAgentsModel {
+  const monitorAgentId = opts?.monitorAgentId ?? null
+  const projectBotIds = opts?.projectBotIds
+  const workAgents = agents.filter(
+    (a) =>
+      !isBot(a)
+      && !isBuiltinWorkerBot(a, monitorAgentId)
+      && !isProjectBotAgent(a, projectBotIds),
+  )
+
+  const rawGroups = new Map<string, { key: string; name: string; device?: Device; agents: Agent[] }>()
+  for (const agent of workAgents) {
+    const device = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined)
+      ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
+    const key = device?.id ?? agent.deviceId ?? '__other__'
+    const name = device?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : '')
+    const existing = rawGroups.get(key)
+    if (existing) existing.agents.push(agent)
+    else rawGroups.set(key, { key, name, device, agents: [agent] })
+  }
+
+  const deviceRank = (key: string) => {
+    const idx = devices.findIndex((d) => d.id === key)
+    return idx < 0 ? devices.length : idx
+  }
+  const orderedRaw = [...rawGroups.values()].sort((a, b) => deviceRank(a.key) - deviceRank(b.key))
+
+  let totalCount = 0
+  let readyCount = 0
+  let needsLoginCount = 0
+  let offlineCount = 0
+
+  const groups: FoldedWorkAgentDeviceGroup[] = orderedRaw.map((g) => {
+    const deviceState = resolveDeviceGroupPresence(g.device, g.agents)
+    let groupReady = 0
+    let groupNeedsLogin = 0
+    const items: FoldedWorkAgentItem[] = g.agents.map((agent) => {
+      const offline = deviceState === 'offline' || agent.state === 'offline'
+      const needsLogin = !offline && (agent.needsLogin === true || agent.state === 'blocked')
+      const status: FoldedWorkAgentStatus = offline ? 'offline' : needsLogin ? 'needs_login' : 'ready'
+      totalCount++
+      if (status === 'ready') {
+        readyCount++
+        groupReady++
+      } else if (status === 'needs_login') {
+        needsLoginCount++
+        groupNeedsLogin++
+      } else {
+        offlineCount++
+      }
+      return {
+        agent,
+        displayName: stripDevicePrefix(agent.name),
+        status,
+        deviceState,
+      }
+    })
+    return {
+      key: g.key,
+      name: g.name,
+      device: g.device,
+      deviceState,
+      agents: items,
+      readyCount: groupReady,
+      needsLoginCount: groupNeedsLogin,
+    }
+  })
+
+  return {
+    groups,
+    totalCount,
+    readyCount,
+    needsLoginCount,
+    offlineCount,
+    hasNeedsLogin: needsLoginCount > 0,
+  }
+}
+
+export interface ProjectsTabBadge {
+  activeCount: number
+  waitingCount: number
+  runningCount: number
+}
+
+/** Count active/running/waiting work sessions for the subtle badge on the Desktop `项目` tab. */
+export function computeProjectsTabBadge(model: ProjectSidebarModel): ProjectsTabBadge {
+  const seen = new Set<string>()
+  let waitingCount = 0
+  let runningCount = 0
+  const visit = (s: Session) => {
+    if (seen.has(s.id) || s.state === 'archived') return
+    seen.add(s.id)
+    if (s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0) {
+      waitingCount++
+    } else if (s.state === 'running' || s.workingMode === 'monitoring' || s.state === 'queued') {
+      runningCount++
+    }
+  }
+  for (const s of model.pinnedSessions) visit(s)
+  for (const g of model.projectGroups) {
+    for (const s of g.sessions) visit(s)
+  }
+  for (const s of model.unassignedSessions) visit(s)
+  return {
+    activeCount: waitingCount + runningCount,
+    waitingCount,
+    runningCount,
   }
 }

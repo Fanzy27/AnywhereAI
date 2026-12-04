@@ -7,7 +7,7 @@ const path = require('node:path')
 const fs = require('node:fs')
 
 const MAC = process.platform === 'darwin'
-const STRIP_H = 34                 // height of the web drag strip == window controls overlay height
+const STRIP_H = 38                 // height of the web drag strip == window controls overlay height
 const INSET_LEFT = MAC ? 78 : 8    // macOS: clear the traffic lights (x=14 + 3 × 12px + 2 × 8px + gap)
 const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons drawn by titleBarOverlay (3 × ~46px + slack)
 const MIN_WIN_W = 380
@@ -670,7 +670,7 @@ function startDesktopShell() {
       ...(winIcon ? { icon: winIcon } : {}),
       // Frameless chrome: the UI draws the top strip; the OS keeps its window buttons.
       titleBarStyle: MAC ? 'hiddenInset' : 'hidden',
-      ...(MAC ? { trafficLightPosition: { x: 14, y: 11 } }
+      ...(MAC ? { trafficLightPosition: { x: 14, y: 13 } }
         : { titleBarOverlay: { color: overlayTheme.color, symbolColor: overlayTheme.symbolColor, height: STRIP_H } }),
       webPreferences: {
         preload: path.join(__dirname, 'preload.cjs'),

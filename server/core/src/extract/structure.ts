@@ -5,7 +5,7 @@
  * todos — bounded and deterministic so prompt prefix caches stay intact when nothing changed.
  */
 import { createHash } from 'node:crypto'
-import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, isTemplatePlaceholderText, stripHtmlToText } from '@anywhereai/docs'
+import { MEMORY_PATH, extractCuratedMemoryText, extractHtmlHeadings, extractHtmlTitle, isHtmlDocPath, isTemplatePlaceholderText, isTodoDetailDoc, stripHtmlToText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
 import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
@@ -40,6 +40,8 @@ export interface StructureDoc {
   headings?: string[] | undefined
   openTodos?: number | undefined
   openTodoSamples?: string[] | undefined
+  /** True when this doc is a companion todo-detail note (`inbox/tasks/<slug>` or `projects/<...>/<todo-detail>`). */
+  isTodoDetail?: boolean | undefined
 }
 export interface StructureDir {
   dir: string
@@ -75,6 +77,8 @@ export interface VaultOverviewOpts {
   includeRevisions?: boolean | undefined
   /** Optional rendered summary of `bots/org` + subordinate bot nameplates (injected for Chief). */
   botTeamSummary?: string | undefined
+  /** Whether to include curated personal memory from `memory.md` (default true; false when injected via dedicated memory block). */
+  includeCuratedMemory?: boolean | undefined
 }
 
 export interface VaultOverview {
@@ -288,6 +292,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
         : extractSummary(r.head)
     const nextStep = meta || htmlDoc ? undefined : extractNextStep(r.head, type)
     const todos = meta || htmlDoc ? { count: 0, samples: [] } : extractOpenTodos(r.head)
+    const todoDetail = !meta && !htmlDoc && isTodoDetailDoc({ path: r.path, type, head: r.head, headings })
 
     docs.push({
       path: r.path,
@@ -301,6 +306,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
       ...(nextStep !== undefined ? { nextStep } : {}),
       ...(headings !== undefined && headings.length > 0 ? { headings } : {}),
       ...(todos.count > 0 ? { openTodos: todos.count, openTodoSamples: todos.samples } : {}),
+      ...(todoDetail ? { isTodoDetail: true } : {}),
     })
 
     if (!meta && !htmlDoc && zone !== 'system') {
@@ -367,7 +373,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
 }
 
 const isUserContentDoc = (d: StructureDoc): boolean => {
-  if (isMetaDoc(d.path) || d.zone === 'system' || d.path === MEMORY_PATH || d.path.startsWith('bots/')) return false
+  if (isMetaDoc(d.path) || d.zone === 'system' || d.path === MEMORY_PATH || d.path.startsWith('bots/') || d.isTodoDetail === true) return false
   return true
 }
 
@@ -405,8 +411,8 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
   const includeRevisions = opts.includeRevisions ?? !compact
   const lines: string[] = ['== Vault overview ==']
   if (opts.vaultPath) lines.push(`本地文档库路径（用原生 read / glob / grep 查阅全文；完整地图与个人记忆见 memory.md）：${opts.vaultPath}`)
-  if (s.curatedMemory) {
-    const cap = compact ? 420 : 900
+  if (s.curatedMemory && opts.includeCuratedMemory !== false) {
+    const cap = compact ? 900 : 1_200
     const snippet = s.curatedMemory.length > cap ? s.curatedMemory.slice(0, cap).trimEnd() + '…' : s.curatedMemory
     lines.push('用户长期记忆（来自 memory.md）：')
     lines.push(snippet)

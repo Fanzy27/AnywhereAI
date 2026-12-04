@@ -151,6 +151,11 @@ test('Desktop Onboarding & Server connect/modal invariants: no loopback fallback
 
   const srvJoinBlock = srvSrc.match(/id="server-join-code"[\s\S]{0,800}?\/>/)?.[0] ?? ''
   assert.ok(srvJoinBlock.includes('readOnly={connectBusy}') && !srvJoinBlock.includes('disabled={connectBusy}'), 'Server #server-join-code must use readOnly={connectBusy} instead of disabled={connectBusy}')
+
+  // 7. Desktop Auto-Local First-Run keeps ModelApiForm and lands directly on 'chat' (not 'today')
+  assert.ok(onbSrc.includes('startAutoLocal') && onbSrc.includes('bridge.startLocal()'), 'Desktop Onboarding must auto-start Local Edition')
+  assert.ok(onbSrc.includes('<ModelApiForm'), 'Desktop Onboarding must keep first-class ModelApiForm')
+  assert.ok(onbSrc.includes("go(bp === 'phone' && cur.mobileLayoutStyle === 'roster' ? 'today' : 'chat')"), 'Onboarding finishAndEnter must navigate directly to chat on desktop while keeping phone layout choice intact')
 })
 
 test('readClipboardText distinguishes trimmed clipboard text, empty clipboard, and denied permission cleanly', async () => {

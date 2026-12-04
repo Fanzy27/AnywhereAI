@@ -17,7 +17,7 @@ import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
 import { buildReportHandoffWakeText, buildReportWorkerPrompt, buildUserRhythmContext, extractMeaningfulDocNotes } from '../src/reports/prompts.ts'
 import { ProactiveScheduler } from '../src/chief/proactive.ts'
-import { localDayStart } from '../src/digest/daily.ts'
+import { DailyDigest, localDayStart } from '../src/digest/daily.ts'
 import { inboxBus } from '../src/extract/inbox-bus.ts'
 import { mapPushNotification } from '../src/notifications/service.ts'
 
@@ -552,13 +552,14 @@ test('daily_digest prompt enforces project/mainline grouping, cause-and-effect, 
     '人类可读性与长期可回看性',
     '按项目 / 主线分组',
     '不要**再拆成 `### 完成` / `### 进行中` / `### 需要跟进` / `### 相关会话`',
+    '800–1,500 字',
+    '硬上限 2,000 字',
     '前因（遇到了什么问题 / 为什么要做）',
     '【已完成】',
     '【进行中】',
     '【受阻】',
     '【未收敛】',
-    '### 今日总览',
-    '### 待拍板与下一步',
+    '明日第一步',
     '350–750 字',
   ]) {
     assert.ok(prompt.includes(needle), `daily_digest prompt missing: ${needle}`)
@@ -768,4 +769,74 @@ test('buildUserRhythmContext and warm-caring handoff wake inject activity span a
   assert.match(wake, /近况与作息线索/)
   assert.match(wake, /昨日投入情况：偏忙/)
   assert.match(wake, /单起一行/)
+})
+
+test('retired evening_brief never schedules alongside daily_digest, and re-enabling daily_digest does not double-run after worker delivery', async () => {
+  const testDate = '2026-12-09'
+  const dayStart = localDayStart(testDate, 'Asia/Shanghai')
+  let clock = dayStart + 21 * 3_600_000 + 35 * 60_000 // 21:35 CST
+
+  // Simulate legacy DB state where briefs.evening was previously turned on before retirement
+  await env.db.query(
+    `UPDATE proactivity_settings
+        SET briefs = COALESCE(briefs, '{}'::jsonb) || '{"evening":{"enabled":true,"time":"21:30"}}'::jsonb
+      WHERE id='default'`,
+  )
+  const dd = new DailyDigest(env.db, env.hub.log, () => clock)
+  await dd.update({ enabled: true, localTime: '23:00', timezone: 'Asia/Shanghai' })
+  // Ensure last_run_date is not already testDate
+  await env.db.query(`UPDATE daily_digest_settings SET last_run_date = NULL WHERE id='default'`)
+
+  const runner = new PeriodicReportRunner({
+    db: env.db,
+    hub: env.hub,
+    cfg: env.cfg,
+    wakes: env.core.chief.wakes,
+    log: env.hub.log,
+    policy: env.core.chief.proactivity,
+    daily: dd,
+    now: () => clock,
+  })
+  const sched = new ProactiveScheduler({
+    db: env.db,
+    log: env.hub.log,
+    wakes: env.core.chief.wakes,
+    policy: env.core.chief.proactivity,
+    daily: dd,
+    reports: runner,
+    now: () => clock,
+  })
+
+  // At 21:35 — retired evening_brief must NOT dispatch
+  await sched.tick()
+  const runsAt2135 = (await env.db.query<{ report_kind: string }>(
+    `SELECT report_kind FROM periodic_report_runs WHERE period_key = $1`,
+    [testDate],
+  )).rows
+  assert.equal(runsAt2135.filter((r) => r.report_kind === 'evening_brief').length, 0, 'evening_brief must not dispatch even with legacy DB config')
+
+  // At 23:05 — ONLY daily_digest dispatches
+  clock = dayStart + 23 * 3_600_000 + 5 * 60_000
+  await sched.tick()
+  const runsAt2305 = (await env.db.query<{ id: string; report_kind: string; state: string }>(
+    `SELECT id, report_kind, state FROM periodic_report_runs WHERE period_key = $1 ORDER BY started_at ASC`,
+    [testDate],
+  )).rows
+  assert.deepEqual(runsAt2305.map((r) => r.report_kind), ['daily_digest'], 'only daily_digest should dispatch in the evening')
+
+  // Deliver the worker daily_digest
+  await runner.deliverReport({
+    runId: runsAt2305[0]!.id,
+    headline: '单次每日日报交付完成',
+    handoffMarkdown: '今天主线清晰，所有事项已归档至日记，没有重复晚间收尾。',
+    docsUpdated: [{ path: `journal/2026/12/${testDate}`, title: `${testDate} 日记` }],
+  })
+
+  // Toggle daily_digest off -> on (clears last_run_date) and invoke fallback prepareRun():
+  // cross-path dedupe must see the delivered periodic_report_runs row and refuse a 2nd run.
+  await dd.update({ enabled: false })
+  await dd.update({ enabled: true })
+  const duplicateFallback = await dd.prepareRun()
+  assert.equal(duplicateFallback, undefined, 'fallback DailyDigest must not run a 2nd time on the same date after worker delivery')
+  assert.equal((await dd.get()).lastRunDate, testDate, 'last_run_date must be re-synced to prevent further fallback ticks')
 })

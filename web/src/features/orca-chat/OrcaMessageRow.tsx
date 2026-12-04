@@ -25,7 +25,14 @@ import { ProjectTranscriptContext } from './projectReceipts'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
-import { docPathFromHref, hubEventLabelKey, stripWikilinksForPreview, workerSessionFromHref } from '../chat/wikilinks'
+import {
+  docPathFromHref,
+  extractAcceptanceIdFromText,
+  hubEventLabelKey,
+  sessionIdFromHref,
+  stripWikilinksForPreview,
+  workerSessionFromHref,
+} from '../chat/wikilinks'
 import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
 import { PlainTextWithLinks } from '../chat/PlainTextWithLinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
@@ -39,12 +46,20 @@ export const TurnHeader = memo(function TurnHeader({
   open,
   onToggle,
   turn,
+  botBubble = false,
+  stepCount = 0,
+  liveHeadline,
+  streamingReply = false,
 }: {
   meta: FoldedTranscript['turns'][number]
   foldable: boolean
   open: boolean
   onToggle: () => void
   turn?: number
+  botBubble?: boolean
+  stepCount?: number
+  liveHeadline?: string
+  streamingReply?: boolean
 }) {
   const t = useT()
   const running = meta.endedAt === undefined
@@ -63,6 +78,64 @@ export const TurnHeader = memo(function TurnHeader({
   const duration = elapsed >= 60
     ? t('cx.turn.duration.minutes', { m: Math.floor(elapsed / 60), s: elapsed % 60 })
     : t('cx.turn.duration.seconds', { s: elapsed })
+  const statusDot = monitoring ? (
+    <span className="orca-monitoring-dot" aria-hidden />
+  ) : running ? (
+    <StateDot state="ongoing" />
+  ) : (
+    <span
+      className={cx(
+        'orca-turn-dot',
+        meta.reason === 'error' ? 'is-error' : meta.reason === 'cancelled' ? 'is-stopped' : 'is-done',
+      )}
+      aria-hidden
+    />
+  )
+
+  if (botBubble) {
+    const botHeadline = monitoring
+      ? (meta.yieldMode === 'background_agent' ? t('cx.turn.waitingBgAgent') : t('cx.turn.monitoring'))
+      : running
+        ? (isMonitorUpdate
+            ? t('cx.turn.monitorUpdateWorking', { duration })
+            : streamingReply
+              ? t('cx.bot.turn.replying')
+              : (liveHeadline || t('chat.thinking')))
+        : meta.reason === 'cancelled'
+          ? t('chat.stoppedMark')
+          : meta.reason === 'error'
+            ? t('cx.turn.failed')
+            : isMonitorUpdate
+              ? t('cx.turn.monitorUpdateDone', { duration })
+              : stepCount > 0
+                ? t('cx.bot.turn.stepsDone', { n: stepCount })
+                : t('cx.bot.turn.done')
+    return (
+      <button
+        type="button"
+        className={cx('cx-turn-header is-bot-drawer-head', running && 'is-running', monitoring && 'is-monitoring', foldable && open && 'is-open')}
+        data-turn={turn}
+        data-turn-process=""
+        data-bot-drawer-head=""
+        data-turn-running={(running && !monitoring) || undefined}
+        data-turn-monitoring={monitoring || undefined}
+        disabled={!foldable}
+        aria-expanded={foldable ? open : undefined}
+        aria-busy={(running && !monitoring) || undefined}
+        onClick={onToggle}
+      >
+        <span className="cx-turn-label">
+          {statusDot}
+          <span className="cx-bot-turn-headline">{botHeadline}</span>
+        </span>
+        <span className="cx-bot-turn-meta">
+          {!isMonitorUpdate && <span className="cx-bot-turn-dur">{t('cx.bot.turn.worked', { duration })}</span>}
+          {foldable && <ChevronDown size={13} className={open ? 'is-open' : ''} />}
+        </span>
+      </button>
+    )
+  }
+
   const label = monitoring
     ? (meta.yieldMode === 'background_agent' ? t('cx.turn.waitingBgAgent') : t('cx.turn.monitoring'))
     : running
@@ -89,19 +162,7 @@ export const TurnHeader = memo(function TurnHeader({
       onClick={onToggle}
     >
       <span className="cx-turn-label">
-        {monitoring ? (
-          <span className="orca-monitoring-dot" aria-hidden />
-        ) : running ? (
-          <StateDot state="ongoing" />
-        ) : (
-          <span
-            className={cx(
-              'orca-turn-dot',
-              meta.reason === 'error' ? 'is-error' : meta.reason === 'cancelled' ? 'is-stopped' : 'is-done',
-            )}
-            aria-hidden
-          />
-        )}
+        {statusDot}
         {label}
       </span>
       {foldable && <ChevronDown size={14} className={open ? 'is-open' : ''} />}
@@ -111,6 +172,10 @@ export const TurnHeader = memo(function TurnHeader({
   a.turn === b.turn
   && a.foldable === b.foldable
   && a.open === b.open
+  && a.botBubble === b.botBubble
+  && a.stepCount === b.stepCount
+  && a.liveHeadline === b.liveHeadline
+  && a.streamingReply === b.streamingReply
   && a.meta.startedAt === b.meta.startedAt
   && a.meta.endedAt === b.meta.endedAt
   && a.meta.reason === b.meta.reason
@@ -461,7 +526,19 @@ const CopyActionButton = memo(function CopyActionButton({
   )
 })
 
-export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenUrl }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string; onOpenUrl?: (url: string) => void }) {
+export const UserMsg = memo(function UserMsg({
+  n,
+  groupIndex,
+  anchorKey,
+  onOpenUrl,
+  onOpenWorkSession,
+}: {
+  n: Extract<TNode, { k: 'user' }>
+  groupIndex?: number
+  anchorKey?: string
+  onOpenUrl?: (url: string) => void
+  onOpenWorkSession?: (sessionId: string) => void
+}) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
@@ -505,7 +582,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
             ))}
           </div>
         ) : null}
-        {n.text ? <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /> : null}
+        {n.text ? <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} onOpenSession={onOpenWorkSession} /> : null}
       </UserMessageBubble>
       {n.text ? (
         <div className="cx-user-actions">
@@ -517,7 +594,12 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenU
       </Overlay>
     </div>
   )
-}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex && a.anchorKey === b.anchorKey && a.onOpenUrl === b.onOpenUrl)
+}, (a, b) =>
+  a.n === b.n
+  && a.groupIndex === b.groupIndex
+  && a.anchorKey === b.anchorKey
+  && a.onOpenUrl === b.onOpenUrl
+  && a.onOpenWorkSession === b.onOpenWorkSession)
 
 export function summarizeRawAutomationText(text: string): string | undefined {
   const clean = text.trim()
@@ -553,20 +635,27 @@ export const HubRow = memo(function HubRow({
   n,
   sessions,
   go,
+  onOpenWorkSession,
+  onOpenAcceptance,
   anchorKey,
   groupIndex,
 }: {
   n: Extract<TNode, { k: 'hub' }>
   sessions?: Session[]
   go: PageProps['go']
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
   anchorKey?: string
   groupIndex?: number
 }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const parsed = useMemo(() => parseHubEvent(n.text), [n.text])
+  const acceptanceId = useMemo(() => extractAcceptanceIdFromText(n.text), [n.text])
+  const openSession = onOpenWorkSession ?? ((sid: string) => go('chat', sid))
   if (parsed === undefined) {
     const summary = summarizeRawAutomationText(n.text)
+    const hasAccNotice = Boolean(acceptanceId || /acceptance_(?:created|updated)/i.test(n.text))
     return (
       <OrcaDisclosureRow
         className="cx-step cx-hub"
@@ -577,9 +666,30 @@ export const HubRow = memo(function HubRow({
         open={open}
         expandable
         onToggle={() => setOpen((v) => !v)}
-        collapsedContent={summary ? <span className="cx-step-title clamp-1">{summary}</span> : undefined}
+        collapsedContent={
+          <>
+            {summary && <span className="cx-step-title clamp-1">{summary}</span>}
+            {hasAccNotice && onOpenAcceptance && (
+              <button
+                type="button"
+                className="orca-inline-pill is-acceptance"
+                data-testid="transcript-open-acceptance"
+                data-acceptance-id={acceptanceId}
+                onClick={(e) => { e.stopPropagation(); onOpenAcceptance(acceptanceId) }}
+              >
+                <span>{t('wb.tx.acceptInline')}</span>
+              </button>
+            )}
+          </>
+        }
       >
-        {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw"><PlainTextWithLinks text={n.text} onOpenDoc={(path) => go('docs', path)} /></pre></div>}
+        {open && (
+          <div className="cx-step-body cx-hub-body">
+            <pre className="cx-hub-raw">
+              <PlainTextWithLinks text={n.text} onOpenDoc={(path) => go('docs', path)} onOpenSession={openSession} />
+            </pre>
+          </div>
+        )}
       </OrcaDisclosureRow>
     )
   }
@@ -593,6 +703,14 @@ export const HubRow = memo(function HubRow({
   const labelFor = (type: string): string => { const k = hubEventLabelKey(type); return k ? t(k) : type }
   const types = [...new Set(parsed.items.map((item) => labelFor(item.type)))].join(' · ')
   const title = parsed.count > 1 ? t('cx.hub.batch', { n: parsed.count }) : t('cx.hub.title')
+  const hasAccNotice =
+    Boolean(acceptanceId)
+    || parsed.items.some((item) =>
+      item.type === 'acceptance_created'
+      || item.type === 'acceptance_updated'
+      || item.type === 'task_review'
+      || item.type === 'acceptance_decided',
+    )
   return (
     <OrcaDisclosureRow
       className="cx-step cx-hub"
@@ -608,6 +726,17 @@ export const HubRow = memo(function HubRow({
         <>
           <span className="cx-step-title clamp-1">{types}</span>
           {sessionLabel !== '' && <span className="cx-hub-session clamp-1">{sessionLabel}</span>}
+          {hasAccNotice && onOpenAcceptance && (
+            <button
+              type="button"
+              className="orca-inline-pill is-acceptance"
+              data-testid="transcript-open-acceptance"
+              data-acceptance-id={acceptanceId}
+              onClick={(e) => { e.stopPropagation(); onOpenAcceptance(acceptanceId) }}
+            >
+              <span>{t('wb.tx.acceptInline')}</span>
+            </button>
+          )}
         </>
       }
     >
@@ -615,11 +744,18 @@ export const HubRow = memo(function HubRow({
         <div className="cx-step-body cx-hub-body">
           <ul className="cx-hub-list">
             {parsed.items.map((item, index) => (
-              <li key={index}><code>{labelFor(item.type)}</code><span>{item.text === '' ? '—' : <PlainTextWithLinks text={item.text} onOpenDoc={(path) => go('docs', path)} />}</span></li>
+              <li key={index}>
+                <code>{labelFor(item.type)}</code>
+                <span>
+                  {item.text === '' ? '—' : (
+                    <PlainTextWithLinks text={item.text} onOpenDoc={(path) => go('docs', path)} onOpenSession={openSession} />
+                  )}
+                </span>
+              </li>
             ))}
           </ul>
           {sessionId !== undefined && (
-            <button type="button" className="cx-hub-open" onClick={() => go('chat', sessionId)}>{t('cx.hub.open')}</button>
+            <button type="button" className="cx-hub-open" onClick={() => openSession(sessionId)}>{t('cx.hub.open')}</button>
           )}
           {parsed.hint !== undefined && (
             <div className="cx-hub-hint"><span>{t('cx.hub.hint')}</span><pre>{parsed.hint}</pre></div>
@@ -628,7 +764,14 @@ export const HubRow = memo(function HubRow({
       )}
     </OrcaDisclosureRow>
   )
-}, (a, b) => a.n === b.n && a.sessions === b.sessions && a.go === b.go && a.anchorKey === b.anchorKey && a.groupIndex === b.groupIndex)
+}, (a, b) =>
+  a.n === b.n
+  && a.sessions === b.sessions
+  && a.go === b.go
+  && a.onOpenWorkSession === b.onOpenWorkSession
+  && a.onOpenAcceptance === b.onOpenAcceptance
+  && a.anchorKey === b.anchorKey
+  && a.groupIndex === b.groupIndex)
 
 function StepsCard({ steps }: { steps: { label: string; state: 'done' | 'running' | 'pending' }[] }) {
   const t = useT()
@@ -662,12 +805,29 @@ function StepsCard({ steps }: { steps: { label: string; state: 'done' | 'running
   )
 }
 
-function ProposalSlot({ id, go }: { id: string; go: PageProps['go'] }) {
+function ProposalSlot({ id, go, onOpenAcceptance }: { id: string; go: PageProps['go']; onOpenAcceptance?: (acceptanceId?: string) => void }) {
   const { inbox } = useStore()
   const t = useT()
   const item = inbox.find((i) => i.id === id)
   if (!item) return <div className="chat-line"><Check size={14} aria-hidden />{t('chat.proposal.handled')}</div>
-  return <div className="chat-proposal"><ProposalCard item={item} compact onOpen={() => go('inbox', item.id)} /></div>
+  return (
+    <div className="chat-proposal">
+      <ProposalCard item={item} compact onOpen={() => (onOpenAcceptance ? onOpenAcceptance(item.id) : go('inbox', item.id))} />
+      {onOpenAcceptance && (
+        <div className="orca-proposal-inline-bar">
+          <button
+            type="button"
+            className="orca-inline-pill is-acceptance"
+            data-testid="transcript-open-acceptance"
+            data-acceptance-id={item.id}
+            onClick={() => onOpenAcceptance(item.id)}
+          >
+            <span>{t('wb.tx.acceptInline')}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  )
 }
 
 function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; summary: string }; go: PageProps['go'] }) {
@@ -740,6 +900,8 @@ export const AssistantMsg = memo(function AssistantMsg({
   onForkMessage,
   onReply,
   onOpenFile,
+  onOpenWorkSession,
+  onOpenAcceptance,
   cwd,
   knownPaths,
   fileMentions,
@@ -754,6 +916,8 @@ export const AssistantMsg = memo(function AssistantMsg({
   onForkMessage?: (at: number) => void
   onReply?: (m: { id: string; text: string }) => void
   onOpenFile?: (target: FileOpenRequest) => void
+  onOpenWorkSession?: (sessionId: string) => void
+  onOpenAcceptance?: (acceptanceId?: string) => void
   cwd?: string
   knownPaths?: readonly string[]
   fileMentions?: MarkdownFileMentions
@@ -777,6 +941,13 @@ export const AssistantMsg = memo(function AssistantMsg({
       openWorkerDrawer(workerId, { title: target?.textContent?.trim() || undefined })
       return
     }
+    const targetSessionId = sessionIdFromHref(href)
+    if (targetSessionId !== undefined) {
+      e.preventDefault()
+      if (onOpenWorkSession) onOpenWorkSession(targetSessionId)
+      else go('chat', targetSessionId)
+      return
+    }
     const docPath = docPathFromHref(href)
     if (docPath !== undefined) { e.preventDefault(); go('docs', docPath); return }
     // Fallback for any `file://` or local path `<a>` anchor that bypassed `MarkdownFileLink`.
@@ -789,7 +960,7 @@ export const AssistantMsg = memo(function AssistantMsg({
         onOpenFile({ path: resolved.path, ...(line !== undefined ? { line } : {}) })
       }
     }
-  }, [go, onOpenFile, cwd, knownPaths])
+  }, [go, onOpenFile, onOpenWorkSession, cwd, knownPaths])
 
   return (
     <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
@@ -806,7 +977,7 @@ export const AssistantMsg = memo(function AssistantMsg({
       )}
       {n.card?.type === 'steps' && <StepsCard steps={n.card.steps} />}
       {n.card?.type === 'write' && <WriteLine card={n.card} go={go} />}
-      {n.card?.type === 'proposal' && <ProposalSlot id={n.card.inboxId} go={go} />}
+      {n.card?.type === 'proposal' && <ProposalSlot id={n.card.inboxId} go={go} onOpenAcceptance={onOpenAcceptance} />}
       {tail && !n.streaming && n.text && (
         <div className="cx-actions">
           {onReply && (
@@ -837,6 +1008,8 @@ export const AssistantMsg = memo(function AssistantMsg({
   && a.onForkMessage === b.onForkMessage
   && a.onReply === b.onReply
   && a.onOpenFile === b.onOpenFile
+  && a.onOpenWorkSession === b.onOpenWorkSession
+  && a.onOpenAcceptance === b.onOpenAcceptance
   && a.cwd === b.cwd
   && a.fileMentions === b.fileMentions
   && a.go === b.go

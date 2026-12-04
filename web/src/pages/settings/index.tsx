@@ -3,9 +3,9 @@
  * Groups: Connection & runtime (Server, Devices, Agents) · Rhythm & inputs (Notifications, Daily digest, Sources) · Workspace & app (Home, Appearance, Data & privacy, About).
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
+import { Bell, Bot, CalendarDays, ChevronDown, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -40,7 +40,35 @@ import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
+export type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
+
+const ITEM_ICON: Record<SectionId, LucideIcon> = {
+  server: Cloud,
+  devices: Smartphone,
+  agents: Bot,
+  mcp: Plug,
+  console: Activity,
+  tokens: BarChart3,
+  notifications: Bell,
+  autonomy: ShieldCheck,
+  daily: CalendarClock,
+  sources: Radio,
+  home: LayoutDashboard,
+  widgets: LayoutGrid,
+  voice: Mic,
+  appearance: Palette,
+  data: Database,
+  about: Info,
+}
+
+/** Desktop layered navigation: 5 common everyday items always visible at top, 11 power-user items in a default-collapsed Advanced accordion. */
+export const COMMON_SETTINGS_IDS: readonly SectionId[] = ['devices', 'agents', 'server', 'notifications', 'appearance']
+export const ADVANCED_SETTINGS_IDS: readonly SectionId[] = ['mcp', 'console', 'tokens', 'autonomy', 'daily', 'sources', 'home', 'widgets', 'voice', 'data', 'about']
+
+const ADVANCED_SETTINGS_SET: ReadonlySet<string> = new Set(ADVANCED_SETTINGS_IDS)
+export function isAdvancedSettingsSection(section?: string): boolean {
+  return Boolean(section && ADVANCED_SETTINGS_SET.has(section))
+}
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'console', icon: Activity }, { id: 'tokens', icon: BarChart3 }] },
@@ -118,11 +146,17 @@ export default function Page({ param, go }: PageProps) {
   const hubOn = useLiveMode()
   const widgetConfig = useWidgetConfig()
 
+  const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
+  const isSectionAdvanced = isAdvancedSettingsSection(section)
+  const [advOpen, setAdvOpen] = useState<boolean>(isSectionAdvanced)
+  useEffect(() => {
+    if (isSectionAdvanced) setAdvOpen(true)
+  }, [isSectionAdvanced])
+
   const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
   const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
   if (param === 'onboarding') return phoneShell ? <MobileOnboarding go={go} onClose={closeWizard} /> : <Onboarding go={go} onPause={closeWizard} />
 
-  const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
   const open = (s: SectionId) => go('settings', s)
   const startGuide = () => {
     go('today')
@@ -223,25 +257,47 @@ export default function Page({ param, go }: PageProps) {
     )
   }
 
-  /* ---------- tablet / desktop: nav + content ---------- */
+  /* ---------- tablet / desktop: layered nav (Common + default-collapsed Advanced) + content ---------- */
   const cur: SectionId = section ?? (hubOn ? 'notifications' : 'server')
+  const renderNavItem = (id: SectionId) => {
+    const Icon = ITEM_ICON[id]
+    return (
+      <button key={id} type="button" className="settings-nav-item" data-settings-sec={id} aria-current={cur === id ? 'page' : undefined} onClick={() => open(id)}>
+        <Icon size={17} strokeWidth={1.8} aria-hidden />
+        <span className="grow clamp-1">{t(`settings.sec.${id}`)}</span>
+        {id === 'server' && <span className={cx('settings-nav-dot', hubOn && 'is-on')} aria-hidden />}
+      </button>
+    )
+  }
   return (
     <div className="page settings">
       <div className={cx('settings-shell', bp === 'tablet' && 'is-tablet')}>
         <nav className="settings-nav" aria-label={t('settings.nav')}>
           {onboardCard}
-          {GROUPS.map((g) => (
-            <div key={g.id} className="settings-nav-group">
-              <div className="eyebrow settings-group-title">{t(`settings.group.${g.id}`)}</div>
-              {g.items.map((i) => (
-                <button key={i.id} className="settings-nav-item" aria-current={cur === i.id ? 'page' : undefined} onClick={() => open(i.id)}>
-                  <i.icon size={17} strokeWidth={1.8} aria-hidden />
-                  <span className="grow clamp-1">{t(`settings.sec.${i.id}`)}</span>
-                  {i.id === 'server' && <span className={cx('settings-nav-dot', hubOn && 'is-on')} aria-hidden />}
-                </button>
-              ))}
-            </div>
-          ))}
+          <div className="settings-nav-group" data-testid="settings-common-group">
+            <div className="eyebrow settings-group-title">{t('settings.group.common')}</div>
+            {COMMON_SETTINGS_IDS.map(renderNavItem)}
+          </div>
+          <div className="settings-nav-group settings-adv-nav" data-testid="settings-advanced-group">
+            <button
+              type="button"
+              className="settings-adv-nav-toggle"
+              data-testid="settings-advanced-toggle"
+              aria-expanded={advOpen}
+              onClick={() => setAdvOpen((v) => !v)}
+            >
+              <span className="eyebrow">{t('settings.group.advanced')}</span>
+              <span className="settings-adv-nav-meta">
+                <span className="settings-adv-nav-count">{ADVANCED_SETTINGS_IDS.length}</span>
+                <ChevronDown size={15} strokeWidth={1.9} aria-hidden className={cx('settings-chev', advOpen && 'is-open')} />
+              </span>
+            </button>
+            {advOpen && (
+              <div className="settings-adv-nav-list" data-testid="settings-advanced-list">
+                {ADVANCED_SETTINGS_IDS.map(renderNavItem)}
+              </div>
+            )}
+          </div>
         </nav>
         <section className="settings-pane" aria-labelledby="settings-title">
           <header className="settings-pane-head"><h2 id="settings-title">{t(`settings.sec.${cur}`)}</h2><p className="muted">{t(`settings.sec.${cur}.sub`)}</p></header>

@@ -24,11 +24,12 @@ import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
 import { useActivePage } from '../../lib/active'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
+import { getPrefs, setPrefs, usePrefs, type CalendarDeskView } from '../settings/prefs'
 import { EventDetail, EventForm, defaultSlot, findDocPath, type FormValues, type Provenance } from './parts'
 import { CalendarSyncDrawer } from './CalendarSyncDrawer'
 import './calendar.css'
 
-type DeskView = 'month' | 'week' | 'day'
+type DeskView = CalendarDeskView
 type PhoneView = 'three' | 'agenda'
 type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'create'; start: Date; end: Date } | { kind: 'sync' }
 
@@ -54,8 +55,13 @@ function CalendarPageInner({ param, go }: PageProps) {
   const liveMode = useLiveMode()
   const calSync = useCalendarSync()
   const syncHasIssue = calSync.conflicts.length > 0 || calSync.accounts.some((a) => a.status === 'error' || a.status === 'auth_required')
+  const prefs = usePrefs()
 
-  const [deskView, setDeskView] = useState<DeskView>('week')
+  const [deskView, setDeskViewState] = useState<DeskView>(() => prefs.calendarDeskView)
+  const setDeskView = (next: DeskView) => {
+    setDeskViewState(next)
+    if (getPrefs().calendarDeskView !== next) setPrefs({ calendarDeskView: next })
+  }
   const [phoneView, setPhoneView] = useState<PhoneView>('three')
   const [anchor, setAnchor] = useState(() => startOfDay(NOW))
   const [side, setSide] = useState<Side>(null)

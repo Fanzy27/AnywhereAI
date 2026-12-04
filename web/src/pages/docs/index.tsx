@@ -15,11 +15,11 @@ import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ArrowLeft, Briefcase, ChevronsDownUp, ChevronRight, Copy, Crosshair, Eye, FileCode2,
-  FilePlus2, FolderPlus, ImagePlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
+  ArrowLeft, Briefcase, ChevronDown, ChevronLeft, ChevronsDownUp, ChevronRight, Copy, Crosshair, Eye, FileCode2,
+  FilePlus2, FolderPlus, Home, ImagePlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2, Upload,
 } from 'lucide-react'
-import { FileText, Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
+import { CalendarDays, FileText, Folder, Info, Pencil, Plus, Search, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { DocNode, ProjectView } from '../../data/types'
 import { normalizeProjectDocPath } from '../../lib/api/projects'
@@ -50,6 +50,7 @@ import { isHtmlDocPath, replaceHtmlTitle, stripHtmlToText } from './docMedia'
 import { TodoDetailSheet } from '../../features/todo-launch/TodoDetailSheet'
 import { TodoLaunchPopover } from '../../features/todo-launch/TodoLaunchPopover'
 import { useActivePage } from '../../lib/active'
+import { getSidebarCollapsed, setSidebarCollapsed, useSidebarCollapsed } from '../../shell/sidebarState'
 import { useDocActiveViewing, useReportViewedTarget } from '../../features/notifications/reminderReadStore'
 import { applyNav, CORE_DIRS, navView, NAV_PATH } from '../../lib/navDoc'
 import { allFileRows, withBodyNodes, withFolderNodes } from '../../lib/allFiles'
@@ -57,7 +58,20 @@ import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { AllFiles } from './AllFiles'
 import { AllTodosPanel } from './AllTodos'
 import { NAV_ICON_MAP } from './navIcons'
-import { AboutPanel, DocRow, Editor, NotFound, SearchBox, SearchResults, Tree, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit } from './parts'
+import { AboutPanel, DocRow, Editor, FloatingToc, NotFound, SearchBox, SearchResults, Tree, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit } from './parts'
+import { QuickSwitcher } from './QuickSwitcher'
+import {
+  closeDocTab,
+  loadDocsWorkspaceState,
+  openDocInWorkspace,
+  pruneMissingTabs,
+  removeWorkspacePath,
+  rewriteWorkspacePath,
+  saveDocsWorkspaceState,
+  stepWorkspaceHistory,
+  type DocsWorkspaceState,
+  type QuickSwitchItem,
+} from './docsWorkspaceState'
 import { Workbench } from './Workbench'
 import { DOC_TEMPLATES, suggestedTemplatesFor, templateById, type DocTemplate, type TemplateId } from './templates'
 import { readableSegment, uniqueDocPath } from './userDocs'
@@ -70,7 +84,6 @@ type ApiRevision = { revision: number; session: string; change_type: string; cre
 const CORE_DIR_SET = new Set<string>(CORE_DIRS)
 const FOOTER_ROOTS = new Set(['memory', 'system'])
 const SIDE_WIDTH_KEY = 'aa.docs.sideWidth'
-const SIDE_COLLAPSED_KEY = 'aa.docs.sideCollapsed'
 const TREE_OPEN_KEY = 'aa.docs.open'
 
 const isGuidePath = (path: string): boolean => path === 'AGENTS.md' || path.endsWith('/AGENTS.md')
@@ -206,14 +219,14 @@ function DocsPageInner({ param, go }: PageProps) {
 
   /* ---------- sidebar state (width, collapsed, expanded nodes) ---------- */
   const [sideWidth, setSideWidth] = useState<number>(loadSideWidth)
-  const [sideCollapsed, setSideCollapsed] = useState<boolean>(() => {
-    try { return localStorage.getItem(SIDE_COLLAPSED_KEY) === '1' } catch { return false }
-  })
+  const sideCollapsed = useSidebarCollapsed('docs')
+  const setSideCollapsed = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setSidebarCollapsed('docs', typeof next === 'function' ? next(getSidebarCollapsed('docs')) : next)
+  }, [])
   const [open, setOpen] = useState<Set<string>>(loadSavedOpen)
   const [drawer, setDrawer] = useState(false)
   useEffect(() => { try { localStorage.setItem(TREE_OPEN_KEY, JSON.stringify([...open])) } catch {} }, [open])
   useEffect(() => { try { localStorage.setItem(SIDE_WIDTH_KEY, String(sideWidth)) } catch {} }, [sideWidth])
-  useEffect(() => { try { localStorage.setItem(SIDE_COLLAPSED_KEY, sideCollapsed ? '1' : '0') } catch {} }, [sideCollapsed])
 
   /* ---------- inline tree operations & context menu ---------- */
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; node: DocNode; showTpl?: boolean } | null>(null)
@@ -230,10 +243,17 @@ function DocsPageInner({ param, go }: PageProps) {
   const editorKeySeqRef = useRef(0)
   const movingPathsRef = useRef<Set<string>>(new Set())
   const pendingMoveSavesRef = useRef<Map<string, string>>(new Map())
+  const [ws, setWs] = useState<DocsWorkspaceState>(loadDocsWorkspaceState)
+  const [qsOpen, setQsOpen] = useState(false)
+  const [propsOpen, setPropsOpen] = useState(false)
+  const skipNextHistoryPushRef = useRef(false)
+  useEffect(() => { saveDocsWorkspaceState(ws) }, [ws])
+
   const recordMovedPath = useCallback((from: string, to: string) => {
     movedPathsRef.current.delete(to)
     deletedPathsRef.current.delete(to)
     movedPathsRef.current.set(from, to)
+    setWs((prev) => rewriteWorkspacePath(prev, from, to))
   }, [])
 
   /* ---------- real 1:1 filesystem tree ---------- */
@@ -271,7 +291,7 @@ function DocsPageInner({ param, go }: PageProps) {
   const [sysOk, setSysOk] = useState<Set<string>>(new Set())
   const [discardAsk, setDiscardAsk] = useState(false)
   const [sourceMode, setSourceMode] = useState(false)
-  const [aboutOpen, setAboutOpen] = useState(true)
+  const [aboutOpen, setAboutOpen] = useState(false)
   const [aboutSheet, setAboutSheet] = useState(false)
   const [liveRevs, setLiveRevs] = useState<Record<string, ApiRevision[]>>({})
   const [liveAccess, setLiveAccess] = useState<Record<string, AgentAccess>>({})
@@ -423,8 +443,9 @@ function DocsPageInner({ param, go }: PageProps) {
   /* ---------- current route ---------- */
   const area: DocumentArea | undefined = ['projects', 'knowledge', 'life', 'journal', 'inbox'].includes(param?.slice(1) ?? '') && param?.startsWith('@') ? param.slice(1) as DocumentArea : undefined
   const showAll = param === '@all'
+  const showHome = param === '@home'
   const resolvedParam = (() => {
-    if (!param || area || showAll) return undefined
+    if (!param || area || showAll || showHome) return undefined
     if (byPath.has(param)) return param
     const norm = normalizeDocTarget(param)
     if (norm && byPath.has(norm)) return norm
@@ -435,6 +456,27 @@ function DocsPageInner({ param, go }: PageProps) {
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
+
+  // Plan C: prune deleted paths from persisted tabs once docs load, remember active doc, and restore last doc on bare `/docs`.
+  const visibleFilePathSet = useMemo(() => new Set(visibleFiles.map((f) => f.node.path)), [visibleFiles])
+  useEffect(() => {
+    if (visibleFilePathSet.size === 0) return
+    setWs((prev) => pruneMissingTabs(prev, visibleFilePathSet))
+  }, [visibleFilePathSet])
+  useEffect(() => {
+    if (!curPath || curIsFolder) return
+    const pushHistory = !skipNextHistoryPushRef.current
+    skipNextHistoryPushRef.current = false
+    setWs((prev) => openDocInWorkspace(prev, curPath, { pushHistory }))
+    setPropsOpen(false)
+  }, [curPath, curIsFolder])
+  useEffect(() => {
+    if (phone || param || !ws.lastDocPath) return
+    const target = byPath.get(ws.lastDocPath)
+    if (target && target.node.type !== 'folder') {
+      go('docs', ws.lastDocPath, { replace: true })
+    }
+  }, [phone, param, ws.lastDocPath, byPath, go])
   const activelyViewingDoc = useDocActiveViewing(onActive, phone)
   useReportViewedTarget('docs', activelyViewingDoc && curPath && !curIsFolder ? { kind: 'doc', docPath: curPath } : null)
 
@@ -593,6 +635,19 @@ function DocsPageInner({ param, go }: PageProps) {
     }
     go('docs', path)
   }, [t, takenPaths, putDocumentBody, openDaily, go])
+
+  const createDocWithTitle = useCallback((rawTitle: string) => {
+    const title = rawTitle.trim() || t('docs.untitled')
+    const parent = activeCreateDir()
+    const path = uniqueDocPath(parent, title, takenPaths, t('docs.untitled'))
+    const body = `---\ntype: note\ncreated: ${ymd(0)}\n---\n# ${title}\n\n`
+    movedPathsRef.current.delete(path)
+    deletedPathsRef.current.delete(path)
+    editorKeyRef.current.set(path, `new:${++editorKeySeqRef.current}`)
+    putDocumentBody(path, body, { updatedAt: localIso(currentTime()), by: 'human' })
+    if (parent) expandAncestors(path)
+    go('docs', path)
+  }, [activeCreateDir, expandAncestors, go, putDocumentBody, t, takenPaths])
 
   const triggerHtmlUpload = useCallback((dir: string) => {
     setCtxMenu(null)
@@ -889,11 +944,12 @@ function DocsPageInner({ param, go }: PageProps) {
       if (res.ok) {
         deletedPathsRef.current.add(node.path)
         for (const fp of folderDocs) deletedPathsRef.current.add(fp)
+        setWs((prev) => removeWorkspacePath(prev, node.path))
         toast(t('docs.toast.folderDeleted', { name: node.title }), {
           tone: 'ok',
           ...(res.changesetId ? { undo: () => { void docSync.revert(res.changesetId!, '') } } : {}),
         })
-        if (curPath === node.path || curPath?.startsWith(prefix)) go('docs')
+        if (curPath === node.path || curPath?.startsWith(prefix)) go('docs', '@home')
       } else {
         toast(t('docs.toast.folderFail', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
       }
@@ -908,8 +964,9 @@ function DocsPageInner({ param, go }: PageProps) {
     }
     deletedPathsRef.current.add(node.path)
     editorKeyRef.current.delete(node.path)
+    setWs((prev) => removeWorkspacePath(prev, node.path))
     putDocumentBody(node.path, undefined, { updatedAt: localIso(currentTime()), by: 'human' })
-    if (curPath === node.path || curPath?.startsWith(prefix)) go('docs')
+    if (curPath === node.path || curPath?.startsWith(prefix)) go('docs', '@home')
     toast(t('docs.delete.done', { name: node.title }))
   }, [deleteTarget, deleteFolder, files, putDocumentBody, curPath, go, toast, t])
 
@@ -954,10 +1011,16 @@ function DocsPageInner({ param, go }: PageProps) {
     window.addEventListener('mouseup', onUp)
   }, [sideWidth])
 
-  /* ---------- keyboard shortcuts: / search, Cmd+\ sidebar toggle ---------- */
+  /* ---------- keyboard shortcuts: Cmd+O quick switcher, / search, Cmd+\ sidebar toggle ---------- */
   useEffect(() => {
     if (!onActive) return
     const k = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        setQsOpen((v) => !v)
+        return
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault()
         setSideCollapsed((v) => !v)
@@ -973,7 +1036,7 @@ function DocsPageInner({ param, go }: PageProps) {
     }
     window.addEventListener('keydown', k, true)
     return () => window.removeEventListener('keydown', k, true)
-  }, [onActive, sideCollapsed])
+  }, [onActive, sideCollapsed, setSideCollapsed])
 
   useEffect(() => {
     readRef.current?.scrollTo({ top: 0 })
@@ -1129,7 +1192,48 @@ function DocsPageInner({ param, go }: PageProps) {
   const previewCtx: MdCtx = { resolve, open: () => {}, docPath: cur?.node.path, onPreviewImage: (img) => setLightboxImage(img) }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const collapseAll = () => setOpen(new Set())
-  const home = () => go('docs')
+  const home = useCallback(() => { setQ(''); setDrawer(false); go('docs', '@home') }, [go])
+
+  const goHist = useCallback((delta: -1 | 1) => {
+    const res = stepWorkspaceHistory(ws, delta)
+    if (!res.targetPath) return
+    skipNextHistoryPushRef.current = true
+    setWs(res.nextState)
+    go('docs', res.targetPath)
+  }, [ws, go])
+
+  const handleCloseTab = useCallback((path: string) => {
+    const { nextState, nextPath } = closeDocTab(ws, path, curPath)
+    setWs(nextState)
+    if (curPath === path) {
+      if (nextPath) go('docs', nextPath)
+      else go('docs', '@home')
+    }
+  }, [ws, curPath, go])
+
+  const isPinnedDoc = useCallback((f: Flat): boolean => {
+    if (f.node.type === 'folder' || isHtmlDocPath(f.node.path)) return false
+    const fm = parseFrontmatter(bodyOf(f))
+    return Boolean(fm && 'fields' in fm && fm.fields.pinned === 'true')
+  }, [bodyOf])
+
+  const pinnedFiles = useMemo(
+    () => visibleFiles.filter(isPinnedDoc).sort((a, b) => metaOf(a).ago - metaOf(b).ago).slice(0, 6),
+    [visibleFiles, isPinnedDoc, metaOf],
+  )
+
+  const quickSwitchItems = useMemo<QuickSwitchItem[]>(() => visibleFiles.map((f) => {
+    const m = metaOf(f)
+    return {
+      path: f.node.path,
+      title: f.node.title,
+      crumb: f.trail.map((x) => x.title).join(' / '),
+      type: f.node.type,
+      pinned: isPinnedDoc(f),
+      ago: m.ago,
+      byAgent: m.by === 'agent',
+    }
+  }), [visibleFiles, metaOf, isPinnedDoc])
 
   /* ---------- tree rendering ---------- */
   const navIcon = useCallback((n: DocNode) => {
@@ -1160,9 +1264,60 @@ function DocsPageInner({ param, go }: PageProps) {
     iconOf: navIcon,
   }
 
+  const isStartPage = !q.trim() && !showAll && !area && !cur && (!param || showHome)
+  const todayDailyPath = `journal/${ymd(0)}`
+
   const sidebarTrees = (
     <div className="docs-side-body" ref={sideTreeRef}>
+      <div className="docs-side-quick" role="navigation" aria-label={t('docs.nav.startPage')}>
+        <button
+          type="button"
+          className={cx('docs-side-qitem', isStartPage && 'is-active')}
+          onClick={home}
+        >
+          <Home size={14} aria-hidden />
+          <span className="clamp-1">{t('docs.nav.startPage')}</span>
+        </button>
+        <button
+          type="button"
+          className={cx('docs-side-qitem', curPath === todayDailyPath && 'is-active')}
+          onClick={() => openDaily()}
+        >
+          <CalendarDays size={14} aria-hidden />
+          <span className="clamp-1">{t('docs.wb.today')}</span>
+        </button>
+        <button
+          type="button"
+          className="docs-side-qitem"
+          onClick={() => setQsOpen(true)}
+        >
+          <Search size={14} aria-hidden />
+          <span className="clamp-1 grow">{t('docs.nav.quickSwitch')}</span>
+          <kbd className="docs-side-kbd">⌘O</kbd>
+        </button>
+      </div>
       <div className="docs-side-tree scroll-y">
+        {pinnedFiles.length > 0 && (
+          <div className="docs-side-pinned">
+            <div className="docs-side-sec-h">{t('docs.nav.pinned')}</div>
+            <ul className="docs-tlist">
+              {pinnedFiles.map((f) => (
+                <li key={`pin:${f.node.path}`}>
+                  <button
+                    type="button"
+                    className={cx('docs-trow docs-pin-row', curPath === f.node.path && 'is-cur')}
+                    onClick={() => openDoc(f.node.path)}
+                    title={f.node.path}
+                  >
+                    <Pin size={12} className="docs-pin-ic" aria-hidden />
+                    <span className="clamp-1 grow">{f.node.title}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div className="docs-side-sec-h">{t('docs.nav.vault')}</div>
         <Tree {...sharedTreeProps} nodes={mainTreeNodes} />
       </div>
       {footerTreeNodes.length > 0 && (
@@ -1175,7 +1330,7 @@ function DocsPageInner({ param, go }: PageProps) {
   )
   const search = <SearchBox ref={searchRef} value={q} onChange={setQ} />
 
-  /* ---------- workbench home ---------- */
+  /* ---------- workbench start page (Plan C) ---------- */
   const { workbenchFolders, workbenchUserFolders } = useMemo(() => {
     const under = (p: string) => visibleFiles.filter((f) => f.node.type !== 'folder' && f.node.path.startsWith(p + '/')).map((f) => ({ f, m: metaOf(f) })).sort((a, b) => a.m.ago - b.m.ago)
     const coreList: { node: DocNode; count: number; recent?: Flat }[] = []
@@ -1191,10 +1346,20 @@ function DocsPageInner({ param, go }: PageProps) {
   }, [mainTreeNodes, visibleFiles, metaOf])
 
   const homeView = (
-    <Workbench folders={workbenchFolders} userFolders={workbenchUserFolders} files={visibleFiles} metaOf={metaOf}
-      onOpen={openDoc} onNewDoc={() => createDocIn(activeCreateDir())} onNewFolder={() => startNewFolder('')} onToday={() => openDaily()}
+    <Workbench
+      folders={workbenchFolders}
+      userFolders={workbenchUserFolders}
+      files={visibleFiles}
+      metaOf={metaOf}
+      isPinned={isPinnedDoc}
+      onOpen={openDoc}
+      onNewDoc={() => createDocIn(activeCreateDir())}
+      onNewFolder={() => startNewFolder('')}
+      onToday={() => openDaily()}
+      onQuickSwitch={() => setQsOpen(true)}
       onUploadHtml={() => triggerHtmlUpload(activeCreateDir())}
-      onImportObsidian={() => setObsidianImportOpen(true)} />
+      onImportObsidian={() => setObsidianImportOpen(true)}
+    />
   )
 
   const areaView = area && (
@@ -1244,17 +1409,74 @@ function DocsPageInner({ param, go }: PageProps) {
     )
   })()
 
-  const docMeta = (f: Flat) => {
+  const propertiesDrawer = (f: Flat) => {
     const fm = parseFrontmatter(curBody); const fields = fm && 'fields' in fm ? fm.fields : {}
     const m = metaOf(f)
+    const pinned = fields.pinned === 'true'
+    const canPin = liveEditable(f) && !isHtmlDocPath(f.node.path) && f.node.zone !== 'system'
+    const summaryParts = [
+      typeLabel(t, f.node.type),
+      fields.status,
+      m.by === 'agent' ? (m.agent ?? t('common.agent')) : t('common.you'),
+      relTime(isoAgo(m.ago), lang),
+    ].filter(Boolean)
     return (
-      <div className="docs-props row gap-2 wrap">
-        <Pill icon={typeIcon(f.node.type)}>{typeLabel(t, f.node.type)}</Pill>
-        {fields.created && <Pill>{t('docs.prop.created', { d: fields.created })}</Pill>}
-        {fields.status && <Pill>{fields.status}</Pill>}
-        {fields.pinned === 'true' && <Pill icon={Pin}>{t('home.widget.pinned')}</Pill>}
-        {f.node.zone !== 'open' && <Pill><ZoneMark zone={f.node.zone} />{t(`docs.zone.${f.node.zone}`)}</Pill>}
-        <span className="docs-upd faint">{m.by === 'agent' ? <span className="agent-mark"><AiMark size={12} aria-hidden />{m.agent ?? t('common.agent')}</span> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
+      <div className={cx('docs-obs-props', propsOpen && 'is-open')} data-testid="docs-properties">
+        <button
+          type="button"
+          className="docs-obs-props-head"
+          aria-expanded={propsOpen}
+          onClick={() => setPropsOpen((v) => !v)}
+        >
+          <span className="docs-obs-props-title">
+            {propsOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
+            <span>{t('docs.props.title')}</span>
+            {pinned && <Pin size={11} className="docs-obs-pin-mark" aria-hidden />}
+          </span>
+          <span className="docs-obs-props-summary clamp-1">{summaryParts.join(' · ')}</span>
+        </button>
+        {propsOpen && (
+          <div className="docs-obs-props-grid">
+            <div className="docs-obs-prop-k">{t('docs.props.typeStatus')}</div>
+            <div className="docs-obs-prop-v">
+              <span className="docs-obs-chip">{typeLabel(t, f.node.type)}</span>
+              {fields.status && <span className="docs-obs-chip">{fields.status}</span>}
+            </div>
+            {fields.created && (
+              <>
+                <div className="docs-obs-prop-k">{t('docs.props.created')}</div>
+                <div className="docs-obs-prop-v docs-obs-mono">{fields.created}</div>
+              </>
+            )}
+            <div className="docs-obs-prop-k">{t('docs.props.updated')}</div>
+            <div className="docs-obs-prop-v">
+              <span className={cx('docs-obs-chip', m.by === 'agent' && 'is-agent')}>
+                {m.by === 'agent' && <AiMark size={11} aria-hidden />}
+                <span>{m.by === 'agent' ? (m.agent ?? t('common.agent')) : t('common.you')}</span>
+              </span>
+              <span className="faint">{relTime(isoAgo(m.ago), lang)}</span>
+            </div>
+            {canPin && (
+              <>
+                <div className="docs-obs-prop-k">{t('docs.props.pin')}</div>
+                <div className="docs-obs-prop-v">
+                  <button type="button" className={cx('docs-obs-pin-btn', pinned && 'is-pinned')} onClick={() => togglePinDoc(f.node)}>
+                    {pinned ? <PinOff size={12} aria-hidden /> : <Pin size={12} aria-hidden />}
+                    <span>{t(pinned ? 'docs.props.pinned' : 'docs.props.unpinned')}</span>
+                  </button>
+                </div>
+              </>
+            )}
+            {f.node.zone !== 'open' && (
+              <>
+                <div className="docs-obs-prop-k">{t('docs.props.zone')}</div>
+                <div className="docs-obs-prop-v">
+                  <span className="docs-obs-chip"><ZoneMark zone={f.node.zone} />{t(`docs.zone.${f.node.zone}`)}</span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </div>
     )
   }
@@ -1329,9 +1551,9 @@ function DocsPageInner({ param, go }: PageProps) {
   const projectBindingBar = (p: ProjectView): ReactNode => (
     <div className="docs-projbar" role="region" aria-label={p.name}>
       <div className="docs-projbar-info">
-        <Folder size={14} aria-hidden />
+        <Folder size={13} aria-hidden />
         <strong className="docs-projbar-name">{p.name}</strong>
-        <span className="docs-projbar-meta">{p.deviceName ?? p.deviceId} · <code>{p.rootPath}</code></span>
+        <span className="docs-projbar-dot" aria-hidden>·</span>
         <span className={cx('docs-projbar-cap', p.hasBot && 'is-agent')}>
           {p.hasBot
             ? t(p.docPath ? 'projects.docs.keeperWritable' : 'projects.docs.keeperTodoOnly')
@@ -1340,17 +1562,18 @@ function DocsPageInner({ param, go }: PageProps) {
       </div>
       <div className="docs-projbar-acts">
         {p.hasBot ? (
-          <Button size="sm" variant="secondary" onClick={() => go('chat', p.botSessionId || `project:${p.id}`)}>
+          <button type="button" className="docs-projbar-link is-agent" onClick={() => go('chat', p.botSessionId || `project:${p.id}`)}>
             {t('projects.docs.openKeeper')}
-          </Button>
+          </button>
         ) : (
-          <Button size="sm" variant="secondary" onClick={() => setProjectModal({ open: true, project: p, initialEnableBot: true })}>
+          <button type="button" className="docs-projbar-link" onClick={() => setProjectModal({ open: true, project: p, initialEnableBot: true })}>
             {t('projects.docs.enableKeeper')}
-          </Button>
+          </button>
         )}
-        <Button size="sm" variant="ghost" onClick={() => openProjectNewSession(p)}>
+        <span className="docs-projbar-dot" aria-hidden>·</span>
+        <button type="button" className="docs-projbar-link" onClick={() => openProjectNewSession(p)}>
           {t('projects.docs.newSession')}
-        </Button>
+        </button>
       </div>
     </div>
   )
@@ -1358,6 +1581,13 @@ function DocsPageInner({ param, go }: PageProps) {
   const docView = (f: Flat) => {
     const latestAgentRev = live ? revsOf(f).find((r, idx) => idx === 0 && r.agent && r.changesetId) : undefined
     const showAllTodosFirst = f.node.path === 'inbox/tasks' && !sourceMode
+    const afterH1Content = (
+      <>
+        {propertiesDrawer(f)}
+        {subProjectsBar(f)}
+        {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
+      </>
+    )
     return (
       <article className="docs-article" aria-label={titleOf(f.node)}>
         {matchedProject && projectBindingBar(matchedProject)}
@@ -1376,9 +1606,7 @@ function DocsPageInner({ param, go }: PageProps) {
             <span className="eyebrow">{t('docs.allTodos.sourceDoc')}</span>
           </div>
         )}
-        {docMeta(f)}
-        {subProjectsBar(f)}
-        {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
+        {sourceMode && afterH1Content}
         <LiveDoc
           ref={liveDocRef}
           key={editorKeyRef.current.get(f.node.path) ?? f.node.path}
@@ -1392,6 +1620,7 @@ function DocsPageInner({ param, go }: PageProps) {
           autoFocusTitle={justCreatedPath === f.node.path}
           onTitleCommit={(title) => { void handleTitleCommit(f.node.path, title) }}
           onMoveExpected={(target) => handleMoveExpectedShard(f.node.path, target)}
+          afterH1={!sourceMode ? afterH1Content : undefined}
           templateBar={templateBarFor(f)}
           onSave={(next) => saveLive(f, next)}
         />
@@ -1400,27 +1629,88 @@ function DocsPageInner({ param, go }: PageProps) {
   }
 
   const curIsHtml = isDoc && Boolean(curPath && isHtmlDocPath(curPath))
+  const canGoBack = ws.histIdx > 0
+  const canGoFwd = ws.histIdx >= 0 && ws.histIdx < ws.history.length - 1
+
+  const tabBar = desktop && ws.tabs.length > 0 && !isEditing ? (
+    <div className="docs-tabbar" role="tablist" aria-label={t('nav.docs')} data-testid="docs-tabbar">
+      {ws.tabs.map((tabPath) => {
+        const tf = byPath.get(tabPath)
+        const active = !q.trim() && !showAll && !area && !showHome && curPath === tabPath
+        const Ic = tf ? typeIcon(tf.node.type) : FileText
+        const label = tf ? titleOf(tf.node) : baseNameOf(tabPath)
+        return (
+          <div
+            key={tabPath}
+            role="tab"
+            tabIndex={0}
+            aria-selected={active}
+            className={cx('docs-tab', active && 'is-active')}
+            title={tabPath}
+            onClick={() => openDoc(tabPath)}
+            onMouseDown={(e) => {
+              if (e.button === 1) {
+                e.preventDefault()
+                handleCloseTab(tabPath)
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDoc(tabPath) }
+            }}
+          >
+            <Ic size={13} className="docs-tab-ic" aria-hidden />
+            <span className="docs-tab-label clamp-1">{label}</span>
+            <button
+              type="button"
+              className="docs-tab-x"
+              aria-label={t('docs.tabs.close')}
+              title={t('docs.tabs.close')}
+              onClick={(e) => { e.stopPropagation(); handleCloseTab(tabPath) }}
+            >
+              <X size={11} aria-hidden />
+            </button>
+          </div>
+        )
+      })}
+      <button
+        type="button"
+        className="docs-tab-add"
+        aria-label={t('docs.tabs.newOrSwitch')}
+        title={t('docs.tabs.newOrSwitch')}
+        onClick={() => setQsOpen(true)}
+      >
+        <Plus size={13} aria-hidden />
+      </button>
+    </div>
+  ) : null
 
   const toolbar = (f?: Flat) => (
     <div className="docs-toolbar">
       {desktop && sideCollapsed && (
         <IconButton icon={PanelLeftOpen} label={t('docs.tree.showSide')} onClick={() => setSideCollapsed(false)} />
       )}
+      {desktop && (
+        <div className="docs-hist-btns">
+          <button type="button" className="docs-hist-btn" disabled={!canGoBack} aria-label={t('docs.hist.back')} title={t('docs.hist.back')} onClick={() => goHist(-1)}>
+            <ChevronLeft size={14} aria-hidden />
+          </button>
+          <button type="button" className="docs-hist-btn" disabled={!canGoFwd} aria-label={t('docs.hist.forward')} title={t('docs.hist.forward')} onClick={() => goHist(1)}>
+            <ChevronRight size={14} aria-hidden />
+          </button>
+        </div>
+      )}
       {phone && f && <IconButton icon={ArrowLeft} label={t('docs.back')} onClick={home} />}
       {f ? (
         phone
           ? <h2 className="docs-tb-title clamp-1 grow">{titleOf(f.node)}</h2>
           : <nav className="docs-crumb grow" aria-label={t('docs.crumb')}>
-              <button className="docs-crumb-b" onClick={home}>{t('nav.docs')}</button>
+              <button className="docs-crumb-b" onClick={home}>{t('docs.nav.startPage')}</button>
               {f.trail.map((x) => <span key={x.path} className="row gap-1"><span aria-hidden>/</span><button className="docs-crumb-b" onClick={() => openDoc(x.path)}>{x.title}</button></span>)}
               <span aria-hidden>/</span><span className="docs-crumb-cur clamp-1" aria-current="page">{titleOf(f.node)}</span>
             </nav>
       ) : (
         <div className="grow" />
       )}
-      {f && isDoc && !isEditing && (desktop
-        ? <IconButton icon={aboutOpen ? PanelRightClose : PanelRightOpen} label={t(aboutOpen ? 'docs.about.hide' : 'docs.about.show')} onClick={() => setAboutOpen((v) => !v)} aria-pressed={aboutOpen} />
-        : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
       {f && isDoc && !curIsHtml && !isEditing && liveEditable(f) && (
         <IconButton icon={ImagePlus} label={t('docs.img.insert')} onClick={() => imgInputRef.current?.click()} />)}
       {f && isDoc && !curIsHtml && !isEditing && liveEditable(f) && (
@@ -1428,6 +1718,9 @@ function DocsPageInner({ param, go }: PageProps) {
       {f && isDoc && !curIsHtml && !isEditing && !liveEditable(f) && (phone
         ? <IconButton icon={Pencil} label={t('common.edit')} onClick={() => startEdit(f)} />
         : <Button icon={Pencil} onClick={() => startEdit(f)}>{t('common.edit')}</Button>)}
+      {f && isDoc && !isEditing && (desktop
+        ? <IconButton icon={aboutOpen ? PanelRightClose : PanelRightOpen} label={t(aboutOpen ? 'docs.about.hide' : 'docs.about.show')} onClick={() => setAboutOpen((v) => !v)} aria-pressed={aboutOpen} />
+        : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
     </div>
   )
 
@@ -1435,19 +1728,20 @@ function DocsPageInner({ param, go }: PageProps) {
   if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} mode={activeRemote?.mode} degradedReason={activeRemote?.degradedReason} loading={searchLoading} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
   else if (showAll) center = <div className="docs-pad"><AllFiles rows={visibleFileRows} onOpen={openDoc} onBack={home} onAsk={(dir) => { prefillDraft(CHIEF_SESSION, t('docs.all.prefill', { dir })); go('chat', CHIEF_SESSION) }} /></div>
   else if (area) center = <div className="docs-pad">{areaView}</div>
-  else if (param && !cur) {
+  else if (param && !showHome && !cur) {
     const reason = deepLink && deepLink.path === resolvedParam ? deepLink.status : (live ? 'loading' : 'not_found')
     center = <NotFound path={param} reason={reason === 'loaded' ? 'not_found' : reason} onHome={home} onRetry={reason === 'error' || reason === 'offline' ? () => setDeepLinkRetry((n) => n + 1) : undefined} />
   }
   else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
     onDiscard={() => (draft !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
   else if (cur && isDoc && curIsHtml) center = <HtmlDocView key={cur.node.path} path={cur.node.path} body={curBody} live={live} phone={phone} readOnly={!liveEditable(cur)} onSave={(next) => saveLive(cur, next)} />
-  else if (cur && isDoc) center = <div className="docs-pad">{docView(cur)}</div>
+  else if (cur && isDoc) center = <div className="docs-pad docs-pad-doc">{docView(cur)}</div>
   else if (cur) center = <div className="docs-pad">{folderView}</div>
   else center = <div className="docs-pad">{homeView}</div>
 
   const showToolbar = (!q.trim() && !isEditing) && Boolean(cur || (desktop && sideCollapsed))
   const sideAbout = desktop && isDoc && aboutOpen && !isEditing && !q.trim() && cur
+  const showFloatingToc = desktop && isDoc && !aboutOpen && !isEditing && !sourceMode && !q.trim() && !curIsHtml && Boolean(cur)
   const isHtmlCenter = Boolean(cur && isDoc && curIsHtml && !q.trim() && !isEditing && !showAll && !area)
 
   // phone: list view = search + home; doc view = full-screen reader
@@ -1492,16 +1786,20 @@ function DocsPageInner({ param, go }: PageProps) {
       )}
       <div className="docs-main">
         {!desktop && <div className="docs-topsearch"><IconButton icon={PanelLeft} label={t('docs.tree.open')} onClick={() => setDrawer(true)} />{search}<IconButton icon={Plus} label={t('docs.create.doc')} onClick={() => createDocIn(activeCreateDir())} /></div>}
+        {tabBar}
         {showToolbar && toolbar(cur)}
-        <div className={cx('docs-center', isHtmlCenter && 'is-html')} ref={readRef}>{center}</div>
+        <div className="docs-stage-wrap">
+          <div className={cx('docs-center', isHtmlCenter && 'is-html', showFloatingToc && 'has-float-toc')} ref={readRef}>{center}</div>
+          {showFloatingToc && <FloatingToc body={curBody} path={cur!.node.path} />}
+          {sideAbout && (
+            <aside className="docs-about" aria-label={t('docs.about.title')}>
+              <div className="docs-about-scroll scroll-y">
+                <AboutPanel node={cur!.node} body={curBody} zone={cur!.node.zone} backlinks={backlinks} revs={revsOf(cur!)} access={accessOf(cur!)} onAccessChange={(a) => void setAccess(cur!, a)} onOpen={openDoc} linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => go('chat', sid)} onRevertChangeset={(cid) => void revertRevision(cid)} />
+              </div>
+            </aside>
+          )}
+        </div>
       </div>
-      {sideAbout && (
-        <aside className="panel docs-about" aria-label={t('docs.about.title')}>
-          <div className="panel-body">
-            <AboutPanel node={cur!.node} body={curBody} zone={cur!.node.zone} backlinks={backlinks} revs={revsOf(cur!)} access={accessOf(cur!)} onAccessChange={(a) => void setAccess(cur!, a)} onOpen={openDoc} linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => go('chat', sid)} onRevertChangeset={(cid) => void revertRevision(cid)} />
-          </div>
-        </aside>
-      )}
       {ctxMenu && ctxView()}
       {modals()}
     </div>
@@ -1680,7 +1978,14 @@ function DocsPageInner({ param, go }: PageProps) {
           open={obsidianImportOpen}
           onClose={() => setObsidianImportOpen(false)}
           onGoServer={() => go('settings', 'server')}
-          onGoDocs={() => go('docs')}
+          onGoDocs={() => go('docs', '@home')}
+        />
+        <QuickSwitcher
+          open={qsOpen}
+          items={quickSwitchItems}
+          onOpenDoc={openDoc}
+          onCreateDoc={createDocWithTitle}
+          onClose={() => setQsOpen(false)}
         />
         {live && (
           <ProjectModal

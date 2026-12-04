@@ -3,7 +3,7 @@
  *  - Project Bot view: Quiet Cat avatar + BotName · Device: …/Root · [Shield] scope · [Doc] · [+ New Session]
  *  - Project Child Session view: 📁 ProjectName › Title · Agent @ Device · [Back to Project Bot | Plain-dir badge]
  */
-import { FileText, Folder, Plus, Settings, Shield } from 'lucide-react'
+import { FileText, Folder, Layers, PackageCheck, Plus, Settings, Shield } from 'lucide-react'
 import type { Agent, Device, DeviceState, ProjectView, Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { BotAvatar, Dot } from '../../ui'
@@ -20,6 +20,11 @@ export function ProjectContextBar({
   go,
   onNewProjectSession,
   onOpenProjectSettings,
+  pendingAcceptancesCount,
+  onOpenAcceptance,
+  projectSessionsCount,
+  onOpenProjectSessions,
+  onBackToProjectBot,
 }: {
   botProject?: ProjectView
   ownerProject?: ProjectView
@@ -29,8 +34,14 @@ export function ProjectContextBar({
   go: PageProps['go']
   onNewProjectSession: (project: ProjectView) => void
   onOpenProjectSettings: (project: ProjectView) => void
+  pendingAcceptancesCount?: number
+  onOpenAcceptance?: () => void
+  projectSessionsCount?: number
+  onOpenProjectSessions?: (project: ProjectView) => void
+  onBackToProjectBot?: (project: ProjectView) => void
 }) {
   const t = useT()
+  const showAcceptancePill = Boolean(pendingAcceptancesCount && pendingAcceptancesCount > 0 && onOpenAcceptance)
 
   if (botProject) {
     const dev = devices.find((d) => d.id === botProject.deviceId)
@@ -66,6 +77,32 @@ export function ProjectContextBar({
           </span>
         </div>
         <div className="chat-ctx-right">
+          {showAcceptancePill && (
+            <button
+              type="button"
+              className="chat-ctx-btn is-acceptance"
+              data-testid="ctx-open-acceptance"
+              onClick={onOpenAcceptance}
+            >
+              <PackageCheck size={13} strokeWidth={1.8} aria-hidden />
+              <span>{t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount! })}</span>
+            </button>
+          )}
+          {onOpenProjectSessions && (
+            <button
+              type="button"
+              className="chat-ctx-btn"
+              data-testid="ctx-open-project-sessions"
+              onClick={() => onOpenProjectSessions(botProject)}
+            >
+              <Layers size={13} strokeWidth={1.75} aria-hidden />
+              <span>
+                {projectSessionsCount !== undefined
+                  ? t('wb.ctx.workSessionsCount', { n: projectSessionsCount })
+                  : t('wb.ctx.workSessions')}
+              </span>
+            </button>
+          )}
           {botProject.docPath && (
             <button
               type="button"
@@ -110,9 +147,13 @@ export function ProjectContextBar({
           ? 'online'
           : undefined
     const title = sessionTitle(session.title, t)
+    const openKeeper = () => {
+      if (onBackToProjectBot) onBackToProjectBot(ownerProject)
+      else if (ownerProject.botSessionId) go('chat', ownerProject.botSessionId)
+    }
     const onProjectClick = () => {
       if (ownerProject.hasBot && ownerProject.botSessionId) {
-        go('chat', ownerProject.botSessionId)
+        openKeeper()
       } else {
         onOpenProjectSettings(ownerProject)
       }
@@ -138,11 +179,23 @@ export function ProjectContextBar({
           </span>
         </div>
         <div className="chat-ctx-right">
+          {showAcceptancePill && (
+            <button
+              type="button"
+              className="chat-ctx-btn is-acceptance"
+              data-testid="ctx-open-acceptance"
+              onClick={onOpenAcceptance}
+            >
+              <PackageCheck size={13} strokeWidth={1.8} aria-hidden />
+              <span>{t('wb.ctx.pendingAcceptance', { n: pendingAcceptancesCount! })}</span>
+            </button>
+          )}
           {ownerProject.hasBot && ownerProject.botSessionId ? (
             <button
               type="button"
               className="chat-ctx-btn"
-              onClick={() => go('chat', ownerProject.botSessionId!)}
+              data-testid="ctx-back-to-keeper"
+              onClick={openKeeper}
             >
               {t('projects.ctx.backToKeeper')}
             </button>

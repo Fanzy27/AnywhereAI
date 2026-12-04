@@ -426,8 +426,30 @@ export class DailyDigest {
     const local = localParts(now, s.timezone)
     if (local.date === s.lastRunDate) return undefined
     if (local.time < s.localTime) return undefined
+    // Cross-path dedupe: if a worker daily_digest for this local date is already running or delivered,
+    // sync `last_run_date` and refuse a second claim (e.g. after toggling daily digest off/on while reporter is offline).
+    const existingWorker = (await this.db.query<{ id: string }>(
+      `SELECT id FROM periodic_report_runs WHERE dedupe_key = $1 AND state IN ('running', 'delivered') LIMIT 1`,
+      [`daily_digest:${local.date}`],
+    )).rows[0]
+    if (existingWorker) {
+      await this.db.query(
+        `UPDATE daily_digest_settings SET last_run_date=$1, updated_at=$2 WHERE id='default' AND (last_run_date IS DISTINCT FROM $1)`,
+        [local.date, now],
+      )
+      return undefined
+    }
     const claimed = await this.db.query(
-      `UPDATE daily_digest_settings SET last_run_date=$1, updated_at=$2 WHERE id='default' AND enabled=true AND (last_run_date IS DISTINCT FROM $1) RETURNING *`,
+      `UPDATE daily_digest_settings
+          SET last_run_date=$1, updated_at=$2
+        WHERE id='default'
+          AND enabled=true
+          AND (last_run_date IS DISTINCT FROM $1)
+          AND NOT EXISTS (
+            SELECT 1 FROM periodic_report_runs
+             WHERE dedupe_key = 'daily_digest:' || $1 AND state IN ('running', 'delivered')
+          )
+       RETURNING *`,
       [local.date, now])
     if (!claimed.rowCount) return undefined
     return { date: local.date, timezone: s.timezone }
@@ -469,13 +491,13 @@ export class DailyDigest {
       '[Anywhere daily digest]',
       `今天是 ${date}（时区 ${timeZone}）。请根据下面的今日各会话摘要，为“没有看过这些会话的用户”写一份容易读懂的日报写入当天日记，并在有确凿项目推进且尚未记录时顺手同步更新对应项目文档。`,
       '',
-      '## 写作要求（最高原则：人类可读性 & 隔段时间回看仍能看懂）',
-      '1. **按项目 / 主线分组（严禁把同一项目拆散）。** 在 `## 记录` 下先写 `### 今日总览`（2–3 句概括今天主线），再**严格按项目或主线分节**（如 `### <项目名>（<一句话定位>）`、`### 学术与日常事务`；无项目的零散事项放 `### 其他与日常`，无则省略），最后用 `### 待拍板与下一步` 收口。**不要**再拆成 `### 完成` / `### 进行中` / `### 需要跟进` / `### 相关会话` 把同一项目切得支离破碎，也不要按时间流水账或按 Agent 分组罗列。',
-      '2. **交代足够背景与前因后果。** 读者是几个月后回看这篇日记的用户本人，当时未必记得今天的对话和内部代号。每个项目节开头用 1 句导语交代项目在干什么、处于什么阶段；每条事项都要写清**起因（遇到什么问题 / 为什么做） → 做了什么 → 结果与状态（标明【已完成】/【进行中】/【受阻】/【未收敛】） → 下一步或遗留缺口**。',
-      '3. **用通顺易懂的自然语言。** 把同一项目的相关会话合并成连贯叙事；不要堆砌会话轮次、工具调用次数、ID、裸路径、revision 或「探活 / 只回复 OK」等噪声；首次出现的专有名词、缩写、实验/稿件代号，顺手用括号或半句人话解释。',
-      '4. **区分事实、结果和不确定。** 只写数据支持的内容；数据不足以判断时明确写“结果不明确/待确认”，不要编造；诚实区分「本地改完未部署」与「已上线生效」，不要把“尝试了”写成“完成了”。',
-      '5. **保留用户已有内容并原地合并去重。** 目标日记已存在时，先读它，保留用户原文和必填章节（`## 今日重点`、`## 记录`、`## 收尾与明日`），同事项原地补充新变化，不要重复抄一遍；不存在时按 daily 模板创建，**严禁写入任何模板示例占位文案或无实际内容的 `- [ ]` 占位待办**。',
-      '6. **不要依赖原始数据指代。** 避免“上述/如下/那几条”之类脱离上下文就看不懂的指代，确保每一条离开原始会话都能独立读懂。',
+      '## 写作与篇幅要求（精炼、人类可读 & 隔段时间回看仍能看懂）',
+      '1. **日记正文篇幅硬约束**：正文控制在 **800–1,500 字**（信息量极大日**硬上限 2,000 字**，清闲日 **300–600 字**）。**严禁同事项重复复述**——不要写 `### 今日总览`（与 `## 今日重点` 重叠）或文末逐条对照早间核盘；**今天无实质进展的项目与待办不要单起段落凑字**。',
+      '2. **紧凑三段 + 按项目 / 主线分组（严禁把同一项目拆散）**：`## 今日重点`（≤ 3 条，每条 ≤ 40 字纯结论）；`## 记录` 下严格按今日**有实质推进/变化/事故**的项目或主线分 2–4 节（每节 1 句导语 + 1–4 条进展，每条 2–3 句 ≤ 120 字，写清**前因 → 结果与状态【已完成】/【进行中】/【受阻】/【未收敛】 → 下一步**；**不要**再拆成 `### 完成` / `### 进行中` / `### 需要跟进` / `### 相关会话`）；`## 收尾与明日` 只留「待拍板（≤ 3 条一行一条）」与「明日第一步（1–2 句）」。',
+      '3. **细节外移 & 自然表达**：详细排错过程、技术参数、逐趟价格/时刻表留在对应项目或待办详情文档并用 `[[路径|标题]]` 链接；不要堆砌会话轮次、工具调用次数、ID、裸路径或「探活 / 只回 OK」噪声；首次出现的专有名词/缩写顺手用半句人话解释。',
+      '4. **区分事实、结果和不确定**：只写数据支持的内容；数据不足以判断时明确写“结果不明确/待确认”，不要编造；诚实区分「本地改完未部署」与「已上线生效」，不要把“尝试了”写成“完成了”。',
+      '5. **保留用户已有内容并原地合并去重**：目标日记已存在时，先读它，保留用户原文和必填章节（`## 今日重点`、`## 记录`、`## 收尾与明日`），同事项原地补充新变化，不要重复抄一遍；不存在时按 daily 模板创建，**严禁写入任何模板示例占位文案或无实际内容的 `- [ ]` 占位待办**。',
+      '6. **不要依赖原始数据指代**：避免“上述/如下/那几条”之类脱离上下文就看不懂的指代，确保每一条离开原始会话都能独立读懂。',
       '',
       '## 同步更新项目文档（严格去重，宁缺毋滥）',
       '1. 对照下方「当前已有项目文档」与今日会话摘要：只有当今日会话对某个已有项目产生了**实质性推进**（完成里程碑、落地关键方案/代码/实验结果、做出重要决策、解决阻塞、或明确完成某条项目待办）时，才需要同步更新对应项目文档；零碎调试、未果尝试或闲聊不要写进项目文档。',

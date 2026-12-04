@@ -9,7 +9,7 @@ import { Check, ChevronDown, Folder, House, Lock } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { isPathWithinRoot, sameWorkspacePath } from '../../lib/api/projects'
+import { isPathWithinRoot, pickDeepestProject, sameWorkspacePath } from '../../lib/api/projects'
 import { errText } from '../live/errors'
 import { cx } from '../../ui'
 import { DirectoryBrowser } from './DirectoryBrowser'
@@ -17,11 +17,13 @@ import { basenameOf, filterLockedWorkspaces, parentPath, workspaceRows } from '.
 import './workspace.css'
 export type WorkspaceMode = 'read' | 'write' | 'full'
 type Defaults = { defaultCwd: string; permissionMode: WorkspaceMode; recentProjects: string[]; home?: string }
-export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lockedProject, onChange }: {
+export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lockedProject, projects, onChange }: {
   /** The device of THIS session's agent; absent = no device, so the control stays disabled (never a fallback device). */
   deviceId?: string; cwd?: string; disabled: boolean; disabledReason?: string
   /** When bound to a Project, restrict workspace selection and DirectoryBrowser to `lockedProject.rootPath`. */
   lockedProject?: { name: string; rootPath: string; deviceId?: string }
+  /** Optional active projects on this device so unlocked pickers (e.g. DraftSession) always surface them for quick switching. */
+  projects?: readonly { id: string; name: string; rootPath: string }[]
   onChange: (cwd: string) => void
 }) {
   const t = useT()
@@ -73,18 +75,24 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
     return () => window.removeEventListener('resize', clamp)
   }, [open])
   const current = cwd ?? (lockedProject ? lockedProject.rootPath : defaults?.defaultCwd)
-  // Nothing to list until the device answered once: the menu shows the loading line instead of a lone current row.
-  const baseRows = defaults ? workspaceRows(defaults.defaultCwd, defaults.recentProjects, current) : []
+  const projectPaths = !lockedProject && projects?.length ? projects.map((p) => p.rootPath) : []
+  // Nothing to list until the device answered once (unless unlocked project roots were provided).
+  const baseRows = defaults
+    ? workspaceRows(defaults.defaultCwd, [...projectPaths, ...defaults.recentProjects], current)
+    : projectPaths.length > 0
+      ? workspaceRows(undefined, projectPaths, current)
+      : []
   const rows = lockedProject ? filterLockedWorkspaces(baseRows, lockedProject.rootPath, current) : baseRows
   // A directory the session already runs in must stay visible (and checked) even when the device did not
   // report it in `recentProjects` yet: the row is the truth, the recents list is only an index.
   if (current && !rows.some((row) => sameWorkspacePath(row.path, current))) rows.push({ path: current, name: basenameOf(current), suffix: parentPath(current), isDefault: false, current: true })
   const lockHint = lockedProject ? t('projects.workspace.locked', { name: lockedProject.name }) : undefined
-  const triggerTitle = [disabled ? disabledReason : lockHint, cwd ?? t('chat.workspace.default')].filter(Boolean).join(' · ')
+  const currentProject = !lockedProject && current && projects?.length ? pickDeepestProject(projects, current) : undefined
+  const triggerTitle = [disabled ? disabledReason : lockHint, currentProject ? currentProject.name : undefined, cwd ?? t('chat.workspace.default')].filter(Boolean).join(' · ')
   const choose = (path: string) => { close(true); if (!current || !sameWorkspacePath(path, current)) onChange(path) }
   const toggle = () => { if (disabled || !deviceId) return; if (open) close(true); else { setOpen(true); setError(undefined) } }
   const defaultAllowed = Boolean(defaults?.defaultCwd && (!current || !sameWorkspacePath(defaults.defaultCwd, current)) && (!lockedProject || isPathWithinRoot(defaults.defaultCwd, lockedProject.rootPath)))
-  const status = loading && !defaults ? <p className="aa-project-empty" role="status">{t('chat.workspace.loading')}</p>
+  const status = loading && !defaults && rows.length === 0 ? <p className="aa-project-empty" role="status">{t('chat.workspace.loading')}</p>
     : !rows.length && error ? <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p> : null
   return <div className="aa-workspace-bar" ref={root}>
     <button ref={trigger} type="button" className="aa-project-trigger" disabled={disabled} title={triggerTitle || undefined}
@@ -99,12 +107,20 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
     }}>
       {lockedProject && <div className="aa-project-empty" style={{ padding: '4px 8px 6px', textAlign: 'left', fontSize: 11 }}>{lockHint}</div>}
       {status}
-      {rows.length > 0 && <div className="aa-project-list">{rows.map(row=><button type="button" data-project-row key={row.path}
-        className={cx('aa-project-row', row.current && 'is-current')} title={row.path} aria-pressed={row.current} onClick={()=>choose(row.path)}>
-          <Folder size={16}/>
-          <span className="aa-project-row-copy"><span className="aa-project-row-name">{row.name}</span>{row.suffix && <span className="aa-project-row-path">{row.suffix}</span>}</span>
-          {row.current && <Check size={16} className="aa-project-row-check"/>}
-        </button>)}</div>}
+      {rows.length > 0 && <div className="aa-project-list">{rows.map(row=>{
+        const rowProject = !lockedProject && projects?.length ? pickDeepestProject(projects, row.path) : undefined
+        const showProjTag = Boolean(rowProject && rowProject.name !== row.name)
+        return <button type="button" data-project-row key={row.path}
+          className={cx('aa-project-row', row.current && 'is-current')} title={row.path} aria-pressed={row.current} onClick={()=>choose(row.path)}>
+            <Folder size={16}/>
+            <span className="aa-project-row-copy">
+              <span className="aa-project-row-name">{row.name}</span>
+              {showProjTag && <span className="aa-project-row-tag">{rowProject!.name}</span>}
+              {row.suffix && <span className="aa-project-row-path">{row.suffix}</span>}
+            </span>
+            {row.current && <Check size={16} className="aa-project-row-check"/>}
+          </button>
+      })}</div>}
       {error && rows.length > 0 && <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p>}
       <div className="aa-project-actions">
         <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={16}/>{t('chat.workspace.open')}</button>

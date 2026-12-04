@@ -682,7 +682,7 @@ export function renderBotProfileDoc(input: {
       : input.kind === 'monitor'
         ? (zh ? '只读监控外部信息源事件窗口，提炼待办、任务与文档补丁候选并汇报上级' : 'Read-only monitoring of external source windows; extracts todo, task, and doc-patch candidates for supervisor triage')
         : input.kind === 'reporter'
-          ? (zh ? '按日程生成早报、晚报、日报、周报与月报并归档复盘，随后向上级交付简报' : 'Generates scheduled briefings, daily digests, and weekly/monthly reviews, archiving docs and handing off summaries to supervisor')
+          ? (zh ? '按日程生成早报、日报、周报与月报并归档复盘，随后向上级交付简报' : 'Generates scheduled briefings, daily digests, and weekly/monthly reviews, archiving docs and handing off summaries to supervisor')
           : (zh ? `作为「${displayName}」协助处理本领域专项事务（请由本 Bot 根据实际职责持续完善）` : `Specialist assistant "${displayName}" (update this nameplate as responsibilities evolve)`))
 
   const summary = roleDesc.replace(/\s+/g, ' ').slice(0, 120)
@@ -711,11 +711,11 @@ export function renderBotProfileDoc(input: {
       : input.kind === 'reporter'
         ? (zh
           ? [
-            '- 生成早报/晚报/日报/周复盘/月复盘并写入对应日记与复盘文档',
+            '- 生成早报/日报/周复盘/月复盘并写入对应日记与复盘文档',
             '- 通过 `report_deliver` 向上级交付简明可读的汇报摘要',
           ]
           : [
-            '- Generate morning/evening briefs, daily digests, and weekly/monthly reviews in `journal/`',
+            '- Generate morning briefs, daily digests, and weekly/monthly reviews in `journal/`',
             '- Deliver concise briefings to supervisor via `report_deliver`',
           ])
         : (zh

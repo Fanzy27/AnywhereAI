@@ -545,7 +545,60 @@ function isReportLinkedDoc(node: DocNode): boolean {
   return node.path.startsWith('journal/') || node.path.startsWith('projects/')
 }
 
-/* ---------- about + outline panel ---------- */
+function jumpToHeadingLine(line: number) {
+  const el = document.querySelector<HTMLElement>(`[data-heading-line="${line}"]`)
+  if (!el) return
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  el.classList.add('is-flash')
+  window.setTimeout(() => el.classList.remove('is-flash'), 900)
+}
+
+/* ---------- Feishu-style whisper-quiet floating TOC rail ---------- */
+export function FloatingToc({ body, path }: { body: string; path?: string }) {
+  const t = useT()
+  const headings = useMemo(() => extractHeadings(body, path), [body, path])
+  const [activeLine, setActiveLine] = useState<number | null>(null)
+
+  useEffect(() => {
+    setActiveLine(headings[0]?.line ?? null)
+  }, [path, headings])
+
+  if (headings.length === 0) return null
+
+  return (
+    <aside className="docs-float-toc" aria-label={t('docs.toc.floating')} data-testid="docs-floating-toc">
+      <div className="docs-float-toc-bars" aria-hidden>
+        {headings.slice(0, 18).map((h) => (
+          <span
+            key={`${h.line}:${h.text}`}
+            className={cx('docs-float-toc-bar', `l${h.level}`, activeLine === h.line && 'is-on')}
+          />
+        ))}
+      </div>
+      <nav className="docs-float-toc-pop" aria-label={t('docs.toc.floating')}>
+        <div className="docs-float-toc-h">{t('docs.toc.floating')}</div>
+        <ul className="docs-float-toc-list">
+          {headings.map((h) => (
+            <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
+              <button
+                type="button"
+                className={cx('docs-outline-btn', activeLine === h.line && 'is-active')}
+                onClick={() => {
+                  setActiveLine(h.line)
+                  jumpToHeadingLine(h.line)
+                }}
+              >
+                <span className="clamp-1">{h.text}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </nav>
+    </aside>
+  )
+}
+
+/* ---------- about + outline + backlinks panel (3-tab integrated drawer) ---------- */
 export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle, linkedProject, projectSessions = [], onOpenSession, onRevertChangeset }: {
   node: DocNode; body?: string; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean
   linkedProject?: ProjectView
@@ -556,7 +609,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
   const headings = useMemo(() => extractHeadings(body, node.path), [body, node.path])
-  const [tab, setTab] = useState<'outline' | 'info'>(() => (headings.length > 0 ? 'outline' : 'info'))
+  const [tab, setTab] = useState<'outline' | 'links' | 'info'>(() => (headings.length > 0 ? 'outline' : 'info'))
   const authors = useMemo(() => { const seen = new Map<string, boolean>(); revs.forEach((r) => { if (!seen.has(r.by)) seen.set(r.by, r.agent) }); return [...seen.entries()].slice(0, 4) }, [revs])
   const [workers, setWorkers] = useState<ReportWorkerSummary[]>([])
 
@@ -610,25 +663,36 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
     </section>
   ) : null
 
-  const jumpToHeading = (line: number) => {
-    const el = document.querySelector<HTMLElement>(`[data-heading-line="${line}"]`)
-    if (!el) return
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    el.classList.add('is-flash')
-    window.setTimeout(() => el.classList.remove('is-flash'), 900)
-  }
+  const backlinksBlock = (
+    <section aria-label={t('docs.about.backlinks')}>
+      <div className="eyebrow">{t('docs.about.backlinks')}</div>
+      {backlinks.length ? (
+        <ul className="docs-bl-cards">
+          {backlinks.map((b) => (
+            <li key={b.node.path}>
+              <button type="button" className="docs-bl-card" onClick={() => onOpen(b.node.path)}>
+                <span className="docs-bl-card-t clamp-1">{b.node.title}</span>
+                <span className="docs-bl-card-p clamp-1">{b.trail.map((x) => x.title).join(' / ') || b.node.path}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="faint docs-about-b">{t('docs.about.noBacklinks')}</p>}
+    </section>
+  )
 
   return (
     <div className="stack gap-4 docs-about-in">
       {!hideTitle && (
         <div className="docs-about-tabs">
-          <Segmented<'outline' | 'info'>
+          <Segmented<'outline' | 'links' | 'info'>
             label={t('docs.about.title')}
             value={tab}
             onChange={setTab}
             options={[
               { value: 'outline', label: t('docs.about.tabOutline') },
-              { value: 'info', label: t('docs.about.tabInfo') },
+              { value: 'links', label: backlinks.length > 0 ? t('docs.about.tabLinksCount', { n: backlinks.length }) : t('docs.about.tabLinks') },
+              { value: 'info', label: t('docs.about.tabHistory') },
             ]}
           />
         </div>
@@ -641,7 +705,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               <ul className="docs-outline-list">
                 {headings.map((h) => (
                   <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
-                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeading(h.line)}>
+                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeadingLine(h.line)}>
                       <span className="clamp-1">{h.text}</span>
                     </button>
                   </li>
@@ -653,6 +717,10 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
           </nav>
           {workersSection}
         </div>
+      ) : tab === 'links' && !hideTitle ? (
+        <div className="stack gap-5">
+          {backlinksBlock}
+        </div>
       ) : (
         <div className="stack gap-5">
           {hideTitle && headings.length > 0 && (
@@ -661,7 +729,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               <ul className="docs-outline-list docs-about-b">
                 {headings.map((h) => (
                   <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
-                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeading(h.line)}>
+                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeadingLine(h.line)}>
                       <span className="clamp-1">{h.text}</span>
                     </button>
                   </li>
@@ -723,12 +791,7 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <AiMark size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
             </div>
           </section>
-          <section aria-label={t('docs.about.backlinks')}>
-            <div className="eyebrow">{t('docs.about.backlinks')}</div>
-            {backlinks.length ? (
-              <ul className="docs-about-list">{backlinks.map((b) => <li key={b.node.path}><button className="docs-wl docs-bl" onClick={() => onOpen(b.node.path)}>{b.node.title}</button></li>)}</ul>
-            ) : <p className="faint docs-about-b">{t('docs.about.noBacklinks')}</p>}
-          </section>
+          {hideTitle && backlinksBlock}
           <section aria-label={t('docs.about.history')}>
             <div className="eyebrow row gap-1"><History size={12} aria-hidden /> {t('docs.about.history')}</div>
             <ol className="docs-rev">

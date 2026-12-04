@@ -1,7 +1,7 @@
 /**
  * Periodic Report Worker Runner (`报告员` server-bot):
- * - Daily reports (`morning_brief`, `evening_brief`, `daily_digest`) of the same local date share ONE worker session
- *   (`daily:YYYY-MM-DD`) so evening & daily naturally continue morning's context, then archive cleanly at end-of-day
+ * - Daily reports (`morning_brief`, `daily_digest`) of the same local date share ONE worker session
+ *   (`daily:YYYY-MM-DD`) so daily digest naturally continues morning's context, then archives cleanly at end-of-day
  *   or midnight rollover; the next day starts a fresh independent worker session.
  * - Weekly (`weekly:YYYY-Www`) and monthly (`monthly:YYYY-MM`) reports each run in their own independent worker session
  *   and archive shortly after delivery.
@@ -453,6 +453,7 @@ export class PeriodicReportRunner {
         timezone: opts.timezone,
         periodKey: scope.periodLabel,
         targetDocPath: scope.targetDocPath,
+        reporterBotId: bot.agentId,
         ...(priorReports.length > 0 ? { priorReports } : {}),
         ...(customRules ? { customRules } : {}),
       })
@@ -1104,9 +1105,6 @@ export class PeriodicReportRunner {
     const candidates: Array<{ kind: ReportKind; time: string }> = []
     if (proSettings?.briefs?.morning?.enabled !== false) {
       candidates.push({ kind: 'morning_brief', time: proSettings?.briefs?.morning?.time ?? '08:30' })
-    }
-    if (proSettings?.briefs?.evening?.enabled === true) {
-      candidates.push({ kind: 'evening_brief', time: proSettings?.briefs?.evening?.time ?? '21:30' })
     }
     if (dailySettings?.enabled !== false) {
       candidates.push({ kind: 'daily_digest', time: dailySettings?.localTime ?? '23:00' })

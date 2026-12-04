@@ -1,11 +1,11 @@
 /**
  * Information Sources Gallery + Guided Step-by-Step Setup Modal launcher.
- * Displays all supported information sources as clear cards; clicking any card
- * opens `SourceSetupModal` to guide the user step by step.
+ * Clean borderless two-column app directory with search, pill category filters,
+ * and stacked connected-sources summary; clicking any row opens `SourceSetupModal`.
  */
-import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, BookOpen, CheckCircle2, Cloud, ExternalLink, Webhook } from 'lucide-react'
-import { AiMark, Laptop, MessageCircle, Mic, X } from '../../ui/icons'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { BookOpen, CheckCircle2, ExternalLink, Search, Webhook } from 'lucide-react'
+import { AiMark, MessageCircle, Mic, X } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import {
   sourcesApi,
@@ -18,8 +18,9 @@ import {
   type SourceKind,
   type SourceProvider,
 } from '../../lib/api/sources'
-import { Button, brandIcon, cx } from '../../ui'
+import { Button, IconButton, brandIcon, cx } from '../../ui'
 import { SourceSetupModal } from './SourceSetupModal'
+import { cleanKindTitle } from './sourceDisplay'
 import { customSourcesDocUrl } from './sourceGuidance'
 
 /** Each connected service shows its own mark (ui/brands.tsx); generic kinds (meeting, webhook) keep line icons. */
@@ -42,6 +43,14 @@ export const KIND_ICONS: Record<string, typeof MessageCircle> = {
 
 const CLOUD_KINDS: SourceKind[] = ['email', 'feishu', 'wechat', 'slack', 'discord', 'telegram']
 const GENERAL_KINDS: SourceKind[] = ['meeting', 'webhook']
+
+type CatalogCategory = 'all' | 'mail' | 'im' | 'more'
+
+const categoryOfKind = (k: SourceKind): Exclude<CatalogCategory, 'all'> => {
+  if (k === 'email' || k === 'outlook') return 'mail'
+  if (k === 'meeting' || k === 'webhook') return 'more'
+  return 'im'
+}
 
 export function defaultProviderFor(kind: SourceKind): SourceProvider {
   switch (kind) {
@@ -83,8 +92,8 @@ const FALLBACK_PROVIDERS: Record<string, ProviderOption[]> = {
       placement: 'cloud',
       connectionMode: 'cloud',
       recommended: true,
-      labelZh: '飞书自建应用凭据（App ID + App Secret · 长连接实时推送）',
-      labelEn: 'Feishu App Credentials (App ID + App Secret · WebSocket Live)',
+      labelZh: '飞书自建应用凭据（App ID + App Secret，长连接实时推送）',
+      labelEn: 'Feishu App Credentials (App ID + App Secret, WebSocket Live)',
       summaryZh: '填写 App ID 与 App Secret，通过官方 WebSocket 长连接秒级接收群聊消息（无需公网回调域名）。',
       summaryEn: 'Enter App ID and App Secret for real-time WebSocket push from bot groups (no callback URL needed).',
       scopeNoteZh: '支持国内飞书与国际 Lark 切换，开通机器人与群消息读取权限并拉入群聊即可。',
@@ -241,6 +250,8 @@ export function SourceSetup({
   } | null>(null)
   const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [activeKind, setActiveKind] = useState<SourceKind | null>(null)
+  const [category, setCategory] = useState<CatalogCategory>('all')
+  const [query, setQuery] = useState('')
   const alive = useRef(true)
 
   useEffect(() => {
@@ -299,89 +310,165 @@ export function SourceSetup({
     }
   }
 
-  const renderCard = (k: SourceKind, isGeneral: boolean) => {
-    const Icon = KIND_ICONS[k] || (isGeneral ? Webhook : MessageCircle)
+  const titleForKind = (k: SourceKind): string => {
     const meta = resolvePlatformMeta(k)
+    const raw = meta ? (lang === 'zh' ? meta.labelZh : meta.labelEn) : t('sources.kind.' + k)
+    return cleanKindTitle(k, raw, lang)
+  }
+
+  const matchesFilter = (k: SourceKind): boolean => {
+    if (category !== 'all' && categoryOfKind(k) !== category) return false
+    const q = query.trim().toLowerCase()
+    if (!q) return true
+    const title = titleForKind(k).toLowerCase()
+    const desc = t('sources.simple.card.' + k).toLowerCase()
+    const badge = badgeForKind(k).toLowerCase()
+    return title.includes(q) || desc.includes(q) || badge.includes(q) || k.includes(q)
+  }
+
+  const filteredCloud = useMemo(() => CLOUD_KINDS.filter(matchesFilter), [category, query, catalog, lang])
+  const filteredGeneral = useMemo(() => GENERAL_KINDS.filter(matchesFilter), [category, query, catalog, lang])
+
+  const uniqueConnectedKinds = useMemo(
+    () => Array.from(new Set(sources.map((s) => s.kind))).slice(0, 4),
+    [sources],
+  )
+
+  const renderRow = (k: SourceKind, isGeneral: boolean) => {
+    const Icon = KIND_ICONS[k] || (isGeneral ? Webhook : MessageCircle)
     const badge = badgeForKind(k)
-    const pillClass = isGeneral
-      ? 'is-bridge'
-      : k === 'wechat'
-        ? 'is-hybrid'
-        : 'is-cloud'
     const connectedCount = sources.filter((s) => s.kind === k).length
-    const title = meta
-      ? (lang === 'zh' ? meta.labelZh : meta.labelEn)
-      : t('sources.kind.' + k)
+    const title = titleForKind(k)
     const description = t('sources.simple.card.' + k)
 
     return (
-      <button
+      <div
         key={k}
-        type="button"
-        className="sources-catalog-card"
+        role="button"
+        tabIndex={0}
+        className="sources-app-row"
         onClick={() => setActiveKind(k)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            setActiveKind(k)
+          }
+        }}
       >
-        <div className="sources-catalog-card-top">
-          <span className={cx('sources-catalog-icon', pillClass)} aria-hidden>
-            <Icon size={20} strokeWidth={1.85} />
+        <div className="sources-app-row-left">
+          <span className="sources-icon-tile is-md" aria-hidden>
+            <Icon size={19} strokeWidth={1.85} />
           </span>
-          <div className="sources-catalog-badges">
-            {connectedCount > 0 && (
-              <span className="sources-pill is-connected">
-                <CheckCircle2 size={11} />
-                {t('sources.catalogConnectedCount', { n: connectedCount })}
-              </span>
-            )}
-            <span className={cx('sources-pill', pillClass)}>{badge}</span>
+          <div className="sources-app-row-copy">
+            <div className="sources-app-row-title">
+              <strong>{title}</strong>
+              {connectedCount > 0 ? (
+                <span className="sources-pill is-connected">
+                  <CheckCircle2 size={11} />
+                  {t('sources.catalogConnectedCount', { n: connectedCount })}
+                </span>
+              ) : (
+                <span className="sources-pill">{badge}</span>
+              )}
+            </div>
+            <p>{description}</p>
           </div>
         </div>
-
-        <div className="sources-catalog-card-body">
-          <strong>{title}</strong>
-          <p>{description}</p>
-        </div>
-
-        <div className="sources-catalog-card-foot">
-          <span className="sources-catalog-cta">
-            {t('sources.catalogConnect')}
-            <ArrowRight size={14} strokeWidth={2} aria-hidden />
-          </span>
-        </div>
-      </button>
+        <span className="sources-app-row-cta">{t('sources.catalogConnect')}</span>
+      </div>
     )
   }
 
+  const categories: { id: CatalogCategory; label: string }[] = [
+    { id: 'all', label: t('sources.catalogCat.all') },
+    { id: 'mail', label: t('sources.catalogCat.mail') },
+    { id: 'im', label: t('sources.catalogCat.im') },
+    { id: 'more', label: t('sources.catalogCat.more') },
+  ]
+
   return (
     <div className="sources-catalog">
-      <div className="sources-detail-header">
+      <div className="sources-catalog-head">
         <div>
           <h2>{t('sources.add')}</h2>
           <p>{t('sources.catalogIntro')}</p>
         </div>
-        {onCancel && (
-          <Button variant="ghost" icon={X} aria-label={t('common.close')} onClick={onCancel} />
+        <div className="sources-catalog-head-right">
+          {sources.length > 0 && (
+            <div className="sources-connected-stack">
+              <span className="sources-connected-icons" aria-hidden>
+                {uniqueConnectedKinds.map((k) => {
+                  const Icon = KIND_ICONS[k] ?? MessageCircle
+                  return (
+                    <span key={k} className="sources-connected-mini">
+                      <Icon size={12} />
+                    </span>
+                  )
+                })}
+              </span>
+              <span>{t('sources.connectedCount', { n: sources.length })}</span>
+            </div>
+          )}
+          {onCancel && (
+            <IconButton icon={X} size={16} label={t('common.close')} onClick={onCancel} />
+          )}
+        </div>
+      </div>
+
+      <div className="sources-catalog-toolbar">
+        <label className="sources-search-wrap">
+          <Search size={14} aria-hidden />
+          <input
+            type="search"
+            className="sources-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t('sources.catalogSearchPlaceholder')}
+            aria-label={t('sources.catalogSearchPlaceholder')}
+          />
+        </label>
+        {onAskChief && (
+          <Button
+            variant="secondary"
+            className="sources-pill-cta"
+            icon={AiMark}
+            onClick={() => onAskChief(t('sources.custom.askChiefDefault'))}
+          >
+            {t('sources.custom.askChiefBtn')}
+          </Button>
         )}
       </div>
 
-      <section className="sources-catalog-section">
-        <div className="sources-category-label">
-          <Cloud size={14} /> {t('sources.simple.catCommon')}
-        </div>
-        <div className="sources-catalog-grid">
-          {CLOUD_KINDS.map((k) => renderCard(k, false))}
-        </div>
-      </section>
+      <div className="sources-cat-pills" role="tablist" aria-label={t('sources.add')}>
+        {categories.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            role="tab"
+            aria-selected={category === c.id}
+            className={cx('sources-choice-pill', category === c.id && 'is-active')}
+            onClick={() => setCategory(c.id)}
+          >
+            {c.label}
+          </button>
+        ))}
+      </div>
 
-      <section className="sources-catalog-section">
-        <div className="sources-category-label">
-          <Laptop size={14} /> {t('sources.simple.catMore')}
-        </div>
-        <div className="sources-custom-callout">
-          <div className="sources-custom-callout-copy">
-            <strong>{t('sources.custom.calloutTitle')}</strong>
-            <p>{t('sources.custom.calloutBody')}</p>
+      {filteredCloud.length > 0 && (
+        <section className="sources-catalog-section">
+          <div className="sources-catalog-section-head">
+            <h3>{t('sources.simple.catCommon')}</h3>
           </div>
-          <div className="sources-custom-callout-actions">
+          <div className="sources-app-grid">
+            {filteredCloud.map((k) => renderRow(k, false))}
+          </div>
+        </section>
+      )}
+
+      {filteredGeneral.length > 0 && (
+        <section className="sources-catalog-section">
+          <div className="sources-catalog-section-head">
+            <h3>{t('sources.simple.catMore')}</h3>
             <a
               className="sources-guide-link"
               href={customSourcesDocUrl(lang)}
@@ -392,21 +479,16 @@ export function SourceSetup({
               <span>{t('sources.custom.docsBtn')}</span>
               <ExternalLink size={12} aria-hidden />
             </a>
-            {onAskChief && (
-              <Button
-                variant="secondary"
-                icon={AiMark}
-                onClick={() => onAskChief(t('sources.custom.askChiefDefault'))}
-              >
-                {t('sources.custom.askChiefBtn')}
-              </Button>
-            )}
           </div>
-        </div>
-        <div className="sources-catalog-grid">
-          {GENERAL_KINDS.map((k) => renderCard(k, true))}
-        </div>
-      </section>
+          <div className="sources-app-grid">
+            {filteredGeneral.map((k) => renderRow(k, true))}
+          </div>
+        </section>
+      )}
+
+      {filteredCloud.length === 0 && filteredGeneral.length === 0 && (
+        <p className="muted sources-empty-inline">{t('sources.catalogEmptySearch')}</p>
+      )}
 
       {activeKind && (
         <SourceSetupModal

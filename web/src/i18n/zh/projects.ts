@@ -224,4 +224,11 @@ export default {
   "projects.phone.emptySessions": "该项目下还没有执行会话，点击下方按钮即可在绑定目录中开启。",
   "projects.phone.viewProject": "查看项目详情",
   "projects.phone.deviceOffline": "设备离线",
+  "projects.sidebar.tabTitle": "项目与执行会话",
+  "projects.sidebar.askKeeper": "找项目管家",
+  "projects.sidebar.askKeeperShort": "找管家",
+  "projects.sidebar.tempSessions": "临时 / 设备直连会话",
+  "projects.sidebar.directNew": "+ 直连",
+  "projects.sidebar.emptyTemp": "还没有临时或设备直连会话",
+  "projects.sidebar.emptyProjects": "还没有项目，点右上角新建一个",
 } as Record<string, string>

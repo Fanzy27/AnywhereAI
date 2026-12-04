@@ -248,6 +248,8 @@ export class Hub {
   reminders: import('../reminders/service.ts').Reminders | undefined
   /** Daily journal automation settings/prompt (2026-11-24). */
   dailyDigest: import('../digest/daily.ts').DailyDigest | undefined
+  /** Nightly low-cost memory distillation & expiry cleanup. */
+  memoryDistiller: import('../digest/memory-distill.ts').NightlyMemoryDistiller | undefined
   /** Durable Chief wake queue (P0). */
   wakes: import('../chief/wakes.ts').ChiefWakes | undefined
   /** Core proactive scheduler (P0-3). */

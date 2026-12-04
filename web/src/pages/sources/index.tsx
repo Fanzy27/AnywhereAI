@@ -1,6 +1,6 @@
 /** Sources: configured connections on the left, monitoring & dual-placement connector settings on the right. */
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { BookOpen, CheckCircle2, Cloud, Download, ExternalLink, FileUp, Send } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BookOpen, CheckCircle2, Cloud, Download, ExternalLink, FileUp, Search, Send } from 'lucide-react'
 import { AiMark, AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useT, useLang, type TFn } from '../../lib/i18n'
@@ -18,7 +18,7 @@ import {
   type SourceEvent,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { AutoGrowTextarea, Button, EmptyState, Overlay, ConfirmDialog, SelectField, cx } from '../../ui'
+import { AutoGrowTextarea, Button, ConfirmDialog, EmptyState, IconButton, Overlay, SelectField, Switch, cx } from '../../ui'
 import { displayLabel } from '../../lib/labels'
 import { copyText } from '../../lib/clipboard'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
@@ -33,6 +33,7 @@ import { SourceSetup, KIND_ICONS } from './SourceSetup'
 import { SecretInput } from './SourceSetupModal'
 import { TargetEditor, mergeTargets } from './TargetEditor'
 import { ClawbotQrCard } from './ClawbotQrCard'
+import { splitSourceDisplay } from './sourceDisplay'
 import {
   buildFolderBridgeCommand,
   buildQuickPushCurl,
@@ -66,8 +67,12 @@ const imported = (t: TFn, r: ImportResult) =>
     f: r.filtered ?? 0,
   })
 
+const RETENTION_OPTIONS = [7, 30, 90, 365] as const
+const SILENCE_OPTIONS = [15, 60, 360, 1440, 10080] as const
+
 export default function Sources({ param, go }: PageProps) {
   const t = useT()
+  const lang = useLang()
   const hub = useHub()
   const live = useLiveMode()
   const { toast, agents, sessions } = useStore()
@@ -212,10 +217,10 @@ export default function Sources({ param, go }: PageProps) {
       <aside className="sources-sidebar" aria-label={t('sources.connected')}>
         <div className="sources-sidebar-head">
           <h1>{t('sources.title')}</h1>
-          <Button
-            variant="ghost"
+          <IconButton
             icon={RefreshCw}
-            aria-label={t('sources.refresh')}
+            size={15}
+            label={t('sources.refresh')}
             disabled={loading}
             onClick={() => void refresh(false)}
           />
@@ -232,13 +237,22 @@ export default function Sources({ param, go }: PageProps) {
         >
           {t('sources.add')}
         </Button>
+        {sources.length > 0 && (
+          <div className="sources-sidebar-section-label">
+            <span>{t('sources.sidebarConnectedLabel')}</span>
+            <span className="tabular">{sources.length}</span>
+          </div>
+        )}
         <nav className="sources-connections">
           {sources.map((s) => {
             const Icon = KIND_ICONS[s.kind] ?? MessageCircle
             const placement = s.placement ?? 'manual'
+            const parts = splitSourceDisplay(s, t('sources.kind.' + s.kind), lang)
+            const secondary = parts.subtitle || t('sources.placement.' + placement)
             return (
               <button
                 key={s.id}
+                type="button"
                 className={cx(
                   'sources-connection',
                   !showCatalog && selected?.id === s.id && 'active',
@@ -252,17 +266,19 @@ export default function Sources({ param, go }: PageProps) {
                   go('sources', s.id)
                 }}
               >
-                <Icon size={20} />
-                <span>
-                  <strong>{s.name}</strong>
-                  <div className="sources-connection-meta">
-                    <small className={'source-state is-' + s.state}>
-                      {t('sources.state.' + s.state)}
-                    </small>
-                    <em className={cx('sources-pill-mini', 'is-' + placement)}>
-                      {t('sources.placement.' + placement)}
-                    </em>
-                  </div>
+                <span className="sources-icon-tile" aria-hidden>
+                  <Icon size={17} />
+                </span>
+                <span className="sources-connection-copy">
+                  <span className="sources-connection-top">
+                    <strong>{parts.title}</strong>
+                    <span
+                      className={cx('sources-state-dot', 'is-' + s.state)}
+                      title={t('sources.state.' + s.state)}
+                      aria-label={t('sources.state.' + s.state)}
+                    />
+                  </span>
+                  <small className="sources-connection-sub">{secondary}</small>
                 </span>
               </button>
             )
@@ -365,6 +381,8 @@ function SourceDetails({
   const [error, setError] = useState('')
   const [catalog, setCatalog] = useState<SourceSubject[]>([])
   const [events, setEvents] = useState<SourceEvent[]>([])
+  const [eventQuery, setEventQuery] = useState('')
+  const [importOpen, setImportOpen] = useState(false)
   const [cursor, setCursor] = useState<string | null>(null)
   const [remove, setRemove] = useState(false)
   const [rotate, setRotate] = useState(false)
@@ -376,8 +394,13 @@ function SourceDetails({
   const [devices, setDevices] = useState<DeviceSummary[]>([])
   const [selectedDeviceId, setSelectedDeviceId] = useState(source.deviceId ?? '')
   const [newSecret, setNewSecret] = useState('')
+  const [devApiOpen, setDevApiOpen] = useState(() =>
+    isBridgeSource(source.kind, source.provider, source.placement),
+  )
 
   const legacyOAuth = isLegacyOAuthProvider(source.provider)
+  const Icon = KIND_ICONS[source.kind] ?? MessageCircle
+  const parts = splitSourceDisplay(source, t('sources.kind.' + source.kind), lang)
 
   const input = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
@@ -463,6 +486,22 @@ function SourceDetails({
   const canAllowAll = supportsAllMode(source.kind, source.provider)
   const isMail = isMailSource(source.kind, source.provider)
   const isBridge = isBridgeSource(source.kind, source.provider, source.placement)
+
+  const handleToggleAllMode = (nextAll: boolean) => {
+    setMonitorMode(nextAll ? 'all' : 'selected')
+    if (!nextAll && targets.length === 0 && catalog.length > 0) {
+      const seeded = mergeTargets([], catalog, !isMail)
+      setTargets(
+        isMail
+          ? seeded.map((x, idx) => ({
+              ...x,
+              enabled: isInboxSubject(x) || (idx === 0 && !seeded.some(isInboxSubject)),
+            }))
+          : seeded,
+      )
+    }
+    setDirty(true)
+  }
 
   const sendTestPush = async () => {
     if (testingPush || busy || source.paused) return
@@ -590,6 +629,7 @@ function SourceDetails({
         toast(imported(t, out))
         setText('')
         setPickedFileName('')
+        setImportOpen(false)
         draft.current = null
         await loadEvents()
         await onChanged()
@@ -598,6 +638,22 @@ function SourceDetails({
 
   const when = (n: number | null | undefined) =>
     n ? new Date(n).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : t('sources.never')
+
+  const formatSilenceOption = (mins: number) => {
+    if (mins >= 1440 && mins % 1440 === 0) return t('sources.savedDaysShort', { n: mins / 1440 })
+    if (mins >= 60 && mins % 60 === 0) return t('sources.hours', { n: mins / 60 })
+    return t('sources.minutes', { n: mins })
+  }
+
+  const filteredEvents = useMemo(() => {
+    const q = eventQuery.trim().toLowerCase()
+    if (!q) return events
+    return events.filter((e) =>
+      [e.title, e.actor, e.conversation, e.text]
+        .filter(Boolean)
+        .some((v) => v.toLowerCase().includes(q)),
+    )
+  }, [events, eventQuery])
 
   const placement = source.placement ?? 'manual'
   const canSync = placement === 'cloud' || placement === 'local_device'
@@ -609,24 +665,35 @@ function SourceDetails({
   return (
     <div className="sources-details">
       <header className="sources-detail-header">
-        <div>
-          <h2>{source.name}</h2>
-          <p className="sources-detail-meta">
-            <span>{t('sources.kind.' + source.kind)}</span>
-            <span className={cx('sources-pill', 'is-' + placement)}>
-              {placement === 'cloud' ? <Cloud size={12} /> : placement === 'local_device' ? <Laptop size={12} /> : null}{' '}
-              {t('sources.placement.' + placement)}
-            </span>
-            <span className={'source-state is-' + source.state}>
-              {t('sources.state.' + source.state)}
-            </span>
-            {source.accountLabel && <span className="muted">· {displayLabel(source.accountLabel)}</span>}
-          </p>
+        <div className="sources-detail-identity">
+          <span className="sources-icon-tile is-lg" aria-hidden>
+            <Icon size={21} />
+          </span>
+          <div className="sources-detail-copy">
+            <div className="sources-detail-title-row">
+              <h2>{parts.title}</h2>
+              <span className={cx('sources-state-chip', 'is-' + source.state)}>
+                <span className={cx('sources-state-dot', 'is-' + source.state)} aria-hidden />
+                {t('sources.state.' + source.state)}
+              </span>
+              <span className={cx('sources-pill', 'is-' + placement)}>
+                {placement === 'cloud' ? <Cloud size={12} /> : placement === 'local_device' ? <Laptop size={12} /> : null}
+                {t('sources.placement.' + placement)}
+              </span>
+            </div>
+            {(parts.subtitle || source.lastSyncAt) && (
+              <p className="sources-detail-meta">
+                {parts.subtitle && <span>{parts.subtitle}</span>}
+                {source.lastSyncAt && <span>{t('sources.lastSync', { time: when(source.lastSyncAt) })}</span>}
+              </p>
+            )}
+          </div>
         </div>
         <div className="sources-header-actions">
           {canSync && (
             <Button
               variant="secondary"
+              className="sources-pill-cta"
               icon={RefreshCw}
               disabled={syncing || busy || source.paused || source.state === 'device_offline'}
               onClick={() => void syncNow()}
@@ -634,9 +701,10 @@ function SourceDetails({
               {syncing ? t('sources.syncing') : t('sources.syncNow')}
             </Button>
           )}
-          <Button
-            variant="ghost"
+          <IconButton
             icon={RefreshCw}
+            size={15}
+            label={t('sources.refresh')}
             disabled={busy}
             onClick={() =>
               void run(async () => {
@@ -645,9 +713,7 @@ function SourceDetails({
                 if (tab === 'events') await loadEvents()
               })
             }
-          >
-            {t('sources.refresh')}
-          </Button>
+          />
         </div>
       </header>
 
@@ -687,7 +753,7 @@ function SourceDetails({
           )}
           {supportsSecretUpdate && tab !== 'connect' && (
             <div className="sources-actions">
-              <Button variant="secondary" onClick={() => setTab('connect')}>
+              <Button variant="secondary" className="sources-pill-cta" onClick={() => setTab('connect')}>
                 {t('sources.authUpdateBtn')}
               </Button>
             </div>
@@ -711,6 +777,7 @@ function SourceDetails({
         {(['monitor', 'analysis', 'connect', 'events', 'settings'] as const).map((v) => (
           <button
             key={v}
+            type="button"
             aria-current={tab === v ? 'page' : undefined}
             onClick={() => setTab(v)}
           >
@@ -720,61 +787,71 @@ function SourceDetails({
       </nav>
 
       {tab === 'monitor' ? (
-        <>
-          <h3>{t('sources.monitorTargets')}</h3>
-          <p className="muted">
-            {isMail && monitorMode === 'all'
-              ? t('sources.simple.allowAllMailSub')
-              : isBridge && monitorMode === 'all'
-                ? t('sources.custom.allowAllSub')
-                : t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
-          </p>
+        <div className="sources-monitor-tab">
+          {!canAllowAll && (
+            <div className="sources-section-intro">
+              <h3>{t('sources.monitorTargets')}</h3>
+              <p className="muted">
+                {t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
+              </p>
+            </div>
+          )}
           {!canAllowAll && source.monitoring?.mode === 'all' && (
             <div className="sources-warning">{t('sources.legacyScope')}</div>
           )}
           <fieldset className="sources-form" disabled={busy}>
             {canAllowAll && (
-              <label className="sources-checkbox-row sources-analysis-opt">
-                <input
-                  type="checkbox"
-                  checked={monitorMode === 'all'}
-                  onChange={(e) => {
-                    const nextAll = e.target.checked
-                    setMonitorMode(nextAll ? 'all' : 'selected')
-                    if (!nextAll && targets.length === 0 && catalog.length > 0) {
-                      const seeded = mergeTargets([], catalog, !isMail)
-                      setTargets(
+              <div className="sources-switch-card">
+                <div className="sources-switch-copy">
+                  <div className="sources-switch-title-row">
+                    <strong>
+                      {t(
                         isMail
-                          ? seeded.map((x, idx) => ({
-                              ...x,
-                              enabled: isInboxSubject(x) || (idx === 0 && !seeded.some(isInboxSubject)),
-                            }))
-                          : seeded,
-                      )
-                    }
-                    setDirty(true)
-                  }}
-                />
-                <span>
-                  <strong>
+                          ? 'sources.simple.allowAllMail'
+                          : isBridge
+                            ? 'sources.custom.allowAll'
+                            : 'sources.simple.allowAllDynamic',
+                      )}
+                    </strong>
+                  </div>
+                  <p>
                     {t(
                       isMail
-                        ? 'sources.simple.allowAllMail'
+                        ? 'sources.simple.allowAllMailSub'
                         : isBridge
-                          ? 'sources.custom.allowAll'
-                          : 'sources.simple.allowAllDynamic',
+                          ? 'sources.custom.allowAllSub'
+                          : 'sources.scopeHint',
                     )}
-                  </strong>
-                  {isMail && <small>{t('sources.simple.allowAllMailSub')}</small>}
-                  {isBridge && <small>{t('sources.custom.allowAllSub')}</small>}
-                </span>
-              </label>
+                  </p>
+                </div>
+                <Switch
+                  checked={monitorMode === 'all'}
+                  onChange={handleToggleAllMode}
+                  label={t(
+                    isMail
+                      ? 'sources.simple.allowAllMail'
+                      : isBridge
+                        ? 'sources.custom.allowAll'
+                        : 'sources.simple.allowAllDynamic',
+                  )}
+                />
+              </div>
             )}
 
             {isMail && monitorMode === 'all' ? (
-              <div className="sources-hint-box">{t('sources.simple.allowAllMailActive')}</div>
+              <div className="sources-dashed-callout">
+                <p>{t('sources.simple.allowAllMailActive')}</p>
+                <Button variant="secondary" size="sm" className="sources-pill-cta" onClick={() => handleToggleAllMode(false)}>
+                  {t('sources.switchToWhitelist')}
+                </Button>
+              </div>
             ) : isBridge && monitorMode === 'all' ? (
-              <div className="sources-hint-box">{t('sources.custom.allowAllActive')}</div>
+              <div className="sources-dashed-callout">
+                <p>{t('sources.custom.allowAllActive')}</p>
+                <Button variant="secondary" size="sm" className="sources-pill-cta" onClick={() => handleToggleAllMode(false)}>
+                  {t('sources.switchToWhitelist')}
+                </Button>
+              </div>
             ) : (
               <>
                 <TargetEditor
@@ -788,56 +865,107 @@ function SourceDetails({
                   }}
                 />
                 {catalog.some((s) => !targets.some((v) => v.id === s.id)) && (
-                  <section className="sources-catalog">
-                    <h3>{t('sources.discoveredTargets')}</h3>
-                    <p>{t('sources.discoveredHint')}</p>
-                    {catalog
-                      .filter((s) => !targets.some((v) => v.id === s.id))
-                      .map((s) => (
-                        <Button
-                          variant="ghost"
-                          key={s.id}
-                          icon={Plus}
-                          onClick={() => {
-                            setTargets((cur) => mergeTargets(cur, [s], true))
-                            setDirty(true)
-                          }}
-                        >
-                          {displayLabel(s.label)} · {t('sources.subject.' + s.kind)}
-                        </Button>
-                      ))}
+                  <section className="sources-discovered-section">
+                    <div className="sources-discovered-head">
+                      <h4>{t('sources.discoveredTargets')}</h4>
+                      <p>{t('sources.discoveredHint')}</p>
+                    </div>
+                    <div className="sources-discovered-chips">
+                      {catalog
+                        .filter((s) => !targets.some((v) => v.id === s.id))
+                        .map((s) => (
+                          <button
+                            type="button"
+                            className="sources-discovered-chip"
+                            key={s.id}
+                            onClick={() => {
+                              setTargets((cur) => mergeTargets(cur, [s], true))
+                              setDirty(true)
+                            }}
+                          >
+                            <Plus size={13} aria-hidden />
+                            <span>{displayLabel(s.label)}</span>
+                            <em>{t('sources.subject.' + s.kind)}</em>
+                          </button>
+                        ))}
+                    </div>
                   </section>
                 )}
               </>
             )}
 
-            <div className="sources-actions">
-              {!(isMail && monitorMode === 'all') && (
-                <Button variant="ghost" onClick={() => void run(loadCatalog)}>
-                  {t('sources.refreshCatalog')}
+            <div className="sources-footer-bar">
+              <p className="sources-calm-note">{t('sources.notesBoundary')}</p>
+              <div className="sources-footer-actions">
+                {!(isMail && monitorMode === 'all') && (
+                  <Button variant="ghost" className="sources-pill-cta" onClick={() => void run(loadCatalog)}>
+                    {t('sources.refreshCatalog')}
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  className="sources-pill-cta"
+                  disabled={!dirty || !canSaveMonitoringScope({ mode: monitorMode, canAllowAll, targets })}
+                  onClick={() => void saveTargets()}
+                >
+                  {dirty ? t('sources.saveTargets') : t('sources.savedState')}
                 </Button>
-              )}
-              <Button
-                variant="primary"
-                disabled={!dirty || !canSaveMonitoringScope({ mode: monitorMode, canAllowAll, targets })}
-                onClick={() => void saveTargets()}
-              >
-                {t('sources.saveTargets')}
-              </Button>
+              </div>
             </div>
           </fieldset>
-          <p>{t('sources.notesBoundary')}</p>
-        </>
+        </div>
       ) : tab === 'analysis' ? (
         <SourceAnalysis key={source.id} sourceId={source.id} go={go} />
       ) : tab === 'connect' ? (
         <div className="sources-connect-tab">
-          <h3>{t('sources.connectionCurrent')}</h3>
-          <div className="sources-placement-summary">
-            <span className={cx('sources-pill', 'is-' + placement)}>
-              {t('sources.placement.' + placement)}
-            </span>
-            <p>{t('sources.placementHint.' + placement)}</p>
+          <div className="sources-panel-card">
+            <div className="sources-panel-card-head">
+              <div className="sources-panel-card-title">
+                <h3>{t('sources.connectionCurrent')}</h3>
+                <span className={cx('sources-pill', 'is-' + placement)}>
+                  {t('sources.placement.' + placement)}
+                </span>
+              </div>
+              <span className={cx('sources-state-chip', 'is-' + source.state)}>
+                <span className={cx('sources-state-dot', 'is-' + source.state)} aria-hidden />
+                {t('sources.state.' + source.state)}
+              </span>
+            </div>
+            <p className="sources-calm-note">{t('sources.placementHint.' + placement)}</p>
+
+            {source.provider === 'imap' && source.connectorConfig && (
+              <div className="sources-conn-grid">
+                {typeof source.connectorConfig.username === 'string' && source.connectorConfig.username && (
+                  <div className="sources-conn-cell">
+                    <span>{t('sources.imap.username')}</span>
+                    <strong>{source.connectorConfig.username}</strong>
+                  </div>
+                )}
+                {typeof source.connectorConfig.host === 'string' && source.connectorConfig.host && (
+                  <div className="sources-conn-cell">
+                    <span>IMAP</span>
+                    <code>{source.connectorConfig.host}:{String(source.connectorConfig.port ?? 993)}</code>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {source.provider === 'feishu_app' && source.connectorConfig && (
+              <div className="sources-conn-grid">
+                <div className="sources-conn-cell">
+                  <span>{t('sources.feishu.region')}</span>
+                  <strong>
+                    {source.connectorConfig.region === 'lark' ? t('sources.feishu.regionGlobal') : t('sources.feishu.regionCn')}
+                  </strong>
+                </div>
+                {typeof source.connectorConfig.appId === 'string' && source.connectorConfig.appId && (
+                  <div className="sources-conn-cell">
+                    <span>App ID</span>
+                    <code>{source.connectorConfig.appId}</code>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {source.provider === 'wechat_clawbot' && (
@@ -854,40 +982,14 @@ function SourceDetails({
           )}
 
           {legacyOAuth && (
-            <div className="sources-provider-panel">
-              <p className="sources-warn-note">{t('sources.legacyOAuthNotice')}</p>
-            </div>
-          )}
-
-          {source.provider === 'imap' && source.connectorConfig && (
-            <div className="sources-conn-meta">
-              {typeof source.connectorConfig.username === 'string' && source.connectorConfig.username && (
-                <span><strong>{t('sources.imap.username')}</strong> {source.connectorConfig.username}</span>
-              )}
-              {typeof source.connectorConfig.host === 'string' && source.connectorConfig.host && (
-                <span>
-                  <strong>IMAP</strong>{' '}
-                  <code>{source.connectorConfig.host}:{String(source.connectorConfig.port ?? 993)}</code>
-                </span>
-              )}
-            </div>
-          )}
-
-          {source.provider === 'feishu_app' && source.connectorConfig && (
-            <div className="sources-conn-meta">
-              <span>
-                <strong>{t('sources.feishu.region')}</strong>{' '}
-                {source.connectorConfig.region === 'lark' ? t('sources.feishu.regionGlobal') : t('sources.feishu.regionCn')}
-              </span>
-              {typeof source.connectorConfig.appId === 'string' && source.connectorConfig.appId && (
-                <span><strong>App ID</strong> <code>{source.connectorConfig.appId}</code></span>
-              )}
+            <div className="sources-panel-card">
+              <p className="sources-warn-note" style={{ margin: 0 }}>{t('sources.legacyOAuthNotice')}</p>
             </div>
           )}
 
           {placement === 'local_device' && (
-            <div className="sources-provider-panel">
-              <div className="sources-field">
+            <div className="sources-panel-card">
+              <div className="sources-field" style={{ margin: 0 }}>
                 <span>{t('sources.weflow.deviceLabel')}</span>
                 <SelectField
                   value={selectedDeviceId}
@@ -918,9 +1020,12 @@ function SourceDetails({
           )}
 
           {supportsSecretUpdate && (
-            <div className="sources-provider-panel">
-              <label className="sources-field">
-                {t(secretUpdateLabelKey(source.provider))}
+            <div className="sources-panel-card">
+              <label className="sources-field" style={{ margin: 0 }}>
+                <span className="sources-field-label-row">
+                  <strong>{t(secretUpdateLabelKey(source.provider))}</strong>
+                  <small>{t('sources.simple.encryptedShort')}</small>
+                </span>
                 <div className="sources-inline-input">
                   <SecretInput
                     value={newSecret}
@@ -929,6 +1034,7 @@ function SourceDetails({
                   />
                   <Button
                     variant="secondary"
+                    className="sources-pill-cta"
                     disabled={busy || !newSecret.trim()}
                     onClick={() => void saveCredentialUpdate()}
                   >
@@ -936,45 +1042,79 @@ function SourceDetails({
                   </Button>
                 </div>
               </label>
-              <p className="muted">{t('sources.secretEncryptedNote')}</p>
+              <p className="sources-calm-note">{t('sources.secretEncryptedNote')}</p>
             </div>
           )}
 
-          <div className="sources-protocol">
-            <div className="sources-protocol-head">
+          <div className="sources-dev-card">
+            <button
+              type="button"
+              className="sources-dev-card-trigger"
+              aria-expanded={devApiOpen}
+              onClick={() => setDevApiOpen((v) => !v)}
+            >
               <div>
-                <h3>{t('sources.protocolTitle')}</h3>
-                <p>{t('sources.custom.quickPushSub')}</p>
+                <strong>{t('sources.protocolTitle')}</strong>
+                <p>{t('sources.protocolAdvancedSub')}</p>
               </div>
-              <div className="sources-custom-callout-actions">
-                <a
-                  className="sources-guide-link"
-                  href={customSourcesDocUrl(lang)}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <BookOpen size={13} aria-hidden />
-                  <span>{t('sources.custom.docsBtn')}</span>
-                  <ExternalLink size={12} aria-hidden />
-                </a>
-                <Button
-                  variant="ghost"
-                  icon={AiMark}
-                  onClick={() => onAskChief(t('sources.custom.askChiefSource', { name: source.name }))}
-                >
-                  {t('sources.custom.askChiefBridgeBtn')}
-                </Button>
-              </div>
-            </div>
+              <span className="sources-dev-card-badge">
+                {t(devApiOpen ? 'sources.protocolCollapse' : 'sources.protocolExpand')}
+              </span>
+            </button>
 
-            <div className="sources-snippet-block">
-              <div className="sources-snippet-bar">
-                <strong>{t('sources.custom.quickPushTitle')}</strong>
-                <Button
-                  variant="ghost"
-                  icon={Copy}
-                  onClick={() => {
-                    const snippet = buildQuickPushCurl({
+            {devApiOpen && (
+              <div className="sources-dev-card-body">
+                <div className="sources-protocol-head">
+                  <p>{t('sources.custom.quickPushSub')}</p>
+                  <div className="sources-custom-callout-actions">
+                    <a
+                      className="sources-guide-link"
+                      href={customSourcesDocUrl(lang)}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <BookOpen size={13} aria-hidden />
+                      <span>{t('sources.custom.docsBtn')}</span>
+                      <ExternalLink size={12} aria-hidden />
+                    </a>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={AiMark}
+                      onClick={() => onAskChief(t('sources.custom.askChiefSource', { name: parts.title }))}
+                    >
+                      {t('sources.custom.askChiefBridgeBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="sources-snippet-block">
+                  <div className="sources-snippet-bar">
+                    <strong>{t('sources.custom.quickPushTitle')}</strong>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={Copy}
+                      onClick={() => {
+                        const snippet = buildQuickPushCurl({
+                          hubUrl: hub?.url || location.origin,
+                          token: '<SOURCE_TOKEN>',
+                          lang,
+                          sampleSubjectId:
+                            source.monitoring?.mode === 'selected'
+                              ? source.monitoring.targets.find((x) => x.enabled)?.id
+                              : undefined,
+                        })
+                        void copyText(snippet).then((ok) =>
+                          toast(t(ok ? 'sources.copied' : 'sources.copyFailed')),
+                        )
+                      }}
+                    >
+                      {t('sources.custom.copySnippet')}
+                    </Button>
+                  </div>
+                  <pre className="sources-token">
+                    {buildQuickPushCurl({
                       hubUrl: hub?.url || location.origin,
                       token: '<SOURCE_TOKEN>',
                       lang,
@@ -982,189 +1122,215 @@ function SourceDetails({
                         source.monitoring?.mode === 'selected'
                           ? source.monitoring.targets.find((x) => x.enabled)?.id
                           : undefined,
-                    })
-                    void copyText(snippet).then((ok) =>
-                      toast(t(ok ? 'sources.copied' : 'sources.copyFailed')),
-                    )
-                  }}
-                >
-                  {t('sources.custom.copySnippet')}
-                </Button>
-              </div>
-              <pre className="sources-token">
-                {buildQuickPushCurl({
-                  hubUrl: hub?.url || location.origin,
-                  token: '<SOURCE_TOKEN>',
-                  lang,
-                  sampleSubjectId:
-                    source.monitoring?.mode === 'selected'
-                      ? source.monitoring.targets.find((x) => x.enabled)?.id
-                      : undefined,
-                })}
-              </pre>
-            </div>
+                    })}
+                  </pre>
+                </div>
 
-            <div className="sources-actions">
-              <Button
-                variant="secondary"
-                icon={Send}
-                disabled={busy || testingPush || source.paused}
-                onClick={() => void sendTestPush()}
-              >
-                {testingPush ? t('sources.custom.testPushing') : t('sources.custom.testPushBtn')}
-              </Button>
-              <Button variant="primary" onClick={() => setRotate(true)} disabled={busy}>
-                {t('sources.configureBridge')}
-              </Button>
-            </div>
+                <div className="sources-actions" style={{ marginTop: 4 }}>
+                  <Button
+                    variant="secondary"
+                    className="sources-pill-cta"
+                    icon={Send}
+                    disabled={busy || testingPush || source.paused}
+                    onClick={() => void sendTestPush()}
+                  >
+                    {testingPush ? t('sources.custom.testPushing') : t('sources.custom.testPushBtn')}
+                  </Button>
+                  <Button variant="primary" className="sources-pill-cta" onClick={() => setRotate(true)} disabled={busy}>
+                    {t('sources.configureBridge')}
+                  </Button>
+                </div>
 
-            {testPushResult && (
-              <div
-                className={cx('sources-test-banner', testPushResult.ok ? 'is-ok' : 'is-err')}
-                role="status"
-              >
-                {testPushResult.ok && <CheckCircle2 size={16} />}
-                <span>{testPushResult.text}</span>
+                {testPushResult && (
+                  <div
+                    className={cx('sources-test-banner', testPushResult.ok ? 'is-ok' : 'is-err')}
+                    role="status"
+                  >
+                    {testPushResult.ok && <CheckCircle2 size={16} />}
+                    <span>{testPushResult.text}</span>
+                  </div>
+                )}
+
+                <p className="sources-calm-note">{t('sources.tokenScope')}</p>
+
+                <details className="sources-collapse" open={isBridge}>
+                  <summary>{t('sources.custom.endpointsTitle')}</summary>
+                  <dl className="sources-endpoint-list">
+                    <div>
+                      <dt><code>POST /api/v1/ingest/push</code></dt>
+                      <dd>{t('sources.custom.ep.push')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/events</code></dt>
+                      <dd>{t('sources.custom.ep.events')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/catalog</code></dt>
+                      <dd>{t('sources.custom.ep.catalog')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>GET /api/v1/ingest/config</code></dt>
+                      <dd>{t('sources.custom.ep.config')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/import</code></dt>
+                      <dd>{t('sources.custom.ep.import')}</dd>
+                    </div>
+                    <div>
+                      <dt><code>POST /api/v1/ingest/heartbeat</code></dt>
+                      <dd>{t('sources.custom.ep.heartbeat')}</dd>
+                    </div>
+                  </dl>
+                </details>
+                <p className="sources-calm-note">{t('sources.fileBridge')}</p>
               </div>
             )}
-
-            <p className="sources-calm-note">{t('sources.tokenScope')}</p>
-
-            <details className="sources-collapse" open={isBridge}>
-              <summary>{t('sources.custom.endpointsTitle')}</summary>
-              <dl className="sources-endpoint-list">
-                <div>
-                  <dt><code>POST /api/v1/ingest/push</code></dt>
-                  <dd>{t('sources.custom.ep.push')}</dd>
-                </div>
-                <div>
-                  <dt><code>POST /api/v1/ingest/events</code></dt>
-                  <dd>{t('sources.custom.ep.events')}</dd>
-                </div>
-                <div>
-                  <dt><code>POST /api/v1/ingest/catalog</code></dt>
-                  <dd>{t('sources.custom.ep.catalog')}</dd>
-                </div>
-                <div>
-                  <dt><code>GET /api/v1/ingest/config</code></dt>
-                  <dd>{t('sources.custom.ep.config')}</dd>
-                </div>
-                <div>
-                  <dt><code>POST /api/v1/ingest/import</code></dt>
-                  <dd>{t('sources.custom.ep.import')}</dd>
-                </div>
-                <div>
-                  <dt><code>POST /api/v1/ingest/heartbeat</code></dt>
-                  <dd>{t('sources.custom.ep.heartbeat')}</dd>
-                </div>
-              </dl>
-            </details>
           </div>
-          <p className="sources-calm-note">{t('sources.fileBridge')}</p>
         </div>
       ) : tab === 'events' ? (
-        <>
+        <div className="sources-events-tab">
+          <div className="sources-events-toolbar">
+            <label className="sources-search-wrap">
+              <Search size={14} aria-hidden />
+              <input
+                type="search"
+                className="sources-search-input"
+                value={eventQuery}
+                onChange={(e) => setEventQuery(e.target.value)}
+                placeholder={t('sources.eventsSearchPlaceholder')}
+                aria-label={t('sources.eventsSearchPlaceholder')}
+              />
+            </label>
+            <div className="sources-events-toolbar-right">
+              <span className="sources-pill tabular">
+                {source.eventCount} {t('sources.records')}
+              </span>
+              <Button
+                variant={importOpen ? 'primary' : 'secondary'}
+                size="sm"
+                className="sources-pill-cta"
+                icon={FileUp}
+                onClick={() => setImportOpen((v) => !v)}
+              >
+                {t(importOpen ? 'sources.importToggleClose' : 'sources.importToggleOpen')}
+              </Button>
+            </div>
+          </div>
+
           <div className="sources-summary">
             <span>{t('sources.last', { time: when(source.lastReceivedAt) })}</span>
             <span>{t('sources.heartbeat', { time: when(source.lastHeartbeatAt) })}</span>
-            <span>{source.eventCount} {t('sources.records')}</span>
           </div>
-          <div className="sources-import">
-            <h3>{t('sources.import')}</h3>
-            <p>{t('sources.importScopeHint')}</p>
-            <div className="sources-file-select">
-              <SelectField
-                ariaLabel={t('sources.format')}
-                sheetTitle={t('sources.format')}
-                value={format}
-                options={[
-                  { value: 'chatlab', label: 'ChatLab JSON' },
-                  { value: 'normalized', label: t('sources.normalized') },
-                  { value: 'text', label: t('sources.text') },
-                ]}
-                onChange={setFormat}
-              />
-              <input
-                type="file"
-                hidden
-                ref={input}
-                accept=".json,.txt,.md,.markdown"
-                onChange={async (e) => {
-                  const f = e.target.files?.[0]
-                  e.target.value = ''
-                  if (!f) return
-                  if (f.size > 1500000) {
-                    setError('E_EXPORT_SIZE_LIMIT')
-                    return
-                  }
-                  try {
-                    const value = await f.text()
-                    if (valid()) {
-                      setText(value)
-                      setPickedFileName(f.name)
-                      if (f.name.toLowerCase().endsWith('.md') || f.name.toLowerCase().endsWith('.markdown') || f.name.toLowerCase().endsWith('.txt')) {
-                        setFormat('text')
-                      }
+
+          {importOpen && (
+            <div className="sources-import">
+              <h3>{t('sources.import')}</h3>
+              <p className="sources-calm-note">{t('sources.importScopeHint')}</p>
+              <div className="sources-file-select">
+                <SelectField
+                  ariaLabel={t('sources.format')}
+                  sheetTitle={t('sources.format')}
+                  value={format}
+                  options={[
+                    { value: 'chatlab', label: 'ChatLab JSON' },
+                    { value: 'normalized', label: t('sources.normalized') },
+                    { value: 'text', label: t('sources.text') },
+                  ]}
+                  onChange={setFormat}
+                />
+                <input
+                  type="file"
+                  hidden
+                  ref={input}
+                  accept=".json,.txt,.md,.markdown"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0]
+                    e.target.value = ''
+                    if (!f) return
+                    if (f.size > 1500000) {
+                      setError('E_EXPORT_SIZE_LIMIT')
+                      return
                     }
-                  } catch {
-                    setError('E_EXPORT_READ')
+                    try {
+                      const value = await f.text()
+                      if (valid()) {
+                        setText(value)
+                        setPickedFileName(f.name)
+                        if (f.name.toLowerCase().endsWith('.md') || f.name.toLowerCase().endsWith('.markdown') || f.name.toLowerCase().endsWith('.txt')) {
+                          setFormat('text')
+                        }
+                      }
+                    } catch {
+                      setError('E_EXPORT_READ')
+                    }
+                  }}
+                />
+                <Button variant="secondary" className="sources-pill-cta" icon={FileUp} onClick={() => input.current?.click()}>
+                  {t('sources.pickFile')}
+                </Button>
+              </div>
+              {format === 'text' && (
+                <SelectField
+                  ariaLabel={t('sources.recordTarget')}
+                  sheetTitle={t('sources.recordTarget')}
+                  value={manualSubject}
+                  options={[
+                    { value: '', label: t('sources.chooseTarget') },
+                    ...targets
+                      .filter((v) => v.enabled)
+                      .map((v) => ({ value: v.id, label: displayLabel(v.label) })),
+                  ]}
+                  onChange={setManualSubject}
+                />
+              )}
+              <AutoGrowTextarea
+                className="input sources-paste"
+                minRows={3}
+                aria-label={t('sources.paste')}
+                placeholder={t('sources.paste')}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+              />
+              <div className="sources-actions" style={{ marginTop: 10 }}>
+                <Button
+                  variant="primary"
+                  className="sources-pill-cta"
+                  disabled={
+                    busy ||
+                    source.paused ||
+                    !text.trim() ||
+                    (format === 'text' && (source.monitoring?.mode ?? 'selected') !== 'all' && !manualSubject)
                   }
-                }}
-              />
-              <Button variant="ghost" icon={FileUp} onClick={() => input.current?.click()}>
-                {t('sources.pickFile')}
-              </Button>
+                  onClick={() => void importRecords()}
+                >
+                  {t('sources.importNow')}
+                </Button>
+              </div>
             </div>
-            {format === 'text' && (
-              <SelectField
-                ariaLabel={t('sources.recordTarget')}
-                sheetTitle={t('sources.recordTarget')}
-                value={manualSubject}
-                options={[
-                  { value: '', label: t('sources.chooseTarget') },
-                  ...targets
-                    .filter((v) => v.enabled)
-                    .map((v) => ({ value: v.id, label: displayLabel(v.label) })),
-                ]}
-                onChange={setManualSubject}
-              />
-            )}
-            <AutoGrowTextarea
-              className="input sources-paste"
-              minRows={3}
-              aria-label={t('sources.paste')}
-              placeholder={t('sources.paste')}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-            />
-            <Button
-              disabled={
-                busy ||
-                source.paused ||
-                !text.trim() ||
-                (format === 'text' && (source.monitoring?.mode ?? 'selected') !== 'all' && !manualSubject)
-              }
-              onClick={() => void importRecords()}
-            >
-              {t('sources.importNow')}
-            </Button>
-          </div>
-          <h3>{t('sources.received')}</h3>
+          )}
+
           {!events.length ? (
-            <p className="muted">{t('sources.noEvents')}</p>
+            <p className="muted sources-empty-inline">{t('sources.noEvents')}</p>
+          ) : !filteredEvents.length ? (
+            <p className="muted sources-empty-inline">{t('sources.eventsEmptySearch')}</p>
           ) : (
             <ol className="sources-events">
-              {events.map((e) => (
+              {filteredEvents.map((e) => (
                 <li key={e.id}>
-                  <div>
-                    <strong>{e.title || e.actor || e.conversation}</strong>
+                  <div className="sources-event-head">
+                    <div className="sources-event-title-group">
+                      <strong>{e.title || e.actor || e.conversation}</strong>
+                      {e.conversation && <span className="sources-pill">{e.conversation}</span>}
+                    </div>
                     <time>
                       {new Date(e.occurredAt).toLocaleString(
                         lang === 'zh' ? 'zh-CN' : 'en-US',
                       )}
                     </time>
                   </div>
-                  {e.conversation && <small>{e.conversation}</small>}
+                  {e.actor && e.actor !== (e.title || e.conversation) && (
+                    <small className="sources-event-actor">{e.actor}</small>
+                  )}
                   <p>{e.text}</p>
                   {e.monitorNote && <blockquote>{e.monitorNote}</blockquote>}
                   <small>{t('sources.receivedAt', { time: when(e.receivedAt) })}</small>
@@ -1173,83 +1339,107 @@ function SourceDetails({
             </ol>
           )}
           {cursor && (
-            <Button disabled={busy} onClick={() => void run(() => loadEvents(cursor))}>
-              {t('sources.older')}
-            </Button>
+            <div className="sources-actions">
+              <Button variant="secondary" className="sources-pill-cta" disabled={busy} onClick={() => void run(() => loadEvents(cursor))}>
+                {t('sources.older')}
+              </Button>
+            </div>
           )}
-        </>
+        </div>
       ) : (
         <div className="sources-settings">
-          <h3>{t('sources.settingsTitle')}</h3>
-          <label className="sources-checkbox-row sources-analysis-opt">
-            <input
-              type="checkbox"
-              checked={source.cloudAnalysis}
-              disabled={busy}
-              onChange={(e) =>
-                void run(async () => {
-                  await sourcesApi.patch(source.id, { cloudAnalysis: e.target.checked })
-                  await onChanged()
-                })
-              }
-            />
-            <span>
+          <div className="sources-switch-card">
+            <div className="sources-switch-copy">
               <strong>{t('sources.cloudAnalysisToggle')}</strong>
-              <small>{t('sources.cloudAnalysisHint')}</small>
-            </span>
-          </label>
-          <div className="sources-field">
-            <span>{t('sources.retention')}</span>
-            <SelectField
-              value={String(source.retentionDays)}
-              disabled={busy}
-              ariaLabel={t('sources.retention')}
-              sheetTitle={t('sources.retention')}
-              options={[7, 30, 90, 365].map((n) => ({ value: String(n), label: t('sources.days', { n }) }))}
-              onChange={(v) =>
+              <p>{t('sources.cloudAnalysisHint')}</p>
+            </div>
+            <Switch
+              checked={source.cloudAnalysis}
+              onChange={(checked) =>
                 void run(async () => {
-                  await sourcesApi.patch(source.id, {
-                    retentionDays: Number(v),
-                  })
+                  await sourcesApi.patch(source.id, { cloudAnalysis: checked })
                   await onChanged()
                 })
               }
+              label={t('sources.cloudAnalysisToggle')}
             />
           </div>
-          <div className="sources-field">
-            <span>{t('sources.silence')}</span>
-            <SelectField
-              value={String(source.staleAfterMinutes)}
-              disabled={busy}
-              ariaLabel={t('sources.silence')}
-              sheetTitle={t('sources.silence')}
-              options={[15, 60, 360, 1440, 10080].map((n) => ({ value: String(n), label: t('sources.minutes', { n }) }))}
-              onChange={(v) =>
-                void run(async () => {
-                  await sourcesApi.patch(source.id, {
-                    staleAfterMinutes: Number(v),
-                  })
-                  await onChanged()
-                })
-              }
-            />
+
+          <div className="sources-setting-row-card">
+            <div className="sources-setting-copy">
+              <strong>{t('sources.retention')}</strong>
+              <p>{t('sources.retentionHint')}</p>
+            </div>
+            <div className="sources-pill-group" role="group" aria-label={t('sources.retention')}>
+              {RETENTION_OPTIONS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={source.retentionDays === n}
+                  className={cx('sources-choice-pill', source.retentionDays === n && 'is-active')}
+                  onClick={() =>
+                    void run(async () => {
+                      await sourcesApi.patch(source.id, { retentionDays: n })
+                      await onChanged()
+                    })
+                  }
+                >
+                  {t('sources.days', { n })}
+                </button>
+              ))}
+            </div>
           </div>
-          <p>{t('sources.retentionHint')}</p>
-          <div className="sources-actions">
-            <Button
-              disabled={busy || (source.paused && !canResumeSourceScope(source.monitoring))}
-              onClick={() =>
-                void run(async () => {
-                  await sourcesApi.patch(source.id, { paused: !source.paused })
-                  await onChanged()
-                })
-              }
-            >
-              {t(source.paused ? 'sources.resume' : 'sources.pause')}
-            </Button>
-            <Button disabled={busy} variant="danger" onClick={() => setRemove(true)}>
-              {t('sources.remove')}
-            </Button>
+
+          <div className="sources-setting-row-card">
+            <div className="sources-setting-copy">
+              <strong>{t('sources.silence')}</strong>
+              <p>{t('sources.settingsAnalysisHint')}</p>
+            </div>
+            <div className="sources-pill-group" role="group" aria-label={t('sources.silence')}>
+              {SILENCE_OPTIONS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={source.staleAfterMinutes === n}
+                  className={cx('sources-choice-pill', source.staleAfterMinutes === n && 'is-active')}
+                  onClick={() =>
+                    void run(async () => {
+                      await sourcesApi.patch(source.id, { staleAfterMinutes: n })
+                      await onChanged()
+                    })
+                  }
+                >
+                  {formatSilenceOption(n)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="sources-danger-bar">
+            <div className="sources-setting-copy">
+              <strong>{t('sources.dangerSectionTitle')}</strong>
+              <p>{t('sources.dangerSectionSub')}</p>
+            </div>
+            <div className="sources-actions" style={{ marginTop: 0 }}>
+              <Button
+                variant="secondary"
+                className="sources-pill-cta"
+                disabled={busy || (source.paused && !canResumeSourceScope(source.monitoring))}
+                onClick={() =>
+                  void run(async () => {
+                    await sourcesApi.patch(source.id, { paused: !source.paused })
+                    await onChanged()
+                  })
+                }
+              >
+                {t(source.paused ? 'sources.resume' : 'sources.pause')}
+              </Button>
+              <Button disabled={busy} variant="danger" className="sources-pill-cta" onClick={() => setRemove(true)}>
+                {t('sources.remove')}
+              </Button>
+            </div>
           </div>
         </div>
       )}
@@ -1338,8 +1528,8 @@ function CredentialDialog({
           <dt>{t('sources.custom.primaryEndpoint')}</dt>
           <dd><code>POST {baseUrl}/api/v1/ingest/push</code></dd>
           <dt>{t('sources.protocolTitle')}</dt>
-          <dd>
-            anywhere.sources/1 ·{' '}
+          <dd className="sources-credential-proto">
+            <span>anywhere.sources/1</span>
             <a
               className="sources-guide-link"
               href={customSourcesDocUrl(lang)}
@@ -1378,13 +1568,13 @@ function CredentialDialog({
           </div>
         ) : null}
         <div className="sources-actions">
-          <Button icon={Copy} onClick={copyActive}>
+          <Button className="sources-pill-cta" icon={Copy} onClick={copyActive}>
             {snippetTab === 'config' ? t('sources.copyConfig') : t('sources.custom.copySnippet')}
           </Button>
-          <Button icon={Download} onClick={download}>
+          <Button className="sources-pill-cta" icon={Download} onClick={download}>
             {t('sources.downloadConfig')}
           </Button>
-          <Button variant="primary" onClick={onClose}>
+          <Button variant="primary" className="sources-pill-cta" onClick={onClose}>
             {t('common.done')}
           </Button>
         </div>

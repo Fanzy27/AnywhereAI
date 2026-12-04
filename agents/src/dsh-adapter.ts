@@ -41,7 +41,7 @@ export function createDshHost(ctx: DshCtx, llm: LlmModule): BridgeHost {
   return {
     makeMessage(text, kind) {
       let source: Record<string, unknown>
-      if (kind === 'anywhere-digest' || kind === 'anywhere-vault') {
+      if (kind === 'anywhere-digest' || kind === 'anywhere-vault' || kind === 'anywhere-memory') {
         source = { kind, form: 'snapshot', sections: [{ name: kind, text }] }
       } else if (kind === 'anywhere-event' || kind === 'anywhere-daily-digest') {
         // Use `kind: 'bot'` + `role: 'anywhere-wake'` + `anywhereKind` so ds-bot's part-rotation forwarder

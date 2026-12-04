@@ -14,6 +14,7 @@ import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
+import { buildBotMemoryContext } from '../docs/memory.ts'
 import { MONITOR_BOT_NAME, MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 import { REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../reports/runner.ts'
 import {
@@ -793,6 +794,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS,
       vaultPath: hub.cfg.AA_VAULT,
       compact: true,
+      includeCuratedMemory: false,
       ...(botTeamSummary ? { botTeamSummary } : {}),
     })
     const etag = `"${v.hash}"`
@@ -802,6 +804,25 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       return reply.status(304).send()
     }
     return v
+  })
+
+  app.get('/api/v1/chief/bot-memory', async (req, reply) => {
+    const p = await chiefAuth(req)
+    assertChiefRuntimeOnly(p, 'chief/bot-memory')
+    const q = (req.query ?? {}) as { bot_id?: unknown }
+    const rawBotId = typeof q.bot_id === 'string' ? q.bot_id.trim().slice(0, 120) : ''
+    const botId = rawBotId || 'chief'
+    const m = await buildBotMemoryContext(hub.db, {
+      botId,
+      includeActiveProjects: botId !== 'chief',
+    })
+    const etag = `"${m.hash}"`
+    void reply.header('etag', etag)
+    const inm = req.headers['if-none-match']
+    if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(etag)) {
+      return reply.status(304).send()
+    }
+    return m
   })
 
   /** Wake-up feed. SSE by default; `?wait=false` returns the retained events after `after` as JSON (polling clients). Resume with Last-Event-ID or ?after=. */

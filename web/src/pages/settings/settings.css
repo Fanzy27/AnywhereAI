@@ -3215,6 +3215,90 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   background: transparent;
 }
 
+/* ================= Layered Desktop Settings Advanced Accordion ================= */
+.settings-adv-nav {
+  border-top: 1px solid var(--line);
+  padding-top: var(--s3);
+}
+.settings-adv-nav-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: 6px var(--s3);
+  border-radius: 8px;
+  color: var(--text-3);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.settings-adv-nav-toggle:hover {
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  color: var(--text);
+}
+.settings-adv-nav-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-adv-nav-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+.settings-adv-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+/* ================= Desktop Auto-Local Onboarding Quiet Remote Footer ================= */
+.onb-remote-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.onb-remote-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.onb-remote-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: color var(--t-micro), background var(--t-micro);
+}
+.onb-remote-link:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.onb-remote-link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.onb-remote-sep {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+
 
 
 

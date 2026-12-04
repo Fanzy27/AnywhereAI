@@ -4,7 +4,7 @@
  */
 import { useBreakpoint } from '../lib/router'
 import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Bookmark, Circle, Loader2, RotateCcw, Square, StopCircle } from 'lucide-react'
+import { Bookmark, Circle, Loader2, Plus, RotateCcw, Square, StopCircle } from 'lucide-react'
 import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
@@ -30,7 +30,7 @@ import { ymd, NOW } from '../lib/clock'
 import type { Task, TodoItem } from '../data/types'
 import { AutoGrowTextarea, Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
 import { createImeGuard, isImeEvent } from '../ui/ime'
-import { clampHomeLimit } from '../pages/today/todayModel'
+import { clampHomeLimit, formatCompactTodoDue, splitTodoDisplay } from '../pages/today/todayModel'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -47,15 +47,21 @@ export interface WidgetProps {
   showWeekFilter?: boolean
   /** Callback to jump selectedDate back to today. */
   onResetToday?: () => void
+  /** Optional controlled filter for WidgetTodos (e.g. linked to right-rail summary). */
+  weekFilter?: 'all' | 'week'
+  onWeekFilterChange?: (next: 'all' | 'week') => void
+  /** Compact card style for the Scheme B desktop right-rail schedule. */
+  railVariant?: boolean
 }
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
 function WidgetShell({
-  id, title, action, children, className, hideHeader,
+  id, title, sub, action, children, className, hideHeader,
 }: {
   id?: WidgetId
   title: string
+  sub?: React.ReactNode
   action?: React.ReactNode
   children: React.ReactNode
   className?: string
@@ -70,7 +76,7 @@ function WidgetShell({
   }
   return (
     <section className={cx('wb-widget', className)} aria-labelledby={id ? `wh-${id}` : undefined} data-widget={id}>
-      <SectionHeader title={title} action={action} />
+      <SectionHeader title={title} sub={sub} action={action} />
       {children}
     </section>
   )
@@ -78,7 +84,7 @@ function WidgetShell({
 
 // ---- WidgetSchedule --------------------------------------------------------
 
-export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday }: WidgetProps) {
+export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeader, onResetToday, railVariant }: WidgetProps) {
   const { events } = useStore()
   const t = useT(); const lang = useLang()
   const today = ymd(0)
@@ -119,7 +125,14 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
 
   if (!matchingEvs.length) return (
     <WidgetShell id="schedule" title={t('home.widget.schedule')} action={headerAction} hideHeader={hideHeader}>
-      <p className="faint wb-empty">{t('home.schedule.emptyDay')}</p>
+      {railVariant ? (
+        <div className="wb-rail-empty">
+          <p className="wb-rail-empty-title">{t('home.schedule.emptyDay')}</p>
+          <p className="wb-rail-empty-hint">{t('home.schedule.emptyHint')}</p>
+        </div>
+      ) : (
+        <p className="faint wb-empty">{t('home.schedule.emptyDay')}</p>
+      )}
     </WidgetShell>
   )
 
@@ -136,9 +149,40 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
         </div>
       )}
       {timed.length > 0 && (
-        <ol className="wb-sch-list" aria-label={t('today.tl.label')}>
+        <ol className={cx('wb-sch-list', railVariant && 'is-rail')} aria-label={t('today.tl.label')}>
           {timed.map((e) => {
             const ongoing = e.start <= nowIso && e.end > nowIso
+            if (railVariant) {
+              return (
+                <li key={e.id}>
+                  <button
+                    type="button"
+                    className={cx('wb-sch-card', ongoing && 'is-ongoing', e.by === 'agent' && 'is-agent', e.status === 'pending' && 'is-pending')}
+                    onClick={() => go('calendar', e.id)}
+                  >
+                    <span className="wb-sch-rail-track" aria-hidden>
+                      <span className="wb-sch-rail-dot" />
+                    </span>
+                    <span className="wb-sch-rail-body">
+                      <span className="wb-sch-card-meta">
+                        <span className="wb-sch-card-time">{clock(e.start)} – {clock(e.end)}</span>
+                        {ongoing ? (
+                          <span className="wb-sch-card-flag is-on">{t('today.tl.ongoing')}</span>
+                        ) : e.status === 'pending' ? (
+                          <span className="wb-sch-card-flag is-warn">{t('today.tl.pending')}</span>
+                        ) : e.location ? (
+                          <span className="wb-sch-card-loc clamp-1">{e.location}</span>
+                        ) : null}
+                      </span>
+                      <span className="wb-sch-card-title">
+                        <span className="wb-sch-name">{e.title}</span>
+                        {e.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              )
+            }
             return (
               <li key={e.id}>
                 <button className="wb-sch-row" onClick={() => go('calendar', e.id)}>
@@ -168,7 +212,7 @@ export function WidgetSchedule({ go, settings, maxItems, selectedDate, hideHeade
 
 // ---- WidgetTodos -----------------------------------------------------------
 
-export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader }: WidgetProps) {
+export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader, weekFilter, onWeekFilterChange }: WidgetProps) {
   const { todos, toggleTodo, addTodo, toast } = useStore()
   const t = useT()
   const phone = useBreakpoint() === 'phone'
@@ -180,7 +224,12 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   // keep ids, not objects: after the detail sheet saves, the launch dialog must see the re-parsed todo (new notes/agent)
   const [launchingId, setLaunching] = useState<string | null>(null)
   const [detailId, setDetail] = useState<string | null>(null)
-  const [filter, setFilter] = useState<'all' | 'week'>('all')
+  const [innerFilter, setInnerFilter] = useState<'all' | 'week'>('all')
+  const filter = weekFilter ?? innerFilter
+  const setFilter = (next: 'all' | 'week') => {
+    if (onWeekFilterChange) onWeekFilterChange(next)
+    else setInnerFilter(next)
+  }
   const launching = launchingId ? todos.find((x) => x.id === launchingId) ?? null : null
   const detail = detailId ? todos.find((x) => x.id === detailId) ?? null : null
   const [draft, setDraft] = useState('')
@@ -241,15 +290,20 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
     <WidgetShell
       id="todos"
       title={t('home.widget.todos')}
+      sub={!phone ? <span className="wb-sec-count">{allOpen.length}</span> : undefined}
       hideHeader={hideHeader}
       action={
         <div className="wb-head-actions">
           {filterPill}
-          <button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}><ChevronRightIc size={16} aria-hidden /></button>
+          <button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}>
+            {!phone && <span>{t('home.todos.openDocShort')}</span>}
+            <ChevronRightIc size={14} aria-hidden />
+          </button>
         </div>
       }
     >
       <form className="wb-todo-add" onSubmit={(e) => { e.preventDefault(); submitQuickTodo() }}>
+        {!phone && <Plus size={14} className="wb-todo-add-ic" aria-hidden />}
         <input
           className="wb-todo-add-in"
           type="text"
@@ -266,13 +320,17 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
           placeholder={t('home.todos.addPh')}
           aria-label={t('home.todos.addPh')}
         />
-        {draft.trim() && <Button variant="primary" size="sm" type="submit">{t('home.todos.addBtn')}</Button>}
+        {draft.trim() ? (
+          <Button variant="primary" size="sm" type="submit">{t('home.todos.addBtn')}</Button>
+        ) : (!phone && (
+          <kbd className="wb-todo-add-kbd" aria-hidden>Enter</kbd>
+        ))}
       </form>
       {visible.length === 0 ? (
         <p className="faint wb-empty">{t(showWeekFilter && filter === 'week' ? 'home.todos.emptyWeek' : 'home.todos.empty')}</p>
       ) : (
         <ul className="wb-todo-list">
-          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo.id)} onOpen={() => setDetail(todo.id)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
+          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} phone={phone} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo.id)} onOpen={() => setDetail(todo.id)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
         </ul>
       )}
       {remaining > 0 && (
@@ -290,8 +348,9 @@ export function WidgetTodos({ go, settings, maxItems, showWeekFilter, hideHeader
   )
 }
 
-function TodoRow({ todo, toggle, onStart, onOpen, onOpenSession, t, today }: {
+function TodoRow({ todo, phone, toggle, onStart, onOpen, onOpenSession, t, today }: {
   todo: TodoItem
+  phone: boolean
   toggle: () => void
   onStart: () => void
   onOpen: () => void
@@ -314,19 +373,75 @@ function TodoRow({ todo, toggle, onStart, onOpen, onOpenSession, t, today }: {
       : todo.due === today
         ? t('today.tl.dueToday')
         : t('today.tl.due', { date: dateText ?? todo.due })
+  const hasDetail = Boolean(todo.notes || todo.acceptance?.length || todo.links?.length || todo.detailDoc)
+
+  if (phone) {
+    return (
+      <li className="wb-todo-row">
+        <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
+        <span className="wb-todo-text">
+          <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
+          {hasDetail && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
+          {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+        </span>
+        <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
+          <CalendarDays size={12} aria-hidden />
+          {dueLabel}
+        </span>
+        <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+      </li>
+    )
+  }
+
+  const { title, subtitle } = splitTodoDisplay(todo.text)
+  const compactDue = todo.due
+    ? formatCompactTodoDue(todo.due, today, lang, {
+        todayText: t('today.tl.dueShortToday'),
+        overdueText: (n) => t('today.tl.dueShortOverdue', { n }),
+      })
+    : null
+
   return (
-    <li className="wb-todo-row">
+    <li className="wb-todo-row is-desk">
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
-      <span className="wb-todo-text">
-        <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
-        {(todo.notes || todo.acceptance?.length || todo.links?.length || todo.detailDoc) && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
-        {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-      </span>
-      <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
-        <CalendarDays size={12} aria-hidden />
-        {dueLabel}
-      </span>
-      <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+      <div className="wb-todo-main">
+        <button
+          type="button"
+          className={cx('wb-todo-open', subtitle ? 'clamp-1' : 'clamp-2')}
+          onClick={onOpen}
+          aria-label={t('todoDetail.open', { text: todo.text })}
+        >
+          {title}
+        </button>
+        {subtitle && (
+          <button
+            type="button"
+            className="wb-todo-sub clamp-1"
+            onClick={onOpen}
+            tabIndex={-1}
+            aria-hidden="true"
+          >
+            {subtitle}
+          </button>
+        )}
+      </div>
+      <div className="wb-todo-right">
+        <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+        {(hasDetail || todo.by === 'agent') && (
+          <span className="wb-todo-icons">
+            {hasDetail && <FileText size={13} className="wb-todo-detail-ic" aria-hidden />}
+            {todo.by === 'agent' && <AiMark size={13} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+          </span>
+        )}
+        {compactDue && (
+          <span
+            className={cx('wb-todo-due', `is-${compactDue.tone}`, overdue && 'is-overdue')}
+            title={dueLabel}
+          >
+            {compactDue.label}
+          </span>
+        )}
+      </div>
     </li>
   )
 }
