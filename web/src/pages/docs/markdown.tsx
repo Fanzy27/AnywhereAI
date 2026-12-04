@@ -687,7 +687,9 @@ export interface LiveHooks {
 }
 
 export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
-  return <div className="docs-md"><MdBlocks blocks={parseBlocks(body)} ctx={ctx} /></div>
+  // Parse once per body: re-renders for unrelated reasons (store updates, editor keystrokes elsewhere) reuse the blocks.
+  const blocks = useMemo(() => parseBlocks(body), [body])
+  return <div className="docs-md"><MdBlocks blocks={blocks} ctx={ctx} /></div>
 }
 
 export const MdBlocks = memo(function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {

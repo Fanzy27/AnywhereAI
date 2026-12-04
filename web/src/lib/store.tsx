@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createStoreBox, useStoreBoxSelector, useTrackedStore, type StoreBox } from './storeTracked.ts'
 import { ensurePackNodes } from './presets'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
 import type { Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
@@ -15,7 +16,7 @@ import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { getNativeLaunchUrl, onNativeDeepLink, readThemeChromeColor, setStatusBarDark } from './native'
 import { resolveWidgetDeepLink } from './mobileWidgets'
 import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFromUrl } from './api/join'
-import { cachedLibraryBodies, docSync } from '../features/live/docSync'
+import { docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { isDemoOptIn, useHub } from './api/hub'
 import { useLiveInbox } from './api/inbox'
@@ -246,11 +247,19 @@ export interface StoreContextValue extends Mock {
 }
 
 type Store = StoreContextValue
-const Ctx = createContext<Store | null>(null)
-export const useStore = () => {
-  const s = useContext(Ctx)
-  if (!s) throw new Error('StoreProvider missing')
-  return s
+// The context carries a stable box, not the value: consumers subscribe to the keys they read (lib/storeTracked.ts),
+// so a toast or a presence change no longer re-renders every page and transcript row.
+const Ctx = createContext<StoreBox<Store> | null>(null)
+const useStoreBox = (): StoreBox<Store> => {
+  const box = useContext(Ctx)
+  if (!box) throw new Error('StoreProvider missing')
+  return box
+}
+/** The global store. Re-renders the caller only when a key it reads changes; destructure the keys you need. */
+export const useStore = (): Store => useTrackedStore(useStoreBox())
+/** One derived value of the store (re-renders only when `equal` says it changed). */
+export function useStoreSelector<T>(select: (s: Store) => T, equal?: (a: T, b: T) => boolean): T {
+  return useStoreBoxSelector(useStoreBox(), select, equal)
 }
 
 const initialLang = (): Lang => {
@@ -315,7 +324,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [documentMeta, setDocumentMeta] = useState<Record<string, DocumentMeta>>(() => (demo ? readDocumentMeta() : {}))
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
     try {
-      if (live) return cachedLibraryBodies() ?? {}
+      // live mode: docSync.startLibrary() paints the persisted library right after the first frame
+      if (live) return {}
       if (!demo) return {}
       return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}')
     } catch { return {} }
@@ -701,8 +711,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (namespace.current === hub) return
     namespace.current = hub; docSync.reset()
-    // a hub we have seen before paints its last accepted library at once; hydrate() then brings it up to date
-    const cached = live ? cachedLibraryBodies() ?? {} : {}
+    // a hub we have seen before paints its last accepted library once docSync.startLibrary() has read it
+    const cached: Record<string, string> = {}
     overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({}); setFolders([]); setRedirects({}); setHandled([])
     setData(() => {
       const mock = demo ? buildMock(langRef.current) : emptyData()
@@ -1214,5 +1224,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online,
   }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, stopFlight, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
-  return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
+  const boxRef = useRef<StoreBox<Store> | null>(null)
+  if (boxRef.current === null) boxRef.current = createStoreBox(value)
+  else boxRef.current.set(value)
+  const box = boxRef.current
+  useLayoutEffect(() => { box.set(value); box.notify() }, [box, value])
+  return <Ctx.Provider value={box}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

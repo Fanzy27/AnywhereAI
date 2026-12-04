@@ -141,6 +141,8 @@ export interface DocEmbedderOpts {
   embedder: EmbeddingClient
   pgvectorEnabled: boolean
   log?: Log | undefined
+  /** Quiet period per path before re-embedding (default 30 s); LiveDoc autosaves every ~800 ms while typing. */
+  debounceMs?: number | undefined
 }
 
 /**
@@ -154,6 +156,8 @@ export class DocEmbedder {
   private readonly log: Log | undefined
   private readonly queue = new KeyedQueue()
   private readonly pending = new Set<Promise<void>>()
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly debounceMs: number
   private off: (() => void) | undefined
 
   constructor(opts: DocEmbedderOpts) {
@@ -161,6 +165,7 @@ export class DocEmbedder {
     this.embedder = opts.embedder
     this.pgvectorEnabled = opts.pgvectorEnabled
     this.log = opts.log
+    this.debounceMs = Math.max(0, opts.debounceMs ?? 30_000)
   }
 
   start(): void {
@@ -177,12 +182,21 @@ export class DocEmbedder {
     if (!this.pgvectorEnabled || !this.embedder.configured) return
     for (const p of paths) {
       if (p.startsWith('sealed/')) continue
-      const pTask = this.queue.run(p, async () => {
-        await this.embedDoc(p)
-      })
-      this.pending.add(pTask)
-      void pTask.finally(() => this.pending.delete(pTask))
+      if (this.debounceMs === 0) { this.run(p); continue }
+      const prev = this.timers.get(p)
+      if (prev) clearTimeout(prev)
+      const t = setTimeout(() => { this.timers.delete(p); this.run(p) }, this.debounceMs)
+      t.unref()
+      this.timers.set(p, t)
     }
+  }
+
+  private run(p: string): void {
+    const pTask = this.queue.run(p, async () => {
+      await this.embedDoc(p)
+    })
+    this.pending.add(pTask)
+    void pTask.finally(() => this.pending.delete(pTask))
   }
 
   async embedDoc(path: string): Promise<boolean> {
@@ -220,7 +234,10 @@ export class DocEmbedder {
     }
   }
 
+  /** Runs every debounced path now, then waits for all in-flight embeddings. */
   async flush(): Promise<void> {
+    for (const [p, t] of this.timers) { clearTimeout(t); this.run(p) }
+    this.timers.clear()
     while (this.pending.size > 0) {
       await Promise.allSettled([...this.pending])
     }

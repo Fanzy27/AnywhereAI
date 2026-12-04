@@ -5,7 +5,7 @@
  * De-noise (DESIGN.md §5.1): cards are the only framed surfaces, everything inside is text + thin rules;
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
-import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { Component, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives'
 import { CheckSquare, ExternalLink, FileCode2, FileText, Folder, Globe, Image as ImageIcon, Loader2, Lock, MessageSquare, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
@@ -196,7 +196,9 @@ export function ExtractionSection({ data, refresh, onOpenSession, onOpenProject,
       )}
       {(data.proposals.length > 0 || lingering.length > 0) && (
         <ExtGroup title={t('inbox.extract.group.proposals')} count={data.proposals.length + lingering.length}>
-          {data.proposals.map((p) => <div key={p.id} id={`live-inbox-prop:${p.id}`} tabIndex={-1}><TaskProposalCard proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} /></div>)}
+          <ProposalLiveProvider>
+            {data.proposals.map((p) => <div key={p.id} id={`live-inbox-prop:${p.id}`} tabIndex={-1}><TaskProposalCard proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} /></div>)}
+          </ProposalLiveProvider>
           {lingering.map((n) => (
             <Card as="article" key={n.id} className="ext-card" aria-label={n.title}>
               <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
@@ -781,12 +783,38 @@ function DiffView({ diff, target }: { diff: CandidateDiff; target?: { path: stri
 }
 
 /* ---------------- task proposal (gate 1) ---------------- */
-export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphasized }: { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void; emphasized?: boolean }) {
-  const t = useT(), lang = useLang()
-  const { toast } = useStore()
+interface ProposalLiveDirectory {
+  liveProjects: { data: ReturnType<typeof useLiveProjects>['data'] }
+  liveAgents: { data: ReturnType<typeof useLiveAgents>['data'] }
+  liveDevices: { data: ReturnType<typeof useLiveDevices>['data'] }
+}
+const ProposalLiveCtx = createContext<ProposalLiveDirectory | null>(null)
+function useProposalLiveDirectory(): ProposalLiveDirectory {
   const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const liveAgents = useLiveAgents()
   const liveDevices = useLiveDevices()
+  const p = liveProjects.data, a = liveAgents.data, d = liveDevices.data
+  return useMemo(() => ({ liveProjects: { data: p }, liveAgents: { data: a }, liveDevices: { data: d } }), [p, a, d])
+}
+/** Mount once around a list of proposal cards so the cards share one set of project/agent/device subscriptions. */
+export function ProposalLiveProvider({ children }: { children: ReactNode }) {
+  const dir = useProposalLiveDirectory()
+  return <ProposalLiveCtx.Provider value={dir}>{children}</ProposalLiveCtx.Provider>
+}
+function TaskProposalCardOwnLive(props: TaskProposalCardProps) {
+  const dir = useProposalLiveDirectory()
+  return <TaskProposalCardBody {...props} dir={dir} />
+}
+type TaskProposalCardProps = { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void; emphasized?: boolean }
+export function TaskProposalCard(props: TaskProposalCardProps) {
+  const dir = useContext(ProposalLiveCtx)
+  return dir ? <TaskProposalCardBody {...props} dir={dir} /> : <TaskProposalCardOwnLive {...props} />
+}
+
+function TaskProposalCardBody({ proposal, onChanged, onDispatchFailed, emphasized, dir }: TaskProposalCardProps & { dir: ProposalLiveDirectory }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const { liveProjects, liveAgents, liveDevices } = dir
   const targetObj = proposal.target ?? { mode: 'new' as const }
   const initialMessage = typeof proposal.message === 'string' ? proposal.message : ''
   const doneWhenList = Array.isArray(proposal.doneWhen) ? proposal.doneWhen : []

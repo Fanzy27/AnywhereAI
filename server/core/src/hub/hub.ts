@@ -289,6 +289,9 @@ export class Hub {
   /** Project lifecycle, session attribution & board service. */
   projects: import('../projects/service.ts').ProjectsService | undefined
 
+  /** `hasOnlyImportEvents` results: checked through `through` (a committed last_seq) at store timeline `epoch`. */
+  private readonly importOnlyCache = new Map<string, { engineRef: string; epoch: number; through: number; result: boolean }>()
+
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
     this.agentPreferences = new AgentPreferencesStore(d.db)
@@ -580,7 +583,11 @@ export class Hub {
     const isSuper = node.agents.some((a) => a.kind === 'super')
 
     const rows = (await this.db.query<{ id: string; revoked_at: string | number | null; node_hello: NodeHello | null }>(
-      `SELECT id, revoked_at, node_hello FROM devices WHERE id <> $1 AND node_hello IS NOT NULL`,
+      // A device already superseded by an earlier adoption holds nothing anymore (everything moved in that tx and a
+      // revoked device cannot gain new rows), so it is skipped instead of re-running ~16 statements per reconnect.
+      `SELECT id, revoked_at, node_hello FROM devices
+        WHERE id <> $1 AND node_hello IS NOT NULL
+          AND revoked_reason IS DISTINCT FROM 'superseded_by_reconnected_device'`,
       [deviceId],
     )).rows
 
@@ -1712,10 +1719,20 @@ export class Hub {
     // Hub-synthesized reconciliation closures (`source_stream IS NULL` with `tool_call_ended` / `text_delta` /
     // `text_end` / `turn_ended` / `notice` / `app_request_cancelled`) MUST NOT poison an external session and
     // prevent it from catching up its remaining native transcript pages!
+    //
+    // Events are append-only between timeline rewrites (reset, fork copy), so the answer is cached per session:
+    // `false` stays false, and a `true` only needs the events appended since the last check.
+    const epoch = this.store.timelineEpoch(sessionId)
+    const cached = this.importOnlyCache.get(sessionId)
+    const usable = cached !== undefined && cached.engineRef === engineRef && cached.epoch === epoch ? cached : undefined
+    if (usable && !usable.result) return false
+    const lastSeq = Number((await this.db.query<{ last_seq: string | number }>(`SELECT last_seq FROM sessions WHERE id=$1`, [sessionId])).rows[0]?.last_seq ?? 0)
+    if (usable && usable.through >= lastSeq) return true
+    const from = usable ? usable.through : 0
     const nonImport = await this.db.query<{ n: number }>(
       `SELECT 1 AS n
          FROM session_events
-        WHERE session_id=$1
+        WHERE session_id=$1 AND seq > $3 AND seq <= $4
           AND (
             (source_stream IS NOT NULL AND source_stream <> $2 AND kind IN (
               'user_message', 'turn_started', 'turn_active',
@@ -1729,8 +1746,13 @@ export class Hub {
             ))
           )
         LIMIT 1`,
-      [sessionId, `import:${engineRef}`],
-    ).then((r) => r.rows.length > 0).catch(() => true)
+      [sessionId, `import:${engineRef}`, from, lastSeq],
+    ).then((r) => r.rows.length > 0, () => undefined)
+    if (nonImport === undefined) return false
+    if (this.store.timelineEpoch(sessionId) === epoch) {
+      if (this.importOnlyCache.size >= 4_096 && !this.importOnlyCache.has(sessionId)) this.importOnlyCache.clear()
+      this.importOnlyCache.set(sessionId, { engineRef, epoch, through: lastSeq, result: !nonImport })
+    }
     return !nonImport
   }
 
@@ -1769,41 +1791,44 @@ export class Hub {
     maxSourceIndexAtMaxSeq: number
     lastReceivedAt: number
   }> {
+    // Only the events after the last root `turn_ended` can leave a turn or tool call open, so only that tail is
+    // loaded; the import-stream cursor and the latest timestamp are aggregated in SQL instead of shipping every row.
+    const head = (await this.db.query<{ last_end: string | number; prefix_at: string | number | null; max_sq: string | number | null; max_ix: string | number | null }>(
+      `WITH le AS (SELECT COALESCE(MAX(seq), 0) AS s FROM session_events WHERE session_id=$1 AND kind='turn_ended' AND agent_path='[]'::jsonb),
+            ms AS (SELECT MAX(source_seq) AS sq FROM session_events WHERE session_id=$1 AND source_stream=$2 AND source_seq IS NOT NULL)
+       SELECT le.s AS last_end,
+              (SELECT MAX(received_at) FROM session_events WHERE session_id=$1 AND seq <= le.s AND received_at > 0) AS prefix_at,
+              ms.sq AS max_sq,
+              (SELECT MAX(COALESCE(source_index, 0)) FROM session_events WHERE session_id=$1 AND source_stream=$2 AND source_seq = ms.sq) AS max_ix
+         FROM le, ms`,
+      [sessionId, importStream],
+    )).rows[0]
+    const lastRootEnd = Number(head?.last_end ?? 0)
     const rows = (await this.db.query<{
       kind: string
       agent_path: unknown
       call_id: string | null
-      source_stream: string | null
-      source_seq: string | number | null
-      source_index: string | number | null
       received_at: string | number
     }>(
-      `SELECT kind, agent_path, payload->>'callId' AS call_id, source_stream, source_seq, source_index, received_at
+      `SELECT kind, agent_path, payload->>'callId' AS call_id, received_at
          FROM session_events
-        WHERE session_id=$1
+        WHERE session_id=$1 AND seq > $2
         ORDER BY seq ASC`,
-      [sessionId],
+      [sessionId, lastRootEnd],
     )).rows
     const openCallMap = new Map<string, number>()
     let openTurn = false
+    // Same result as a running maximum over every import-stream row starting from (-1, 0).
+    const rawMaxSq = head?.max_sq !== null && head?.max_sq !== undefined ? Number(head.max_sq) : null
+    const rawMaxIx = head?.max_ix !== null && head?.max_ix !== undefined ? Number(head.max_ix) : 0
     let maxSourceSeq = -1
     let maxSourceIndexAtMaxSeq = 0
-    let lastEventAt = 0
+    if (rawMaxSq !== null && rawMaxSq > -1) { maxSourceSeq = rawMaxSq; maxSourceIndexAtMaxSeq = rawMaxIx }
+    else if (rawMaxSq === -1) maxSourceIndexAtMaxSeq = Math.max(0, rawMaxIx)
+    let lastEventAt = head?.prefix_at !== null && head?.prefix_at !== undefined ? Number(head.prefix_at) : 0
     for (const r of rows) {
       const at = Number(r.received_at)
       if (Number.isFinite(at) && at > 0) lastEventAt = Math.max(lastEventAt, at)
-      if (r.source_stream === importStream && r.source_seq !== null && r.source_seq !== undefined) {
-        const sq = Number(r.source_seq)
-        const si = r.source_index !== null && r.source_index !== undefined ? Number(r.source_index) : 0
-        if (Number.isFinite(sq)) {
-          if (sq > maxSourceSeq) {
-            maxSourceSeq = sq
-            maxSourceIndexAtMaxSeq = Number.isFinite(si) ? si : 0
-          } else if (sq === maxSourceSeq && Number.isFinite(si) && si > maxSourceIndexAtMaxSeq) {
-            maxSourceIndexAtMaxSeq = si
-          }
-        }
-      }
       const isRoot = !Array.isArray(r.agent_path) || r.agent_path.length === 0
       if (!isRoot) continue
       if (r.kind === 'turn_started') {

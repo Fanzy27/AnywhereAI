@@ -1,5 +1,5 @@
 // Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
+import { forwardRef, useCallback, useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, Briefcase, FileCode2, FileQuestion, FolderOpen, Heart, History, ListChecks, Loader2, MoreHorizontal, RefreshCw, ScrollText, Scale, SearchX, Undo2, UserRound, WifiOff, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode, ProjectView, Session } from '../../data/types'
@@ -817,15 +817,47 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
 }
 
 /* ---------- editor ---------- */
-export function Editor({ phone, title, body, draft, setDraft, attempted, issues, onSave, onDiscard, ctx, dirty }: {
-  phone: boolean; title: string; body: string; draft: string; setDraft: (v: string) => void; attempted: boolean; issues: Issue[]; onSave: () => void; onDiscard: () => void; ctx: MdCtx; dirty: boolean
+/** How long typing may run ahead of the page-level draft (validation, dirty flags) before it is pushed up. */
+const DRAFT_PUSH_MS = 250
+
+/**
+ * Raw Markdown editor. The text lives in local state so a keystroke re-renders only this component; it is pushed to the
+ * page (`setDraft`) after a short pause, and flushed before save/discard and on unmount. The split preview renders a
+ * deferred copy, and the line-number gutter is rebuilt only when the line count or error lines change.
+ */
+export function Editor({ phone, title, body, draft: draftProp, setDraft, attempted, issues, onSave, onDiscard, ctx, dirty: _dirtyProp }: {
+  phone: boolean; title: string; body: string; draft: string; setDraft: (v: string) => void; attempted: boolean; issues: Issue[]; onSave: (latest: string) => void; onDiscard: (latest: string) => void; ctx: MdCtx; dirty: boolean
 }) {
   const t = useT()
   const ta = useRef<HTMLTextAreaElement>(null)
   const gut = useRef<HTMLDivElement>(null)
   const [tab, setTab] = useState<'edit' | 'preview'>('edit')
-  const lineCount = draft.split('\n').length
+  const [draft, setLocal] = useState(draftProp)
+  const pushed = useRef(draftProp)
+  const latest = useRef(draftProp)
+  const setDraftRef = useRef(setDraft)
+  setDraftRef.current = setDraft
+  const timer = useRef<number | undefined>(undefined)
+  // Adopt an outside change of the page draft (anything other than our own push).
+  if (draftProp !== pushed.current) { pushed.current = draftProp; latest.current = draftProp; if (draft !== draftProp) setLocal(draftProp) }
+  const flush = useCallback(() => {
+    if (timer.current !== undefined) { window.clearTimeout(timer.current); timer.current = undefined }
+    if (latest.current !== pushed.current) { pushed.current = latest.current; setDraftRef.current(latest.current) }
+    return latest.current
+  }, [])
+  useEffect(() => () => { flush() }, [flush])
+  const change = (v: string) => {
+    latest.current = v
+    setLocal(v)
+    if (timer.current !== undefined) window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(flush, DRAFT_PUSH_MS)
+  }
+  const save = () => onSave(flush())
+  const dirty = draft !== body
+  const lineCount = useMemo(() => { let n = 1; for (let i = draft.indexOf('\n'); i !== -1; i = draft.indexOf('\n', i + 1)) n++; return n }, [draft])
   const errLines = useMemo(() => new Set(issues.map((i) => i.line)), [issues])
+  const gutter = useMemo(() => <div>{Array.from({ length: lineCount }, (_, i) => <span key={i} className={cx(errLines.has(i + 1) && 'is-err')}>{i + 1}</span>)}</div>, [lineCount, errLines])
+  const previewBody = useDeferredValue(draft)
   const jump = (line: number) => {
     const go = () => {
       const el = ta.current; if (!el) return
@@ -839,14 +871,15 @@ export function Editor({ phone, title, body, draft, setDraft, attempted, issues,
   useEffect(() => { ta.current?.focus() }, [])
   const ed = (
     <div className="docs-ed">
-      <div className="docs-gutter" ref={gut} aria-hidden><div>{Array.from({ length: lineCount }, (_, i) => <span key={i} className={cx(errLines.has(i + 1) && 'is-err')}>{i + 1}</span>)}</div></div>
+      <div className="docs-gutter" ref={gut} aria-hidden>{gutter}</div>
       <textarea ref={ta} className="docs-ta" value={draft} spellCheck={false} wrap="off" aria-label={t('docs.ed.label')} aria-invalid={issues.length > 0}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => change(e.target.value)}
+        onBlur={flush}
         onScroll={(e) => { const g = gut.current?.firstElementChild as HTMLElement | null; if (g) g.style.transform = `translateY(${-e.currentTarget.scrollTop}px)` }}
-        onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); onSave() } }} />
+        onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save() } }} />
     </div>
   )
-  const preview = <div className="docs-prev scroll-y" aria-label={t('docs.ed.preview')} role="region" tabIndex={0}><Markdown body={draft} ctx={ctx} /></div>
+  const preview = <div className="docs-prev scroll-y" aria-label={t('docs.ed.preview')} role="region" tabIndex={0}><Markdown body={previewBody} ctx={ctx} /></div>
   return (
     <div className="docs-editor">
       <div className="docs-edbar">
@@ -875,8 +908,8 @@ export function Editor({ phone, title, body, draft, setDraft, attempted, issues,
       )}
       <div className="docs-edact">
         <span className="faint docs-edstat" aria-live="polite">{attempted && issues.length === 0 ? t('docs.ed.valid') : dirty ? t('docs.ed.dirty') : t('docs.ed.clean')}</span>
-        <Button variant="ghost" onClick={onDiscard}>{t('docs.ed.discard')}</Button>
-        <Button variant="primary" onClick={onSave} disabled={!dirty && body === draft}>{t('docs.ed.save')} <Kbd>⌘S</Kbd></Button>
+        <Button variant="ghost" onClick={() => onDiscard(flush())}>{t('docs.ed.discard')}</Button>
+        <Button variant="primary" onClick={save} disabled={!dirty}>{t('docs.ed.save')} <Kbd>⌘S</Kbd></Button>
       </div>
     </div>
   )

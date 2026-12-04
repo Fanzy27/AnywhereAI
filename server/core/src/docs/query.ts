@@ -1,5 +1,6 @@
 /** Read-only document helpers. All SQL parameterised. Own work. */
 import { isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
+import { readRevisionBody, resolveRevisionRows } from './history.ts'
 import type { DocQ as Queryable } from './types.ts'
 import type { DocRow } from './types.ts'
 import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embeddings.ts'
@@ -17,15 +18,20 @@ export async function getDoc(q: Queryable, path: string, opts: { revision?: numb
     const r = await q.query<DocRow>('SELECT path, session, lang, revision, body, body_hash, created_at, updated_at, agent_access FROM documents WHERE path = $1', [path])
     return r.rows[0] ?? null
   }
-  const r = await q.query<DocRow>(
-    `SELECT dr.path, dr.session, dr.lang, dr.revision, dr.body, dr.body_hash, dr.created_at, dr.created_at AS updated_at,
+  const r = await q.query<DocRow & { body_kind?: string }>(
+    `SELECT dr.path, dr.session, dr.lang, dr.revision, dr.body, dr.body_hash, dr.body_kind, dr.created_at, dr.created_at AS updated_at,
             COALESCE(d.agent_access, CASE WHEN LOWER(dr.path) = 'sealed' OR LOWER(dr.path) LIKE 'sealed/%' THEN 'none' ELSE 'open' END) AS agent_access
        FROM document_revisions dr
        LEFT JOIN documents d ON d.path = dr.path
       WHERE dr.path = $1 AND dr.revision = $2 AND dr.change_type <> 'delete'`,
     [path, opts.revision],
   )
-  return r.rows[0] ?? null
+  const row = r.rows[0]
+  if (!row) return null
+  const { body_kind: kind, ...doc } = row
+  // Older revisions are stored as reverse deltas (migration 0073); rebuild and verify the full text.
+  if (kind === 'rdelta') doc.body = (await readRevisionBody(q, path, opts.revision))?.body ?? ''
+  return doc
 }
 
 export interface ListOpts { prefix?: string | undefined; lang?: 'zh' | 'en' | undefined; limit?: number | undefined; /** keyset cursor: the last path of the previous page */ after?: string | undefined; excludeSealed?: boolean | undefined }
@@ -51,10 +57,17 @@ export async function getRevisions(q: Queryable, path: string, o: { limit?: numb
   let cond = ''
   if (o.before !== undefined) { args.push(o.before); cond = ` AND revision < $${String(args.length)}` }
   args.push(limit + 1)
-  const r = await q.query<RevisionRow>(
-    `SELECT revision, session, lang, body_hash, prev_revision, change_type, changeset_id, created_at${o.includeBody ? ', body' : ''} FROM document_revisions WHERE path = $1${cond} ORDER BY revision DESC LIMIT $${String(args.length)}`, args)
+  const r = await q.query<RevisionRow & { body_kind?: string; delta_base?: string | null }>(
+    `SELECT revision, session, lang, body_hash, prev_revision, change_type, changeset_id, created_at${o.includeBody ? ', body, body_kind, delta_base' : ''} FROM document_revisions WHERE path = $1${cond} ORDER BY revision DESC LIMIT $${String(args.length)}`, args)
   const more = r.rows.length > limit
-  const revisions = more ? r.rows.slice(0, limit) : r.rows
+  let revisions: RevisionRow[] = more ? r.rows.slice(0, limit) : r.rows
+  if (o.includeBody) {
+    const full = await resolveRevisionRows(q, path, revisions as (RevisionRow & { body_kind?: string; delta_base?: string | null })[])
+    revisions = revisions.map((row) => {
+      const { body_kind: _k, delta_base: _b, ...rest } = row as RevisionRow & { body_kind?: string; delta_base?: string | null }
+      return { ...rest, body: full.get(Number(row.revision)) ?? '' }
+    })
+  }
   return { revisions, nextBefore: more ? (revisions[revisions.length - 1]?.revision ?? null) : null }
 }
 

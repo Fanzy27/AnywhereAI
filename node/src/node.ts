@@ -2194,6 +2194,77 @@ export class DeviceNode {
     return out
   }
 
+  /**
+   * Find one discovered session by engineRef. For Claude/Codex the single transcript is located and parsed directly;
+   * a full `discover()` re-reads every store (up to 5k files, more than the parse cache holds) just to find one entry.
+   * `engine` is the store implied by the requesting agent; other engines (ACP stores, sub-agent refs) use the full scan.
+   */
+  private discoverRef(engineRef: string, engine: 'claude' | 'codex' | undefined, match: (s: DiscoveredSession) => boolean = () => true): DiscoveredSession | undefined {
+    const d = this.o.discovery
+    if (d === undefined) return undefined
+    if (engine !== undefined && !engineRef.includes(':')) {
+      const roots = engine === 'claude' ? [d.claude] : [d.codex, d.codexDesktop]
+      for (const root of roots) {
+        if (!root) continue
+        const file = engine === 'claude' ? findClaudeTranscriptFile(root, engineRef) : findCodexRolloutFile(root, engineRef)
+        if (file === undefined) continue
+        const found = (engine === 'claude' ? scanClaudeSessions({ root, files: [file] }) : scanCodexSessions({ root, files: [file] }))
+          .find((s) => s.engineRef === engineRef)
+        if (found !== undefined) return match(found) ? found : undefined
+      }
+    }
+    return this.discover().find((s) => s.engineRef === engineRef && match(s))
+  }
+
+  /** engineRef → located transcript file for imported external sessions, so each sync pass skips the store walk. */
+  private importedFileCache = new Map<string, string>()
+
+  /**
+   * Discovery limited to already-imported Claude/Codex sessions: each transcript is located once (then cached) and
+   * re-parsed only when its (mtime, size, ino) changes. Returns undefined when some imported session lives in a store
+   * this cannot open directly (ACP stores, sub-agent refs), so the caller falls back to the full `discover()`.
+   */
+  private discoverImported(recs: Rec[]): DiscoveredSession[] | undefined {
+    const d = this.o.discovery
+    if (d === undefined) return []
+    const out: DiscoveredSession[] = []
+    const seen = new Set<string>()
+    const live = new Set<string>()
+    for (const r of recs) {
+      const ref = r.meta.engineRef
+      if (!ref) continue
+      const engine = this.discoveryEngineOf(r.meta.agentId, r.agent)
+      if (engine === undefined || ref.includes(':')) return undefined
+      if (seen.has(`${engine}\u0000${ref}`)) continue
+      seen.add(`${engine}\u0000${ref}`)
+      const roots = (engine === 'claude' ? [d.claude] : [d.codex, d.codexDesktop]).filter((x): x is string => Boolean(x))
+      for (const root of roots) {
+        const cacheKey = `${root}\u0000${ref}`
+        live.add(cacheKey)
+        let file = this.importedFileCache.get(cacheKey)
+        if (file !== undefined && !existsSync(file)) { this.importedFileCache.delete(cacheKey); file = undefined }
+        if (file === undefined) {
+          file = engine === 'claude' ? findClaudeTranscriptFile(root, ref) : findCodexRolloutFile(root, ref)
+          if (file === undefined) continue
+          this.importedFileCache.set(cacheKey, file)
+        }
+        const found = (engine === 'claude' ? scanClaudeSessions({ root, files: [file] }) : scanCodexSessions({ root, files: [file] }))
+          .find((x) => x.engineRef === ref)
+        if (found !== undefined) { out.push(found); break }
+      }
+    }
+    for (const k of this.importedFileCache.keys()) if (!live.has(k)) this.importedFileCache.delete(k)
+    return out
+  }
+
+  /** Native transcript store an agent's sessions live in, when it is one `discoverRef` can open directly. */
+  private discoveryEngineOf(agentId: string, agent?: AgentEntry): 'claude' | 'codex' | undefined {
+    const kind = agent?.adapter.kind
+    if (agentId === 'claude' || agentId === 'claude-acp' || kind === 'claude' || kind === 'acp:claude-acp') return 'claude'
+    if (agentId === 'codex' || agentId === 'codex-acp' || kind === 'codex' || kind === 'acp:codex-acp') return 'codex'
+    return undefined
+  }
+
   private resolveDiscoveredAgentIds(engine: string): string[] {
     const ids: string[] = []
     for (const a of this.o.agents) {
@@ -2340,7 +2411,7 @@ export class DeviceNode {
           }
         }
       }
-      const scanned = this.discover({ maxFiles: 500, maxPerAgent: 200 })
+      const scanned = this.discoverImported([...activeRecByRef.values()]) ?? this.discover({ maxFiles: 500, maxPerAgent: 200 })
       for (const s of scanned) {
         for (const aid of this.resolveDiscoveredAgentIds(s.engine)) {
           if (!activeRecByRef.has(`${aid}\u0000${s.engineRef}`)) continue
@@ -2584,7 +2655,7 @@ export class DeviceNode {
     if (!agent) return undefined
     const cached = this.discoveredMetaCache.get(id)
     const diskHit = !cached && !this.o.remoteDiscovery
-      ? this.discover().find((s) => s.engineRef === engineRef && (
+      ? this.discoverRef(engineRef, this.discoveryEngineOf(agentId, agent), (s) => (
           s.engine === agentId
           || agent.adapter.kind === s.engine
           || agent.adapter.kind === `acp:${s.engine}`
@@ -2833,7 +2904,7 @@ export class DeviceNode {
     if (r.meta.titleSource !== 'default' && r.meta.titleSource !== 'auto') return
     const ref = r.meta.engineRef
     if (ref === undefined) return
-    const found = this.discover().find((x) => x.engineRef === ref && x.title.trim() !== '' && !/^new session$/i.test(x.title.trim()))
+    const found = this.discoverRef(ref, this.discoveryEngineOf(r.agent.id, r.agent), (x) => x.title.trim() !== '' && !/^new session$/i.test(x.title.trim()))
     if (found === undefined) return
     r.meta.title = found.title.slice(0, 500)
     r.meta.titleSource = 'engine'
@@ -3751,7 +3822,7 @@ export class DeviceNode {
       // Resuming/attaching a CLI session the device discovered: reuse the engine's real name instead of a placeholder.
       if (existing === undefined && p.engineRef !== undefined && (meta.titleSource === 'default' || meta.titleSource === 'auto')) {
         const cachedTitle = this.discoveredMetaCache.get(`dev:${p.agentId}:${p.engineRef}`)?.title?.trim()
-        const knownTitle = cachedTitle || this.discover().find((x) => x.engineRef === p.engineRef)?.title?.trim()
+        const knownTitle = cachedTitle || this.discoverRef(p.engineRef, this.discoveryEngineOf(p.agentId, agent))?.title?.trim()
         if (knownTitle) { meta.title = knownTitle.slice(0, 500); meta.titleSource = 'engine' }
       }
       const r = existing ?? this.newRec(meta, agent)
@@ -4163,7 +4234,14 @@ export class DeviceNode {
   private resolveTarget(id: string): { meta: SessionMeta; agent: AgentEntry; rec: Rec | undefined; recent: Array<{ role: 'user' | 'agent'; text: string; at?: number | undefined }> } {
     const r = this.recs.get(id)
     if (r !== undefined) return { meta: r.meta, agent: r.agent, rec: r, recent: [] }
-    const found = this.discover().find((s) => this.metaOfDiscovered(s).id === id)
+    let found: DiscoveredSession | undefined
+    const second = id.startsWith('dev:') ? id.indexOf(':', 4) : -1
+    if (second > 4) {
+      const agentId = id.slice(4, second)
+      found = this.discoverRef(id.slice(second + 1), this.discoveryEngineOf(agentId, this.o.agents.find((a) => a.id === agentId)), (s) => this.metaOfDiscovered(s).id === id)
+    } else {
+      found = this.discover().find((s) => this.metaOfDiscovered(s).id === id)
+    }
     if (found !== undefined) {
       const meta = this.metaOfDiscovered(found)
       return { meta, agent: this.agent(meta.agentId), rec: undefined, recent: found.recent }

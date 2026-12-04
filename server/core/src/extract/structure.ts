@@ -250,10 +250,39 @@ const extractGuidePurpose = (dir: string, guides: Record<string, string>, module
   return DIR_DEFAULTS[dir]?.purpose ?? (mountedLabel ? `自定义目录（${mountedLabel}）` : '自定义文档目录')
 }
 
+/**
+ * Cheap library version: changes whenever a document revision lands (document_changes seq), a document is
+ * inserted/deleted outside the revision log (count), or visibility/updated_at moves (agent-visible count, max updated_at).
+ * One pass over `documents`, about 1 ms per few thousand rows.
+ */
+export async function structureVersionKey(q: DocQ): Promise<string> {
+  const r = (await q.query<{ s: string | null; u: string | null; n: string }>(
+    `SELECT (SELECT max(seq) FROM document_changes)::text AS s, max(updated_at)::text AS u, count(*)::text AS n,
+            count(*) FILTER (WHERE agent_access <> 'none')::text AS v FROM documents`)).rows[0] as { s: string | null; u: string | null; n: string; v?: string } | undefined
+  return `${r?.s ?? '0'}:${r?.u ?? '0'}:${r?.n ?? '0'}:${r?.v ?? '0'}`
+}
+
+/** Per-connection memo: loadStructure reads up to 2,000 × 4 KB heads and regex-parses each; callers run it on every
+ * Chief turn, window handoff, atlas refresh and several tools while the library rarely changes in between. */
+const structureMemo = new WeakMap<object, Map<string, { key: string; value: Promise<DocStructure> }>>()
+
 /** Load the bounded structure index. `limit` caps the number of documents scanned (newest first). */
 export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideChars?: number } = {}): Promise<DocStructure> {
   const limit = Math.min(Math.max(opts.limit ?? 400, 1), 2_000)
   const maxGuideChars = opts.maxGuideChars ?? 1_200
+  const key = await structureVersionKey(q)
+  let byOpts = structureMemo.get(q)
+  if (byOpts === undefined) { byOpts = new Map(); structureMemo.set(q, byOpts) }
+  const optsKey = `${String(limit)}:${String(maxGuideChars)}`
+  const hit = byOpts.get(optsKey)
+  if (hit !== undefined && hit.key === key) return structuredClone(await hit.value)
+  const value = buildStructure(q, limit, maxGuideChars)
+  byOpts.set(optsKey, { key, value })
+  value.catch(() => { if (byOpts.get(optsKey)?.value === value) byOpts.delete(optsKey) })
+  return structuredClone(await value)
+}
+
+async function buildStructure(q: DocQ, limit: number, maxGuideChars: number): Promise<DocStructure> {
   const rows = (await q.query<{ path: string; revision: number; updated_at: number; head: string }>(
     `SELECT path, revision, updated_at, left(body, 4000) AS head FROM documents WHERE ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC, path LIMIT $1`, [limit])).rows
 

@@ -35,7 +35,9 @@ after(async () => {
 })
 
 test('todo candidate push tiering: urgent todo = L1 bypassQuiet, normal todo = L2 quiet-respecting, doc_patch = silent L3', async () => {
-  const now = Date.parse('2026-12-03T06:00:00.000Z')
+  // Local noon: `isUrgentTodoCandidate` compares `due` with the host's local date, so a fixed UTC instant
+  // fails on machines west of UTC (06:00Z is still Dec 2 in US time zones).
+  const now = new Date(2026, 11, 3, 12, 0, 0).getTime()
 
   assert.equal(classifyQuietCategory({ kind: 'todo_candidate_urgent' }), 'urgent')
   assert.equal(classifyQuietCategory({ kind: 'todo_candidate' }), 'proactive')

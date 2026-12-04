@@ -27,4 +27,6 @@ export interface ScanOptions {
   maxFiles?: number
   /** Whether to include subagent/sidechain transcripts in the result (default true). */
   includeSubagents?: boolean
+  /** Parse exactly these transcript files (already located) instead of walking the store. */
+  files?: string[]
 }

@@ -126,10 +126,35 @@ export function snapshot<T>(key: string, persistKey?: string): { value: T; at: n
   return { value: e.value as T, at: e.at }
 }
 
+/** Structural equality for JSON-like data (plain objects, arrays, primitives). Exits on the first difference. */
+export function sameJsonValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || depth > 32) return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!sameJsonValue(a[i], b[i], depth + 1)) return false
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const pa = Object.getPrototypeOf(a), pb = Object.getPrototypeOf(b)
+  if ((pa !== Object.prototype && pa !== null) || (pb !== Object.prototype && pb !== null)) return false
+  const ka = Object.keys(a as object), kb = Object.keys(b as object)
+  if (ka.length !== kb.length) return false
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false
+    if (!sameJsonValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1)) return false
+  }
+  return true
+}
+
 /** Store `value` for `key`. Pass `true` (uses `key`) or a stable `persistKey` string to coalesce localStorage writes across reloads. */
 export function put<T>(key: string, value: T, persist: boolean | string = false) {
   const at = Date.now()
-  mem.set(key, { value, at })
+  // A refetch that returns the same data keeps the previous reference, so memoized consumers (and the store context
+  // value built from it) do not re-render for a poll that changed nothing.
+  const prev = mem.get(key)
+  const stable = prev !== undefined && prev.value !== value && sameJsonValue(prev.value, value) ? prev.value as T : value
+  mem.set(key, { value: stable, at })
   notifyKey(key)
   if (!persist) return
   const storageKey = typeof persist === 'string' ? persist : key
@@ -239,10 +264,14 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
         inFlight.set(key, pending)
         void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key) }).catch(() => {})
       }
-      const value = await pending
+      const fetched = await pending
       if (mine !== seq.current) return
       const updated = snapshot<T>(key, storageKey)
-      setState({ key, data: value, at: updated?.at ?? Date.now(), error: null, refreshing: false })
+      // `put` may have kept the previous (structurally equal) reference; prefer it so `data` identity stays stable.
+      const value = updated && sameJsonValue(updated.value, fetched) ? updated.value : fetched
+      setState((s) => (s.key === key && s.data === value && !s.error && !s.refreshing && s.at === (updated?.at ?? s.at)
+        ? s
+        : { key, data: value, at: updated?.at ?? Date.now(), error: null, refreshing: false }))
     } catch (error) {
       if (mine !== seq.current) return
       setState((s) => ({ ...s, error, refreshing: false }))
@@ -254,11 +283,17 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
     const off = subscribeKey(key, () => {
       const hit = snapshot<T>(key, storageKey)
       if (!hit) return
-      setState((s) => (s.key !== key || hit.at >= s.at ? { key, data: hit.value, at: hit.at, error: null, refreshing: false } : s))
+      setState((s) => {
+        if (s.key === key && hit.at < s.at) return s
+        // Every `put` notifies every instance; when the data reference is unchanged (structurally equal refetch) only
+        // re-render if this instance would otherwise flip from stale to fresh or clear an error/refreshing flag.
+        if (s.key === key && s.data === hit.value && !s.error && !s.refreshing && Date.now() - s.at <= ttl) return s
+        return { key, data: hit.value, at: hit.at, error: null, refreshing: false }
+      })
     })
     void run()
     return () => { off(); seq.current++ }
-  }, [enabled, key, storageKey, run])
+  }, [enabled, key, storageKey, run, ttl])
 
   const refresh = useCallback((opts?: { coalesceMs?: number }) => run(true, opts?.coalesceMs ?? 0), [run])
   const age = Date.now() - current.at
@@ -269,8 +304,11 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
 
 /** Run work when the browser is idle (chunk prefetch, warm-up). Falls back to a timeout in old WebViews. */
 export function onIdle(fn: () => void, timeout = 1500): () => void {
-  const ric = (window as any).requestIdleCallback as undefined | ((cb: () => void, o?: { timeout: number }) => number)
-  if (ric) { const id = ric(fn, { timeout }); return () => (window as any).cancelIdleCallback?.(id) }
-  const t = window.setTimeout(fn, Math.min(timeout, 300))
-  return () => window.clearTimeout(t)
+  // globalThis, not window: callers such as the docSync library flush also run where `window` is a partial stand-in
+  // (Node integration harnesses, workers). In a browser both are the same functions.
+  const g = globalThis as any
+  const ric = g.requestIdleCallback as undefined | ((cb: () => void, o?: { timeout: number }) => number)
+  if (typeof ric === 'function') { const id = ric(fn, { timeout }); return () => g.cancelIdleCallback?.(id) }
+  const t = setTimeout(fn, Math.min(timeout, 300))
+  return () => clearTimeout(t)
 }

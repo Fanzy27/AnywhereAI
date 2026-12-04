@@ -291,7 +291,41 @@ function loadPersistedMap(): Map<string, PersistedSessionRecord> {
   return persistedCache
 }
 
+/**
+ * Persisting re-serializes every session's record (up to the LRU cap) into one localStorage value, and callers fire on
+ * every filter keystroke, directory load and browser-tab update. Coalesce into one write per quiet 500 ms; the
+ * in-memory `persistedCache` stays authoritative for reads in the meantime, and page hide flushes synchronously.
+ */
+const PERSIST_DEBOUNCE_MS = 500
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let pendingPersistMap: Map<string, PersistedSessionRecord> | null = null
+let persistFlushBound = false
+
 function flushPersistedMap(map: Map<string, PersistedSessionRecord>): void {
+  pendingPersistMap = map
+  if (!persistFlushBound && typeof window !== 'undefined') {
+    persistFlushBound = true
+    window.addEventListener?.('pagehide', flushInspectorFilesPersistence)
+    window.addEventListener?.('beforeunload', flushInspectorFilesPersistence)
+    if (typeof document !== 'undefined') {
+      document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') flushInspectorFilesPersistence() })
+    }
+  }
+  if (persistTimer === null) {
+    persistTimer = setTimeout(flushInspectorFilesPersistence, PERSIST_DEBOUNCE_MS)
+    ;(persistTimer as unknown as { unref?: () => void }).unref?.()
+  }
+}
+
+/** Write any pending inspector file/UI metadata to localStorage now (page hide, tests). */
+export function flushInspectorFilesPersistence(): void {
+  if (persistTimer !== null) { clearTimeout(persistTimer); persistTimer = null }
+  const map = pendingPersistMap
+  pendingPersistMap = null
+  if (map) writePersistedMap(map)
+}
+
+function writePersistedMap(map: Map<string, PersistedSessionRecord>): void {
   const storage = getStorage()
   if (!storage) return
   try {
@@ -675,5 +709,7 @@ export function clearAllSessionFiles(): void {
   pinnedCounts.clear()
   persistKeyByCacheKey.clear()
   persistedCache = null
+  if (persistTimer !== null) { clearTimeout(persistTimer); persistTimer = null }
+  pendingPersistMap = null
   try { getStorage()?.removeItem(INSPECTOR_FILES_STORAGE_KEY) } catch { /* ignore */ }
 }

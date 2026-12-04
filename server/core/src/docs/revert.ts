@@ -1,4 +1,5 @@
 /** Undo a changeset: restore every document to its prev_body in one transaction and record a new `revert` changeset. Own work. */
+import { readChangesetDocs } from './history.ts'
 import { MEMORY_PATH, VAULT_ATLAS_END, VAULT_ATLAS_START, isHtmlDocPath, stripHtmlToText } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import { newId, sha256hex } from '../util/ids.ts'
@@ -44,7 +45,7 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
     const cs = (await c.query<CsRow>('SELECT id, reverted_at FROM changesets WHERE id = $1 FOR UPDATE', [changesetId])).rows[0]
     if (!cs) return { ok: false, code: 'E_NOT_FOUND', message: 'changeset not found' }
     if (cs.reverted_at !== null) return { ok: false, code: 'E_ALREADY_REVERTED', message: 'changeset was already reverted' }
-    const docs = (await c.query<CsDoc>('SELECT path, prev_body, next_body FROM changeset_docs WHERE changeset_id = $1 ORDER BY path', [changesetId])).rows
+    const docs: CsDoc[] = await readChangesetDocs(c, changesetId)
     const paths = docs.map((d) => d.path)
     await lockPaths(c, paths)
     const { cur, lastRev } = await currentOf(c, paths)

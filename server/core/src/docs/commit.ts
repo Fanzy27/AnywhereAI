@@ -74,6 +74,30 @@ export async function currentOf(c: Tx, paths: string[]): Promise<{ cur: Map<stri
   return { cur, lastRev }
 }
 
+/**
+ * Undo data for a changeset (migration 0073): instead of copying the before/after text, reference the revisions that
+ * hold it. The "after" revision was inserted just before with this changeset's text. The "before" text is referenced
+ * only when the revision row really holds it (hash match); otherwise it is stored as text, exactly as before 0073.
+ */
+async function insertChangesetRefs(c: Tx, csId: string, rows: { path: string; prevBody: string | null; prevRev: number | null; nextRev: number | null }[]): Promise<void> {
+  if (rows.length === 0) return
+  await c.query(
+    `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body, prev_rev, next_rev, packed)
+     SELECT $1, t.path, CASE WHEN pr.revision IS NULL THEN t.prev_body END, NULL, pr.revision, t.next_rev, true
+       FROM unnest($2::text[], $3::text[], $4::bigint[], $5::text[], $6::bigint[]) AS t(path, prev_body, prev_rev, prev_hash, next_rev)
+       LEFT JOIN document_revisions pr
+              ON t.prev_body IS NOT NULL AND pr.path = t.path AND pr.revision = t.prev_rev AND pr.body_hash = t.prev_hash`,
+    [
+      csId,
+      rows.map((r) => r.path),
+      rows.map((r) => r.prevBody),
+      rows.map((r) => r.prevRev),
+      rows.map((r) => (r.prevBody === null ? null : sha256hex(r.prevBody))),
+      rows.map((r) => r.nextRev),
+    ],
+  )
+}
+
 export const MAX_LARGE_BATCH = 5_000
 
 const LargeCommitInputSchema = z.object({
@@ -290,7 +314,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       await c.query(
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now])
-      await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)', [csId, w.path, before?.body ?? null, w.body])
+      await insertChangesetRefs(c, csId, [{ path: w.path, prevBody: before?.body ?? null, prevRev: before?.revision ?? null, nextRev: rev }])
       revisions.push({ path: w.path, revision: rev, change: before ? 'update' : 'create' })
     } else if (changed.length > 1) {
       interface PreparedWrite {
@@ -383,17 +407,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
             slice.map((r) => r.change),
           ],
         )
-        await c.query(
-          `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
-           SELECT $1, t.path, t.prev_body, t.next_body
-             FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, prev_body, next_body)`,
-          [
-            csId,
-            slice.map((r) => r.path),
-            slice.map((r) => r.prevBody),
-            slice.map((r) => r.body),
-          ],
-        )
+        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prevBody === null ? null : r.prev, nextRev: r.rev })))
       }
     }
     if (input.deletes.length === 1) {
@@ -404,7 +418,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
       await c.query(
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,'',$5,$6,'delete',$7,$8)`,
         [d.path, input.session, before.lang, rev, sha256hex(''), before.revision, csId, now])
-      await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,NULL)', [csId, d.path, before.body])
+      await insertChangesetRefs(c, csId, [{ path: d.path, prevBody: before.body, prevRev: before.revision, nextRev: null }])
       revisions.push({ path: d.path, revision: rev, change: 'delete' })
     } else if (input.deletes.length > 1) {
       const emptyHash = sha256hex('')
@@ -432,12 +446,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
             slice.map((r) => r.prev),
           ],
         )
-        await c.query(
-          `INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body)
-           SELECT $1, t.path, t.prev_body, NULL
-             FROM unnest($2::text[], $3::text[]) AS t(path, prev_body)`,
-          [csId, slice.map((r) => r.path), slice.map((r) => r.prevBody)],
-        )
+        await insertChangesetRefs(c, csId, slice.map((r) => ({ path: r.path, prevBody: r.prevBody, prevRev: r.prev, nextRev: null })))
       }
     }
     written = revisions

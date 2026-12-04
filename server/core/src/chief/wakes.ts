@@ -701,6 +701,18 @@ export class ChiefWakes {
     })
   }
 
+  /** Cheap index-only probe: is any wake due (pending and available, or a delivered lease that expired)? Lets the
+   * dispatcher skip resolving targets and running `claim()` on idle ticks. */
+  async hasDue(): Promise<boolean> {
+    const now = this.now()
+    const r = await this.db.query<{ n: number }>(
+      `SELECT 1 AS n FROM chief_wakes WHERE status='pending' AND available_at <= $1
+       UNION ALL
+       SELECT 1 AS n FROM chief_wakes WHERE status='delivered' AND lease_until IS NOT NULL AND lease_until < $1
+       LIMIT 1`, [now])
+    return r.rows.length > 0
+  }
+
   /** Atomically claim the next due pending wake, flushing post-quiet queued items, skipping stale items, and respecting quiet hours or active user chat. */
   async claim(opts: WakeClaimOptions = {}): Promise<WakeRow | undefined> {
     const settings = this.settings ? await this.settings.get() : undefined

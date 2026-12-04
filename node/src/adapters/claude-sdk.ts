@@ -1048,7 +1048,10 @@ export class ClaudeSdkSession implements AdapterSession {
           if (prevBuf.length < 65_536) {
             const nextBuf = prevBuf + body.delta
             this.streamedToolInput.set(body.callId, nextBuf)
-            const trimmed = nextBuf.trim()
+            // Only attempt a parse when the delta can complete an object: checking the tail first avoids
+            // trimming the whole growing buffer on every delta (O(n²) for large tool inputs).
+            const tail = body.delta.trimEnd()
+            const trimmed = tail === '' || tail.endsWith('}') ? nextBuf.trim() : ''
             if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
               const desc = extractToolCallDescription(trimmed)
               if (desc) {

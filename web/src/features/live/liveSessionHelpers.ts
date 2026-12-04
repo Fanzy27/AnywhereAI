@@ -2,7 +2,7 @@
  * Pure session visibility, cache-patching, and cross-session answer key helpers for `useLive.ts`.
  * Zero React dependencies so unit tests exercise the exact runtime functions directly.
  */
-import { put, snapshot } from '../../lib/cache'
+import { put, sameJsonValue, snapshot } from '../../lib/cache'
 import { visibleSession } from '../../lib/api/mappers'
 import type { SessionMeta } from '../../lib/api/protocol'
 
@@ -61,6 +61,8 @@ export function patchCachedSessionMeta(hk: string, meta: SessionMeta, persistKey
   }
   if (merged.workingMode === undefined) delete merged.workingMode
   if (merged.backgroundTasks === undefined) delete merged.backgroundTasks
+  // Several live hooks apply the same SSE frame; once the cache already holds it, skip the copy and the notify fan-out.
+  if (sameJsonValue(prev, merged)) return true
   const next = cur.value.slice()
   next[idx] = merged
   put(key, next, persistTarget)

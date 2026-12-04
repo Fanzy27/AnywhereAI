@@ -677,6 +677,9 @@ test('IMAP deep: strict read-only audit (TCP + TLS), literal LIST, unsorted UID 
   }
 
   const handleImapSocket = (sock: net.Socket | tls.TLSSocket) => {
+    // The abort/drop cases reset the connection from the client side; without a listener the mock server's
+    // ECONNRESET surfaces as an uncaught exception and fails the test intermittently.
+    sock.on('error', () => {})
     sock.write('* OK Mock IMAP4rev1 QA Server Ready\r\n')
     let buf = ''
     sock.on('data', (chunk) => {

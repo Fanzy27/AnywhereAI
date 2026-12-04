@@ -17,6 +17,8 @@ import type { Tokenizer } from '../docs/tokenize.ts'
 import { scrubText } from '../digest/scrub.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
+import { structureVersionKey } from '../extract/structure.ts'
+import type { DocQ } from '../docs/types.ts'
 
 export const GLOBAL_SEARCH_TYPES = ['doc', 'session', 'task', 'todo', 'event', 'source', 'project'] as const
 export type GlobalSearchType = (typeof GLOBAL_SEARCH_TYPES)[number]
@@ -133,7 +135,55 @@ export interface GlobalSearchDeps {
   embedder?: EmbeddingClient | undefined
 }
 
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+/** `simple`-config prefix tsquery (`a:* & b:*`) for a search box query; undefined when FTS can't represent it. */
+function digestPrefixQuery(q: string, tokenize: Tokenizer | undefined): string | undefined {
+  const hasCjk = CJK_RE.test(q)
+  if (hasCjk && tokenize === undefined) return undefined
+  const text = hasCjk && tokenize !== undefined ? tokenize(q) : q
+  const words = [...new Set((text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter((w) => w.length > 0))].slice(0, 8)
+  if (words.length === 0) return undefined
+  return words.map((w) => `${w}:*`).join(' & ')
+}
+
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
+
+/**
+ * Parsed todo / event items of every candidate document, cached per library version. Cmd+K searches on each
+ * keystroke; previously every keystroke ran `body ILIKE '%q%'` over the whole library and re-parsed up to 100 bodies.
+ * Now a keystroke costs one index-only version query plus an in-memory filter; bodies are re-read and re-parsed only
+ * for documents whose revision changed. Results are identical (the item-level substring match was always the final
+ * filter), minus the old 100/60-document cap on body matches.
+ */
+type ParsedDoc<T> = { path: string; revision: number; items: T[] }
+interface ItemCache<T> { key: string; docs: Promise<ParsedDoc<T>[]>; byPath: Map<string, ParsedDoc<T>> }
+const itemCaches = new WeakMap<object, Map<string, ItemCache<unknown>>>()
+async function cachedDocItems<T>(db: DocQ, kind: string, candidateSql: string, parse: (path: string, body: string) => T[]): Promise<ParsedDoc<T>[]> {
+  const key = await structureVersionKey(db)
+  let byKind = itemCaches.get(db)
+  if (byKind === undefined) { byKind = new Map(); itemCaches.set(db, byKind) }
+  const prev = byKind.get(kind) as ItemCache<T> | undefined
+  if (prev !== undefined && prev.key === key) return prev.docs
+  const byPath = prev?.byPath ?? new Map<string, ParsedDoc<T>>()
+  const docs = (async () => {
+    const heads = (await db.query<{ path: string; revision: number }>(
+      `SELECT path, revision FROM documents
+        WHERE LOWER(path) NOT LIKE 'sealed/%' AND LOWER(path) <> 'sealed' AND agent_access <> 'none' AND (${candidateSql})
+        ORDER BY updated_at DESC, path COLLATE "C"`)).rows
+    const stale = heads.filter((h) => byPath.get(h.path)?.revision !== Number(h.revision)).map((h) => h.path)
+    if (stale.length > 0) {
+      const bodies = (await db.query<{ path: string; revision: number; body: string }>(
+        `SELECT path, revision, body FROM documents WHERE path = ANY($1::text[])`, [stale])).rows
+      for (const b of bodies) byPath.set(b.path, { path: b.path, revision: Number(b.revision), items: parse(b.path, b.body) })
+    }
+    const live = new Set(heads.map((h) => h.path))
+    for (const p of [...byPath.keys()]) if (!live.has(p)) byPath.delete(p)
+    return heads.map((h) => byPath.get(h.path)).filter((d): d is ParsedDoc<T> => d !== undefined)
+  })()
+  byKind.set(kind, { key, docs, byPath } as ItemCache<unknown>)
+  docs.catch(() => { if (byKind.get(kind)?.docs === docs) byKind.delete(kind) })
+  return docs
+}
 
 function parseRequestedTypes(raw: string | undefined): Set<GlobalSearchType> {
   if (raw === undefined || raw.trim() === '') return new Set(GLOBAL_SEARCH_TYPES)
@@ -270,6 +320,16 @@ export async function runGlobalSearch(
     const agentSql = excludedAgents.length > 0 ? `AND NOT (s.agent_id = ANY($3::text[]))` : ''
     const args: unknown[] = excludedAgents.length > 0 ? [pat, q, excludedAgents, limit] : [pat, q, limit]
     const limitParam = `$${String(args.length)}`
+    // Full digest replies (up to 16k chars per turn, every turn of every session) are matched through the existing
+    // `fts` GIN index with prefix terms instead of `reply_text ILIKE '%q%'`, which scanned every reply on each keystroke.
+    // Short summaries keep substring matching. CJK without a tokenizer keeps the ILIKE path.
+    const replyTsq = digestPrefixQuery(q, deps.tokenize)
+    let replyMatch = (a: string): string => `COALESCE(${a}.reply_text, '') ILIKE $1 ESCAPE '\\'`
+    if (replyTsq !== undefined) {
+      args.push(replyTsq)
+      const tsqParam = `$${String(args.length)}`
+      replyMatch = (a: string): string => `${a}.fts @@ to_tsquery('simple', ${tsqParam})`
+    }
 
     const rows = (
       await deps.hub.db.query<{
@@ -294,7 +354,7 @@ export async function runGlobalSearch(
                      AND (
                        COALESCE(e.query_summary, '') ILIKE $1 ESCAPE '\\'
                        OR COALESCE(e.reply_summary, '') ILIKE $1 ESCAPE '\\'
-                       OR COALESCE(e.reply_text, '') ILIKE $1 ESCAPE '\\'
+                       OR ${replyMatch('e')}
                      )
                    ORDER BY e.turn DESC
                    LIMIT 1
@@ -317,7 +377,7 @@ export async function runGlobalSearch(
                      AND (
                        COALESCE(e2.query_summary, '') ILIKE $1 ESCAPE '\\'
                        OR COALESCE(e2.reply_summary, '') ILIKE $1 ESCAPE '\\'
-                       OR COALESCE(e2.reply_text, '') ILIKE $1 ESCAPE '\\'
+                       OR ${replyMatch('e2')}
                      )
                 )
               ))
@@ -431,24 +491,14 @@ export async function runGlobalSearch(
     if (!types.has('todo')) return []
     const todos: GlobalSearchTodoHit[] = []
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
-    const todoDocs = (
-      await deps.hub.db.query<{ path: string; body: string }>(
-        `SELECT path, body
-           FROM documents
-          WHERE LOWER(path) NOT LIKE 'sealed/%'
-            AND LOWER(path) <> 'sealed'
-            AND agent_access <> 'none'
-            AND (body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%')
-            AND (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\')
-          ORDER BY updated_at DESC, path COLLATE "C"
-          LIMIT 100`,
-        [pat],
-      )
-    ).rows
+    const todoDocs = await cachedDocItems(deps.hub.db, 'todo',
+      `body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%'`,
+      (path, body) => {
+        const defaultProject = path.startsWith('projects/') ? path.split('/')[1] : undefined
+        return parseTodos(path, body, defaultProject ? { defaultProject } : {})
+      })
     for (const doc of todoDocs) {
-      const defaultProject = doc.path.startsWith('projects/') ? doc.path.split('/')[1] : undefined
-      const parsed = parseTodos(doc.path, doc.body, defaultProject ? { defaultProject } : {})
-      for (const item of parsed) {
+      for (const item of doc.items) {
         const match =
           item.text.toLowerCase().includes(ql) ||
           (item.project?.toLowerCase().includes(ql) ?? false) ||
@@ -476,23 +526,11 @@ export async function runGlobalSearch(
     if (!types.has('event')) return []
     const events: GlobalSearchEventHit[] = []
     // Always exclude sealed/ and agent_access='none' documents regardless of includeSealed
-    const eventDocs = (
-      await deps.hub.db.query<{ path: string; body: string }>(
-        `SELECT path, body
-           FROM documents
-          WHERE LOWER(path) NOT LIKE 'sealed/%'
-            AND LOWER(path) <> 'sealed'
-            AND agent_access <> 'none'
-            AND (path LIKE 'calendar/%' OR body LIKE '%<!-- event:%')
-            AND (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\')
-          ORDER BY updated_at DESC, path COLLATE "C"
-          LIMIT 60`,
-        [pat],
-      )
-    ).rows
+    const eventDocs = await cachedDocItems(deps.hub.db, 'event',
+      `path LIKE 'calendar/%' OR body LIKE '%<!-- event:%'`,
+      (path, body) => parseEvents(path, body))
     for (const doc of eventDocs) {
-      const parsed = parseEvents(doc.path, doc.body)
-      for (const ev of parsed) {
+      for (const ev of doc.items) {
         const match =
           ev.title.toLowerCase().includes(ql) ||
           (ev.location?.toLowerCase().includes(ql) ?? false) ||

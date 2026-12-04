@@ -353,10 +353,17 @@ export class SourcesService {
         throw new ProtocolError('E_FORBIDDEN', 'source is paused')
       }
       const now = Date.now()
-      for (const subject of a.subjects) {
+      // One upsert for the whole catalog; unchanged subjects are not rewritten (bridges republish every poll).
+      // A later duplicate id in the batch wins, as the old per-row loop did.
+      const latest = new Map(a.subjects.map((subject) => [subject.id, subject]))
+      if (latest.size > 0) {
+        const subjects = [...latest.values()]
         await c.query(
-          'INSERT INTO source_subject_catalog(source_id,subject_id,kind,label,discovered_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(source_id,subject_id) DO UPDATE SET kind=EXCLUDED.kind,label=EXCLUDED.label',
-          [id, subject.id, subject.kind, subject.label, now],
+          `INSERT INTO source_subject_catalog(source_id,subject_id,kind,label,discovered_at)
+           SELECT $1, x.subject_id, x.kind, x.label, $5 FROM unnest($2::text[], $3::text[], $4::text[]) AS x(subject_id, kind, label)
+           ON CONFLICT(source_id,subject_id) DO UPDATE SET kind=EXCLUDED.kind,label=EXCLUDED.label
+            WHERE (source_subject_catalog.kind, source_subject_catalog.label) IS DISTINCT FROM (EXCLUDED.kind, EXCLUDED.label)`,
+          [id, subjects.map((x) => x.id), subjects.map((x) => x.kind), subjects.map((x) => x.label), now],
         )
       }
       const count = (
@@ -443,78 +450,78 @@ export class SourcesService {
       let accepted = 0
       let duplicates = 0
       let last = 0
+      // Set-based ingest (one statement per table instead of 2-3 round trips per event); batch order is kept so
+      // source_events ids still follow the bridge's order. Duplicate and conflict semantics match the per-row version.
+      type Kept = { e: (typeof a.events)[number]; h: string; at: number }
+      const kept: Kept[] = []
       for (const e of a.events) {
-        if (
-          monitoring.mode === 'selected' &&
-          active.get(e.subject!.id) !== e.subject!.kind
-        ) {
+        if (monitoring.mode === 'selected' && active.get(e.subject!.id) !== e.subject!.kind) {
           filtered++
           continue
         }
-        const { subject, ...payload } = e
-        const canonical = JSON.stringify(payload)
-        const h = hash(canonical)
-        const receipt = await c.query(
-          'INSERT INTO source_event_receipts(source_id,external_id,payload_hash,subject_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
-          [id, e.externalId, h, subject?.id ?? null],
-        )
-        if (!receipt.rowCount) {
-          const stored = (
-            await c.query<{ payload_hash: string; subject_id: string | null }>(
-              'SELECT payload_hash,subject_id FROM source_event_receipts WHERE source_id=$1 AND external_id=$2',
-              [id, e.externalId],
-            )
-          ).rows[0]
-          if (
-            stored?.payload_hash !== h ||
-            (stored?.subject_id && stored.subject_id !== subject?.id)
-          ) {
-            throw new ProtocolError(
-              'E_CONFLICT',
-              'external event id has different content',
-              { externalId: e.externalId },
-            )
-          }
-          duplicates++
-          last = Math.max(last, Date.parse(e.occurredAt))
-          continue
+        const { subject: _subject, ...payload } = e
+        kept.push({ e, h: hash(JSON.stringify(payload)), at: Date.parse(e.occurredAt) })
+      }
+      if (kept.length > 0) {
+        const claimedRows = (await c.query<{ external_id: string }>(
+          `INSERT INTO source_event_receipts(source_id,external_id,payload_hash,subject_id)
+           SELECT $1, x.external_id, x.payload_hash, x.subject_id
+             FROM unnest($2::text[], $3::text[], $4::text[]) WITH ORDINALITY AS x(external_id, payload_hash, subject_id, ord)
+            ORDER BY x.ord
+           ON CONFLICT DO NOTHING RETURNING external_id`,
+          [id, kept.map((k) => k.e.externalId), kept.map((k) => k.h), kept.map((k) => k.e.subject?.id ?? null)],
+        )).rows
+        const claimable = new Set(claimedRows.map((r) => r.external_id))
+        const fresh: Kept[] = []
+        const repeat: Kept[] = []
+        for (const k of kept) {
+          if (claimable.delete(k.e.externalId)) fresh.push(k)
+          else repeat.push(k)
         }
-        const result = await c.query(
-          `INSERT INTO source_events(source_id,external_id,payload_hash,occurred_at,received_at,kind,actor,conversation,title,text,subject_id,subject_kind,subject_label) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(source_id,external_id) DO NOTHING`,
-          [
-            id,
-            e.externalId,
-            h,
-            Date.parse(e.occurredAt),
-            receivedAt,
-            e.kind,
-            e.actor,
-            e.conversation,
-            e.title,
-            e.text,
-            subject?.id ?? null,
-            subject?.kind ?? null,
-            subject?.label ?? null,
-          ],
-        )
-        if (result.rowCount) accepted++
-        else {
-          const stored = (
-            await c.query<{ payload_hash: string; subject_id: string | null }>(
-              'SELECT payload_hash FROM source_events WHERE source_id=$1 AND external_id=$2',
-              [id, e.externalId],
-            )
-          ).rows[0]
-          if (stored?.payload_hash !== h) {
-            throw new ProtocolError(
-              'E_CONFLICT',
-              'external event id has different content',
-              { externalId: e.externalId },
-            )
+        if (repeat.length > 0) {
+          const stored = new Map((await c.query<{ external_id: string; payload_hash: string; subject_id: string | null }>(
+            'SELECT external_id,payload_hash,subject_id FROM source_event_receipts WHERE source_id=$1 AND external_id = ANY($2::text[])',
+            [id, [...new Set(repeat.map((k) => k.e.externalId))]],
+          )).rows.map((r) => [r.external_id, r]))
+          for (const k of repeat) {
+            const row = stored.get(k.e.externalId)
+            if (row?.payload_hash !== k.h || (row?.subject_id && row.subject_id !== k.e.subject?.id)) {
+              throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+            }
+            duplicates++
+            last = Math.max(last, k.at)
           }
-          duplicates++
         }
-        last = Math.max(last, Date.parse(e.occurredAt))
+        if (fresh.length > 0) {
+          const insertedRows = (await c.query<{ external_id: string }>(
+            `INSERT INTO source_events(source_id,external_id,payload_hash,occurred_at,received_at,kind,actor,conversation,title,text,subject_id,subject_kind,subject_label)
+             SELECT $1, x.external_id, x.payload_hash, x.occurred_at, $2, x.kind, x.actor, x.conversation, x.title, x.text, x.subject_id, x.subject_kind, x.subject_label
+               FROM unnest($3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[])
+                    WITH ORDINALITY AS x(external_id, payload_hash, occurred_at, kind, actor, conversation, title, text, subject_id, subject_kind, subject_label, ord)
+              ORDER BY x.ord
+             ON CONFLICT(source_id,external_id) DO NOTHING RETURNING external_id`,
+            [
+              id, receivedAt,
+              fresh.map((k) => k.e.externalId), fresh.map((k) => k.h), fresh.map((k) => k.at),
+              fresh.map((k) => k.e.kind), fresh.map((k) => k.e.actor), fresh.map((k) => k.e.conversation),
+              fresh.map((k) => k.e.title), fresh.map((k) => k.e.text),
+              fresh.map((k) => k.e.subject?.id ?? null), fresh.map((k) => k.e.subject?.kind ?? null), fresh.map((k) => k.e.subject?.label ?? null),
+            ],
+          )).rows
+          const inserted = new Set(insertedRows.map((r) => r.external_id))
+          const existing = fresh.filter((k) => !inserted.has(k.e.externalId))
+          const storedEvents = existing.length === 0 ? new Map<string, string>() : new Map((await c.query<{ external_id: string; payload_hash: string }>(
+            'SELECT external_id,payload_hash FROM source_events WHERE source_id=$1 AND external_id = ANY($2::text[])',
+            [id, existing.map((k) => k.e.externalId)],
+          )).rows.map((r) => [r.external_id, r.payload_hash]))
+          for (const k of fresh) {
+            if (inserted.has(k.e.externalId)) accepted++
+            else if (storedEvents.get(k.e.externalId) !== k.h) {
+              throw new ProtocolError('E_CONFLICT', 'external event id has different content', { externalId: k.e.externalId })
+            } else duplicates++
+            last = Math.max(last, k.at)
+          }
+        }
       }
       await c.query(
         `UPDATE information_sources

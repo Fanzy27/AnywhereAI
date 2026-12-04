@@ -853,10 +853,22 @@ async function main() {
       await toggleBtn.click()
       const panel = page.locator('[data-testid="inspector"]')
       await panel.waitFor({ timeout: 10000 })
-      const actTab = (name) => page.locator('.orca-actbar').getByRole('tab', { name, exact: true })
+      // The old Orca activity bar is gone: destinations are workspace tabs (window-bar strip) opened from the
+      // "New tab" launcher, and Changes lives inside the Files hub.
+      const wsTabbar = page.locator('[data-testid="workspace-tabbar"]').first()
+      const openWorkspace = async (kind) => {
+        const existing = wsTabbar.locator(`.aa-ws-tab[data-tab-kind="${kind}"]`).first()
+        if (await existing.count()) { await existing.getByRole('tab').click(); return }
+        await wsTabbar.getByTestId('workspace-new-tab').click()
+        await page.getByTestId(`launcher-open-${kind}`).click()
+      }
 
-      // Files tab: root resolves to /repo, expand src -> features -> deep, check exact A/M badge + nested filter
-      const explorer = panel.locator('[data-testid="inspector-explorer"]')
+      // Files tab: root resolves to /repo, expand src -> features -> deep, check exact A/M badge + nested filter.
+      // The Explorer opens on its hub; the directory tree sits behind the "Toggle file tree" button.
+      await panel.locator('[data-testid="inspector-explorer"]').waitFor({ timeout: 10000 })
+      const treeToggle = panel.getByTestId('files-toggle-tree')
+      if ((await treeToggle.getAttribute('aria-pressed')) !== 'true') await treeToggle.click()
+      const explorer = panel.locator('[data-testid="inspector-file-tree-pane"]')
       await explorer.waitFor({ timeout: 10000 })
       await explorer.locator('[data-file-explorer-row][title="/repo/index.ts"]').waitFor({ timeout: 10000 })
       await explorer.locator('[data-file-explorer-row][title="/repo/src"]').click()
@@ -881,8 +893,9 @@ async function main() {
       assert.equal(await explorer.locator('[data-file-explorer-row][title="/repo/src/features/deep"]').count(), 1, 'nested filter preserves intermediate folder src/features/deep')
       await filterInput.fill('')
 
-      // Changes tab: binary diff & large diff guards
-      await actTab('Changes').click()
+      // Changes (inside the Files hub): binary diff & large diff guards
+      if ((await treeToggle.getAttribute('aria-pressed')) === 'true') await treeToggle.click()
+      await panel.getByTestId('files-hub-changes').click()
       const changesPanel = panel.locator('[data-testid="inspector-changes"]')
       await changesPanel.waitFor({ timeout: 10000 })
       const binRow = changesPanel.locator('.orca-sc-item', { hasText: 'logo.png' })
@@ -898,7 +911,7 @@ async function main() {
       await largeRow.locator('[data-diff-guard="large"]').waitFor({ timeout: 10000 })
 
       // Subagents tab: switching subagents via dropdown resets SubagentComposer draft cleanly
-      await actTab('Subagents').click()
+      await openWorkspace('subagents')
       const subPanel = panel.locator('[data-testid="inspector-subagents"]')
       await subPanel.waitFor({ timeout: 10000 })
       await subPanel.locator('.orca-sub-card', { hasText: 'Reviewer' }).click()
@@ -911,7 +924,7 @@ async function main() {
       assert.equal(await panel.locator('textarea.orca-sub-input').inputValue(), '', 'switching subagents via dropdown must reset composer draft')
 
       // Terminal tab: exits cleanly and ignores post-exit resize (does not turn into error!)
-      await actTab('Terminal').click()
+      await openWorkspace('terminal')
       const term = panel.locator('[data-testid="terminal-tab"]')
       await term.waitFor({ timeout: 10000 })
       await waitFor(async () => (await term.getAttribute('data-status')) === 'exited', 'terminal exits cleanly')
@@ -922,7 +935,7 @@ async function main() {
       await page.setViewportSize({ width: 1360, height: 920 })
 
       // Browser tab: web fallback renders cleanly without throwing
-      await actTab('Browser').click()
+      await openWorkspace('browser')
       await panel.locator('[data-testid="browser-tab"]').first().waitFor({ timeout: 10000 })
     })
 

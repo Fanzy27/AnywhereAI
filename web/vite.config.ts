@@ -71,6 +71,8 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          // The lazily loaded English dictionary (src/lib/i18n.tsx) ships as one chunk instead of one per file.
+          if (id.includes('/src/i18n/en/')) return 'i18n-en'
           if (!id.includes('node_modules')) return undefined
           if (id.includes('/react-dom/') || id.includes('/react/') || id.includes('/scheduler/')) return 'vendor-react'
           if (id.includes('/lucide-react/')) return 'vendor-icons'

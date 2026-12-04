@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import {
   INSPECTOR_FILES_STORAGE_KEY,
+  flushInspectorFilesPersistence,
   MAX_INSPECTOR_FILE_SESSIONS,
   bindSessionPersistKey,
   clearAllSessionFiles,
@@ -300,6 +301,7 @@ test('file preview omits provenance pills (由你打开 / Opened by you) and pre
     assert.equal(readSessionBrowserTabs(liveB), undefined)
 
     // Snapshot raw localStorage before simulating reload (new random hubKey uuid-2).
+    flushInspectorFilesPersistence()
     const persistedRaw = fakeStorage.getItem(INSPECTOR_FILES_STORAGE_KEY)
     assert.ok(persistedRaw, 'persisted file/ui metadata saved to localStorage')
     clearAllSessionFiles()

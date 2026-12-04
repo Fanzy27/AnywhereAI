@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, posix } from 'node:path'
 import type { IPty } from 'node-pty'
@@ -1761,6 +1761,11 @@ export function createRemoteDiscoveryBridge(
 ): RemoteDiscoveryBridge {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
   const fileIndex = new Map<string, { kind: RemoteImportKind; file: string; cwd?: string; title?: string; externalState?: ExternalRunState }>()
+  // Local mirror of each imported remote transcript, keyed like fileIndex. A paged import re-fetches nothing when
+  // the remote (size, mtime, inode) is unchanged and only the appended bytes when the file grew.
+  const remoteCopies = new Map<string, RemoteTranscriptCopy>()
+  const remoteImportLocks = new KeyedSerialLock()
+  registerRemoteCopyExitHook()
 
   const buildPosixFallbackScript = (agents: readonly string[]): string => {
     const parts: string[] = []
@@ -1925,139 +1930,342 @@ export function createRemoteDiscoveryBridge(
     },
 
     async importHistory(params: ParamsOf<'node.session.import_history'>): Promise<ImportedHistoryBatch> {
-      const key = `${params.agentId}:${params.engineRef}`
-      let entry = fileIndex.get(key)
-      if (!entry) {
-        const safeRef = params.engineRef.replace(/[^A-Za-z0-9._-]/g, '')
-        if (!safeRef || safeRef === '.' || safeRef === '..' || safeRef.startsWith('.') || safeRef.includes('..')) {
-          return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
-        }
-        let findCmd = ''
-        let kind: RemoteImportKind | undefined
-        if (params.agentId === 'claude' || params.agentId === 'claude-acp') {
-          kind = 'claude'
-          const defaultClaudeProjects = shellQuote(posix.join(cleanHome, '.claude', 'projects'))
-          findCmd = `croot="\${CLAUDE_CONFIG_DIR:+\${CLAUDE_CONFIG_DIR}/projects}"; find \${croot:+"$croot"} ${defaultClaudeProjects} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'codebuddy' || params.agentId === 'qwen-code' || params.agentId === 'qoder') {
-          kind = 'claude'
-          const dir = params.agentId === 'codebuddy' ? '.codebuddy' : params.agentId === 'qwen-code' ? '.qwen' : '.qoder'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, dir, 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'codex' || params.agentId === 'codex-acp') {
-          kind = 'codex'
-          findCmd = `eroot="\${CODEX_HOME:+\${CODEX_HOME}/sessions}"; find \${eroot:+"$eroot"} ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.codex-gw', 'sessions'))} -maxdepth 5 -type f \\( -name ${shellQuote(`*${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}.jsonl.zst`)} \\) 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'antigravity') {
-          kind = 'antigravity'
-          findCmd = `for d in antigravity antigravity-cli; do for fn in transcript_full.jsonl transcript.jsonl; do p=${shellQuote(posix.join(cleanHome, '.gemini'))}/"$d"/brain/${shellQuote(safeRef)}/.system_generated/logs/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
-        } else if (params.agentId === 'gemini') {
-          kind = 'gemini'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.gemini', 'tmp'))} -maxdepth 3 -type f -name ${shellQuote(`*${safeRef}*.json`)} 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'cursor') {
-          kind = 'simple-jsonl'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.cursor', 'projects'))} -maxdepth 6 -type f \\( -name ${shellQuote(`${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) ! -path '*/subagents/*' ! -path '*/compaction/*' 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'droid') {
-          kind = 'simple-jsonl'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.factory', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.factory', 'projects'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'copilot') {
-          kind = 'simple-jsonl'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.copilot', 'session-state'))} -maxdepth 5 -type f \\( -path ${shellQuote(`*/${safeRef}/events.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'omp') {
-          kind = 'simple-jsonl'
-          findCmd = `find ${shellQuote(posix.join(cleanHome, '.omp', 'agent', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.pi', 'agent', 'sessions'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
-        } else if (params.agentId === 'kimi') {
-          kind = 'simple-jsonl'
-          findCmd = `for d in ${shellQuote(posix.join(cleanHome, '.kimi-code', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.kimi', 'sessions'))}; do for fn in context.jsonl wire.jsonl; do p="$d"/${shellQuote(safeRef)}/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
-        }
-        if (findCmd && kind) {
-          const found = await transport.execShell(findCmd, { timeoutMs: 10_000 })
-          const file = found.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
-          if (file) entry = { kind, file }
-        }
-      }
-      if (!entry) {
-        return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
-      }
-      const isZst = entry.file.toLowerCase().endsWith('.zst')
-      const qFile = shellQuote(entry.file)
-      const agyMetaProbe = entry.kind === 'antigravity'
-        ? `if command -v python3 >/dev/null 2>&1; then python3 -c "import json,os,sqlite3,sys; p=sys.argv[1]; cid=sys.argv[2]; d=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(p))))); db=os.path.join(d,'conversation_summaries.db');\nif os.path.isfile(db):\n con=sqlite3.connect('file:'+db+'?mode=ro',uri=True,timeout=2.0)\n cols={r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}\n sel=[c for c in ('status','not_fully_idle','killed','last_modified_time') if c in cols]\n row=con.execute('SELECT '+','.join(sel)+' FROM conversation_summaries WHERE conversation_id=? LIMIT 1',(cid,)).fetchone() if sel else None\n con.close()\n if row: print('__AA_AGY__:'+json.dumps(dict(zip(sel,row))))" ${qFile} ${shellQuote(params.engineRef)} 2>/dev/null || true; fi; `
-        : ''
-      const fetchBody = isZst
-        ? `base64 ${qFile} | tr -d '\\r\\n'`
-        : `cat ${qFile}`
-      const fetchCmd = `printf '__AA_MTIME__:%s\\n' "$(stat -c '%Y' ${qFile} 2>/dev/null || stat -f '%m' ${qFile} 2>/dev/null || echo 0)"; ${agyMetaProbe}${fetchBody}`
-      const res = await transport.execShell(fetchCmd, { timeoutMs: 30_000 })
-      if (res.code !== 0 || !res.stdout) {
-        return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
-      }
-      let payloadText = res.stdout
-      let remoteFileMtimeMs: number | undefined
-      let remoteExternalState: ExternalRunState | undefined
-      for (;;) {
-        const nl = payloadText.indexOf('\n')
-        const head = nl >= 0 ? payloadText.slice(0, nl) : payloadText
-        if (head.startsWith('__AA_MTIME__:')) {
-          const sec = Number.parseInt(head.slice('__AA_MTIME__:'.length).trim(), 10)
-          if (Number.isFinite(sec) && sec > 0) remoteFileMtimeMs = sec * 1000
-          payloadText = nl >= 0 ? payloadText.slice(nl + 1) : ''
-          continue
-        }
-        if (head.startsWith('__AA_AGY__:')) {
-          try {
-            const meta = JSON.parse(head.slice('__AA_AGY__:'.length)) as Record<string, unknown>
-            const rawLmt = typeof meta['last_modified_time'] === 'string'
-              ? Date.parse(meta['last_modified_time'].replace(' ', 'T'))
-              : undefined
-            const dbLastAt = typeof rawLmt === 'number' && Number.isFinite(rawLmt) ? rawLmt : undefined
-            remoteExternalState = resolveAntigravityDbState({
-              status: typeof meta['status'] === 'string' ? meta['status'] : undefined,
-              notFullyIdle: meta['not_fully_idle'],
-              killed: meta['killed'],
-              dbLastAt,
-              transcriptAt: remoteFileMtimeMs,
-            })
-          } catch { /* ignore malformed probe */ }
-          payloadText = nl >= 0 ? payloadText.slice(nl + 1) : ''
-          continue
-        }
-        break
-      }
-      if (!payloadText) {
-        return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
-      }
-      const tmpDir = mkdtempSync(join(tmpdir(), 'aa-ssh-import-'))
-      try {
-        const ext = isZst ? 'transcript.jsonl.zst' : entry.kind === 'gemini' ? 'session.json' : 'transcript.jsonl'
-        const localFile = join(tmpDir, ext)
-        if (isZst) {
-          writeFileSync(localFile, Buffer.from(payloadText.trim(), 'base64'))
-        } else {
-          writeFileSync(localFile, payloadText, 'utf8')
-        }
-        const opts = {
-          sessionId: params.sessionId,
-          engineRef: params.engineRef,
-          ...(params.afterSourceSeq !== undefined ? { afterSourceSeq: params.afterSourceSeq } : {}),
-          maxEvents: params.maxEvents,
-          maxBytes: params.maxBytes,
-          ...(remoteFileMtimeMs !== undefined ? { fileMtimeMs: remoteFileMtimeMs } : {}),
-          ...(remoteExternalState !== undefined ? { externalState: remoteExternalState } : {}),
-        }
-        let batch: ImportedHistoryBatch
-        if (entry.kind === 'claude') batch = importClaudeTranscript(localFile, opts)
-        else if (entry.kind === 'codex') batch = importCodexRollout(localFile, opts)
-        else if (entry.kind === 'antigravity') batch = importAntigravityTranscript(localFile, opts)
-        else if (entry.kind === 'gemini') batch = importGeminiTranscript(localFile, opts)
-        else batch = importSimpleRoleJsonlTranscript(localFile, opts)
-        return {
-          ...batch,
-          ...(!batch.cwd && entry.cwd ? { cwd: entry.cwd } : {}),
-          ...((!batch.title || batch.title === '(untitled)') && entry.title ? { title: entry.title } : {}),
-        }
-      } finally {
-        try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
-      }
+      const first = await importHistoryOnce(params)
+      // `null`: the remembered remote path no longer exists; search for the transcript once more.
+      return first ?? (await importHistoryOnce(params)) ?? { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
     },
   }
+
+  async function importHistoryOnce(params: ParamsOf<'node.session.import_history'>): Promise<ImportedHistoryBatch | null> {
+    const key = `${params.agentId}:${params.engineRef}`
+    let entry = fileIndex.get(key)
+    if (!entry) {
+      const safeRef = params.engineRef.replace(/[^A-Za-z0-9._-]/g, '')
+      if (!safeRef || safeRef === '.' || safeRef === '..' || safeRef.startsWith('.') || safeRef.includes('..')) {
+        return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
+      }
+      let findCmd = ''
+      let kind: RemoteImportKind | undefined
+      if (params.agentId === 'claude' || params.agentId === 'claude-acp') {
+        kind = 'claude'
+        const defaultClaudeProjects = shellQuote(posix.join(cleanHome, '.claude', 'projects'))
+        findCmd = `croot="\${CLAUDE_CONFIG_DIR:+\${CLAUDE_CONFIG_DIR}/projects}"; find \${croot:+"$croot"} ${defaultClaudeProjects} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'codebuddy' || params.agentId === 'qwen-code' || params.agentId === 'qoder') {
+        kind = 'claude'
+        const dir = params.agentId === 'codebuddy' ? '.codebuddy' : params.agentId === 'qwen-code' ? '.qwen' : '.qoder'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, dir, 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'codex' || params.agentId === 'codex-acp') {
+        kind = 'codex'
+        findCmd = `eroot="\${CODEX_HOME:+\${CODEX_HOME}/sessions}"; find \${eroot:+"$eroot"} ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.codex-gw', 'sessions'))} -maxdepth 5 -type f \\( -name ${shellQuote(`*${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}.jsonl.zst`)} \\) 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'antigravity') {
+        kind = 'antigravity'
+        findCmd = `for d in antigravity antigravity-cli; do for fn in transcript_full.jsonl transcript.jsonl; do p=${shellQuote(posix.join(cleanHome, '.gemini'))}/"$d"/brain/${shellQuote(safeRef)}/.system_generated/logs/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
+      } else if (params.agentId === 'gemini') {
+        kind = 'gemini'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, '.gemini', 'tmp'))} -maxdepth 3 -type f -name ${shellQuote(`*${safeRef}*.json`)} 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'cursor') {
+        kind = 'simple-jsonl'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, '.cursor', 'projects'))} -maxdepth 6 -type f \\( -name ${shellQuote(`${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) ! -path '*/subagents/*' ! -path '*/compaction/*' 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'droid') {
+        kind = 'simple-jsonl'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, '.factory', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.factory', 'projects'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'copilot') {
+        kind = 'simple-jsonl'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, '.copilot', 'session-state'))} -maxdepth 5 -type f \\( -path ${shellQuote(`*/${safeRef}/events.jsonl`)} -o -name ${shellQuote(`*${safeRef}*.jsonl`)} \\) 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'omp') {
+        kind = 'simple-jsonl'
+        findCmd = `find ${shellQuote(posix.join(cleanHome, '.omp', 'agent', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.pi', 'agent', 'sessions'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}*.jsonl`)} 2>/dev/null | head -n 1`
+      } else if (params.agentId === 'kimi') {
+        kind = 'simple-jsonl'
+        findCmd = `for d in ${shellQuote(posix.join(cleanHome, '.kimi-code', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.kimi', 'sessions'))}; do for fn in context.jsonl wire.jsonl; do p="$d"/${shellQuote(safeRef)}/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
+      }
+      if (findCmd && kind) {
+        const found = await transport.execShell(findCmd, { timeoutMs: 10_000 })
+        const file = found.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
+        if (file) {
+          entry = { kind, file }
+          // Remember the location so later pages of the same import skip the remote `find`.
+          fileIndex.set(key, entry)
+        }
+      }
+    }
+    if (!entry) {
+      return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
+    }
+    const resolved = entry
+    // Serialize per transcript: the local copy is appended in place, so two overlapping page requests must not
+    // both fetch the same tail and append it twice.
+    return remoteImportLocks.run(key, () => importRemoteTranscript(key, resolved, params))
+  }
+
+  async function importRemoteTranscript(
+    key: string,
+    entry: { kind: RemoteImportKind; file: string; cwd?: string; title?: string },
+    params: ParamsOf<'node.session.import_history'>,
+  ): Promise<ImportedHistoryBatch | null> {
+    const empty = (): ImportedHistoryBatch => ({ events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false })
+    const isZst = entry.file.toLowerCase().endsWith('.zst')
+    // JSONL transcripts only grow by appending; Gemini rewrites one JSON document, and .zst cannot be extended.
+    const appendable = !isZst && entry.kind !== 'gemini'
+    const qFile = shellQuote(entry.file)
+    const agyMetaProbe = entry.kind === 'antigravity'
+      ? `if command -v python3 >/dev/null 2>&1; then python3 -c "import json,os,sqlite3,sys; p=sys.argv[1]; cid=sys.argv[2]; d=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(p))))); db=os.path.join(d,'conversation_summaries.db');\nif os.path.isfile(db):\n con=sqlite3.connect('file:'+db+'?mode=ro',uri=True,timeout=2.0)\n cols={r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}\n sel=[c for c in ('status','not_fully_idle','killed','last_modified_time') if c in cols]\n row=con.execute('SELECT '+','.join(sel)+' FROM conversation_summaries WHERE conversation_id=? LIMIT 1',(cid,)).fetchone() if sel else None\n con.close()\n if row: print('__AA_AGY__:'+json.dumps(dict(zip(sel,row))))" ${qFile} ${shellQuote(params.engineRef)} 2>/dev/null || true; fi; `
+      : ''
+    const fullBody = isZst ? `base64 ${qFile} | tr -d '\\r\\n'` : `cat ${qFile}`
+
+    let copy = remoteCopies.get(key)
+    if (copy && (copy.remoteFile !== entry.file || !existsSync(copy.localFile))) {
+      dropRemoteCopy(key)
+      copy = undefined
+    }
+    // Overlap window for append detection: at least 64 bytes, extended so it starts on a UTF-8 character boundary
+    // (the remote tail is decoded as UTF-8; a split character would never compare equal).
+    let overlap = 0
+    let localTail: Buffer | undefined
+    if (copy && appendable && copy.size > 0) {
+      localTail = readFileTail(copy.localFile, copy.size, REMOTE_TAIL_OVERLAP_BYTES + 8)
+      if (localTail) {
+        overlap = Math.min(REMOTE_TAIL_OVERLAP_BYTES, localTail.length)
+        while (overlap < localTail.length && (localTail[localTail.length - overlap]! & 0xc0) === 0x80) overlap += 1
+        if ((localTail[localTail.length - overlap]! & 0xc0) === 0x80) overlap = 0
+      }
+    }
+    const statExpr = `$(stat -c '%s %Y %i' ${qFile} 2>/dev/null || stat -f '%z %m %i' ${qFile} 2>/dev/null || echo '-1 0 0')`
+    let decide: string
+    if (copy) {
+      const same = `[ "$1" = ${shellQuote(String(copy.size))} ] && [ "$2" = ${shellQuote(String(copy.mtimeSec))} ] && [ "$3" = ${shellQuote(copy.inode)} ]`
+      const grown = overlap > 0
+        ? `[ "$3" = ${shellQuote(copy.inode)} ] && [ "$1" -gt ${copy.size} ] 2>/dev/null`
+        : 'false'
+      decide = `if ${same}; then printf '__AA_MODE__:same\\n'; elif ${grown}; then printf '__AA_MODE__:tail\\n'; tail -c +${copy.size - overlap + 1} ${qFile}; else printf '__AA_MODE__:full\\n'; ${fullBody}; fi`
+    } else {
+      decide = `printf '__AA_MODE__:full\\n'; ${fullBody}`
+    }
+    const fetchCmd = `st=${statExpr}; printf '__AA_STAT__:%s\\n' "$st"; ${agyMetaProbe}set -- $st; ${decide}`
+    let res = await transport.execShell(fetchCmd, { timeoutMs: 30_000 })
+    if (!res.stdout) return empty()
+
+    let parsed = parseRemoteFetch(res.stdout, entry.kind)
+    if (!parsed.stat) return empty()
+    if (parsed.stat.size < 0) {
+      // The remote file is gone (moved or deleted): forget its location so the next request searches again.
+      dropRemoteCopy(key)
+      fileIndex.delete(key)
+      return null
+    }
+    if (res.code !== 0) return empty()
+    const refetchFull = async (): Promise<boolean> => {
+      dropRemoteCopy(key)
+      copy = undefined
+      res = await transport.execShell(`st=${statExpr}; printf '__AA_STAT__:%s\\n' "$st"; ${agyMetaProbe}printf '__AA_MODE__:full\\n'; ${fullBody}`, { timeoutMs: 30_000 })
+      if (res.code !== 0 || !res.stdout) return false
+      parsed = parseRemoteFetch(res.stdout, entry.kind)
+      return parsed.stat !== undefined && parsed.mode === 'full'
+    }
+
+    if (parsed.mode === 'same' && copy) {
+      copy.at = Date.now()
+    } else if (parsed.mode === 'tail' && copy && localTail && overlap > 0) {
+      const tailBytes = Buffer.from(parsed.payloadText, 'utf8')
+      const head = tailBytes.subarray(0, overlap)
+      if (head.length === overlap && head.equals(localTail.subarray(localTail.length - overlap))) {
+        appendFileSync(copy.localFile, tailBytes.subarray(overlap))
+        // The file may have grown again between `stat` and `tail`; mirror what was actually copied so the next
+        // request resumes from there (its overlap check still guards against a rewrite).
+        copy.size = localFileSize(copy.localFile)
+        copy.mtimeSec = parsed.stat.mtimeSec
+        copy.inode = parsed.stat.inode
+        copy.at = Date.now()
+      } else if (!(await refetchFull())) {
+        // The overlap did not match: the file was rewritten, not appended.
+        return empty()
+      }
+    } else if (parsed.mode !== 'full' && !(await refetchFull())) {
+      return empty()
+    }
+    const stat = parsed.stat!
+    const externalState = parsed.externalState
+    const remoteFileMtimeMs = stat.mtimeSec > 0 ? stat.mtimeSec * 1000 : undefined
+
+    if (parsed.mode === 'full') {
+      const payloadText = parsed.payloadText
+      dropRemoteCopy(key)
+      copy = undefined
+      if (!payloadText) return empty()
+      const dir = mkdtempSync(join(tmpdir(), 'aa-ssh-import-'))
+      remoteCopyDirs.add(dir)
+      const localFile = join(dir, isZst ? 'transcript.jsonl.zst' : entry.kind === 'gemini' ? 'session.json' : 'transcript.jsonl')
+      if (isZst) writeFileSync(localFile, Buffer.from(payloadText.trim(), 'base64'))
+      else writeFileSync(localFile, payloadText, 'utf8')
+      // Size of what was copied, not of the stat probe: the file may have grown in between, and a source with
+      // invalid UTF-8 is not mirrored byte for byte (the next overlap check then forces a full fetch).
+      copy = { remoteFile: entry.file, dir, localFile, size: localFileSize(localFile), mtimeSec: stat.mtimeSec, inode: stat.inode, at: Date.now() }
+      remoteCopies.set(key, copy)
+      while (remoteCopies.size > REMOTE_COPY_MAX_ENTRIES) {
+        const oldest = remoteCopies.keys().next().value
+        if (oldest === undefined) break
+        dropRemoteCopy(oldest)
+      }
+    } else if (copy) {
+      // LRU touch
+      remoteCopies.delete(key)
+      remoteCopies.set(key, copy)
+    }
+    if (!copy) return empty()
+
+    const opts = {
+      sessionId: params.sessionId,
+      engineRef: params.engineRef,
+      ...(params.afterSourceSeq !== undefined ? { afterSourceSeq: params.afterSourceSeq } : {}),
+      maxEvents: params.maxEvents,
+      maxBytes: params.maxBytes,
+      ...(remoteFileMtimeMs !== undefined ? { fileMtimeMs: remoteFileMtimeMs } : {}),
+      ...(externalState !== undefined ? { externalState } : {}),
+    }
+    const localFile = copy.localFile
+    let batch: ImportedHistoryBatch
+    if (entry.kind === 'claude') batch = importClaudeTranscript(localFile, opts)
+    else if (entry.kind === 'codex') batch = importCodexRollout(localFile, opts)
+    else if (entry.kind === 'antigravity') batch = importAntigravityTranscript(localFile, opts)
+    else if (entry.kind === 'gemini') batch = importGeminiTranscript(localFile, opts)
+    else batch = importSimpleRoleJsonlTranscript(localFile, opts)
+    return {
+      ...batch,
+      ...(!batch.cwd && entry.cwd ? { cwd: entry.cwd } : {}),
+      ...((!batch.title || batch.title === '(untitled)') && entry.title ? { title: entry.title } : {}),
+    }
+  }
+
+  function dropRemoteCopy(key: string): void {
+    const copy = remoteCopies.get(key)
+    if (!copy) return
+    remoteCopies.delete(key)
+    remoteCopyDirs.delete(copy.dir)
+    try { rmSync(copy.dir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+const REMOTE_TAIL_OVERLAP_BYTES = 64
+const REMOTE_COPY_MAX_ENTRIES = 16
+
+interface RemoteTranscriptCopy {
+  remoteFile: string
+  dir: string
+  localFile: string
+  /** Byte size of the local copy (the remote prefix it mirrors). */
+  size: number
+  mtimeSec: number
+  inode: string
+  at: number
+}
+
+function localFileSize(file: string): number {
+  try {
+    return statSync(file).size
+  } catch {
+    return -1
+  }
+}
+
+/** Last `max` bytes of a file whose size is expected to be `size`; undefined when it is not. */
+function readFileTail(file: string, size: number, max: number): Buffer | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(file, 'r')
+    if (fstatSync(fd).size !== size) return undefined
+    const len = Math.min(max, size)
+    const buf = Buffer.alloc(len)
+    const n = readSync(fd, buf, 0, len, size - len)
+    return n === len ? buf : undefined
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Local copies live in tmp dirs that outlive a single page; remove whatever is left when the process exits. */
+const remoteCopyDirs = new Set<string>()
+let remoteCopyExitHook = false
+function registerRemoteCopyExitHook(): void {
+  if (remoteCopyExitHook) return
+  remoteCopyExitHook = true
+  process.once('exit', () => {
+    for (const dir of remoteCopyDirs) {
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+}
+
+class KeyedSerialLock {
+  private readonly tails = new Map<string, Promise<unknown>>()
+  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(key) ?? Promise.resolve()
+    const next = prev.then(fn, fn)
+    const settled = next.then(() => undefined, () => undefined)
+    this.tails.set(key, settled)
+    void settled.then(() => {
+      if (this.tails.get(key) === settled) this.tails.delete(key)
+    })
+    return next
+  }
+}
+
+function parseRemoteFetch(stdout: string, kind: RemoteImportKind): {
+  stat?: { size: number; mtimeSec: number; inode: string }
+  mode: 'same' | 'tail' | 'full'
+  payloadText: string
+  externalState?: ExternalRunState
+} {
+  let payloadText = stdout
+  let stat: { size: number; mtimeSec: number; inode: string } | undefined
+  let mode: 'same' | 'tail' | 'full' = 'full'
+  let externalState: ExternalRunState | undefined
+  for (;;) {
+    const nl = payloadText.indexOf('\n')
+    const head = nl >= 0 ? payloadText.slice(0, nl) : payloadText
+    const rest = nl >= 0 ? payloadText.slice(nl + 1) : ''
+    if (head.startsWith('__AA_STAT__:')) {
+      const [sizeRaw, mtimeRaw, inodeRaw] = head.slice('__AA_STAT__:'.length).trim().split(/\s+/)
+      const size = Number.parseInt(sizeRaw ?? '', 10)
+      const mtimeSec = Number.parseInt(mtimeRaw ?? '', 10)
+      stat = {
+        size: Number.isFinite(size) ? size : -1,
+        mtimeSec: Number.isFinite(mtimeSec) && mtimeSec > 0 ? mtimeSec : 0,
+        inode: inodeRaw && /^\d+$/.test(inodeRaw) ? inodeRaw : '0',
+      }
+      payloadText = rest
+      continue
+    }
+    if (head.startsWith('__AA_AGY__:') && kind === 'antigravity') {
+      try {
+        const meta = JSON.parse(head.slice('__AA_AGY__:'.length)) as Record<string, unknown>
+        const rawLmt = typeof meta['last_modified_time'] === 'string'
+          ? Date.parse(meta['last_modified_time'].replace(' ', 'T'))
+          : undefined
+        const dbLastAt = typeof rawLmt === 'number' && Number.isFinite(rawLmt) ? rawLmt : undefined
+        externalState = resolveAntigravityDbState({
+          status: typeof meta['status'] === 'string' ? meta['status'] : undefined,
+          notFullyIdle: meta['not_fully_idle'],
+          killed: meta['killed'],
+          dbLastAt,
+          transcriptAt: stat && stat.mtimeSec > 0 ? stat.mtimeSec * 1000 : undefined,
+        })
+      } catch { /* ignore malformed probe */ }
+      payloadText = rest
+      continue
+    }
+    if (head.startsWith('__AA_MODE__:')) {
+      const m = head.slice('__AA_MODE__:'.length).trim()
+      mode = m === 'same' ? 'same' : m === 'tail' ? 'tail' : 'full'
+      payloadText = rest
+      break
+    }
+    break
+  }
+  return { ...(stat ? { stat } : {}), mode, payloadText, ...(externalState ? { externalState } : {}) }
 }
 
 const TERM_LIMIT = 8

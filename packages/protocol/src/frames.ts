@@ -11,17 +11,24 @@
  * says "this payload reflects session state through that durable seq" (consumers apply only newer events on top).
  */
 import { z } from 'zod'
-import { looseObject, Id, Json, Seq } from './common.ts'
+import { looseObject, Id, Seq, type JsonValue } from './common.ts'
 import { ErrorObjectSchema } from './errors.ts'
 
 export const MethodNameSchema = z.string().min(3).max(64).regex(/^[a-z][a-z0-9]*(\.[A-Za-z][A-Za-z0-9_]*)+$/, 'namespaced method name expected, e.g. core.hello')
+/**
+ * Envelope payload slot. Not deep-validated here: a decoded frame came out of JSON.parse (so it is JSON by construction)
+ * and every known method/notification validates its own params/result schema afterwards. A recursive `z.json()` walk
+ * here cost ~20 ms per 1 MiB frame on both encode and decode, on the hub's (and, in local mode, Electron main's) thread.
+ */
+const Payload = z.custom<JsonValue>()
+
 export const IdempotencyKey = z.string().min(8).max(128).regex(/^[A-Za-z0-9._:\-]+$/)
 
 export const RequestFrameSchema = looseObject({
   type: z.literal('request'),
   id: Id,
   method: MethodNameSchema,
-  params: Json.optional(),
+  params: Payload.optional(),
   idempotencyKey: IdempotencyKey.optional(),
   asOfSeq: Seq.optional(),
 })
@@ -29,7 +36,7 @@ export const ResponseOkFrameSchema = looseObject({
   type: z.literal('response'),
   id: Id,
   ok: z.literal(true),
-  result: Json.optional(),
+  result: Payload.optional(),
   asOfSeq: Seq.optional(),
 })
 export const ResponseErrorFrameSchema = looseObject({
@@ -38,16 +45,16 @@ export const ResponseErrorFrameSchema = looseObject({
   ok: z.literal(false),
   error: ErrorObjectSchema,
 })
-export const ResponseFrameSchema = z.union([ResponseOkFrameSchema, ResponseErrorFrameSchema])
+export const ResponseFrameSchema = z.discriminatedUnion('ok', [ResponseOkFrameSchema, ResponseErrorFrameSchema])
 export const NotificationFrameSchema = looseObject({
   type: z.literal('notification'),
   method: MethodNameSchema,
-  params: Json.optional(),
+  params: Payload.optional(),
   /** Optional id so a receiver can de-duplicate a redelivered notification. */
   id: Id.optional(),
   asOfSeq: Seq.optional(),
 })
-export const FrameSchema = z.union([RequestFrameSchema, ResponseOkFrameSchema, ResponseErrorFrameSchema, NotificationFrameSchema])
+export const FrameSchema = z.discriminatedUnion('type', [RequestFrameSchema, ResponseFrameSchema, NotificationFrameSchema])
 
 export type RequestFrame = z.infer<typeof RequestFrameSchema>
 export type ResponseOkFrame = z.infer<typeof ResponseOkFrameSchema>

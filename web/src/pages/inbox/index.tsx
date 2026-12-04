@@ -36,7 +36,7 @@ import { usePrefs } from '../settings/prefs'
 import { MobileInboxView } from './MobileInboxView'
 import { useMobileBackLayer } from './mobileBackStack'
 import { formatCompactSource, type MobileCardIcon, type MobileCardTone, type MobileInboxCardItem, type MobileInboxFilterId, type MobileInboxGroupId } from './mobileInboxModel'
-import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
+import { AcceptanceCard, AcceptanceMarkdown, CandidateCard, ExtractionSection, FailedTaskCandidateCard, ProposalLiveProvider, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { CompletedInboxDetail, completedOutcomeMeta } from '../../features/extraction/CompletedInboxDetail'
 import { Inspector } from '../../features/inspector/Inspector'
 import { OrcaFilePreviewPane } from '../../features/inspector/FilesTab'
@@ -58,6 +58,7 @@ import { CalendarConflictCard } from '../calendar/CalendarConflictCard'
 import { syncProviderName, useCalendarSync, type CalendarSyncConflict } from '../../lib/api/calendarSync'
 import { Button, Card, Check_, DateField, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, SelectField, Skeleton, TimeField, cx } from '../../ui'
 import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
+import type { AgentEvent } from '../../lib/agentEvents'
 import {
   collectBatchChangesets,
   executeChunkedBatchDecide,
@@ -138,7 +139,12 @@ const matches = (f: Filter, i: InboxItem) =>
   : f === 'accept' ? !isDemoApproval(i)
   : false
 
-export default function Page({ param, go }: PageProps) {
+/** Proposal cards read projects/agents/devices from one provider instead of subscribing per card. */
+export default function Page(props: PageProps) {
+  return <ProposalLiveProvider><InboxPage {...props} /></ProposalLiveProvider>
+}
+
+function InboxPage({ param, go }: PageProps) {
   const live = useLiveMode()
   const demo = useDemoMode()
   if (live) return <LiveInbox param={param} go={go} />
@@ -173,6 +179,8 @@ type LiveEntry =
 
 const INBOX_LAYOUT_KEY = 'aa.inbox-layout.v1'
 const INBOX_INSPECTOR_STORAGE_KEY = 'aa.inspector.inbox.v1'
+/** Stable empty event list: a fresh `[]` per render would re-run every inspector memo and effect keyed on events. */
+const NO_INSPECTOR_EVENTS: AgentEvent[] = []
 const clampInboxW = (n: number, lo: number, hi: number) => Math.round(Math.min(hi, Math.max(lo, n)))
 const defaultInboxInspectorW = () => (typeof window === 'undefined' ? 420 : clampInboxW(window.innerWidth * 0.34, 360, 480))
 
@@ -840,7 +848,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     defaultDeviceId,
     deviceOnlineById,
     externalPresented,
-    events: [],
+    events: NO_INSPECTOR_EVENTS,
     enabled: desktop && activeAcceptance !== null,
     disableSubagents: true,
     cwd: defaultCwd,

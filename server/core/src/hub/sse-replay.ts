@@ -7,6 +7,13 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 
 const MAX_PENDING_PER_KIND = 50_000
+/**
+ * Entries are held this long before a batch INSERT, so a streaming turn (one frame per text delta) is written as a few
+ * multi-row INSERTs instead of one round trip per frame. Readers (`since`/`latest`) and shutdown call `flush()`, which
+ * skips the wait, so nothing read through this store is ever missing an enqueued entry.
+ */
+const BATCH_DELAY_MS = 15
+const DRAIN_BATCH_ROWS = 200
 const isPgEncodingError = (err: unknown): boolean => {
   const code = err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
     ? (err as { code: string }).code
@@ -87,6 +94,7 @@ export class SseReplayStore {
     client: Promise.resolve(),
     chief: Promise.resolve(),
   }
+  private readonly timers: Record<SseStreamKind, ReturnType<typeof setTimeout> | null> = { client: null, chief: null }
 
   constructor(db: Db, log?: Log) {
     this.db = db
@@ -159,8 +167,27 @@ export class SseReplayStore {
   }
 
   private scheduleFlush(kind: SseStreamKind): void {
-    if (this.scheduled[kind]) return
+    if (this.scheduled[kind]) {
+      // A full batch is waiting: write it now instead of at the end of the delay.
+      if (this.timers[kind] !== null && this.pending[kind].length >= DRAIN_BATCH_ROWS) this.drainNow(kind)
+      return
+    }
     this.scheduled[kind] = true
+    const timer = setTimeout(() => { if (this.timers[kind] === timer) { this.timers[kind] = null; this.startDrain(kind) } }, BATCH_DELAY_MS)
+    timer.unref?.()
+    this.timers[kind] = timer
+  }
+
+  /** Cancel a pending delayed drain and start it immediately (no-op when no timer is pending). */
+  private drainNow(kind: SseStreamKind): void {
+    const timer = this.timers[kind]
+    if (timer === null) return
+    clearTimeout(timer)
+    this.timers[kind] = null
+    this.startDrain(kind)
+  }
+
+  private startDrain(kind: SseStreamKind): void {
     this.lanes[kind] = this.lanes[kind]
       .then(async () => {
         this.scheduled[kind] = false
@@ -176,7 +203,7 @@ export class SseReplayStore {
 
   private async drainKind(kind: SseStreamKind): Promise<void> {
     while (this.pending[kind].length > 0) {
-      const batch = this.pending[kind].splice(0, 200)
+      const batch = this.pending[kind].splice(0, DRAIN_BATCH_ROWS)
       if (batch.length === 0) break
       const prepared = batch.map((item) => ({
         item,
@@ -226,6 +253,7 @@ export class SseReplayStore {
           if (this.lastDrainFailed[k]) break
           this.scheduleFlush(k)
         }
+        this.drainNow(k)
         await this.lanes[k]
         if (this.lastDrainFailed[k]) break
       }

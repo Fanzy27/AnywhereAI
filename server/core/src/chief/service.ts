@@ -27,6 +27,9 @@ import { completeDispatches, isSuppressedDispatchTurn, recoverDispatches } from 
 import { hasMatchingDispatchReceipt, reportUserTurnToSupervisor } from './user-turn-report.ts'
 import { ChiefModelConfigStore } from './model-config.ts'
 
+/** Sessions whose digest is pulled from a device at the same time after it reconnects. */
+const DEVICE_CATCHUP_CONCURRENCY = 4
+
 export class ChiefService {
   readonly digest: DigestService
   readonly modelConfig: ChiefModelConfigStore
@@ -50,6 +53,8 @@ export class ChiefService {
   private timer: ReturnType<typeof setInterval> | undefined
   private offs: (() => void)[] = []
   private readonly deviceJobs = new Set<Promise<void>>()
+  private readonly deviceCatchup = new Set<string>()
+  private readonly deviceCatchupAgain = new Set<string>()
   private readonly receiptJobs = new Set<Promise<void>>()
   private readonly wakeJobs = new Set<Promise<void>>()
   private readonly now: () => number
@@ -108,7 +113,15 @@ export class ChiefService {
     this.offs.push(this.digest.attach())
     this.offs.push(this.hub.store.addListener({ onMeta: (m) => this.onMeta(m.id, m.state, m.privacy ?? 'normal', m.title, m.kind, m.agentId, m.queued, m.worker) }))
     this.offs.push(this.hub.onOnlineChange((id, online) => {
-      const job = this.onDevice(id, online); this.deviceJobs.add(job)
+      if (!online) return
+      // One catch-up job per device: a flapping link marks the running job for one more pass instead of starting
+      // a second job that pulls every session again in parallel.
+      if (this.deviceCatchup.has(id)) { this.deviceCatchupAgain.add(id); return }
+      this.deviceCatchup.add(id)
+      const job = (async () => {
+        do { this.deviceCatchupAgain.delete(id); await this.onDevice(id, true) } while (this.deviceCatchupAgain.has(id) && this.hub.isOnline(id))
+      })().finally(() => { this.deviceCatchup.delete(id); this.deviceCatchupAgain.delete(id) })
+      this.deviceJobs.add(job)
       void job.finally(() => this.deviceJobs.delete(job))
     }))
     this.timer = setInterval(() => { void this.scanStuck() }, Math.max(1_000, Math.min(60_000, this.cfg.AA_CHIEF_STUCK_MIN * 60_000 / 3)))
@@ -244,12 +257,19 @@ export class ChiefService {
       // Presence is persisted by the Hub (`device_presence`) and read on demand; it is deliberately not a Chief wake event.
       if (online) {
         this.wakeDispatcher.kick()
-        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY id", [deviceId])).rows
-        for (const session of sessions) {
-          if (!this.hub.isOnline(deviceId)) break
-          try { await this.digest.pullFromDevice(session.id) }
-          catch (err) { this.log.warn({ deviceId, sessionId: session.id, code: (err as { code?: string }).code }, 'device digest catchup failed; retry on reconnect') }
+        // Most recently active first, a few in parallel: one device round trip per session would otherwise make the
+        // catch-up after a reconnect take (sessions × RTT).
+        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY last_at DESC, id", [deviceId])).rows
+        let next = 0
+        const worker = async (): Promise<void> => {
+          while (next < sessions.length) {
+            if (!this.hub.isOnline(deviceId)) return
+            const session = sessions[next++]!
+            try { await this.digest.pullFromDevice(session.id) }
+            catch (err) { this.log.warn({ deviceId, sessionId: session.id, code: (err as { code?: string }).code }, 'device digest catchup failed; retry on reconnect') }
+          }
         }
+        await Promise.all(Array.from({ length: Math.min(DEVICE_CATCHUP_CONCURRENCY, sessions.length) }, worker))
       }
     } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onDevice failed') }
   }

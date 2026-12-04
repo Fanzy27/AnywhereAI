@@ -149,7 +149,8 @@ export function scanCodexSessions(opts: ScanOptions): DiscoveredSession[] {
   if (!existsSync(dir)) return []
   const includeSubagents = opts.includeSubagents !== false
   const rawFiles: string[] = []
-  walk(dir, rawFiles)
+  if (opts.files !== undefined) rawFiles.push(...opts.files)
+  else walk(dir, rawFiles)
   // Stat and sort by mtime descending BEFORE slicing to `maxFiles` so older `sessions/YYYY/MM/DD` folders never drop newer threads.
   const candidates: Array<{ file: string; mtime: number }> = []
   for (const file of rawFiles) {

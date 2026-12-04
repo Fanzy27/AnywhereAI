@@ -32,7 +32,9 @@ const loadInlineTsx = async <T = Record<string, unknown>>(
     addListener: () => {},
     removeListener: () => {},
   })
-  if (!g.navigator) g.navigator = { language: 'zh-CN', languages: ['zh-CN'], userAgent: 'iPhone' }
+  // Node >= 21 ships a global `navigator` whose language follows the host locale; pin zh-CN so the
+  // Chinese copy assertions don't depend on the machine running the suite.
+  Object.defineProperty(g, 'navigator', { value: { language: 'zh-CN', languages: ['zh-CN'], userAgent: 'iPhone' }, configurable: true, writable: true })
   g.window = {
     localStorage: g.localStorage,
     matchMedia: g.matchMedia,

@@ -12,7 +12,7 @@
  * - Deep-links from chat tool cards & Markdown citations (`openFile`, `openDiff`, `openSubagent`, `openTerminal`,
  *   `openUrl`) route directly to the corresponding Orca sidebar panel.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { hubClient, hubKey, stableHubKey, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { AgentEvent } from '../../lib/agentEvents'
@@ -39,6 +39,10 @@ import {
 } from './viewers/fileLoader'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import type { PdfRangeSource } from './viewers/PdfViewer'
+
+/** Stable empty input so a disabled inspector (phone, inbox without an acceptance) never re-derives anything. */
+const NO_EVENTS: AgentEvent[] = []
+const NO_CHANGES: SessionFileChange[] = []
 
 export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser' | 'acceptance' | 'info'
 /** Why a file is open in preview: the owner opened it, or the agent presented it. */
@@ -374,15 +378,21 @@ export function useInspector(options: {
     setPanelState(restored)
   }, [panelScope, storageKey, panelSessionKey, defaultHidden, defaultTab, allowedTabs])
 
-  const derived = useMemo(() => deriveSubagents(events), [events])
+  // Event-derived views scan the whole transcript. Streaming replaces `events` on every delta batch, so derive from a
+  // deferred copy (React drops intermediate batches under load) and skip it entirely while the inspector is disabled.
+  // The Changes fold (full re-fold + Myers diff stats) only runs while the panel is actually shown.
+  const deferredEvents = useDeferredValue(events)
+  const liveEvents = enabled ? deferredEvents : NO_EVENTS
+  const panelShown = enabled && wide && !panelState.hidden
+  const eventsRef = useRef(events); eventsRef.current = events
+  const derived = useMemo(() => deriveSubagents(liveEvents), [liveEvents])
   const subagents = useMemo(() => mergeSubagents(apiEntries, derived), [apiEntries, derived])
-  const eventPresented = useMemo(() => presentedFiles(events), [events])
+  const eventPresented = useMemo(() => presentedFiles(liveEvents), [liveEvents])
   const presented = useMemo(
     () => (externalPresented && externalPresented.length > 0 ? [...externalPresented, ...eventPresented] : eventPresented),
     [externalPresented, eventPresented],
   )
-  const changes = useMemo(() => deriveSessionChanges(events), [events])
-  const clickable = useMemo(() => fileTargets(events), [events])
+  const changes = useMemo(() => (panelShown ? deriveSessionChanges(liveEvents) : NO_CHANGES), [liveEvents, panelShown])
 
   const refresh = useCallback(async () => {
     if (disableSubagents || !enabled || !deviceOnline || !sessionId || !hub) { setSupported(null); return }
@@ -461,7 +471,7 @@ export function useInspector(options: {
     void refresh()
   }, [disableSubagents, enabled, deviceOnline, sessionId, hub, refresh])
 
-  const signature = useMemo(() => subagentRefreshSignature(events), [events])
+  const signature = useMemo(() => subagentRefreshSignature(liveEvents), [liveEvents])
   useEffect(() => {
     if (disableSubagents || !enabled || !deviceOnline || !sessionId || !hub) return
     if (hydratedFor.current !== sessionId) { hydratedFor.current = sessionId; return }
@@ -474,7 +484,7 @@ export function useInspector(options: {
   useEffect(() => {
     if (disableSubagents || !enabled) return
     const ids = subagents.map((entry) => entry.id)
-    if (!derivedInitialSeeded.current && events.length > 0) {
+    if (!derivedInitialSeeded.current && liveEvents.length > 0) {
       derivedInitialSeeded.current = true
       if (subSeeded.current === null) subSeeded.current = new Set(ids)
       else for (const id of ids) subSeeded.current.add(id)
@@ -487,7 +497,7 @@ export function useInspector(options: {
     for (const id of ids) subSeeded.current.add(id)
     setSubagentReq({ id: ++subagentReqSeq.current, subagentId: null })
     commitPanelState((cur) => ({ ...cur, hidden: false, tab: 'subagents' }))
-  }, [disableSubagents, subagents, events.length, enabled, commitPanelState])
+  }, [disableSubagents, subagents, liveEvents.length, enabled, commitPanelState])
 
   const resolveFileTarget = useCallback((reqDeviceId?: string): { target: FileApiTarget | undefined; online: boolean } => {
     if (reqDeviceId) {
@@ -973,7 +983,7 @@ export function useInspector(options: {
   useEffect(() => {
     if (!enabled) return
     if (!presentedSeeded.current) {
-      if (events.length === 0) return
+      if (liveEvents.length === 0) return
       presentedSeeded.current = true
       for (const item of eventPresented) seenPresented.current.add(`${item.toolId}\u0000${item.path}`)
       return
@@ -985,7 +995,7 @@ export function useInspector(options: {
     if (fresh.length === 0) return
     const last = fresh[fresh.length - 1]!
     showFile(last.path, 'agent', undefined, last.description)
-  }, [eventPresented, events.length, enabled, showFile])
+  }, [eventPresented, liveEvents.length, enabled, showFile])
 
   const openPanel = useCallback((nextTab?: InspectorTab) => {
     commitPanelState((cur) => ({
@@ -1080,7 +1090,8 @@ export function useInspector(options: {
 
   const openFile = useCallback((target: FileOpenRequest, opts?: { inCurrentTab?: boolean }) => {
     const effectiveDeviceId = target.deviceId ?? (!target.attachmentId && !effectiveFileSessionId ? defaultDeviceId : undefined)
-    const known = effectiveDeviceId || target.attachmentId ? undefined : clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
+    // Tool-output text for this path is looked up on demand (a click), not re-derived on every streaming delta.
+    const known = effectiveDeviceId || target.attachmentId ? undefined : fileTargets(eventsRef.current).filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
     showFile(target.path, 'user', target.text || known?.text, target.description, target.line, {
       ...(opts?.inCurrentTab ? { inCurrentTab: true } : {}),
       ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
@@ -1093,7 +1104,7 @@ export function useInspector(options: {
       ...(target.sha256 ? { sha256: target.sha256 } : {}),
       ...(target.title ? { title: target.title } : {}),
     })
-  }, [clickable, effectiveFileSessionId, defaultDeviceId, showFile])
+  }, [effectiveFileSessionId, defaultDeviceId, showFile])
 
   const prefetchFile = useCallback((req: { path: string; byteSize?: number; mtimeMs?: number; kind?: DirEntry['kind']; deviceId?: string }) => {
     if (!hub || !req.path) return
@@ -1204,7 +1215,8 @@ export function useInspector(options: {
   const visible = enabled && wide && !hidden
   const expanded = visible && panelState.expanded
 
-  return {
+  // One stable object per data change so `memo(Inspector)` skips renders the parent causes for unrelated reasons.
+  return useMemo(() => ({
     cacheKey: fileCacheKey,
     visible,
     wide,
@@ -1256,5 +1268,7 @@ export function useInspector(options: {
     closeFile,
     listDirectory,
     refresh,
-  }
+  }), [
+    fileCacheKey, visible, wide, hidden, expanded, tab, selectedId, activeDiffPath, pendingUrl, pendingDir, fileReq, diffReq, subagentReq, closedFileReq, terminalReq, files, activePath, presented, changes, subagents, supported, loading, error, openPanel, closePanel, togglePanel, setExpanded, toggleExpanded, setTab, selectSubagent, openSubagent, openDiff, openTerminal, openUrl, openDirectory, openFile, prefetchFile, openPresented, reloadFile, downloadFile, setActiveFile, closeFile, listDirectory, refresh,
+  ])
 }

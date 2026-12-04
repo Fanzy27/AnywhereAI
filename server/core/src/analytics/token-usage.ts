@@ -478,12 +478,13 @@ export async function queryDailyTokenUsage(
       session_id: string
       seq: number
       received_at: number
-      payload: Record<string, unknown>
+      usage: Record<string, unknown> | null
       agent_id: string
       device_id: string | null
       worker: boolean
     }>(
-      `SELECT se.session_id, se.seq, se.received_at, se.payload,
+      // Only the `usage` object is needed (not the whole payload): smaller rows, less JSON parsing.
+      `SELECT se.session_id, se.seq, se.received_at, se.payload->'usage' AS usage,
               s.agent_id, s.device_id, s.worker
          FROM session_events se
          JOIN sessions s ON s.id = se.session_id
@@ -588,6 +589,19 @@ export async function queryDailyTokenUsage(
     reporterAgentIdCfg: cfg.AA_REPORTER_AGENT_ID,
   }
 
+  // Local-day bucketing by precomputed day boundaries (binary search) instead of an Intl format per row.
+  const dayStarts = dateList.map((d) => localDayStart(d, timezone))
+  const dateOf = (at: number): string => {
+    if (at < (dayStarts[0] ?? fromMs) || at >= toMs) return localParts(at, timezone).date
+    let lo = 0, hi = dayStarts.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (dayStarts[mid]! <= at) lo = mid
+      else hi = mid - 1
+    }
+    return dateList[lo]!
+  }
+
   // 1) Process session usage events (sorted by session_id, seq so duplicate stream-start preludes can be deduped)
   const classCache = new Map<string, SessionClassification>()
   const rows = usageRes.rows
@@ -601,7 +615,7 @@ export async function queryDailyTokenUsage(
       )
       classCache.set(r.session_id, cls)
     }
-    const norm = normalizeUsagePayload(r.payload, { isDshRuntime: cls.isDshRuntime })
+    const norm = normalizeUsagePayload(r.usage === null ? null : { usage: r.usage }, { isDshRuntime: cls.isDshRuntime })
     if (!norm) continue
 
     // Suppress historical Claude stream-json `message_start` preludes (output=0) immediately followed by
@@ -609,7 +623,7 @@ export async function queryDailyTokenUsage(
     if (!cls.isDshRuntime && norm.tokens.output === 0 && norm.tokens.input > 0 && i + 1 < rows.length) {
       const next = rows[i + 1]!
       if (next.session_id === r.session_id && Math.abs(Number(next.received_at) - Number(r.received_at)) <= 120_000) {
-        const nextNorm = normalizeUsagePayload(next.payload, { isDshRuntime: cls.isDshRuntime })
+        const nextNorm = normalizeUsagePayload(next.usage === null ? null : { usage: next.usage }, { isDshRuntime: cls.isDshRuntime })
         if (
           nextNorm
           && nextNorm.tokens.output > 0
@@ -622,7 +636,7 @@ export async function queryDailyTokenUsage(
       }
     }
 
-    const date = localParts(Number(r.received_at), timezone).date
+    const date = dateOf(Number(r.received_at))
     addEntry(
       date,
       {
