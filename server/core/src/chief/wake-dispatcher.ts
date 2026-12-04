@@ -178,6 +178,7 @@ export async function notifyForAckedWake(hub: Hub, wake: WakeRow): Promise<void>
       body = wake.text
         .replace(/（内部编号[^）]*）/g, '')
         .replace(/（reminder\s+[^）]*）/g, '')
+        .replace(/\[收口提醒\][\s\S]*$/g, '')
         .replace(/请用原生[\s\S]*$/g, '')
         .replace(/请核对结果后[\s\S]*$/g, '')
         .replace(/请用自然[\s\S]*$/g, '')
@@ -494,6 +495,7 @@ export class WakeDispatcher {
     const shouldAppendSilentHint = wake.targetAgentId === null
       && (wake.kind === 'project_escalation' || wake.kind === 'turn_done' || wake.kind === 'user_turn_report' || wake.kind === 'bot_notice')
       && !wake.text.includes('[NO_REPLY]')
+      && !(wake.kind === 'turn_done' && wake.text.includes('[收口提醒]'))
     const text = shouldAppendSilentHint
       ? `${wake.text}${CHIEF_SILENT_ABSORB_HINT}`.slice(0, 24_000)
       : wake.text

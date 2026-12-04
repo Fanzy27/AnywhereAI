@@ -213,7 +213,7 @@ export function createDeviceManager(o: ManagerOptions) {
     getLatestMcpSync() { return node?.getLatestMcpSync() },
     async refreshAgents(): Promise<void> {
       if (!node) return
-      await node.refreshAgents()
+      await node.refreshAgents({ incremental: true })
       if (node.link.state() === 'online') {
         await node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
       }

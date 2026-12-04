@@ -4,7 +4,7 @@
  *  Every request carries the session agent's deviceId — a workspace belongs to one device only. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
-import { FolderOpen } from 'lucide-react'
+import { Eye, FolderOpen, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Check, ChevronDown, Folder, House, Lock } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
@@ -25,9 +25,10 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
   onChange: (cwd: string) => void
 }) {
   const t = useT()
-  const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null)
+  const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), pickerRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false), [browser, setBrowser] = useState(false)
   const [defaults, setDefaults] = useState<Defaults>(), [loading, setLoading] = useState(false), [error, setError] = useState<string>()
+  const [pickerShift, setPickerShift] = useState(0)
   // One loader at a time: a closed (or re-opened) menu must never render a stale device's answer.
   const seq = useRef(0)
   const close = useCallback((focus = false) => { setOpen(false); if (focus) trigger.current?.focus() }, [])
@@ -54,6 +55,23 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
   }, [open, close])
+  // Clamp right-anchored picker inside narrow viewports so it never clips off the left edge.
+  useEffect(() => {
+    if (!open) { setPickerShift(0); return }
+    const clamp = () => {
+      const r = root.current, p = pickerRef.current
+      if (!r || !p) return
+      const rootRect = r.getBoundingClientRect()
+      const pickerW = p.offsetWidth || 320
+      const naturalLeft = rootRect.right - pickerW
+      const overflowLeft = Math.max(0, 12 - naturalLeft)
+      const maxShift = Math.max(0, window.innerWidth - 12 - rootRect.right)
+      setPickerShift(Math.round(Math.min(overflowLeft, maxShift)))
+    }
+    clamp()
+    window.addEventListener('resize', clamp)
+    return () => window.removeEventListener('resize', clamp)
+  }, [open])
   const current = cwd ?? (lockedProject ? lockedProject.rootPath : defaults?.defaultCwd)
   // Nothing to list until the device answered once: the menu shows the loading line instead of a lone current row.
   const baseRows = defaults ? workspaceRows(defaults.defaultCwd, defaults.recentProjects, current) : []
@@ -75,7 +93,7 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
       <span className="aa-project-trigger-name">{cwd ? basenameOf(cwd) : lockedProject ? lockedProject.name : t('chat.workspace.default')}</span>
       {!disabled && <ChevronDown size={12} strokeWidth={1.85} className={cx('aa-project-trigger-chev', open && 'is-open')} aria-hidden />}
     </button>
-    {open && <MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
+    {open && <div ref={pickerRef} className="aa-project-picker-wrap" style={pickerShift > 0 ? { right: `${-pickerShift}px` } : undefined}><MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
       if(e.key==='Escape'){e.preventDefault();close(true)}
       if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...root.current!.querySelectorAll<HTMLButtonElement>('[data-project-row]:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[(at+(e.key==='ArrowDown'?1:items.length-1)+items.length)%items.length]?.focus()}
     }}>
@@ -92,13 +110,15 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lock
         <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={16}/>{t('chat.workspace.open')}</button>
         {!lockedProject && <button type="button" data-project-row disabled={!defaultAllowed} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={15}/>{t('chat.workspace.defaultAction')}</button>}
       </div>
-    </MenuSurface>}
+    </MenuSurface></div>}
     <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? lockedProject?.rootPath ?? defaults?.defaultCwd} minRootPath={lockedProject?.rootPath}
       onClose={()=>{setBrowser(false);trigger.current?.focus()}} onOpen={(path)=>{setBrowser(false);choose(path)}}/>
   </div>
 }
 export function PermissionControl({mode,disabled,onChange}:{mode:WorkspaceMode;disabled:boolean;onChange:(mode:WorkspaceMode)=>void}){
  const t=useT(),[open,setOpen]=useState(false)
- return <Menu open={open} onClose={()=>setOpen(false)} side="top" compact selectedId={mode} anchor={<Button className="aa-permission-trigger" size="sm" variant="toolbar" disabled={disabled} onClick={()=>setOpen(!open)}>{t(mode==='write'?'chat.workspace.askApproval':'cx.perm.'+mode)}</Button>}
+ const Icon = mode === 'full' ? ShieldAlert : mode === 'read' ? Eye : ShieldCheck
+ const label = t(mode==='write'?'chat.workspace.askApproval':'cx.perm.'+mode)
+ return <Menu open={open} onClose={()=>setOpen(false)} side="top" compact selectedId={mode} anchor={<Button className={cx('aa-permission-trigger', mode === 'full' && 'is-danger', mode === 'read' && 'is-readonly')} size="sm" variant="toolbar" disabled={disabled} title={label} aria-label={label} onClick={()=>setOpen(!open)}><Icon size={13.5} strokeWidth={1.8} className="aa-permission-trigger-ic" aria-hidden /><span className="aa-permission-trigger-label">{label}</span></Button>}
  items={(['read','write','full'] as const).map(id=>({id,label:t('cx.perm.'+id)}))} onSelect={id=>{setOpen(false);if(id!==mode)onChange(id as WorkspaceMode)}}/>
 }

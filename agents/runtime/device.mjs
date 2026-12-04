@@ -204,7 +204,7 @@ const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node
 // DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
 // a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
 const refreshAgents = async () => {
-  await node.refreshAgents()
+  await node.refreshAgents({ incremental: true })
   if (node.link.state() === 'online') void node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
 }
 let botSyncTimer, pendingBots, botSyncBooted = false, nodeStarted = false, botsDirtyDuringStart = false

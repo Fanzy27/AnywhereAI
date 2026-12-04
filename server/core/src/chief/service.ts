@@ -23,7 +23,7 @@ import { Rules } from './rules.ts'
 import { ToolRouter } from './tools.ts'
 import { BrowserService } from '../browser/service.ts'
 import { McpServer } from './mcp.ts'
-import { completeDispatches, recoverDispatches } from './receipts.ts'
+import { completeDispatches, isSuppressedDispatchTurn, recoverDispatches } from './receipts.ts'
 import { hasMatchingDispatchReceipt, reportUserTurnToSupervisor } from './user-turn-report.ts'
 import { ChiefModelConfigStore } from './model-config.ts'
 
@@ -195,7 +195,10 @@ export class ChiefService {
           summary: `${e.agentId} finished a turn (${e.outcome})${priv ? '' : e.querySummary ? `: ${e.querySummary}` : ''}`.slice(0, 1_000),
           ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { turn: e.turn, outcome: e.outcome, startedBy: e.startedBy, privacy: e.privacy } })
         this.stuck.delete(e.sessionId)
-        const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
+        const suppressedTurn = matchedReceipt && await isSuppressedDispatchTurn(this.hub.db, e.sessionId, e.turn)
+        const ch = suppressedTurn
+          ? undefined
+          : await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
         if (ch) this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
         if (!matchedReceipt) {
           await reportUserTurnToSupervisor(this.hub, e, this.wakes, {

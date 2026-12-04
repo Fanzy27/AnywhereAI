@@ -33,6 +33,12 @@ import { MessageLedger, ledgerText, type LedgerCtx } from './ledger.ts'
 import { TaskService, TERMINAL } from './tasks.ts'
 import type { ChiefEvents } from './events.ts'
 import {
+  finalizeSuppressedDispatchesAfterStop,
+  restoreSuppressedDispatches,
+  suppressDispatchesForStop,
+  type SuppressReceiptsOwner,
+} from './receipts.ts'
+import {
   buildChiefBoard,
   buildMonitorSessionContext,
   SUPER_AGENT_BOARD_MAX_SESSIONS,
@@ -569,14 +575,14 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch to existing or new (session="new") session (QUEUE-ONLY; call agent_stop to interrupt; use agent_ask for read-only questions). Check session_list(query=...) before session="new" to reuse context. Give goal, context, constraints, and acceptance criteria ONLY (never prescribe implementation steps). Managed Projects require project_dispatch unless user named executor (bypass_project_bot_reason). Use open_only=true or todo_id ("td_*") to launch a Vault todo.', 'act',
+      t('agent_send', 'Dispatch to existing or new session (QUEUE-ONLY; agent_stop to interrupt; use agent_ask for read-only questions). For deliverable tasks, call todo_add first and pass todo_id ("td_*", works with session="new" or existing ID). Check session_list(query=...) before session="new". Give goal, context, constraints, criteria ONLY (never prescribe implementation steps). Managed Projects need project_dispatch unless user named executor (bypass_project_bot_reason).', 'act',
         z.object({
           ...Opt,
           ...ModelPick,
           session: z.string().min(1).max(200).optional().describe("Existing session id, or 'new'"),
           message: z.string().min(1).max(20_000).optional().describe('Task prompt to send (required unless open_only=true or todo_id auto-prompt)'),
           open_only: z.boolean().default(false).describe('If true, only open/resume/attach the session without delivering a prompt'),
-          open_mode: z.enum(['new', 'resume', 'attach']).default('new').describe('Used with open_only=true or todo_id'),
+          open_mode: z.enum(['new', 'resume', 'attach']).optional().describe('Used with open_only=true or todo_id (auto-attach if session ID given)'),
           engine_ref: z.string().max(500).optional().describe('Engine reference for open_mode=resume|attach'),
           cwd: z.string().min(1).max(4096).optional(),
           title: z.string().max(500).optional(),
@@ -618,7 +624,7 @@ export class ToolRouter {
         (c, a) => this.taskCancelCall(c, a)),
       t('session_archive', 'Archive a session (user-started sessions require inbox confirmation).', 'act',
         z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
-      t('review_request', 'Send or update an inbox acceptance card. Updates/fixes/follow-ups MUST pass `card` (acc_*) + `reply` in place—NEVER open a second card until the prior one is accepted/rejected. Bind `todo` (td_*) by default (only way Bots complete todos; omit only if none exists; max 1 pending card/todo across all roles). Attach `docs`/`files`/`links`/`images`.', 'act',
+      t('review_request', 'REQUIRED to deliver substantive task results/artifacts or complete todos (NEVER chat-only). Updates MUST pass `card` (acc_*) + `reply` in place—NEVER open a second card before accept/reject. Bind `todo` (td_*) by default (todo_add first if missed; max 1 pending card/todo). Attach `docs`/`files`/`links`/`images`.', 'act',
         z.object({
           card: Id.optional().describe('Existing pending card ID (acc_*) — required for updates/replies in place'),
           reply: z.string().trim().min(1).max(4_000).optional().describe('Conversational reply in the card thread'),
@@ -665,7 +671,7 @@ export class ToolRouter {
           images: CardImagesSchema,
           request_id: RequestId.optional(),
         }), (c, a) => this.inboxRequest(c, a)),
-      t('todo_add', 'Create a Vault todo with td_* ID (or backfill td_* onto matching open line) so review_request(todo="td_xxx") auto-completes on accept. Writes server-side directly (no guide read needed). Project Bots: own project only; Chief: inbox/tasks, non-managed docs, or Plain Projects (Managed Projects need project_dispatch).', 'act',
+      t('todo_add', 'Create/backfill a Vault td_* todo BEFORE agent_send for deliverable tasks (pass `acceptance`), then launch via agent_send(todo_id="td_xxx") so review_request auto-completes on accept. No guide read needed. Chief: non-managed/Plain Projects only.', 'act',
         z.object({
           text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended)'),
           project: Id.optional().describe('Project ID or slug (auto-locked for Project Bots; Plain Projects only for Chief)'),
@@ -2129,7 +2135,7 @@ export class ToolRouter {
       ? (await this.hub.db.query<{ outcome: string | null; created_at: number }>(
           `SELECT completion->>'outcome' AS outcome, created_at
              FROM agent_dispatch_receipts
-            WHERE task_id = $1 AND completed_at IS NOT NULL
+            WHERE task_id = $1 AND completed_at IS NOT NULL AND suppressed_at IS NULL
             ORDER BY created_at DESC
             LIMIT 5`,
           [opts.taskId],
@@ -2137,7 +2143,7 @@ export class ToolRouter {
       : (await this.hub.db.query<{ outcome: string | null; created_at: number }>(
           `SELECT completion->>'outcome' AS outcome, created_at
              FROM agent_dispatch_receipts
-            WHERE actor = $1 AND session_id = $2 AND completed_at IS NOT NULL
+            WHERE actor = $1 AND session_id = $2 AND completed_at IS NOT NULL AND suppressed_at IS NULL
             ORDER BY created_at DESC
             LIMIT 5`,
           [opts.actor, opts.sessionId],
@@ -3064,18 +3070,26 @@ export class ToolRouter {
     from_session?: string; attachments?: OutboundAttachmentInput[]; bypass_project_bot_reason?: string; request_id?: string
   }): Promise<Record<string, unknown>> {
     if (a.todo_id !== undefined && a.todo_id !== '') {
+      const inferredMode = a.open_mode ?? (a.session === 'new' ? 'new' : (a.session !== undefined ? 'attach' : undefined))
       return this.todoLaunchCall(c, {
         todo_id: a.todo_id,
         ...(a.doc_path !== undefined ? { doc_path: a.doc_path } : {}),
         ...(a.agent !== undefined ? { agent: a.agent } : {}),
         ...(a.device !== undefined ? { device: a.device } : {}),
         ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.title !== undefined ? { title: a.title } : {}),
         ...(a.permission !== undefined ? { permission: a.permission } : {}),
         ...(a.mode_id !== undefined ? { mode_id: a.mode_id } : {}),
-        ...(a.open_mode !== undefined ? { mode: a.open_mode } : {}),
+        ...(inferredMode !== undefined ? { mode: inferredMode } : {}),
         ...(a.session !== undefined && a.session !== 'new' ? { session: a.session } : {}),
         ...(a.task !== undefined ? { task: a.task } : {}),
         ...(a.message !== undefined ? { message: a.message } : {}),
+        ...(a.when !== undefined ? { when: a.when } : {}),
+        ...(a.reuse_sessions !== undefined ? { reuse_sessions: a.reuse_sessions } : {}),
+        ...(a.auto_reuse_context !== undefined ? { auto_reuse_context: a.auto_reuse_context } : {}),
+        ...(a.reply_to !== undefined ? { reply_to: a.reply_to } : {}),
+        ...(a.from_session !== undefined ? { from_session: a.from_session } : {}),
+        ...(a.attachments !== undefined ? { attachments: a.attachments } : {}),
         ...(a.model !== undefined ? { model: a.model } : {}),
         ...(a.effort !== undefined ? { effort: a.effort } : {}),
         ...(a.bypass_project_bot_reason !== undefined ? { bypass_project_bot_reason: a.bypass_project_bot_reason } : {}),
@@ -4255,7 +4269,7 @@ export class ToolRouter {
       if (managedProj && a.task && managedProj.bot_session_id) {
         const dup = (await this.hub.db.query<{ request_id: string }>(
           `SELECT request_id FROM agent_dispatch_receipts
-            WHERE task_id = $1 AND project_id = $2 AND session_id = $3 AND completed_at IS NULL
+            WHERE task_id = $1 AND project_id = $2 AND session_id = $3 AND completed_at IS NULL AND suppressed_at IS NULL
             LIMIT 1`,
           [a.task, managedProj.id, managedProj.bot_session_id],
         )).rows[0]
@@ -4714,6 +4728,21 @@ export class ToolRouter {
     }
   }
 
+  private suppressOwnerFor(c: Ctx, scope: ProjectScope | undefined): SuppressReceiptsOwner {
+    if (scope) {
+      return {
+        kind: 'project_bot',
+        actor: c.actor,
+        projectId: scope.projectId,
+        botAgentId: scope.botAgentId,
+        botSessionId: scope.botSessionId,
+      }
+    }
+    const customBotId = this.customSubordinateBotIdOf(c.principal, c)
+    if (customBotId) return { kind: 'custom_bot', actor: c.actor, botAgentId: customBotId }
+    return { kind: 'chief', actor: c.actor }
+  }
+
   private async agentStop(c: Ctx, a: { session: string; reason: string; drop_queue: boolean; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
@@ -4727,11 +4756,26 @@ export class ToolRouter {
       }
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_stop', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
       const intent = await this.d.ledger.intent(lc, a.reason, { drop_queue: a.drop_queue })
+      const suppressed = await suppressDispatchesForStop(this.hub, s, this.suppressOwnerFor(c, scope), {
+        dropQueue: a.drop_queue,
+        reason: a.reason,
+        now: this.now(),
+      })
       try {
         const r = await this.hub.stopSession(s.id, a.drop_queue, a.reason)
+        await finalizeSuppressedDispatchesAfterStop(this.hub, this.d.events, suppressed, {
+          dropQueue: a.drop_queue,
+          stopped: r.stopped,
+          droppedInputs: r.droppedInputs,
+          now: this.now(),
+        })
         await this.d.ledger.outcome(lc, 'stopped', intent, `stopped=${String(r.stopped)}`, { dropped: r.droppedInputs })
         return { session_id: s.id, stopped: r.stopped, dropped_inputs: r.droppedInputs, ledger_id: intent, device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
-      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+      } catch (e) {
+        await restoreSuppressedDispatches(this.hub, this.d.events, suppressed).catch(() => undefined)
+        await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined)
+        throw e
+      }
     })
   }
 
@@ -4888,6 +4932,7 @@ export class ToolRouter {
 
   private async sessionArchive(c: Ctx, a: { session: string; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
+      const scope = await this.requireProjectScope(c.principal)
       const s = await this.session(a.session)
       await this.needTier(s.device_id, 'act', 'archiving a session', s.agent_id)
       if (s.started_by !== 'chief' && s.worker !== true) {
@@ -4895,11 +4940,30 @@ export class ToolRouter {
       }
       const lc: LedgerCtx = { actor: c.actor, tool: 'session_archive', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
       const intent = await this.d.ledger.intent(lc, `archive ${s.id}`)
+      const suppressed = await suppressDispatchesForStop(this.hub, s, this.suppressOwnerFor(c, scope), {
+        dropQueue: true,
+        archive: true,
+        reason: 'session_archived_by_requester',
+        now: this.now(),
+      })
       try {
         const r = await this.hub.archiveSession(s.id)
+        if (r.archived) {
+          await finalizeSuppressedDispatchesAfterStop(this.hub, this.d.events, suppressed, {
+            archive: true,
+            dropQueue: true,
+            now: this.now(),
+          })
+        } else {
+          await restoreSuppressedDispatches(this.hub, this.d.events, suppressed)
+        }
         await this.d.ledger.outcome(lc, 'stopped', intent, `archived=${String(r.archived)}`)
         return { session_id: s.id, archived: r.archived, ledger_id: intent, device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
-      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+      } catch (e) {
+        await restoreSuppressedDispatches(this.hub, this.d.events, suppressed).catch(() => undefined)
+        await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined)
+        throw e
+      }
     })
   }
 
@@ -6154,6 +6218,7 @@ export class ToolRouter {
     agent?: string
     device?: string
     cwd?: string
+    title?: string
     writes?: boolean
     permission?: 'read' | 'write' | 'full'
     mode_id?: string
@@ -6161,6 +6226,12 @@ export class ToolRouter {
     session?: string
     task?: string
     message?: string
+    when?: 'after_turn' | 'when_idle'
+    reuse_sessions?: string[]
+    auto_reuse_context?: boolean
+    reply_to?: 'chief' | 'bot' | 'user'
+    from_session?: string
+    attachments?: OutboundAttachmentInput[]
     model?: string
     effort?: string
     bypass_project_bot_reason?: string
@@ -6285,6 +6356,12 @@ export class ToolRouter {
         if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'target session is archived')
         this.rejectWorkerSession(s, 'todo_launch')
         this.noPrivate(s, 'todo_launch')
+        if (scope && (s.device_id !== scope.deviceId || s.project_id !== scope.projectId)) {
+          throw new ProtocolError('E_FORBIDDEN', 'target session does not belong to this project', {
+            projectId: scope.projectId,
+            sessionId: s.id,
+          })
+        }
         if (proj && (s.device_id !== proj.device_id || s.project_id !== proj.id)) {
           throw new ProtocolError('E_FORBIDDEN', 'target session does not belong to the todo project', {
             projectId: proj.id,
@@ -6412,10 +6489,16 @@ export class ToolRouter {
         if (resolvedPermission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
       }
 
+      const effectiveWhen: 'after_turn' | 'when_idle' = a.when === 'when_idle' ? 'when_idle' : 'after_turn'
       const taskOrigin: 'chief' | 'bot' = scope || customBotId ? 'bot' : 'chief'
-      const replyTo: 'chief' | 'bot' = scope || customBotId ? 'bot' : 'chief'
-      let fromSession: string | undefined = scope?.botSessionId ?? undefined
-      if (!fromSession && customBotId) {
+      const replyTo: 'chief' | 'bot' | 'user' = a.reply_to ?? (scope || customBotId ? 'bot' : 'chief')
+      if (scope && replyTo === 'chief') {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot cannot send with reply_to="chief"; use reply_to="bot" or project_escalate', {
+          projectId: scope.projectId,
+        })
+      }
+      let fromSession: string | undefined = a.from_session ?? (scope?.botSessionId ?? undefined)
+      if (!fromSession && customBotId && replyTo === 'bot') {
         const own = (await this.hub.db.query<{ id: string }>(
           `SELECT id FROM sessions WHERE agent_id=$1 AND state<>'archived' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`,
           [customBotId],
@@ -6431,6 +6514,24 @@ export class ToolRouter {
         )).rows
         if (chiefs.length === 1) fromSession = chiefs[0]!.id
       }
+      if (fromSession) {
+        const origin = await this.session(fromSession)
+        if (
+          scope &&
+          origin.id !== scope.botSessionId &&
+          !(origin.project_id === scope.projectId && origin.device_id === scope.deviceId && origin.worker !== true)
+        ) {
+          throw new ProtocolError('E_FORBIDDEN', 'from_session must belong to this project', {
+            fromSession,
+            projectId: scope.projectId,
+          })
+        }
+        this.noPrivate(origin, 'dispatch receipts')
+        if (origin.state === 'archived') throw new ProtocolError('E_CONFLICT', 'requester session is archived')
+      }
+      if (mode === 'attach' && sessionId && fromSession) {
+        await this.loopCheck(sessionId, fromSession)
+      }
       const dispatchDepth = await this.computeNextDispatchDepth(fromSession, scope)
       const receiptRequestId = a.request_id ?? `todo_${newId('req')}`
       const defaultPromptParts = [
@@ -6442,6 +6543,13 @@ export class ToolRouter {
         ...(todo.links?.length ? [`- 关联文档：${todo.links.map((l) => `[[${l}]]`).join(' ')}`] : []),
       ]
       const promptText = a.message?.trim() ? a.message : defaultPromptParts.join('\n')
+      const resolvedAttachments = await this.resolveOutboundAttachments(a.attachments, {
+        actor: c.actor,
+        callerHostDeviceId: await this.resolveCallerHostDeviceId(c, scope, fromSession),
+        fallbackDeviceId: dev.id,
+        scope,
+        ownerAgentId: scope?.botAgentId ?? null,
+      })
       const lc: LedgerCtx = {
         actor: c.actor,
         tool: 'agent_send',
@@ -6455,8 +6563,10 @@ export class ToolRouter {
       const intent = await this.d.ledger.intent(lc, promptText, {
         todo_id: todo.id,
         mode,
+        when: effectiveWhen,
         reply_to: replyTo,
         dispatch_depth: dispatchDepth,
+        ...(resolvedAttachments.length > 0 ? { attachment_ids: resolvedAttachments.map((x) => x.id) } : {}),
         ...(proj ? { project_id: proj.id } : {}),
       })
 
@@ -6464,6 +6574,8 @@ export class ToolRouter {
       let createdFreshTask = false
       let openedFreshSessionId: string | undefined
       let deliveryLanded = false
+      let reusedContextSessions: RelatedProjectSession[] = []
+      let outboundText = promptText
 
       try {
         // Open session BEFORE inserting a new Core task so connection/auth failures never leave orphan queued tasks!
@@ -6474,7 +6586,7 @@ export class ToolRouter {
             mode: mode === 'resume' ? 'resume' : 'new',
             ...(lockedCwd ? { cwd: lockedCwd } : {}),
             ...(proj ? { projectId: proj.id } : {}),
-            title: `☑ ${todo.text}`.slice(0, 40),
+            title: a.title?.trim() ? a.title.trim().slice(0, 500) : `☑ ${todo.text}`.slice(0, 40),
             writes,
             permissionMode: resolvedPermission ?? 'full',
             ...(resolvedModeId !== undefined ? { modeId: resolvedModeId, ...(resolvedModeId === 'plan' ? { planMode: true } : {}) } : {}),
@@ -6512,11 +6624,51 @@ export class ToolRouter {
           [c.actor, receiptRequestId, sessionId, inputId, fromSession ?? null, replyTo, proj?.id ?? scope?.projectId ?? null, dispatchDepth, agentId, dev.id, task.id, intent, this.now()],
         )
 
+        const ctxProjectId = scope?.projectId ?? proj?.id
+        const ctxDeviceId = scope?.deviceId ?? proj?.device_id
+        const explicitReuse = Boolean(a.reuse_sessions && a.reuse_sessions.length > 0)
+        if (mode === 'new' && openedFreshSessionId && ctxProjectId && (explicitReuse || (scope && a.auto_reuse_context !== false))) {
+          try {
+            const found = await searchProjectRelatedSessions(this.hub.db, {
+              projectId: ctxProjectId,
+              ...(explicitReuse
+                ? { sessionIds: a.reuse_sessions }
+                : { query: [a.title ?? todo.text, promptText].filter(Boolean).join(' ') }),
+              preferredAgent: agentId,
+              includeArchived: true,
+              excludeSessionIds: [sessionId, ...(scope?.botSessionId ? [scope.botSessionId] : [])],
+              limit: 3,
+              minScore: explicitReuse ? 0 : 4,
+            })
+            const visibleMatches: RelatedProjectSession[] = []
+            for (const m of found.sessions) {
+              const effTier = scope
+                ? await this.effectiveTier(scope.deviceId, m.agentId, scope.autonomyMode)
+                : (ctxDeviceId ? await this.tierOf(ctxDeviceId, m.agentId) : 'act')
+              if (tierAtLeast(effTier, 'read')) visibleMatches.push(m)
+            }
+            if (visibleMatches.length > 0) {
+              reusedContextSessions = visibleMatches
+              const shouldAttach = explicitReuse || !messageAlreadyHasExplorationContext(promptText, visibleMatches.map((m) => m.id))
+              if (shouldAttach) {
+                const block = formatRelatedExplorationContext(visibleMatches, {
+                  heading: '【项目历史相关探索摘要（复用已有摸排，请直接在此基础上推进，避免从头探索）】',
+                  maxChars: 1_500,
+                })
+                if (block) outboundText = `${promptText}\n\n${block}`
+              }
+            }
+          } catch {
+            // Fail-open: historical exploration enrichment must never block execution dispatch.
+          }
+        }
+
         const delivered = await this.hub.deliver(sessionId, {
-          text: promptText,
-          when: 'after_turn',
+          text: outboundText,
+          when: effectiveWhen,
           inputId,
           clientMessageId: cmid,
+          ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
           origin: { kind: 'automation', source: scope ? 'project_bot' : (customBotId ? 'bot' : 'chief') },
         })
         if (delivered.landed === 'rejected') {
@@ -6602,16 +6754,42 @@ export class ToolRouter {
             })
           : undefined
 
+        const suggestedContinue = reusedContextSessions
+          .filter((m) => m.recommendedAction === 'continue_session')
+          .map((m) => ({ id: m.id, title: m.title, agent_id: m.agentId, state: m.state, files_touched: m.filesTouched.slice(0, 6) }))
         return {
           ok: true,
           todo_id: todo.id,
           doc_path: doc.path,
           session_id: sessionId,
+          new_session: Boolean(openedFreshSessionId),
           task_id: task.id,
           task_reused: !createdFreshTask,
           reply_to: replyTo,
+          when: effectiveWhen,
           queued: delivered.queued,
           landed: delivered.landed,
+          ...(reusedContextSessions.length > 0 ? {
+            context_attached: outboundText !== promptText,
+            reused_context_sessions: reusedContextSessions.map((m) => ({
+              id: m.id,
+              title: m.title,
+              state: m.state,
+              files_touched: m.filesTouched.slice(0, 8),
+              key_conclusions: m.keyConclusions.slice(0, 2),
+              recommended_action: m.recommendedAction,
+            })),
+          } : {}),
+          ...(suggestedContinue.length > 0 ? { suggested_continue_sessions: suggestedContinue } : {}),
+          ...(resolvedAttachments.length > 0 ? {
+            attachments: resolvedAttachments.map((x) => ({
+              id: x.id,
+              name: x.name,
+              kind: x.kind,
+              ...(x.mediaType ? { media_type: x.mediaType } : {}),
+              ...(x.size !== undefined ? { size: x.size } : {}),
+            })),
+          } : {}),
           ...(exemption ? { exemption } : {}),
           ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
         }
@@ -7711,7 +7889,7 @@ export class ToolRouter {
       if (supervisorTarget === null && scope.botSessionId) {
         const inflight = (await this.hub.db.query<{ request_id: string }>(
           `SELECT request_id FROM agent_dispatch_receipts
-            WHERE session_id = $1 AND reply_to = 'chief' AND completed_at IS NULL
+            WHERE session_id = $1 AND reply_to = 'chief' AND completed_at IS NULL AND suppressed_at IS NULL
             ORDER BY created_at DESC LIMIT 1`,
           [scope.botSessionId],
         )).rows[0]
@@ -7893,7 +8071,7 @@ export class ToolRouter {
         if (TERMINAL.has(task.state)) throw new ProtocolError('E_TODO_CLOSED', `task is ${task.state}`, { taskId: task.id })
         const directActive = (await this.hub.db.query<{ request_id: string; session_id: string }>(
           `SELECT request_id, session_id FROM agent_dispatch_receipts
-            WHERE task_id = $1 AND project_id = $2 AND session_id <> $3 AND completed_at IS NULL
+            WHERE task_id = $1 AND project_id = $2 AND session_id <> $3 AND completed_at IS NULL AND suppressed_at IS NULL
             LIMIT 1`,
           [a.task, proj.id, proj.bot_session_id],
         )).rows[0]
@@ -7947,6 +8125,9 @@ export class ToolRouter {
         : a.reply_to === 'chief'
           ? '[回执提示] 你本轮的最终回复会自动作为回执返回上级；严禁在同一回合内再调用 project_escalate 重复上抛同一事项。'
           : undefined
+      const todoReviewNotice = a.reply_to !== 'none'
+        ? '待办与验收提示：若本任务需要派发执行会话产出交付物（非纯只读查询），请先调 todo_add 登记待办与验收标准并带 todo_id 派单；执行完成后务必调 review_request 发收件箱验收卡（附交付物），严禁仅在聊天里口头交付。'
+        : undefined
       const text = [
         `[Anywhere 转发任务 · ${proj.name} (${proj.id})]`,
         ...(deviceTier === 'read' ? ['[权限提示] 绑定设备当前为只读（tier=read），仅可查询项目会话、维护项目文档/待办或通过 proposal_create 提交审批提案，不可直接派发执行会话。'] : []),
@@ -7960,6 +8141,7 @@ export class ToolRouter {
         ...(a.permission !== undefined || a.mode_id !== undefined
           ? [`权限要求：开执行会话时请传入${a.permission !== undefined ? ` permission="${a.permission}"` : ''}${a.mode_id !== undefined ? ` mode_id="${a.mode_id}"` : ''}（full = 免审批；各 Agent 原生模式见 docs/backend/permission-modes.md）。`]
           : []),
+        ...(todoReviewNotice ? [todoReviewNotice] : []),
         ...(replyModeNotice ? [replyModeNotice] : []),
       ].join('\n\n')
 

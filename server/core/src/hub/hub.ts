@@ -242,6 +242,8 @@ export class Hub {
   docAssets: import('../docs/assets.ts').DocAssetStore | undefined
   /** File-based Bot org hierarchy, self-maintained nameplates & per-bot long-term memory; set by boot. */
   botOrg: import('../bots/org.ts').BotOrgService | undefined
+  /** User-configured custom prompt rules for built-in background bots (monitor / reporter). */
+  builtinBotRules: import('../bots/builtin-rules.ts').BuiltinBotRulesService | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */
   reminders: import('../reminders/service.ts').Reminders | undefined
   /** Daily journal automation settings/prompt (2026-11-24). */

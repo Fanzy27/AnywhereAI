@@ -110,6 +110,8 @@ export class ProjectsService {
   private readonly tokenize: Tokenizer | undefined
   private readonly now: () => number
   private readonly lanes = new KeyedQueue()
+  private readonly provisionLanes = new KeyedQueue()
+  private readonly activeBotOpens = new Map<string, { agentId: string; inflight: Set<Promise<unknown>> }>()
   private readonly syncingConfigPaths = new Set<string>()
   private offDocCommitted: (() => void) | undefined
 
@@ -366,6 +368,28 @@ export class ProjectsService {
   }
 
   runInLane<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    return this.lanes.run(projectId, fn)
+  }
+
+  /**
+   * Run `POST /api/v1/chief/project-bot` provisioning for `(projectId, agentId)`.
+   *
+   * Normally serialized on `this.lanes` so provisioning cannot race against `DELETE /api/v1/projects/:id`
+   * or `disableBot`. When `configureBotInternal` already holds `this.lanes` for `projectId` and is waiting
+   * on `hub.createBot` -> `hub.openSession` -> `pinBotTools` (after `onBeforeOpen` persisted `bot_agent_id`),
+   * allow the re-entrant provision for that exact `(projectId, agentId)` to run on `this.provisionLanes`
+   * instead of deadlocking against the outer project lane, while tracking it so rollback/teardown drains it first.
+   */
+  runProjectBotProvision<T>(projectId: string, agentId: string, fn: () => Promise<T>): Promise<T> {
+    const active = this.activeBotOpens.get(projectId)
+    if (active && active.agentId === agentId) {
+      const p = this.provisionLanes.run(projectId, fn)
+      active.inflight.add(p)
+      void p.finally(() => {
+        active.inflight.delete(p)
+      })
+      return p
+    }
     return this.lanes.run(projectId, fn)
   }
 
@@ -1016,64 +1040,78 @@ export class ProjectsService {
         // `defaultModel` and `defaultEffort` belong to the project's execution CLI agent (e.g. Codex / Claude Code on `cur.device_id`),
         // not the Super Agent host's DS-Bot provider; let the Project Bot inherit the Bot host's default model instead of passing a
         // foreign provider model/effort id that DS-Bot will refuse.
-        const created = await this.hub.createBot(
-          {
-            name: botName.slice(0, 80),
-            role: '项目管家',
-            ...(body.botColor ? { color: body.botColor } : {}),
-            projectMeta: {
-              projectId: id,
-              name: cur.name,
-              slug: cur.slug,
-              ...(cur.description?.trim() ? { description: cur.description.trim() } : {}),
-              deviceId: cur.device_id,
-              ...(cur.device_name ? { deviceName: cur.device_name } : {}),
-              rootPath: cur.root_path,
-              docPath: resolvedDocPath,
-              configDocPath: projectConfigDocPath(resolvedDocPath, cur.slug),
-              autonomyMode: effectiveAutonomyMode,
-              ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
-              defaultAgentId: effectiveDefaultAgentId,
-              defaultAgentName: effectiveDefaultAgentName,
-              defaultPermission: effectiveDefaultPermission,
-              defaultModeId: effectiveDefaultModeId,
-              defaultModel: effectiveDefaultModel,
-              defaultEffort: effectiveDefaultEffort,
-            },
-          },
-          {
-            onBeforeOpen: async ({ agent, deviceId }) => {
-              createdNewBot = true
-              botAgentId = agent.id
-              botDeviceId = deviceId
-              await this.db.tx(async (c) => {
-                await c.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [botAgentId])
-                for (const tool of PROJECT_BOT_TOOLS) {
-                  await c.query(
-                    `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
-                    [botAgentId, tool, now],
-                  )
-                }
-              })
-              await this.hub.auth.issueProjectBotToken(principal, {
-                agentId: botAgentId,
+        let activeBotOpen: { agentId: string; inflight: Set<Promise<unknown>> } | undefined
+        try {
+          const created = await this.hub.createBot(
+            {
+              name: botName.slice(0, 80),
+              role: '项目管家',
+              ...(body.botColor ? { color: body.botColor } : {}),
+              projectMeta: {
                 projectId: id,
-                ...(botDeviceId ? { deviceId: botDeviceId } : {}),
-              })
-              // Persist bot binding & doc_path BEFORE `hub.openSession()` runs so the Bot host's `open` -> `pinBotTools`
-              // immediately finds the project in `/api/v1/chief/project-bots` and mounts scoped MCP tools prior to kickoff.
-              await this.db.query(
-                `UPDATE projects SET bot_agent_id = $2, bot_device_id = $3, doc_path = $4, updated_at = $5 WHERE id = $1`,
-                [id, botAgentId, botDeviceId, resolvedDocPath, now],
-              )
-              committedPreOpen = true
+                name: cur.name,
+                slug: cur.slug,
+                ...(cur.description?.trim() ? { description: cur.description.trim() } : {}),
+                deviceId: cur.device_id,
+                ...(cur.device_name ? { deviceName: cur.device_name } : {}),
+                rootPath: cur.root_path,
+                docPath: resolvedDocPath,
+                configDocPath: projectConfigDocPath(resolvedDocPath, cur.slug),
+                autonomyMode: effectiveAutonomyMode,
+                ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
+                defaultAgentId: effectiveDefaultAgentId,
+                defaultAgentName: effectiveDefaultAgentName,
+                defaultPermission: effectiveDefaultPermission,
+                defaultModeId: effectiveDefaultModeId,
+                defaultModel: effectiveDefaultModel,
+                defaultEffort: effectiveDefaultEffort,
+              },
             },
-          },
-        )
-        createdNewBot = true
-        botAgentId = created.agent.id
-        botDeviceId = created.session.deviceId ?? botDeviceId
-        botSessionId = created.session.id
+            {
+              onBeforeOpen: async ({ agent, deviceId }) => {
+                createdNewBot = true
+                botAgentId = agent.id
+                botDeviceId = deviceId
+                await this.db.tx(async (c) => {
+                  await c.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [botAgentId])
+                  for (const tool of PROJECT_BOT_TOOLS) {
+                    await c.query(
+                      `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
+                      [botAgentId, tool, now],
+                    )
+                  }
+                })
+                await this.hub.auth.issueProjectBotToken(principal, {
+                  agentId: botAgentId,
+                  projectId: id,
+                  ...(botDeviceId ? { deviceId: botDeviceId } : {}),
+                })
+                // Persist bot binding & doc_path BEFORE `hub.openSession()` runs so the Bot host's `open` -> `pinBotTools`
+                // immediately finds the project in `/api/v1/chief/project-bots` and mounts scoped MCP tools prior to kickoff.
+                await this.db.query(
+                  `UPDATE projects SET bot_agent_id = $2, bot_device_id = $3, doc_path = $4, updated_at = $5 WHERE id = $1`,
+                  [id, botAgentId, botDeviceId, resolvedDocPath, now],
+                )
+                committedPreOpen = true
+                activeBotOpen = { agentId: botAgentId, inflight: new Set() }
+                this.activeBotOpens.set(id, activeBotOpen)
+              },
+            },
+          )
+          createdNewBot = true
+          botAgentId = created.agent.id
+          botDeviceId = created.session.deviceId ?? botDeviceId
+          botSessionId = created.session.id
+        } finally {
+          if (activeBotOpen) {
+            if (this.activeBotOpens.get(id) === activeBotOpen) {
+              this.activeBotOpens.delete(id)
+            }
+            if (activeBotOpen.inflight.size > 0) {
+              await Promise.allSettled([...activeBotOpen.inflight])
+            }
+          }
+        }
       }
 
       if (createdNewBot && botAgentId && botSessionId) {

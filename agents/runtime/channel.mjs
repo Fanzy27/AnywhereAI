@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 export class HostChannel {
   constructor(child, { bootTimeoutMs = 90000, callTimeoutMs = 60000, onMessage = () => {}, onExit = () => {} } = {}) {
-    this.listeners = new Set(); this.child = child; this.pending = new Map(); this.dead = false; this.callTimeoutMs = callTimeoutMs
+    this.listeners = new Set(); this.child = child; this.pending = new Map(); this.dead = false; this.isReady = false; this.callTimeoutMs = callTimeoutMs
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject })
     // Boot can fail before detect/open awaits it; keep failure observable without
     // a process-level unhandled rejection during initial REST pairing.
@@ -10,7 +10,7 @@ export class HostChannel {
     this.bootTimer = setTimeout(() => { this.fail('E_CHIEF_BOOT_TIMEOUT'); child.kill('SIGTERM') }, bootTimeoutMs)
     child.on('message', message => {
       if (!message || typeof message !== 'object') return
-      if (message.type === 'ready') { clearTimeout(this.bootTimer); this.resolveReady(message) }
+      if (message.type === 'ready') { this.isReady = true; clearTimeout(this.bootTimer); this.resolveReady(message) }
       if (message.type === 'fatal') { this.fail('E_CHIEF_BOOT'); child.kill('SIGTERM') }
       if (message.type === 'response') {
         const p = this.pending.get(message.id)
@@ -66,16 +66,25 @@ export class HostChannel {
       try { this.child.send({ type: 'request', id, method, params }, error => { if (!error) return; const p = this.pending.get(id); if (p) { clearTimeout(p.timer); this.pending.delete(id); reject(Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })) } }) } catch { clearTimeout(timer); this.pending.delete(id); reject(Object.assign(new Error('E_CHIEF_HOST_EXIT'), { code: 'E_CHIEF_HOST_EXIT' })) }
     })
   }
-  async dispose(graceMs = 10000, termMs = 3000) {
+  async dispose(graceMs = 3000, termMs = 1500) {
     const c = this.child
     if (c.exitCode !== null || c.signalCode !== null) return
-    const wait = ms => new Promise(resolve => { const timer = setTimeout(() => { c.off('exit', done); resolve(false) }, ms); const done = () => { clearTimeout(timer); resolve(true) }; c.once('exit', done) })
-    const graceful = wait(graceMs)
-    if (c.connected) { try { c.send({ type: 'shutdown' }, () => {}) } catch {} }
-    if (await graceful) return
-    const terminated = wait(termMs); c.kill('SIGTERM')
+    const wait = ms => new Promise(resolve => {
+      const timer = setTimeout(() => { c.off('exit', done); resolve(false) }, ms)
+      timer.unref?.()
+      const done = () => { clearTimeout(timer); resolve(true) }
+      c.once('exit', done)
+    })
+    // If the child has not finished booting (`ready`), it may not have attached its IPC `message`
+    // listener yet — skip the graceful IPC wait and escalate directly to SIGTERM -> SIGKILL.
+    if (this.isReady && c.connected && graceMs > 0) {
+      const graceful = wait(graceMs)
+      try { c.send({ type: 'shutdown' }, () => {}) } catch {}
+      if (await graceful) return
+    }
+    const terminated = wait(termMs); try { c.kill('SIGTERM') } catch {}
     if (await terminated) return
-    const killed = wait(termMs); c.kill('SIGKILL')
+    const killed = wait(termMs); try { c.kill('SIGKILL') } catch {}
     if (!await killed) throw new Error('E_CHIEF_PROCESS_REMAINS')
   }
 }

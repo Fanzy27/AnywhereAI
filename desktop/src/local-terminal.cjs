@@ -176,8 +176,16 @@ function buildSshRelayTerminalEnv(baseEnv = process.env) {
   return env
 }
 
-function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDeviceId, resolveRelayTerminal }) {
-  const pty = loadPty(app)
+function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDeviceId, resolveRelayTerminal, lazyPty = false }) {
+  let ptyLoaded = !lazyPty
+  let ptyCache = lazyPty ? undefined : loadPty(app)
+  const getPty = () => {
+    if (!ptyLoaded) {
+      ptyLoaded = true
+      ptyCache = loadPty(app)
+    }
+    return ptyCache
+  }
   const records = new Map() // id -> { proc, owner, sender }
   const watchedSenders = new WeakSet()
   let quitting = false
@@ -198,7 +206,7 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDevic
   ipcMain.handle('aa:terminal:can-direct', async (event, input) => {
     trusted(event)
     return reply(async () => {
-      if (!pty) return { direct: false, kind: 'none' }
+      if (!getPty()) return { direct: false, kind: 'none' }
       const deviceId = typeof input?.deviceId === 'string' ? input.deviceId.trim() : ''
       if (!deviceId) return { direct: true, kind: 'local' }
       const localId = typeof getLocalDeviceId === 'function' ? await getLocalDeviceId() : undefined
@@ -214,6 +222,7 @@ function registerLocalTerminal({ ipcMain, trusted, app, getWindow, getLocalDevic
   ipcMain.handle('aa:terminal:open', async (event, input) => {
     trusted(event)
     return reply(async () => {
+      const pty = getPty()
       if (!pty) throw Object.assign(new Error('E_TERMINAL_UNAVAILABLE'), { code: 'E_TERMINAL_UNAVAILABLE' })
       const id = String(input?.id ?? '')
       const cols = clampInt(input?.cols, 10, 500, 80)

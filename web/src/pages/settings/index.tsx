@@ -4,7 +4,7 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Activity, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { Activity, BarChart3, CalendarClock, Compass, Cloud, Database, LayoutDashboard, LayoutGrid, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, FileText, Info, Mic, Plug, Radio, Search, Smartphone, AiMark, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
@@ -30,6 +30,7 @@ import { DataPrivacy } from './DataPrivacy'
 import { saveWidgetConfig, useWidgetConfig } from '../../lib/mobileWidgets'
 import { About } from './About'
 import { DailyDigestSettings } from './DailyDigest'
+import { TokenUsageSettings } from './TokenUsage'
 import Onboarding from './Onboarding'
 import ConsolePage from '../console'
 import { useMcpServers } from '../../features/mcp/mcpStore'
@@ -39,17 +40,17 @@ import { openFeatureGuide } from '../../features/guide/guideModel'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
+type SectionId = 'server' | 'devices' | 'agents' | 'mcp' | 'console' | 'tokens' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'widgets' | 'voice' | 'appearance' | 'data' | 'about'
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
-  { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'console', icon: Activity }] },
+  { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }, { id: 'mcp', icon: Plug }, { id: 'console', icon: Activity }, { id: 'tokens', icon: BarChart3 }] },
   { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'daily', icon: CalendarClock }, { id: 'sources', icon: Radio }] },
   { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'widgets', icon: LayoutGrid }, { id: 'voice', icon: Mic }, { id: 'appearance', icon: Palette }, { id: 'data', icon: Database }, { id: 'about', icon: Info }] },
 ]
 
 /** Phone tile colours (iOS Settings style). */
 const TILE: Record<SectionId, string> = {
-  server: 't-blue', devices: 't-green', agents: 't-teal', mcp: 't-indigo', console: 't-orange',
+  server: 't-blue', devices: 't-green', agents: 't-teal', mcp: 't-indigo', console: 't-orange', tokens: 't-violet',
   notifications: 't-orange', autonomy: 't-indigo', daily: 't-violet', sources: 't-teal',
   home: 't-blue', widgets: 't-indigo', voice: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
 }
@@ -60,6 +61,7 @@ const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   agents: (go) => <Agents go={go} />,
   mcp: (go) => <McpServers go={go} />,
   console: (go) => <ConsolePage embedded go={go} />,
+  tokens: (go) => <TokenUsageSettings go={go} />,
   notifications: (go) => <Notifications go={go} />,
   autonomy: (go) => <Autonomy go={go} />,
   daily: (go) => <DailyDigestSettings go={go} />,
@@ -92,6 +94,7 @@ function useSummaries(): Record<SectionId, string> {
     agents: hubOn ? t('settings.sum.agents', { n: agents.length }) : t('live.server.sum.off'),
     mcp: !hubOn ? t('live.server.sum.off') : mcpAttention ? t('settings.sum.mcpIssue', { n: mcpServers.length, m: mcpAttention }) : t('settings.sum.mcp', { n: mcpServers.length }),
     console: hubOn ? t('settings.sum.console', { n: activeAgents }) : t('live.server.sum.off'),
+    tokens: (hubOn || demo) ? t('settings.sum.tokens') : t('live.server.sum.off'),
     notifications: hubOn ? t('settings.sum.notificationsLive') : t('settings.sum.notificationsOff'),
     autonomy: hubOn ? t('settings.sum.autonomyLive') : t('live.server.sum.off'),
     daily: hubOn ? t('settings.sum.daily') : t('live.server.sum.off'),

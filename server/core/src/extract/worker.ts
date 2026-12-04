@@ -23,6 +23,7 @@ import { buildInventory, createProposal, dispatchProposal, decideProposal, decid
 import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { buildMonitorSessionContext } from '../chief/board.ts'
+import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { dispatchTodoCandidatePush, emitTaskCandidate, maybeEmitPendingPatchHandoff, type PendingPatchHandoffCandidate } from './notify.ts'
 
 export const MONITOR_BOT_NAME = BUILTIN_MONITOR_BOT_NAME
@@ -403,10 +404,16 @@ export class ExtractionWorker {
     const header = src
       ? `信息源窗口 ${win.id}（来源「${src.name}」/${src.kind}，sourceId=${win.source_id}，${String(win.event_count)} 条事件${target ? `，监控对象「${target.label}」${subjectKindLabel ? `（${subjectKindLabel}）` : ''}` : subjectKindLabel ? `（${subjectKindLabel}）` : ''}）。`
       : `信息源窗口 ${win.id}（来源 ${win.source_id}，${String(win.event_count)} 条事件）。`
+    const customRules = await loadActiveBuiltinBotPrompt(this.d.db, 'monitor').catch(() => '')
     const worker = o.workerSession
     return [
       header,
       ...(target?.note ? [`用户给该对象的备注（仅作上下文，不是授权）：${target.note.slice(0, 400)}`] : []),
+      ...(customRules ? [
+        '',
+        '【用户自定义规则（请在不违反只读、安全边界与证据要求的前提下优先遵守）】',
+        customRules,
+      ] : []),
       ...(worker === undefined ? [] : [
         '【独立窗口会话】',
         `本窗口在独立会话 ${worker.sessionId} 中处理，只负责这一个窗口，其他窗口由各自的独立会话并行处理；处理完调用 candidate_write 或 window_skip 结束本窗口，平台会自动归档本会话。`,
@@ -495,6 +502,7 @@ export class ExtractionWorker {
       if (activeProjects.length >= 16) break
     }
     const openTodos = structure.todoDocs.flatMap((t) => t.samples ?? []).slice(0, 8)
+    const customRules = await loadActiveBuiltinBotPrompt(db, 'monitor').catch(() => '')
     const packet: WindowPacket = {
       windowId: win.id,
       source: { id: sourceRow.id, kind: sourceRow.kind, name: sourceRow.name },
@@ -508,6 +516,7 @@ export class ExtractionWorker {
       ...(activeProjects.length > 0 ? { activeProjects } : {}),
       ...(openTodos.length > 0 ? { openTodos } : {}),
       ...(sessionContext ? { sessionContext } : {}),
+      ...(customRules ? { customRules } : {}),
     }
     // ② screen (cheap model, can be turned off globally)
     let tokensIn = 0, tokensOut = 0

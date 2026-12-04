@@ -294,18 +294,22 @@ class ClaudeSession implements AdapterSession {
     }
     const rawUsage = ev['usage'] as Record<string, number> | undefined
     const t = rawUsage && typeof rawUsage === 'object' ? totals(rawUsage) : undefined
+    const alreadyReportedStepTokens = this.turnContextTokens !== undefined
     const ctxTokens = this.turnContextTokens ?? (t && t.input > 0 ? t.input : null)
     const win = this.contextWindow ?? null
     // Avoid emitting a redundant duplicate usage event when `assistant` already reported per-call context tokens
     // and `result` carries no `modelUsage.contextWindow` update.
-    if (!sawModelWindow && this.turnContextTokens !== undefined) return
+    if (!sawModelWindow && alreadyReportedStepTokens) return
     if (ctxTokens === null && win === null && (!t || (t.input <= 0 && t.output <= 0))) return
     const pct = ctxTokens !== null && win !== null && win > 0 ? Math.round((ctxTokens / win) * 1000) / 10 : null
+    // When `assistant` already emitted per-step `tokens`, emit only `context` here so cumulative `result.usage`
+    // does not double-count turn token spend.
+    const includeTokens = !alreadyReportedStepTokens && t !== undefined
     this.emitter.emit({
       kind: 'usage',
       usage: {
         ...(ctxTokens !== null || win !== null ? { context: { tokens: ctxTokens, contextWindow: win, percent: pct } } : {}),
-        ...(t ? { tokens: t } : {}),
+        ...(includeTokens ? { tokens: t } : {}),
       },
     })
   }
@@ -799,18 +803,21 @@ class ClaudeSession implements AdapterSession {
         this.resumeLateSteerTurnIfNeeded(path)
         const directMsg = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
         const streamEvent = ev.event as { type?: string; message?: { usage?: Record<string, number> } } | undefined
-        const msgUsage = directMsg?.usage ?? (streamEvent?.type === 'message_start' ? streamEvent.message?.usage : undefined)
+        const isStreamPrelude = directMsg?.usage === undefined && streamEvent?.type === 'message_start'
+        const msgUsage = directMsg?.usage ?? (isStreamPrelude ? streamEvent?.message?.usage : undefined)
         if (msgUsage !== undefined && path.length === 0) {
           const t = totals(msgUsage)
           if (t.input > 0) this.turnContextTokens = t.input
           if (t.input > 0 || t.output > 0) {
             const win = this.contextWindow ?? null
             const pct = t.input > 0 && win !== null && win > 0 ? Math.round((t.input / win) * 1000) / 10 : null
+            // `message_start` carries prelude context occupancy (output=0); emit `tokens` only on the finalized
+            // `assistant` frame so every model call is counted exactly once in daily token totals.
             this.emitter.emit({
               kind: 'usage',
               usage: {
                 ...(t.input > 0 ? { context: { tokens: t.input, contextWindow: win, percent: pct } } : {}),
-                tokens: t,
+                ...(!isStreamPrelude ? { tokens: t } : {}),
               },
             })
           }

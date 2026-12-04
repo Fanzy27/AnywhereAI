@@ -3,7 +3,7 @@
  * Replaces the old hardcoded 3-way PermissionControl + duplicate Plan Mode toggle + raw <select>
  * with one clean popover anchored above the composer, styled to match WorkspaceControl & ModelPopover.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Eye, LayoutList, ShieldAlert, ShieldCheck } from 'lucide-react'
 import type { AgentModeDecl } from '../../lib/api/protocol'
 import { useT } from '../../lib/i18n'
@@ -16,7 +16,7 @@ function readNativeNames(): boolean {
   try { return globalThis.localStorage?.getItem(NATIVE_NAMES_KEY) === '1' } catch { return false }
 }
 
-function ModeIcon({ tone, size = 14 }: { tone: ModeTone; size?: number }) {
+export function ModeIcon({ tone, size = 14 }: { tone: ModeTone; size?: number }) {
   switch (tone) {
     case 'plan':
       return <LayoutList size={size} strokeWidth={1.8} className="cx-mode-ic is-plan" aria-hidden />
@@ -43,7 +43,9 @@ export function ModePicker({
   const t = useT()
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
+  const [menuShift, setMenuShift] = useState(0)
   const [nativeNames, setNativeNames] = useState(readNativeNames)
   const toggleNativeNames = () => {
     const next = !nativeNames
@@ -78,6 +80,25 @@ export function ModePicker({
   useEffect(() => {
     if (disabled && open) setOpen(false)
   }, [disabled, open])
+
+  // Clamp right-anchored popover inside narrow viewports so it never clips off the left edge.
+  useLayoutEffect(() => {
+    if (!open) { setMenuShift(0); return }
+    const clamp = () => {
+      const root = rootRef.current
+      const menu = menuRef.current
+      if (!root || !menu) return
+      const rootRect = root.getBoundingClientRect()
+      const menuW = menu.offsetWidth || 240
+      const naturalLeft = rootRect.right - menuW
+      const overflowLeft = Math.max(0, 12 - naturalLeft)
+      const maxShift = Math.max(0, window.innerWidth - 12 - rootRect.right)
+      setMenuShift(Math.round(Math.min(overflowLeft, maxShift)))
+    }
+    clamp()
+    window.addEventListener('resize', clamp)
+    return () => window.removeEventListener('resize', clamp)
+  }, [open, modes.length])
 
   const activeMode = modes.find((m) => m.id === activeModeId) ?? modes[0]
   const effectiveId = activeMode?.id ?? activeModeId
@@ -125,7 +146,9 @@ export function ModePicker({
 
       {open && (
         <div
+          ref={menuRef}
           className="cx-mode-menu"
+          style={menuShift > 0 ? { right: `${-menuShift}px` } : undefined}
           role="listbox"
           aria-label={t('cx.pref.mode')}
           onKeyDown={(e) => {

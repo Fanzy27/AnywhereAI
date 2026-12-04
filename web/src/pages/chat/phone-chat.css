@@ -168,28 +168,48 @@
 .app-phone .ph-push .chat-bottom-dock { background: transparent !important; background-image: none !important; border: 0 !important; box-shadow: none !important; }
 .app-phone .ph-push .chat-bottom-dock::before, .app-phone .ph-push .chat-bottom-dock::after { display: none !important; }
 .app-phone.kb-open .ph-push .ph-composer.chat-composer { padding-bottom: 8px !important; }
-.ph-input-row { position: relative; display: flex; align-items: flex-end; gap: 8px; }
-.ph-round { flex: none; width: 46px; height: 46px; margin-bottom: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--text-2); background: var(--ph-composer-bg, var(--ph-cell)); border: 1px solid var(--ph-composer-border, var(--ph-hair)); box-shadow: var(--ph-composer-shadow, none); }
-.ph-round:active { transform: scale(.94); }
-.ph-round:disabled, .ph-round[aria-disabled="true"] { opacity: .45; }
-.app-phone .ph-composer .ph-field.chat-box { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 46px; padding: 0 !important; border-radius: 26px !important; background: var(--ph-composer-bg, var(--ph-field)) !important; border: 1px solid var(--ph-composer-border, var(--ph-hair)) !important; box-shadow: var(--ph-composer-shadow, 0 2px 8px rgba(0, 0, 0, .04)) !important; }
-:root[data-theme="dark"] .app-phone .ph-composer .ph-field.chat-box { border-color: rgba(255, 255, 255, .115) !important; box-shadow: 0 4px 18px rgba(0, 0, 0, .45) !important; }
+.app-phone .ph-composer .ph-field.chat-box { width: 100%; min-width: 0; display: flex; flex-direction: column; min-height: 76px; padding: 0 !important; border-radius: 22px !important; background: var(--ph-composer-bg, var(--ph-field)) !important; border: 1px solid var(--ph-composer-border, var(--ph-hair)) !important; box-shadow: var(--ph-composer-shadow, 0 2px 10px rgba(0, 0, 0, .05)) !important; }
+:root[data-theme="dark"] .app-phone .ph-composer .ph-field.chat-box { border-color: rgba(255, 255, 255, .12) !important; box-shadow: 0 6px 22px rgba(0, 0, 0, .48) !important; }
 .app-phone .ph-composer .ph-field.chat-box:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--ph-hair)) !important; }
-.ph-field-row { display: flex; align-items: flex-end; }
-.app-phone .ph-composer .chat-input { flex: 1; min-width: 0; min-height: 44px !important; max-height: 132px !important; padding: 11px 4px 11px 16px !important; font-size: 16px !important; line-height: 1.38 !important; background: none !important; border: 0 !important; resize: none; }
-.ph-send { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--on-accent); }
+.app-phone .ph-composer .chat-input { width: 100%; min-width: 0; min-height: 36px !important; max-height: 132px !important; padding: 10px 14px 2px !important; font-size: 16px !important; line-height: 1.4 !important; background: none !important; border: 0 !important; resize: none; }
+.ph-toolbar { display: flex; align-items: center; flex-wrap: nowrap; min-width: 0; gap: 4px; padding: 2px 8px 7px; }
+.ph-toolbar > .grow { flex: 1 1 4px; min-width: 4px; }
+.ph-tool-btn { position: relative; flex: none; width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; border: 0; padding: 0; background: transparent; color: var(--text-2); transition: background-color 120ms ease, color 120ms ease, transform 100ms ease; }
+.ph-tool-btn::before { content: ""; position: absolute; inset: -5px -3px; }
+.ph-tool-btn:active { background: var(--surface-3); transform: scale(.94); }
+.ph-tool-btn:disabled, .ph-tool-btn[aria-disabled="true"] { opacity: .42; }
+.ph-model-btn { position: relative; flex: 0 1 auto; min-width: 0; max-width: 100%; height: 34px; padding: 0 8px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 14px; font-weight: 400; line-height: 1; white-space: nowrap; overflow: hidden; transition: background-color 120ms ease, color 120ms ease; }
+.ph-model-btn::before { content: ""; position: absolute; inset: -5px -2px; }
+.ph-model-btn:active { background: var(--surface-3); color: var(--text); }
+.ph-model-btn:disabled { opacity: .45; }
+.ph-model-label { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-model-chev { flex: none; opacity: .62; }
+.ph-mode-btn.is-plan { color: var(--info, #2563eb); background: color-mix(in srgb, var(--info, #2563eb) 12%, transparent); }
+.ph-mode-btn.is-danger { color: var(--warn, #b45309); background: color-mix(in srgb, var(--warn, #d97706) 13%, transparent); }
+:root[data-theme="dark"] .ph-mode-btn.is-plan { color: color-mix(in srgb, var(--info, #60a5fa) 92%, #ffffff); background: color-mix(in srgb, var(--info, #60a5fa) 18%, transparent); }
+:root[data-theme="dark"] .ph-mode-btn.is-danger { color: color-mix(in srgb, var(--warn, #fbbf24) 92%, #ffffff); background: color-mix(in srgb, var(--warn, #f59e0b) 18%, transparent); }
+.ph-voice-btn.is-requesting { color: var(--accent); }
+.ph-voice-btn.is-recording { color: var(--danger); background: var(--danger-soft, rgba(201, 65, 74, .14)); }
+.ph-send { position: relative; flex: none; width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; color: var(--on-accent); }
+.ph-send::before { content: ""; position: absolute; inset: -5px -4px; }
 .ph-send > span { width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--accent); transition: transform .12s var(--ph-ease), opacity .12s; }
 .ph-send:active > span { transform: scale(.9); }
 .ph-send:disabled > span { background: var(--surface-3); color: var(--ph-gray); }
 .ph-send.is-voice > span { background: none; color: var(--text-2); }
 .ph-send.is-voice.is-recording > span { background: var(--danger); color: var(--on-danger); }
 .ph-send.is-stop > span { background: color-mix(in srgb, var(--danger, #e5534b) 16%, var(--surface-3)); color: var(--danger, #e5534b); }
-.app-phone .ph-composer .cx-reply-quote { margin: 8px 8px 0 !important; border-radius: 14px; }
+.app-phone .ph-composer .cx-reply-quote { margin: 8px 10px 0 !important; border-radius: 14px; }
 .app-phone .ph-composer .cx-att-row { padding: 8px 10px 0; }
 .app-phone .ph-composer .cx-att-error-bar { padding: 4px 12px 2px; }
 
+/* dedicated phone mode picker bottom sheet */
+.ph-mode-sheet-list { display: flex; flex-direction: column; gap: 4px; padding-bottom: 6px; }
+.ph-mode-sheet-opt { min-height: 52px; padding: 10px 12px; border-radius: 12px; }
+.ph-mode-sheet-opt .cx-mode-opt-label { font-size: 15px; }
+.ph-mode-sheet-opt .cx-mode-opt-desc { font-size: 13px; }
+
 /* settings sheet rows (Overlay portals to body: scoped by the .ph-opts container; airy surface-2 card on crisp white sheet) */
-.ph-opts { display: flex; flex-direction: column; background: var(--surface-2); border-radius: 14px; overflow: hidden; margin-bottom: 8px; }
+.ph-opts { display: flex; flex-direction: column; background: var(--surface-2); border-radius: 14px; overflow: visible; margin-bottom: 8px; }
 .ph-opt-row { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 6px 12px 6px 16px; }
 .ph-opt-row.is-stack { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 16px; }
 .ph-opt-row.is-stack .ph-opt-control { justify-content: flex-start; }
@@ -259,6 +279,7 @@
 .ph-decision-sheet .cx-decision-decline { min-height: 46px; width: 100%; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text-2); font-size: 15px; font-weight: 400; }
 /* plan mode as an iOS switch (standalone toggle only; unified mode pills use .ph-mode-pill) */
 .ph-opt-control .cx-toggle:not(.ph-mode-pill) { position: relative; width: 51px; min-height: 31px !important; height: 31px; padding: 0 !important; border-radius: 999px; border: 0 !important; font-size: 0 !important; color: transparent; background: var(--ph-fill) !important; transition: background .2s; }
+.ph-opt-control .cx-toggle:not(.ph-mode-pill) > * { display: none; }
 .ph-opt-control .cx-toggle:not(.ph-mode-pill)::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, .18); transition: transform .22s var(--ph-ease); }
 .ph-opt-control .cx-toggle:not(.ph-mode-pill).is-on { background: #34a853 !important; }
 .ph-opt-control .cx-toggle:not(.ph-mode-pill).is-on::after { transform: translateX(20px); }
@@ -312,17 +333,6 @@
 /* typing: the keyboard covers the home indicator, so the safe-area padding under the field would be an empty band.
    :focus-within also covers WKWebView builds where the visual-viewport check (kb-open) never fires. */
 .app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 8px !important; }
-/* settings & voice buttons inside the field, left of send (replaces the separate summary row) */
-.ph-opts-btn { position: relative; flex: none; width: 36px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--ph-gray); background: none; }
-.ph-opts-btn::before { content: ""; position: absolute; inset: 0 0 0 -6px; }   /* 44pt hit area without overlapping voice button */
-.ph-opts-btn:active { opacity: .45; }
-.ph-opts-btn:disabled { opacity: .4; }
-.ph-voice-btn { position: relative; flex: none; width: 38px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--ph-gray); background: none; border: 0; padding: 0; }
-.ph-voice-btn::before { content: ""; position: absolute; inset: 0 -2px 0 0; }  /* comfortable tap area without overlapping opts/send */
-.ph-voice-btn:active { opacity: .45; }
-.ph-voice-btn:disabled { opacity: .4; }
-.ph-voice-btn.is-requesting { color: var(--accent); }
-.ph-voice-btn.is-recording { color: var(--danger); }
 .app-phone .ph-composer .cx-voice-bar {
   margin: 8px 8px 0;
   padding: 6px 8px;
@@ -344,7 +354,6 @@
 .app-phone .ph-composer .cx-voice-insert { min-height: 34px; padding: 0 11px; font-size: 13px; }
 .app-phone .ph-composer .cx-voice-wave { flex: 0 1 72px; min-width: 44px; }
 .app-phone .ph-composer .cx-voice-msg { font-size: 13px; }
-.app-phone .ph-composer .ph-field-row .chat-input { padding-right: 0 !important; }
 .app-phone .ph-push .ph-composer.chat-composer { padding-top: 6px !important; }
 .app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 4px !important; }
 

@@ -97,7 +97,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     `SELECT r.request_id,r.agent_id,r.session_id,s.privacy AS session_privacy,r.completion
        FROM agent_dispatch_receipts r
        LEFT JOIN sessions s ON s.id = r.session_id
-      WHERE r.completed_at IS NOT NULL AND r.reply_to='chief' AND COALESCE(s.state, 'idle') <> 'archived'
+      WHERE r.completed_at IS NOT NULL AND r.suppressed_at IS NULL AND r.completion IS NOT NULL AND r.reply_to='chief' AND COALESCE(s.state, 'idle') <> 'archived'
       ORDER BY r.completed_at DESC,r.request_id LIMIT 4`)).rows
   const devName = new Map(devices.map((d) => [d.id, d.name]))
   // Durable presence: one row per device, read on demand. Never written into a session timeline (bugfix-contract §3.8).

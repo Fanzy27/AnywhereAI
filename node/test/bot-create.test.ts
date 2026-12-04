@@ -312,3 +312,88 @@ test('createDeviceManager wires dynamic botHost, capabilities, onMcpSync, refres
     await hub.close()
   }
 })
+
+test('node.bot.create, node.bot.delete, and refreshAgents update declarations incrementally without re-probing existing local CLI agents', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-bot-inc-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+
+  let cliDetectCalls = 0
+  let cliProbeCapCalls = 0
+  let cliCatalogCalls = 0
+  const slowCliAdapter: AgentAdapter = {
+    kind: 'codex',
+    async detect() {
+      cliDetectCalls++
+      if (cliDetectCalls > 1) throw new Error('unexpected re-detect of existing CLI agent during bot create/delete')
+      return { found: true, signedIn: 'yes', version: '0.1.0' }
+    },
+    async probeCapabilities() {
+      cliProbeCapCalls++
+      if (cliProbeCapCalls > 1) throw new Error('unexpected re-probeCapabilities of existing CLI agent')
+    },
+    async listModels() { return [] },
+    async catalog() {
+      cliCatalogCalls++
+      if (cliCatalogCalls > 1) throw new Error('unexpected re-catalog of existing CLI agent during bot create/delete')
+      return catalogInfo('gpt-5')
+    },
+    capabilities: () => ({ fork: 'native', ask: ['fork'], steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true }),
+    dispose: async () => undefined,
+    open: async () => { throw new Error('not opened in test') },
+  }
+
+  const superFake = fakeAdapter('deepseek-chat')
+  let seq = 0
+  const botHost: DeviceBotHost = {
+    async create(input) {
+      seq++
+      const f = fakeAdapter(input.model ?? 'deepseek-chat')
+      return { agent: { id: `bot-inc-${seq}`, name: input.name, kind: 'server-bot', model: input.model ?? 'deepseek-chat', eagerResume: true, adapter: f.adapter } }
+    },
+    async delete() { return { deleted: true } },
+  }
+
+  const locations = resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace } })
+  const node = new DeviceNode({
+    hubUrl: hub.url, homeDir, stateDir: join(root, 'state'), locations,
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'local-mac', platform: 'macos', os: { name: 'darwin' }, app: { name: 'AnywhereAI', version: '0.1.0' } },
+    agents: [
+      { id: 'dsh', name: 'Anywhere', kind: 'super', model: 'deepseek-chat', eagerResume: true, adapter: superFake.adapter },
+      { id: 'codex', name: 'Codex', adapter: slowCliAdapter },
+    ],
+    botHost,
+    backoff: { baseMs: 20, capMs: 100 },
+  })
+
+  try {
+    hub.pairCodes.add('inc-code-1234')
+    await node.link.pair('inc-code-1234')
+    await node.start()
+    await waitFor(() => hub.hellos.length > 0, 6000, 'initial hello')
+    assert.equal(cliDetectCalls, 1)
+    assert.equal(cliProbeCapCalls, 1)
+    assert.equal(cliCatalogCalls, 1)
+
+    // Create bot: must ONLY probe the new bot, NEVER re-probe existing local CLI agent (even if cache expired)
+    const created = await hub.call('node.bot.create', { name: 'Project Keeper' })
+    assert.equal(created.agent.id, 'bot-inc-1')
+    assert.equal(cliDetectCalls, 1, 'node.bot.create must not re-detect existing CLI agents')
+    assert.equal(cliProbeCapCalls, 1, 'node.bot.create must not re-probe capabilities of existing CLI agents')
+    assert.equal(cliCatalogCalls, 1, 'node.bot.create must not re-probe catalog of existing CLI agents')
+    assert.deepEqual((hub.updates.at(-1) as any).agents.map((a: any) => a.id), ['dsh', 'codex', 'bot-inc-1'])
+
+    // Delete bot: must drop deleted bot without re-probing existing CLI agents
+    const del = await hub.call('node.bot.delete', { agentId: 'bot-inc-1' })
+    assert.deepEqual(del, { deleted: true })
+    assert.equal(cliDetectCalls, 1, 'node.bot.delete must not re-detect existing CLI agents')
+    assert.equal(cliProbeCapCalls, 1, 'node.bot.delete must not re-probe capabilities of existing CLI agents')
+    assert.equal(cliCatalogCalls, 1, 'node.bot.delete must not re-probe catalog of existing CLI agents')
+    assert.deepEqual((hub.updates.at(-1) as any).agents.map((a: any) => a.id), ['dsh', 'codex'])
+  } finally {
+    await node.stop()
+    await hub.close()
+  }
+})

@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PROJECT_BOT_TOOLS } from '@anywhereai/protocol'
+import { PROJECT_BOT_TOOLS, ProtocolError } from '@anywhereai/protocol'
 import { parseTodos, applyTodoPatch } from '@anywhereai/docs'
 import { makeEnv, nodeHello, openSse, TestDevice, waitFor, ADMIN, type Env } from './helpers.ts'
 
@@ -1934,6 +1934,131 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
 
       devHost.close()
       devOther.close()
+    } finally {
+      await env.close()
+    }
+  })
+
+  test('regression: re-entrant POST /api/v1/chief/project-bot inside node.session.open never deadlocks project creation, bot enable, or rollback', async () => {
+    const env = await makeEnv()
+    try {
+      const pHost = await env.pairDevice('local-host')
+      const devHost = new TestDevice(env, pHost.token, 'local-host')
+      devHost.agents = [superDecl('dsh', 'Anywhere'), cliDecl('codex', 'Codex')]
+      let seq = 0
+      wireDeviceHandlers(devHost, { nextBotId: () => `bot_reentrant_${++seq}` })
+
+      const chiefToken = await pairChiefToken(env)
+      const origOpen = devHost.handlers.get('node.session.open')!
+      let failOpenAfterProvision = false
+      const provisionedDuringOpen: Array<{ agentId: string; projectId: string; status: number; token?: string }> = []
+
+      // Mirror real `agents/runtime/host.mjs` `open` -> `pinBotTools`: fetch `/api/v1/chief/project-bots` and
+      // immediately call `POST /api/v1/chief/project-bot` BEFORE returning from `node.session.open`.
+      devHost.handlers.set('node.session.open', async (p: any) => {
+        if (typeof p.agentId === 'string' && p.agentId.startsWith('bot_reentrant_')) {
+          const listRes = await env.http('GET', '/api/v1/chief/project-bots', { token: chiefToken })
+          assert.equal(listRes.status, 200, JSON.stringify(listRes.body))
+          const entry = (listRes.body.projectBots as any[]).find((b) => b.botAgentId === p.agentId)
+          assert.ok(entry?.projectId, `expected ${p.agentId} in /api/v1/chief/project-bots before open`)
+
+          const provRes = await Promise.race([
+            env.http('POST', '/api/v1/chief/project-bot', {
+              token: chiefToken,
+              body: { agentId: p.agentId, projectId: entry.projectId },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('DEADLOCK: POST /api/v1/chief/project-bot stalled inside node.session.open')), 3_000),
+            ),
+          ])
+          provisionedDuringOpen.push({
+            agentId: p.agentId,
+            projectId: entry.projectId,
+            status: provRes.status,
+            ...(typeof provRes.body?.token === 'string' ? { token: provRes.body.token } : {}),
+          })
+          if (failOpenAfterProvision) {
+            throw new ProtocolError('E_AGENT_UNAVAILABLE', 'simulated open failure after re-entrant provision')
+          }
+        }
+        return origOpen(p)
+      })
+
+      await devHost.connect()
+
+      // 1) POST /api/v1/projects with enableBot: true completes immediately without deadlocking
+      const t0 = Date.now()
+      const c1 = await env.http('POST', '/api/v1/projects', {
+        body: {
+          deviceId: pHost.deviceId,
+          rootPath: '/work/reentrant-create',
+          name: 'Reentrant Create',
+          enableBot: true,
+          docMode: 'create_template',
+        },
+      })
+      const createElapsedMs = Date.now() - t0
+      assert.equal(c1.status, 201, JSON.stringify(c1.body))
+      assert.ok(createElapsedMs < 3_000, `expected fast project creation, took ${createElapsedMs}ms`)
+      assert.equal(provisionedDuringOpen.length, 1)
+      assert.equal(provisionedDuringOpen[0]!.status, 200)
+      assert.ok(provisionedDuringOpen[0]!.token, 'token must be issued inside node.session.open')
+      // Token issued during open is valid and immediately usable on scoped MCP
+      const boardRes = await env.http('GET', `/api/v1/projects/${c1.body.project.id}/board`, {
+        token: provisionedDuringOpen[0]!.token,
+      })
+      assert.equal(boardRes.status, 200)
+
+      // 2) POST /api/v1/projects/:id/bot (enabling a bot on an existing project) also never deadlocks
+      const c2 = await env.http('POST', '/api/v1/projects', {
+        body: {
+          deviceId: pHost.deviceId,
+          rootPath: '/work/reentrant-enable',
+          name: 'Reentrant Enable',
+          enableBot: false,
+        },
+      })
+      assert.equal(c2.status, 201, JSON.stringify(c2.body))
+      const t1 = Date.now()
+      const en = await env.http('POST', `/api/v1/projects/${c2.body.project.id}/bot`, {
+        body: { enabled: true, docMode: 'none' },
+      })
+      const enableElapsedMs = Date.now() - t1
+      assert.equal(en.status, 200, JSON.stringify(en.body))
+      assert.ok(enableElapsedMs < 3_000, `expected fast configureBot, took ${enableElapsedMs}ms`)
+      assert.equal(provisionedDuringOpen.length, 2)
+      assert.equal(provisionedDuringOpen[1]!.status, 200)
+      assert.ok(provisionedDuringOpen[1]!.token)
+
+      // 3) If node.session.open fails AFTER re-entrant provision succeeded, rollback revokes the token and cleans policies
+      failOpenAfterProvision = true
+      const c3 = await env.http('POST', '/api/v1/projects', {
+        body: {
+          deviceId: pHost.deviceId,
+          rootPath: '/work/reentrant-rollback',
+          name: 'Reentrant Rollback',
+          enableBot: true,
+          docMode: 'none',
+        },
+      })
+      failOpenAfterProvision = false
+      assert.equal(c3.status, 503, JSON.stringify(c3.body))
+      assert.equal(provisionedDuringOpen.length, 3)
+      const rolledBack = provisionedDuringOpen[2]!
+      assert.equal(rolledBack.status, 200)
+      assert.ok(rolledBack.token)
+      const activeTokens = (await env.db.query<{ id: string }>(
+        `SELECT id FROM device_tokens WHERE project_id = $1 AND revoked_at IS NULL`,
+        [rolledBack.projectId],
+      )).rows
+      assert.equal(activeTokens.length, 0, 'rollback must revoke token issued during failed open')
+      const leakedPolicies = (await env.db.query<{ tool: string }>(
+        `SELECT tool FROM agent_tool_policies WHERE agent_id = $1`,
+        [rolledBack.agentId],
+      )).rows
+      assert.equal(leakedPolicies.length, 0, 'rollback must remove agent_tool_policies')
+
+      devHost.close()
     } finally {
       await env.close()
     }

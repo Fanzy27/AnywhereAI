@@ -236,6 +236,9 @@ export interface CreateProjectResponse {
   collectedSessionIds: string[]
 }
 
+/** Creating/configuring/archiving a project with a Project Bot invokes device bot RPCs + doc commits; exceed the 15 s default. */
+export const PROJECT_BOT_MUTATION_TIMEOUT_MS = 60_000
+
 export function createProjectsApi(client: HubClient) {
   return {
     async list(query?: { status?: ProjectStatus | 'all'; deviceId?: string; includeStats?: boolean }): Promise<ProjectView[]> {
@@ -265,7 +268,11 @@ export function createProjectsApi(client: HubClient) {
     },
 
     async create(input: CreateProjectInput): Promise<CreateProjectResponse> {
-      const res = await client.post<{ project: unknown; collectedSessions?: number; collectedSessionIds?: string[] }>('/api/v1/projects', input)
+      const res = await client.post<{ project: unknown; collectedSessions?: number; collectedSessionIds?: string[] }>(
+        '/api/v1/projects',
+        input,
+        { timeoutMs: PROJECT_BOT_MUTATION_TIMEOUT_MS },
+      )
       const project = mapProjectView(res.project)
       if (!project) throw new Error('Invalid project payload from create')
       return {
@@ -283,14 +290,20 @@ export function createProjectsApi(client: HubClient) {
     },
 
     async archive(id: string): Promise<ProjectView> {
-      const res = await client.delete<{ project: unknown }>(`/api/v1/projects/${encodeURIComponent(id)}`)
+      const res = await client.delete<{ project: unknown }>(`/api/v1/projects/${encodeURIComponent(id)}`, {
+        timeoutMs: PROJECT_BOT_MUTATION_TIMEOUT_MS,
+      })
       const project = mapProjectView(res.project)
       if (!project) throw new Error(`Invalid project payload from archive ${id}`)
       return project
     },
 
     async configureBot(id: string, action: ProjectBotAction): Promise<ProjectView> {
-      const res = await client.post<{ project: unknown }>(`/api/v1/projects/${encodeURIComponent(id)}/bot`, action)
+      const res = await client.post<{ project: unknown }>(
+        `/api/v1/projects/${encodeURIComponent(id)}/bot`,
+        action,
+        { timeoutMs: PROJECT_BOT_MUTATION_TIMEOUT_MS },
+      )
       const project = mapProjectView(res.project)
       if (!project) throw new Error(`Invalid project payload from configureBot ${id}`)
       return project

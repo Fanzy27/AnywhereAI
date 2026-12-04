@@ -251,6 +251,7 @@ if (role === 'agent') {
   // tools (including `device_tools`/`device_call` for project & host devices) whose defaults track live project config. Never fall back to Chief's mcpConfig.
   const projectBotsByAgentId=new Map()
   const projectMcpConfigs=new Map()
+  const projectProvisionInFlight=new Map()
   const PROJECT_BOT_REGISTRY_TTL_MS=2_000
   let projectBotsSyncedAt=0
   let projectBotsSyncPromise=null
@@ -364,7 +365,14 @@ if (role === 'agent') {
       if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
       if(!projectCfg||projectCfg.projectId!==registryMeta.projectId){
-        const fetched=await provisionProjectBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id,projectId:registryMeta.projectId})
+        const provKey=`${bot.id}\u0000${registryMeta.projectId}`
+        let provPromise=projectProvisionInFlight.get(provKey)
+        if(!provPromise){
+          provPromise=provisionProjectBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id,projectId:registryMeta.projectId})
+            .finally(()=>{if(projectProvisionInFlight.get(provKey)===provPromise)projectProvisionInFlight.delete(provKey)})
+          projectProvisionInFlight.set(provKey,provPromise)
+        }
+        const fetched=await provPromise
         if(fetched){
           projectCfg={projectId:registryMeta.projectId,mcpConfig:{...mcpConfig,headers:{authorization:'Bearer '+fetched}}}
           projectMcpConfigs.set(bot.id,projectCfg)

@@ -166,7 +166,8 @@ function sampleProject(overrides: Record<string, unknown> = {}) {
 
 test('projectsApi wraps CRUD/bot/collect/board endpoints and maps Project error codes symmetrically', async () => {
   const { HubClient, isApiError } = await loadTs<typeof import('../src/lib/api/client.ts')>('../src/lib/api/client.ts')
-  const { createProjectsApi } = await loadTs<typeof import('../src/lib/api/projects.ts')>('../src/lib/api/projects.ts')
+  const { createProjectsApi, PROJECT_BOT_MUTATION_TIMEOUT_MS } = await loadTs<typeof import('../src/lib/api/projects.ts')>('../src/lib/api/projects.ts')
+  assert.ok(PROJECT_BOT_MUTATION_TIMEOUT_MS >= 60_000, 'project bot mutations must use an extended timeout (> 15 s default)')
   const { errText } = await loadTs<typeof import('../src/features/live/errors.ts')>('../src/features/live/errors.ts')
   const { default: enLive } = await loadTs<{ default: Record<string, string> }>('../src/i18n/en/live.ts')
   const { default: zhLive } = await loadTs<{ default: Record<string, string> }>('../src/i18n/zh/live.ts')

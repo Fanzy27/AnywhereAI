@@ -548,25 +548,25 @@ export class DeviceNode {
   private deviceInfo(): DeviceInfo { return { ...this.o.device, id: this.o.store.load()?.deviceId ?? this.localId } as DeviceInfo }
 
   // ── hello ───────────────────────────────────────────────────────────────────────────────────────────────────────
-  async declareAgents(): Promise<AgentDecl[]> {
-    const out: AgentDecl[] = []
-    for (const a of this.o.agents) {
-      const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
-      if (d.found && d.signedIn !== 'no') await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
-      // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
-      const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
-      const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
-      const loginHint = defaultLoginHintForAgent(a)
-      out.push({
-        id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
-        engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
-        state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
-        ...(loginHint ? { loginHint } : {}),
-        capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined },
-        defaultPermission: a.defaultPermission ?? this.workspace.permissionMode,
-      })
+  private async declareAgent(a: AgentEntry): Promise<AgentDecl> {
+    const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
+    if (d.found && d.signedIn !== 'no') await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
+    // The agent's default model is a real device fact (the catalogue's default), not a configured placeholder.
+    const cat = d.found && d.signedIn !== 'no' ? await this.agentCatalog(a.id).catch(() => undefined) : undefined
+    const engineModel = cat?.model ?? cat?.models[0]?.id ?? a.model
+    const loginHint = defaultLoginHintForAgent(a)
+    return {
+      id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
+      engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
+      state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
+      ...(loginHint ? { loginHint } : {}),
+      capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined },
+      defaultPermission: a.defaultPermission ?? this.workspace.permissionMode,
     }
-    return out
+  }
+
+  async declareAgents(): Promise<AgentDecl[]> {
+    return Promise.all(this.o.agents.map((a) => this.declareAgent(a)))
   }
 
   /**
@@ -797,8 +797,22 @@ export class DeviceNode {
     return { agents: this.agentDecls, changed }
   }
   private agentDecls: AgentDecl[] = []
-  async refreshAgents(opts: { eagerOpen?: boolean } = {}): Promise<void> {
-    this.agentDecls = await this.declareAgents()
+  async refreshAgents(opts: { eagerOpen?: boolean; incremental?: boolean; onlyIds?: ReadonlySet<string> } = {}): Promise<void> {
+    if (opts.incremental && this.agentDecls.length > 0) {
+      const prevById = new Map(this.agentDecls.map((d) => [d.id, d]))
+      this.agentDecls = await Promise.all(
+        this.o.agents.map((a) => {
+          const prev = prevById.get(a.id)
+          if (prev && !(opts.onlyIds?.has(a.id))) {
+            const nextName = a.name ?? a.id
+            return prev.name === nextName ? prev : { ...prev, name: nextName }
+          }
+          return this.declareAgent(a)
+        }),
+      )
+    } else {
+      this.agentDecls = await this.declareAgents()
+    }
     this.revision++
     this.syncAuthRecheckTimer()
     // Restore any persisted sessions belonging to newly registered agents (e.g. Project Bots discovered from DS-Bot
@@ -2053,17 +2067,23 @@ export class DeviceNode {
     this.terminalCloseTimer = undefined
     this.localSources.stop()
     await this.terminals.closeAll()
-    // Close active running sessions BEFORE detaching `r.off` and stopping the link so terminal `turn_ended(aborted)`
+    // Close active running sessions concurrently BEFORE detaching `r.off` and stopping the link so terminal `turn_ended(aborted)`
     // events are durably persisted into `outbox.jsonl` (and flushed best-effort before socket close).
     let hadActive = false
+    const activeCloseTasks: Promise<void>[] = []
     for (const r of this.recs.values()) {
       if (r.session !== undefined && (r.session.state() === 'running' || r.gate.isHeld())) {
         hadActive = true
-        await r.session.close().catch(() => undefined)
-        r.gate.settleAborted(true)
+        activeCloseTasks.push(
+          r.session.close()
+            .catch(() => undefined)
+            .finally(() => { r.gate.settleAborted(true); r.gate.dispose() }),
+        )
+      } else {
+        r.gate.dispose()
       }
-      r.gate.dispose()
     }
+    if (activeCloseTasks.length > 0) await Promise.allSettled(activeCloseTasks)
     if (hadActive && this.link.state() === 'online' && this.link.outbox.size() > 0) {
       await Promise.race([
         this.link.flush().catch(() => undefined),
@@ -2071,8 +2091,13 @@ export class DeviceNode {
       ])
     }
     await this.link.stop()
-    for (const r of this.recs.values()) { r.off?.(); await r.session?.close().catch(() => undefined) }
-    for (const a of this.o.agents) await a.adapter.dispose().catch(() => undefined)
+    await Promise.allSettled(
+      [...this.recs.values()].map(async (r) => {
+        r.off?.()
+        await r.session?.close().catch(() => undefined)
+      }),
+    )
+    await Promise.allSettled(this.o.agents.map((a) => a.adapter.dispose().catch(() => undefined)))
   }
 
   /** Wake the underlying hub WebSocket after OS sleep/resume or network change. */
@@ -3261,7 +3286,9 @@ export class DeviceNode {
         ...(created.agent.model !== undefined ? { model: created.agent.model } : {}),
         ...(created.agent.eagerResume !== undefined ? { eagerResume: created.agent.eagerResume } : {}),
       })
-      await this.refreshAgents()
+      // Incremental refresh: only declare the newly created Bot instead of re-probing every local CLI adapter
+      // (`claude`, `codex`, ACP CLIs), which in Local Edition share this DeviceNode and can take 10–30 s to re-probe.
+      await this.refreshAgents({ incremental: true, onlyIds: new Set([created.agent.id]) })
       const decl = this.agentDecls.find((a) => a.id === created.agent.id)
       if (decl === undefined) throw new ProtocolError('E_INTERNAL', 'the created bot is missing from the device declaration', { agentId: created.agent.id } as never)
       // The hub only opens sessions for declared agents, so publish the refreshed hello BEFORE answering: a hub that
@@ -3290,7 +3317,8 @@ export class DeviceNode {
       if (result.deleted !== true) throw new ProtocolError('E_INTERNAL', 'the runtime did not delete the bot', { agentId: p.agentId } as never)
       const index = this.o.agents.indexOf(agent)
       if (index >= 0) this.o.agents.splice(index, 1)
-      await this.refreshAgents()
+      this.clearAgentCaches(p.agentId)
+      await this.refreshAgents({ incremental: true })
       // Publish the removal before answering: a hub that receives this reply may immediately re-list agents.
       if (this.link.state() === 'online') await this.link.request('core.node.update', { node: this.buildHello() }).catch(() => undefined)
       return { deleted: true }

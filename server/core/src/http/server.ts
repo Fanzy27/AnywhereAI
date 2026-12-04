@@ -53,6 +53,8 @@ import { ProjectsService } from '../projects/service.ts'
 import { registerSpeechRoutes } from '../speech/routes.ts'
 import { HubSpeechService } from '../speech/service.ts'
 import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
+import { queryDailyTokenUsage } from '../analytics/token-usage.ts'
+import { BuiltinBotKeySchema, BuiltinBotRulePatchSchema, BuiltinBotRulesService } from '../bots/builtin-rules.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
@@ -165,7 +167,7 @@ export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokeni
 
 export async function buildServer({ hub, log, cfg, tokenize, docNow, chiefNow, chief, monitor, tasks, embedder, projects, speech }: ServerDeps): Promise<FastifyInstance> {
   const nowFn = chiefNow ?? Date.now
-  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
+  const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, keepAliveTimeout: 65_000, requestTimeout: 0, forceCloseConnections: true, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
 
@@ -774,6 +776,46 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const r = await hub.deleteBot({ agentId, ...(q.deviceId !== undefined ? { deviceId: q.deviceId } : {}) })
     await hub.auth.audit(p, 'bot.delete', 'agent', agentId, { deviceId: q.deviceId })
     return r
+  })
+
+  // ── built-in bot rules (信息源Bot / 简报Bot custom prompt configuration) ─────────────────────────────
+  const getBuiltinBotRules = (): BuiltinBotRulesService => {
+    if (!hub.builtinBotRules) hub.builtinBotRules = new BuiltinBotRulesService({ db: hub.db, ...(chiefNow ? { now: chiefNow } : {}) })
+    return hub.builtinBotRules
+  }
+  app.get('/api/v1/builtin-bots/rules', async (req) => {
+    await clientAuth(req)
+    return { rules: await getBuiltinBotRules().getAll() }
+  })
+  app.put('/api/v1/builtin-bots/:bot/rules', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { bot } = parse(z.object({ bot: BuiltinBotKeySchema }), req.params)
+    const body = parse(BuiltinBotRulePatchSchema, req.body ?? {})
+    const actor = p.kind === 'token' ? p.tokenId : 'admin'
+    const rule = await getBuiltinBotRules().update(bot, body, actor)
+    await hub.auth.audit(p, 'builtin_bot.rules.update', 'builtin_bot', bot, {
+      enabled: rule.enabled,
+      promptChars: rule.prompt.length,
+    })
+    return { rule }
+  })
+
+  // ── daily token usage analytics (system vs work agents, separated & combined) ────────────────────────
+  const TokenUsageQuery = z.object({
+    days: z.coerce.number().int().min(1).max(90).default(14),
+    tz: z.string().min(1).max(80).optional(),
+  })
+  app.get('/api/v1/analytics/tokens', async (req) => {
+    await clientAuth(req)
+    const q = parse(TokenUsageQuery, req.query ?? {})
+    if (q.tz !== undefined && !isValidTimezone(q.tz)) {
+      throw new ProtocolError('E_VALIDATION', `invalid timezone: ${q.tz}`)
+    }
+    return queryDailyTokenUsage(hub.db, hub.cfg, {
+      days: q.days,
+      ...(q.tz !== undefined ? { timezone: q.tz } : {}),
+      ...(chiefNow ? { now: chiefNow() } : {}),
+    })
   })
 
   // ── sessions ──────────────────────────────────────────────────────────────────────────────────────────

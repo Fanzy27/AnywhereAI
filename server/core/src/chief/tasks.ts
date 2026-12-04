@@ -100,7 +100,7 @@ export class TaskService {
       // are still in flight. Once all child dispatches complete, the Project Bot's wrap-up turn CAN finalize `review`.
       const openChild = (
         await this.db.query<{ request_id: string }>(
-          `SELECT request_id FROM agent_dispatch_receipts WHERE from_session = $1 AND completed_at IS NULL LIMIT 1`,
+          `SELECT request_id FROM agent_dispatch_receipts WHERE from_session = $1 AND completed_at IS NULL AND suppressed_at IS NULL LIMIT 1`,
           [sessionId],
         )
       ).rows[0]

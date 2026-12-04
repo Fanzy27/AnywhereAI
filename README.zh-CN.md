@@ -33,20 +33,19 @@
 </p>
 
 <p align="center">
-  <sub>或者把本仓库链接发给你的 Claude Code / Codex / Cursor / Antigravity / CodeBuddy，让它按 <a href="docs/AGENT_INSTALL.md">安装指南</a> 帮你自动装好</sub>
+  <sub>或者把本仓库链接发给你的 Agent，让它按 <a href="docs/AGENT_INSTALL.md">安装指南</a> 帮你自动装好</sub>
+</p>
+
+<!-- 原生 1080p 带声宣传片（源文件：docs/assets/readme/videos/hero-loop-zh.mp4，无声动图备选：docs/assets/readme/demos/hero-loop-zh.webp） -->
+
+https://github.com/user-attachments/assets/1c5d83ca-a996-42db-a242-9e21b03df0a8
+
+<p align="center">
+  <sub>42 秒 1080p 宣传片 · 点击播放器右下角可开启声音</sub>
 </p>
 
 <p align="center">
   <img src="docs/assets/readme/flow-routing-acceptance.jpg" alt="分级路由与集中验收示意图：日常与外源任务经总管与项目管家路由至多设备与远端服务器上的执行会话，完成后附带交付材料回到收件箱集中验收" width="960" />
-</p>
-
-<!-- 带完整高光转场的 1080p 宣传视频见 docs/assets/readme/videos/hero-loop-zh.mp4（H.264，≤ 10 MB），
-     可直接拖拽至 GitHub 附件生成原生视频播放器链接替换下方动图。 -->
-<p align="center">
-  <picture>
-    <source srcset="docs/assets/readme/demos/hero-loop-zh.webp" type="image/webp">
-    <img src="docs/assets/readme/demos/hero-loop-zh.poster.jpg" alt="35 秒了解 AnywhereAI：外部消息自动整理并路由进项目，只跟项目管家说话，多设备 Agent 干完活带着 HTML 报告进收件箱验收，结果自动写进 Markdown 文档库" width="960" />
-  </picture>
 </p>
 
 ---

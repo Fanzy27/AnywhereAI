@@ -35,6 +35,7 @@ import {
   type PublicDigestAiSettings,
   type ResolvedDigestAiConfig,
 } from './memory-ai.ts'
+import { recordSystemTokenUsage } from '../analytics/token-usage.ts'
 
 const L = LIMITS.digest
 /** Maximum number of individual turn entries kept in `session_digest_entry` before compacting older turns. */
@@ -342,6 +343,17 @@ export class DigestService {
             apiKey: cfg.llmApiKey,
             model: cfg.llmModel,
             fetch: this.d.llmFetch,
+            onUsage: (u) => recordSystemTokenUsage(this.d.db, {
+              occurredAt: this.now(),
+              source: 'digest',
+              model: u.model,
+              tokensIn: u.tokensIn,
+              tokensOut: u.tokensOut,
+              cacheRead: u.cacheRead,
+              cacheWrite: u.cacheWrite,
+              reasoning: u.reasoning,
+              sessionId,
+            }),
           })
           const summary = await client.summarizeSession({
             title: head.title,

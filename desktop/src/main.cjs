@@ -440,6 +440,79 @@ function createAsyncJsonStore(fileFn, maxBytes) {
   }
 }
 
+function createQuitCoordinator({
+  onStart,
+  syncCleanup = [],
+  asyncShutdown,
+  forceTerminate,
+  quit,
+  forceExit,
+  timeoutMs = 4_500,
+  postQuitFallbackMs = 1_000,
+}) {
+  let quitting = false
+  let shuttingDown = false
+  let stopped = false
+  let hardTimer = null
+  let postQuitTimer = null
+
+  const clearTimers = () => {
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
+    if (postQuitTimer) { clearTimeout(postQuitTimer); postQuitTimer = null }
+  }
+
+  const finishGraceful = () => {
+    if (stopped) return
+    stopped = true
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
+    postQuitTimer = setTimeout(() => {
+      postQuitTimer = null
+      try { forceTerminate?.() } catch { /* ignore */ }
+      try { forceExit?.(0) } catch { /* ignore */ }
+    }, postQuitFallbackMs)
+    postQuitTimer.unref?.()
+    try {
+      quit?.()
+    } catch {
+      clearTimers()
+      try { forceTerminate?.() } catch { /* ignore */ }
+      try { forceExit?.(0) } catch { /* ignore */ }
+    }
+  }
+
+  const finishForced = () => {
+    if (stopped) return
+    stopped = true
+    clearTimers()
+    try { forceTerminate?.() } catch { /* ignore */ }
+    try { forceExit?.(0) } catch { /* ignore */ }
+  }
+
+  return {
+    isQuitting: () => quitting,
+    isShuttingDown: () => shuttingDown,
+    isStopped: () => stopped,
+    markWillQuit: () => { clearTimers() },
+    handleBeforeQuit(event) {
+      quitting = true
+      if (stopped) return
+      event?.preventDefault?.()
+      if (shuttingDown) return
+      shuttingDown = true
+      try { onStart?.() } catch { /* ignore */ }
+      for (const fn of syncCleanup) {
+        try { fn?.() } catch { /* isolate individual cleanup failures */ }
+      }
+      hardTimer = setTimeout(finishForced, timeoutMs)
+      hardTimer.unref?.()
+      Promise.resolve()
+        .then(() => asyncShutdown?.())
+        .catch(() => undefined)
+        .finally(finishGraceful)
+    },
+  }
+}
+
 function startDesktopShell() {
   const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, powerMonitor, screen, shell, session, dialog, safeStorage, clipboard, systemPreferences, desktopCapturer } = require('electron')
   const { registerDeviceIpc } = require('./device-node.cjs')
@@ -470,6 +543,7 @@ function startDesktopShell() {
   let trayPopover = null
   let desktopPet = null
   let quitting = false
+  let pendingActivate = false
   let overlayTheme = { color: '#ededed', symbolColor: '#141414' }
   const commandBuffer = createMainWindowCommandBuffer()
   const deepLinks = createDeepLinkCoordinator({
@@ -585,6 +659,7 @@ function startDesktopShell() {
   const isAppUrl = (url) => { try { const u = new URL(url); return u.origin === uiOrigin || (DEV && u.origin === new URL(DEV_URL).origin) } catch { return false } }
 
   function createWindow() {
+    if (quitting) return null
     const st = readState()
     const initial = resolveInitialWindowBounds(st, screen.getAllDisplays(), screen.getPrimaryDisplay())
     const winIcon = !MAC ? path.join(BUILD, 'icon.png') : undefined
@@ -610,7 +685,22 @@ function startDesktopShell() {
     try { win.webContents.setBackgroundThrottling?.(false) } catch { /* ignore */ }
     if (initial.maximized) win.maximize()
     if (initial.fullscreen) win.setFullScreen(true)
-    win.once('ready-to-show', () => win.show())
+    const createdWin = win
+    let revealed = false
+    const revealWindow = () => {
+      if (revealed || quitting || !createdWin || createdWin.isDestroyed()) return
+      revealed = true
+      clearTimeout(revealFallbackTimer)
+      createdWin.show()
+      if (pendingActivate) {
+        pendingActivate = false
+        createdWin.focus()
+      }
+    }
+    const revealFallbackTimer = setTimeout(revealWindow, 2_500)
+    revealFallbackTimer.unref?.()
+    createdWin.once('ready-to-show', revealWindow)
+    createdWin.once('closed', () => clearTimeout(revealFallbackTimer))
 
     // Navigation lock: the window may only ever show our own UI. Everything else opens in the system browser.
     win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) { e.preventDefault(); openExternal(url) } })
@@ -656,7 +746,14 @@ function startDesktopShell() {
   }
 
   function showWindow(hash) {
+    if (quitting) return
+    if (!shellReady) {
+      pendingActivate = true
+      if (hash) commandBuffer.sendNavigate(null, hash)
+      return
+    }
     if (!win || win.isDestroyed()) createWindow()
+    if (!win || win.isDestroyed()) return
     if (win.isMinimized()) win.restore()
     win.show(); win.focus()
     if (hash) navigate(hash)
@@ -760,6 +857,7 @@ function startDesktopShell() {
     safeStorage,
     webIndex: WEB_INDEX,
     getManager: () => deviceIpc.manager(),
+    hasManager: () => deviceIpc.hasManager(),
     dev: DEV,
     devUrl: DEV_URL,
     devOrigin,
@@ -772,6 +870,9 @@ function startDesktopShell() {
     onAgentsUpdated: (payload) => {
       try { win?.webContents?.send('aa:setup:agents-updated', payload) } catch { /* window closed */ }
     },
+    onLocalCoreReady: () => {
+      try { win?.webContents?.send('aa:system-resume') } catch { /* window closed */ }
+    },
   })
   const bootstrapAgent = createBootstrapAgentManager({
     setup,
@@ -781,14 +882,15 @@ function startDesktopShell() {
   })
   const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
   // Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
-  require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: () => win, isAppUrl })
-  require('./local-terminal.cjs').registerLocalTerminal({
+  const browserHost = require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: () => win, isAppUrl })
+  const localTerminal = require('./local-terminal.cjs').registerLocalTerminal({
     ipcMain,
     trusted,
     app,
     getWindow: () => win,
     getLocalDeviceId: () => setup.localDeviceId(),
     resolveRelayTerminal: (deviceId, cwd) => setup.resolveRelayTerminal(deviceId, cwd),
+    lazyPty: true,
   })
   // Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
   require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
@@ -941,7 +1043,11 @@ function startDesktopShell() {
   }
 
   // ---------- lifecycle ----------
+  // Register Dock/App activation immediately so clicking the Dock icon is never dropped during startup.
+  app.on('activate', () => showWindow())
+
   app.whenReady().then(async () => {
+    if (quitting) return
     if (MAC && app.dock) {
       const dockIcon = loadBuildImage('icon.png')
       if (!dockIcon.isEmpty()) app.dock.setIcon(dockIcon)
@@ -954,9 +1060,10 @@ function startDesktopShell() {
       app.quit()
       return
     }
-    await setup.restoreAdapters()
-    uiOrigin = await setup.startGateway()
-    await setup.status().catch(() => undefined)
+    // Fast-path shell boot (<5 ms): start loopback gateway + hydrate remote target & aa.hub BEFORE heavy runtime work,
+    // so the main window, menu bar tray, and Dock activation respond immediately on launch.
+    uiOrigin = await setup.prepareShell()
+    if (quitting || !uiOrigin) return
     shellReady = true
     // Scoped permissions: notifications, clipboard-sanitized-write, and audio-only microphone access
     // for the owned main window (triggering macOS systemPreferences.askForMediaAccess when needed).
@@ -967,10 +1074,10 @@ function startDesktopShell() {
     buildMenu(); createWindow(); createTray(); desktopPet.startIfEnabled()
     screen?.on?.('display-removed', rescueWindowBounds)
     screen?.on?.('display-metrics-changed', rescueWindowBounds)
-    app.on('activate', () => showWindow())
     app.on('browser-window-blur', () => { setTimeout(() => desktopPet?.ensureOnTop?.(), 40) })
     let lastSystemWakeAt = 0
     const dispatchSystemWake = () => {
+      if (quitting) return
       const now = Date.now()
       // Coalesce back-to-back OS wake signals (e.g. macOS/Windows firing `resume` followed immediately by `unlock-screen`).
       if (now - lastSystemWakeAt < 500) return
@@ -982,24 +1089,61 @@ function startDesktopShell() {
     }
     powerMonitor?.on?.('resume', dispatchSystemWake)
     powerMonitor?.on?.('unlock-screen', dispatchSystemWake)
+
+    // Heavy runtime startup (shell PATH probe, agent adapters, device node, Vault sync, local PG/Core/DSH)
+    // runs asynchronously in the background after the window is already up.
+    void (async () => {
+      if (quitting) return
+      await setup.restoreAdapters()
+      if (quitting) return
+      await setup.status().catch(() => undefined)
+    })().catch(() => undefined)
+  }).catch((err) => {
+    console.error('E_SHELL_BOOT_FAILED', err instanceof Error ? err.message : String(err))
+    if (!quitting) {
+      quitting = true
+      app.quit()
+    }
   })
-  let stopped = false
-  app.on('before-quit', e => {
-    quitting = true
-    flushStateSync()
-    pendingSeenStore.flushSync()
-    prefsStore.flushSync()
-    if (stopped) return
-    e.preventDefault()
-    try { screen?.removeListener?.('display-removed', rescueWindowBounds) } catch { /* ignore */ }
-    try { screen?.removeListener?.('display-metrics-changed', rescueWindowBounds) } catch { /* ignore */ }
-    bootstrapAgent.closeAll()
-    trayPopover?.shutdown?.()
-    desktopPet?.shutdown?.()
-    localSpeech.shutdown()
-    void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() })
+
+  const quitCoordinator = createQuitCoordinator({
+    onStart: () => {
+      quitting = true
+      try { flushStateSync() } catch { /* ignore */ }
+      try { pendingSeenStore.flushSync() } catch { /* ignore */ }
+      try { prefsStore.flushSync() } catch { /* ignore */ }
+    },
+    syncCleanup: [
+      () => screen?.removeListener?.('display-removed', rescueWindowBounds),
+      () => screen?.removeListener?.('display-metrics-changed', rescueWindowBounds),
+      () => browserHost?.closeAll?.(),
+      () => {
+        // Hide and destroy the main window immediately for instant Quit feedback and to cut all renderer HTTP/SSE sockets.
+        const w = win
+        win = null
+        if (w && !w.isDestroyed()) {
+          try { w.hide() } catch { /* ignore */ }
+          try { w.destroy() } catch { /* ignore */ }
+        }
+      },
+      () => bootstrapAgent.closeAll(),
+      () => localTerminal?.disposeAll?.(),
+      () => trayPopover?.shutdown?.(),
+      () => desktopPet?.shutdown?.(),
+      () => localSpeech.shutdown(),
+    ],
+    asyncShutdown: () => setup.shutdown(),
+    forceTerminate: () => setup.forceTerminateChildren?.(),
+    quit: () => app.quit(),
+    forceExit: (code) => app.exit(code),
+    timeoutMs: 4_500,
+    postQuitFallbackMs: 1_000,
   })
-  app.on('will-quit', () => shortcutManager.dispose())
+  app.on('before-quit', (e) => quitCoordinator.handleBeforeQuit(e))
+  app.on('will-quit', () => {
+    quitCoordinator.markWillQuit()
+    shortcutManager.dispose()
+  })
   app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !trayPopover?.getTray?.()) app.quit() })
 }
 
@@ -1026,6 +1170,7 @@ module.exports = {
   createMainWindowCommandBuffer,
   createShortcutManager,
   createAsyncJsonStore,
+  createQuitCoordinator,
   isMacPasteShortcutInput,
   buildEditableContextMenuTemplate,
 }

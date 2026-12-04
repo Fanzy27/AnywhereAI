@@ -93,6 +93,7 @@ export function verifyMacPackage(opts = {}) {
   const desktopDir = opts.desktopDir ?? fileURLToPath(new URL("../", import.meta.url));
   const distDir = opts.distDir ?? join(desktopDir, "dist");
   const requireDmg = opts.requireDmg === true;
+  const requireStapled = opts.requireStapled === true;
   const skipIconutil = opts.skipIconutil === true;
   const skipCodesign = opts.skipCodesign === true;
   const silent = opts.silent === true;
@@ -291,6 +292,18 @@ export function verifyMacPackage(opts = {}) {
     check("macOS .app passes codesign --verify --deep --strict", csOk, csDetail);
   }
 
+  if (requireStapled && process.platform === "darwin") {
+    let stapleOk = false;
+    let stapleDetail = "valid";
+    try {
+      execFileSync("xcrun", ["stapler", "validate", appPath], { stdio: "pipe" });
+      stapleOk = true;
+    } catch (err) {
+      stapleDetail = (err.stderr?.toString?.() || err.message || "stapler validate failed").trim().split("\n")[0];
+    }
+    check("macOS .app has stapled Apple notarization ticket", stapleOk, stapleDetail);
+  }
+
   // 7. Verify .dmg if built (or required)
   const dmgCandidates = existsSync(distDir)
     ? readdirSync(distDir)
@@ -329,6 +342,7 @@ if (isDirectRun) {
   const argv = process.argv.slice(2);
   let arch = null;
   let requireDmg = false;
+  let requireStapled = false;
   let skipCodesign = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--arch" && argv[i + 1]) {
@@ -337,11 +351,13 @@ if (isDirectRun) {
       arch = argv[i].slice("--arch=".length);
     } else if (argv[i] === "--require-dmg") {
       requireDmg = true;
+    } else if (argv[i] === "--require-stapled") {
+      requireStapled = true;
     } else if (argv[i] === "--skip-codesign") {
       skipCodesign = true;
     }
   }
-  const result = verifyMacPackage({ arch, requireDmg, skipCodesign });
+  const result = verifyMacPackage({ arch, requireDmg, requireStapled, skipCodesign });
   const passed = result.checks.filter((c) => c.ok).length;
   console.log(`\n${passed}/${result.checks.length} package checks passed`);
   process.exit(result.ok ? 0 : 1);

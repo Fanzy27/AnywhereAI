@@ -125,7 +125,22 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
         ? `${ev.kind}:request:${details['requestId']}`
         : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
   const reply = typeof ev.replySummary === 'string' ? `｜${ev.replySummary}` : ''
-  const reviewHint = ev.kind === 'task_review' ? ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。' : ''
+  let reviewHint = ''
+  if (ev.kind === 'task_review') {
+    reviewHint = ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。'
+  } else if (
+    ev.kind === 'turn_done'
+    && details['outcome'] === 'done'
+    && details['dispatchTool'] !== 'project_dispatch'
+    && details['isProposal'] !== true
+  ) {
+    const boundTodoId = typeof details['todoId'] === 'string' && details['todoId'].trim() !== ''
+      ? details['todoId'].trim()
+      : undefined
+    reviewHint = boundTodoId
+      ? `\n\n[收口提醒] 本次派单关联待办 ${boundTodoId}。核对执行结果无误后，若已产出交付物或达到验收条件，请立即调用 review_request(todo="${boundTodoId}", ...) 向收件箱发验收卡（附报告/文档/非源码文件；若该待办已有未结验收卡则传原 card="acc_xxx" 原地更新），严禁仅在聊天里口头交付或直接勾选待办。`
+      : '\n\n[收口提醒] 请核对本次执行结果：若已产出报告、文档、代码改动或明确结论需要向用户交付，必须调用 review_request 向收件箱发验收卡（附交付物；如有对应待办请绑定 todo="td_xxx"，有 todo_add 权限且漏建待办时可先补登记再绑定），严禁仅在聊天里口头交付；若仅为中间排查或纯只读查询则按需继续推进或简短汇报。'
+  }
   return {
     kind: ev.kind, priority, dedupeKey,
     text: `${ev.summary}${reply}${reviewHint}`.slice(0, 24_000),
@@ -192,6 +207,7 @@ function cleanWakeFallbackLine(text: string): string {
     .replace(/^\[Anywhere daily digest\]\s*/i, '')
     .replace(/（内部编号[^）]*）/g, '')
     .replace(/（reminder\s+[^）]*）/g, '')
+    .replace(/\[收口提醒\][\s\S]*$/g, '')
     .replace(/请用原生[\s\S]*$/g, '')
     .replace(/请核对结果后[\s\S]*$/g, '')
     .replace(/请用自然[\s\S]*$/g, '')

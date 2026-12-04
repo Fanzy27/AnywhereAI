@@ -20,7 +20,7 @@ import {
   Stethoscope,
   Terminal,
 } from 'lucide-react'
-import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
+import { Plus, ArrowUp, Check, ChevronDown, X, FileText, Mic } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { nativePlatform } from '../../lib/native'
 import { useBreakpoint, useMedia } from '../../lib/router'
@@ -56,8 +56,8 @@ import {
 } from './slashCommands'
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
-import { ModePicker } from './ModePicker'
-import { resolveComposerModeState, resolveModeLabel } from './modeControl'
+import { ModeIcon, ModePicker } from './ModePicker'
+import { modeToneOf, resolveComposerModeState, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 import { shouldEnterInsertNewline, shouldSubmitOnEnterKey } from './composerKeys'
 import { usePrefs } from '../../pages/settings/prefs'
 import { VoiceBar } from './VoiceBar'
@@ -296,6 +296,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const nativeMobile = nativePlatform() === 'ios' || nativePlatform() === 'android'
   const newlineOnEnter = shouldEnterInsertNewline({ phoneBreakpoint: phone, nativeMobile, coarseTouchOnly })
   const [optsOpen, setOptsOpen] = useState(false)
+  const [phoneModeOpen, setPhoneModeOpen] = useState(false)
   const lastOpenOptionsSeqRef = useRef(openOptionsSeq)
   useEffect(() => {
     if (openOptionsSeq > lastOpenOptionsSeqRef.current) {
@@ -303,6 +304,9 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       setOptsOpen(true)
     }
   }, [openOptionsSeq])
+  useEffect(() => {
+    if ((disabled || !phone) && phoneModeOpen) setPhoneModeOpen(false)
+  }, [disabled, phone, phoneModeOpen])
   const { attachments } = draft
   const sessionKey = sessionId ?? '__draft__'
   const [localText, setLocalText] = useState(draft.text)
@@ -1257,12 +1261,26 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
       }}
     />
   )
-  const demoPlan = <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
+  const demoPlan = (
+    <button
+      type="button"
+      className={cx('cx-toggle cx-plan-badge', prefs.plan && 'is-on is-active')}
+      aria-pressed={prefs.plan}
+      title={t('cx.pref.plan')}
+      aria-label={t('cx.pref.plan')}
+      onClick={() => onPrefs({ plan: !prefs.plan })}
+    >
+      <LayoutList size={13.5} strokeWidth={1.8} className="cx-plan-ic" aria-hidden />
+      <span className="cx-plan-label">{t('cx.pref.plan')}</span>
+    </button>
+  )
   const planToggle = (
     <button
       type="button"
       className={cx('cx-toggle cx-plan-badge', planActive && 'is-on is-active')}
       aria-pressed={planActive}
+      title={t('cx.pref.plan')}
+      aria-label={t('cx.pref.plan')}
       data-plan-mode={planActive ? 'true' : undefined}
       disabled={disabled}
       onClick={() => {
@@ -1270,7 +1288,8 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         else onPrefs({ plan: !prefs.plan })
       }}
     >
-      {t('cx.pref.plan')}
+      <LayoutList size={13.5} strokeWidth={1.8} className="cx-plan-ic" aria-hidden />
+      <span className="cx-plan-label">{t('cx.pref.plan')}</span>
     </button>
   )
   const modeView = resolveComposerModeState({
@@ -1481,7 +1500,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     />
   ) : null
 
-  /* Phone (iOS): a pill input with +, a settings button (opens the settings sheet), voice input, and explicit send/stop. */
+  /* Phone (iOS/Android): clean 2-row card — full-width input on top, single crisp non-wrapping toolbar below (+, model pill, mode shield, mic, send/stop). */
   if (phone) {
     const modelName = runtime
       ? (catalog?.models.find((m) => m.id === liveModel)?.name ?? liveModel ?? '')
@@ -1493,6 +1512,24 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
     const activeModeText = activeModeObj ? resolveModeLabel(activeModeObj, t) : (planActive ? t('cx.pref.plan') : '')
     const permName = runtime ? (!modeView.hasModes ? runtime.permission : '') : cli ? t(`cx.perm.${prefs.permission}`) : ''
     const summary = [modelName, effortName, permName, activeModeText].filter(Boolean).join(' · ')
+    const phoneModeTone: ModeTone = modeView.hasModes
+      ? modeToneOf(modeView.activeModeId)
+      : planActive
+        ? 'plan'
+        : (runtime ? permissionTier : prefs.permission) === 'full'
+          ? 'danger'
+          : (runtime ? permissionTier : prefs.permission) === 'read'
+            ? 'readonly'
+            : 'default'
+    const showPhoneModeBtn = !hidePhoneOptions && (
+      modeView.hasModes
+      || Boolean(runtime?.permission)
+      || Boolean(permissionControl)
+      || modeView.showStandalonePlanToggle
+      || cli
+    )
+    const fmtPhoneTok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}K` : String(n))
+    const phoneModelLabel = modelName || (desktopUsage ? (desktopUsage.used > 0 ? `${desktopUsage.estimated ? '~' : ''}${fmtPhoneTok(desktopUsage.used)}` : fmtPhoneTok(desktopUsage.window)) : t('cx.ph.options'))
     const optRow = (label: string, control: ReactNode, stack = false) => (
       <div className={cx('ph-opt-row', stack && 'is-stack')}>
         <span className="ph-opt-label">{label}</span>
@@ -1529,6 +1566,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         })}
       </div>
     ) : null
+    const showPhoneStopOnly = (busy || monitoring) && !canSend && !hasUploading && !hasUploadError && !slash.length
     return (
       <div
         ref={composerRef}
@@ -1540,7 +1578,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
         onDrop={handleDrop}
       >
         {lists}
-        <div className="ph-input-row">
+        <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice', hidePhoneOptions && 'is-calm')}>
           <input
             ref={file}
             type="file"
@@ -1554,51 +1592,125 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               if (picked.length) void addFiles(picked)
             }}
           />
-          <button
-            type="button"
-            className="ph-round"
-            aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
-            title={attachReason || t('cx.att.addHint')}
-            aria-disabled={attachUnavailable || undefined}
-            onClick={() => {
-              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
-              file.current?.click()
-            }}
-          >
-            <Plus size={22} strokeWidth={2} aria-hidden />
-          </button>
-          <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop', voicePhase !== 'idle' && 'has-voice')}>
-            {planActive && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
-            {quoteAndFiles}
-            {voiceBar}
-            <div className="ph-field-row">
-              {input}
-              {/* session settings (model · effort · mode): hidden in calm phone keeper chats, reachable via Keeper Profile sheet */}
-              {!hidePhoneOptions && (
-                <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
-                  <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
-                </button>
-              )}
+          {planActive && hidePhoneOptions && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
+          {quoteAndFiles}
+          {input}
+          {voiceBar}
+          <div className="ph-toolbar">
+            <button
+              type="button"
+              className="ph-tool-btn ph-attach-btn"
+              aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
+              title={attachReason || t('cx.att.addHint')}
+              aria-disabled={attachUnavailable || undefined}
+              onClick={() => {
+                if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+                file.current?.click()
+              }}
+            >
+              <Plus size={20} strokeWidth={1.9} aria-hidden />
+            </button>
+            {/* session settings (model · effort · mode · workspace): hidden in calm phone keeper chats, reachable via Keeper Profile sheet */}
+            {!hidePhoneOptions && (
               <button
                 type="button"
-                className={cx('ph-voice-btn', voicePhase === 'recording' && 'is-recording', (voicePhase === 'requesting' || voicePhase === 'preparing') && 'is-requesting')}
-                aria-label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
-                title={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
-                aria-pressed={voicePhase === 'recording' || voicePhase === 'requesting' || voicePhase === 'preparing'}
-                data-voice-trigger="phone"
-                data-voice-enabled={voiceInput.enabled ? 'true' : 'false'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleVoice}
-                disabled={disabled}
+                className="ph-model-btn ph-opts-btn"
+                onClick={() => setOptsOpen(true)}
+                aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')}
+                title={summary || undefined}
+                disabled={disabled && !runtime}
               >
-                <Mic size={19} strokeWidth={2} aria-hidden />
+                <span className="ph-model-label">{phoneModelLabel}</span>
+                <ChevronDown size={14} strokeWidth={1.9} className="ph-model-chev" aria-hidden />
               </button>
-              {(busy || monitoring) && !canSend && !hasUploading && !hasUploadError && !slash.length
-                ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
-                : <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
-            </div>
+            )}
+            <span className="grow" />
+            {showPhoneModeBtn && (
+              <button
+                type="button"
+                className={cx(
+                  'ph-tool-btn ph-mode-btn',
+                  phoneModeTone === 'plan' && 'is-plan',
+                  phoneModeTone === 'danger' && 'is-danger',
+                  phoneModeTone === 'readonly' && 'is-readonly',
+                )}
+                aria-label={`${t('cx.ph.mode')}: ${activeModeText || permName || t('cx.pref.mode')}`}
+                title={activeModeText || permName || t('cx.pref.mode')}
+                disabled={disabled && !runtime}
+                onClick={() => {
+                  if (modeView.hasModes) setPhoneModeOpen(true)
+                  else setOptsOpen(true)
+                }}
+              >
+                <ModeIcon tone={phoneModeTone} size={18} />
+              </button>
+            )}
+            <button
+              type="button"
+              className={cx('ph-tool-btn ph-voice-btn', voicePhase === 'recording' && 'is-recording', (voicePhase === 'requesting' || voicePhase === 'preparing') && 'is-requesting')}
+              aria-label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+              title={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
+              aria-pressed={voicePhase === 'recording' || voicePhase === 'requesting' || voicePhase === 'preparing'}
+              data-voice-trigger="phone"
+              data-voice-enabled={voiceInput.enabled ? 'true' : 'false'}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleVoice}
+              disabled={disabled}
+            >
+              <Mic size={18} strokeWidth={1.9} aria-hidden />
+            </button>
+            {showPhoneStopOnly ? (
+              <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}>
+                <span><Square size={13} fill="currentColor" aria-hidden /></span>
+              </button>
+            ) : (
+              <>
+                {(busy || monitoring) && (
+                  <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}>
+                    <span><Square size={13} fill="currentColor" aria-hidden /></span>
+                  </button>
+                )}
+                <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} title={busy ? t('cx.queue.addHint') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()}>
+                  <span><ArrowUp size={18} strokeWidth={2.4} aria-hidden /></span>
+                </button>
+              </>
+            )}
           </div>
         </div>
+        {modeView.hasModes && (
+          <Overlay open={phoneModeOpen} onClose={() => setPhoneModeOpen(false)} title={t('cx.ph.mode')}>
+            <div className="ph-mode-sheet-list" role="listbox" aria-label={t('cx.ph.mode')}>
+              {modes!.map((m) => {
+                const selected = m.id === modeView.activeModeId
+                const itemTone = modeToneOf(m.id)
+                const label = resolveModeLabel(m, t)
+                const desc = resolveModeDesc(m, t)
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    data-mode-opt={m.id}
+                    aria-selected={selected}
+                    className={cx('cx-mode-opt ph-mode-sheet-opt', selected && 'is-selected', itemTone === 'danger' && 'is-danger')}
+                    onClick={() => {
+                      setPhoneModeOpen(false)
+                      if (m.id === 'plan' && selected) onTogglePlan?.(false)
+                      else if (m.id !== modeView.activeModeId) onConfigure?.({ modeId: m.id })
+                    }}
+                  >
+                    <ModeIcon tone={itemTone} size={17} />
+                    <span className="cx-mode-opt-copy">
+                      <span className="cx-mode-opt-label">{label}</span>
+                      {desc && <span className="cx-mode-opt-desc">{desc}</span>}
+                    </span>
+                    {selected && <Check size={17} strokeWidth={2.2} className="cx-mode-opt-check" aria-hidden />}
+                  </button>
+                )
+              })}
+            </div>
+          </Overlay>
+        )}
         <Overlay open={optsOpen} onClose={() => setOptsOpen(false)} title={t('cx.ph.options')}>
           <div className="ph-opts">
             {runtime ? <>
@@ -1661,6 +1773,7 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
           />
           <IconButton
             icon={Plus}
+            className="cx-attach-btn"
             label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.att.add')}
             title={attachReason || t('cx.att.addHint')}
             aria-disabled={attachUnavailable || undefined}
@@ -1669,10 +1782,12 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               file.current?.click()
             }}
           />
+          {desktopPopover}
+          <span className="grow" />
           {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
           {runtime ? (
             <>
-              {!modeView.hasModes && (permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null))}
+              {!modeView.hasModes && (permissionControl ?? (runtime.permission ? <span className="aa-permission-label" title={runtime.permission}>{runtime.permission}</span> : null))}
               {modePicker}
               {modeView.showStandalonePlanToggle && planToggle}
             </>
@@ -1682,7 +1797,6 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
               {demoPlan}
             </>
           ) : null}
-          <span className="grow" />
           <IconButton
             icon={Mic}
             label={voicePhase === 'recording' ? t('cx.voice.stop') : (voiceInput.enabled ? t('cx.voice.start') : t('cx.voice.startDisabled'))}
@@ -1695,7 +1809,6 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
             onClick={toggleVoice}
             disabled={disabled}
           />
-          {desktopPopover}
           {(busy || monitoring) && <IconButton className="chat-submit is-stop" icon={Square} label={t('chat.stop')} onClick={onStop} />}
           {(!busy || canSend || slash.length > 0) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? t('cx.queue.addHint') : t('chat.enterHint')} />}
         </div>

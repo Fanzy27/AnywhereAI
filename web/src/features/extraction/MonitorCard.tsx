@@ -4,15 +4,17 @@
  * digest something. Per-window records deliberately do NOT live here — each source's own Analysis tab already
  * lists its windows, and repeating them here leaked internal ids (e.g. a raw WeChat openid) into the overview.
  */
-import type { ReactElement } from 'react'
+import { useState, type ReactElement } from 'react'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Card } from '../../ui'
 import { monitorTone, monitorTodayCandidates, useMonitor, type MonitorData } from '../../lib/api/monitor'
+import { BuiltinBotRulesModal, BuiltinBotRuleTriggerButton } from '../bots/BuiltinBotRules'
 
 export function MonitorCard(): ReactElement {
   const t = useT(), lang = useLang()
   const monitor = useMonitor()
+  const [rulesOpen, setRulesOpen] = useState(false)
   const m = monitor.data
   const tone = monitorTone(m)
   const today = monitorTodayCandidates(m)
@@ -67,6 +69,10 @@ export function MonitorCard(): ReactElement {
         ) : null
       })()}
       <p className="sources-monitor-note">{t('sources.monitor.note')}</p>
+      <div className="sources-monitor-actions">
+        <BuiltinBotRuleTriggerButton botKey="monitor" onClick={() => setRulesOpen(true)} />
+      </div>
+      <BuiltinBotRulesModal botKey={rulesOpen ? 'monitor' : null} onClose={() => setRulesOpen(false)} />
     </Card>
   )
 }

@@ -23,7 +23,7 @@ const mod = await import('../runtime/platform-prompt.mjs' as string) as PromptMo
 test('chief contract is compact, authoritative, and aligned with the refined 28-tool + browser_task surface + on-demand skill index', async () => {
   const text = mod.platformContract('/srv/vault', 'chief')
   assert.ok(text.startsWith(mod.PLATFORM_PROMPT_MARKER))
-  assert.ok(Buffer.byteLength(text, 'utf8') < 13_500, `chief contract should stay lean (<13.5 KB), got ${Buffer.byteLength(text, 'utf8')}`)
+  assert.ok(Buffer.byteLength(text, 'utf8') < 15_000, `chief contract should stay lean (<15 KB), got ${Buffer.byteLength(text, 'utf8')}`)
   for (const needle of [
     '/srv/vault', 'AGENTS.md', 'E_GUIDE_UNREAD', 'system/home', 'memory.md', 'vault-atlas',
     'bots/org.md', 'bots/chief/memory.md', '总管本人不设独立名牌',
@@ -502,5 +502,54 @@ test('contracts scope AGENTS.md guide reads to existing guides only and exempt t
   assert.ok(pbotUnbound.includes('实际存在的 `AGENTS.md`') && pbotUnbound.includes('无需先读 `AGENTS.md`'))
   for (const [label, text] of [['subordinate-bot', sub], ['reporter', rep], ['agent', devAgent]] as const) {
     assert.ok(text.includes('实际存在的 `AGENTS.md`'), `${label} must scope guide reads to existing AGENTS.md only`)
+  }
+})
+
+test('contracts enforce todo-before-dispatch (chief & project-bot) and mandatory first-delivery review_request (all card-issuing roles)', () => {
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  const pbot = mod.projectBotContract('/srv/vault', { name: 'Alpha', slug: 'alpha', docPath: 'projects/alpha', rootPath: '/repo' })
+  const sub = mod.platformContract('/srv/vault', 'subordinate-bot', { botId: 'b1', botName: '专员' })
+
+  // Chief & Project Bot require todo_add before substantive dispatch
+  for (const [label, prompt] of [['chief', chief], ['project-bot', pbot]] as const) {
+    for (const needle of [
+      '派单前默认建待办铁律',
+      'todo_add',
+      'todo_id: "td_xxx"',
+      'acceptance',
+      '若此前漏建待办须先调 `todo_add` 补登记再绑定发卡',
+    ]) {
+      assert.ok(prompt.includes(needle), `${label} contract missing todo-before-dispatch clause: ${needle}`)
+    }
+  }
+  assert.ok(pbot.includes('先建待办、搜历史再派单'))
+  assert.ok(pbot.includes('回执收口与必发验收卡'))
+
+  // All card-issuing roles require review_request on substantive delivery and forbid chat-only delivery
+  for (const [label, prompt] of [['chief', chief], ['project-bot', pbot], ['subordinate-bot', sub]] as const) {
+    for (const needle of [
+      '首次交付必发验收卡铁律',
+      '严禁只在聊天里汇报交付而不发验收卡',
+      '绝不能因「没有待办」跳过验收卡',
+    ]) {
+      assert.ok(prompt.includes(needle), `${label} contract missing first-delivery review_request rule: ${needle}`)
+    }
+  }
+  // Custom subordinate bot still does not advertise todo_add
+  assert.ok(!sub.includes('todo_add'))
+  assert.ok(sub.includes('即使没有对应待办也须直接发验收卡'))
+
+  // roleInstructions also reflect todo-before-dispatch and delivery acceptance
+  assert.ok(mod.roleInstructions('project-bot', '/srv/vault', { name: 'Alpha' }).includes('先 todo_add 建待办'))
+  assert.ok(mod.roleInstructions('chief', '/srv/vault').includes('先 todo_add 建待办'))
+  assert.ok(mod.roleInstructions('subordinate-bot', '/srv/vault', { botName: '专员' }).includes('review_request'))
+
+  // Non-card-issuing roles must not receive delivery acceptance card rules
+  for (const [label, prompt] of [
+    ['monitor', mod.platformContract('/srv/vault', 'monitor')],
+    ['reporter', mod.platformContract('/srv/vault', 'reporter')],
+    ['agent', mod.platformContract('/srv/vault', 'agent')],
+  ] as const) {
+    assert.ok(!prompt.includes('首次交付必发验收卡铁律'), `${label} should not receive delivery acceptance rules`)
   }
 })

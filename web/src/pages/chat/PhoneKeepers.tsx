@@ -2,11 +2,11 @@
  * Keeper-centric mobile chat surfaces:
  *  - Scheme A ("direct", default): PhoneDirectHeader (top horizontal keeper switcher pills + quiet live worker pulse)
  *  - Scheme C ("roster"): PhoneKeeperRoster (clean pinned Chief + Project Keepers list + collapsed background terminals)
- *  - Shared sheets: PhoneKeeperProfileSheet (background runs, project doc, low-frequency model options, layout switch)
+ *  - Shared sheets: PhoneKeeperProfileSheet (background runs, project doc, model options)
  *                   & PhoneWorkerPeekSheet (background CLI executions & device terminals).
  */
 import { memo, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, Cpu, FileText, Files, Folder, FolderPlus, Loader2, Palette, SlidersHorizontal, Zap } from 'lucide-react'
+import { ChevronDown, ChevronRight, Cpu, FileText, Files, Folder, FolderPlus, Loader2, SlidersHorizontal, Zap } from 'lucide-react'
 import { Bot, Ellipsis, Plus, Search, Server, Terminal, X } from '../../ui/icons'
 import type { Agent, ProjectView } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
@@ -498,7 +498,6 @@ export function PhoneKeeperProfileSheet({
   onOpenModelOptions,
   onAddBot,
   onCreateProject,
-  onOpenAppearance,
 }: {
   open: boolean
   onClose: () => void
@@ -511,22 +510,26 @@ export function PhoneKeeperProfileSheet({
   onOpenModelOptions?: () => void
   onAddBot?: () => void
   onCreateProject?: () => void
-  onOpenAppearance?: () => void
 }) {
   const t = useT()
   if (!keeper) return null
-  const roleLine = keeper.kind === 'chief'
+  const isChief = keeper.kind === 'chief'
+  const roleLine = isChief
     ? t('chat.ph.chiefRole')
     : keeper.kind === 'project' && keeper.deviceLabel
       ? t('chat.ph.projectKeeperRole', { device: keeper.deviceLabel })
       : t('chat.ph.botRole')
-  const workerSummary = keeper.runningWorkerCount > 0
-    ? t('chat.ph.keeperWorkersRunning', { n: keeper.runningWorkerCount })
-    : activeWorkersCount > 0 && keeper.kind === 'chief'
-      ? t('chat.ph.keeperWorkersRunning', { n: activeWorkersCount })
-      : allWorkersCount > 0
-        ? t('chat.ph.workerDrawerCount', { n: allWorkersCount })
-        : t('chat.ph.keeperWorkersEmpty')
+  const scopedRunningCount = isChief
+    ? Math.max(keeper.runningWorkerCount, activeWorkersCount)
+    : keeper.runningWorkerCount
+  const scopedWorkersCount = isChief ? allWorkersCount : keeper.workers.length
+  const workerSummary = scopedRunningCount > 0
+    ? t('chat.ph.keeperWorkersRunning', { n: scopedRunningCount })
+    : scopedWorkersCount > 0
+      ? t('chat.ph.workerDrawerCount', { n: scopedWorkersCount })
+      : t('chat.ph.keeperWorkersEmpty')
+  const showCreateProject = isChief && Boolean(onCreateProject)
+  const showAddBot = Boolean(onAddBot)
 
   return (
     <Overlay open={open} onClose={onClose} title={t('chat.ph.keeperCardTitle')}>
@@ -543,7 +546,7 @@ export function PhoneKeeperProfileSheet({
 
         <ul className="ph-group has-tiles">
           <li>
-            <button type="button" className="ph-row" onClick={() => { onClose(); onOpenWorkers() }}>
+            <button type="button" className="ph-row" data-testid="phone-profile-workers" onClick={() => { onClose(); onOpenWorkers() }}>
               <span className="ph-tile t-green" aria-hidden><Terminal strokeWidth={2} /></span>
               <span className="ph-row-copy">
                 <span className="ph-row-title">{t('chat.ph.keeperWorkers')}</span>
@@ -590,35 +593,28 @@ export function PhoneKeeperProfileSheet({
           )}
         </ul>
 
-        <ul className="ph-group has-tiles">
-          {onCreateProject && (
-            <li>
-              <button type="button" className="ph-row" onClick={() => { onClose(); onCreateProject() }}>
-                <span className="ph-tile t-teal" aria-hidden><FolderPlus strokeWidth={2} /></span>
-                <span className="ph-row-copy"><span className="ph-row-title">{t('projects.sidebar.create')}</span></span>
-                <ChevronRight size={18} className="ph-chev" aria-hidden />
-              </button>
-            </li>
-          )}
-          {onAddBot && (
-            <li>
-              <button type="button" className="ph-row" onClick={() => { onClose(); onAddBot() }}>
-                <span className="ph-tile t-orange" aria-hidden><Plus strokeWidth={2} /></span>
-                <span className="ph-row-copy"><span className="ph-row-title">{t('chat.bot.add')}</span></span>
-                <ChevronRight size={18} className="ph-chev" aria-hidden />
-              </button>
-            </li>
-          )}
-          {onOpenAppearance && (
-            <li>
-              <button type="button" className="ph-row" onClick={() => { onClose(); onOpenAppearance() }}>
-                <span className="ph-tile t-violet" aria-hidden><Palette strokeWidth={2} /></span>
-                <span className="ph-row-copy"><span className="ph-row-title">{t('chat.ph.keeperAppearance')}</span></span>
-                <ChevronRight size={18} className="ph-chev" aria-hidden />
-              </button>
-            </li>
-          )}
-        </ul>
+        {(showCreateProject || showAddBot) && (
+          <ul className="ph-group has-tiles">
+            {showCreateProject && onCreateProject && (
+              <li>
+                <button type="button" className="ph-row" data-testid="phone-profile-create-project" onClick={() => { onClose(); onCreateProject() }}>
+                  <span className="ph-tile t-teal" aria-hidden><FolderPlus strokeWidth={2} /></span>
+                  <span className="ph-row-copy"><span className="ph-row-title">{t('projects.sidebar.create')}</span></span>
+                  <ChevronRight size={18} className="ph-chev" aria-hidden />
+                </button>
+              </li>
+            )}
+            {showAddBot && onAddBot && (
+              <li>
+                <button type="button" className="ph-row" data-testid="phone-profile-add-bot" onClick={() => { onClose(); onAddBot() }}>
+                  <span className="ph-tile t-orange" aria-hidden><Plus strokeWidth={2} /></span>
+                  <span className="ph-row-copy"><span className="ph-row-title">{t('chat.bot.add')}</span></span>
+                  <ChevronRight size={18} className="ph-chev" aria-hidden />
+                </button>
+              </li>
+            )}
+          </ul>
+        )}
       </div>
     </Overlay>
   )
@@ -630,6 +626,7 @@ export function PhoneKeeperProfileSheet({
 export function PhoneWorkerPeekSheet({
   open,
   onClose,
+  title,
   workers,
   plainProjects,
   deviceAgents,
@@ -639,6 +636,7 @@ export function PhoneWorkerPeekSheet({
 }: {
   open: boolean
   onClose: () => void
+  title?: string
   workers: readonly PhoneWorkerItem[]
   plainProjects: readonly ProjectView[]
   deviceAgents: readonly Agent[]
@@ -651,7 +649,7 @@ export function PhoneWorkerPeekSheet({
   const sorted = useMemo(() => workers.slice(0, 16), [workers])
 
   return (
-    <Overlay open={open} onClose={onClose} title={t('chat.ph.workerPeekTitle')}>
+    <Overlay open={open} onClose={onClose} title={title ?? t('chat.ph.workerPeekTitle')}>
       <div className="ph-profile-sheet">
         <p className="ph-worker-peek-hint">{t('chat.ph.workerPeekHint')}</p>
         {sorted.length > 0 ? (

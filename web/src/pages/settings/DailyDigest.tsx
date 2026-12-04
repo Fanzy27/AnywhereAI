@@ -12,6 +12,7 @@ import { useStore } from '../../lib/store'
 import { Button, Card, Pill, SectionHeader, Switch, TimeField, cx } from '../../ui'
 import { DAILY_TIME_PRESETS } from './lookControls'
 import { Advanced } from './shared'
+import { BuiltinBotRulesCard } from '../../features/bots/BuiltinBotRules'
 
 interface Settings { enabled: boolean; localTime: string; timezone: string; lastRunDate: string | null }
 
@@ -95,6 +96,7 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
           {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
         </div>
       ) : (
+        <>
         <Card className="settings-card">
           <SectionHeader title={t('settings.daily.title')} sub={t('settings.daily.sub')} />
           {error ? (
@@ -214,6 +216,8 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
             </>
           )}
         </Card>
+        <BuiltinBotRulesCard bots={['reporter']} />
+        </>
       )}
     </div>
   )

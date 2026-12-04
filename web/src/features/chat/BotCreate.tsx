@@ -133,7 +133,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
       if (role.trim()) body.role = role.trim()
       if (model) body.model = model
       if (effort) body.effort = effort
-      const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body)
+      const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body, { timeoutMs: 60_000 })
       saveBotAvatar({ id: result?.agent?.id ?? null, name: value }, avatar)
       if (result?.agent?.id && selectedMcpIds.length > 0) {
         let bindFailed = 0

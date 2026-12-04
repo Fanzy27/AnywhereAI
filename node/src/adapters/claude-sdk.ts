@@ -1382,7 +1382,12 @@ export class ClaudeSdkSession implements AdapterSession {
       kind: 'usage',
       usage: {
         context: { tokens: totalContext > 0 ? totalContext : null, contextWindow: win, percent: pct },
-        tokens: { input, output, ...(cacheRead > 0 ? { cached: cacheRead } : {}) },
+        tokens: {
+          input: totalContext,
+          output,
+          ...(cacheRead > 0 ? { cacheRead } : {}),
+          ...(cacheCreate > 0 ? { cacheWrite: cacheCreate } : {}),
+        },
       },
     })
   }

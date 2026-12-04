@@ -395,6 +395,7 @@ function createTrayPopoverManager({
   }
 
   let config = loadConfig()
+  let disposed = false
   let tray = null
   let trayWin = null
   let trayReady = false
@@ -611,6 +612,7 @@ function createTrayPopoverManager({
   }
 
   function ensureTrayWindow() {
+    if (disposed) return null
     if (trayWin && !trayWin.isDestroyed()) return trayWin
     trayReady = false
     winReadyToShow = false
@@ -747,11 +749,12 @@ function createTrayPopoverManager({
       { label: isEn ? 'Inbox' : '收件箱', click: () => showWindow('#/inbox') },
       { label: isEn ? 'Console' : '控制台', click: () => showWindow('#/console') },
       { type: 'separator' },
-      { label: isEn ? 'Quit' : '退出', click: () => quitApp?.() },
+      { label: isEn ? 'Quit' : '退出', click: () => { setImmediate(() => quitApp?.()) } },
     ])
   }
 
   function createTray() {
+    if (disposed) return null
     if (tray && !tray.isDestroyed?.()) return tray
     tray = new Tray(ensureBaseIcon())
     tray.setToolTip('AnywhereAI')
@@ -981,6 +984,7 @@ function createTrayPopoverManager({
     hideWindow,
     showMode,
     shutdown: () => {
+      disposed = true
       clearAutoDismiss()
       pendingRevealMode = null
       try { nativeTheme?.removeListener?.('updated', onThemeUpdated) } catch { /* ignore */ }

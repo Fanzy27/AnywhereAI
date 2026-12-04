@@ -154,7 +154,41 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
   const createdInputs = [];
   const deletedBotIds = [];
   const mcpPayloads = [];
+  const provisionedDuringOpen = [];
   let botSeq = 0;
+
+  // Pair a real Chief agent token just like desktop/src/setup.cjs local() does (`ANYWHERE_AGENT_TOKEN`)
+  const agentPairRes = await api("POST", "/api/v1/pairing", { role: "client", scope: "write", agent: true });
+  assert.equal(agentPairRes.status, 200);
+  const agentTokenRes = await api("POST", "/api/v1/pair", {
+    protocolVersions: ["1.0"],
+    pairingCode: agentPairRes.body.pairingCode,
+    device: { id: "local-chief-test", name: "Local Chief", platform: "macos", os: { name: "darwin" }, app: { name: "AnywhereAI", version: "0.1.0-test" } },
+    client: { kind: "node", version: "0.1.0-test" },
+  }, null);
+  assert.equal(agentTokenRes.status, 200);
+  const chiefAgentToken = agentTokenRes.body.deviceToken;
+
+  let codexDetectCount = 0;
+  let codexCatalogCount = 0;
+  const codexAdapter = makeFakeAdapter("gpt-5", nodeMod.DraftEmitter, opens);
+  const origCodexDetect = codexAdapter.detect;
+  const origCodexCatalog = codexAdapter.catalog;
+  codexAdapter.detect = async () => {
+    codexDetectCount++;
+    if (codexDetectCount > 1) {
+      // Simulate slow local CLI re-probe that previously stalled Local Edition node.bot.create
+      await new Promise((r) => setTimeout(r, 12_000));
+    }
+    return origCodexDetect();
+  };
+  codexAdapter.catalog = async () => {
+    codexCatalogCount++;
+    if (codexCatalogCount > 1) {
+      await new Promise((r) => setTimeout(r, 12_000));
+    }
+    return origCodexCatalog();
+  };
 
   const currentAgents = [
     {
@@ -168,7 +202,7 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
     {
       id: "codex",
       name: "Codex",
-      adapter: makeFakeAdapter("gpt-5", nodeMod.DraftEmitter, opens),
+      adapter: codexAdapter,
     },
   ];
 
@@ -189,6 +223,34 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
         createdInputs.push(input);
         botSeq++;
         const id = `bot_local_${botSeq}`;
+        const botAdapter = makeFakeAdapter(input.model || "deepseek-chat", nodeMod.DraftEmitter, opens);
+        const origBotOpen = botAdapter.open;
+        botAdapter.open = async (o) => {
+          // Mirror real `agents/runtime/host.mjs` `open` -> `pinBotTools`:
+          // query `/api/v1/chief/project-bots` and provision `/api/v1/chief/project-bot` synchronously during open.
+          const botsRes = await fetch(baseUrl + "/api/v1/chief/project-bots", {
+            headers: { authorization: `Bearer ${chiefAgentToken}` },
+            signal: AbortSignal.timeout(3_000),
+          });
+          assert.equal(botsRes.status, 200);
+          const botsBody = await botsRes.json();
+          const hit = (botsBody.projectBots || []).find((b) => b.botAgentId === id);
+          assert.ok(hit?.projectId, `project bot ${id} must appear in /api/v1/chief/project-bots before open`);
+          const provRes = await fetch(baseUrl + "/api/v1/chief/project-bot", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${chiefAgentToken}`,
+            },
+            body: JSON.stringify({ agentId: id, projectId: hit.projectId }),
+            signal: AbortSignal.timeout(3_000),
+          });
+          assert.equal(provRes.status, 200);
+          const provBody = await provRes.json();
+          assert.ok(typeof provBody.token === "string" && provBody.token.length > 0);
+          provisionedDuringOpen.push({ agentId: id, projectId: hit.projectId, token: provBody.token });
+          return origBotOpen(o);
+        };
         return {
           agent: {
             id,
@@ -196,7 +258,7 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
             kind: "server-bot",
             model: input.model || "deepseek-chat",
             eagerResume: true,
-            adapter: makeFakeAdapter(input.model || "deepseek-chat", nodeMod.DraftEmitter, opens),
+            adapter: botAdapter,
           },
         };
       },
@@ -222,8 +284,11 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
   await mgr.adoptDevice({ hubUrl: wsUrl, deviceId, deviceToken });
   await mgr.start();
   await waitFor(() => mgr.status().state === "online", 8000, "desktop device online");
+  assert.equal(codexDetectCount, 1);
+  assert.equal(codexCatalogCount, 1);
 
   // 1. Create a project with enableBot: true (the exact default action in ProjectModal)
+  const tStart = Date.now();
   const createProj = await api("POST", "/api/v1/projects", {
     name: "Demo App",
     deviceId,
@@ -233,7 +298,9 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
     botName: "Demo App 管家",
     docMode: "create_template",
   }, clientToken);
+  const elapsedMs = Date.now() - tStart;
   assert.equal(createProj.status, 201, `expected 201 creating project, got ${createProj.status}: ${JSON.stringify(createProj.body)}`);
+  assert.ok(elapsedMs < 5_000, `Local Edition project creation must not stall/timeout (took ${elapsedMs}ms)`);
   assert.equal(createProj.body.project.hasBot, true);
   assert.equal(createProj.body.project.botAgentId, "bot_local_1");
   assert.equal(createProj.body.project.botDeviceId, deviceId);
@@ -241,6 +308,10 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
   assert.equal(createdInputs.length, 1);
   assert.equal(createdInputs[0].projectMeta.projectId, createProj.body.project.id);
   assert.equal(createdInputs[0].projectMeta.rootPath, projRoot);
+  assert.equal(provisionedDuringOpen.length, 1, "project bot token must be provisioned synchronously during open without deadlocking");
+  assert.equal(codexDetectCount, 1, "local CLI adapter must not be re-detected during project bot creation");
+  assert.equal(codexCatalogCount, 1, "local CLI adapter must not be re-cataloged during project bot creation");
+  assert.ok(currentAgents.some((a) => a.id === "bot_local_1"), "shared configuredAgents array must reflect the newly created local bot");
 
   // 2. Disable the Project Bot -> invokes node.bot.delete cleanly (never E_UNSUPPORTED_METHOD)
   const disableBot = await api("POST", `/api/v1/projects/${encodeURIComponent(createProj.body.project.id)}/bot`, {
@@ -249,6 +320,9 @@ test("Local Edition end-to-end: registerDeviceIpc wires botHost so POST /api/v1/
   assert.equal(disableBot.status, 200, `expected 200 disabling project bot, got ${disableBot.status}: ${JSON.stringify(disableBot.body)}`);
   assert.equal(disableBot.body.project.hasBot, false);
   assert.deepEqual(deletedBotIds, ["bot_local_1"]);
+  assert.equal(codexDetectCount, 1, "local CLI adapter must not be re-detected during project bot deletion");
+  assert.equal(codexCatalogCount, 1, "local CLI adapter must not be re-cataloged during project bot deletion");
+  assert.ok(!currentAgents.some((a) => a.id === "bot_local_1"), "shared configuredAgents array must drop the deleted local bot");
 });
 
 test("createSetupRuntime exposes botHost/capabilities/onMcpSync safely (returns undefined/empty in remote mode)", async (t) => {

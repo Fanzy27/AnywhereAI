@@ -1343,14 +1343,15 @@ function ChatPageInner({ param, go }: PageProps) {
 
     // Scheme A quiet pulse strip: show the most urgent active background worker for this project keeper, or globally for Chief.
     const directActiveKeeper = activePhoneKeeper ?? phoneKeepersModel.chief ?? phoneKeepersModel.keepers[0]
+    const isChiefKeeper = directActiveKeeper?.kind === 'chief'
     const directPulseWorker = directActiveKeeper?.kind === 'project'
       ? directActiveKeeper.workers.find((w) => w.waiting || w.running || w.monitoring)
-      : directActiveKeeper?.kind === 'chief'
+      : isChiefKeeper
         ? phoneKeepersModel.activeWorkers[0]
         : undefined
-    const peekWorkers = directActiveKeeper?.kind === 'project' && directActiveKeeper.workers.length > 0
-      ? directActiveKeeper.workers
-      : phoneKeepersModel.allWorkers
+    const peekWorkers = isChiefKeeper
+      ? phoneKeepersModel.allWorkers
+      : (directActiveKeeper?.workers ?? [])
 
     const showPushedLayer = phoneDirect ? phoneDirectIsPushed : Boolean(pushedProject || pushed || orphanParam)
     const isPushedKeeper = Boolean(!isDraft && activePhoneKeeper)
@@ -1527,14 +1528,14 @@ function ChatPageInner({ param, go }: PageProps) {
           onOpenModelOptions={selected ? () => setPhoneOptsOpenReq((cur) => ({ sid: selected.id, seq: cur.seq + 1 })) : undefined}
           onAddBot={() => setBotOpen(true)}
           onCreateProject={handleCreateProject}
-          onOpenAppearance={() => go('settings', 'appearance')}
         />
         <PhoneWorkerPeekSheet
           open={phoneWorkersOpen}
           onClose={() => setPhoneWorkersOpen(false)}
+          title={isChiefKeeper ? undefined : t('chat.ph.keeperWorkers')}
           workers={peekWorkers}
-          plainProjects={phoneKeepersModel.plainProjects}
-          deviceAgents={phoneKeepersModel.deviceAgents}
+          plainProjects={isChiefKeeper ? phoneKeepersModel.plainProjects : []}
+          deviceAgents={isChiefKeeper ? phoneKeepersModel.deviceAgents : []}
           onPickWorkerSession={handlePickWorkerSession}
           onPickPlainProject={handlePickPlainProject}
           onPickDeviceAgent={handlePickDeviceAgent}

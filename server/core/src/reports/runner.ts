@@ -17,6 +17,7 @@ import type { ChiefWakes } from '../chief/wakes.ts'
 import type { ProactivitySettings } from '../chief/proactivity.ts'
 import type { DailyDigest } from '../digest/daily.ts'
 import { isoWeekKey, journalDayPath, journalMonthPath, journalWeekPath, localParts, monthKey } from '../digest/daily.ts'
+import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import { newId } from '../util/ids.ts'
 import {
   buildReportHandoffWakeText,
@@ -443,6 +444,7 @@ export class PeriodicReportRunner {
     }
 
     try {
+      const customRules = await loadActiveBuiltinBotPrompt(this.d.db, 'reporter').catch(() => '')
       const prompt = await buildReportWorkerPrompt({
         db: this.d.db,
         runId,
@@ -452,6 +454,7 @@ export class PeriodicReportRunner {
         periodKey: scope.periodLabel,
         targetDocPath: scope.targetDocPath,
         ...(priorReports.length > 0 ? { priorReports } : {}),
+        ...(customRules ? { customRules } : {}),
       })
 
       await this.d.hub.deliver(sessionId, {
@@ -658,7 +661,10 @@ export class PeriodicReportRunner {
       [row.scope_key, row.report_kind, primaryDoc, now],
     )
 
-    const rhythmContext = await this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now)
+    const [rhythmContext, customRules] = await Promise.all([
+      this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now),
+      loadActiveBuiltinBotPrompt(this.d.db, 'reporter').catch(() => ''),
+    ])
     const wakeText = buildReportHandoffWakeText({
       runId: row.id,
       reportKind: row.report_kind,
@@ -671,6 +677,7 @@ export class PeriodicReportRunner {
       followUps,
       needsUserDecision,
       ...(rhythmContext ? { rhythmContext } : {}),
+      ...(customRules ? { customRules } : {}),
     })
 
     let wakeId: number | null = null
@@ -854,7 +861,10 @@ export class PeriodicReportRunner {
     if (nextWakeId === undefined) {
       const docsUpdated = Array.isArray(row.docs_updated) ? row.docs_updated : []
       const arr = (k: string): string[] => Array.isArray(prevMeta[k]) ? (prevMeta[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []
-      const rhythmContext = await this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now)
+      const [rhythmContext, customRules] = await Promise.all([
+        this.loadHandoffRhythmContext(row.report_kind, row.scope_key, row.period_key, now),
+        loadActiveBuiltinBotPrompt(this.d.db, 'reporter').catch(() => ''),
+      ])
       const wakeText = buildReportHandoffWakeText({
         runId: row.id,
         reportKind: row.report_kind,
@@ -867,6 +877,7 @@ export class PeriodicReportRunner {
         followUps: arr('follow_ups'),
         needsUserDecision: arr('needs_user_decision'),
         ...(rhythmContext ? { rhythmContext } : {}),
+        ...(customRules ? { customRules } : {}),
       })
       const reporterSupervisor = await this.resolveReporterSupervisorTarget()
       const enq = await this.d.wakes.enqueueWithResult({

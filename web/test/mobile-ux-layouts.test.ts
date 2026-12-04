@@ -9,7 +9,12 @@ const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
 const cacheRoot = join(webDir, 'node_modules', '.cache', 'mobile-ux-layouts-test')
 
-const loadInlineTsx = async <T = Record<string, unknown>>(code: string, storageSeed?: Record<string, string>, mediaMatches = true): Promise<T> => {
+const loadInlineTsx = async <T = Record<string, unknown>>(
+  code: string,
+  storageSeed?: Record<string, string>,
+  mediaMatches = true,
+  opts?: { inlinePortal?: boolean },
+): Promise<T> => {
   const map = new Map<string, string>(Object.entries(storageSeed ?? {}))
   const g = globalThis as Record<string, unknown>
   g.localStorage = {
@@ -94,11 +99,19 @@ const loadInlineTsx = async <T = Record<string, unknown>>(code: string, storageS
             })
             b.onLoad({ filter: /web[\\/]src[\\/].*\.(ts|tsx)$/ }, (args) => {
               const src = readFileSync(args.path, 'utf8')
-              if (!src.includes('useSyncExternalStore')) return undefined
-              const patched = src.replace(
-                /import\s*\{([^}]*)\buseSyncExternalStore\b([^}]*)\}\s*from\s*['"]react['"]/,
-                "import {$1useSyncExternalStore as __mlOrigUseSync$2} from 'react'\nconst useSyncExternalStore = (<T,>(sub: () => () => void, snap: () => T, srv?: () => T) => __mlOrigUseSync(sub, snap, srv ?? snap))",
-              )
+              let patched = src
+              if (patched.includes('useSyncExternalStore')) {
+                patched = patched.replace(
+                  /import\s*\{([^}]*)\buseSyncExternalStore\b([^}]*)\}\s*from\s*['"]react['"]/,
+                  "import {$1useSyncExternalStore as __mlOrigUseSync$2} from 'react'\nconst useSyncExternalStore = (<T,>(sub: () => () => void, snap: () => T, srv?: () => T) => __mlOrigUseSync(sub, snap, srv ?? snap))",
+                )
+              }
+              if (opts?.inlinePortal && patched.includes('createPortal')) {
+                patched = patched.replace(
+                  /import\s*\{([^}]*)\bcreatePortal\b([^}]*)\}\s*from\s*['"]react-dom['"]/,
+                  "import {$1createPortal as __mlUnusedPortal$2} from 'react-dom'\nconst createPortal = (node: unknown) => node as React.ReactPortal",
+                )
+              }
               return patched === src ? undefined : { contents: patched, loader: args.path.endsWith('.tsx') ? 'tsx' : 'ts' }
             })
           },
@@ -392,4 +405,119 @@ test('onboarding: MobileOnboarding and Onboarding expose MobileLayoutStylePicker
   assert.ok(!webOnb.includes('mobileSetup.lookBtn'), 'Onboarding no longer references stale mobileSetup.lookBtn key')
   assert.ok(!webOnb.includes('mobileSetup.lookSheetTitle'), 'Onboarding no longer references stale mobileSetup.lookSheetTitle key')
   assert.ok(webOnb.includes("go(bp === 'phone' && cur.mobileLayoutStyle === 'direct' ? 'chat' : 'today')"), 'Onboarding lands on chosen layout tab on phone')
+})
+
+test('PhoneKeeperProfileSheet: scopes worker counts per project, restricts create-project to Chief, omits layout switch and (低频)', async () => {
+  const mod = await loadInlineTsx<{
+    renderProfiles: () => {
+      projectIdleHtml: string
+      projectEmptyHtml: string
+      projectRunningHtml: string
+      chiefHtml: string
+      chiefActiveHtml: string
+    }
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { PhoneKeeperProfileSheet } from './src/pages/chat/PhoneKeepers.tsx'
+    import { buildPhoneKeepersModel } from './src/features/chat/phoneKeepers.ts'
+
+    const agents = [
+      { id: 'ag_chief', name: '总管 Anywhere', role: '总管', kind: 'super' as const, deviceId: null, state: 'idle' as const, model: 'm', tokensToday: 0, docScope: { read: '**', write: '**' } },
+      { id: 'dev1:bot_p1', name: 'demo_project 管家', role: '项目管家', kind: 'server-bot' as const, projectId: 'prj_1', deviceId: 'dev1', state: 'idle' as const, model: 'm', tokensToday: 0, docScope: { read: '**', write: '**' } },
+      { id: 'dev1:bot_p2', name: 'empty_proj 管家', role: '项目管家', kind: 'server-bot' as const, projectId: 'prj_2', deviceId: 'dev1', state: 'idle' as const, model: 'm', tokensToday: 0, docScope: { read: '**', write: '**' } },
+      { id: 'dev1:bot_p3', name: 'running_proj 管家', role: '项目管家', kind: 'server-bot' as const, projectId: 'prj_3', deviceId: 'dev1', state: 'working' as const, model: 'm', tokensToday: 0, docScope: { read: '**', write: '**' } },
+      { id: 'dev1:claude', name: 'remote-box · Claude Code', role: 'CLI', kind: 'cli' as const, deviceId: 'dev1', state: 'idle' as const, model: 'claude', tokensToday: 0, docScope: { read: '**', write: '**' } },
+    ]
+    const projects = [
+      { id: 'prj_1', name: 'demo_project', slug: 'demo-project', deviceId: 'dev1', deviceName: 'remote-box', rootPath: '/home/alice/projects/demo_project', docPath: 'projects/demo-project', status: 'active' as const, hasBot: true, botAgentId: 'bot_p1', botDeviceId: 'dev1', botSessionId: 'se_bot_p1', statusSummary: '', updatedAt: 300, deviceOnline: true },
+      { id: 'prj_2', name: 'empty_proj', slug: 'empty-proj', deviceId: 'dev1', deviceName: 'remote-box', rootPath: '/home/alice/projects/empty', status: 'active' as const, hasBot: true, botAgentId: 'bot_p2', botDeviceId: 'dev1', botSessionId: 'se_bot_p2', statusSummary: '', updatedAt: 200, deviceOnline: true },
+      { id: 'prj_3', name: 'running_proj', slug: 'running-proj', deviceId: 'dev1', deviceName: 'remote-box', rootPath: '/home/alice/projects/running', status: 'active' as const, hasBot: true, botAgentId: 'bot_p3', botDeviceId: 'dev1', botSessionId: 'se_bot_p3', statusSummary: '', updatedAt: 100, deviceOnline: true },
+    ]
+    const sessions = [
+      { id: 'se_chief', agentId: 'ag_chief', title: '总管', state: 'idle' as const, lastAt: '2026-12-03T10:00:00', unread: false },
+      { id: 'se_bot_p1', agentId: 'dev1:bot_p1', projectId: 'prj_1', title: 'demo_project 管家', state: 'idle' as const, lastAt: '2026-12-03T11:00:00', unread: false },
+      { id: 'se_bot_p2', agentId: 'dev1:bot_p2', projectId: 'prj_2', title: 'empty_proj 管家', state: 'idle' as const, lastAt: '2026-12-03T10:50:00', unread: false },
+      { id: 'se_bot_p3', agentId: 'dev1:bot_p3', projectId: 'prj_3', title: 'running_proj 管家', state: 'running' as const, lastAt: '2026-12-03T10:40:00', unread: false },
+      { id: 'se_p1_1', agentId: 'dev1:claude', projectId: 'prj_1', title: 'p1 task 1', state: 'idle' as const, lastAt: '2026-12-03T11:01:00', unread: false },
+      { id: 'se_p1_2', agentId: 'dev1:claude', projectId: 'prj_1', title: 'p1 task 2', state: 'idle' as const, lastAt: '2026-12-03T11:02:00', unread: false },
+      { id: 'se_p3_1', agentId: 'dev1:claude', projectId: 'prj_3', title: 'p3 running task', state: 'running' as const, lastAt: '2026-12-03T11:03:00', unread: false },
+      { id: 'se_other_1', agentId: 'dev1:claude', title: 'standalone 1', state: 'idle' as const, lastAt: '2026-12-03T09:00:00', unread: false },
+      { id: 'se_other_2', agentId: 'dev1:claude', title: 'standalone 2', state: 'idle' as const, lastAt: '2026-12-03T08:00:00', unread: false },
+    ]
+    const devices = [{ id: 'dev1', name: 'remote-box', platform: 'linux' as const, state: 'online' as const, active: true, lastSeen: '2026-12-03T11:05:00', tools: [] }]
+    const model = buildPhoneKeepersModel({
+      agents, projects, sessions, devices, unread: {}, previews: {},
+      projectBotIds: new Set(['bot_p1', 'dev1:bot_p1', 'bot_p2', 'dev1:bot_p2', 'bot_p3', 'dev1:bot_p3']),
+      translateTitle: (r) => r, keeperSuffix: '管家',
+    })
+    const k1 = model.keepers.find((k) => k.id === 'project:prj_1')!
+    const k2 = model.keepers.find((k) => k.id === 'project:prj_2')!
+    const k3 = model.keepers.find((k) => k.id === 'project:prj_3')!
+    const chiefIdle = { ...model.chief!, runningWorkerCount: 0 }
+
+    const renderSheet = (keeper: typeof k1, allWorkersCount: number, activeWorkersCount: number) =>
+      renderToStaticMarkup(
+        <StoreProvider>
+          <PhoneKeeperProfileSheet
+            open={true}
+            onClose={() => {}}
+            keeper={keeper}
+            allWorkersCount={allWorkersCount}
+            activeWorkersCount={activeWorkersCount}
+            onOpenWorkers={() => {}}
+            onOpenDoc={() => {}}
+            onEditProject={() => {}}
+            onOpenModelOptions={() => {}}
+            onAddBot={() => {}}
+            onCreateProject={() => {}}
+          />
+        </StoreProvider>,
+      )
+
+    export function renderProfiles() {
+      return {
+        projectIdleHtml: renderSheet(k1, 87, 0),
+        projectEmptyHtml: renderSheet(k2, 87, 0),
+        projectRunningHtml: renderSheet(k3, 87, 1),
+        chiefHtml: renderSheet(chiefIdle, 87, 0),
+        chiefActiveHtml: renderSheet(model.chief!, 87, 1),
+      }
+    }
+  `, undefined, true, { inlinePortal: true })
+
+  const { projectIdleHtml, projectEmptyHtml, projectRunningHtml, chiefHtml, chiefActiveHtml } = mod.renderProfiles()
+
+  // Project keeper with 2 idle sessions shows "2 个会话" — NEVER global "87 个会话".
+  assert.match(projectIdleHtml, /2 个会话/)
+  assert.doesNotMatch(projectIdleHtml, /87 个会话/)
+  // Project keeper with 0 sessions shows empty state — NEVER global "87 个会话".
+  assert.match(projectEmptyHtml, /当前没有后台执行任务/)
+  assert.doesNotMatch(projectEmptyHtml, /87 个会话/)
+  // Project keeper with 1 running session shows "1 项运行中".
+  assert.match(projectRunningHtml, /1 项运行中/)
+
+  // Chief shows global counts (87 idle / 1 active).
+  assert.match(chiefHtml, /87 个会话/)
+  assert.match(chiefActiveHtml, /1 项运行中/)
+
+  // "创建新项目" is ONLY on Chief, never on project keepers.
+  assert.doesNotMatch(projectIdleHtml, /data-testid="phone-profile-create-project"/)
+  assert.doesNotMatch(projectIdleHtml, /创建新项目/)
+  assert.match(chiefHtml, /data-testid="phone-profile-create-project"/)
+  assert.match(chiefHtml, /创建新项目/)
+
+  // No layout switcher, no "方案 A / C", and no "（低频）" anywhere in keeper card.
+  for (const html of [projectIdleHtml, projectEmptyHtml, chiefHtml]) {
+    assert.doesNotMatch(html, /切换手机端布局|方案\s*[AC]/)
+    assert.doesNotMatch(html, /低频/)
+    assert.match(html, /模型与对话参数/)
+  }
+
+  // Verify index.tsx scopes PhoneWorkerPeekSheet strictly to project workers for non-chief keepers.
+  const chatIndexSrc = readFileSync(resolve(webDir, 'src/pages/chat/index.tsx'), 'utf8')
+  assert.ok(chatIndexSrc.includes('const isChiefKeeper = directActiveKeeper?.kind === \'chief\''))
+  assert.ok(chatIndexSrc.includes('plainProjects={isChiefKeeper ? phoneKeepersModel.plainProjects : []}'))
+  assert.ok(chatIndexSrc.includes('deviceAgents={isChiefKeeper ? phoneKeepersModel.deviceAgents : []}'))
 })

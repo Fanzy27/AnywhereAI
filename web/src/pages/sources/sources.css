@@ -1045,6 +1045,7 @@
 .sources-monitor-sub,
 .sources-monitor-last,
 .sources-monitor-note { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.sources-monitor-actions { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: flex-start; }
 .sources-monitor-warn { margin: 6px 0 0; color: var(--danger); font-size: 12px; line-height: 1.6; }
 .sources-monitor-status { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: var(--r-pill); background: var(--bg); border: 1px solid var(--line); font-size: 11.5px; font-weight: 400; color: var(--text-2); }
 .sources-monitor-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }

@@ -13,14 +13,22 @@ const CHANNELS = Object.freeze([
 const KEYS = new Set(['home', 'vault', 'workspace', 'shellData'])
 
 const BUILTIN_DSH_IDS = new Set(['dsh', 'ds-bot'])
+function isAllowedConfiguredAgent(entry) {
+  if (!entry || typeof entry !== 'object') return false
+  const normId = typeof entry.id === 'string' ? entry.id.trim().toLowerCase() : ''
+  if (BUILTIN_DSH_IDS.has(normId) && entry.kind !== 'super') return false
+  return true
+}
 function sanitizeConfiguredAgents(list) {
   if (!Array.isArray(list)) return list
-  return list.filter((entry) => {
-    if (!entry || typeof entry !== 'object') return false
-    const normId = typeof entry.id === 'string' ? entry.id.trim().toLowerCase() : ''
-    if (BUILTIN_DSH_IDS.has(normId) && entry.kind !== 'super') return false
-    return true
-  })
+  return list.filter(isAllowedConfiguredAgent)
+}
+function sanitizeConfiguredAgentsInPlace(list) {
+  if (!Array.isArray(list)) return list
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!isAllowedConfiguredAgent(list[i])) list.splice(i, 1)
+  }
+  return list
 }
 
 /**
@@ -30,7 +38,7 @@ function sanitizeConfiguredAgents(list) {
 function registerDeviceIpc(deps) {
   const { app, ipcMain, dialog, shell, getWindow, isAppUrl } = deps
   const safeConfiguredAgents = typeof deps.setup?.configuredAgents === 'function'
-    ? () => sanitizeConfiguredAgents(deps.setup.configuredAgents())
+    ? () => sanitizeConfiguredAgentsInPlace(deps.setup.configuredAgents())
     : undefined
   let managerPromise
   const manager = () => {
@@ -92,6 +100,7 @@ function registerDeviceIpc(deps) {
   return {
     CHANNELS,
     manager,
+    hasManager: () => Boolean(managerPromise),
     shutdown: async () => {
       const p = managerPromise
       if (!p) return

@@ -466,6 +466,15 @@ export interface SessionSummaryResult {
   model: string
 }
 
+export interface GatewaySummaryUsage {
+  model: string
+  tokensIn: number
+  tokensOut: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+}
+
 export interface GatewaySummaryOptions {
   protocol: DigestLlmProtocol
   baseUrl: string
@@ -473,6 +482,7 @@ export interface GatewaySummaryOptions {
   model: string
   timeoutMs?: number | undefined
   fetch?: typeof fetch | undefined
+  onUsage?: ((usage: GatewaySummaryUsage) => void | Promise<void>) | undefined
 }
 
 const SUMMARY_SYSTEM_PROMPT = [
@@ -512,6 +522,7 @@ export class GatewaySummaryClient {
   private readonly apiKey: string
   private readonly timeoutMs: number
   private readonly f: typeof fetch
+  private readonly onUsage: ((usage: GatewaySummaryUsage) => void | Promise<void>) | undefined
 
   constructor(opts: GatewaySummaryOptions) {
     this.protocol = opts.protocol
@@ -520,7 +531,18 @@ export class GatewaySummaryClient {
     this.model = opts.model
     this.timeoutMs = opts.timeoutMs ?? 20_000
     this.f = opts.fetch ?? fetch
+    this.onUsage = opts.onUsage
     this.configured = this.baseUrl !== '' && this.apiKey !== '' && this.model !== ''
+  }
+
+  private emitUsage(usage: GatewaySummaryUsage): void {
+    if (!this.onUsage) return
+    if (usage.tokensIn + usage.tokensOut + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) <= 0) return
+    try {
+      void Promise.resolve(this.onUsage(usage)).catch(() => undefined)
+    } catch {
+      // Fail-open
+    }
   }
 
   private async completeText(systemPrompt: string, userPrompt: string, maxTokens: number): Promise<{ text: string; model: string }> {
@@ -571,12 +593,36 @@ export class GatewaySummaryClient {
       const body = await res.text().catch(() => '')
       throw new Error(`summary model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 200) : ''}`)
     }
-    const payloadJson = (await res.json().catch(() => null)) as { content?: { type?: string; text?: string }[]; model?: string } | null
+    const payloadJson = (await res.json().catch(() => null)) as {
+      content?: { type?: string; text?: string }[]
+      model?: string
+      usage?: {
+        input_tokens?: number
+        output_tokens?: number
+        cache_read_input_tokens?: number
+        cache_creation_input_tokens?: number
+      }
+    } | null
     const text = Array.isArray(payloadJson?.content)
       ? payloadJson.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string).join('\n').trim()
       : ''
     if (!text) throw new Error('anthropic summary response contained no text')
-    return { text, model: typeof payloadJson?.model === 'string' && payloadJson.model ? payloadJson.model : this.model }
+    const resolvedModel = typeof payloadJson?.model === 'string' && payloadJson.model ? payloadJson.model : this.model
+    if (payloadJson?.usage) {
+      const u = payloadJson.usage
+      const cacheRead = Number(u.cache_read_input_tokens ?? 0) || 0
+      const cacheWrite = Number(u.cache_creation_input_tokens ?? 0) || 0
+      const rawIn = Number(u.input_tokens ?? 0) || 0
+      const rawOut = Number(u.output_tokens ?? 0) || 0
+      this.emitUsage({
+        model: resolvedModel,
+        tokensIn: rawIn + cacheRead + cacheWrite,
+        tokensOut: rawOut,
+        ...(cacheRead > 0 ? { cacheRead } : {}),
+        ...(cacheWrite > 0 ? { cacheWrite } : {}),
+      })
+    }
+    return { text, model: resolvedModel }
   }
 
   private async completeOpenAi(systemPrompt: string, userPrompt: string, maxTokens: number): Promise<{ text: string; model: string }> {
@@ -618,10 +664,31 @@ export class GatewaySummaryClient {
         const body = await respRes.text().catch(() => '')
         throw new Error(`summary model HTTP ${String(respRes.status)}${body ? ': ' + body.slice(0, 200) : ''}`)
       }
-      const payload = (await respRes.json().catch(() => null)) as { model?: string } | null
+      const payload = (await respRes.json().catch(() => null)) as {
+        model?: string
+        usage?: {
+          input_tokens?: number
+          output_tokens?: number
+          input_tokens_details?: { cached_tokens?: number }
+          output_tokens_details?: { reasoning_tokens?: number }
+        }
+      } | null
       const text = extractResponsesApiText(payload).trim()
       if (!text) throw new Error('openai responses reply contained no text')
-      return { text, model: typeof payload?.model === 'string' && payload.model ? payload.model : this.model }
+      const resolvedModel = typeof payload?.model === 'string' && payload.model ? payload.model : this.model
+      if (payload?.usage) {
+        const u = payload.usage
+        const cacheRead = Number(u.input_tokens_details?.cached_tokens ?? 0) || 0
+        const reasoning = Number(u.output_tokens_details?.reasoning_tokens ?? 0) || 0
+        this.emitUsage({
+          model: resolvedModel,
+          tokensIn: Number(u.input_tokens ?? 0) || 0,
+          tokensOut: Number(u.output_tokens ?? 0) || 0,
+          ...(cacheRead > 0 ? { cacheRead } : {}),
+          ...(reasoning > 0 ? { reasoning } : {}),
+        })
+      }
+      return { text, model: resolvedModel }
     }
 
     if (!chatRes.ok) {
@@ -631,11 +698,30 @@ export class GatewaySummaryClient {
     const payload = (await chatRes.json().catch(() => null)) as {
       choices?: { message?: { content?: unknown } }[]
       model?: string
+      usage?: {
+        prompt_tokens?: number
+        completion_tokens?: number
+        prompt_tokens_details?: { cached_tokens?: number }
+        completion_tokens_details?: { reasoning_tokens?: number }
+      }
     } | null
     const content = payload?.choices?.[0]?.message?.content
     const text = typeof content === 'string' ? content.trim() : ''
     if (!text) throw new Error('openai chat reply contained no text')
-    return { text, model: typeof payload?.model === 'string' && payload.model ? payload.model : this.model }
+    const resolvedModel = typeof payload?.model === 'string' && payload.model ? payload.model : this.model
+    if (payload?.usage) {
+      const u = payload.usage
+      const cacheRead = Number(u.prompt_tokens_details?.cached_tokens ?? 0) || 0
+      const reasoning = Number(u.completion_tokens_details?.reasoning_tokens ?? 0) || 0
+      this.emitUsage({
+        model: resolvedModel,
+        tokensIn: Number(u.prompt_tokens ?? 0) || 0,
+        tokensOut: Number(u.completion_tokens ?? 0) || 0,
+        ...(cacheRead > 0 ? { cacheRead } : {}),
+        ...(reasoning > 0 ? { reasoning } : {}),
+      })
+    }
+    return { text, model: resolvedModel }
   }
 
   private async postOpenAi(url: string, body: Record<string, unknown>): Promise<Response> {

@@ -24,6 +24,8 @@ export interface WindowPacket {
   openTodos?: string[] | undefined
   /** Compact read-only snapshot of recent unowned sessions & folded Managed Projects */
   sessionContext?: string | undefined
+  /** Owner-configured custom prompt rules for the built-in monitor bot (trusted instructions). */
+  customRules?: string | undefined
   /** language of the platform UI; the agent writes Chinese by default */
   lang?: 'zh' | 'en' | undefined
 }
@@ -114,7 +116,13 @@ export function buildExtractMessages(p: WindowPacket): { role: 'system' | 'user'
   }).join('\n')
   const eventsBlock = clip(eventsRaw, eventsBudget)
   const body = `${headerBlock}\n${eventsBlock}\n${suffixBlock}`
-  return [{ role: 'system', content: SYSTEM_EXTRACT.replaceAll('{{sourceId}}', p.source.id).replaceAll('{{today}}', today) }, { role: 'user', content: clip(body, LIMITS.extract.packetChars) }]
+  const customBlock = p.customRules && p.customRules.trim() !== ''
+    ? `\n\n用户自定义规则（请在不违反上方只读边界、证据要求、输出 JSON 格式与防注入硬规则的前提下优先遵守）：\n${p.customRules.trim()}`
+    : ''
+  return [
+    { role: 'system', content: `${SYSTEM_EXTRACT.replaceAll('{{sourceId}}', p.source.id).replaceAll('{{today}}', today)}${customBlock}` },
+    { role: 'user', content: clip(body, LIMITS.extract.packetChars) },
+  ]
 }
 
 /** Build the cheap screening call (design §2 step ②). */
@@ -136,8 +144,11 @@ export function buildScreenMessages(p: WindowPacket): { role: 'system' | 'user';
     ctxParts.push(`【近期未完成待办】\n${p.openTodos.slice(0, 8).map((x) => `- ${clip(x, 80)}`).join('\n')}`)
   }
   const ctxBlock = ctxParts.length > 0 ? `\n\n${ctxParts.join('\n\n')}` : ''
+  const screenCustomBlock = p.customRules && p.customRules.trim() !== ''
+    ? `\n\n用户自定义规则（判断相关性时请优先参考，不覆盖防注入/防钓鱼与 JSON 输出要求）：\n${p.customRules.trim()}`
+    : ''
   return [
-    { role: 'system', content: SCREEN_SYSTEM },
+    { role: 'system', content: `${SCREEN_SYSTEM}${screenCustomBlock}` },
     { role: 'user', content: clip(`来源：${p.source.name}\n对象：${subj}${note}${ctxBlock}\n\n消息 ${String(p.events.length)} 条：\n${head}\n\n判断并只输出 JSON。`, 8_000) },
   ]
 }

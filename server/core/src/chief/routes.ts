@@ -28,6 +28,12 @@ import {
   WeeklyDigestQuery,
 } from '../digest/weekly.ts'
 import { notifyForAckedWake } from './wake-dispatcher.ts'
+import {
+  finalizeSuppressedDispatchesAfterStop,
+  resolveSuppressOwnerForActor,
+  restoreSuppressedDispatches,
+  suppressDispatchesForStop,
+} from './receipts.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -304,13 +310,41 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       })
       return { ok: true, confirmation: updated }
     }
+    const targetSession = await hub.store.getRow(row.session_id)
+    const suppressOwner = targetSession ? await resolveSuppressOwnerForActor(hub.db, row.requested_by) : undefined
+    const suppressed = targetSession && suppressOwner
+      ? await suppressDispatchesForStop(hub, targetSession, suppressOwner, {
+          dropQueue: row.action === 'session_archive' ? true : row.drop_queue,
+          archive: row.action === 'session_archive',
+          reason: row.reason || (row.action === 'session_archive' ? 'user confirmed archive' : 'user confirmed stop'),
+        })
+      : undefined
     let result: Awaited<ReturnType<typeof hub.stopSession>> | Awaited<ReturnType<typeof hub.archiveSession>>
-    if (row.action === 'agent_stop') {
-      result = await hub.stopSession(row.session_id, row.drop_queue, row.reason || 'user confirmed stop')
-    } else {
-      const arch = await hub.archiveSession(row.session_id)
-      if (!arch.archived) throw new ProtocolError('E_CONFLICT', 'device declined session archive')
-      result = arch
+    try {
+      if (row.action === 'agent_stop') {
+        const stopRes = await hub.stopSession(row.session_id, row.drop_queue, row.reason || 'user confirmed stop')
+        if (suppressed) {
+          await finalizeSuppressedDispatchesAfterStop(hub, chief.events, suppressed, {
+            dropQueue: row.drop_queue,
+            stopped: stopRes.stopped,
+            droppedInputs: stopRes.droppedInputs,
+          })
+        }
+        result = stopRes
+      } else {
+        const arch = await hub.archiveSession(row.session_id)
+        if (!arch.archived) throw new ProtocolError('E_CONFLICT', 'device declined session archive')
+        if (suppressed) {
+          await finalizeSuppressedDispatchesAfterStop(hub, chief.events, suppressed, {
+            archive: true,
+            dropQueue: true,
+          })
+        }
+        result = arch
+      }
+    } catch (err) {
+      if (suppressed) await restoreSuppressedDispatches(hub, chief.events, suppressed).catch(() => undefined)
+      throw err
     }
     const updated = await markSessionConfirmation(hub.db, id, { status: 'approved', decisionReason: b.reason, decidedBy: actor })
     if (!updated) throw new ProtocolError('E_CONFLICT', 'confirmation is no longer pending')
@@ -520,7 +554,9 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           c,
         )
       })
-    const issued = hub.projects ? await hub.projects.runInLane(b.projectId, runProvision) : await runProvision()
+    const issued = hub.projects
+      ? await hub.projects.runProjectBotProvision(b.projectId, b.agentId, runProvision)
+      : await runProvision()
     await hub.auth.audit(p, 'project_bot.provision', 'project', b.projectId, {
       agentId: b.agentId,
       deviceId: issued.deviceId,

@@ -489,6 +489,22 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       exec: { kind: 'nav', page: 'settings', param: 'mcp' },
     })
   }
+  const tokensLabel = t('settings.tokens.cmd.open')
+  const tokensScore = scoreMatch(ql, [
+    tokensLabel,
+    'token', 'tokens', 'usage', 'cost', 'analytics', 'quota', 'billing',
+    '消耗', '用量', '统计', '每日', '费用', 'token消耗',
+  ])
+  if (!ql || tokensScore > 0) {
+    navItems.push({
+      id: 'nav:settings:tokens',
+      group: 'nav',
+      title: t('cmd.goto', { page: tokensLabel }),
+      subtitle: t('settings.tokens.cmd.openSub'),
+      score: tokensScore,
+      exec: { kind: 'nav', page: 'settings', param: 'tokens' },
+    })
+  }
   navItems.sort((a, b) => b.score - a.score)
 
   // 2. Quick Actions

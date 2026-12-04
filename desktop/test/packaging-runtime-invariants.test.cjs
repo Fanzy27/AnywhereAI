@@ -87,6 +87,7 @@ test("desktop/runtime-package.json, desktop/runtime-package-lock.json, and deskt
   assert.ok(desktopPkg.build.extraResources.some((r) => r.from === "../web/dist" && r.to === "web"));
   assert.equal(desktopPkg.build.beforePack, "scripts/check-runtime.cjs");
   assert.equal(desktopPkg.build.afterPack, "scripts/after-pack.cjs");
+  assert.equal(desktopPkg.build.afterSign, "scripts/after-sign.cjs");
   assert.equal(desktopPkg.build.mac.sign, "scripts/sign-mac.cjs");
   assert.ok(desktopPkg.build.protocols.some((p) => Array.isArray(p.schemes) && p.schemes.includes("anywhereai")));
 

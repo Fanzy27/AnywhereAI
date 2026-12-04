@@ -76,7 +76,7 @@ export function ModelPopover({
   const [open, setOpen] = useState(false)
   const [activeSub, setActiveSub] = useState<SubKey | null>(null)
   const [cardShift, setCardShift] = useState(0)
-  const [subSide, setSubSide] = useState<'right' | 'left'>('right')
+  const [subSide, setSubSide] = useState<'right' | 'left' | 'inline'>('right')
   const [subPos, setSubPos] = useState<{ top: number; maxWidth?: number }>({ top: 0 })
 
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -138,37 +138,25 @@ export function ModelPopover({
     }
   }, [open, activeSub, closeAll])
 
-  // Reserve space on the right when opening so cascading submenus (Model / Effort / Context)
-  // always expand cleanly to the RIGHT matching the `›` chevron without shifting under the cursor.
+  // Clamp left-anchored root card cleanly inside narrow viewports so it never overflows the right edge.
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open) { setCardShift(0); return }
     const updateShift = () => {
       const wrap = wrapRef.current
       if (!wrap) return
       const wrapRect = wrap.getBoundingClientRect()
       const cardW = cardRef.current?.offsetWidth || 212
-      const maxSubW = canPickModel ? 240 : hasUsage ? 216 : canPickEffort ? 168 : 0
-      if (maxSubW === 0) {
-        setCardShift(0)
-        return
-      }
-      const spaceRight = window.innerWidth - wrapRect.right
-      const neededRight = maxSubW + 6 + 14
-      if (spaceRight >= neededRight) {
-        setCardShift(0)
-      } else {
-        const wantShift = neededRight - spaceRight
-        const maxShift = Math.max(0, wrapRect.right - cardW - 14)
-        setCardShift(Math.round(Math.min(wantShift, maxShift)))
-      }
+      const overflowRight = Math.max(0, wrapRect.left + cardW - (window.innerWidth - 12))
+      const maxLeftShift = Math.max(0, wrapRect.left - 12)
+      setCardShift(-Math.round(Math.min(overflowRight, maxLeftShift)))
     }
     updateShift()
     window.addEventListener('resize', updateShift)
     return () => window.removeEventListener('resize', updateShift)
-  }, [open, canPickModel, canPickEffort, hasUsage])
+  }, [open])
 
-  // Position cascading submenu on the right side aligned cleanly to the hovered row (clamped so it never
-  // drops below the root card onto the composer bar or overflows the top of the viewport).
+  // Position cascading submenu on the right side aligned cleanly to the hovered row; fall back to left,
+  // or stack flush above the root card ('inline') when the viewport/pane is too narrow for side-by-side menus.
   useLayoutEffect(() => {
     if (!open || !activeSub) return
     const card = cardRef.current
@@ -184,8 +172,20 @@ export function ModelPopover({
     const spaceRight = window.innerWidth - cardRect.right
     const spaceLeft = cardRect.left
 
-    const nextSide: 'right' | 'left' = spaceRight >= subW + 10 || spaceRight >= 156 || spaceRight >= spaceLeft ? 'right' : 'left'
+    let nextSide: 'right' | 'left' | 'inline'
+    if (spaceRight >= subW + 14 || spaceRight >= 164) {
+      nextSide = 'right'
+    } else if (spaceLeft >= 164) {
+      nextSide = 'left'
+    } else {
+      nextSide = 'inline'
+    }
     setSubSide(nextSide)
+
+    if (nextSide === 'inline') {
+      setSubPos({ top: 0 })
+      return
+    }
 
     const availW = nextSide === 'right' ? spaceRight - 14 : spaceLeft - 14
     const maxWidth = availW > 0 && availW < subW ? Math.max(152, Math.floor(availW)) : undefined
@@ -236,7 +236,7 @@ export function ModelPopover({
         <div
           className="cx-mp-card"
           ref={cardRef}
-          style={cardShift > 0 ? { right: `${cardShift}px` } : undefined}
+          style={cardShift !== 0 ? { left: `${cardShift}px` } : undefined}
           role="menu"
           aria-label={t('cx.pref.model')}
           onMouseEnter={clearTimer}
@@ -317,7 +317,7 @@ export function ModelPopover({
                 activeSub === 'model' && 'is-wide',
                 activeSub === 'context' && 'is-ctx',
               )}
-              style={{ top: `${subPos.top}px`, ...(subPos.maxWidth ? { maxWidth: `${subPos.maxWidth}px` } : {}) }}
+              style={subSide === 'inline' ? undefined : { top: `${subPos.top}px`, ...(subPos.maxWidth ? { maxWidth: `${subPos.maxWidth}px` } : {}) }}
               role="menu"
               aria-label={t(`cx.pref.${activeSub}`)}
               onMouseEnter={clearTimer}

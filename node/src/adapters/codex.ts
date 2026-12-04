@@ -1477,9 +1477,33 @@ class CodexHost {
         break
       }
       case 'thread/tokenUsage/updated': {
-        const tu = p.tokenUsage as { last?: { inputTokens?: number; outputTokens?: number; totalTokens?: number }; modelContextWindow?: number } | undefined
+        const tu = p.tokenUsage as {
+          last?: {
+            inputTokens?: number
+            outputTokens?: number
+            cachedInputTokens?: number
+            reasoningOutputTokens?: number
+            totalTokens?: number
+          }
+          modelContextWindow?: number
+        } | undefined
         const last = tu?.last
-        if (last !== undefined) t.emit({ kind: 'usage', usage: { tokens: { input: last.inputTokens ?? 0, output: last.outputTokens ?? 0 }, context: { tokens: last.totalTokens ?? null, contextWindow: tu?.modelContextWindow ?? null, percent: null } } })
+        if (last !== undefined) {
+          const cacheRead = typeof last.cachedInputTokens === 'number' && last.cachedInputTokens > 0 ? last.cachedInputTokens : undefined
+          const reasoning = typeof last.reasoningOutputTokens === 'number' && last.reasoningOutputTokens > 0 ? last.reasoningOutputTokens : undefined
+          t.emit({
+            kind: 'usage',
+            usage: {
+              tokens: {
+                input: last.inputTokens ?? 0,
+                output: last.outputTokens ?? 0,
+                ...(cacheRead !== undefined ? { cacheRead } : {}),
+                ...(reasoning !== undefined ? { reasoning } : {}),
+              },
+              context: { tokens: last.totalTokens ?? null, contextWindow: tu?.modelContextWindow ?? null, percent: null },
+            },
+          })
+        }
         break
       }
       default: break

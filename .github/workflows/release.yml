@@ -148,14 +148,22 @@ jobs:
           fi
 
           cd desktop
+          HAS_NOTARY_CREDS=false
+          if [ -n "${CSC_LINK:-}" ] && { [ -n "$P8_PATH" ] || { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; }; then
+            HAS_NOTARY_CREDS=true
+          fi
           if [ -n "${CSC_LINK:-}" ]; then
-            echo "Building Developer ID signed macOS installer..."
+            echo "Building Developer ID signed macOS installer (afterSign will notarize & staple .app)..."
             node scripts/dist.mjs --mac --${{ matrix.arch }} --skip-web
           else
             echo "MAC_CSC_LINK not set; building ad-hoc signed unsigned macOS installer..."
             node scripts/dist.mjs --mac --${{ matrix.arch }} --unsigned --skip-web
           fi
-          node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
+          if [ "$HAS_NOTARY_CREDS" = "true" ]; then
+            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg --require-stapled
+          else
+            node scripts/verify-package.mjs --arch ${{ matrix.arch }} --require-dmg
+          fi
           mkdir -p ../release-artifacts
           DMGS=(dist/*.dmg)
           if [ "${#DMGS[@]}" -eq 0 ]; then

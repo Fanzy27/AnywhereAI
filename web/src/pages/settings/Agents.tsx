@@ -27,7 +27,9 @@ import { isApiError } from '../../lib/api/client'
 import { mcpWireAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
-import { isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
+import { isBot, isBuiltinWorkerBot, isMonitorAgent, isReporterAgent } from '../../features/chat/botUi'
+import { BuiltinBotRulesCard, BuiltinBotRulesModal, BuiltinBotRuleTriggerButton } from '../../features/bots/BuiltinBotRules'
+import type { BuiltinBotKey } from '../../lib/api/builtinBotRules'
 import { AgentLoginModal } from '../../features/chat/AgentLoginModal'
 import { ImportSessionModal, type ImportSessionLaunchOpts } from '../../features/chat/ImportSession'
 import { SshRelayModal } from '../../features/chat/SshRelayForm'
@@ -108,6 +110,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const eligibleIdSet = useMemo(() => new Set(eligibleMcpAgents.map((x) => x.id)), [eligibleMcpAgents])
 
   const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
+  const [ruleModalBot, setRuleModalBot] = useState<BuiltinBotKey | null>(null)
   const [loginTargetId, setLoginTargetId] = useState<string | null>(null)
   const [recheckBusyId, setRecheckBusyId] = useState<string | null>(null)
   const [importOpen, setImportOpen] = useState(false)
@@ -238,7 +241,10 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     if (!target || manageBusy) return
     setManageBusy(true)
     try {
-      await hubClient.delete(`/api/v1/bots/${encodeURIComponent(target.agentId)}`, { query: target.deviceId ? { deviceId: target.deviceId } : undefined })
+      await hubClient.delete(`/api/v1/bots/${encodeURIComponent(target.agentId)}`, {
+        query: target.deviceId ? { deviceId: target.deviceId } : undefined,
+        timeoutMs: 45_000,
+      })
       toast(t('chat.bot.deleted'))
       setBotDeleteTarget(null)
       await liveAgents.refresh()
@@ -422,6 +428,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       )}
 
       {activeSubTab === 'connected' && (liveOn ? (
+        <>
         <Card className="settings-card">
           <div className="row between gap-3 wrap">
             <div className="row gap-2">
@@ -446,6 +453,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             const row = manageRow(a)
             const rawId = mcpWireAgentId(a)
             const mcpEligible = isAgentManageRowMcpEligible(a, eligibleIdSet, monitorAgentId)
+            const builtinRuleKey: BuiltinBotKey | null = isMonitorAgent(a, monitorAgentId)
+              ? 'monitor'
+              : isReporterAgent(a)
+                ? 'reporter'
+                : null
             const boundCount = botBindingsByAgent[rawId]?.filter((b) => b.enabled).length ?? 0
             const dev = a.deviceId ? liveDevices.data.find((d) => d.id === a.deviceId) : undefined
             const deviceState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
@@ -501,6 +513,12 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                     </Button>
                   </>
                 )}
+                {builtinRuleKey && (
+                  <BuiltinBotRuleTriggerButton
+                    botKey={builtinRuleKey}
+                    onClick={() => setRuleModalBot(builtinRuleKey)}
+                  />
+                )}
                 {mcpEligible && (
                   <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
                     {boundCount > 0 ? t('settings.agents.mcpCount', { n: boundCount }) : t('settings.agents.mcp')}
@@ -531,6 +549,8 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             </Advanced>
           )}
         </Card>
+        <BuiltinBotRulesCard />
+        </>
       ) : (
         <div className="settings-banner">
           <div className="grow stack gap-1">
@@ -754,6 +774,8 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           </div>
         </div>
       </Overlay>
+
+      <BuiltinBotRulesModal botKey={ruleModalBot} onClose={() => setRuleModalBot(null)} />
 
       <ConfirmDialog open={botDeleteTarget !== null} danger title={t('chat.bot.delete.title')}
         body={t('chat.bot.delete.body', { name: botDeleteTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.bot.deleting') : t('chat.bot.delete')}

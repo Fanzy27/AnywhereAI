@@ -951,6 +951,7 @@ function createDesktopPetManager({
   let alertUnsuppressTimer = null
   let destroyingPet = false
   let cursorPollTimer = null
+  let disposed = false
 
   function clearAlertUnsuppressTimer() {
     if (alertUnsuppressTimer) {
@@ -1188,6 +1189,7 @@ function createDesktopPetManager({
   }
 
   function createPetWindow() {
+    if (disposed) return null
     if (petWin && !petWin.isDestroyed()) return petWin
     destroyingPet = false
     ensureAnchor()
@@ -1293,10 +1295,10 @@ function createDesktopPetManager({
       pinPetOnTop({ showIfHidden: true })
     })
     petWin.on('close', (e) => {
-      if (!destroyingPet && config.enabled) e.preventDefault()
+      if (!destroyingPet && !disposed && config.enabled) e.preventDefault()
     })
     petWin.on('hide', () => {
-      if (!capturingScreen && !destroyingPet && config.enabled) {
+      if (!capturingScreen && !destroyingPet && !disposed && config.enabled) {
         setTimeout(() => pinPetOnTop({ showIfHidden: true }), 45)
       }
     })
@@ -1375,6 +1377,7 @@ function createDesktopPetManager({
   }
 
   function configure(patch) {
+    if (disposed) return { ...config }
     const p = patch && typeof patch === 'object' ? patch : {}
     const next = normalizePetConfig({ ...config, ...p, configured: true })
     const wasEnabled = config.enabled
@@ -1402,7 +1405,7 @@ function createDesktopPetManager({
   }
 
   function startIfEnabled() {
-    if (!config.enabled) return
+    if (disposed || !config.enabled) return
     createPetWindow()
   }
 
@@ -1865,7 +1868,6 @@ function createDesktopPetManager({
     }
   })
 
-  let disposed = false
   let displayListenersAttached = false
   let appFocusListenersAttached = false
   const onDisplayChange = () => {

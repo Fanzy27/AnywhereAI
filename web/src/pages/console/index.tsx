@@ -24,6 +24,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
 import { NOW, localIso } from '../../data/mock'
 import { fmtTokens, relTime } from '../../lib/format'
+import { fetchDailyTokenUsage, formatTokenCount } from '../../lib/api/tokenUsage'
 import { useBreakpoint } from '../../lib/router'
 import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, StatusLabel, cx } from '../../ui'
 import { activity, extraTasks } from './data'
@@ -113,7 +114,7 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
 
   const content = (
     <>
-      <Summary onStopAll={() => setConfirm(true)} activeN={activeN} />
+      <Summary onStopAll={() => setConfirm(true)} activeN={activeN} go={go} />
       <Segmented<View> label={t('console.views')} value={view} onChange={setView}
         options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
       {view === 'agents' ? (
@@ -202,12 +203,37 @@ function ConsolePageInner({ param, go, embedded }: PageProps & { embedded?: bool
 }
 
 /* ---------------- summary + emergency brake ---------------- */
-function Summary({ onStopAll, activeN }: { onStopAll: () => void; activeN: number }) {
+function Summary({ onStopAll, activeN, go }: { onStopAll: () => void; activeN: number; go: PageProps['go'] }) {
   const { agents, devices } = useStore()
+  const live = useLiveMode()
   const t = useT()
+  const [liveTodayTokens, setLiveTodayTokens] = useState<{ total: number; system: number; work: number } | null>(null)
+
+  useEffect(() => {
+    if (!live) {
+      setLiveTodayTokens(null)
+      return
+    }
+    let cancelled = false
+    fetchDailyTokenUsage(1)
+      .then((res) => {
+        if (cancelled) return
+        setLiveTodayTokens({
+          total: res.today.total.total,
+          system: res.today.system.total,
+          work: res.today.workAgents.total,
+        })
+      })
+      .catch(() => {
+        // Non-blocking: fall back to local estimate
+      })
+    return () => { cancelled = true }
+  }, [live])
+
   const workingN = agents.filter((a) => a.state === 'working').length
   const waitingN = agents.filter((a) => a.state === 'waiting_user' || a.state === 'blocked').length
-  const tokens = agents.reduce((s, a) => s + a.tokensToday, 0)
+  const fallbackTokens = agents.reduce((s, a) => s + a.tokensToday, 0)
+  const todayTokens = liveTodayTokens ? liveTodayTokens.total : fallbackTokens
   const online = devices.filter((d) => d.state !== 'offline').length
   return (
     <section className="console-sum" aria-label={t('console.sum.label')}>
@@ -223,8 +249,21 @@ function Summary({ onStopAll, activeN }: { onStopAll: () => void; activeN: numbe
         <div className="console-kpi">
           <span className="console-kpi-label">{t('console.kpi.devices')}</span>
           <strong className="console-kpi-val">{online}/{devices.length}</strong>
-          {tokens > 0 && <span className="console-kpi-sub">{t('console.sum.tokens', { n: fmtTokens(tokens) })}</span>}
         </div>
+        <button
+          type="button"
+          className="console-kpi console-kpi-link"
+          onClick={() => go('settings', 'tokens')}
+          title={t('settings.tokens.cmd.openSub')}
+        >
+          <span className="console-kpi-label">{t('settings.tokens.kpi.today')}</span>
+          <strong className="console-kpi-val">{formatTokenCount(todayTokens)}</strong>
+          <span className="console-kpi-sub">
+            {liveTodayTokens && todayTokens > 0
+              ? `${t('settings.tokens.short.system')} ${formatTokenCount(liveTodayTokens.system)} · ${t('settings.tokens.short.work')} ${formatTokenCount(liveTodayTokens.work)}`
+              : t('settings.sec.tokens')}
+          </span>
+        </button>
       </div>
       <Button variant="danger" size="sm" icon={OctagonX} onClick={onStopAll} disabled={!activeN} title={activeN ? undefined : t('console.stopAll.none')}>{t('console.stopAll')}</Button>
     </section>

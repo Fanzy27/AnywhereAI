@@ -1,6 +1,9 @@
 /** Own durable dispatch completion router. Completion + ledger commit atomically;
  * timeline delivery is replayable by its stable source key after a Core crash. */
+import { nativeQuestionReply } from '@anywhereai/protocol'
+import type { Db } from '../db/pool.ts'
 import type { Hub } from '../hub/hub.ts'
+import type { SessionRow } from '../store/rows.ts'
 import type { EntryEvent } from '../digest/service.ts'
 import type { ChiefEvents } from './events.ts'
 import type { MessageLedger } from './ledger.ts'
@@ -23,17 +26,300 @@ interface Dispatch {
   created_at: number
   completion: EntryEvent | null
   delivered_at: number | null
+  suppressed_at: number | string | null
+  suppressed_reason: string | null
 }
+
+/** Identifies which requester initiated an active stop/archive so only their own pending receipts are suppressed. */
+export type SuppressReceiptsOwner =
+  | { kind: 'chief'; actor: string }
+  | { kind: 'project_bot'; actor: string; projectId: string; botAgentId: string; botSessionId?: string | null | undefined }
+  | { kind: 'custom_bot'; actor: string; botAgentId: string }
+  | { kind: 'actor'; actor: string }
+
+export interface SuppressedReceiptHandle {
+  stamp: number
+  rows: Array<{ actor: string; requestId: string; inputId: string; queued: boolean }>
+}
+
+/** Resolve receipt-suppression ownership for a stored actor identifier (used by confirmation approval routes). */
+export async function resolveSuppressOwnerForActor(db: Db, actor: string): Promise<SuppressReceiptsOwner> {
+  if (actor === 'admin') return { kind: 'chief', actor }
+  const tok = (await db.query<{ agent_scope: boolean; agent_id: string | null; project_id: string | null }>(
+    `SELECT agent_scope, agent_id, project_id FROM device_tokens WHERE id = $1 LIMIT 1`,
+    [actor],
+  )).rows[0]
+  if (!tok) return { kind: 'actor', actor }
+  if (tok.project_id && tok.agent_id) {
+    const proj = (await db.query<{ bot_session_id: string | null }>(
+      `SELECT bot_session_id FROM projects WHERE id = $1 LIMIT 1`,
+      [tok.project_id],
+    )).rows[0]
+    return {
+      kind: 'project_bot',
+      actor,
+      projectId: tok.project_id,
+      botAgentId: tok.agent_id,
+      botSessionId: proj?.bot_session_id ?? null,
+    }
+  }
+  if (tok.agent_id) return { kind: 'custom_bot', actor, botAgentId: tok.agent_id }
+  if (tok.agent_scope) return { kind: 'chief', actor }
+  return { kind: 'actor', actor }
+}
+
+/**
+ * Mark in-flight (and when `dropQueue`/`archive`, queued) dispatch receipts owned by `owner` on `session`
+ * as requester-suppressed BEFORE executing `stopSession`/`archiveSession`, closing any race where
+ * `turn_ended` arrives synchronously during the stop RPC.
+ */
+export async function suppressDispatchesForStop(
+  hub: Hub,
+  session: SessionRow,
+  owner: SuppressReceiptsOwner,
+  opts: { dropQueue: boolean; archive?: boolean | undefined; reason?: string | undefined; now?: number | undefined },
+): Promise<SuppressedReceiptHandle> {
+  const stamp = opts.now ?? Date.now()
+  const dropAll = opts.archive === true || opts.dropQueue === true
+  const cleanReason = (opts.reason?.trim() || (opts.archive ? 'archived_by_requester' : 'stopped_by_requester')).slice(0, 500)
+
+  let ownerSql: string
+  let ownerParams: unknown[]
+  switch (owner.kind) {
+    case 'chief':
+      ownerSql = `(actor = $2 OR reply_to = 'chief')`
+      ownerParams = [session.id, owner.actor]
+      break
+    case 'project_bot':
+      ownerSql = `(actor = $2 OR (reply_to = 'bot' AND (actor = $3 OR ($4::text IS NOT NULL AND from_session = $4) OR (from_session IS NULL AND project_id = $5))))`
+      ownerParams = [session.id, owner.actor, owner.botAgentId, owner.botSessionId ?? null, owner.projectId]
+      break
+    case 'custom_bot':
+      ownerSql = `(actor = $2 OR (reply_to = 'bot' AND (actor = $3 OR from_session IN (SELECT id FROM sessions WHERE agent_id = $3))))`
+      ownerParams = [session.id, owner.actor, owner.botAgentId]
+      break
+    default:
+      ownerSql = `actor = $2`
+      ownerParams = [session.id, owner.actor]
+      break
+  }
+
+  const pending = (await hub.db.query<{ actor: string; request_id: string; input_id: string; created_at: number | string }>(
+    `SELECT actor, request_id, input_id, created_at
+       FROM agent_dispatch_receipts
+      WHERE session_id = $1
+        AND completed_at IS NULL
+        AND suppressed_at IS NULL
+        AND ${ownerSql}
+      ORDER BY created_at ASC, request_id ASC`,
+    ownerParams,
+  )).rows
+  if (pending.length === 0) return { stamp, rows: [] }
+
+  const pendingInputIds = pending.map((r) => r.input_id)
+  const pendingInputIdSet = new Set(pendingInputIds)
+  const queuedIds = new Set(hub.store.queueOf(session).items.map((item) => item.inputId))
+
+  const lastEndRow = (await hub.db.query<{ max_seq: string | number | null }>(
+    `SELECT MAX(seq) AS max_seq
+       FROM session_events
+      WHERE session_id = $1 AND agent_path = '[]'::jsonb AND kind = 'turn_ended'`,
+    [session.id],
+  )).rows[0]
+  const lastEndSeq = lastEndRow?.max_seq != null ? Number(lastEndRow.max_seq) : null
+
+  const [openMsgRes, seenMsgRes, delivRes] = await Promise.all([
+    hub.db.query<{ input_id: string | null; input_text: string | null }>(
+      `SELECT payload->>'inputId' AS input_id, payload->>'input' AS input_text
+         FROM session_events
+        WHERE session_id = $1
+          AND agent_path = '[]'::jsonb
+          AND kind = 'user_message'
+          AND ($2::bigint IS NULL OR seq > $2)
+        ORDER BY seq ASC`,
+      [session.id, lastEndSeq],
+    ),
+    hub.db.query<{ input_id: string; max_seq: string | number }>(
+      `SELECT payload->>'inputId' AS input_id, MAX(seq) AS max_seq
+         FROM session_events
+        WHERE session_id = $1
+          AND agent_path = '[]'::jsonb
+          AND kind = 'user_message'
+          AND payload->>'inputId' = ANY($2::text[])
+        GROUP BY payload->>'inputId'`,
+      [session.id, pendingInputIds],
+    ),
+    hub.db.query<{ input_id: string; landed: string | null }>(
+      `SELECT input_id, result->>'landed' AS landed
+         FROM deliveries
+        WHERE session_id = $1 AND input_id = ANY($2::text[])
+        ORDER BY updated_at DESC`,
+      [session.id, pendingInputIds],
+    ),
+  ])
+
+  const activeInputIds = new Set<string>()
+  let hasForeignActiveUserTurn = false
+  for (const m of openMsgRes.rows) {
+    if (typeof m.input_text === 'string' && nativeQuestionReply(m.input_text)) continue
+    const id = typeof m.input_id === 'string' && m.input_id.length > 0 ? m.input_id : null
+    if (id) activeInputIds.add(id)
+    if (!id || !pendingInputIdSet.has(id)) hasForeignActiveUserTurn = true
+  }
+
+  const seenSeq = new Map<string, number>()
+  for (const m of seenMsgRes.rows) {
+    seenSeq.set(m.input_id, Number(m.max_seq))
+  }
+
+  const landedByInputId = new Map<string, string>()
+  for (const d of delivRes.rows) {
+    if (d.landed && !landedByInputId.has(d.input_id)) landedByInputId.set(d.input_id, d.landed)
+  }
+
+  // Never suppress a dispatch whose turn ALREADY ended before this stop call was issued.
+  const candidates = pending.filter((r) => {
+    const seq = seenSeq.get(r.input_id)
+    return !(seq !== undefined && lastEndSeq !== null && seq < lastEndSeq)
+  })
+  if (candidates.length === 0) return { stamp, rows: [] }
+
+  const isQueuedRow = (r: (typeof candidates)[number]): boolean =>
+    queuedIds.has(r.input_id) || (landedByInputId.get(r.input_id) === 'queue' && !seenSeq.has(r.input_id))
+
+  let selected: Array<{ actor: string; requestId: string; inputId: string; queued: boolean }> = []
+  if (dropAll) {
+    selected = candidates.map((r) => ({ actor: r.actor, requestId: r.request_id, inputId: r.input_id, queued: isQueuedRow(r) }))
+  } else if (activeInputIds.size > 0) {
+    selected = candidates
+      .filter((r) => activeInputIds.has(r.input_id))
+      .map((r) => ({ actor: r.actor, requestId: r.request_id, inputId: r.input_id, queued: false }))
+  } else if (!hasForeignActiveUserTurn) {
+    const nonQueued = candidates.filter((r) => !queuedIds.has(r.input_id) && landedByInputId.get(r.input_id) !== 'queue')
+    if (nonQueued.length > 0) {
+      const first = nonQueued[0]!
+      selected = [{ actor: first.actor, requestId: first.request_id, inputId: first.input_id, queued: false }]
+    } else if (!queuedIds.has(candidates[0]!.input_id) && session.queued_count === 0) {
+      const first = candidates[0]!
+      selected = [{ actor: first.actor, requestId: first.request_id, inputId: first.input_id, queued: false }]
+    }
+  }
+  if (selected.length === 0) return { stamp, rows: [] }
+
+  const stamped: SuppressedReceiptHandle['rows'] = []
+  for (const item of selected) {
+    const r = await hub.db.query(
+      `UPDATE agent_dispatch_receipts
+          SET suppressed_at = $3,
+              suppressed_reason = $4
+        WHERE actor = $1 AND request_id = $2
+          AND completed_at IS NULL AND suppressed_at IS NULL
+        RETURNING request_id`,
+      [item.actor, item.requestId, stamp, cleanReason],
+    )
+    if (r.rowCount) stamped.push(item)
+  }
+  return { stamp, rows: stamped }
+}
+
+/** Finalize suppressed rows after `stopSession` / `archiveSession` returns. */
+export async function finalizeSuppressedDispatchesAfterStop(
+  hub: Hub,
+  feed: ChiefEvents,
+  handle: SuppressedReceiptHandle,
+  opts: { archive?: boolean | undefined; dropQueue: boolean; stopped?: boolean | undefined; droppedInputs?: number | undefined; now?: number | undefined },
+): Promise<void> {
+  if (handle.rows.length === 0) return
+  if (opts.archive !== true && opts.stopped === false && (opts.droppedInputs ?? 0) === 0) {
+    await restoreSuppressedDispatches(hub, feed, handle)
+    return
+  }
+  const closeNow = opts.now ?? Date.now()
+  const toClose = opts.archive === true
+    ? handle.rows
+    : (opts.dropQueue === true && (opts.droppedInputs ?? 0) > 0)
+      ? handle.rows.filter((r) => r.queued)
+      : []
+  for (const item of toClose) {
+    await hub.db.query(
+      `UPDATE agent_dispatch_receipts
+          SET completed_at = $4,
+              delivered_at = $4
+        WHERE actor = $1 AND request_id = $2
+          AND suppressed_at = $3
+          AND completed_at IS NULL`,
+      [item.actor, item.requestId, handle.stamp, closeNow],
+    )
+  }
+}
+
+/** Roll back tentative suppression if `stopSession` / `archiveSession` failed (or stopped nothing). */
+export async function restoreSuppressedDispatches(
+  hub: Hub,
+  feed: ChiefEvents,
+  handle: SuppressedReceiptHandle,
+): Promise<void> {
+  if (handle.rows.length === 0) return
+  let needsDelivery = false
+  for (const item of handle.rows) {
+    const r = await hub.db.query<{ completed_at: number | string | null }>(
+      `UPDATE agent_dispatch_receipts
+          SET suppressed_at = NULL,
+              suppressed_reason = NULL,
+              delivered_at = CASE WHEN completed_at IS NOT NULL THEN NULL ELSE delivered_at END
+        WHERE actor = $1 AND request_id = $2 AND suppressed_at = $3
+        RETURNING completed_at`,
+      [item.actor, item.requestId, handle.stamp],
+    )
+    if (r.rows[0]?.completed_at != null) needsDelivery = true
+  }
+  if (needsDelivery) await deliverReceipts(hub, feed)
+}
+
+/** True iff this `(sessionId, turn)` matched one or more dispatch receipts and ALL of them were suppressed by their requester. */
+export async function isSuppressedDispatchTurn(db: Db, sessionId: string, turn: number): Promise<boolean> {
+  const rows = (await db.query<{ suppressed_at: number | string | null }>(
+    `SELECT suppressed_at FROM agent_dispatch_receipts WHERE session_id = $1 AND completed_turn = $2`,
+    [sessionId, turn],
+  )).rows
+  return rows.length > 0 && rows.every((r) => r.suppressed_at != null)
+}
+
 export async function completeDispatches(hub: Hub, event: EntryEvent, feed: ChiefEvents, ledger: MessageLedger): Promise<number> {
   const rows = (await hub.db.query<Dispatch>(`SELECT * FROM agent_dispatch_receipts WHERE session_id=$1 AND completed_at IS NULL ORDER BY created_at`,[event.sessionId])).rows
   for (const row of rows) {
     const found = await hub.db.query(`SELECT 1 FROM session_events WHERE session_id=$1 AND seq >= $2 AND seq <= $3 AND kind='user_message' AND payload->>'inputId'=$4 LIMIT 1`,[event.sessionId,event.fromSeq??0,event.toSeq??Number.MAX_SAFE_INTEGER,row.input_id])
     if (!found.rowCount) continue
     await hub.db.tx(async (q) => {
-      const claim = await q.query(`UPDATE agent_dispatch_receipts SET completed_turn=$3,completed_at=$4,completion=$5::jsonb WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL RETURNING request_id`,[row.actor,row.request_id,event.turn,event.endedAt,JSON.stringify(event)])
+      const claim = await q.query<{ request_id: string; suppressed_at: number | string | null }>(
+        `UPDATE agent_dispatch_receipts
+            SET completed_turn = $3,
+                completed_at = $4,
+                completion = $5::jsonb,
+                delivered_at = CASE WHEN suppressed_at IS NOT NULL THEN COALESCE(delivered_at, $6) ELSE delivered_at END
+          WHERE actor = $1 AND request_id = $2 AND completed_at IS NULL
+          RETURNING request_id, suppressed_at`,
+        [row.actor, row.request_id, event.turn, event.endedAt, JSON.stringify(event), Date.now()],
+      )
       if (!claim.rowCount) return
+      const wasSuppressed = claim.rows[0]?.suppressed_at != null
       if (row.intent_id > 0) {
-        await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,receiptTextFor(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
+        await ledger.outcome(
+          {
+            actor: row.actor,
+            tool: 'agent_send',
+            sessionId: row.session_id,
+            agentId: row.agent_id,
+            requestId: row.request_id,
+            ...(row.from_session ? { fromSession: row.from_session } : {}),
+            ...(row.task_id ? { taskId: row.task_id } : {}),
+          },
+          wasSuppressed ? 'stopped' : 'answered',
+          row.intent_id,
+          wasSuppressed ? `suppressed (${event.outcome})` : receiptTextFor(event),
+          { turn: event.turn, outcome: event.outcome, input_id: row.input_id, ...(wasSuppressed ? { suppressed: true } : {}) },
+          q,
+        )
       }
     })
   }
@@ -76,10 +362,50 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
   const rows = (await hub.db.query<Dispatch>(`SELECT * FROM agent_dispatch_receipts WHERE completed_at IS NOT NULL AND delivered_at IS NULL ORDER BY created_at`)).rows
   let n=0
   for (const row of rows) {
+    if (row.suppressed_at != null) {
+      await hub.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=$3 WHERE actor=$1 AND request_id=$2 AND delivered_at IS NULL`, [row.actor, row.request_id, Date.now()])
+      continue
+    }
     const event=row.completion; if (!event) continue
     const text=receiptTextFor(event)
     const fail=describeFailure(event)
     const outcomeLabel=fail ? `${event.outcome} (${fail.source}${fail.failureClass ? `:${fail.failureClass}` : ''})` : event.outcome
+    const isProposalDispatch = row.request_id.startsWith('proposal:')
+    let dispatchTool: string | undefined
+    let todoId: string | undefined
+    if (row.intent_id > 0) {
+      const intentRow = (await hub.db.query<{ tool: string; todo_id: string | null }>(
+        `SELECT tool, details->>'todo_id' AS todo_id FROM message_ledger WHERE id = $1 LIMIT 1`,
+        [row.intent_id],
+      )).rows[0]
+      if (intentRow) {
+        dispatchTool = intentRow.tool
+        if (typeof intentRow.todo_id === 'string' && intentRow.todo_id.trim() !== '') {
+          todoId = intentRow.todo_id.trim()
+        }
+      }
+    }
+    if (!todoId && row.task_id) {
+      const taskTodoRow = (await hub.db.query<{ todo_id: string | null }>(
+        `SELECT details->>'todo_id' AS todo_id
+           FROM message_ledger
+          WHERE task_id = $1 AND details ? 'todo_id'
+          ORDER BY id DESC LIMIT 1`,
+        [row.task_id],
+      )).rows[0]
+      if (typeof taskTodoRow?.todo_id === 'string' && taskTodoRow.todo_id.trim() !== '') {
+        todoId = taskTodoRow.todo_id.trim()
+      }
+    }
+    if (!dispatchTool && !isProposalDispatch && row.project_id) {
+      const projBot = (await hub.db.query<{ bot_session_id: string | null }>(
+        `SELECT bot_session_id FROM projects WHERE id = $1 LIMIT 1`,
+        [row.project_id],
+      )).rows[0]
+      if (projBot?.bot_session_id === row.session_id) {
+        dispatchTool = 'project_dispatch'
+      }
+    }
     if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${outcomeLabel}`}}:{})}])
     let targetAgentId: string | undefined
     if (row.reply_to === 'bot') {
@@ -135,6 +461,9 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
         requestId:row.request_id,
         intentId:row.intent_id,
         replyTo:row.reply_to,
+        ...(dispatchTool?{dispatchTool}:{}),
+        ...(todoId?{todoId}:{}),
+        ...(isProposalDispatch?{isProposal:true}:{}),
         ...(row.from_session?{recipientSessionId:row.from_session}:{}),
         ...(row.project_id?{projectId:row.project_id}:{}),
         dispatchDepth:row.dispatch_depth,

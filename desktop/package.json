@@ -105,6 +105,7 @@
       "maintainer": "AnywhereAI <maintainers@anywhereai.app>"
     },
     "beforePack": "scripts/check-runtime.cjs",
-    "afterPack": "scripts/after-pack.cjs"
+    "afterPack": "scripts/after-pack.cjs",
+    "afterSign": "scripts/after-sign.cjs"
   }
 }

@@ -7,6 +7,7 @@ import { ProtocolError } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { loadStructure } from '../extract/structure.ts'
+import { loadActiveBuiltinBotPrompt } from '../bots/builtin-rules.ts'
 import {
   buildCompressedSessionsBriefing,
   compressMarkdownDoc,
@@ -453,11 +454,12 @@ export class DailyDigest {
       const r = await this.db.query<{ body: string }>(`SELECT body FROM documents WHERE path=$1`, [path])
       return r.rows[0]?.body ?? ''
     }
-    const [existingRaw, previousRaw, projectBlock, briefing] = await Promise.all([
+    const [existingRaw, previousRaw, projectBlock, briefing, customRules] = await Promise.all([
       readJournal(datePath),
       readJournal(prevPath),
       loadProjectSummaryBlock(this.db),
       loadCompressedSessionBriefing(this.db, { startMs: start, endMs: end, timeZone, maxChars: 24_000, periodLabel: `今日（${date}）` }),
+      loadActiveBuiltinBotPrompt(this.db, 'reporter').catch(() => ''),
     ])
 
     const existing = existingRaw.trim() ? compressMarkdownDoc(existingRaw, 8_000).text : '（今天还没有日记）'
@@ -486,6 +488,11 @@ export class DailyDigest {
       `2. 日记目标文档：\`${datePath}\`。frontmatter 至少 \`type: daily\`、\`created: ${date}\`；已有则原地合并更新，不存在则创建。`,
       '3. 只能用原生 write/edit/apply_patch 修改文档；禁止 bash/printf/cat >/tee/sed -i 写 Vault。',
       '4. 完成后，用温润贴心、清爽克制的个人助理口吻向用户转告今日日报（320–480 字）：按当前时间以“晚上好。”或“早上好。”自然开场并真诚看见今天的辛苦，句句分清“你”和“我”，按项目/主线精炼分成「今天做成的事」与「留给明天的事，今晚先不用挂心」两小块（交代清楚前因背景与结论，果断省去琐碎技术参数，首次出现的代号顺手解释，去掉工单方括号，禁用 AI 黑话、破折号、分号和鸡汤套话），自然附上今日日记及顺手更新的项目文档链接（用 `[[路径|标题]]`），最后温和收尾。用户会直接读这条回复，不要贴裸文件路径，不要只回复“已完成”。失败时用一句话说明没写成的原因。',
+      ...(customRules ? [
+        '',
+        '## 用户自定义规则（请在不违反文档校验与安全边界的前提下优先遵守）',
+        customRules,
+      ] : []),
       '',
       '## 当前已有项目文档（用于判断今日会话是否涉及项目推进，写前请原生 read 全文核对去重）',
       projectBlock,

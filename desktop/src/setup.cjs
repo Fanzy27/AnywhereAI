@@ -127,11 +127,24 @@ const stripBuiltinDsh = (ids) =>
 const hasLegacyDshIds = (ids) =>
   Array.isArray(ids) && ids.some((id) => typeof id !== "string" || id.trim() !== id || isBuiltinDshAgentId(id));
 
-function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, machineFingerprint, agentScanTtlMs = 60_000, scanAgentsImpl }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, hasManager, dev = false, devUrl, devOrigin, onProvisionProgress, onSecretsChanged, onAgentsUpdated, onLocalCoreReady, machineFingerprint, agentScanTtlMs = 60_000, shutdownStepTimeoutMs = 2_500, scanAgentsImpl }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
   const scanTtlMs = Number.isFinite(agentScanTtlMs) && agentScanTtlMs >= 0 ? agentScanTtlMs : 60_000;
+  const stepTimeoutMs = Number.isFinite(shutdownStepTimeoutMs) && shutdownStepTimeoutMs > 0 ? Math.floor(shutdownStepTimeoutMs) : 2_500;
+  const withTimeout = (promise, ms) => {
+    let timer;
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
   let cachedMachineFingerprint;
   const getMachineFingerprint = () => {
     if (typeof machineFingerprint === "string") return machineFingerprint.trim() || null;
@@ -163,6 +176,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     agentsScanTaskEpoch = 0,
     agentsScanEpoch = 0,
     agentsScanAbort = null,
+    adaptersRestored = false,
+    restoreAdaptersTask = null,
+    shutdownPromise = null,
     disposed = false;
   const pendingBotNames = new Set();
   const restHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 32, maxFreeSockets: 16 });
@@ -344,7 +360,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       }
       if (u.pathname.startsWith("/api/") || u.pathname === "/healthz") {
         if (!target) {
-          res.writeHead(503);
+          res.writeHead(503, { "retry-after": "1" });
           res.end();
           return;
         }
@@ -488,6 +504,10 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         try { srv.close(); } catch { /* ignore */ }
         throw err;
       }
+      if (disposed) {
+        try { srv.closeAllConnections?.(); srv.close(); } catch { /* ignore */ }
+        return undefined;
+      }
       gateway = srv;
       origin = "http://127.0.0.1:" + srv.address().port;
       return origin;
@@ -496,19 +516,49 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     });
     return gatewayStarting;
   }
+  /**
+   * Minimal fast-path boot (<5ms) so main.cjs can open the BrowserWindow & register Dock activation
+   * immediately without awaiting shell PATH probes, agent discovery, Vault bootstrap, or embedded PG.
+   */
+  async function prepareShell() {
+    const orig = await startGateway();
+    if (disposed || !orig) return orig;
+    try {
+      load();
+    } catch {
+      return orig;
+    }
+    if (data.mode === "remote" && data.target) {
+      target = data.target;
+      managerEnv.AA_HUB_URL = wsUrl(target);
+    }
+    if (data.clientToken) {
+      const nextHubJson = JSON.stringify(hub());
+      if (data.browser?.["aa.hub"] !== nextHubJson) {
+        data.browser = { ...data.browser, "aa.hub": nextHubJson };
+        try {
+          save();
+          notifySecretsChanged();
+        } catch { /* non-fatal during fast shell boot */ }
+      }
+    }
+    return orig;
+  }
   const hub = () => ({ url: origin, token: data.clientToken });
   // Only use the local embedded-core adminToken while in local mode; remote servers must receive clientToken.
   const hubAuthToken = () => (data.mode === "local" ? (data.adminToken || data.clientToken) : data.clientToken);
   const runtimeEntry = () => path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'node_modules', '@anywhereai', 'agents', 'runtime', 'adapter.mjs');
   const dshAvailable = () => fs.existsSync(path.join(path.dirname(runtimeEntry()), 'host.mjs'));
-  async function stopManager() {
+  async function stopManager({ skipIfUncreated = false } = {}) {
     if (dshBotSyncTimer) {
       clearTimeout(dshBotSyncTimer);
       dshBotSyncTimer = undefined;
     }
     pendingBotNames.clear();
     const owned = dshAdapter; dshAdapter = undefined; dshSignature = undefined;
-    await (await getManager()).stop();
+    if (!(skipIfUncreated && typeof hasManager === "function" && !hasManager())) {
+      await (await getManager()).stop();
+    }
     await owned?.dispose();
   }
   async function replayCachedMcpSync(manager) {
@@ -807,6 +857,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     return dshAdapter;
   }
   async function local() {
+    if (disposed) throw new Error("E_ABORTED");
     if (starting) return starting;
     starting = (async () => {
       load();
@@ -820,7 +871,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         target = data.target;
         if (data.model && !dshAdapter) {
           await stopManager();
+          if (disposed) throw new Error("E_ABORTED");
           currentAdapters = await adapters();
+          adaptersRestored = true;
+          if (disposed) {
+            await stopManager({ skipIfUncreated: true }).catch(() => undefined);
+            throw new Error("E_ABORTED");
+          }
           const manager = await getManager();
           await manager.start();
           await waitOnline(manager);
@@ -843,11 +900,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           (p) => import(pathToFileURL(path.join(root, p + ".js")).href),
         ),
       );
+      if (disposed) throw new Error("E_ABORTED");
       data.adminToken ??= "aa-admin-" + randomBytes(24).toString("base64url");
       save();
       const manager = await getManager(),
         base = path.join(manager.storage.resolve().home.path, "core");
+      if (disposed) throw new Error("E_ABORTED");
       pg = await E.startEmbedded({ dir: path.join(base, "pg"), keep: true });
+      if (disposed) {
+        const p = pg;
+        pg = undefined;
+        await p.stop().catch(() => undefined);
+        throw new Error("E_ABORTED");
+      }
       const log = L.createRootLogger({ level: "silent" });
       try {
         core = await B.bootCore(
@@ -862,14 +927,24 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           { tokenizer: false },
         );
       } catch (e) {
-        await pg.stop();
+        const p = pg;
         pg = undefined;
+        await p?.stop().catch(() => undefined);
         throw e;
+      }
+      if (disposed) {
+        const c = core;
+        const p = pg;
+        core = pg = undefined;
+        await c?.stop().catch(() => undefined);
+        await p?.stop().catch(() => undefined);
+        throw new Error("E_ABORTED");
       }
       target = "http://127.0.0.1:" + core.app.server.address().port;
       data.target = target;
       data.mode = "local";
       await stopManager();
+      if (disposed) throw new Error("E_ABORTED");
       managerEnv.AA_HUB_URL = wsUrl(target);
       let adoptedDevice;
       if (!data.device) {
@@ -896,15 +971,40 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         data.agentToken = (await request(target, '/api/v1/pair', pairing(c.pairingCode, 'node'))).deviceToken;
       }
       save();
+      if (data.clientToken && origin) {
+        const nextHubJson = JSON.stringify(hub());
+        if (data.browser?.["aa.hub"] !== nextHubJson) {
+          data.browser = { ...data.browser, "aa.hub": nextHubJson };
+          save();
+          notifySecretsChanged();
+        }
+      }
+      // Wake the already-visible renderer as soon as local Core accepts requests (before DSH/node boot completes).
+      try { onLocalCoreReady?.(); } catch { /* best effort */ }
+      if (disposed) throw new Error("E_ABORTED");
       await syncDigestGateway();
-      if (data.model) currentAdapters = await adapters();
+      if (disposed) throw new Error("E_ABORTED");
+      if (data.model || !adaptersRestored) {
+        currentAdapters = await adapters();
+        adaptersRestored = true;
+      }
+      if (disposed) {
+        await stopManager({ skipIfUncreated: true }).catch(() => undefined);
+        throw new Error("E_ABORTED");
+      }
       if (adoptedDevice) {
         await manager.adoptDevice(adoptedDevice);
       }
       await manager.start();
+      if (disposed) {
+        await stopManager({ skipIfUncreated: true }).catch(() => undefined);
+        throw new Error("E_ABORTED");
+      }
       await waitOnline(manager);
       await replayCachedMcpSync(manager);
-      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      if (!disposed) {
+        void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+      }
       return { hub: hub(), deviceId: data.device?.deviceId };
     })().finally(() => {
       starting = undefined;
@@ -1361,8 +1461,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
   async function status() {
     if (statusTask) return statusTask;
     statusTask = (async () => {
+      if (disposed) {
+        return {
+          mode: data.mode,
+          agents: cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [],
+          agentsScanning: false,
+          agentsScannedAt: agentsScannedAt || null,
+          sshKeys: [],
+          sshHosts: [],
+        };
+      }
       load();
       await startGateway();
+      if (disposed) {
+        return {
+          mode: data.mode,
+          agents: cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [],
+          agentsScanning: false,
+          agentsScannedAt: agentsScannedAt || null,
+          sshKeys: [],
+          sshHosts: [],
+        };
+      }
       if (data.mode === "local") await local();
       else if (data.mode === "remote") {
         if (hasLegacyDshIds(data.agentIds)) {
@@ -1372,8 +1492,30 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         target = data.target;
         managerEnv.AA_HUB_URL = wsUrl(target);
         if (data.device) {
+          if (!adaptersRestored) await restoreAdapters();
+          if (disposed) {
+            return {
+              mode: data.mode,
+              agents: cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [],
+              agentsScanning: false,
+              agentsScannedAt: agentsScannedAt || null,
+              sshKeys: [],
+              sshHosts: [],
+            };
+          }
           const manager = await getManager();
           await manager.start();
+          if (disposed) {
+            await manager.stop().catch(() => undefined);
+            return {
+              mode: data.mode,
+              agents: cachedAgents ? cloneAgentsWithSelection(cachedAgents) : [],
+              agentsScanning: false,
+              agentsScannedAt: agentsScannedAt || null,
+              sshKeys: [],
+              sshHosts: [],
+            };
+          }
           // Let the device register before the page's first /agents fetch, otherwise the UI paints "本机离线" for
           // up to one poll interval even though the node is still connecting. Bounded so a real outage still loads.
           let onlineWaitTimer;
@@ -1388,17 +1530,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           } finally {
             clearTimeout(onlineWaitTimer);
           }
-          void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+          if (!disposed) {
+            void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+          }
         }
-        if (data.model?.url && data.model?.model && data.clientToken) {
+        if (!disposed && data.model?.url && data.model?.model && data.clientToken) {
           void getChiefModelStatus()
             .then((st) => {
-              if (st?.ok && st.configured === false) return syncModelToServer();
+              if (!disposed && st?.ok && st.configured === false) return syncModelToServer();
             })
             .catch(() => undefined);
         }
       }
-      if (data.clientToken) {
+      if (!disposed && data.clientToken && origin) {
         const nextHubJson = JSON.stringify(hub());
         if (data.browser?.["aa.hub"] !== nextHubJson) {
           data.browser = { ...data.browser, "aa.hub": nextHubJson };
@@ -1907,24 +2051,42 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     };
   }
   async function adapters() {
+    if (disposed) return [];
     load();
+    const wantDsh = data.mode === "local" && Boolean(data.model) && Boolean(target) && dshAvailable();
+    const selectedIds = stripBuiltinDsh(data.agentIds);
+    if (!wantDsh && selectedIds.length === 0) {
+      return [];
+    }
     for (const id of ["codex", "claude", "dsh"])
       fs.mkdirSync(path.join(dir, "agents", id), { recursive: true, mode: 0o700 });
     const mod = await loadNodePackage(
       nodeDist(process.resourcesPath, app.isPackaged),
     );
-    if (typeof mod.refreshSearchDirs === "function") {
+    if (disposed) return [];
+    if (selectedIds.length > 0 && typeof mod.refreshSearchDirs === "function") {
       await mod.refreshSearchDirs().catch(() => undefined);
     }
+    if (disposed) return [];
     const result = [];
     // Built-in Super Agent (DSH): ONLY runs locally inside the desktop node in Local Edition.
     // In Remote Server mode, the server's `anywhereai-chief` already provides the built-in Super Agent;
     // advertising a second local bundled `dsh` as a device CLI agent duplicates the platform agent.
-    if (data.mode === "local" && data.model && target && dshAvailable()) {
+    if (wantDsh) {
       const dsh = await makeDshAdapter();
+      if (disposed) {
+        await dsh?.dispose?.().catch(() => undefined);
+        if (dshAdapter === dsh) dshAdapter = undefined;
+        return [];
+      }
       result.push({ id: "dsh", name: "Anywhere", kind: "super", model: data.model.model, eagerResume: true, adapter: dsh });
       if (dsh.channel) {
         const ready = await dsh.channel.ready.catch(() => null);
+        if (disposed) {
+          await dsh?.dispose?.().catch(() => undefined);
+          if (dshAdapter === dsh) dshAdapter = undefined;
+          return [];
+        }
         const providerName = typeof ready?.provider === "string" && ready.provider ? ready.provider : "user-configured";
         dsh.providerName = providerName;
         for (const b of Array.isArray(ready?.bots) ? ready.bots : []) {
@@ -1938,7 +2100,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       }
     }
     const customSpecs = safeCustomAcpSpecs(mod);
-    for (const id of stripBuiltinDsh(data.agentIds)) {
+    for (const id of selectedIds) {
       // Generic ACP dialect agents (22+ built-in dialects + user-defined custom ACP agents).
       const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
@@ -2357,13 +2519,50 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     // Preserve data.model, data.agentIds, custom ACP/interop prefs, and local adminToken so
     // reconnecting to a new server (or restarting Local Edition) does not force re-entering API keys.
     save();
+    adaptersRestored = false;
     notifySecretsChanged();
     return { disconnected: true };
   }
   async function restoreAdapters() {
-    try {
-      currentAdapters = await adapters();
-    } catch {}
+    if (disposed) return;
+    if (restoreAdaptersTask) return restoreAdaptersTask;
+    restoreAdaptersTask = (async () => {
+      try {
+        currentAdapters = await adapters();
+      } catch {}
+      adaptersRestored = true;
+    })().finally(() => {
+      restoreAdaptersTask = null;
+    });
+    return restoreAdaptersTask;
+  }
+  let drainingDsh = null;
+  let drainingPg = null;
+  function forceTerminateChildren() {
+    disposed = true;
+    invalidateAgentScanCache();
+    if (dshBotSyncTimer) {
+      clearTimeout(dshBotSyncTimer);
+      dshBotSyncTimer = undefined;
+    }
+    for (const dsh of [dshAdapter, drainingDsh]) {
+      const child = dsh?.channel?.child;
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      }
+    }
+    if (gateway) {
+      try { gateway.closeAllConnections?.(); gateway.close(); } catch { /* ignore */ }
+      gateway = undefined;
+      origin = undefined;
+    }
+    try { restHttpAgent.destroy(); } catch { /* ignore */ }
+    try { restHttpsAgent.destroy(); } catch { /* ignore */ }
+    for (const p of [pg, drainingPg]) {
+      if (p) {
+        try { void p.stop?.().catch(() => undefined); } catch { /* ignore */ }
+      }
+    }
   }
   return {
     status,
@@ -2415,9 +2614,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     },
     remote: remoteBridge,
     startGateway,
+    prepareShell,
     gatewayTarget: () => target,
     wakeConnections: () => {
-      void getManager().then((m) => m?.wake?.()).catch(() => undefined);
+      if (disposed) return;
+      if (typeof hasManager !== "function" || hasManager()) {
+        void getManager().then((m) => m?.wake?.()).catch(() => undefined);
+      }
       try { relayManager?.wakeAll?.(); } catch { /* ignore */ }
     },
     secretStore,
@@ -2432,6 +2635,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     },
     capabilities: () => (data.mode === "local" && dshAdapter?.channel && !dshAdapter.channel.dead ? ["chief", "dsh-host"] : []),
     restoreAdapters,
+    forceTerminateChildren,
     beforeStorageMove: async (key) => {
       if (key === "home" && core) {
         await stopManager();
@@ -2443,28 +2647,67 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     afterStorageMove: async (key) => {
       if (key === "home" && data.mode === "local") await local();
     },
-    shutdown: async () => {
-      disposed = true;
-      invalidateAgentScanCache();
-      const failures = [];
-      // A locked credential store can make manager.stop's final status read fail.
-      // Still close every owned runtime before exiting.
-      for (const stop of [async () => relayManager?.stopAll(), async () => stopManager(),
-        async () => dshAdapter?.dispose(), async () => core?.stop(), async () => pg?.stop()]) {
-        try { await stop(); } catch (e) { failures.push(e); }
-      }
-      if (gatewayStarting) {
-        await gatewayStarting.catch(() => undefined);
-      }
-      if (gateway) {
-        gateway.closeAllConnections();
-        await new Promise((r) => gateway.close(r));
-        gateway = undefined;
-        origin = undefined;
-      }
-      restHttpAgent.destroy();
-      restHttpsAgent.destroy();
-      if (failures.length) throw failures[0];
+    shutdown: () => {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        disposed = true;
+        invalidateAgentScanCache();
+        const failures = [];
+        const runStep = async (fn, ms = stepTimeoutMs) => {
+          try {
+            await withTimeout(fn(), ms);
+          } catch (e) {
+            failures.push(e);
+          }
+        };
+
+        // 1. Cut gateway & pooled HTTP/SSE sockets FIRST so the renderer cannot keep local Core's
+        //    Fastify server pinned open while core.stop() drains.
+        if (gatewayStarting) {
+          await withTimeout(gatewayStarting.catch(() => undefined), 500);
+        }
+        if (gateway) {
+          const g = gateway;
+          gateway = undefined;
+          origin = undefined;
+          try { g.closeAllConnections?.(); } catch { /* ignore */ }
+          await withTimeout(new Promise((r) => {
+            try { g.close(() => r()); } catch { r(); }
+          }), 1_000);
+        }
+        try { restHttpAgent.destroy(); } catch { /* ignore */ }
+        try { restHttpsAgent.destroy(); } catch { /* ignore */ }
+
+        // 2. Stop relays, device manager (only if already created), and DSH child concurrently with bounded waits.
+        //    A locked credential store can make manager.stop's final status read fail; still close every owned runtime.
+        const ownedDsh = dshAdapter;
+        dshAdapter = undefined;
+        dshSignature = undefined;
+        drainingDsh = ownedDsh;
+        await Promise.all([
+          runStep(async () => relayManager?.stopAll?.(), stepTimeoutMs),
+          runStep(async () => stopManager({ skipIfUncreated: true }), stepTimeoutMs),
+          runStep(async () => ownedDsh?.dispose?.(), stepTimeoutMs),
+        ]);
+        drainingDsh = null;
+
+        // 3. Stop embedded Core and PostgreSQL last (now that zero clients/nodes remain connected).
+        const ownedCore = core;
+        core = undefined;
+        if (ownedCore) {
+          await runStep(async () => ownedCore.stop?.(), stepTimeoutMs);
+        }
+        const ownedPg = pg;
+        pg = undefined;
+        drainingPg = ownedPg;
+        if (ownedPg) {
+          await runStep(async () => ownedPg.stop?.(), Math.max(stepTimeoutMs, 3_000));
+        }
+        drainingPg = null;
+
+        if (failures.length) throw failures[0];
+      })();
+      return shutdownPromise;
     },
   };
 }

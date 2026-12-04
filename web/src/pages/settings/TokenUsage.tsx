@@ -1,0 +1,654 @@
+/**
+ * Settings > Token Usage: Daily token consumption dashboard separating our system
+ * (Anywhere Chief, Monitor Bot, Reporter Bot, Project Keepers, Custom Bots, Digest AI)
+ * from underlying Work Agents (Claude Code, Codex, DSH, ACP agents) + combined totals.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BarChart3, Cloud } from 'lucide-react'
+import { RefreshCw } from '../../ui/icons'
+import type { PageProps } from '../../App'
+import { useDemoMode, useLiveMode } from '../../lib/api'
+import { hubKey, useHub } from '../../lib/api/hub'
+import {
+  buildDemoTokenUsage,
+  cacheHitPercent,
+  detectBrowserTimezone,
+  fetchDailyTokenUsage,
+  formatExactTokens,
+  formatTokenCount,
+  niceAxisMax,
+  sharePercent,
+  shortDateLabel,
+  valueForScope,
+  type AgentTokenBreakdown,
+  type DailyTokenUsageReport,
+  type DailyTokenUsageRow,
+  type TokenRangeDays,
+  type TokenViewScope,
+} from '../../lib/api/tokenUsage'
+import { useT } from '../../lib/i18n'
+import { Button, Card, EmptyState, Pill, SectionHeader, Segmented, Skeleton, cx } from '../../ui'
+import './token-usage.css'
+
+const RANGE_OPTIONS: TokenRangeDays[] = [7, 14, 30, 90]
+
+function roleLabelKey(role: AgentTokenBreakdown['role']): string {
+  switch (role) {
+    case 'chief': return 'settings.tokens.role.chief'
+    case 'monitor': return 'settings.tokens.role.monitor'
+    case 'reporter': return 'settings.tokens.role.reporter'
+    case 'project_bot': return 'settings.tokens.role.projectBot'
+    case 'custom_bot': return 'settings.tokens.role.customBot'
+    case 'digest': return 'settings.tokens.role.digest'
+    default: return 'settings.tokens.role.workAgent'
+  }
+}
+
+export function TokenUsageSettings({ go }: { go?: PageProps['go'] }) {
+  const t = useT()
+  const live = useLiveMode()
+  const demo = useDemoMode()
+  const hub = useHub()
+  const activeHub = hub ? hubKey(hub) : ''
+
+  const [days, setDays] = useState<TokenRangeDays>(14)
+  const [scope, setScope] = useState<TokenViewScope>('all')
+  const [report, setReport] = useState<DailyTokenUsageReport | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(false)
+  const [selectedDate, setSelectedDate] = useState<string | null>(null)
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null)
+  const reqRef = useRef(0)
+
+  const load = useCallback(async () => {
+    const req = ++reqRef.current
+    if (!live) {
+      if (demo) {
+        setReport(buildDemoTokenUsage(days))
+        setError(false)
+      } else {
+        setReport(null)
+        setError(false)
+      }
+      setLoading(false)
+      return
+    }
+    if (!activeHub) return
+    setLoading(true)
+    setError(false)
+    try {
+      const data = await fetchDailyTokenUsage(days, detectBrowserTimezone())
+      if (req !== reqRef.current) return
+      setReport(data)
+      setSelectedDate((prev) => (prev && data.daily.some((d) => d.date === prev) ? prev : null))
+    } catch {
+      if (req !== reqRef.current) return
+      setError(true)
+    } finally {
+      if (req === reqRef.current) setLoading(false)
+    }
+  }, [live, demo, activeHub, days])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const selectedDay: DailyTokenUsageRow | null = useMemo(() => {
+    if (!report || !selectedDate) return null
+    return report.daily.find((d) => d.date === selectedDate) ?? null
+  }, [report, selectedDate])
+
+  const readoutDay: DailyTokenUsageRow | null = useMemo(() => {
+    if (!report) return null
+    const key = hoveredDate ?? selectedDate ?? report.today.date
+    return report.daily.find((d) => d.date === key) ?? report.today
+  }, [report, hoveredDate, selectedDate])
+
+  const breakdownAgents = useMemo(() => {
+    if (!report) return []
+    return selectedDay ? selectedDay.byAgent : report.byAgent
+  }, [report, selectedDay])
+
+  const systemAgents = useMemo(
+    () => breakdownAgents.filter((a) => a.category === 'system'),
+    [breakdownAgents],
+  )
+  const workAgents = useMemo(
+    () => breakdownAgents.filter((a) => a.category === 'work_agent'),
+    [breakdownAgents],
+  )
+
+  const dailyDesc = useMemo(() => {
+    if (!report) return []
+    return [...report.daily].reverse()
+  }, [report])
+
+  if (!live && !demo) {
+    return (
+      <div className="settings-stack">
+        <div className="settings-banner">
+          <div className="grow stack gap-1">
+            <strong>{t('settings.tokens.title')}</strong>
+            <p className="settings-hint">{t('settings.tokens.liveOnly')}</p>
+          </div>
+          {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
+        </div>
+      </div>
+    )
+  }
+
+  const periodScoped = report ? valueForScope(report.totals, scope) : null
+  const todayScoped = report ? valueForScope(report.today, scope) : null
+  const avgPerDay = report && periodScoped ? Math.round(periodScoped.total / Math.max(1, report.days)) : 0
+  const sysShare = report ? sharePercent(report.totals.system.total, report.totals.total.total) : 0
+  const workShare = report ? sharePercent(report.totals.workAgents.total, report.totals.total.total) : 0
+
+  const toggleDate = (date: string) => {
+    setSelectedDate((prev) => (prev === date ? null : date))
+  }
+
+  return (
+    <div className="tu-root" data-testid="token-usage-panel">
+      <div className="tu-toolbar">
+        <div className="tu-toolbar-left">
+          <Segmented<`${TokenRangeDays}`>
+            label={t('settings.tokens.range.label')}
+            value={`${days}`}
+            onChange={(v) => setDays(Number(v) as TokenRangeDays)}
+            options={RANGE_OPTIONS.map((n) => ({
+              value: `${n}` as `${TokenRangeDays}`,
+              label: t('settings.tokens.range.days', { n }),
+            }))}
+          />
+          <Segmented<TokenViewScope>
+            label={t('settings.tokens.scope.label')}
+            value={scope}
+            onChange={setScope}
+            options={[
+              { value: 'all', label: t('settings.tokens.scope.all') },
+              { value: 'system', label: t('settings.tokens.scope.system') },
+              { value: 'work_agent', label: t('settings.tokens.scope.work') },
+            ]}
+          />
+        </div>
+        <div className="tu-toolbar-right">
+          {report && <span className="tu-tz">{report.timezone}</span>}
+          <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void load()}>
+            {t('live.server.browser.refresh')}
+          </Button>
+        </div>
+      </div>
+
+      {!live && demo && (
+        <p className="tu-demo-note">{t('settings.tokens.demoNote')}</p>
+      )}
+
+      {error && (
+        <div className="settings-banner">
+          <p className="settings-hint grow">{t('settings.tokens.loadFailed')}</p>
+          <Button size="sm" icon={RefreshCw} onClick={() => void load()}>{t('live.server.browser.refresh')}</Button>
+        </div>
+      )}
+
+      {loading && !report ? (
+        <Card className="settings-card">
+          <div className="stack gap-3">
+            <Skeleton h={22} w="40%" />
+            <Skeleton h={140} />
+            <Skeleton h={18} w="65%" />
+          </div>
+        </Card>
+      ) : report ? (
+        <>
+          {/* 1) KPI Summary Cards */}
+          <div className="tu-kpi-grid">
+            <div className="tu-kpi-card" data-testid="tu-kpi-today">
+              <div className="tu-kpi-label">
+                <span>{t('settings.tokens.kpi.today')}</span>
+                <span className="tu-tz">{report.today.date}</span>
+              </div>
+              <div className="tu-kpi-val" title={formatExactTokens(todayScoped?.total ?? 0)}>
+                {formatTokenCount(todayScoped?.total ?? 0)}
+              </div>
+              <div className="tu-kpi-sub">
+                <span><span className="tu-dot tu-dot-sys" /> {t('settings.tokens.short.system')} {formatTokenCount(report.today.system.total)}</span>
+                <span><span className="tu-dot tu-dot-work" /> {t('settings.tokens.short.work')} {formatTokenCount(report.today.workAgents.total)}</span>
+              </div>
+              <div className="tu-kpi-sub">
+                <span>{t('settings.tokens.io', {
+                  in: formatTokenCount(todayScoped?.input ?? 0),
+                  out: formatTokenCount(todayScoped?.output ?? 0),
+                })}</span>
+                {(todayScoped?.cacheRead ?? 0) > 0 && (
+                  <span>{t('settings.tokens.cacheHit', { pct: cacheHitPercent(todayScoped!) })}</span>
+                )}
+              </div>
+            </div>
+
+            <div className="tu-kpi-card" data-testid="tu-kpi-period">
+              <div className="tu-kpi-label">
+                <span>{t('settings.tokens.kpi.period', { n: report.days })}</span>
+                <span className="tu-tz">{shortDateLabel(report.fromDate)} ~ {shortDateLabel(report.toDate)}</span>
+              </div>
+              <div className="tu-kpi-val" title={formatExactTokens(periodScoped?.total ?? 0)}>
+                {formatTokenCount(periodScoped?.total ?? 0)}
+              </div>
+              <div className="tu-kpi-sub">
+                <span>{t('settings.tokens.kpi.dailyAvg', { n: formatTokenCount(avgPerDay) })}</span>
+                <span>{t('settings.tokens.calls', { n: periodScoped?.calls ?? 0 })}</span>
+              </div>
+              <div className="tu-kpi-sub">
+                <span>{t('settings.tokens.io', {
+                  in: formatTokenCount(periodScoped?.input ?? 0),
+                  out: formatTokenCount(periodScoped?.output ?? 0),
+                })}</span>
+              </div>
+            </div>
+
+            <div className="tu-kpi-card" data-testid="tu-kpi-split">
+              <div className="tu-kpi-label">
+                <span>{t('settings.tokens.kpi.split')}</span>
+              </div>
+              <div className="tu-split-bar" aria-hidden>
+                <div className="tu-split-seg tu-split-sys" style={{ width: `${sysShare}%` }} />
+                <div className="tu-split-seg tu-split-work" style={{ width: `${workShare}%` }} />
+              </div>
+              <div className="tu-split-legend">
+                <div className="tu-split-row">
+                  <span className="tu-split-name">
+                    <span className="tu-dot tu-dot-sys" />
+                    <span>{t('settings.tokens.scope.system')}</span>
+                  </span>
+                  <span className="tu-split-num" title={formatExactTokens(report.totals.system.total)}>
+                    {formatTokenCount(report.totals.system.total)} ({sysShare}%)
+                  </span>
+                </div>
+                <div className="tu-split-row">
+                  <span className="tu-split-name">
+                    <span className="tu-dot tu-dot-work" />
+                    <span>{t('settings.tokens.scope.work')}</span>
+                  </span>
+                  <span className="tu-split-num" title={formatExactTokens(report.totals.workAgents.total)}>
+                    {formatTokenCount(report.totals.workAgents.total)} ({workShare}%)
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 2) Daily Stacked Bar Chart */}
+          <Card className="settings-card">
+            <div className="tu-chart-head">
+              <SectionHeader
+                title={t('settings.tokens.chart.title')}
+                sub={t('settings.tokens.chart.sub')}
+              />
+              <div className="tu-legend" aria-hidden>
+                {(scope === 'all' || scope === 'system') && (
+                  <span className="tu-legend-item">
+                    <span className="tu-dot tu-dot-sys" />
+                    {t('settings.tokens.scope.system')}
+                  </span>
+                )}
+                {(scope === 'all' || scope === 'work_agent') && (
+                  <span className="tu-legend-item">
+                    <span className="tu-dot tu-dot-work" />
+                    {t('settings.tokens.scope.work')}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {readoutDay && (
+              <div className="tu-readout" aria-live="polite">
+                <span className="tu-readout-date">{readoutDay.date}</span>
+                <span className="tu-readout-stat">
+                  {t('settings.tokens.scope.all')}: <strong>{formatTokenCount(readoutDay.total.total)}</strong>
+                </span>
+                <span className="tu-readout-stat">
+                  <span className="tu-dot tu-dot-sys" /> {t('settings.tokens.short.system')}: <strong>{formatTokenCount(readoutDay.system.total)}</strong>
+                </span>
+                <span className="tu-readout-stat">
+                  <span className="tu-dot tu-dot-work" /> {t('settings.tokens.short.work')}: <strong>{formatTokenCount(readoutDay.workAgents.total)}</strong>
+                </span>
+                <span className="tu-readout-stat">
+                  {t('settings.tokens.io', {
+                    in: formatTokenCount(valueForScope(readoutDay, scope).input),
+                    out: formatTokenCount(valueForScope(readoutDay, scope).output),
+                  })}
+                </span>
+                {valueForScope(readoutDay, scope).cacheRead > 0 && (
+                  <span className="tu-readout-stat">
+                    {t('settings.tokens.cacheRead', { n: formatTokenCount(valueForScope(readoutDay, scope).cacheRead) })}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <DailyStackedChart
+              daily={report.daily}
+              scope={scope}
+              selectedDate={selectedDate}
+              onHover={setHoveredDate}
+              onSelect={toggleDate}
+            />
+            <p className="tu-chart-hint">{t('settings.tokens.chart.clickHint')}</p>
+          </Card>
+
+          {/* 3) Breakdown by System vs Work Agent */}
+          <Card className="settings-card">
+            <SectionHeader
+              title={t('settings.tokens.breakdown.title')}
+              sub={selectedDay
+                ? t('settings.tokens.breakdown.daySub', { date: selectedDay.date })
+                : t('settings.tokens.breakdown.periodSub', { n: report.days })}
+              action={selectedDay ? (
+                <Button size="sm" variant="ghost" onClick={() => setSelectedDate(null)}>
+                  {t('settings.tokens.breakdown.backToPeriod')}
+                </Button>
+              ) : undefined}
+            />
+
+            {breakdownAgents.length === 0 ? (
+              <EmptyState
+                icon={BarChart3}
+                title={t('settings.tokens.empty.title')}
+                body={t('settings.tokens.empty.body')}
+              />
+            ) : (
+              <div className={cx('tu-breakdown-groups', scope !== 'all' && 'is-single')}>
+                {(scope === 'all' || scope === 'system') && (
+                  <AgentBreakdownGroup
+                    title={t('settings.tokens.group.system')}
+                    dotClass="tu-dot-sys"
+                    fillClass="is-sys"
+                    total={(selectedDay ?? report.totals).system.total}
+                    agents={systemAgents}
+                    emptyText={t('settings.tokens.group.empty')}
+                  />
+                )}
+                {(scope === 'all' || scope === 'work_agent') && (
+                  <AgentBreakdownGroup
+                    title={t('settings.tokens.group.work')}
+                    dotClass="tu-dot-work"
+                    fillClass="is-work"
+                    total={(selectedDay ?? report.totals).workAgents.total}
+                    agents={workAgents}
+                    emptyText={t('settings.tokens.group.empty')}
+                  />
+                )}
+              </div>
+            )}
+          </Card>
+
+          {/* 4) Daily Breakdown Table */}
+          <Card className="settings-card">
+            <SectionHeader
+              title={t('settings.tokens.table.title')}
+              sub={selectedDay ? <Pill tone="accent">{selectedDay.date}</Pill> : undefined}
+            />
+            <div className="tu-table-wrap">
+              <table className="tu-table">
+                <thead>
+                  <tr>
+                    <th>{t('settings.tokens.table.date')}</th>
+                    <th className="is-num">{t('settings.tokens.scope.system')}</th>
+                    <th className="is-num">{t('settings.tokens.scope.work')}</th>
+                    <th className="is-num">{t('settings.tokens.scope.all')}</th>
+                    <th className="is-num">{t('settings.tokens.table.io')}</th>
+                    <th className="is-num">{t('settings.tokens.table.cache')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dailyDesc.map((d) => {
+                    const scoped = valueForScope(d, scope)
+                    const hitPct = cacheHitPercent(scoped)
+                    const isSel = selectedDate === d.date
+                    return (
+                      <tr
+                        key={d.date}
+                        className={cx(isSel && 'is-selected')}
+                        onClick={() => toggleDate(d.date)}
+                      >
+                        <td className="tu-date-cell">{d.date}</td>
+                        <td className="is-num tu-num-sys" title={formatExactTokens(d.system.total)}>
+                          {formatTokenCount(d.system.total)}
+                        </td>
+                        <td className="is-num tu-num-work" title={formatExactTokens(d.workAgents.total)}>
+                          {formatTokenCount(d.workAgents.total)}
+                        </td>
+                        <td className="is-num tu-total-cell" title={formatExactTokens(d.total.total)}>
+                          {formatTokenCount(d.total.total)}
+                        </td>
+                        <td className="is-num">
+                          {formatTokenCount(scoped.input)} / {formatTokenCount(scoped.output)}
+                        </td>
+                        <td className="is-num">
+                          {scoped.cacheRead > 0 ? `${formatTokenCount(scoped.cacheRead)} (${hitPct}%)` : '—'}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </>
+      ) : null}
+    </div>
+  )
+}
+
+function DailyStackedChart({
+  daily,
+  scope,
+  selectedDate,
+  onHover,
+  onSelect,
+}: {
+  daily: DailyTokenUsageRow[]
+  scope: TokenViewScope
+  selectedDate: string | null
+  onHover: (date: string | null) => void
+  onSelect: (date: string) => void
+}) {
+  const t = useT()
+  const W = 680
+  const H = 200
+  const padL = 46
+  const padR = 10
+  const padT = 12
+  const padB = 26
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+
+  const maxRaw = useMemo(() => {
+    let m = 0
+    for (const d of daily) {
+      const v = valueForScope(d, scope).total
+      if (v > m) m = v
+    }
+    return m
+  }, [daily, scope])
+
+  const axisMax = niceAxisMax(maxRaw)
+  const ticks = [0, 0.5, 1]
+  const n = Math.max(1, daily.length)
+  const slotW = plotW / n
+  const barW = Math.max(3, Math.min(28, slotW * 0.62))
+  const labelEvery = n <= 10 ? 1 : n <= 20 ? 2 : n <= 40 ? 5 : 14
+
+  return (
+    <div className="tu-chart-wrap" onMouseLeave={() => onHover(null)}>
+      <svg
+        className="tu-svg"
+        viewBox={`0 0 ${W} ${H}`}
+        role="img"
+        aria-label={t('settings.tokens.chart.title')}
+      >
+        {ticks.map((frac) => {
+          const y = padT + plotH * (1 - frac)
+          const val = Math.round(axisMax * frac)
+          return (
+            <g key={frac}>
+              <line x1={padL} x2={W - padR} y1={y} y2={y} className="tu-grid-line" />
+              <text x={padL - 8} y={y + 3.5} textAnchor="end" className="tu-axis-label">
+                {formatTokenCount(val)}
+              </text>
+            </g>
+          )
+        })}
+
+        {daily.map((d, idx) => {
+          const xSlot = padL + idx * slotW
+          const xBar = xSlot + (slotW - barW) / 2
+          const sysVal = scope === 'work_agent' ? 0 : d.system.total
+          const workVal = scope === 'system' ? 0 : d.workAgents.total
+          const sysH = sysVal > 0 ? Math.max(2, (sysVal / axisMax) * plotH) : 0
+          const workH = workVal > 0 ? Math.max(2, (workVal / axisMax) * plotH) : 0
+          const totalH = Math.min(plotH, sysH + workH)
+          const clampedSysH = totalH > 0 && sysH + workH > plotH ? (sysH / (sysH + workH)) * plotH : sysH
+          const clampedWorkH = totalH > 0 && sysH + workH > plotH ? (workH / (sysH + workH)) * plotH : workH
+          const ySys = padT + plotH - clampedSysH
+          const yWork = ySys - clampedWorkH
+          const showLabel = idx % labelEvery === 0 || idx === n - 1
+          const isSelected = selectedDate === d.date
+
+          return (
+            <g
+              key={d.date}
+              className={cx('tu-bar-hit', isSelected && 'is-selected')}
+              tabIndex={0}
+              role="button"
+              aria-pressed={isSelected}
+              aria-label={`${d.date}: ${formatTokenCount(valueForScope(d, scope).total)}`}
+              onMouseEnter={() => onHover(d.date)}
+              onFocus={() => onHover(d.date)}
+              onClick={() => onSelect(d.date)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  onSelect(d.date)
+                }
+              }}
+            >
+              <rect x={xSlot} y={padT} width={slotW} height={plotH} rx={4} className="tu-bar-bg" />
+              {clampedSysH === 0 && clampedWorkH === 0 ? (
+                <rect x={xBar} y={padT + plotH - 2} width={barW} height={2} rx={1} className="tu-bar-zero" />
+              ) : (
+                <>
+                  {clampedSysH > 0 && (
+                    <rect
+                      x={xBar}
+                      y={ySys}
+                      width={barW}
+                      height={clampedSysH}
+                      rx={clampedWorkH > 0 ? 1.5 : 3}
+                      className="tu-bar-sys"
+                    />
+                  )}
+                  {clampedWorkH > 0 && (
+                    <rect
+                      x={xBar}
+                      y={yWork}
+                      width={barW}
+                      height={clampedWorkH}
+                      rx={3}
+                      className="tu-bar-work"
+                    />
+                  )}
+                </>
+              )}
+              {showLabel && (
+                <text
+                  x={xSlot + slotW / 2}
+                  y={H - 7}
+                  textAnchor="middle"
+                  className="tu-axis-label"
+                >
+                  {shortDateLabel(d.date)}
+                </text>
+              )}
+            </g>
+          )
+        })}
+      </svg>
+    </div>
+  )
+}
+
+function AgentBreakdownGroup({
+  title,
+  dotClass,
+  fillClass,
+  total,
+  agents,
+  emptyText,
+}: {
+  title: string
+  dotClass: string
+  fillClass: 'is-sys' | 'is-work'
+  total: number
+  agents: AgentTokenBreakdown[]
+  emptyText: string
+}) {
+  const t = useT()
+  const maxItem = agents.reduce((m, a) => Math.max(m, a.tokens.total), 0)
+
+  return (
+    <div className="tu-group">
+      <div className="tu-group-head">
+        <span className="tu-group-title">
+          <span className={cx('tu-dot', dotClass)} />
+          <span>{title}</span>
+        </span>
+        <span className="tu-group-total" title={formatExactTokens(total)}>
+          {formatTokenCount(total)}
+        </span>
+      </div>
+
+      {agents.length === 0 ? (
+        <p className="settings-hint">{emptyText}</p>
+      ) : (
+        <ul className="tu-agent-list">
+          {agents.map((a) => {
+            const pctOfMax = maxItem > 0 ? Math.max(2, Math.round((a.tokens.total / maxItem) * 100)) : 0
+            const pctOfGroup = sharePercent(a.tokens.total, total)
+            const hitPct = cacheHitPercent(a.tokens)
+            return (
+              <li key={a.key} className="tu-agent-row">
+                <div className="tu-agent-top">
+                  <span className="tu-agent-name">
+                    <span className="clamp-1">{a.agentName}</span>
+                    <span className="tu-agent-badge">
+                      {a.category === 'work_agent' && a.deviceName ? a.deviceName : t(roleLabelKey(a.role))}
+                    </span>
+                  </span>
+                  <span className="tu-agent-total" title={formatExactTokens(a.tokens.total)}>
+                    {formatTokenCount(a.tokens.total)} · {pctOfGroup}%
+                  </span>
+                </div>
+                <div className="tu-agent-track" aria-hidden>
+                  <div className={cx('tu-agent-fill', fillClass)} style={{ width: `${pctOfMax}%` }} />
+                </div>
+                <div className="tu-agent-meta">
+                  <span>{t('settings.tokens.io', {
+                    in: formatTokenCount(a.tokens.input),
+                    out: formatTokenCount(a.tokens.output),
+                  })}</span>
+                  {a.tokens.cacheRead > 0 && (
+                    <span>{t('settings.tokens.cacheReadPct', {
+                      n: formatTokenCount(a.tokens.cacheRead),
+                      pct: hitPct,
+                    })}</span>
+                  )}
+                  <span>{t('settings.tokens.calls', { n: a.tokens.calls })}</span>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}

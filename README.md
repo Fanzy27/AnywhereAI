@@ -33,20 +33,19 @@
 </p>
 
 <p align="center">
-  <sub>Or paste this repo URL into Claude Code / Codex / Cursor / Antigravity / CodeBuddy and ask it to follow <a href="docs/AGENT_INSTALL.md">the install guide</a></sub>
+  <sub>Or paste this repo URL into your agent and ask it to follow <a href="docs/AGENT_INSTALL.md">the install guide</a></sub>
+</p>
+
+<!-- Native 1080p promo trailer with audio (source: docs/assets/readme/videos/hero-loop-en.mp4; silent WebP fallback: docs/assets/readme/demos/hero-loop-en.webp) -->
+
+https://github.com/user-attachments/assets/5ba3d5aa-dc19-43a7-b425-f1edfdfe70cd
+
+<p align="center">
+  <sub>42-second 1080p promo trailer · unmute in the bottom-right corner for sound</sub>
 </p>
 
 <p align="center">
   <img src="docs/assets/readme/flow-routing-acceptance.jpg" alt="Tiered session routing and centralized Inbox review: incoming sources and direct messages route through Chief and Project Bots to multi-device work agents across your computers and SSH servers, then return to Inbox with review deliverables" width="960" />
-</p>
-
-<!-- A 1080p H.264 promo cut is ready at docs/assets/readme/videos/hero-loop-en.mp4 (≤ 10 MB)
-     and can be embedded directly as a native GitHub video via user-attachments. -->
-<p align="center">
-  <picture>
-    <source srcset="docs/assets/readme/demos/hero-loop-en.webp" type="image/webp">
-    <img src="docs/assets/readme/demos/hero-loop-en.poster.jpg" alt="AnywhereAI in 35 seconds: external messages arrive as cards and route to projects, Project Bot dispatches work agents with carried context, finished results land in Inbox with an HTML report, and outcomes save to your synced Markdown vault" width="960" />
-  </picture>
 </p>
 
 ---

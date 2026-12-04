@@ -87,6 +87,18 @@ export interface BuildReportPromptInput {
   periodKey: string
   targetDocPath: string
   priorReports?: PriorReportContext[]
+  /** Owner-configured custom prompt rules for the built-in reporter bot (trusted instructions). */
+  customRules?: string | undefined
+}
+
+function renderCustomReportRules(customRules: string | undefined): string[] {
+  const clean = customRules?.trim() ?? ''
+  if (!clean) return []
+  return [
+    '',
+    '## 用户自定义规则（请在不违反只读/Vault 写入边界与 `report_deliver` 交付格式的前提下优先遵守）',
+    clean,
+  ]
 }
 
 async function readDoc(db: Db, path: string): Promise<string> {
@@ -144,7 +156,8 @@ function deliverRequirement(runId: string, reportKind: ReportKind, targetDocPath
 }
 
 export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Promise<string> {
-  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, priorReports } = input
+  const { db, runId, reportKind, date, timezone, periodKey, targetDocPath, priorReports, customRules } = input
+  const customRulesLines = renderCustomReportRules(customRules)
 
   if (reportKind === 'morning_brief') {
     const todayPath = journalDayPath(date)
@@ -169,6 +182,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '   - 今日无会无提醒用一句话带过，不要罗列所有无截止琐事、不要复述昨日已完成细节或整周历史、不要编造逐小时时间表；若今天确实轻松无紧要事，2–3 句轻量说明即可。',
       '',
       morningToolNote(),
+      ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, targetDocPath, true),
       '',
@@ -227,6 +241,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '4. **同步更新项目文档（严格去重，宁缺毋滥）**：仅当今日会话对某个已有项目有**实质性推进**（里程碑、关键代码/方案/实验结论、核心决策、解决阻塞或完成项目待办）时才更新；修改前必须原生 `read` `projects/AGENTS.md` 与对应项目文档全文，逐条核对 `## 近期日志` / `## 下一步` / `## 待办`，**已有记录绝不重复追加**，状态变更优先原地更新。没有实质推进就不改项目文档。',
       '',
       drilldownNote(),
+      ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, todayPath, false),
       ...(priorBlock ? ['', priorBlock] : []),
@@ -285,6 +300,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '4. 避免把 7 天日记机械拼接成流水账：按主题/项目提炼因果、进度变化、未决风险与下周最关键的 3–5 步动作。',
       '',
       drilldownNote(),
+      ...customRulesLines,
       '',
       deliverRequirement(runId, reportKind, targetPath, false),
       '',
@@ -355,6 +371,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     '4. 站在月度视角提炼主线趋势、重要里程碑、反复出现的瓶颈与下月优先级建议，不要逐日流水账。',
     '',
     drilldownNote(),
+    ...customRulesLines,
     '',
     deliverRequirement(runId, reportKind, targetPath, false),
     '',
@@ -566,6 +583,7 @@ export interface HandoffWakeInput {
   followUps: string[]
   needsUserDecision: string[]
   rhythmContext?: string | null | undefined
+  customRules?: string | null | undefined
 }
 
 /** Build the warm, concise, non-duplicated `report_handoff` wake text handed to Chief for user presentation. */
@@ -586,12 +604,14 @@ export function buildReportHandoffWakeText(input: HandoffWakeInput): string {
   const fuBlock = needFallbackMeta && input.followUps.length > 0 ? input.followUps.map((x) => `- ${x}`).join('\n') : ''
   const decBlock = input.needsUserDecision.length > 0 ? input.needsUserDecision.map((x) => `- ${x}`).join('\n') : ''
   const rhythm = input.rhythmContext?.trim() ?? ''
+  const customRules = input.customRules?.trim() ?? ''
 
   const lines = [
     `[简报Bot已交付 · ${label}（${input.periodKey}）]`,
     `核心结论：${input.headline}`,
     ...(chip ? [`工作过程浮窗链接（请单起一行保留在回复最末尾，方便用户随时点开查看完整分析过程）：${chip}`] : []),
     ...(rhythm ? ['', '## 近况与作息线索（自然参考，勿生硬照念，勿说教）', rhythm] : []),
+    ...(customRules ? ['', '## 用户对报告的自定义规则（转述时请一并尊重，不违背准确与去技术化边界）', customRules] : []),
     '',
     '## 转述要求（温润贴心、清楚清爽、一切刚刚好）',
     '1. **得体问候与清楚主语**：问候严格匹配本轮开头的 `[当前时间]`，早上用“早上好。”，晚间用“晚上好。”（若昨夜日报因静默推迟到今早才送达，改用“早上好。”自然承接）。不要用过于随意的口语（如“早呀”“活儿”“那摊事”“够呛”“硬扛”），始终用第二人称“你”（不用“您”）。**句句有清楚的主语（“你”和“我”）**：说清谁做了什么、谁在盯着、谁先不用操心，绝不写没主语的悬空播报句（例如不写“提醒已调至 9 点”，改写“我把提醒改到了 9 点”）。',

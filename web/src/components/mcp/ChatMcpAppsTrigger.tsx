@@ -63,12 +63,12 @@ export function ChatMcpAppsTrigger({
                 <McpAppIcon key={srv.id} item={srv} size="xs" />
               ))}
             </span>
-            <span>{t('mcp.chat.appsCount', { n: activeServers.length })}</span>
+            <span className="mcp-chat-apps-label">{t('mcp.chat.appsCount', { n: activeServers.length })}</span>
           </>
         ) : (
           <>
             <Plug size={13} strokeWidth={1.9} aria-hidden />
-            <span>{t('mcp.chat.appsBtn')}</span>
+            <span className="mcp-chat-apps-label">{t('mcp.chat.appsBtn')}</span>
           </>
         )}
       </button>
