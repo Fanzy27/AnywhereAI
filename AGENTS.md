@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-12-04
-- **阶段**：完成每日 Token 用量遥测与内置后台 Bot 自定义规则（`0070`）、发起方主动停止/归档时的派单回执抑重（`0069`）、Todo→派单→回执→验收收口链路、Electron 启停韧性与 macOS `.app` 预公证装订（`after-sign.cjs`）、对话输入框紧凑布局重构，以及 README 1080p 宣传片与自动化录制管线；全仓构建、类型检查与相关测试全部通过（0 失败）。
+- **阶段**：完成每日 Token 用量遥测与内置后台 Bot 自定义规则（`0070`）、发起方主动停止/归档时的派单回执抑重（`0069`）、Todo→派单→回执→验收收口链路、Electron 启停韧性与 macOS `.app` 预公证装订（`after-sign.cjs`）、对话输入框紧凑布局重构，以及 README 1080p 宣传片与自动化录制管线；全仓构建、类型检查与相关测试全部通过（0 失败）。 今日日程右键「取消日程」入口已实现；本次未运行自动化检查。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`；开发联调与发布规范见 `docs/DEV_TESTING_WORKFLOW.md`。
 
 ## 2. 仓库结构
@@ -57,7 +57,7 @@
 ### 3.2 前端
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制；Iteration 1 打通实时状态胶囊、`WidgetInbox`、`WidgetAgents`、`WidgetRunning`（`useLiveTasks` + `useExtractionInbox` + `useLiveInbox`）；Iteration 6 新增 `WidgetWeeklyDigest`（本周 AI 沉淀与静默信源提醒、一键导出周复盘、Live 模式动态解析总管 `ses_*` 「让总管写周复盘」） |
+| 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制；Iteration 1 打通实时状态胶囊、`WidgetInbox`、`WidgetAgents`、`WidgetRunning`（`useLiveTasks` + `useExtractionInbox` + `useLiveInbox`）；Iteration 6 新增 `WidgetWeeklyDigest`（本周 AI 沉淀与静默信源提醒、一键导出周复盘、Live 模式动态解析总管 `ses_*` 「让总管写周复盘」）；新增今日日程行右键「取消日程」，复用日历取消确认、同步说明与撤销提示（本次未运行自动化检查） |
 | 文档就地编辑（实时预览，`web/src/pages/docs/LiveDoc.tsx`） | ✅ | 点块即编辑（标题/段落/图片/列表/待办/引用/表格/代码，支持 `~~~` 围栏、GFM 表格行内管道与对齐、空代码块可点与行内代码注释不误剥离），支持标准 Markdown 图片（含括号路径/标题、`%2e%2e` 拦截）与 Obsidian 双链图片经 Bearer 鉴权 `blob:` LRU 渲染、灯箱缩放（passive:false 滚轮缩放）；`.html`/`.htm` 全宽隔离沙箱预览与分屏编辑（静态 HTML 永不授 `allow-scripts`、自动内联 `img src/srcset` 与 CSS `url()`）；待办渲染态勾选（`applyLiveToggleTask`/`computeActiveEdges` + CRLF 保留，修正活动块行数偏移、重复渲染与击键覆盖竞态）、Myers `remapTails` 零注释错位、800 ms 防抖（空新建项剥离、中文 IME 与 Safari 组合尾回车护栏、Keep-alive 切页刷新、H1 自动重命名零僵尸文档）、复用 `@anywhereai/docs` 有界 `merge3` 自动合并与「稍后处理」冲突防覆盖；`Cmd+K` 全局面板增加 IME 护栏与最新请求单调门控；新增 `qa-livedoc-sync.test.ts` 与 `livedoc-concurrency.test.ts` |
 | 文档系统（子项目嵌套、真实目录、飞书风格侧边栏、原子移动与大纲） | ✅ | 2026-11-28 全面重构 + Iter 4 迁移与检索：项目树单一事实源（最多 3 层子项目、`tasks project=self` 子树聚合、首页「项目推进」仅显示顶层项目）、项目/研究解耦（`projects/` vs `knowledge/papers/`）、`document_folders`/`document_redirects` 与 `POST /api/v1/docs/move`（单事务重写全库双链+一键撤销）、1:1 真实目录飞书风格侧边栏、Obsidian `.zip`/目录一次性迁移导入器（`ObsidianImportModal` + 零依赖 `zipReader` + `DataPrivacy` `sealed` 隔离与只读查看）、混合检索模式标签（Semantic+Keyword / FTS / Exact text match） |
 | 待办/日程 Markdown 化 | ✅ | |
@@ -135,6 +135,7 @@
 ## 4. 最近变更（新的写在最上面；每次提交加一行）
 
 | 日期 | 提交 | 摘要 |
+| 2026-12-04 | （本次） | “今日日程”日程条目支持右键“取消日程”，复用日历现有确认、同步说明与撤销提示；本次未运行自动化检查。 |
 |---|---|---|
 | 2026-12-04 | （本次） | 落地每日 Token 用量统计、内置 Bot 自定义规则、派单回执抑重、桌面启停韧性与 `.app` 预公证、紧凑对话输入框与 README 宣传片管线（100 文件）：1）**Core & Migrations（`server/core`）**：新增 `0069_dispatch_receipt_suppression.sql` 与 `receipts.ts`/`tools.ts` 发起方主动 `agent_stop`/`session_archive`/`task_cancel` 回执抑重逻辑（非发起方故障仍正常回报；新增 `dispatch-receipt-suppression.test.ts` 4/4）；新增 `0070_token_usage_and_bot_rules.sql`、`analytics/token-usage.ts`（区分系统 LLM 与工作 Agent 每日用量并归并 Core LLM 调用；新增 `token-usage.test.ts` 2/2）及 `bots/builtin-rules.ts`（信息源 Bot / 简报 Bot 自定义规则持久化并注入监控/五类报告/日报回退提示词；新增 `builtin-bot-rules.test.ts` 2/2）；完善 Todo→`agent_send(todo_id)`→收口验收链（`todo-dispatch-review-chain.test.ts` 1/1）并修复 `projects/service.ts` 在 `node.session.open` 内重入 `POST /api/v1/chief/project-bot` 防死锁（`projects-m3.test.ts` 10/10）；2）**Desktop、Node 与 Agents**：新增 `desktop/scripts/after-sign.cjs` 在打 DMG 前完成 macOS `.app` 公证装订并接入 `desktop/package.json`、`verify-package.mjs`（`--require-stapled`）与 `.github/workflows/release.yml`；加固 `desktop/src/{main,setup,device-node,local-terminal,desktop-pet,tray-popover}.cjs` 启停协调与本地 Bot 宿主韧性（新增 `startup-shutdown-resilience.test.cjs`、`desktop` 全量 167/167）；更新 `node/src/{adapters/{claude-sdk,claude,codex},node,manager,vault-replica}.ts` 与 `agents/runtime/{channel,device,host,platform-prompt}.mjs`（`agents` 全量 243/243、`node/test/bot-create.test.ts` 9/9）；3）**Web 前端**：新增「设置 › Token 用量」（`TokenUsage.tsx` + `lib/api/tokenUsage.ts`）与内置 Bot 自定义规则配置面板（`features/bots/BuiltinBotRules.tsx` + `lib/api/builtinBotRules.ts`）及 `token-usage-and-bot-rules.test.ts`；重构桌面/手机端紧凑对话输入框与模式/模型/工作区控件（`Composer.tsx`、`ModePicker.tsx`、`ModelPopover.tsx`、`WorkspaceControl.tsx`、`PhoneKeepers.tsx`、`console/index.tsx`；新增 `composer-compact-layout.test.ts` 并扩充 `mobile-ux-layouts.test.ts`）；4）**README & 宣传片资产**：更新中英文 README 嵌入 42 秒 1080p 宣传片（同步更新 `hero-loop-{zh,en}.{mp4,webp,poster.jpg}` 及 `scripts/readme-demos/{capture-promo-ui.ts,compose-hero-audio.py,encode-hero-promo.py,render-hero-promo.mjs}`）。验证：全仓 `npm run build` + `typecheck`（`protocol`/`docs`/`core`/`node`/`agents`/`web`）0 错、`web` `check:i18n` 18/18 + `check:presets` 59/59 + `vite build` + 448/448、`desktop` 167/167、`agents` 243/243、`node/test/bot-create` 9/9、`server/core` 关联 6 套 21/21 全通，隐私/密钥扫描清洁。 |
 | 2026-12-04 | 0ccdad0 | 将 README 中英文版的分级路由与收件箱验收流程图替换为低文字、图标化的暖纸扁平插画版本（第三块突出多设备 / SSH 连接；新增 `docs/assets/readme/flow-routing-acceptance.jpg`），并前置为 `README.md` 与 `README.zh-CN.md` 顶部第一张主图。 |
