@@ -768,6 +768,9 @@ export class ClaudeSdkSession implements AdapterSession {
   private initSkills: string[] = []
   private lastCommandsKey = ''
   private running = false
+  private steeredPending = false
+  private awaitingLateSteerTurn = false
+  private cancelRequested = false
   private dead = false
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private contextWindow: number | undefined
@@ -1013,6 +1016,14 @@ export class ClaudeSdkSession implements AdapterSession {
     return { supported: rows.length > 0, subagents: rows }
   }
 
+  private resumeLateSteerTurnIfNeeded(path: readonly string[]): void {
+    if (path.length > 0 || this.running || !this.awaitingLateSteerTurn) return
+    this.awaitingLateSteerTurn = false
+    clearTimeout(this.idleTimer)
+    this.running = true
+    this.emitter.emit({ kind: 'turn_started' })
+  }
+
   private onSdkMessage(msg: Record<string, unknown>): void {
     const type = typeof msg['type'] === 'string' ? msg['type'] : ''
     const parentId = typeof msg['parent_tool_use_id'] === 'string' && msg['parent_tool_use_id'] ? msg['parent_tool_use_id'] : undefined
@@ -1023,6 +1034,7 @@ export class ClaudeSdkSession implements AdapterSession {
     }
 
     if (type === 'stream_event' || type === 'assistant') {
+      this.resumeLateSteerTurnIfNeeded(path)
       for (const body of this.stream.project(msg, path)) {
         if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
           this.toolParents.set(body.callId, path)
@@ -1109,6 +1121,7 @@ export class ClaudeSdkSession implements AdapterSession {
           }
         }
       } else if (sub === 'status') {
+        if (msg['status'] === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
         if (msg['status'] === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
         if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
@@ -1307,9 +1320,32 @@ export class ClaudeSdkSession implements AdapterSession {
       this.emitResultUsage(msg)
       const isErr = msg['is_error'] === true
       const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
+      const isSuccess = !isErr && sub === 'success'
       const errText = extractResultError(msg)
-      const aborted = sub === 'error_during_execution' && /interrupt|abort|cancel/i.test(errText)
-      const outcome = !isErr && sub === 'success'
+      const terminalReason = typeof msg['terminal_reason'] === 'string' ? msg['terminal_reason'] : ''
+      const aborted = /^aborted(?:_|$)/i.test(terminalReason)
+        || (sub === 'error_during_execution' && /interrupt|abort|cancel/i.test(errText))
+      const hasExplicitStopReason = Object.prototype.hasOwnProperty.call(msg, 'stop_reason')
+      const stopReason = hasExplicitStopReason ? msg['stop_reason'] : undefined
+      const isPreemptedSteerResult = this.steeredPending
+        && !this.cancelRequested
+        && (
+          (isSuccess && hasExplicitStopReason && (stopReason === null || stopReason === 'tool_use'))
+          || aborted
+        )
+      if (isPreemptedSteerResult) {
+        // Real Claude Code 2.1.x terminates the preempted turn with an intermediate `result`
+        // (`stop_reason: null` during text streaming or `stop_reason: 'tool_use'` after a tool)
+        // and immediately executes the coalesced steered message(s). Keep `running = true`
+        // and suppress premature `turn_ended` until the steered continuation finishes.
+        this.steeredPending = false
+        return
+      }
+      const hadSteeredPending = this.steeredPending
+      this.steeredPending = false
+      this.cancelRequested = false
+      this.awaitingLateSteerTurn = hadSteeredPending && isSuccess && !aborted
+      const outcome = isSuccess
         ? { kind: 'completed' as const }
         : aborted
           ? { kind: 'aborted' as const }
@@ -1391,12 +1427,18 @@ export class ClaudeSdkSession implements AdapterSession {
         return
       }
       await this.setPlanMode(true)
+      this.steeredPending = false
+      this.awaitingLateSteerTurn = false
+      this.cancelRequested = false
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
       this.inbox.push(buildClaudeUserContent(arg, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
       return
     }
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
+    this.cancelRequested = false
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -1407,6 +1449,8 @@ export class ClaudeSdkSession implements AdapterSession {
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running || this.dead) return false
     if (/^\/compact(?:\s|$)/i.test(text.trim())) return false
+    this.steeredPending = true
+    this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.inbox.push(buildClaudeUserContent(text, attachments), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
@@ -1414,6 +1458,9 @@ export class ClaudeSdkSession implements AdapterSession {
   }
 
   async cancel(): Promise<void> {
+    this.cancelRequested = true
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
     if (!this.queryHandle || this.dead) return
     try { await this.queryHandle.interrupt() } catch { /* ignore */ }
   }

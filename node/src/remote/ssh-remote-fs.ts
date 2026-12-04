@@ -60,6 +60,16 @@ function isWithinPosix(target: string, root: string): boolean {
   return t === r || t.startsWith(r.endsWith('/') ? r : `${r}/`)
 }
 
+/**
+ * Match a structured remote script error sentinel ONLY on non-zero exit codes, and only as a standalone line
+ * (never via naive `.includes()` on exit-0 stdout, where normal filenames or file contents may contain `__AA_*__`).
+ */
+function hasErrorSentinel(res: { code: number | null; stdout: string }, sentinel: string, exitCode: number): boolean {
+  if (res.code === 0) return false
+  if (res.code === exitCode) return true
+  return res.stdout.split(/\r?\n/).some((line) => line.trim() === sentinel)
+}
+
 /** Pure POSIX `/bin/sh` helper that resolves symlink targets (and nearest existing ancestors) to block `~/.ssh` escapes. */
 const POSIX_SH_SSH_GUARD = [
   'aa_resolve_path() {',
@@ -147,25 +157,50 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
   }
   return {
     async validateCwd(candidate: string): Promise<string> {
-      const target = assertRemotePath(candidate, 'cwd', cleanHome)
-      const res = await transport.execShell(`cd ${shellQuote(target)} 2>/dev/null && pwd -P`, { timeoutMs: 10_000 })
-      const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
+      const target = assertReadable(candidate)
+      const qTarget = shellQuote(target)
+      const qHome = shellQuote(cleanHome)
+      const qSsh = shellQuote(sshDir)
+      const script = [
+        `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo "__AA_NODIR__"; exit 2; }`,
+        `h=$(cd ${qHome} 2>/dev/null && pwd -P) || h=${qHome}`,
+        `s=$(cd ${qSsh} 2>/dev/null && pwd -P) || s="$h/.ssh"`,
+        'case "$t" in "$s"|"$s"/*|"$h/.ssh"|"$h/.ssh"/*) echo "__AA_FORBIDDEN__"; exit 5 ;; esac',
+        'printf "REAL\\t%s\\n" "$t"',
+      ].join('\n')
+      const res = await transport.execShell(script, { timeoutMs: 10_000 })
+      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
+        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+      }
+      const realLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('REAL\t'))
+      const resolved = realLine ? realLine.slice(5).trim() : res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {
         throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
       }
-      return posix.normalize(resolved)
+      const norm = posix.normalize(resolved)
+      if (isWithinPosix(norm, sshDir)) {
+        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
+      }
+      return norm
     },
 
     async browse(path: string | undefined, showHidden: boolean): Promise<ResultOf<'node.workspace.browse'>> {
-      const requested = path ? assertRemotePath(path, 'path', cleanHome) : cleanHome
+      const requested = path ? assertReadable(path) : cleanHome
       const qTarget = shellQuote(requested)
+      const qSsh = shellQuote(sshDir)
       const pyBrowse = [
-        'import os, sys',
-        'p = sys.argv[1]',
-        'if not os.path.isdir(p):',
-        '  print("__AA_ERR_NODIR__"); sys.exit(2)',
+        'import errno, os, sys',
+        'p, ssh_dir = sys.argv[1], sys.argv[2]',
+        'def inside(c, r):',
+        '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
+        'real = os.path.realpath(p)',
+        'rssh = os.path.realpath(ssh_dir)',
+        'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
+        'if inside(real, rssh) or inside(real, rssh2):',
+        '  print("__AA_FORBIDDEN__"); sys.exit(5)',
         'try:',
-        '  real = os.path.realpath(p)',
+        '  if not os.path.isdir(real):',
+        '    print("__AA_ERR_NODIR__"); sys.exit(2)',
         '  print("REAL\\t" + real)',
         '  with os.scandir(real) as it:',
         '    for e in it:',
@@ -174,11 +209,16 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '          print("DIR\\t" + e.name)',
         '      except OSError:',
         '        pass',
-        'except PermissionError:',
+        'except OSError as exc:',
+        '  if exc.errno == errno.ELOOP:',
+        '    print("__AA_ELOOP__"); sys.exit(6)',
         '  print("__AA_ERR_NODIR__"); sys.exit(2)',
       ].join('\n')
       const shBrowse = [
+        POSIX_SH_SSH_GUARD,
+        'aa_check_not_ssh "$1" "$2"',
         't=$(cd "$1" 2>/dev/null && pwd -P) || { echo "__AA_ERR_NODIR__"; exit 2; }',
+        'aa_check_not_ssh "$t" "$2"',
         'printf "REAL\\t%s\\n" "$t"',
         'prefix="$t"',
         '[ "$prefix" = "/" ] && prefix=""',
@@ -191,13 +231,19 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       ].join('\n')
       const script = [
         `if command -v python3 >/dev/null 2>&1; then`,
-        `  python3 -c ${shellQuote(pyBrowse)} ${qTarget}`,
+        `  python3 -c ${shellQuote(pyBrowse)} ${qTarget} ${qSsh}`,
         `else`,
-        `  /bin/sh -c ${shellQuote(shBrowse)} _ ${qTarget}`,
+        `  /bin/sh -c ${shellQuote(shBrowse)} _ ${qTarget} ${qSsh}`,
         `fi`,
       ].join('\n')
       const res = await transport.execShell(script, { timeoutMs: 15_000 })
-      if (res.code !== 0 || res.stdout.includes('__AA_ERR_NODIR__')) {
+      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
+        throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: requested } as never)
+      }
+      if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+        throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: requested } as never)
+      }
+      if (res.code !== 0 || hasErrorSentinel(res, '__AA_ERR_NODIR__', 2)) {
         throw new ProtocolError('E_VALIDATION', 'remote directory does not exist or is not readable')
       }
       let realPath = requested
@@ -236,9 +282,22 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       if (!name || name === '.' || name === '..' || /[\/\\\0\r\n]/.test(name)) {
         throw new ProtocolError('E_VALIDATION', 'invalid project name')
       }
-      const base = parent ? assertRemotePath(parent, 'parent', cleanHome) : posix.join(cleanHome, 'projects')
-      const target = posix.join(base, name)
-      const res = await transport.execShell(`mkdir -p ${shellQuote(target)} && cd ${shellQuote(target)} && pwd -P`, { timeoutMs: 10_000 })
+      const base = parent ? assertReadable(parent) : posix.join(cleanHome, 'projects')
+      const target = assertReadable(posix.join(base, name))
+      const shCreate = [
+        POSIX_SH_SSH_GUARD,
+        'base="$1"; target="$2"; ssh_dir="$3"',
+        'aa_check_not_ssh "$base" "$ssh_dir"',
+        'aa_check_not_ssh "$target" "$ssh_dir"',
+        'mkdir -p "$target" && cd "$target" && pwd -P',
+      ].join('\n')
+      const res = await transport.execShell(
+        `/bin/sh -c ${shellQuote(shCreate)} _ ${shellQuote(base)} ${shellQuote(target)} ${shellQuote(sshDir)}`,
+        { timeoutMs: 10_000 },
+      )
+      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
+        throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path: target } as never)
+      }
       const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {
         throw new ProtocolError('E_INTERNAL', res.stderr.trim() || 'failed to create remote directory')
@@ -251,7 +310,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       const qTarget = shellQuote(target)
       const qSsh = shellQuote(sshDir)
       const pyStat = [
-        'import os, stat, sys',
+        'import errno, os, stat, sys',
         'p, ssh_dir = sys.argv[1], sys.argv[2]',
         'def inside(c, r):',
         '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
@@ -271,6 +330,12 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '    print("__AA_NOFILE__"); sys.exit(2)',
         'except PermissionError:',
         '  print("__AA_EACCES__"); sys.exit(4)',
+        'except OSError as exc:',
+        '  if exc.errno == errno.ELOOP:',
+        '    print("__AA_ELOOP__"); sys.exit(6)',
+        '  if exc.errno == errno.ENOTDIR:',
+        '    print("__AA_NOFILE__"); sys.exit(2)',
+        '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
         'k = "file" if stat.S_ISREG(st.st_mode) else ("dir" if stat.S_ISDIR(st.st_mode) else "other")',
         'sz = st.st_size if k == "file" else 0',
         'print(f"STAT\\t{k}\\t{sz}\\t{int(st.st_mtime*1000)}\\t{int(st.st_ctime*1000)}")',
@@ -281,10 +346,10 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         'aa_check_not_ssh "$p" "$ssh_dir"',
         'if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "__AA_NOFILE__"; exit 2; fi',
         'if [ -d "$p" ]; then k=dir; sz=0',
-        'elif [ -f "$p" ]; then k=file; sz=$(wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
+        'elif [ -f "$p" ]; then k=file; sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
         'elif [ -L "$p" ]; then k=symlink; sz=0',
         'else k=other; sz=0; fi',
-        'mt=$(stat -c "%Y" "$p" 2>/dev/null || stat -f "%m" "$p" 2>/dev/null || echo 0)',
+        'mt=$(stat -L -c "%Y" "$p" 2>/dev/null || stat -L -f "%m" "$p" 2>/dev/null || echo 0)',
         'printf "STAT\\t%s\\t%s\\t%s\\t0\\n" "$k" "${sz:-0}" "$(( ${mt:-0} * 1000 ))"',
       ].join('\n')
       const script = [
@@ -295,13 +360,16 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         `fi`,
       ].join('\n')
       const res = await transport.execShell(script, { timeoutMs: 15_000 })
-      if (res.stdout.includes('__AA_FORBIDDEN__') || res.code === 5) {
+      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
         throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
       }
-      if (res.stdout.includes('__AA_NOFILE__') || res.code === 2) {
+      if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+        throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
+      }
+      if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
         throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
       }
-      if (res.stdout.includes('__AA_EACCES__') || res.code === 4) {
+      if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
         throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
       }
       const statLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('STAT\t'))
@@ -336,7 +404,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       const qTarget = shellQuote(target)
       const qSsh = shellQuote(sshDir)
       const pyChunk = [
-        'import base64, os, stat, sys',
+        'import base64, errno, os, stat, sys',
         'p, off, n, ssh_dir = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]',
         'def inside(c, r):',
         '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
@@ -351,6 +419,12 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '  print("__AA_NOFILE__"); sys.exit(2)',
         'except PermissionError:',
         '  print("__AA_EACCES__"); sys.exit(4)',
+        'except OSError as exc:',
+        '  if exc.errno == errno.ELOOP:',
+        '    print("__AA_ELOOP__"); sys.exit(6)',
+        '  if exc.errno == errno.ENOTDIR:',
+        '    print("__AA_NOFILE__"); sys.exit(2)',
+        '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
         'if not stat.S_ISREG(st.st_mode):',
         '  print("__AA_NOTFILE__"); sys.exit(3)',
         'try:',
@@ -360,6 +434,10 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '    data = f.read(n)',
         'except PermissionError:',
         '  print("__AA_EACCES__"); sys.exit(4)',
+        'except OSError as exc:',
+        '  if exc.errno == errno.ELOOP:',
+        '    print("__AA_ELOOP__"); sys.exit(6)',
+        '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
         'print(f"CHUNK\\t{st.st_size}\\t{int(st.st_mtime*1000)}\\t{len(data)}")',
         'sys.stdout.write(base64.b64encode(data).decode("ascii"))',
       ].join('\n')
@@ -370,8 +448,8 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         '[ -e "$p" ] || { echo "__AA_NOFILE__"; exit 2; }',
         '[ -f "$p" ] || { echo "__AA_NOTFILE__"; exit 3; }',
         '[ -r "$p" ] || { echo "__AA_EACCES__"; exit 4; }',
-        'sz=$(wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
-        'mt=$(stat -c "%Y" "$p" 2>/dev/null || stat -f "%m" "$p" 2>/dev/null || echo 0)',
+        'sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
+        'mt=$(stat -L -c "%Y" "$p" 2>/dev/null || stat -L -f "%m" "$p" 2>/dev/null || echo 0)',
         'printf "CHUNK\\t%s\\t%s\\t-1\\n" "${sz:-0}" "$(( ${mt:-0} * 1000 ))"',
         'if [ "$off" -lt "${sz:-0}" ]; then',
         '  tail -c "+$((off + 1))" "$p" | head -c "$len" | base64 | tr -d "\\r\\n"',
@@ -385,16 +463,19 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         `fi`,
       ].join('\n')
       const res = await transport.execShell(script, { timeoutMs: 20_000 })
-      if (res.stdout.includes('__AA_FORBIDDEN__') || res.code === 5) {
+      if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
         throw new ProtocolError('E_FORBIDDEN', 'reading remote ~/.ssh is forbidden', { path: target } as never)
       }
-      if (res.stdout.includes('__AA_NOFILE__') || res.code === 2) {
+      if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+        throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path: target } as never)
+      }
+      if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
         throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path: target } as never)
       }
-      if (res.stdout.includes('__AA_NOTFILE__') || res.code === 3) {
+      if (hasErrorSentinel(res, '__AA_NOTFILE__', 3)) {
         throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path: target } as never)
       }
-      if (res.stdout.includes('__AA_EACCES__') || res.code === 4) {
+      if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
         throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path: target } as never)
       }
       const chunkIdx = res.stdout.indexOf('CHUNK\t')
@@ -451,15 +532,14 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           ? Math.min(Math.max(1, args['maxBytes']), MAX_READ_BYTES)
           : MAX_READ_BYTES
         const pyRead = [
-          'import base64, os, stat, sys',
+          'import base64, errno, os, stat, sys',
           'p, n, ssh_dir = sys.argv[1], int(sys.argv[2]), sys.argv[3]',
           'def inside(c, r):',
           '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
-          'if not os.path.exists(p):',
-          '  print("__AA_NOFILE__"); sys.exit(2)',
           'rp = os.path.realpath(p)',
           'rssh = os.path.realpath(ssh_dir)',
-          'if inside(rp, rssh):',
+          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
+          'if inside(rp, rssh) or inside(rp, rssh2):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
           'try:',
           '  st = os.stat(rp)',
@@ -467,6 +547,12 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           '  print("__AA_NOFILE__"); sys.exit(2)',
           'except PermissionError:',
           '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  if exc.errno == errno.ENOTDIR:',
+          '    print("__AA_NOFILE__"); sys.exit(2)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
           'if not stat.S_ISREG(st.st_mode):',
           '  print("__AA_NOTFILE__"); sys.exit(3)',
           'try:',
@@ -474,6 +560,10 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           '    data = f.read(n)',
           'except PermissionError:',
           '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
           'print(f"READ\\t{st.st_size}\\t{len(data)}")',
           'sys.stdout.write(base64.b64encode(data).decode("ascii"))',
         ].join('\n')
@@ -484,9 +574,9 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           '[ -e "$p" ] || { echo "__AA_NOFILE__"; exit 2; }',
           '[ -f "$p" ] || { echo "__AA_NOTFILE__"; exit 3; }',
           '[ -r "$p" ] || { echo "__AA_EACCES__"; exit 4; }',
-          'sz=$(wc -c < "$p" | tr -d " \\t\\r\\n")',
-          'printf "SIZE\\t%s\\n" "$sz"',
-          'head -c "$n" "$p"',
+          'sz=$(stat -L -c "%s" "$p" 2>/dev/null || stat -L -f "%z" "$p" 2>/dev/null || wc -c < "$p" 2>/dev/null | tr -d " \\t\\r\\n")',
+          'printf "READ\\t%s\\t-1\\n" "${sz:-0}"',
+          'head -c "$n" "$p" | base64 | tr -d "\\r\\n"',
         ].join('\n')
         const script = [
           `if command -v python3 >/dev/null 2>&1; then`,
@@ -496,16 +586,19 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           `fi`,
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000 })
-        if (res.stdout.includes('__AA_FORBIDDEN__') || res.code === 5) {
+        if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
           throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
         }
-        if (res.stdout.includes('__AA_EACCES__') || res.code === 4) {
+        if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+          throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
           throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path } as never)
         }
-        if (res.stdout.includes('__AA_NOTFILE__') || res.code === 3) {
+        if (hasErrorSentinel(res, '__AA_NOTFILE__', 3)) {
           throw new ProtocolError('E_VALIDATION', 'remote path is not a regular file', { path } as never)
         }
-        if (res.stdout.includes('__AA_NOFILE__') || res.code === 2) {
+        if (hasErrorSentinel(res, '__AA_NOFILE__', 2)) {
           throw new ProtocolError('E_NOT_FOUND', 'remote file does not exist', { path } as never)
         }
         const readIdx = res.stdout.indexOf('READ\t')
@@ -542,17 +635,28 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
       async run(args) {
         const path = assertReadableOrWritable(args['path'])
         const pyList = [
-          'import os, stat, sys',
+          'import errno, os, stat, sys',
           'p, ssh_dir = sys.argv[1], sys.argv[2]',
           'def inside(c, r):',
           '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
-          'if not os.path.exists(p):',
-          '  print("__AA_NODIR__"); sys.exit(2)',
           'rp = os.path.realpath(p)',
           'rssh = os.path.realpath(ssh_dir)',
-          'if inside(rp, rssh):',
+          'rssh2 = os.path.join(os.path.realpath(os.path.dirname(ssh_dir)), ".ssh")',
+          'if inside(rp, rssh) or inside(rp, rssh2):',
           '  print("__AA_FORBIDDEN__"); sys.exit(5)',
-          'if not os.path.isdir(rp):',
+          'try:',
+          '  st = os.stat(rp)',
+          'except FileNotFoundError:',
+          '  print("__AA_NODIR__"); sys.exit(2)',
+          'except PermissionError:',
+          '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  if exc.errno == errno.ENOTDIR:',
+          '    print("__AA_NODIR__"); sys.exit(2)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
+          'if not stat.S_ISDIR(st.st_mode):',
           '  print("__AA_NODIR__"); sys.exit(2)',
           'try:',
           '  with os.scandir(rp) as it:',
@@ -572,6 +676,10 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           '        print(f"ENTRY\\tother\\t\\t\\t{e.name}")',
           'except PermissionError:',
           '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
         ].join('\n')
         const shList = [
           POSIX_SH_SSH_GUARD,
@@ -598,13 +706,16 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           `fi`,
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000 })
-        if (res.stdout.includes('__AA_FORBIDDEN__') || res.code === 5) {
+        if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
           throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
         }
-        if (res.stdout.includes('__AA_EACCES__') || res.code === 4) {
+        if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+          throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
           throw new ProtocolError('E_FORBIDDEN', 'remote directory permission denied', { path } as never)
         }
-        if (res.code !== 0 || res.stdout.includes('__AA_NODIR__')) {
+        if (res.code !== 0 || hasErrorSentinel(res, '__AA_NODIR__', 2)) {
           throw new ProtocolError('E_NOT_FOUND', 'remote directory does not exist', { path } as never)
         }
         const entries: Array<{ name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }> = []
@@ -640,7 +751,7 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
         const dir = posix.dirname(path)
         const tmp = `${path}.aa-tmp-${randomUUID().slice(0, 8)}`
         const pyWrite = [
-          'import base64, os, sys',
+          'import base64, errno, os, sys',
           'p, d, tmp, ssh_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
           'def inside(c, r):',
           '  return c == r or c.startswith((r if r.endswith("/") else r + "/"))',
@@ -653,15 +764,25 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           'if os.path.isdir(p):',
           '  print("__AA_ISDIR__"); sys.exit(3)',
           'data = base64.b64decode(sys.stdin.read())',
-          'os.makedirs(d, exist_ok=True)',
           'try:',
+          '  os.makedirs(d, exist_ok=True)',
           '  with open(tmp, "wb") as f:',
           '    f.write(data)',
           '  os.replace(tmp, p)',
-          'except Exception:',
+          'except PermissionError:',
           '  try: os.unlink(tmp)',
           '  except OSError: pass',
-          '  raise',
+          '  print("__AA_EACCES__"); sys.exit(4)',
+          'except OSError as exc:',
+          '  try: os.unlink(tmp)',
+          '  except OSError: pass',
+          '  if exc.errno == errno.ELOOP:',
+          '    print("__AA_ELOOP__"); sys.exit(6)',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
+          'except Exception as exc:',
+          '  try: os.unlink(tmp)',
+          '  except OSError: pass',
+          '  sys.stderr.write(str(exc) + "\\n"); sys.exit(1)',
         ].join('\n')
         const shWrite = [
           POSIX_SH_SSH_GUARD,
@@ -681,10 +802,16 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
           `fi`,
         ].join('\n')
         const res = await transport.execShell(script, { timeoutMs: 15_000, stdin: b64 })
-        if (res.stdout.includes('__AA_FORBIDDEN__') || res.code === 5) {
+        if (hasErrorSentinel(res, '__AA_FORBIDDEN__', 5)) {
           throw new ProtocolError('E_FORBIDDEN', 'reading or modifying remote ~/.ssh is forbidden', { path } as never)
         }
-        if (res.stdout.includes('__AA_ISDIR__') || res.code === 3) {
+        if (hasErrorSentinel(res, '__AA_ELOOP__', 6)) {
+          throw new ProtocolError('E_VALIDATION', 'too many levels of symbolic links', { path } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_EACCES__', 4)) {
+          throw new ProtocolError('E_FORBIDDEN', 'remote file permission denied', { path } as never)
+        }
+        if (hasErrorSentinel(res, '__AA_ISDIR__', 3)) {
           throw new ProtocolError('E_VALIDATION', 'remote path is a directory', { path } as never)
         }
         if (res.code !== 0) {
@@ -708,7 +835,7 @@ export function createRemoteAttachmentStager(transport: SshTransport, remoteHome
       const dest = posix.join(sessionDir, `${safeId}_${safeName}`)
       const qDest = shellQuote(dest)
       const check = await transport.execShell(
-        `[ -f ${qDest} ] && sz=$(wc -c < ${qDest} | tr -d ' ') && [ "$sz" = "${String(opts.data.length)}" ] && echo __AA_OK__`,
+        `[ -f ${qDest} ] && sz=$(stat -L -c '%s' ${qDest} 2>/dev/null || stat -L -f '%z' ${qDest} 2>/dev/null || wc -c < ${qDest} | tr -d ' \\t\\r\\n') && [ "$sz" = "${String(opts.data.length)}" ] && echo __AA_OK__`,
         { timeoutMs: 10_000 },
       ).catch(() => ({ code: 1, stdout: '', stderr: '' }))
       if (check.code === 0 && check.stdout.includes('__AA_OK__')) {

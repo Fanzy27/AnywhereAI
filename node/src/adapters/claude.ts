@@ -228,6 +228,9 @@ class ClaudeSession implements AdapterSession {
   private idWaiters: Array<(id: string | undefined) => void> = []
   private dead = false
   private running = false
+  private steeredPending = false
+  private awaitingLateSteerTurn = false
+  private cancelRequested = false
   /** Active foreground tool calls (separated from background `tasks` so `activeTasks()` tracks real tasks). */
   private readonly activeCalls = new Set<string>()
   private readonly tasks = new Set<string>()
@@ -362,6 +365,13 @@ class ClaudeSession implements AdapterSession {
   }
 
   private resolveIds(id: string | undefined): void { for (const r of this.idWaiters.splice(0)) r(id) }
+  private resumeLateSteerTurnIfNeeded(path: readonly string[]): void {
+    if (path.length > 0 || this.running || !this.awaitingLateSteerTurn) return
+    this.awaitingLateSteerTurn = false
+    clearTimeout(this.idleTimer)
+    this.running = true
+    this.emitter.emit({ kind: 'turn_started' })
+  }
   private send(msg: unknown): void {
     try { this.child?.stdin?.write(`${JSON.stringify(msg)}\n`) } catch { this.dead = true }
   }
@@ -600,6 +610,7 @@ class ClaudeSession implements AdapterSession {
           }
         } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
         else if (ev.subtype === 'status') {
+          if (ev.status === 'requesting') this.resumeLateSteerTurnIfNeeded(path)
           if (ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
           if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
@@ -785,6 +796,7 @@ class ClaudeSession implements AdapterSession {
         break
       case 'stream_event':
       case 'assistant': {
+        this.resumeLateSteerTurnIfNeeded(path)
         const directMsg = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
         const streamEvent = ev.event as { type?: string; message?: { usage?: Record<string, number> } } | undefined
         const msgUsage = directMsg?.usage ?? (streamEvent?.type === 'message_start' ? streamEvent.message?.usage : undefined)
@@ -904,18 +916,43 @@ class ClaudeSession implements AdapterSession {
       case 'result': {
         this.emitResultUsage(ev)
         this.turnContextTokens = undefined
-        this.running = false
-        for (const r of this.idleWaiters.splice(0)) r()
-        const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
-        const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
-        this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: classifyFailure(errText), reason: errText } : { kind: 'completed' } })
-        this.requestContextUsage()
-        this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()
         this.toolCallDescriptions.clear()
         this.streamedToolInput.clear()
         this.fgTasks.clear()
+        const isErr = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
+        const sub = typeof ev.subtype === 'string' ? ev.subtype : ''
+        const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
+        const terminalReason = typeof ev['terminal_reason'] === 'string' ? ev['terminal_reason'] : ''
+        const aborted = /^aborted(?:_|$)/i.test(terminalReason)
+          || (sub === 'error_during_execution' && /interrupt|abort|cancel/i.test(errText))
+        const hasExplicitStopReason = Object.prototype.hasOwnProperty.call(ev, 'stop_reason')
+        const stopReason = hasExplicitStopReason ? ev['stop_reason'] : undefined
+        const isPreemptedSteerResult = this.steeredPending
+          && !this.cancelRequested
+          && (
+            (!isErr && hasExplicitStopReason && (stopReason === null || stopReason === 'tool_use'))
+            || aborted
+          )
+        if (isPreemptedSteerResult) {
+          this.steeredPending = false
+          break
+        }
+        const hadSteeredPending = this.steeredPending
+        this.steeredPending = false
+        this.cancelRequested = false
+        this.awaitingLateSteerTurn = hadSteeredPending && !isErr && !aborted
+        this.running = false
+        for (const r of this.idleWaiters.splice(0)) r()
+        const outcome = !isErr
+          ? { kind: 'completed' as const }
+          : aborted
+            ? { kind: 'aborted' as const }
+            : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText }
+        this.emitter.emit({ kind: 'turn_ended', outcome })
+        this.requestContextUsage()
+        this.scheduleIdle()
         break
       }
       default: break
@@ -953,12 +990,18 @@ class ClaudeSession implements AdapterSession {
         return
       }
       await this.setPlanMode(true)
+      this.steeredPending = false
+      this.awaitingLateSteerTurn = false
+      this.cancelRequested = false
       this.running = true
       this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       this.emitter.emit({ kind: 'turn_started' })
       this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(arg, attachments) } })
       return
     }
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
+    this.cancelRequested = false
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -1132,13 +1175,18 @@ class ClaudeSession implements AdapterSession {
   steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running || this.dead) return Promise.resolve(false)
     if (/^\/compact(?:\s|$)/i.test(text.trim())) return Promise.resolve(false)
+    this.steeredPending = true
+    this.cancelRequested = false
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
-    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
+    this.send({ type: 'user', priority: 'now', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
     return Promise.resolve(true)
   }
 
   cancel(): Promise<void> {
+    this.cancelRequested = true
+    this.steeredPending = false
+    this.awaitingLateSteerTurn = false
     this.send({ type: 'control_request', request_id: `int-${String(Date.now())}`, request: { subtype: 'interrupt' } })
     return Promise.resolve()
   }
